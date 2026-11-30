@@ -70,6 +70,37 @@ CASES = [
         "SUB_QUERIES: how do i  get a REFUND approved?; refund approval policy; Refund approval  policy",
         [QUESTION, "refund approval policy"], [], 0, id="question-repeated",
     ),
+    # Each item quoted inside a bracketed list: the quotes belong to the items.
+    pytest.param(
+        'SUB_QUERIES: ["refund approval steps"; "refund manager approval"]\n'
+        'KEY_TERMS: ["refund", "approval"]',
+        [QUESTION, "refund approval steps", "refund manager approval"], ["refund", "approval"], 0,
+        id="bracketed-list-of-quoted-items",
+    ),
+    # The whole list in one pair of quotes.
+    pytest.param(
+        'SUB_QUERIES: "refund approval steps; refund manager approval"',
+        [QUESTION, "refund approval steps", "refund manager approval"], [], 0,
+        id="quoted-whole-list",
+    ),
+    # A quoted copy of the question is still a duplicate.
+    pytest.param(
+        f'SUB_QUERIES: ["{QUESTION}"; "refund window"]',
+        [QUESTION, "refund window"], [], 0, id="quoted-question-repeated",
+    ),
+    # Template words also occur in real questions and must survive.
+    pytest.param(
+        "SUB_QUERIES: How does the importer parse comma-separated values?; "
+        "Are semicolon-separated files supported?; How are sub-queries merged?",
+        [QUESTION, "How does the importer parse comma-separated values?",
+         "Are semicolon-separated files supported?", "How are sub-queries merged?"], [], 0,
+        id="template-words-in-real-queries-kept",
+    ),
+    # A partial echo of a placeholder is still dropped.
+    pytest.param(
+        "SUB_QUERIES: semicolon-separated list of 1-15 sub-queries; refund window",
+        [QUESTION, "refund window"], [], 1, id="partial-placeholder-echo",
+    ),
     # Good items mixed with the placeholder, an example slot and a choice list.
     pytest.param(
         f"SUB_QUERIES: \"refund policy\"; {PLANNER_FORMAT['SUB_QUERIES']}; "

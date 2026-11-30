@@ -44,7 +44,10 @@ PLANNER_FORMAT_EXAMPLE: dict[str, str] = {
     "COMPLEXITY": "medium",
 }
 
-_WRAPPER_PAIRS = {"[": "]", "(": ")", "{": "}", '"': '"', "'": "'", "`": "`", "\u201c": "\u201d", "\u2018": "\u2019"}
+_BRACKET_PAIRS = {"[": "]", "(": ")", "{": "}"}
+_QUOTE_PAIRS = {'"': '"', "'": "'", "`": "`", "\u201c": "\u201d", "\u2018": "\u2019"}
+_WRAPPER_PAIRS = {**_BRACKET_PAIRS, **_QUOTE_PAIRS}
+_QUOTE_CHARS = frozenset(_QUOTE_PAIRS) | frozenset(_QUOTE_PAIRS.values())
 # A "[a|b|c]" choice list, inside an item or as the whole item once its brackets are stripped.
 _CHOICE_LIST = re.compile(r"\[[^\[\]]*\|[^\[\]]*\]|^[\w\s-]+(?:\|[\w\s-]+)+$")
 
@@ -57,14 +60,54 @@ def _strip_wrappers(text: str) -> str:
     return text
 
 
+def _strip_list_brackets(text: str) -> str:
+    """Remove brackets around a whole list. Quotes are left for the items.
+
+    A list such as ``["a"; "b"]`` has quotes that belong to different items, so
+    stripping them here would leave ``a"`` and ``"b`` after the split.
+    """
+    text = text.strip()
+    while len(text) >= 2 and _BRACKET_PAIRS.get(text[0]) == text[-1]:
+        text = text[1:-1].strip()
+    return text
+
+
+def _clean_item(text: str) -> str:
+    """Strip wrappers from one list item, including a quote left unpaired by the split."""
+    text = _strip_wrappers(text)
+    if text and text[0] in _QUOTE_CHARS and sum(ch in _QUOTE_CHARS for ch in text) % 2:
+        text = text[1:].strip()
+    if text and text[-1] in _QUOTE_CHARS and sum(ch in _QUOTE_CHARS for ch in text) % 2:
+        text = text[:-1].strip()
+    return _strip_wrappers(text)
+
+
 def _normalize_query(text: str) -> str:
     return " ".join(_strip_wrappers(text).casefold().split())
 
 
-# Hyphenated template words such as "semicolon-separated" and "sub-queries".
-_TEMPLATE_WORDS = frozenset(
-    word for value in PLANNER_FORMAT.values() for word in re.findall(r"[a-z]+-[a-z]+", value)
-)
+_TEMPLATE_WORD = re.compile(r"[a-z]+-[a-z]+")
+
+
+def _template_phrases() -> frozenset[str]:
+    """Three-word runs of the format placeholders that contain a template word.
+
+    Single words such as "comma-separated" also occur in real questions ("How
+    does the importer parse comma-separated values?"), so an item is only
+    treated as an echo when it repeats a phrase of the placeholder, for example
+    "comma-separated list of".
+    """
+    phrases: set[str] = set()
+    for value in PLANNER_FORMAT.values():
+        words = _normalize_query(value).split()
+        for start in range(len(words) - 2):
+            run = words[start:start + 3]
+            if any(_TEMPLATE_WORD.search(word) for word in run):
+                phrases.add(" ".join(run))
+    return frozenset(phrases)
+
+
+_TEMPLATE_PHRASES = _template_phrases()
 # Symbolic slots from the worked example, such as "<topic a>".
 _EXAMPLE_SLOTS = frozenset(
     slot.casefold() for value in PLANNER_FORMAT_EXAMPLE.values() for slot in re.findall(r"<[^<>]+>", value)
@@ -78,7 +121,7 @@ def _is_prompt_echo(item: str) -> bool:
     return (
         normalized in _PLACEHOLDERS
         or bool(_CHOICE_LIST.search(item))
-        or any(word in normalized for word in _TEMPLATE_WORDS)
+        or any(phrase in normalized for phrase in _TEMPLATE_PHRASES)
         or any(slot in normalized for slot in _EXAMPLE_SLOTS)
     )
 
@@ -91,8 +134,8 @@ def _clean_planner_list(raw: str, separator: str) -> tuple[list[str], int]:
     """
     kept: list[str] = []
     discarded = 0
-    for part in _strip_wrappers(raw).split(separator):
-        item = _strip_wrappers(part)
+    for part in _strip_list_brackets(raw).split(separator):
+        item = _clean_item(part)
         if not item or item.casefold() == "none":
             continue
         if _is_prompt_echo(item):
