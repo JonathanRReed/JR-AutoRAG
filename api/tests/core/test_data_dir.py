@@ -234,6 +234,63 @@ def test_legacy_files_are_copied_once(
     assert all(any(name in line for line in copied) for name in ("secrets.vault", ".vault_key", "document_acls.json"))
 
 
+def test_legacy_audit_history_is_copied_and_queryable(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audit entries written before the move must still show up in queries."""
+    legacy_audit = isolated / "start" / "data" / "audit"
+    old_log = audit.AuditLog(log_dir=legacy_audit)
+    old_log.log(AuditEntry(timestamp=datetime.now(UTC), action=AuditAction.AUTH_FAILURE, details={"n": 1}))
+    legacy_files = sorted(p.name for p in legacy_audit.glob("audit_*.jsonl"))
+    assert legacy_files
+
+    state_dir = isolated / "state"
+    kept = state_dir / "audit" / "audit_2001-01-01.jsonl"
+    kept.parent.mkdir(parents=True)
+    kept.write_text("already here\n")
+    (legacy_audit / "audit_2001-01-01.jsonl").write_text("legacy copy of the same day\n")
+    monkeypatch.setenv("JR_DATA_DIR", str(state_dir))
+
+    paths.migrate_legacy_files()
+    paths.migrate_legacy_files()
+
+    for name in legacy_files:
+        assert (state_dir / "audit" / name).read_bytes() == (legacy_audit / name).read_bytes()
+        assert (legacy_audit / name).exists(), "legacy file must stay"
+    assert kept.read_text() == "already here\n", "an existing day file is not overwritten"
+    entries = audit.AuditLog().query(action=AuditAction.AUTH_FAILURE, limit=10)
+    assert len(entries) == 1
+
+
+def test_legacy_copy_never_exposes_a_partial_file(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second worker must not find the target before its content is complete."""
+    legacy = isolated / "start" / "data"
+    legacy.mkdir()
+    (legacy / "document_acls.json").write_bytes(b'{"doc": {"public": false}}')
+    state_dir = isolated / "state"
+    state_dir.mkdir()
+    monkeypatch.setenv("JR_DATA_DIR", str(state_dir))
+    target = state_dir / "document_acls.json"
+    seen_during_copy: list[bool] = []
+    real_copy2 = paths.shutil.copy2
+
+    def watching_copy2(source, destination, *args, **kwargs):
+        seen_during_copy.append(target.exists())
+        result = real_copy2(source, destination, *args, **kwargs)
+        seen_during_copy.append(target.exists())
+        return result
+
+    monkeypatch.setattr(paths.shutil, "copy2", watching_copy2)
+
+    paths.migrate_legacy_file("document_acls.json")
+
+    assert seen_during_copy == [False, False]
+    assert target.read_bytes() == b'{"doc": {"public": false}}'
+    assert [p.name for p in state_dir.iterdir()] == ["document_acls.json"]
+
+
 def test_legacy_copy_skipped_without_jr_data_dir(isolated: Path) -> None:
     legacy = isolated / "start" / "data"
     legacy.mkdir()

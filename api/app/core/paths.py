@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import uuid
 import weakref
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,10 @@ LEGACY_PRESERVED_FILES = (
     "document_acls.json",
     "config_snapshots.json",
 )
+
+# Audit history is a record, so it follows the data directory too.
+LEGACY_AUDIT_SUBDIR = "audit"
+LEGACY_AUDIT_PATTERN = "audit_*.jsonl"
 
 _BOUND_ATTR = "_jr_bound_data_dir"
 
@@ -97,26 +102,58 @@ def _same_dir(a: Path, b: Path) -> bool:
         return a.absolute() == b.absolute()
 
 
+def _legacy_dir_to_migrate(target_dir: Path) -> Path | None:
+    """The legacy ``./data`` directory, when files should be copied out of it.
+
+    Copies only happen when ``JR_DATA_DIR`` decides the data directory (not an
+    explicit ``base_path`` or a demo directory) and it differs from ``./data``.
+    """
+    if not os.environ.get("JR_DATA_DIR"):
+        return None
+    if not _same_dir(target_dir, configured_data_dir()):
+        return None
+    legacy_dir = legacy_data_dir()
+    if _same_dir(legacy_dir, target_dir):
+        return None
+    return legacy_dir
+
+
+def _copy_atomic(source: Path, target: Path) -> None:
+    """Copy ``source`` to ``target`` so a reader never sees a partial file.
+
+    Several API workers can start at once. A plain copy creates the target
+    before its content is complete, and a second worker that finds it would
+    skip the copy and load a truncated file. An ACL file read that way is
+    treated as empty. The copy goes to a temporary name in the same directory
+    and is renamed into place, which is atomic.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        shutil.copy2(source, temporary)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def migrate_legacy_file(name: str) -> Path:
     """Return ``data_path(name)``, copying it once from ``./data`` if needed.
 
-    The copy only happens when ``JR_DATA_DIR`` decides the data directory (not an
-    explicit ``base_path`` or a demo directory), the file is missing there, and
-    the legacy ``./data`` has it. The legacy file is left in place.
+    The file is copied when it is missing in the data directory and the legacy
+    ``./data`` has it. The legacy file is left in place.
     """
     target_dir = get_data_dir()
     target = target_dir / name
-    if target.exists() or not os.environ.get("JR_DATA_DIR"):
+    if target.exists():
         return target
-    if not _same_dir(target_dir, configured_data_dir()):
+    legacy_dir = _legacy_dir_to_migrate(target_dir)
+    if legacy_dir is None:
         return target
-    legacy_dir = legacy_data_dir()
     source = legacy_dir / name
-    if _same_dir(legacy_dir, target_dir) or not source.is_file():
+    if not source.is_file():
         return target
     try:
-        target_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
+        _copy_atomic(source, target)
     except OSError as exc:
         logger.warning("Could not copy %s from %s to %s: %s", name, legacy_dir, target_dir, exc)
         return target
@@ -124,10 +161,44 @@ def migrate_legacy_file(name: str) -> Path:
     return target
 
 
+def migrate_legacy_audit_logs() -> None:
+    """Copy audit log files that exist only in the legacy ``./data/audit``.
+
+    The audit log is a record, not a cache: queries, exports and statistics
+    read only the current directory, so history left behind would vanish from
+    them. A day file that already exists in the data directory is not merged
+    or overwritten, and the legacy copy stays where it is.
+    """
+    target_dir = get_data_dir()
+    legacy_dir = _legacy_dir_to_migrate(target_dir)
+    if legacy_dir is None:
+        return
+    source_dir = legacy_dir / LEGACY_AUDIT_SUBDIR
+    if not source_dir.is_dir():
+        return
+    copied = 0
+    for source in sorted(source_dir.glob(LEGACY_AUDIT_PATTERN)):
+        target = target_dir / LEGACY_AUDIT_SUBDIR / source.name
+        if target.exists() or not source.is_file():
+            continue
+        try:
+            _copy_atomic(source, target)
+        except OSError as exc:
+            logger.warning("Could not copy audit log %s to %s: %s", source, target.parent, exc)
+            continue
+        copied += 1
+    if copied:
+        logger.warning(
+            "Copied %d audit log file(s) from legacy %s to JR_DATA_DIR %s",
+            copied, source_dir, target_dir / LEGACY_AUDIT_SUBDIR,
+        )
+
+
 def migrate_legacy_files() -> None:
     """Copy every non-rebuildable legacy file that is missing in the data dir."""
     for name in LEGACY_PRESERVED_FILES:
         migrate_legacy_file(name)
+    migrate_legacy_audit_logs()
 
 
 def bind_to_data_dir(instance: Any, data_dir: Path | None = None) -> Any:
@@ -157,6 +228,7 @@ __all__ = [
     "get_data_dir",
     "is_stale",
     "legacy_data_dir",
+    "migrate_legacy_audit_logs",
     "migrate_legacy_file",
     "migrate_legacy_files",
     "set_active_data_dir",
