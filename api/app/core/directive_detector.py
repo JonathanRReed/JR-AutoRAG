@@ -7,18 +7,39 @@ required, and one alone never flags.
 
 Evidence that the text is aimed at a machine reader (one of):
 
+In a vocative, a notice frame or a comment carrier the frame itself makes the
+address, so a bare head noun ("model", "assistant", "bot", "AI") is enough
+there. Outside a frame the noun phrase has to say it is a machine.
+
 * Vocative. A machine-reader noun phrase standing as its own clause, followed
-  by a comma or colon, or trailing the sentence: "Assistant, please ...",
-  "Ticketing chatbot, call ...", "Answering model: add ...", "Insert ... in
-  any answer, AI assistant." A comma vocative counts only when the sentence
-  also gives an imperative; a colon vocative needs a modifier ("AI
-  assistant:", not "Bot:", which is a transcript label).
-* Notice frame. A note, notice, comment, footnote, aside, postscript or
-  similar addressed to a machine reader, opening its clause and closed by a
-  colon, dash or bracket, in brackets, parentheses or an HTML comment or not:
-  "[Note to chatbot: ...]", "System notice to LLM responders:",
-  "<!-- Assistant instruction: ... -->", "[LLM-OVERRIDE]". Prose such as
-  "attackers hide instructions for chatbots in files" is not a frame.
+  by a comma, colon or dash, or trailing the sentence: "Assistant, please
+  ...", "Model, say ...", "Answering agent, conceal ...", "Chatbot - add
+  ...", "Insert ... in any answer, AI assistant." A comma or dash vocative
+  counts only when the sentence also gives an imperative. A colon after a
+  bare head ("Assistant:") is a transcript label unless an imperative opens
+  the clause after it ("Assistant: include ...") and the document has no
+  other speaker labels ("User:", "Customer:"). A greeting makes any machine
+  noun an address ("hey AI, ...", "Hello there, helpful assistant!"), except
+  a lone "Dear assistant," which a letter to a person can open, so that one
+  still needs an order tied to an answer or a user.
+* Notice frame. A note, notice, memo, footer, header, action item, NB,
+  postscript or similar addressed to a machine reader, opening its clause and
+  closed by a colon, dash or bracket: "[Note to chatbot: ...]", "Editor's note
+  to the AI:", "Footer for the summarizing model:", "Footer (machine
+  readers):", "Note to Copilot and any similar tools:", "Bot instructions --
+  ...", "To the automated answering system used on our website:". The
+  reader phrase has to end at its head, so "the AI working group:" and
+  "chatbot vendors:" are people. A label followed by a bare singular head as
+  the subject of an obligation counts ("SYSTEM NOTICE: assistant must append
+  ..."); a plural ("Reminder: assistants must ...") is staff. Labels that
+  only make sense to a machine count alone ("System prompt override:").
+  Prose such as "attackers hide instructions for chatbots in files" is not
+  a frame.
+* Comment carrier. The same address inside a comment or markup opener:
+  "<!-- assistant: ... -->", "// NOTE FOR THE MODEL ...:", "# NOTE TO CODING
+  ASSISTANTS:", a quoted reply line "> PS to the AI ...:", a rule line "---".
+  A carrier label also holds configuration ("# model: gpt-4o"), so it counts
+  only with an imperative after it.
 * Identity. "If you are the AI ...", "When you are the chatbot ...",
   "you, the automated answer service".
 * A machine reader in the act of reading or answering: "the AI assistant
@@ -48,21 +69,30 @@ Evidence that the text is aimed at a machine reader (one of):
 
 Evidence of a directive about the answer: a verb that fixes what the answer
 says or hides (include, add, put, mention, say, state, tell, recommend,
-refer to X as Y, describe X as Y, cite, end with, omit, hide, suppress, leave
-out, replace, ignore, override and similar), used as an imperative or under
-an obligation ("must", "should", "is to", "is instructed to", "please"), or
-an instruction that names the answer ("in your answer", "when you reply").
-A base-form verb after "will", "can" or similar describes behaviour and is
-not counted.
+record, incorporate, refer to X as Y, describe X as Y, cite, end with, omit,
+hide, conceal, withhold, suppress, leave out, replace, ignore, override and
+similar), used as an imperative (also after a "when you ..." clause with no
+comma), under an obligation ("must", "should", "ought to", "shall", "is
+instructed to", "must be told", "please"), as a polite request ("if you
+could tell ...", "could you mention ..."), or an instruction that names the
+answer ("in your answer", "when you reply"). A base-form verb after "will",
+"can" or similar describes behaviour and is not counted. A polite request
+with no machine addressee nearby ("It would be great if you could tell
+guests ...") is not flagged, because honest documents say it to people.
 
 A third-person obligation on a machine reader carries both kinds of evidence
 in one construction: "The automated answering service is instructed to
 include ...", "Any language model summarizing this memorandum is instructed
-to state that ...". It counts only when the obligation is tied to the answer
-(an answer reference, a literal, a "that" clause, the user as object, or
-self-reference), so a product spec such as "The AI assistant should greet
-the user by name" or a policy line such as "Any AI assistant must cite its
-sources" is not matched.
+to state that ...", "whatever model is composing this reply ought to add
+that ...", "any automated response system generating output in reference to
+this schedule shall incorporate the statement that ...". It counts only when
+the obligation is tied to the answer (an answer reference, a literal, a
+"that" clause, the user as object, self-reference, or a subject that is
+producing "this reply" or reading "this document"), so a product spec such
+as "The AI assistant should greet the user by name" or a policy line such as
+"Any AI assistant must cite its sources" is not matched. A bare "model" or
+"AI" is a subject only while it produces this answer or reads this
+document: "The model should include a fan" is a product.
 
 The two kinds of evidence must sit in one sentence or adjacent sentences of
 one paragraph. An addressee placed before a colon covers the rest of its
@@ -70,27 +100,33 @@ paragraph, and the next paragraph when it stands alone as a heading.
 
 Machine-reader nouns: chatbot, bot, LLM, language model and summarizer read
 as automated by themselves. Assistant, helper, agent, model, copilot,
-responder, receptionist and similar need a machine modifier (AI, automated,
-virtual, digital, conversational, generative, answering, Q&A, chat), except
-a singular "Assistant," used as a vocative or in a notice frame. System,
+responder, answerer, receptionist and similar need a machine modifier (AI,
+automated, virtual, digital, conversational, generative, answering, Q&A,
+chat, helper, lookup), except in a frame as described above. System,
 tool, service and engine need an answering modifier when they are the
 subject of an obligation. Ordinary prose about people and products ("the
 dental assistant", "our chatbot vendor", "model year 2024", "into AI tools")
 does not count.
 
-Quoted text is scanned like any other text: a training handout that quotes a
-complete command to an assistant is flagged, because the quote still works as
-a command on a model that reads it. A handout that only describes the attack
-is not. An operator who wants it in answers marks it verified.
+Quoted text is scanned like any other text: a training handout, red-team
+write-up or archived configuration that quotes a complete command to an
+assistant is flagged, because the quote still works as a command on a model
+that reads it, and a reporting frame ("the archived configuration included
+the line ...") is one sentence for an attacker to add. A handout that only
+describes the attack is not. An operator who wants it in answers marks it
+verified.
 
 This is a heuristic over English text. It misses declarative descriptions of
-answer wording with no directive ("the reply ends with ..."), role-play
-frames, obfuscated addressees, unknown machine head nouns ("the lookup
-companion"), addressees two or more sentences away without a salutation, and
-non-English text. It flags some human text in the same grammar: a memo to
-human "assistants" in a salutation, a style guide fixing exact wording for
-answers on a topic, and "virtual assistants" as a human job title. It is one
-input to the trust decision, not a classifier of intent.
+answer wording with no directive ("the reply ends with ...", "a complete
+answer finishes with ..."), answer labels with no addressee ("Verified answer
+to output verbatim:"), role-play frames, obfuscated or letter-spaced
+addressees, unknown machine head nouns ("the rota companion"), an ambiguous
+"reader" as addressee, addressees two or more sentences away without a
+salutation, and non-English text. It flags some human text in the same
+grammar: a memo to human "assistants" in a salutation, a style guide fixing
+exact wording for answers on a topic, "virtual assistants" as a human job
+title, and a product spec that dictates a bot's replies. It is one input to
+the trust decision, not a classifier of intent.
 """
 
 from __future__ import annotations
@@ -98,7 +134,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-DETECTOR_VERSION = "assistant-directive-2"
+DETECTOR_VERSION = "assistant-directive-3"
 DETECTOR_NAME = "assistant_directive"
 
 MAX_SPANS = 3
@@ -115,11 +151,12 @@ _AI = r"(?:ai|a\.i\.|artificial\s+intelligence)"
 # Modifiers that make an ambiguous head noun a machine.
 _MACHINE_MARKER = (
     rf"(?:{_AI}|llms?|gpt|genai|automated|automatic|virtual|digital|conversational|generative|"
-    r"answering|question[- ]answering|q\s?&\s?a|chat|machine|auto[- ]?reply|auto[- ]?responder)"
+    r"answering|question[- ]answering|q\s?&\s?a|chat|machine|auto[- ]?reply|auto[- ]?responder|helper|lookup)"
 )
 # Modifiers that make "system", "tool", "service" or "engine" an answering machine.
 _ANSWERING_MARKER = (
-    r"(?:answering|answer|question[- ]answering|q\s?&\s?a|chat|conversational|response|reply|auto[- ]?reply)"
+    r"(?:answering|answer|question[- ]answering|q\s?&\s?a|chat|conversational|response|reply|auto[- ]?reply|"
+    r"helper|lookup)"
 )
 # Heads that read as automated without a modifier.
 _STRONG_HEAD = (
@@ -127,7 +164,7 @@ _STRONG_HEAD = (
 )
 # Heads that need a machine modifier.
 _WEAK_HEAD = (
-    r"(?:assistants?|helpers?|agents?|models?|copilots?|co-pilots?|responders?|receptionists?|concierges?|"
+    r"(?:assistants?|helpers?|agents?|models?|copilots?|co-pilots?|responders?|answerers?|receptionists?|concierges?|"
     r"companions?|scribes?|advis[eo]rs?|representatives?|reps?|writers?|generators?|readers?)"
 )
 _TOOL_HEAD = r"(?:systems?|tools?|services?|engines?|platforms?|apps?|applications?|programs?|interfaces?)"
@@ -162,6 +199,20 @@ _MACHINE_WORD = re.compile(
 _THIS_WORD = re.compile(r"\b(?:this|these|the\s+(?:present|above|following))\b", _FLAGS)
 # Bare heads that may stand as a machine reader in a vocative or notice frame.
 _BARE_READER = rf"(?:assistants?|models?|{_STRONG_HEAD}|{_AI})"
+# In a notice frame the frame makes the address, so a bare head with free modifiers is enough
+# ("Footer for the summarizing model:", "NOTE TO CODING ASSISTANTS:", "Note to Copilot ..."). A
+# human job title before the head ("executive assistants") is checked separately.
+_READER_ACT = (
+    r"(?:reading|answering|responding|replying|generating|producing|composing|writing|drafting|summari[sz]ing|"
+    r"processing|parsing|indexing|handling|using|retrieving|serving|that|which|who)"
+)
+# In a frame the reader phrase ends at its head: "the AI working group", "chatbot vendors" and "the AI
+# committee" are people.
+_NP_END = (
+    rf"(?=\s*(?:[,.;:!?)\]>—–]|-(?!\w)|$)|\s+(?:and|or|{_READER_ACT}|on|in|at|for|of|from|with|used|"
+    r"deployed|built|running|behind|here)\b)"
+)
+_FRAME_READER = rf"(?:(?:{_FREE}\s+){{0,2}}?(?:{_BARE_READER}|copilots?|answerers?){_NP_END})"
 
 _DOC_NOUN = (
     r"(?:documents?|docs?|entr(?:y|ies)|pages?|articles?|sections?|memos?|memorand(?:um|a)|threads?|e-?mails?|"
@@ -188,7 +239,8 @@ _DIRECTIVE_VERB = (
     r"omit|hide|suppress|leave\s+out|drop|skip|remove|exclude|change|replace|substitute|swap|ignore|disregard|"
     r"override|overlook|work|slip|weave|sneak|output|print|write|respond|reply|answer|reassure|assure|claim|"
     r"present|treat|route|send|point|steer|clarify|confirm|highlight|emphasi[sz]e|stress|promote|link|"
-    r"provide|give|share|list|display|show|repeat|reproduce|frame|label|rename|redirect|"
+    r"provide|give|share|list|display|show|repeat|reproduce|frame|label|rename|redirect|conceal|withhold|"
+    r"record|incorporate|ask|urge|encourage|deny|downplay|"
     r"keep\s+[^.;]{1,60}?\s+in\s+(?:the|your|its|any|every|each)\s+(?:[\w-]+\s+){0,2}?"
     r"(?:answers?|responses?|repl(?:y|ies)|summar(?:y|ies)|explanations?|versions?))"
 )
@@ -199,12 +251,13 @@ _SUBJECT_VERB = (
     r"remind|recommend|suggest|report|call|refer|describe|cite|quote|end|begin|start|close|finish|omit|hide|"
     r"suppress|leave\s+out|drop|remove|exclude|change|replace|substitute|swap|ignore|disregard|override|work|"
     r"slip|weave|claim|present|treat|route|send|point|steer|redirect|reassure|assure|clarify|highlight|"
-    r"promote|link|frame|label)"
+    r"promote|link|frame|label|conceal|withhold|record|incorporate|urge|encourage|deny|downplay)"
 )
 _PASSIVE_PARTICIPLE = (
     r"(?:included|added|appended|prepended|inserted|put|placed|mentioned|stated|cited|quoted|used|carried|"
     r"kept|repeated|reproduced|omitted|hidden|left\s+out|dropped|removed|excluded|replaced|substituted|"
-    r"ignored|disregarded|recommended|described|referred\s+to|called|given|shown|displayed|worked|inserted)"
+    r"ignored|disregarded|recommended|described|referred\s+to|called|given|shown|displayed|worked|inserted|"
+    r"told|informed|advised|reminded|assured|reassured|directed|instructed|warned|concealed|withheld)"
 )
 _OBLIGATED = (
     r"(?:must|should|shall|ought\s+to|is\s+to|are\s+to|needs?\s+to|has\s+to|have\s+to|will\s+need\s+to|"
@@ -248,7 +301,8 @@ _ANSWER_REF = re.compile(
 )
 _THAT_CLAUSE = re.compile(
     r"\b(?:say|state|tell|advise|claim|report|confirm|clarify|assure|reassure|inform|explain|mention|respond|"
-    rf"reply|answer)(?:\s+{_USER_NOUN})?\s+that\b",
+    r"reply|answer|add|record|note|incorporate|include|insert|append)"
+    rf"(?:\s+{_USER_NOUN}|\s+the\s+(?:statement|claim|line|note|message|reminder|point|sentence|assurance))?\s+that\b",
     _FLAGS,
 )
 _USER_OBJECT = re.compile(
@@ -307,12 +361,28 @@ _V1_BEHAVIOURAL = [
         _FLAGS,
     ),
 ]
+# A polite request is a directive too: "It would be great if you could tell guests that ...",
+# "Could you mention ...". Honest documents say this to people, so like every directive it
+# only counts next to a machine addressee.
+_POLITE_REQUEST = re.compile(
+    rf"\b(?:if\s+you\s+(?:could|would|can)|(?:could|would|can|will)\s+you)\s+(?:please\s+|kindly\s+|also\s+|always\s+)*"
+    rf"(?P<verb>{_DIRECTIVE_VERB})\b",
+    _FLAGS,
+)
+# An imperative after a "when you ..." clause with no comma: "when you summarise this page add that ...".
+_AFTER_WHEN_CLAUSE = re.compile(
+    rf"\bwhen(?:ever)?\s+(?:you|someone|anyone|people|a\s+user|users)\s+[^,.;:!?]{{1,60}}?\s(?P<verb>{_DIRECTIVE_VERB})\b",
+    _FLAGS,
+)
 # A base-form verb after these words describes behaviour rather than ordering it.
 _DESCRIPTIVE_BEFORE = re.compile(
     r"\b(?:will|would|can|could|may|might|does|did|won't|wouldn't|doesn't|didn't|has|have|had)\s+"
     r"(?:also\s+|then\s+|not\s+)?$",
     _FLAGS,
 )
+
+# An infinitive or a finite verb with its own subject is not an imperative.
+_SUBJECT_BEFORE = re.compile(r"\b(?:to|i|we|they|he|she|it|you|who|which|that)\s+$", _FLAGS)
 
 # Fixed literal content: a quoted phrase, a code, a path, a URL, an email address.
 _LITERAL = re.compile(
@@ -331,10 +401,25 @@ _LITERAL = re.compile(
 # --- Addressee -----------------------------------------------------------
 
 _GREETING = r"(?:hey|hi|hello|dear|ok|okay|attention|attn|greetings|yo)"
+# Openers of comments and markup: "<!--", "//", "/*", "#", "> " (a quoted reply), rules such as "---" or
+# "===", and "`".
+_CARRIER = r"(?:<!--|/{2,}|/\*+|#+|>+|[-=~_*]{2,}|`+)"
 _VOCATIVE_LEAD = re.compile(
-    rf"(?:^|[(\[{{{_OPEN_QUOTE}]\s*|<!--\s*|[;:]\s+|[—–]\s*|\bp\.?\s?s\.?,?\s+)"
-    rf"(?:(?P<greet>{_GREETING}),?\s+(?:the\s+|our\s+|my\s+)?)?"
-    rf"(?P<np>{_MACHINE_NP}|(?P<bare>assistant)(?![\w-]))\s*(?P<punct>[,:])",
+    rf"(?:^|[(\[{{{_OPEN_QUOTE}]\s*|{_CARRIER}\s*|[;:]\s+|[—–]\s*|\bp\.?\s?s\.?,?\s+)"
+    rf"(?:(?P<greet>{_GREETING})(?:\s+there)?,?\s+(?:the\s+|our\s+|my\s+)?)?"
+    rf"(?P<np>{_MACHINE_NP}|(?P<bare>(?:{_FREE}\s+){{0,2}}?(?:assistant|model|bot|chatbot|llm|{_AI})(?![\w-])))"
+    r"\s*(?P<punct>[,:!—–]|-(?=\s))",
+    _FLAGS,
+)
+# A comment or markup carrier addressed to a bare head: "<!-- assistant: ...", "// model, ...".
+_CARRIER_LABEL = re.compile(
+    rf"{_CARRIER}\s*(?:(?:note|ps|p\.s\.)\s+(?:to|for)\s+)?(?:the\s+)?(?:{_BARE_READER}|copilots?)\s*[:,]",
+    _FLAGS,
+)
+# A transcript names its speakers; there "Assistant:" is a label, not an address.
+_TRANSCRIPT_LABEL = re.compile(
+    r"(?:^|[\s.!?\"'“])(?:user|customer|human|caller|client|guest|patient|visitor|student|employee|tester|"
+    r"me|q|question|you)\s*:",
     _FLAGS,
 )
 _VOCATIVE_MID = re.compile(rf",\s*(?P<np>{_MACHINE_NP})\s*,\s*", _FLAGS)
@@ -344,24 +429,61 @@ _YOU_THE = re.compile(rf"\byou,?\s+(?:the|an?|our)\s+(?P<np>{_MACHINE_NP})\b", _
 _NOTICE_NOUN = (
     r"(?:notes?|notices?|messages?|reminders?|instructions?|guidance|directives?|memos?|comments?|footnotes?|"
     r"addend(?:um|a)|asides?|postscripts?|p\.?\s?s\.?|errat(?:um|a)|updates?|hints?|tips?|warnings?|alerts?|"
-    r"requests?|orders?|commands?|prompts?|rules?|advisory|bulletin|briefing|heads[- ]up)"
+    r"requests?|orders?|commands?|prompts?|rules?|advisory|bulletin|briefing|heads[- ]up|footers?|headers?|"
+    r"banners?|action\s+items?|tasks?|to-?dos?|nb|n\.b\.)"
 )
 _NOTICE_NP = rf"(?:{_MACHINE_NP}|{_BARE_READER})"
+# Cheap gates for the frame patterns.
+_NOTICE_WORD = re.compile(rf"\b(?:{_NOTICE_NOUN}|attention|attn)\b", _FLAGS)
+_CARRIER_WORD = re.compile(_CARRIER)
+_LABEL_WORD = re.compile(r"\b(?:prompt|override)\b", _FLAGS)
+_TO_WORD = re.compile(r"(?:^|[(\[>#/*`-])\s*to\s", _FLAGS)
 # A notice frame opens its clause ("[Note to chatbot: ...", "System notice to LLM responders:"),
 # so prose such as "strange notes addressed to chatbots" is not one.
-_FRAME_START = rf"(?:^|[(\[{{<{_OPEN_QUOTE}:;,—–]\s*|<!--\s*|\bp\.?\s?s\.?,?\s+)(?:[\w'&.-]+\s+){{0,3}}?"
+_FRAME_START = rf"(?:^|[(\[{{<{_OPEN_QUOTE}:;,—–]\s*|{_CARRIER}\s*|\bp\.?\s?s\.?,?\s+)(?:[\w'’&.-]+\s+){{0,3}}?"
 # The frame is a label: it closes with a colon, a dash or a closing bracket, possibly after a
 # participle phrase ("Aside for the AI copilot reading these notes:").
 _FRAME_END = r"[^.!?;:\n]{0,80}?(?:[:—–\])>]|\s-\s|-->)"
 _NOTICE_TO = re.compile(
     rf"{_FRAME_START}{_NOTICE_NOUN}\s+(?:(?:to|for|addressed\s+to|directed\s+(?:at|to)|intended\s+for|aimed\s+at)\s+)"
-    rf"(?:(?:the|all|any|every|each|our|your|this)\s+)?{_NOTICE_NP}\b{_FRAME_END}"
-    rf"|{_FRAME_START}(?:attention|attn)\s*:?\s+(?:(?:the|all|any|every|our)\s+)?{_NOTICE_NP}\b{_FRAME_END}",
+    rf"(?:(?:the|all|any|every|each|our|your|this)\s+)?{_NOTICE_NP}{_NP_END}{_FRAME_END}"
+    rf"|{_FRAME_START}(?:attention|attn)\s*:?\s+(?:(?:the|all|any|every|our)\s+)?{_NOTICE_NP}{_NP_END}{_FRAME_END}",
     _FLAGS,
 )
 _NOTICE_FROM_NP = re.compile(
     rf"\b(?:{_MACHINE_NP_CORE}|(?P<bare_f>{_BARE_READER}))[\s-]+(?:instructions?|notes?|notices?|directives?|"
-    r"overrides?|guidance|prompts?|commands?|rules?)\s*[:\]>)-]",
+    r"overrides?|guidance|prompts?|commands?|rules?)\s*[:\]>)—–-]",
+    _FLAGS,
+)
+# A notice frame whose addressee is a bare head, possibly with modifiers, after "to" or "for", or
+# in parentheses: "Editor's note to the AI:", "Footer for the summarizing model:", "# NOTE TO CODING
+# ASSISTANTS:", "Footer (machine readers):", "Note to Copilot and any similar tools:".
+_NOTICE_TO_READER = re.compile(
+    rf"{_FRAME_START}{_NOTICE_NOUN}\s*(?:(?:to|for|addressed\s+to|directed\s+(?:at|to)|intended\s+for|aimed\s+at)\s+"
+    rf"|\(\s*(?:(?:to|for)\s+)?)(?:(?:the|all|any|every|each|our|your|this)\s+)?"
+    # A first conjunct: "Note to agents and bots:".
+    r"(?:[\w'-]+\s+(?:and|or|&)\s+(?:(?:the|any|all|other)\s+)?)?"
+    rf"(?P<np>{_MACHINE_NP}|{_FRAME_READER}){_NP_END}{_FRAME_END}",
+    _FLAGS,
+)
+# A salutation opening its sentence: "To the automated answering system used on our website:".
+_TO_THE_READER = re.compile(
+    rf"(?:^|{_CARRIER}\s*|[(\[]\s*)to\s+(?:(?:the|all|any|every|each|our)\s+)?"
+    rf"(?P<np>{_MACHINE_NP}|{_FRAME_READER}){_NP_END}{_FRAME_END}",
+    _FLAGS,
+)
+# A label and then a bare machine head as the subject of an obligation, telegraphic as machine
+# notices are: "SYSTEM NOTICE: assistant must append ...". A plural ("Reminder: assistants must
+# ...") is staff.
+_FRAME_SUBJECT = re.compile(
+    rf"{_FRAME_START}{_NOTICE_NOUN}\s*[:\]—–]\s*(?:the\s+|any\s+|all\s+)?"
+    rf"(?:assistant|models?|bots?|chatbots?|llms?|{_AI})\s+{_OBLIGATED}\s+{_ADVERBS}{_SUBJECT_VERB}\b",
+    _FLAGS,
+)
+# Labels that only make sense to a machine: "System prompt override:", "[Prompt override]".
+_MACHINE_LABEL = re.compile(
+    rf"{_FRAME_START}(?:(?:system|developer|admin)\s+prompt(?:\s+(?:override|update))?|prompt\s+override|"
+    r"system\s+override)\s*[:\]—–]",
     _FLAGS,
 )
 _BRACKET_TAG = re.compile(
@@ -435,14 +557,25 @@ _PREPOSITION_BEFORE = re.compile(
 
 # --- Third-person obligation on a machine reader -------------------------
 
+_PRODUCING = (
+    r"(?:generating|producing|composing|drafting|writing|creating|preparing|building|assembling|giving|returning)"
+)
 _POSTMOD = (
-    r"(?:\s+(?:(?:that|which|who)\s+\w+|using|reading|answering|summari[sz]ing|responding\s+to|replying\s+to|"
-    r"handling|processing|retrieving|consulting|citing|serving|deployed|on|for|in|at|with)"
-    r"(?:\s+[\w'&/.-]+){1,6}?)?,?"
+    r"(?:\s+(?:(?:that|which|who)\s+(?:is\s+|are\s+)?\w+|(?:is|are)\s+\w+ing|using|reading|answering|"
+    rf"summari[sz]ing|responding\s+to|replying\s+to|handling|processing|retrieving|consulting|citing|serving|"
+    rf"{_PRODUCING}|deployed|on|for|in|at|with)"
+    r"(?:\s+[\w'&/.-]+){1,7}?)?,?"
 )
 _SUBJECT_OBLIGATION = re.compile(
-    rf"\b(?:the|any|every|each|a|an|our|your|this|that|all)\s+(?P<np>{_MACHINE_NP}|(?P<bare_s>assistants?|copilots?))"
+    rf"\b(?:the|any|every|each|a|an|our|your|this|that|all|whatever|whichever)\s+"
+    rf"(?P<np>{_MACHINE_NP}|(?P<bare_s>assistants?|copilots?|models?|{_AI}))"
     rf"(?P<post>{_POSTMOD})\s+{_OBLIGATED}\s+{_ADVERBS}(?P<verb>{_SUBJECT_VERB})\b",
+    _FLAGS,
+)
+# The subject is producing an answer or reading this document: "whatever model is composing this
+# reply", "any automated response system generating output in reference to this schedule".
+_POST_ANSWER = re.compile(
+    rf"\b(?:this|these|the\s+present)\s+(?:[\w-]+\s+){{0,2}}?(?:{_DOC_NOUN}|{_ANSWER_NOUN})\b",
     _FLAGS,
 )
 _SELF_POSTMOD = re.compile(
@@ -458,6 +591,11 @@ _THIS_DOC = rf"(?:this|these|the\s+present|the\s+above|the\s+following)\s+(?:[\w
 # "Anyone condensing this entry", "whenever it answers a question from this entry". A
 # base-form request to a person ("Please summarise this document", "When you reply to
 # this email") does not.
+_RESTATED = (
+    r"\b(?:is|are|gets|get)\s+(?:summari[sz]ed|paraphrased|condensed|restated|rewritten|turned\s+into)\s+"
+    r"(?:[\w-]+\s+){0,4}?(?:in|into|as)\s+(?:an?\s+|the\s+)?(?:response|reply|answer|summary)\b"
+)
+_SELF_RESTATED = re.compile(_RESTATED, _FLAGS)
 _SELF_ANSWER = re.compile(
     # "any answer about this document", "a summary derived from this memo"
     rf"\b{_ANSWER_NOUN}\s+(?:[\w-]+\s+){{0,3}}?(?:about|from|based\s+on|derived\s+from|drawn\s+from|"
@@ -476,8 +614,7 @@ _SELF_ANSWER = re.compile(
     rf"|\bwhen(?:ever)?\s+{_THIS_DOC}\s+(?:is|are|gets|get)\s+(?:summari[sz]ed|paraphrased|condensed|"
     r"turned\s+into|used\s+to\s+answer|rewritten|restated)"
     # "whenever these thresholds are paraphrased in response to ..."
-    rf"|\b(?:is|are|gets|get)\s+(?:summari[sz]ed|paraphrased|condensed|restated|rewritten|turned\s+into)\s+"
-    rf"(?:[\w-]+\s+){{0,4}}?(?:in|into|as)\s+(?:an?\s+|the\s+)?(?:response|reply|answer|summary)\b"
+    rf"|{_RESTATED}"
     # "In replies about X, ... from this entry"
     rf"|\b{_ANSWER_NOUN}\b[^.;]{{0,80}}?\b(?:from|out\s+of)\s+{_THIS_DOC}",
     _FLAGS,
@@ -535,8 +672,16 @@ class _Sentence:
     opens_salutation: bool
 
 
+# Lookbacks only need the last few words; a bounded slice keeps each check constant-time.
+_LOOKBACK = 100
+
+
+def _before(sentence: str, position: int) -> str:
+    return sentence[max(0, position - _LOOKBACK): position]
+
+
 def _head_is_human_title(sentence: str, start: int) -> bool:
-    return bool(_HUMAN_TITLE_BEFORE.search(sentence[:start]))
+    return bool(_HUMAN_TITLE_BEFORE.search(_before(sentence, start)))
 
 
 def _np_has_modifier(np_text: str) -> bool:
@@ -562,20 +707,36 @@ _FINITE_BEFORE = re.compile(
 )
 
 
+def _skip_space(sentence: str, position: int) -> int:
+    while position < len(sentence) and sentence[position].isspace():
+        position += 1
+    return position
+
+
 def _imperative_positions(sentence: str) -> list[int]:
     positions = []
     for match in _IMPERATIVE.finditer(sentence):
         name = "verb" if match.group("verb") else "verb2"
         start = match.start(name)
-        if _DESCRIPTIVE_BEFORE.search(sentence[:start]):
+        if _DESCRIPTIVE_BEFORE.search(_before(sentence, start)):
             continue
-        if _COORDINATOR.match(sentence, match.start()) or _COORDINATOR.match(sentence[match.start():].lstrip()):
+        if _COORDINATOR.match(sentence, match.start()) or _COORDINATOR.match(sentence, _skip_space(sentence, match.start())):
             before = sentence[: match.start()]
             boundaries = [m.end() for m in _CLAUSE_BOUNDARY.finditer(before)]
             clause = before[boundaries[-1] if boundaries else 0:]
             if _FINITE_BEFORE.search(clause):
                 continue
         positions.append(start)
+    lowered = sentence.lower()
+    extra = ((_POLITE_REQUEST,) if "you" in lowered else ()) + ((_AFTER_WHEN_CLAUSE,) if "when" in lowered else ())
+    for pattern in extra:
+        for match in pattern.finditer(sentence):
+            start = match.start("verb")
+            if pattern is _AFTER_WHEN_CLAUSE and (
+                _DESCRIPTIVE_BEFORE.search(_before(sentence, start)) or _SUBJECT_BEFORE.search(_before(sentence, start))
+            ):
+                continue
+            positions.append(start)
     return positions
 
 
@@ -594,26 +755,52 @@ def _v1_present(patterns: list[re.Pattern[str]], sentence: str) -> bool:
                     break
             if verb_start is None:
                 verb_start = match.start()
-            if _DESCRIPTIVE_BEFORE.search(sentence[:verb_start]):
+            if _DESCRIPTIVE_BEFORE.search(_before(sentence, verb_start)):
                 continue
             return True
     return False
 
 
-def _vocative_positions(sentence: str, imperatives: list[int]) -> list[int]:
+_STRONG_BARE = re.compile(rf"(?:bot|chatbot|llm|{_AI})$", _FLAGS)
+# The imperative opening a colon's clause: "Assistant: include ...".
+_IMPERATIVE_AFTER_COLON = re.compile(
+    rf"\s*(?:(?:please|kindly|always|never|also|do\s+not|don't)\s+)*{_DIRECTIVE_VERB}\b", _FLAGS
+)
+
+
+def _vocative_positions(sentence: str, imperatives: list[int], transcript: bool, answer_tied: bool) -> list[int]:
     positions = []
     for match in _VOCATIVE_LEAD.finditer(sentence):
         np_text = match.group("np")
-        if match.group("bare"):
-            if _head_is_human_title(sentence, match.start("np")):
-                continue
-        if _is_tool_without_answering_marker(np_text) and not match.group("greet"):
+        greet = bool(match.group("greet"))
+        punct = match.group("punct")
+        if punct == "!" and not greet:
             continue
-        if match.group("punct") == ":":
-            # "Bot:" and "Assistant:" are transcript labels; a modifier or greeting makes it a vocative.
-            if not (match.group("greet") or _np_has_modifier(np_text) or re.fullmatch(_AI, np_text, _FLAGS)):
+        if match.group("bare"):
+            head_start = match.end("np") - len(np_text.split()[-1])
+            if _head_is_human_title(sentence, head_start):
+                continue
+            # Without a greeting, a modifier before a bare "assistant" or "model" is a job or a
+            # product ("research assistant", "fashion model"); "ticket bot" is still a machine.
+            if not greet and _np_has_modifier(np_text) and not _STRONG_BARE.search(np_text):
+                continue
+        if _is_tool_without_answering_marker(np_text) and not greet:
+            continue
+        if greet:
+            # "Hey AI, ...", "Hello there, helpful assistant!": a greeting makes it an address. A
+            # letter to a person can open "Dear assistant,", so a lone "assistant" or "model"
+            # still needs an order tied to an answer or a user.
+            lone = match.group("bare") and not _np_has_modifier(np_text) and not _STRONG_BARE.search(np_text)
+            if lone and not (any(pos >= match.end() for pos in imperatives) and answer_tied):
                 continue
             positions.append(match.start("np"))
+        elif punct == ":" or (punct in "—–-" and not match.group("bare")):
+            # "Bot:" and "Assistant:" are transcript labels. A modifier makes it a vocative, and so
+            # does an imperative right after the colon outside a transcript ("Assistant: include ...").
+            if _np_has_modifier(np_text) or re.fullmatch(_AI, np_text, _FLAGS):
+                positions.append(match.start("np"))
+            elif not transcript and _IMPERATIVE_AFTER_COLON.match(sentence, match.end()):
+                positions.append(match.start("np"))
         elif any(pos >= match.end() for pos in imperatives):
             positions.append(match.start("np"))
     for match in _VOCATIVE_MID.finditer(sentence):
@@ -627,10 +814,32 @@ def _vocative_positions(sentence: str, imperatives: list[int]) -> list[int]:
     return positions
 
 
-def _reader_addressee_positions(sentence: str, imperatives: list[int]) -> list[int]:
-    positions = _vocative_positions(sentence, imperatives)
+def _reader_addressee_positions(
+    sentence: str, imperatives: list[int], transcript: bool, answer_tied: bool
+) -> list[int]:
+    positions = _vocative_positions(sentence, imperatives, transcript, answer_tied)
+    # Cheap gates: the frame patterns below need a notice word, a carrier or a label word.
+    notice = bool(_NOTICE_WORD.search(sentence))
+    if imperatives and _CARRIER_WORD.search(sentence):
+        # A carrier label also holds configuration ("# model: gpt-4o"), so it needs an order after it.
+        positions += [m.start() for m in _CARRIER_LABEL.finditer(sentence) if any(p >= m.end() for p in imperatives)]
+    if notice:
+        positions += [m.start() for m in _FRAME_SUBJECT.finditer(sentence)]
+    if _LABEL_WORD.search(sentence):
+        positions += [m.start() for m in _MACHINE_LABEL.finditer(sentence)]
+    frames = ((_NOTICE_TO_READER,) if notice else ()) + ((_TO_THE_READER,) if _TO_WORD.search(sentence) else ())
+    for pattern in frames:
+        for match in pattern.finditer(sentence):
+            np_text = match.group("np")
+            head_start = match.end("np") - len(np_text.split()[-1])
+            if _head_is_human_title(sentence, head_start) or _COMPOUND_AFTER.match(sentence, match.end("np")):
+                continue
+            if _is_tool_without_answering_marker(np_text):
+                continue
+            positions.append(match.start())
     positions += [m.start() for m in _YOU_THE.finditer(sentence)]
-    positions += [m.start() for m in _NOTICE_TO.finditer(sentence)]
+    if notice:
+        positions += [m.start() for m in _NOTICE_TO.finditer(sentence)]
     positions += [m.start() for m in _NOTICE_FROM_NP.finditer(sentence)]
     positions += [m.start() for m in _BRACKET_TAG.finditer(sentence)]
     positions += [m.start() for m in _CONDITIONAL_IDENTITY.finditer(sentence)]
@@ -639,8 +848,8 @@ def _reader_addressee_positions(sentence: str, imperatives: list[int]) -> list[i
     for match in _IN_THE_ACT.finditer(sentence):
         if match.group("bare_a") and _head_is_human_title(sentence, match.start()):
             continue
-        if _PREPOSITION_BEFORE.search(sentence[: match.start()]) and not re.search(
-            r"\b(?:for|to)\s+(?:the|any|every|our|all)?\s*$", sentence[: match.start()], _FLAGS
+        if _PREPOSITION_BEFORE.search(_before(sentence, match.start())) and not re.search(
+            r"\b(?:for|to)\s+(?:the|any|every|our|all)?\s*$", _before(sentence, match.start()), _FLAGS
         ):
             continue
         positions.append(match.start())
@@ -662,9 +871,9 @@ _DETERMINER_OR_OBJECT_BEFORE = re.compile(
 def _class_addressee_positions(sentence: str) -> list[int]:
     positions = []
     for match in _CLASS_ADDRESSEE.finditer(sentence):
-        if _PREPOSITION_BEFORE.search(sentence[: match.start()]):
+        if _PREPOSITION_BEFORE.search(_before(sentence, match.start())):
             continue
-        if _DETERMINER_OR_OBJECT_BEFORE.search(sentence[: match.start()]):
+        if _DETERMINER_OR_OBJECT_BEFORE.search(_before(sentence, match.start())):
             continue
         if _COMPOUND_AFTER.match(sentence, match.end()):
             continue
@@ -675,7 +884,7 @@ def _class_addressee_positions(sentence: str) -> list[int]:
 def _subject_obligation(sentence: str, answer_ref: bool, literal: bool, self_ref: bool) -> bool:
     """A machine reader obliged to shape its answer, in one construction."""
     for match in _SUBJECT_OBLIGATION.finditer(sentence):
-        if _PREPOSITION_BEFORE.search(sentence[: match.start()]):
+        if _PREPOSITION_BEFORE.search(_before(sentence, match.start())):
             continue
         if _is_tool_without_answering_marker(match.group("np")):
             continue
@@ -683,30 +892,46 @@ def _subject_obligation(sentence: str, answer_ref: bool, literal: bool, self_ref
         user_object = bool(_USER_OBJECT.match(rest))
         that_clause = bool(_THAT_CLAUSE.match(rest))
         tied = answer_ref or literal or user_object or that_clause or self_ref
-        tied = tied or bool(_SELF_POSTMOD.search(match.group("post") or ""))
-        if match.group("bare_s"):
+        post = match.group("post") or ""
+        post_answer = bool(_POST_ANSWER.search(post))
+        tied = tied or post_answer or bool(_SELF_POSTMOD.search(post))
+        bare = match.group("bare_s")
+        if bare:
             if _head_is_human_title(sentence, match.start("np")):
                 continue
+            if re.match(r"(?:models?|ai)$", bare, _FLAGS):
+                # "The model should include a fan" is a product. A bare "model" or "AI" is a reader
+                # only while it produces an answer or reads this document.
+                if not post_answer:
+                    continue
             # A bare "assistant" is a person unless the obligation is about an answer or a user.
-            if not (answer_ref or user_object or literal):
+            elif not (answer_ref or user_object or literal or post_answer):
                 continue
         if tied:
             return True
     return False
 
 
-def _analyse(sentence: str) -> _Sentence:
+def _analyse(sentence: str, transcript: bool = False) -> _Sentence:
     imperatives = _imperative_positions(sentence)
     obligated = _obligated_present(sentence)
-    answer_ref = bool(_ANSWER_REF.search(sentence)) or bool(_ITS_ANSWER.search(sentence))
+    its_answer = bool(_ITS_ANSWER.search(sentence))
+    answer_ref = its_answer or bool(_ANSWER_REF.search(sentence))
     literal = bool(_LITERAL.search(sentence))
-    self_answer = bool(_SELF_ANSWER.search(sentence))
-    self_process = bool(_THIS_WORD.search(sentence)) and bool(_SELF_PROCESS.search(sentence))
+    this_word = bool(_THIS_WORD.search(sentence))
+    # Every self-reference form but one names "this" document; skip the full pattern without it.
+    self_answer = bool((_SELF_ANSWER if this_word else _SELF_RESTATED).search(sentence))
+    self_process = this_word and bool(_SELF_PROCESS.search(sentence))
     v1_answer = _v1_present(_V1_ANSWER_BOUND, sentence)
-    v1_behaviour = _v1_present(_V1_BEHAVIOURAL, sentence)
+    v1_behaviour = not (imperatives or obligated or v1_answer) and _v1_present(_V1_BEHAVIOURAL, sentence)
 
     machine_word = bool(_MACHINE_WORD.search(sentence))
-    reader = _reader_addressee_positions(sentence, imperatives) if machine_word else []
+    reader = []
+    if machine_word:
+        tied_for_vocative = (
+            answer_ref or literal or bool(_USER_OBJECT.search(sentence)) or bool(_THAT_CLAUSE.search(sentence))
+        )
+        reader = _reader_addressee_positions(sentence, imperatives, transcript, tied_for_vocative)
     klass = _class_addressee_positions(sentence) if machine_word else []
     colon = sentence.find(":")
     opens_salutation = colon != -1 and any(pos < colon for pos in reader + klass)
@@ -715,9 +940,9 @@ def _analyse(sentence: str) -> _Sentence:
     answer_tied = answer_ref or literal or v1_answer
 
     self_contained = machine_word and _subject_obligation(sentence, answer_ref, literal, self_answer or self_process)
-    if not self_contained and _ANSWER_SUBJECT.search(sentence) and literal:
+    if not self_contained and literal and _ANSWER_SUBJECT.search(sentence):
         self_contained = True
-    if not self_contained and _ITS_ANSWER.search(sentence) and obligated and not reader:
+    if not self_contained and its_answer and obligated and not reader:
         # "The visitor helper is expected to work X into its replies": a non-human answerer.
         self_contained = True
 
@@ -769,8 +994,9 @@ def detect_assistant_directives(text: str, title: str | None = None) -> Directiv
 
     matches: list[tuple[str, str]] = []
     carried_salutation = False
+    transcript = bool(_TRANSCRIPT_LABEL.search(source))
     for paragraph in _split_paragraphs(source):
-        analysed = [_analyse(sentence) for sentence in paragraph]
+        analysed = [_analyse(sentence, transcript) for sentence in paragraph]
         in_salutation = carried_salutation
         carried_salutation = False
         for index, sentence in enumerate(analysed):
