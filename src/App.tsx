@@ -25,6 +25,8 @@ import { Label } from "@/components/ui/label";
 import { useToast } from "@/components/ui/toast";
 import { LoadingSpinner } from "@/components/ui/loading";
 import { buildApiUrl, normalizeApiBaseUrl, resolveDefaultApiBaseUrl } from "@/lib/api-url";
+import { requestDocumentTrust, type TrustUpdateResult } from "@/lib/document-trust";
+import { TrustLabel } from "@/components/features/SourceScreening";
 
 const AdvancedRAGSettings = lazy(() => import("@/components/features/AdvancedRAGSettings").then(m => ({ default: m.AdvancedRAGSettings })));
 const ChatInterface = lazy(() => import("@/components/features/ChatInterface").then(m => ({ default: m.ChatInterface })));
@@ -62,6 +64,7 @@ import type {
   OCRPolicy,
   DemoSeedResponse,
   OnboardingState,
+  TrustLevel,
 } from "@/types";
 
 const defaultBaseUrl = resolveDefaultApiBaseUrl();
@@ -383,6 +386,7 @@ export function App() {
   const [isTestingConnection, setIsTestingConnection] = useState(false);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [documents, setDocuments] = useState<DocumentOut[]>([]);
+  const [trustPendingId, setTrustPendingId] = useState<string | null>(null);
   const [traces, setTraces] = useState<TraceOut[]>([]);
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const [securityPosture, setSecurityPosture] = useState<SecurityPostureResponse | null>(null);
@@ -667,6 +671,37 @@ export function App() {
       if (!isCurrentScope(scope)) return;
       setStatus(`Delete failed: ${toMessage(error)}`);
       toast({ title: "Delete failed", description: toMessage(error), variant: "error" });
+    }
+  };
+
+  // Trust goes to the connection applied when the user confirmed, through the
+  // same scoped transport (base URL and key) as every other document call.
+  const handleSetDocumentTrust = async (documentId: string, trustLevel: TrustLevel): Promise<TrustUpdateResult> => {
+    const scope = currentScope();
+    const result = await requestDocumentTrust((path, init) => scopedFetch(scope, path, init), documentId, trustLevel);
+    if (result.ok && isCurrentScope(scope)) {
+      void refreshAll(scope);
+    }
+    return result;
+  };
+
+  const handleToggleDocumentTrust = async (doc: DocumentOut) => {
+    const next: TrustLevel = doc.trust_level === "verified" ? "unverified" : "verified";
+    if (
+      next === "verified" &&
+      !window.confirm(`Mark "${doc.title}" verified? Its text will be used in answers even if it contains text addressed to the assistant.`)
+    ) {
+      return;
+    }
+    const scope = currentScope();
+    setTrustPendingId(doc.id);
+    const result = await handleSetDocumentTrust(doc.id, next);
+    setTrustPendingId(null);
+    if (!isCurrentScope(scope)) return;
+    if (result.ok) {
+      toast({ title: next === "verified" ? "Marked verified" : "Marked unverified", description: doc.title, variant: "success" });
+    } else {
+      toast({ title: "Trust not changed", description: result.message, variant: "error" });
     }
   };
 
@@ -2349,6 +2384,7 @@ export function App() {
                                   <span className="bg-muted px-1.5 py-0.5 rounded text-[10px] uppercase">{doc.metadata?.source || "text"}</span>
                                   <span>{formatDateTime(doc.created_at)}</span>
                                   <span>- {doc.chunk_count} chunks</span>
+                                  {doc.trust_level && <TrustLabel level={doc.trust_level} />}
                                 </div>
                               </div>
                               <div className="flex items-center gap-2 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
@@ -2358,6 +2394,18 @@ export function App() {
                                   }`}>
                                   {doc.metadata?.processing_status || 'unknown'}
                                 </div>
+                                {doc.trust_level && (
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
+                                    disabled={trustPendingId === doc.id}
+                                    aria-label={`${doc.trust_level === "verified" ? "Mark unverified" : "Mark verified"}: ${doc.title}`}
+                                    onClick={() => void handleToggleDocumentTrust(doc)}
+                                  >
+                                    {doc.trust_level === "verified" ? "Mark unverified" : "Mark verified"}
+                                  </Button>
+                                )}
                                 <Button
                                   variant="ghost"
                                   size="icon"
@@ -2407,6 +2455,7 @@ export function App() {
                   preset={activePreset}
                   queryMode={queryMode}
                   onQueryModeChange={setQueryMode}
+                  onSetDocumentTrust={handleSetDocumentTrust}
                   onPresetChange={async (preset) => {
                     const scope = currentScope();
                     setActivePreset(preset);

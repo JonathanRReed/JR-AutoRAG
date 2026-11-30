@@ -94,6 +94,9 @@ type Server = {
   deleteStatus?: number;
   // Body for GET /providers/local (default []).
   localProviders?: unknown[];
+  // PUT /documents/:id/trust. Status defaults to 200; bodies are recorded.
+  trustStatus?: number;
+  trustUpdates?: Array<{ id: string; body: unknown }>;
   // File names this server accepted on POST /documents/upload, in order.
   uploads?: string[];
   // Per-file-name hold on POST /documents/upload. Ignores abort like a server mid-write.
@@ -254,6 +257,20 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       server.docs = server.docs.filter(doc => (doc as { id: string }).id !== id);
     }
     return json(200, { status: "deleted" });
+  }
+  if (method === "PUT" && /^\/documents\/[^/]+\/trust$/.test(url.pathname)) {
+    const denied = authFailure();
+    if (denied) return denied;
+    const id = decodeURIComponent(url.pathname.split("/")[2]!);
+    const body = JSON.parse(String(init?.body ?? "{}")) as { trust_level?: string };
+    server.trustUpdates = [...(server.trustUpdates ?? []), { id, body }];
+    if (server.trustStatus && server.trustStatus >= 400) {
+      return json(server.trustStatus, { detail: "synthetic trust failure" });
+    }
+    server.docs = server.docs.map(doc =>
+      (doc as { id: string }).id === id ? { ...(doc as object), trust_level: body.trust_level } : doc,
+    );
+    return json(200, { document_id: id, title: id, trust_level: body.trust_level });
   }
   if (method === "POST" && url.pathname === "/documents/upload") {
     const file = (init?.body as FormData).get("file") as File;
@@ -1795,9 +1812,9 @@ describe("Operation identity across a connection switch", () => {
     expect(since(before.requests).filter(entry => entry.path !== "/healthz" && entry.path !== "/security/posture")).toEqual([]);
   };
 
-  const setup = async () => {
+  const setup = async (docs: unknown[] = docsA()) => {
     storeSessionKey(GOOD_KEY);
-    serverA.docs = docsA();
+    serverA.docs = docs;
     serverB.docs = docsB();
     await mount();
     await openTab("Documents");
@@ -2023,6 +2040,53 @@ describe("Operation identity across a connection switch", () => {
     const work = since(mark).filter(entry => entry.path.startsWith("/documents"));
     expect(work.map(entry => entry.path)).toEqual(["/documents/doc-a", "/documents"]);
     expect(work.every(entry => entry.origin === ORIGIN_A && entry.key === GOOD_KEY)).toBe(true);
+  });
+
+  test("marking a listed document verified confirms, sends PUT through the applied connection, and refreshes", async () => {
+    await setup(docsA().map(doc => ({ ...doc, trust_level: "unverified" })));
+    expect(documentsPanel().querySelector('[data-trust="unverified"]')?.textContent).toBe("Unverified");
+    const confirms: string[] = [];
+    window.confirm = (message?: string) => {
+      confirms.push(String(message));
+      return true;
+    };
+    const mark = log.length;
+    await clickDocumentsButton("Mark verified");
+    await settle();
+
+    expect(confirms.length).toBe(1);
+    expect(serverA.trustUpdates).toEqual([{ id: "doc-a", body: { trust_level: "verified" } }]);
+    const work = since(mark).filter(entry => entry.path.startsWith("/documents"));
+    expect(work.map(entry => entry.path)).toEqual(["/documents/doc-a/trust", "/documents"]);
+    expect(work.every(entry => entry.origin === ORIGIN_A && entry.key === GOOD_KEY)).toBe(true);
+    expect(toasts()).toContain("Marked verified: Doc A");
+    expect(documentsPanel().querySelector('[data-trust="verified"]')).not.toBeNull();
+
+    // Unverifying is the safe direction and needs no confirmation.
+    await clickDocumentsButton("Mark unverified");
+    await settle();
+    expect(confirms.length).toBe(1);
+    expect(serverA.trustUpdates?.[1]).toEqual({ id: "doc-a", body: { trust_level: "unverified" } });
+  });
+
+  test("declining the confirmation sends nothing, and 403 from the trust endpoint is explained", async () => {
+    await setup(docsA().map(doc => ({ ...doc, trust_level: "unverified" })));
+    window.confirm = () => false;
+    await clickDocumentsButton("Mark verified");
+    expect(serverA.trustUpdates).toBeUndefined();
+
+    window.confirm = () => true;
+    serverA.trustStatus = 403;
+    await clickDocumentsButton("Mark verified");
+    expect(serverA.trustUpdates?.length).toBe(1);
+    expect(toasts()).toContain("Trust not changed: Changing trust needs an API key with admin scope.");
+    expect(documentsPanel().querySelector('[data-trust="verified"]')).toBeNull();
+  });
+
+  test("documents from an API without trust levels show no trust label or action", async () => {
+    await setup();
+    expect(documentsPanel().querySelector("[data-trust]")).toBeNull();
+    expect([...documentsPanel().querySelectorAll("button")].some(node => node.textContent?.trim().startsWith("Mark "))).toBe(false);
   });
 
   test("a same-connection ingest still waits for the document and announces it", async () => {

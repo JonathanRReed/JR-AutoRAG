@@ -48,7 +48,8 @@ import remarkGfm from "remark-gfm";
 import { PresetSelector } from "./PresetSelector";
 import { ConfidenceIndicator } from "./ConfidenceIndicator";
 import { QueryModeToggle } from "./QueryModeToggle";
-import type { DocumentOut, PipelineStep, ProviderConfig, QueryResponse, ChatSession, PresetLevel, QueryMode } from "@/types";
+import { FlaggedSourcesNote, RedactionNote, TrustLabel, WithheldSourcesNotice, type SetDocumentTrust } from "./SourceScreening";
+import type { DocumentOut, PipelineStep, ProviderConfig, QueryResponse, ChatSession, PresetLevel, QueryMode, TrustLevel } from "@/types";
 
 interface ProgressData {
     stage: string;
@@ -87,6 +88,8 @@ interface ChatInterfaceProps {
     // 3.0: Query mode toggle
     queryMode?: QueryMode;
     onQueryModeChange?: (mode: QueryMode) => void;
+    // Sets a document's trust level through the app's scoped API transport.
+    onSetDocumentTrust?: SetDocumentTrust;
 }
 
 const MessageContent = ({ content, onCitationClick }: { content: string; onCitationClick?: (id: string) => void }) => {
@@ -811,6 +814,7 @@ type CitationSource = {
     snippet_preview?: string;
     citation_number?: number;
     score?: number;
+    trust_level?: TrustLevel;
 };
 
 function SkeletonBlock({ className }: { className?: string }) {
@@ -865,7 +869,7 @@ function SourcesList({ sources, highlightedSourceId, onSourceClick }: { sources:
                         }}
                         role="button"
                         tabIndex={0}
-                        aria-label={`Source ${source.citation_number ?? idx + 1}: ${source.title}`}
+                        aria-label={`Source ${source.citation_number ?? idx + 1}: ${source.title}${source.trust_level ? `, ${source.trust_level}` : ""}`}
                         className={`group flex min-w-0 gap-3 rounded-md border p-3 transition-all duration-500 cursor-pointer ${highlightedSourceId === String(source.citation_number ?? idx + 1)
                             ? "bg-primary/10 border-primary ring-1 ring-primary"
                             : "bg-card border-border/60 hover:bg-muted/20 focus-within:bg-muted/20"
@@ -886,6 +890,7 @@ function SourcesList({ sources, highlightedSourceId, onSourceClick }: { sources:
                             <p className="mt-1 text-sm text-muted-foreground line-clamp-2">
                                 {source.snippet_preview ?? "No snippet available."}
                             </p>
+                            {source.trust_level && <TrustLabel level={source.trust_level} className="mt-1.5" />}
                         </div>
                     </div>
                 ))}
@@ -1035,6 +1040,7 @@ export function ChatInterface({
     onPresetChange,
     queryMode = "grounded",
     onQueryModeChange,
+    onSetDocumentTrust,
 }: ChatInterfaceProps) {
     const [highlightedSourceId, setHighlightedSourceId] = useState<string | null>(null);
     const [selectedDoc, setSelectedDoc] = useState<DocumentOut | null>(null);
@@ -1162,8 +1168,12 @@ export function ChatInterface({
                 snippet_preview: chunk.snippet,
                 citation_number: idx + 1,
                 score: chunk.score,
+                trust_level: chunk.trust_level,
             })))
         : [];
+    const withheldSources = queryResult?.withheld_sources ?? [];
+    const flaggedSources = queryResult?.flagged_sources ?? [];
+    const piiRedacted = queryResult?.metrics?.pii_redacted === true;
     const hasSources = sourcesForDisplay.length > 0;
     const showPipelineSkeleton = isQuerying && !hasPipeline;
     const showAnswerSkeleton = isQuerying && !hasAnswer;
@@ -1525,6 +1535,14 @@ export function ChatInterface({
                                 </div>
                             )}
 
+                            {!isQuerying && queryResult && (piiRedacted || withheldSources.length > 0 || flaggedSources.length > 0) && (
+                                <div className="space-y-3">
+                                    {piiRedacted && <RedactionNote />}
+                                    <WithheldSourcesNotice sources={withheldSources} onSetTrust={onSetDocumentTrust} />
+                                    <FlaggedSourcesNote sources={flaggedSources} />
+                                </div>
+                            )}
+
                             {!isQuerying && queryResult && !hasSources && (
                                 <Alert variant="warning">
                                     <AlertTriangle data-icon="inline-start" />
@@ -1766,6 +1784,9 @@ export function ChatInterface({
                                     factors={queryResult.confidence.factors}
                                     hallucinationPass={queryResult.confidence.hallucination_pass}
                                     evidenceContractPass={queryResult.confidence.evidence_contract_pass}
+                                    cappedBy={queryResult.confidence.capped_by}
+                                    uncapped={queryResult.confidence.uncapped}
+                                    reason={queryResult.confidence.reason}
                                 />
                             </div>
                         )}
