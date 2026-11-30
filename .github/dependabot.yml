@@ -34,3 +34,9 @@ updates:
       js-deps:
         patterns:
           - "*"
+    # The Bun runtime is pinned in four places that must match: packageManager
+    # and devDependencies in package.json, BUN_VERSION in ci.yml, and the image
+    # digest in Dockerfile.web. src/lib/runtime-pins.test.ts fails when they
+    # differ, and Dependabot can only move one of them, so the runtime moves by hand.
+    ignore:
+      - dependency-name: "bun"
