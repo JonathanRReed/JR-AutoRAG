@@ -10,6 +10,7 @@ from app.core.answer_confidence import (
     build_confidence_block,
     cap_confidence,
     recap_cached_confidence,
+    recap_cached_result,
 )
 from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
@@ -102,6 +103,28 @@ def test_cached_block_from_before_caps_is_recapped():
     assert block["capped_by"] == ["evidence_contract"]
     already = build_confidence_block(reflection_confidence=0.9, factors={})
     assert recap_cached_confidence(already) is already
+
+
+def test_cached_result_metrics_follow_the_recapped_score():
+    cached = {
+        "answer": "old answer",
+        "confidence": {
+            "overall": 1.0,
+            "factors": {},
+            "hallucination_pass": True,
+            "evidence_contract_pass": False,
+        },
+        "metrics": {"answer_confidence": 1.0, "chunks": 3},
+    }
+    result = recap_cached_result(cached)
+    assert result["confidence"]["overall"] == EVIDENCE_CONTRACT_FAIL_CAP
+    assert result["metrics"]["answer_confidence"] == EVIDENCE_CONTRACT_FAIL_CAP
+    assert result["metrics"]["chunks"] == 3
+
+
+def test_cached_result_without_confidence_is_untouched():
+    cached = {"answer": "direct answer", "metrics": {"answer_confidence": 0.9}}
+    assert recap_cached_result(cached) == {"answer": "direct answer", "metrics": {"answer_confidence": 0.9}}
 
 
 class FakeProvider:

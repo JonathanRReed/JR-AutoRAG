@@ -25,7 +25,7 @@ from typing import Any, cast
 from ..schemas.config import AppConfig
 from .abstention import AbstentionResult, get_abstention_rules
 from .adaptive_gate import AdaptiveGate, GateDecision
-from .answer_confidence import build_confidence_block, recap_cached_confidence
+from .answer_confidence import build_confidence_block, recap_cached_result
 from .artifact_builder import ArtifactStatus, get_artifact_builder
 from .budget_planner import BudgetClass, BudgetPlanner
 from .cache import RetrievalMode, get_cache_manager
@@ -938,8 +938,7 @@ class Orchestrator:
             cached_result["from_cache"] = True
             # Entries written before confidence caps existed still carry the raw
             # reflection score; cap them on the way out.
-            if "confidence" in cached_result:
-                cached_result["confidence"] = recap_cached_confidence(cached_result["confidence"])
+            recap_cached_result(cached_result)
             return cached_result
 
         cache_step_details["cache_hit"] = False

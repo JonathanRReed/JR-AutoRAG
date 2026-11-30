@@ -112,3 +112,20 @@ def recap_cached_confidence(block: Any) -> Any:
         evidence_contract_pass=block.get("evidence_contract_pass"),
         extra=extra,
     )
+
+
+def recap_cached_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Apply caps to a cached query result in place and return it.
+
+    The response carries the score twice, as ``confidence.overall`` and as
+    ``metrics.answer_confidence``. Both are updated, so a consumer reading
+    either one sees the capped value.
+    """
+    if "confidence" not in result:
+        return result
+    recapped = recap_cached_confidence(result["confidence"])
+    result["confidence"] = recapped
+    metrics = result.get("metrics")
+    if isinstance(recapped, dict) and isinstance(metrics, dict) and "answer_confidence" in metrics:
+        metrics["answer_confidence"] = recapped.get("overall", metrics["answer_confidence"])
+    return result
