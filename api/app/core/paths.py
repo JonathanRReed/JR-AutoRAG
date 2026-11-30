@@ -1,0 +1,153 @@
+"""Single resolver for the local data directory.
+
+Every store that persists local state asks this module where to write, at the
+time it needs the path. The order is:
+
+1. the directory the live ``ServiceContainer`` chose (its ``base_path``, or the
+   demo-mode temporary directory),
+2. ``JR_DATA_DIR``,
+3. ``<cwd>/data``.
+
+Nothing is resolved at import time, so tests and demo mode can change it.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import weakref
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+# Files that cannot be rebuilt from documents. Older releases wrote these to
+# ./data even when JR_DATA_DIR was set, so they are copied across once.
+LEGACY_PRESERVED_FILES = (
+    "secrets.vault",
+    ".vault_key",
+    "document_acls.json",
+    "config_snapshots.json",
+)
+
+_BOUND_ATTR = "_jr_bound_data_dir"
+
+_active_dir: Path | None = None
+_active_owner: weakref.ReferenceType[Any] | None = None
+
+
+def configured_data_dir() -> Path:
+    """``JR_DATA_DIR`` if set, else ``./data``. Ignores the running container."""
+    env = os.environ.get("JR_DATA_DIR")
+    if env:
+        return Path(env).expanduser().absolute()
+    return legacy_data_dir()
+
+
+def legacy_data_dir() -> Path:
+    """The ``./data`` directory under the current working directory."""
+    return Path.cwd() / "data"
+
+
+def set_active_data_dir(path: Path | str | None, owner: object | None = None) -> None:
+    """Record the directory chosen by a running ``ServiceContainer``.
+
+    When ``owner`` is given, the directory stays active only while that object
+    is alive. Passing ``None`` clears it.
+    """
+    global _active_dir, _active_owner
+    _active_dir = Path(path).absolute() if path is not None else None
+    _active_owner = weakref.ref(owner) if owner is not None else None
+
+
+def get_active_data_dir() -> Path | None:
+    """The directory set by the running container, if it is still alive."""
+    if _active_dir is None:
+        return None
+    if _active_owner is not None and _active_owner() is None:
+        return None
+    return _active_dir
+
+
+def get_data_dir() -> Path:
+    """Resolve the data directory now."""
+    return get_active_data_dir() or configured_data_dir()
+
+
+def data_path(*parts: str) -> Path:
+    """A path inside the resolved data directory."""
+    return get_data_dir().joinpath(*parts)
+
+
+def _same_dir(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return a.absolute() == b.absolute()
+
+
+def migrate_legacy_file(name: str) -> Path:
+    """Return ``data_path(name)``, copying it once from ``./data`` if needed.
+
+    The copy only happens when ``JR_DATA_DIR`` decides the data directory (not an
+    explicit ``base_path`` or a demo directory), the file is missing there, and
+    the legacy ``./data`` has it. The legacy file is left in place.
+    """
+    target_dir = get_data_dir()
+    target = target_dir / name
+    if target.exists() or not os.environ.get("JR_DATA_DIR"):
+        return target
+    if not _same_dir(target_dir, configured_data_dir()):
+        return target
+    legacy_dir = legacy_data_dir()
+    source = legacy_dir / name
+    if _same_dir(legacy_dir, target_dir) or not source.is_file():
+        return target
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    except OSError as exc:
+        logger.warning("Could not copy %s from %s to %s: %s", name, legacy_dir, target_dir, exc)
+        return target
+    logger.warning("Copied %s from legacy %s to JR_DATA_DIR %s", name, legacy_dir, target_dir)
+    return target
+
+
+def migrate_legacy_files() -> None:
+    """Copy every non-rebuildable legacy file that is missing in the data dir."""
+    for name in LEGACY_PRESERVED_FILES:
+        migrate_legacy_file(name)
+
+
+def bind_to_data_dir(instance: Any, data_dir: Path | None = None) -> Any:
+    """Mark a singleton as built for ``data_dir`` (default: the current one)."""
+    setattr(instance, _BOUND_ATTR, data_dir or get_data_dir())
+    return instance
+
+
+def is_stale(instance: Any) -> bool:
+    """True when ``instance`` is missing or was built for another data dir.
+
+    Instances that were not built through ``bind_to_data_dir`` (for example a
+    test double assigned directly to a module global) are never stale.
+    """
+    if instance is None:
+        return True
+    bound = getattr(instance, "__dict__", {}).get(_BOUND_ATTR)
+    return bound is not None and bound != get_data_dir()
+
+
+__all__ = [
+    "LEGACY_PRESERVED_FILES",
+    "bind_to_data_dir",
+    "configured_data_dir",
+    "data_path",
+    "get_active_data_dir",
+    "get_data_dir",
+    "is_stale",
+    "legacy_data_dir",
+    "migrate_legacy_file",
+    "migrate_legacy_files",
+    "set_active_data_dir",
+]

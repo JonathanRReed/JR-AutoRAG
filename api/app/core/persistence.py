@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .paths import bind_to_data_dir, data_path, is_stale
 from .persistence_validation import (
     INVALID_DATA_ERRORS,
     decode_json,
@@ -82,7 +83,7 @@ class DiskEmbeddingCache(DiskCacheBase):
 
     def __init__(self, config: CacheConfig | None = None) -> None:
         if config is None:
-            config = CacheConfig(db_path=Path("data/embedding_cache.db"))
+            config = CacheConfig(db_path=data_path("embedding_cache.db"))
 
         self._config = config
         super().__init__(config.db_path)
@@ -340,7 +341,7 @@ class DiskQueryCache(DiskCacheBase):
 
     def __init__(self, config: QueryCacheConfig | None = None) -> None:
         if config is None:
-            config = QueryCacheConfig(db_path=Path("data/query_cache.db"))
+            config = QueryCacheConfig(db_path=data_path("query_cache.db"))
 
         self._config = config
         super().__init__(config.db_path)
@@ -620,16 +621,20 @@ _disk_query_cache: DiskQueryCache | None = None
 def get_disk_embedding_cache() -> DiskEmbeddingCache:
     """Get or create global disk embedding cache."""
     global _disk_embedding_cache
-    if _disk_embedding_cache is None:
-        _disk_embedding_cache = DiskEmbeddingCache()
+    if is_stale(_disk_embedding_cache):
+        if _disk_embedding_cache is not None:
+            _disk_embedding_cache.close()
+        _disk_embedding_cache = bind_to_data_dir(DiskEmbeddingCache())
     return _disk_embedding_cache
 
 
 def get_disk_query_cache() -> DiskQueryCache:
     """Get or create global disk query cache."""
     global _disk_query_cache
-    if _disk_query_cache is None:
-        _disk_query_cache = DiskQueryCache()
+    if is_stale(_disk_query_cache):
+        if _disk_query_cache is not None:
+            _disk_query_cache.close()
+        _disk_query_cache = bind_to_data_dir(DiskQueryCache())
     return _disk_query_cache
 
 
@@ -666,8 +671,8 @@ class IndexMetadata:
 class IndexPersistence:
     """Persist and load FAISS/BM25 indexes to disk."""
 
-    def __init__(self, base_path: Path | str = "data/indexes") -> None:
-        self._base_path = Path(base_path)
+    def __init__(self, base_path: Path | str | None = None) -> None:
+        self._base_path = Path(base_path) if base_path is not None else data_path("indexes")
         self._base_path.mkdir(parents=True, exist_ok=True)
 
     def _metadata_path(self, index_name: str) -> Path:

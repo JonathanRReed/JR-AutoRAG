@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
 
+from .paths import data_path
+
 
 @dataclass
 class Document:
@@ -24,7 +26,7 @@ class DocumentStore:
     """SQLite-backed document registry with title index."""
 
     def __init__(self, path: Path | None = None, legacy_json_path: Path | None = None) -> None:
-        self._path = Path(path or Path.cwd() / "data" / "documents.db")
+        self._path = Path(path or data_path("documents.db"))
         self._legacy_json_path = Path(legacy_json_path) if legacy_json_path else None
         self._lock = RLock()
         self._path.parent.mkdir(parents=True, exist_ok=True)

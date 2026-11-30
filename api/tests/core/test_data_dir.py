@@ -1,0 +1,226 @@
+"""Every store must write under the resolved data directory (issue #169)."""
+
+from __future__ import annotations
+
+import gc
+import logging
+from datetime import UTC, datetime
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from app import state
+from app.core import (
+    artifact_builder,
+    audit,
+    config_snapshot,
+    decision_logger,
+    document_acl,
+    hybrid_retrieval,
+    paths,
+    persistence,
+    preset_metrics,
+    secrets_vault,
+)
+from app.core.audit import AuditAction, AuditEntry, get_audit_log
+from app.core.document_acl import DocumentACL, get_acl_enforcer, get_acl_store
+from app.core.persistence import get_disk_query_cache
+from app.services import ServiceContainer
+
+PROBE = "A sentence that should only exist under the chosen data directory."
+
+_SINGLETONS = [
+    (persistence, "_disk_query_cache"),
+    (persistence, "_disk_embedding_cache"),
+    (audit, "_audit_instance"),
+    (document_acl, "_acl_store"),
+    (document_acl, "_acl_enforcer"),
+    (secrets_vault, "_vault_instance"),
+    (config_snapshot, "_snapshot_store"),
+    (artifact_builder, "_builder"),
+    (decision_logger, "_decision_logger"),
+    (preset_metrics, "_tracker"),
+    (paths, "_active_dir"),
+    (paths, "_active_owner"),
+    (state, "_orchestrator"),
+]
+
+
+@pytest.fixture()
+def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Fresh singletons, no model loading, no OS keychain; restores everything."""
+    saved = [(module, name, getattr(module, name)) for module, name in _SINGLETONS]
+    for module, name, _ in saved:
+        setattr(module, name, None)
+    monkeypatch.setattr(hybrid_retrieval, "_get_sentence_transformer", lambda: None)
+    monkeypatch.setattr(hybrid_retrieval, "_get_cross_encoder", lambda: None)
+    monkeypatch.setattr(secrets_vault, "KEYRING_AVAILABLE", False)
+    monkeypatch.delenv("JR_DATA_DIR", raising=False)
+    monkeypatch.delenv("JR_DEMO_MODE", raising=False)
+    monkeypatch.delenv(secrets_vault.VAULT_KEY_ENV, raising=False)
+    start = tmp_path / "start"
+    start.mkdir()
+    monkeypatch.chdir(start)
+    yield tmp_path
+    cache = persistence._disk_query_cache
+    if cache is not None and cache is not saved[0][2]:
+        cache.close()
+    for module, name, value in saved:
+        setattr(module, name, value)
+
+
+class FakeEmbedder:
+    """Deterministic offline embedder so the dense index is saved to disk."""
+
+    def encode(self, texts, **kwargs):
+        return np.ones((len(texts), 8), dtype=np.float32)
+
+
+def _exercise_stores(container: ServiceContainer) -> str:
+    container.retrieval_engine._embedder = FakeEmbedder()
+    result = container.ingest.ingest_text(title="probe", text=PROBE, sync=True)
+    get_audit_log().log(
+        AuditEntry(timestamp=datetime.now(UTC), action=AuditAction.SYSTEM, details={"event": "probe"})
+    )
+    get_disk_query_cache().set("probe question", {"answer": "probe"})
+    get_acl_store().set(DocumentACL.create_private(result.document_id, owner="probe-owner"))
+    return result.document_id
+
+
+def _assert_everything_under(data_dir: Path) -> None:
+    chunk_files = list((data_dir / "indexes").glob("*_chunks.json"))
+    assert chunk_files, f"no index files in {data_dir / 'indexes'}"
+    assert any(PROBE in f.read_text() for f in chunk_files)
+    assert (data_dir / "documents.db").is_file()
+    assert (data_dir / "query_cache.db").is_file()
+    assert list((data_dir / "audit").glob("audit_*.jsonl"))
+    assert "probe-owner" in (data_dir / "document_acls.json").read_text()
+    assert (data_dir / ".vault_key").is_file()
+    assert (data_dir / "artifacts").is_dir()
+    assert (data_dir / "rag_training_logs").is_dir()
+
+
+def test_jr_data_dir_holds_every_store(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state_dir = isolated / "state"
+    start = isolated / "start"
+    monkeypatch.setenv("JR_DATA_DIR", str(state_dir))
+
+    container = ServiceContainer()
+    _exercise_stores(container)
+
+    assert not (start / "data").exists(), sorted(p.name for p in (start / "data").rglob("*"))
+    _assert_everything_under(state_dir)
+
+
+def test_demo_mode_writes_only_to_its_temporary_directory(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = isolated / "start"
+    monkeypatch.setenv("JR_DEMO_MODE", "1")
+
+    container = ServiceContainer()
+    assert container._demo_tmpdir is not None
+    demo_dir = Path(container._demo_tmpdir.name)
+    try:
+        _exercise_stores(container)
+
+        assert not (start / "data").exists(), sorted(p.name for p in (start / "data").rglob("*"))
+        _assert_everything_under(demo_dir)
+    finally:
+        persistence._disk_query_cache.close()
+        container._demo_tmpdir.cleanup()
+
+
+def test_new_container_moves_singletons_to_its_directory(isolated: Path) -> None:
+    first_dir = isolated / "first"
+    second_dir = isolated / "second"
+
+    first = ServiceContainer(base_path=first_dir)
+    assert first.data_dir == first_dir
+    first_audit = get_audit_log()
+    first_cache = get_disk_query_cache()
+    first_store = get_acl_store()
+    assert first_audit._log_dir == first_dir / "audit"
+
+    second = ServiceContainer(base_path=second_dir)
+    _exercise_stores(second)
+
+    assert get_audit_log() is not first_audit
+    assert get_disk_query_cache() is not first_cache
+    assert get_acl_store() is not first_store
+    assert get_acl_enforcer().store is get_acl_store()
+    _assert_everything_under(second_dir)
+    assert not (first_dir / "document_acls.json").exists()
+    assert not list((first_dir / "audit").glob("audit_*.jsonl"))
+
+
+def test_singleton_built_before_container_follows_it(isolated: Path) -> None:
+    early = get_audit_log()
+    assert early._log_dir == isolated / "start" / "data" / "audit"
+
+    container_dir = isolated / "container"
+    container = ServiceContainer(base_path=container_dir)
+    assert get_audit_log()._log_dir == container_dir / "audit"
+    assert paths.get_data_dir() == container_dir
+
+    del container
+    gc.collect()
+    # Once the container is gone the resolver falls back to JR_DATA_DIR / ./data.
+    assert paths.get_data_dir() == isolated / "start" / "data"
+
+
+def test_injected_singleton_is_not_replaced(isolated: Path) -> None:
+    custom = audit.AuditLog(log_dir=isolated / "custom-audit")
+    audit._audit_instance = custom
+    paths.set_active_data_dir(isolated / "elsewhere")
+    assert get_audit_log() is custom
+
+
+def test_legacy_files_are_copied_once(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    legacy = isolated / "start" / "data"
+    legacy.mkdir()
+    contents = {
+        "secrets.vault": b"vault-bytes",
+        ".vault_key": b"key-bytes",
+        "document_acls.json": b'{"doc": {}}',
+        "config_snapshots.json": b"{}",
+        "query_cache.db": b"not copied",
+    }
+    for name, data in contents.items():
+        (legacy / name).write_bytes(data)
+    state_dir = isolated / "state"
+    state_dir.mkdir()
+    (state_dir / "config_snapshots.json").write_bytes(b'{"kept": true}')
+    monkeypatch.setenv("JR_DATA_DIR", str(state_dir))
+
+    with caplog.at_level(logging.WARNING, logger="app.core.paths"):
+        paths.migrate_legacy_files()
+        paths.migrate_legacy_files()
+
+    for name in ("secrets.vault", ".vault_key", "document_acls.json"):
+        assert (state_dir / name).read_bytes() == contents[name]
+        assert (legacy / name).read_bytes() == contents[name], "legacy file must stay"
+    assert (state_dir / "config_snapshots.json").read_bytes() == b'{"kept": true}'
+    assert not (state_dir / "query_cache.db").exists()
+    copied = [r.getMessage() for r in caplog.records if "Copied" in r.getMessage()]
+    assert len(copied) == 3
+    assert all(any(name in line for line in copied) for name in ("secrets.vault", ".vault_key", "document_acls.json"))
+
+
+def test_legacy_copy_skipped_without_jr_data_dir(isolated: Path) -> None:
+    legacy = isolated / "start" / "data"
+    legacy.mkdir()
+    (legacy / ".vault_key").write_bytes(b"key-bytes")
+    paths.set_active_data_dir(isolated / "explicit")
+
+    paths.migrate_legacy_files()
+
+    assert not (isolated / "explicit" / ".vault_key").exists()
+
+
+def test_default_stays_in_cwd_data(isolated: Path) -> None:
+    assert paths.get_data_dir() == isolated / "start" / "data"
+    assert persistence.IndexPersistence()._base_path == isolated / "start" / "data" / "indexes"

@@ -21,6 +21,8 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .paths import bind_to_data_dir, data_path, is_stale
+
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
     from .graph_rag import GraphRAG
@@ -109,16 +111,17 @@ class ArtifactBuilder:
 
     def __init__(
         self,
-        persist_path: Path | str = "data/artifacts",
+        persist_path: Path | str | None = None,
         on_progress: Callable[[BuildProgress], None] | None = None,
     ) -> None:
         """Initialize artifact builder.
 
         Args:
-            persist_path: Directory for saving built artifacts
+            persist_path: Directory for saving built artifacts. Defaults to
+                <data dir>/artifacts.
             on_progress: Optional callback for progress updates
         """
-        self._persist_path = Path(persist_path)
+        self._persist_path = Path(persist_path) if persist_path is not None else data_path("artifacts")
         self._persist_path.mkdir(parents=True, exist_ok=True)
         self._progress = BuildProgress()
         self._on_progress = on_progress
@@ -422,11 +425,13 @@ class ArtifactBuilder:
 _builder: ArtifactBuilder | None = None
 
 
-def get_artifact_builder(persist_path: str = "data/artifacts") -> ArtifactBuilder:
+def get_artifact_builder(persist_path: str | None = None) -> ArtifactBuilder:
     """Get or create the global artifact builder."""
     global _builder
-    if _builder is None:
+    if _builder is None or (persist_path is None and is_stale(_builder)):
         _builder = ArtifactBuilder(persist_path)
+        if persist_path is None:
+            bind_to_data_dir(_builder)
     return _builder
 
 

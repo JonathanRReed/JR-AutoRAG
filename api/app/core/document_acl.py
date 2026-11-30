@@ -19,6 +19,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .paths import bind_to_data_dir, is_stale, migrate_legacy_file
+
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
 
@@ -162,7 +164,7 @@ class ACLStore:
     """Persistent storage for document ACLs."""
 
     def __init__(self, path: Path | None = None) -> None:
-        self._path = path or Path("data/document_acls.json")
+        self._path = path or migrate_legacy_file("document_acls.json")
         self._acls: dict[str, DocumentACL] = {}
         self._load()
 
@@ -385,8 +387,8 @@ _acl_enforcer: ACLEnforcer | None = None
 def get_acl_store() -> ACLStore:
     """Get the global ACL store."""
     global _acl_store
-    if _acl_store is None:
-        _acl_store = ACLStore()
+    if is_stale(_acl_store):
+        _acl_store = bind_to_data_dir(ACLStore())
     return _acl_store
 
 
@@ -396,8 +398,14 @@ def get_acl_enforcer(default_public: bool | None = None) -> ACLEnforcer:
     if _acl_enforcer is None:
         initial_default = default_public if default_public is not None else True
         _acl_enforcer = ACLEnforcer(store=get_acl_store(), default_public=initial_default)
-    elif default_public is not None:
-        _acl_enforcer.default_public = default_public
+        bind_to_data_dir(_acl_enforcer)
+    else:
+        if is_stale(_acl_enforcer):
+            # Built for another data dir: follow the store for the current one.
+            _acl_enforcer.store = get_acl_store()
+            bind_to_data_dir(_acl_enforcer)
+        if default_public is not None:
+            _acl_enforcer.default_public = default_public
     return _acl_enforcer
 
 

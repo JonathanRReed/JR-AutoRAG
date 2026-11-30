@@ -20,6 +20,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .paths import bind_to_data_dir, data_path, is_stale
+
 
 @dataclass
 class GateDecisionLog:
@@ -98,13 +100,14 @@ class RAGDecisionLogger:
     - Hard negatives for reranker training
     """
 
-    def __init__(self, log_dir: str | Path = "data/rag_training_logs"):
+    def __init__(self, log_dir: str | Path | None = None):
         """Initialize logger with output directory.
 
         Args:
-            log_dir: Directory to store log files
+            log_dir: Directory to store log files. Defaults to
+                <data dir>/rag_training_logs.
         """
-        self.log_dir = Path(log_dir)
+        self.log_dir = Path(log_dir) if log_dir is not None else data_path("rag_training_logs")
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
         # In-memory buffers
@@ -307,11 +310,13 @@ class RAGDecisionLogger:
 _decision_logger: RAGDecisionLogger | None = None
 
 
-def get_decision_logger(log_dir: str = "data/rag_training_logs") -> RAGDecisionLogger:
+def get_decision_logger(log_dir: str | None = None) -> RAGDecisionLogger:
     """Get or create the global decision logger."""
     global _decision_logger
-    if _decision_logger is None:
+    if _decision_logger is None or (log_dir is None and is_stale(_decision_logger)):
         _decision_logger = RAGDecisionLogger(log_dir)
+        if log_dir is None:
+            bind_to_data_dir(_decision_logger)
     return _decision_logger
 
 

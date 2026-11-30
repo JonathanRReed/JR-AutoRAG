@@ -9,6 +9,7 @@ from typing import Any
 
 from ..schemas.config import AppConfig, ProviderConfig
 from .langextract_profiles import resolve_profile
+from .paths import get_data_dir
 from .providers import resolve_provider_api_key
 
 
@@ -18,7 +19,7 @@ class LangExtractEnricher:
     SUPPORTED_MODEL_SOURCES = {"planner", "gatherer", "generator"}
 
     def __init__(self, data_dir: Path | None = None) -> None:
-        self._data_dir = Path(data_dir or Path.cwd() / "data")
+        self._data_dir = Path(data_dir) if data_dir else get_data_dir()
         self._artifact_dir = self._data_dir / "extractions"
         self._artifact_dir.mkdir(parents=True, exist_ok=True)
 

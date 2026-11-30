@@ -21,6 +21,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -39,6 +40,7 @@ from .cache import get_cache_manager
 from .chunking import Chunk, ChunkingStrategy, get_chunker
 from .documents import Document, DocumentStore
 from .hierarchy import DocumentTree
+from .paths import data_path
 from .secrets_vault import get_secrets_vault
 
 if TYPE_CHECKING:
@@ -340,6 +342,10 @@ class HybridConfig:
             self.embedding_model = self.model_preset
 
 
+# Sentinel: persist indexes under <data dir>/indexes, resolved when the engine is built.
+DEFAULT_INDEX_DIR: Any = object()
+
+
 class HybridRetrievalEngine:
     """Advanced retrieval engine with hybrid search and reranking.
 
@@ -353,11 +359,14 @@ class HybridRetrievalEngine:
         self,
         documents: DocumentStore,
         config: HybridConfig | None = None,
-        persist_path: str | None = "data/indexes",
+        persist_path: str | Path | None = DEFAULT_INDEX_DIR,
     ) -> None:
+        """``persist_path`` defaults to ``<data dir>/indexes``; ``None`` disables persistence."""
         self._docs = documents
         self._config = config or HybridConfig()
-        self._persist_path = persist_path
+        if persist_path is DEFAULT_INDEX_DIR:
+            persist_path = data_path("indexes")
+        self._persist_path = str(persist_path) if persist_path is not None else None
 
         # Models (lazy loaded)
         self._embedder: SentenceTransformer | None = None
