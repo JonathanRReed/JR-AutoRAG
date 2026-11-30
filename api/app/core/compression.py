@@ -10,7 +10,7 @@ This module provides intelligent context trimming to:
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -25,6 +25,18 @@ class CompressedContext:
     chunks_total: int
     estimated_tokens: int
     citations: list[dict]  # [{id, title, snippet_preview}]
+    # Passage bodies as numbered in citations: [{number, chunk_id, title, trust_level, body}]
+    passages: list[dict] = field(default_factory=list)
+
+
+def _passage(number: int, chunk: EvidenceChunk | None, chunk_id: str, title: str, body: str) -> dict:
+    return {
+        "number": number,
+        "chunk_id": chunk_id,
+        "title": title,
+        "trust_level": getattr(chunk, "trust_level", "unverified") if chunk is not None else "unverified",
+        "body": body,
+    }
 
 
 @dataclass
@@ -88,6 +100,7 @@ class ContextCompressor:
 
         texts = []
         citations = []
+        passages = []
         current_chars = 0
 
         for i, chunk in enumerate(chunks):
@@ -99,6 +112,7 @@ class ContextCompressor:
                 if remaining > 100:  # Only add if meaningful
                     truncated = chunk.snippet[:remaining] + "..."
                     texts.append(f"[{i+1}] {truncated}")
+                    passages.append(_passage(i + 1, chunk, chunk.id, chunk.title, truncated))
                     citations.append({
                         "id": chunk.id,
                         "title": chunk.title,
@@ -108,6 +122,7 @@ class ContextCompressor:
                 break
 
             texts.append(f"[{i+1}] {chunk.snippet}")
+            passages.append(_passage(i + 1, chunk, chunk.id, chunk.title, chunk.snippet))
             citations.append({
                 "id": chunk.id,
                 "title": chunk.title,
@@ -122,6 +137,7 @@ class ContextCompressor:
             chunks_total=len(chunks),
             estimated_tokens=self._estimate_tokens("\n\n".join(texts)),
             citations=citations,
+            passages=passages,
         )
 
     def compress_extractive(
@@ -179,6 +195,8 @@ class ContextCompressor:
         # Build output with citations
         texts = []
         citations = []
+        passages = []
+        chunk_by_id = {chunk.id: chunk for chunk in chunks}
 
         for i, (chunk_id, sentences) in enumerate(by_source.items(), 1):
             # Find original chunk info
@@ -189,6 +207,7 @@ class ContextCompressor:
 
             combined = " ".join(sentences)
             texts.append(f"[{i}] {combined}")
+            passages.append(_passage(i, chunk_by_id.get(chunk_id), chunk_id, chunk_title, combined))
             citations.append({
                 "id": chunk_id,
                 "title": chunk_title,
@@ -202,6 +221,7 @@ class ContextCompressor:
             chunks_total=len(chunks),
             estimated_tokens=self._estimate_tokens("\n\n".join(texts)),
             citations=citations,
+            passages=passages,
         )
 
     def compress(
@@ -249,19 +269,28 @@ class ContextCompressor:
         Returns:
             Tuple of (formatted_text, citations_list)
         """
+        passages, citations = self.format_passages(chunks)
         texts = []
-        citations = []
-
-        for i, chunk in enumerate(chunks, 1):
+        for passage, chunk in zip(passages, chunks, strict=True):
+            i = passage["number"]
             if rich_format:
                 # Rich format with document title and chunk ID for precise locators
                 header = f"[{i}] Source: {chunk.title} | ChunkID: {chunk.id}"
-                body = f'"{chunk.snippet[:200]}..."' if len(chunk.snippet) > 200 else f'"{chunk.snippet}"'
-                texts.append(f"{header}\n{body}")
+                texts.append(f'{header}\n"{passage["body"]}"')
             elif include_numbers:
                 texts.append(f"[{i}] {chunk.snippet}")
             else:
                 texts.append(chunk.snippet)
+        return "\n\n".join(texts), citations
+
+    def format_passages(self, chunks: list[EvidenceChunk]) -> tuple[list[dict], list[dict]]:
+        """Number chunks without compression and return (passages, citations)."""
+        passages = []
+        citations = []
+
+        for i, chunk in enumerate(chunks, 1):
+            body = f"{chunk.snippet[:200]}..." if len(chunk.snippet) > 200 else chunk.snippet
+            passages.append(_passage(i, chunk, chunk.id, chunk.title, body))
 
             # Extract a key quote (first sentence or first 100 chars)
             key_quote = chunk.snippet.split('.')[0][:100] if '.' in chunk.snippet else chunk.snippet[:100]
@@ -277,7 +306,7 @@ class ContextCompressor:
                 "chunk_id": chunk.id,  # Alias for clarity
             })
 
-        return "\n\n".join(texts), citations
+        return passages, citations
 
 
 __all__ = [

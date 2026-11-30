@@ -8,8 +8,17 @@ from ..core.auth import get_auth
 from ..core.cache import get_cache_manager
 from ..core.document_acl import get_acl_enforcer, get_acl_store, resolve_acl_defaults
 from ..core.document_parser import build_preview_from_document_metadata
+from ..core.documents import Document
 from ..core.persistence import get_disk_query_cache
-from ..schemas.documents import DocumentOut, DocumentPreviewResponse, IngestResponse, IngestTextRequest
+from ..core.source_screening import apply_trust, effective_trust
+from ..schemas.documents import (
+    DocumentOut,
+    DocumentPreviewResponse,
+    DocumentTrustOut,
+    DocumentTrustUpdate,
+    IngestResponse,
+    IngestTextRequest,
+)
 from ..services import ServiceContainer, get_container
 
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -19,6 +28,16 @@ def _invalidate_query_caches_after_document_mutation() -> None:
     """Prevent stale query responses from exposing deleted document content."""
     get_cache_manager().queries.invalidate_all()
     get_disk_query_cache().clear()
+
+
+def _document_out(doc: Document) -> DocumentOut:
+    return DocumentOut(
+        id=doc.id,
+        title=doc.title,
+        text=doc.text,
+        metadata=doc.metadata,
+        trust_level=effective_trust(doc),
+    )
 
 
 def _ensure_document_read_access(document_id: str, request: Request) -> None:
@@ -44,11 +63,11 @@ def list_documents(
     docs = container.document_store.list()
     auth_enabled = get_auth().require_auth()
     if not auth_enabled:
-        return [DocumentOut(id=doc.id, title=doc.title, text=doc.text, metadata=doc.metadata) for doc in docs]
+        return [_document_out(doc) for doc in docs]
 
     scopes = getattr(request.state, "scopes", [])
     if "admin" in scopes:
-        return [DocumentOut(id=doc.id, title=doc.title, text=doc.text, metadata=doc.metadata) for doc in docs]
+        return [_document_out(doc) for doc in docs]
 
     default_public, _ = resolve_acl_defaults(auth_enabled)
     enforcer = get_acl_enforcer(default_public=default_public)
@@ -56,10 +75,7 @@ def list_documents(
     allowed_docs = [
         doc for doc in docs if enforcer.check_access(doc.id, user_id, "read")[0]
     ]
-    return [
-        DocumentOut(id=doc.id, title=doc.title, text=doc.text, metadata=doc.metadata)
-        for doc in allowed_docs
-    ]
+    return [_document_out(doc) for doc in allowed_docs]
 
 
 @router.get("/{document_id}/preview", response_model=DocumentPreviewResponse)
@@ -86,6 +102,26 @@ def get_document_preview(
         blocks=list(payload.get("blocks", []) or []),
         pages=list(payload.get("pages", []) or []),
     )
+
+
+@router.put("/{document_id}/trust", response_model=DocumentTrustOut)
+def set_document_trust(
+    document_id: str,
+    payload: DocumentTrustUpdate,
+    request: Request,
+    container: ServiceContainer = Depends(get_container),
+):
+    """Set a document's trust level. Verified trust is bound to the current text."""
+    if get_auth().require_auth() and "admin" not in getattr(request.state, "scopes", []):
+        raise HTTPException(status_code=403, detail="Admin scope required to change document trust")
+    doc = container.document_store.get(document_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    updated = Document(id=doc.id, title=doc.title, text=doc.text, metadata=dict(doc.metadata or {}))
+    apply_trust(updated, payload.trust_level)
+    container.document_store.upsert(updated)
+    _invalidate_query_caches_after_document_mutation()
+    return DocumentTrustOut(document_id=updated.id, title=updated.title, trust_level=effective_trust(updated))
 
 
 @router.post("/text", response_model=IngestResponse)

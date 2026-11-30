@@ -28,6 +28,26 @@ class ChunkOut(BaseModel):
     title: str
     snippet: str
     score: float
+    trust_level: Literal["verified", "unverified"] = Field(
+        default="unverified",
+        description="Trust level of the chunk's document. Derived summaries are unverified.",
+    )
+
+
+class ScreenedSourceOut(BaseModel):
+    """A retrieved document that source screening withheld or flagged."""
+
+    document_id: str
+    title: str
+    trust_level: Literal["verified", "unverified"]
+    reason: str = Field(description="Stable machine reason, for example 'assistant_directed_text'.")
+    detector: str = Field(
+        description="Comma-separated detectors that fired: 'assistant_directive' and/or 'prompt_guard:<category>'.",
+    )
+    matched_spans: list[str] = Field(
+        default_factory=list,
+        description="Matched sentences, truncated. This is the only place matched text appears in a response.",
+    )
 
 
 class PipelineStepOut(BaseModel):
@@ -50,6 +70,20 @@ class QueryResponse(BaseModel):
     steps: list[PipelineStepOut] = Field(default_factory=list)
     trace_bundle_available: bool | None = None
     needs_clarification: bool | None = None
+    withheld_sources: list[ScreenedSourceOut] = Field(
+        default_factory=list,
+        description=(
+            "Unverified documents withheld from every model input because they contain text "
+            "addressed to the assistant (policy 'withhold')."
+        ),
+    )
+    flagged_sources: list[ScreenedSourceOut] = Field(
+        default_factory=list,
+        description=(
+            "Documents with text addressed to the assistant that were kept in context: verified "
+            "documents, or any document under policy 'flag'."
+        ),
+    )
 
 
 class TraceStepOut(BaseModel):

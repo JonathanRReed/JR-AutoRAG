@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
+
+TrustLevelValue = Literal["verified", "unverified"]
 
 
 class DocumentOut(BaseModel):
@@ -10,6 +14,23 @@ class DocumentOut(BaseModel):
     title: str
     text: str
     metadata: dict[str, str] = Field(default_factory=dict)
+    trust_level: TrustLevelValue = Field(
+        default="unverified",
+        description=(
+            "Server-owned trust level. 'verified' is set only by an operator through "
+            "PUT /documents/{id}/trust and resets to 'unverified' when the document's text changes."
+        ),
+    )
+
+
+class DocumentTrustUpdate(BaseModel):
+    trust_level: TrustLevelValue
+
+
+class DocumentTrustOut(BaseModel):
+    document_id: str
+    title: str
+    trust_level: TrustLevelValue
 
 
 class IngestTextRequest(BaseModel):

@@ -43,6 +43,7 @@ from .archive_safety import validate_docx_archive
 from .audit import AuditAction, AuditEntry, get_audit_log
 from .chunking import Chunk
 from .contextual_enrichment import ContextualEnricher, EnrichmentConfig
+from .directive_detector import detect_assistant_directives
 from .documents import DocumentStore
 from .document_parser import DocumentParserRouter, parser_result_from_text, parser_result_to_metadata
 from .langextract_enricher import LangExtractEnricher
@@ -50,6 +51,11 @@ from .local_first import LocalFirstRegistry
 from .ocr import OCRRouter
 from .prompt_guard import ThreatLevel, sanitize_at_ingest
 from .retrieval import RetrievalEngine
+from .source_screening import (
+    PROMPT_INJECTION_CATEGORIES_KEY,
+    directive_scan_metadata,
+    strip_server_owned_metadata,
+)
 
 _INDEX_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autorag-index")
 _INDEX_LOCK = Lock()
@@ -124,6 +130,12 @@ class IngestPipeline:
             meta["prompt_injection_detected"] = "true"
             meta["prompt_injection_attempts"] = str(len(injection_attempts))
             meta["prompt_injection_threat_level"] = highest_threat.value
+            meta[PROMPT_INJECTION_CATEGORIES_KEY] = ",".join(
+                sorted({attempt.pattern_matched for attempt in injection_attempts})
+            )
+        # Scan the text as submitted, before phrase filtering, for text
+        # addressed to the assistant. The result is bound to the stored text.
+        directive_scan = detect_assistant_directives(text, title=title)
 
         langextract_result = self._run_langextract(
             text=sanitized_text,
@@ -148,6 +160,7 @@ class IngestPipeline:
         # Falls back to simple header prepend if enrichment fails.
         contextualized = self._enrich_chunks(chunks, augmented_text, title, meta)
         combined = "\n\n".join(contextualized)
+        meta.update(directive_scan_metadata(directive_scan, combined))
 
         doc = self._store.add(title=title, text=combined, metadata=meta, on_duplicate=on_duplicate)
 
@@ -528,7 +541,9 @@ class IngestPipeline:
         return [f"{header}\n{chunk}" for chunk in chunks]
 
     def _prepare_metadata(self, metadata: dict[str, str] | None) -> dict[str, str]:
-        meta = {**(metadata or {})}
+        # Keys the server writes (trust, detector results, processing state)
+        # cannot be set by the client.
+        meta = strip_server_owned_metadata(metadata)
         meta.setdefault("uploaded_at", datetime.now(UTC).isoformat())
         return meta
 
