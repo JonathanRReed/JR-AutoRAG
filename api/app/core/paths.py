@@ -118,20 +118,38 @@ def _legacy_dir_to_migrate(target_dir: Path) -> Path | None:
     return legacy_dir
 
 
-def _copy_atomic(source: Path, target: Path) -> None:
-    """Copy ``source`` to ``target`` so a reader never sees a partial file.
+def _copy_atomic(source: Path, target: Path) -> bool:
+    """Copy ``source`` to ``target`` unless ``target`` already exists.
 
-    Several API workers can start at once. A plain copy creates the target
-    before its content is complete, and a second worker that finds it would
-    skip the copy and load a truncated file. An ACL file read that way is
-    treated as empty. The copy goes to a temporary name in the same directory
-    and is renamed into place, which is atomic.
+    Returns True when this call created ``target``.
+
+    Several API workers can start at once, so two rules hold. A reader never
+    sees a partial file: the copy goes to a temporary name in the same
+    directory first. And a finished target is never replaced: the first worker
+    may already be appending to an audit file or saving new ACLs, so the
+    temporary file is published with a hard link, which fails if the target
+    exists, instead of a rename, which would overwrite it.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
         shutil.copy2(source, temporary)
-        os.replace(temporary, target)
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            return False
+        except OSError:
+            # No hard links on this filesystem. Create the target exclusively
+            # and fill it. A reader could see it before it is complete, which
+            # is the lesser problem next to overwriting a file in use.
+            try:
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                return False
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(temporary.read_bytes())
+            shutil.copystat(temporary, target)
+        return True
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -153,11 +171,12 @@ def migrate_legacy_file(name: str) -> Path:
     if not source.is_file():
         return target
     try:
-        _copy_atomic(source, target)
+        created = _copy_atomic(source, target)
     except OSError as exc:
         logger.warning("Could not copy %s from %s to %s: %s", name, legacy_dir, target_dir, exc)
         return target
-    logger.warning("Copied %s from legacy %s to JR_DATA_DIR %s", name, legacy_dir, target_dir)
+    if created:
+        logger.warning("Copied %s from legacy %s to JR_DATA_DIR %s", name, legacy_dir, target_dir)
     return target
 
 
@@ -182,11 +201,11 @@ def migrate_legacy_audit_logs() -> None:
         if target.exists() or not source.is_file():
             continue
         try:
-            _copy_atomic(source, target)
+            created = _copy_atomic(source, target)
         except OSError as exc:
             logger.warning("Could not copy audit log %s to %s: %s", source, target.parent, exc)
             continue
-        copied += 1
+        copied += int(created)
     if copied:
         logger.warning(
             "Copied %d audit log file(s) from legacy %s to JR_DATA_DIR %s",

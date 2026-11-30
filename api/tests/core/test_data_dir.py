@@ -291,6 +291,38 @@ def test_legacy_copy_never_exposes_a_partial_file(
     assert [p.name for p in state_dir.iterdir()] == ["document_acls.json"]
 
 
+def test_slower_worker_does_not_replace_a_published_file(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two workers pass the existence check; the second must not clobber the first.
+
+    The first worker publishes the file and appends to it. The second, still
+    holding its own copy of the legacy bytes, then tries to publish.
+    """
+    legacy_audit = isolated / "start" / "data" / "audit"
+    legacy_audit.mkdir(parents=True)
+    (legacy_audit / "audit_2026-11-30.jsonl").write_text("legacy entry\n")
+    state_dir = isolated / "state"
+    state_dir.mkdir()
+    monkeypatch.setenv("JR_DATA_DIR", str(state_dir))
+    target = state_dir / "audit" / "audit_2026-11-30.jsonl"
+    real_copy2 = paths.shutil.copy2
+
+    def copy_then_lose_the_race(source, destination, *args, **kwargs):
+        result = real_copy2(source, destination, *args, **kwargs)
+        # Another worker finishes its migration and writes a new entry.
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("legacy entry\nstartup entry from the first worker\n")
+        return result
+
+    monkeypatch.setattr(paths.shutil, "copy2", copy_then_lose_the_race)
+
+    paths.migrate_legacy_audit_logs()
+
+    assert target.read_text() == "legacy entry\nstartup entry from the first worker\n"
+    assert [p.name for p in target.parent.iterdir()] == ["audit_2026-11-30.jsonl"]
+
+
 def test_legacy_copy_skipped_without_jr_data_dir(isolated: Path) -> None:
     legacy = isolated / "start" / "data"
     legacy.mkdir()
