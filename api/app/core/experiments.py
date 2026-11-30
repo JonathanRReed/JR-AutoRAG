@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import RLock
 
 from ..schemas.config import AppConfig, RETRIEVAL_PRESETS
+from .paths import data_path
 
 
 @dataclass
@@ -54,7 +55,7 @@ class ExperimentRun:
 
 class ExperimentRunStore:
     def __init__(self, path: Path | None = None) -> None:
-        self._path = Path(path or Path.cwd() / "data" / "experiments.json")
+        self._path = Path(path or data_path("experiments.json"))
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
 

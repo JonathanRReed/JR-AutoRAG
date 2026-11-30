@@ -16,6 +16,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 
+from .paths import bind_to_data_dir, is_stale
+from .paths import data_path as resolve_data_path
+
 logger = logging.getLogger("autorag.preset_metrics")
 
 
@@ -239,9 +242,11 @@ _tracker: PresetMetricsTracker | None = None
 def get_preset_metrics_tracker(data_path: Path | None = None) -> PresetMetricsTracker:
     """Get or create the global preset metrics tracker."""
     global _tracker
-    if _tracker is None:
-        default_path = Path("data/preset_metrics.json") if data_path is None else data_path
+    if _tracker is None or (data_path is None and is_stale(_tracker)):
+        default_path = resolve_data_path("preset_metrics.json") if data_path is None else data_path
         _tracker = PresetMetricsTracker(data_path=default_path)
+        if data_path is None:
+            bind_to_data_dir(_tracker)
     return _tracker
 
 

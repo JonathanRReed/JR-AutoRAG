@@ -12,6 +12,7 @@ import asyncio
 import contextvars
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from .binary_quantization import (
@@ -24,7 +25,7 @@ from .binary_vector_store import MilvusChunk, MilvusSearchResult, MilvusVectorSt
 from .bq_retrieval import BQRetrievalConfig, RetrievalDebug, RetrievalModeV2, RetrievalTimings
 from .chunking import Chunk
 from .documents import Document
-from .hybrid_retrieval import HybridConfig, HybridRetrievalEngine, RetrievalResult, _IndexChangedDuringQuery
+from .hybrid_retrieval import DEFAULT_INDEX_DIR, HybridConfig, HybridRetrievalEngine, RetrievalResult, _IndexChangedDuringQuery
 
 _last_bq_debug: contextvars.ContextVar[RetrievalDebug | None] = contextvars.ContextVar(
     "last_bq_debug", default=None
@@ -45,7 +46,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         config: HybridConfig | None = None,
         bq_config: BQRetrievalConfig | None = None,
         bq_enabled: bool = False,
-        persist_path: str | None = "data/indexes",
+        persist_path: str | Path | None = DEFAULT_INDEX_DIR,
     ) -> None:
         super().__init__(documents, config=config, persist_path=persist_path)
         self._bq_config = bq_config or BQRetrievalConfig(default_mode=RetrievalModeV2.FLOAT32)

@@ -28,6 +28,7 @@ from .core import (
     SmartPlanner,  # Phase 2: Smart planning
     TelemetryStore,
 )
+from .core.paths import configured_data_dir, migrate_legacy_files, set_active_data_dir
 from .schemas.config import AppConfig
 
 
@@ -67,8 +68,15 @@ class ServiceContainer:
             self._demo_tmpdir = tempfile.TemporaryDirectory(prefix="jr-autorag-demo-")
             data_dir = Path(self._demo_tmpdir.name)
         else:
-            data_dir = Path(base_path or os.environ.get("JR_DATA_DIR", Path.cwd() / "data"))
+            data_dir = Path(base_path) if base_path is not None else configured_data_dir()
+        data_dir = data_dir.absolute()
         data_dir.mkdir(parents=True, exist_ok=True)
+        self.data_dir = data_dir
+        # Every store that resolves its own path (indexes, caches, audit log,
+        # ACLs, vault, snapshots, artifacts, logs) follows this directory while
+        # the container is alive.
+        set_active_data_dir(data_dir, owner=self)
+        migrate_legacy_files()
         self.config_store = ConfigStore(data_dir / "config.json")
         self.document_store = DocumentStore(
             data_dir / "documents.db",
@@ -101,6 +109,7 @@ class ServiceContainer:
             retrieval_config,
             bq_config=bq_config,
             bq_enabled=bq_enabled,
+            persist_path=data_dir / "indexes",
         )
 
         # Try loading cached index first - only rebuild if invalid/stale

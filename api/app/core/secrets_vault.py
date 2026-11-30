@@ -19,6 +19,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .paths import bind_to_data_dir, is_stale, migrate_legacy_file
+
 # Try to import keyring for OS-level secret storage
 try:
     import keyring
@@ -122,7 +124,10 @@ class EncryptedVaultBackend:
                 "cryptography package not installed. Install with: cd api && uv pip install cryptography"
             )
 
-        self.vault_path = vault_path or Path("data/secrets.vault")
+        if vault_path is None:
+            vault_path = migrate_legacy_file("secrets.vault")
+            migrate_legacy_file(".vault_key")
+        self.vault_path = vault_path
         self._fernet: Fernet | None = None
         self._data: dict[str, str] = {}
         self._metadata: dict[str, SecretMetadata] = {}
@@ -445,8 +450,8 @@ _vault_instance: SecretsVault | None = None
 def get_secrets_vault() -> SecretsVault:
     """Get the global secrets vault instance."""
     global _vault_instance
-    if _vault_instance is None:
-        _vault_instance = SecretsVault()
+    if is_stale(_vault_instance):
+        _vault_instance = bind_to_data_dir(SecretsVault())
     return _vault_instance
 
 

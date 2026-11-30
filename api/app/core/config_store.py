@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import RLock
 
 from ..schemas.config import AppConfig
+from .paths import data_path
 
 
 class ConfigStore:
@@ -17,7 +18,7 @@ class ConfigStore:
     """
 
     def __init__(self, path: Path | None = None) -> None:
-        self._path = Path(path or Path.cwd() / "data" / "config.json")
+        self._path = Path(path or data_path("config.json"))
         self._lock = RLock()
         self._path.parent.mkdir(parents=True, exist_ok=True)
         if not self._path.exists():

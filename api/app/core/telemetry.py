@@ -11,6 +11,8 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from .paths import data_path
+
 
 @dataclass
 class PipelineStep:
@@ -77,7 +79,7 @@ def pipeline_step_to_public_dict(step: PipelineStep) -> dict[str, Any]:
 
 class TelemetryStore:
     def __init__(self, path: Path | None = None) -> None:
-        self._path = Path(path or Path.cwd() / "data" / "traces.json")
+        self._path = Path(path or data_path("traces.json"))
         self._lock = RLock()
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._traces: list[Trace] = []

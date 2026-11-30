@@ -23,6 +23,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .paths import bind_to_data_dir, is_stale, migrate_legacy_file
+
 # =============================================================================
 # Version Detection
 # =============================================================================
@@ -275,7 +277,7 @@ class ConfigSnapshotStore:
     """Persistent storage for configuration snapshots."""
 
     def __init__(self, path: Path | None = None) -> None:
-        self._path = path or Path("data/config_snapshots.json")
+        self._path = path or migrate_legacy_file("config_snapshots.json")
         self._snapshots: dict[str, dict[str, Any]] = {}
         self._load()
 
@@ -356,8 +358,8 @@ _snapshot_store: ConfigSnapshotStore | None = None
 def get_snapshot_store() -> ConfigSnapshotStore:
     """Get the global snapshot store instance."""
     global _snapshot_store
-    if _snapshot_store is None:
-        _snapshot_store = ConfigSnapshotStore()
+    if is_stale(_snapshot_store):
+        _snapshot_store = bind_to_data_dir(ConfigSnapshotStore())
     return _snapshot_store
 
 

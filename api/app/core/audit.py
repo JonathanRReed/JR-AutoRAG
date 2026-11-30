@@ -18,6 +18,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from .paths import bind_to_data_dir, data_path, is_stale
+
 
 class AuditAction(str, Enum):
     """Types of auditable actions."""
@@ -86,16 +88,16 @@ class AuditLog:
         ))
     """
 
-    DEFAULT_LOG_DIR = "data/audit"
+    DEFAULT_LOG_SUBDIR = "audit"
     MAX_ENTRIES_IN_MEMORY = 1000
 
     def __init__(self, log_dir: str | Path | None = None) -> None:
         """Initialize audit log.
 
         Args:
-            log_dir: Directory for log files. Defaults to data/audit.
+            log_dir: Directory for log files. Defaults to <data dir>/audit.
         """
-        self._log_dir = Path(log_dir or self.DEFAULT_LOG_DIR)
+        self._log_dir = Path(log_dir) if log_dir else data_path(self.DEFAULT_LOG_SUBDIR)
         self._log_dir.mkdir(parents=True, exist_ok=True)
 
         # In-memory buffer for recent entries
@@ -375,8 +377,8 @@ _audit_instance: AuditLog | None = None
 def get_audit_log() -> AuditLog:
     """Get the global audit log instance."""
     global _audit_instance
-    if _audit_instance is None:
-        _audit_instance = AuditLog()
+    if is_stale(_audit_instance):
+        _audit_instance = bind_to_data_dir(AuditLog())
     return _audit_instance
 
 

@@ -61,18 +61,18 @@ async def lifespan(app: FastAPI):
     logger.info("JR AutoRAG API - Starting...")
     logger.info("=" * 60)
 
+    # Initialize service container first: it decides the data directory that
+    # the audit log and every other store write to.
+    logger.info("Initializing Application Services...")
+    container = get_container()
+    logger.info("Application Services Initialized.")
+
     # Log startup in audit log
-    audit_log = get_audit_log()
-    audit_log.log(AuditEntry(
+    get_audit_log().log(AuditEntry(
         timestamp=datetime.now(UTC),
         action=AuditAction.SYSTEM,
         details={"event": "startup", "version": app.version},
     ))
-
-    # Initialize service container
-    logger.info("Initializing Application Services...")
-    container = get_container()
-    logger.info("Application Services Initialized.")
 
     # Log security configuration
     logger.info("Security Configuration:")
@@ -93,7 +93,7 @@ async def lifespan(app: FastAPI):
     await close_shared_client()
 
     # Log shutdown in audit log
-    audit_log.log(AuditEntry(
+    get_audit_log().log(AuditEntry(
         timestamp=datetime.now(UTC),
         action=AuditAction.SYSTEM,
         details={"event": "shutdown"},

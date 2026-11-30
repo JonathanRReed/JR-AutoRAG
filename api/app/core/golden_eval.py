@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import hashlib
 import math
-import os
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -22,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 import asyncio
 
 from .config_snapshot import get_tool_versions
+from .paths import data_path
 
 if TYPE_CHECKING:
     from .orchestrator import Orchestrator
@@ -172,7 +172,7 @@ class GoldenSetStore:
 
     def __init__(self, path: Path | str | None = None) -> None:
         if path is None:
-            path = Path(os.environ.get("JR_DATA_DIR", Path.cwd() / "data")) / "golden_sets.json"
+            path = data_path("golden_sets.json")
         self._path = Path(path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._sets: dict[str, list[GoldenTestCase]] = {}
@@ -237,7 +237,7 @@ class EvalRunStore:
 
     def __init__(self, path: Path | str | None = None) -> None:
         if path is None:
-            path = Path(os.environ.get("JR_DATA_DIR", Path.cwd() / "data")) / "eval_runs.json"
+            path = data_path("eval_runs.json")
         self._path = Path(path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._report_dir = self._path.parent / "eval_reports"
