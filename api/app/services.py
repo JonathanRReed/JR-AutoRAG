@@ -259,6 +259,8 @@ class ServiceContainer:
         return bq_retrieval_config, bq_enabled
 
     def _enforce_runtime_policy(self, cfg: AppConfig) -> None:
+        """Check ``cfg`` against its own policy without changing the shared registry."""
+        registry = LocalFirstRegistry(cfg)
         subsystems = [
             "document_parser",
             "ocr",
@@ -272,10 +274,17 @@ class ServiceContainer:
             "telemetry",
         ]
         for subsystem in subsystems:
-            self.local_first.ensure_runtime_allowed(subsystem)
+            registry.ensure_runtime_allowed(subsystem)
+        if cfg.provider:
+            # Orchestrator.rebuild makes the same check; doing it here first
+            # means a refused provider fails before anything is changed.
+            registry.ensure_runtime_allowed("llm")
 
     def apply_config(self, cfg: AppConfig) -> None:
-        self.local_first.refresh(cfg)
+        # The shared registry is what /config/policy, the posture report and
+        # the install report read. It moves to the new config only after the
+        # orchestrator has taken it, so a failed update leaves every report
+        # describing the config that is still running.
         self._enforce_runtime_policy(cfg)
         self.simple_planner.rebuild(cfg)
         self.smart_planner.rebuild(cfg)
@@ -283,7 +292,8 @@ class ServiceContainer:
         self.orchestrator.set_planner(self.planner)
         retrieval_config = _build_retrieval_config(cfg)
         self.retrieval_engine.reconfigure(retrieval_config)
-        self.orchestrator.rebuild(cfg)
+        self.orchestrator.rebuild(cfg, policy_registry=LocalFirstRegistry(cfg))
+        self.local_first.refresh(cfg)
 
         if hasattr(self.retrieval_engine, "set_bq_config"):
             bq_config, bq_enabled = self._build_bq_config(cfg)

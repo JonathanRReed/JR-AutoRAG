@@ -47,6 +47,12 @@ class FakeOrchestrator:
         self.release = asyncio.Event()
         self.callbacks_after_cancel = 0
 
+    def redact_for_policy(self, value):
+        # The stream's error event goes through the PII policy; redaction is
+        # off for this fake, as for an orchestrator whose policy does not
+        # require it.
+        return value
+
     async def answer(self, question, **kwargs):
         self.calls += 1
         on_stage = kwargs["on_stage"]

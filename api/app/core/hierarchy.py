@@ -18,6 +18,11 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+# Cuts move back so they never fall inside an email address or phone number:
+# a cut-off value is no longer recognisable to the PII redaction applied when
+# summaries are returned.
+from .pii_detector import clip_text
+
 if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
 
@@ -162,7 +167,7 @@ class HierarchyBuilder:
         return (
             " ".join(summary_parts)
             if summary_parts
-            else clean[: self.summary_max_length]
+            else clip_text(clean, self.summary_max_length)
         )
 
     def _find_sections(self, text: str) -> list[tuple[int, str, int, int]]:
@@ -334,9 +339,7 @@ class HierarchyBuilder:
                 level=0,
                 title=f"Chunk {chunk_id}",
                 text=text,
-                summary=text[: self.summary_max_length]
-                if len(text) > self.summary_max_length
-                else text,
+                summary=clip_text(text, self.summary_max_length),
                 chunk_ids=[chunk_id],
             )
             nodes[node_id] = node
@@ -388,7 +391,7 @@ class HierarchyBuilder:
                     id=parent_id,
                     level=level,
                     title=f"Cluster L{level}-{len(next_level_texts)}",
-                    text=combined_text[:1000],  # Truncate for storage
+                    text=clip_text(combined_text, 1000),  # Truncate for storage
                     summary=summary,
                     children=cluster_node_ids,
                     chunk_ids=cluster_chunk_ids,
@@ -495,11 +498,11 @@ class HierarchyBuilder:
         for text in texts[:3]:  # Limit to 3 texts
             sentences = re.split(r"(?<=[.!?])\s+", text.strip())
             if sentences:
-                summaries.append(sentences[0][:150])
+                summaries.append(clip_text(sentences[0], 150))
 
         combined = " ".join(summaries)
         if len(combined) > self.summary_max_length:
-            combined = combined[: self.summary_max_length] + "..."
+            combined = clip_text(combined, self.summary_max_length) + "..."
         return combined
 
     async def _summarize_cluster_llm(
@@ -538,7 +541,7 @@ Summary:"""
                     {"role": "user", "content": prompt},
                 ]
             )
-            return response.strip()[: self.summary_max_length]
+            return clip_text(response.strip(), self.summary_max_length)
         except Exception:
             # Fallback to extractive
             return self._summarize_cluster_extractive(texts)

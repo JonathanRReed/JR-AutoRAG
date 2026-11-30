@@ -539,7 +539,13 @@ async def ask_stream(
             # result and no error event, as before.
             return
         except Exception as exc:
-            channel.finish({"type": "error", "data": {"message": str(exc)}})
+            # The message can quote the question or a document. If applying
+            # the policy fails, the stream still ends, with a generic message.
+            try:
+                message = container.orchestrator.redact_for_policy(str(exc))
+            except Exception:
+                message = "Query failed"
+            channel.finish({"type": "error", "data": {"message": message}})
             return
         if payload.conversation_id:
             result.setdefault("metrics", {})["conversation_id"] = payload.conversation_id

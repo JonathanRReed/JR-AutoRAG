@@ -28,6 +28,7 @@ from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.pii_detector import pii_redaction_state, redact_payload, redact_text
 from app.core.planner import Planner
+from app.core.smart_planner import SmartPlanner
 from app.core.providers import ProviderFactory
 from app.core.telemetry import TelemetryStore, pipeline_step_to_public_dict
 from app.schemas.config import AppConfig, ClientDataPolicy, RetrievalDefaults
@@ -101,8 +102,10 @@ def build_pipeline(
     )
     telemetry_path = tmp_path / "traces.json"
     memory = ConversationMemory()
+    # As in services.py: the smart planner unless the config asks for the simple one.
+    planner = Planner(config) if config.retrieval.planner_mode == "simple" else SmartPlanner(config)
     orchestrator = Orchestrator(
-        Planner(config), engine, Gatherer(engine), ProviderFactory(),
+        planner, engine, Gatherer(engine), ProviderFactory(),
         TelemetryStore(telemetry_path), memory_store=memory,
     )
     orchestrator.rebuild(config)
@@ -740,12 +743,18 @@ async def test_golden_eval_results_and_reports_hold_no_pii(tmp_path, monkeypatch
     assert_no_pii(" ".join(progress.questions), "eval progress")
 
 
-@pytest.mark.asyncio
-async def test_default_retrieval_settings_leak_nothing(tmp_path, monkeypatch):
-    """FLARE, the evidence contract and multi-resolution are on by default."""
+def default_retrieval(planner_mode: str) -> RetrievalDefaults:
     defaults = RetrievalDefaults(embedding_model="", use_reranking=False)
     assert defaults.flare_generation and defaults.enforce_evidence_contract and defaults.multi_resolution
-    pipeline = build_pipeline(tmp_path, monkeypatch, required=True, retrieval=defaults)
+    assert defaults.planner_mode != "simple", "the smart planner is the default"
+    return defaults if planner_mode == "default" else defaults.model_copy(update={"planner_mode": planner_mode})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("planner_mode", ["default", "simple"])
+async def test_default_retrieval_settings_leak_nothing(tmp_path, monkeypatch, planner_mode):
+    """FLARE, the evidence contract and multi-resolution are on by default."""
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True, retrieval=default_retrieval(planner_mode))
     tokens: list[str] = []
     steps: list[dict] = []
     events: list[dict] = []
@@ -821,11 +830,16 @@ def test_failed_config_update_does_not_change_reported_redaction(client, monkeyp
     policy = client.get("/config/policy").json()
     assert policy["pii_redaction"]["active"] is False
     assert policy["guardrails"]["pii_redaction_active"] is False
+    # Every field reads the config that is still running, not the refused one.
+    assert policy["data_policy"]["pii_redaction_required"] is False
+    assert policy["guardrails"]["pii_redaction_required"] is False
+    assert policy["pii_redaction"]["required"] is False
     posture = client.get("/security/posture").json()
     assert {c["id"]: c for c in posture["checks"]}["pii_redaction"]["status"] == "warn"
     assert posture["settings"]["pii_redaction_active"] is False
     report = client.get("/install/report").json()
     assert report["policy"]["pii_redaction"]["active"] is False
+    assert report["policy"]["data_policy"]["pii_redaction_required"] is False
 
 
 @pytest.mark.asyncio
@@ -853,3 +867,231 @@ async def test_artifact_routes_redact_document_text(tmp_path, monkeypatch):
     assert_no_pii(json.dumps(raptor), "raptor artifact")
     assert graph["communities"][0]["id"] == "community_1"
     assert raptor["trees"]["doc-1"]["nodes"][0]["level"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Second re-check of #182: values that were split, cut, reordered or filed
+# under an identifier key before they reached the redaction at the exit
+# ---------------------------------------------------------------------------
+
+LOCAL_PHONE = "(555) 867-5309"
+DOB = "03/14/1985"
+# Pieces that word lists and trimming used to cut out of the values above.
+FRAGMENTS = ("867-5309", "dana", "whitfield", DOB, EMAIL, SSN, LOCAL_PHONE)
+
+# Nothing here says "Dana" except the address, so any "dana" in the output is
+# a piece of it. "d.o.b." ends a sentence for the evaluator's trimming, which
+# separates the date from it.
+FRAGMENT_DOC = (
+    f"Payroll contact record. Email {EMAIL}. Phone {LOCAL_PHONE}. "
+    f"Employee d.o.b. {DOB} is on file for payroll checks."
+)
+FRAGMENT_QUESTION = f"Which payroll contact uses {EMAIL} and phone {LOCAL_PHONE}?"
+# The model writes values inside "(Source: ...)", which the citation
+# verifier used to store under the exempt key "id".
+FRAGMENT_REPLY = (
+    f"The payroll contact uses {EMAIL} and {LOCAL_PHONE}, d.o.b. {DOB} "
+    f"(Source: {EMAIL}, SSN {SSN}) [1]."
+)
+
+
+class FragmentProvider:
+    async def chat(self, messages, **kwargs) -> str:
+        return FRAGMENT_REPLY
+
+    async def chat_stream(self, messages, **kwargs) -> AsyncIterator[str]:
+        for i in range(0, len(FRAGMENT_REPLY), 9):
+            yield FRAGMENT_REPLY[i:i + 9]
+
+
+def assert_no_fragments(text: str, where: str) -> None:
+    lowered = text.lower()
+    for fragment in FRAGMENTS:
+        assert fragment.lower() not in lowered, f"{fragment!r} leaked into {where}"
+
+
+async def ask_everywhere(pipeline, question: str) -> dict[str, str]:
+    tokens: list[str] = []
+    steps: list[dict] = []
+    events: list[dict] = []
+    result = await pipeline["orchestrator"].answer(
+        question,
+        conversation_id="conv-1",
+        on_token=tokens.append,
+        on_step=lambda step: steps.append(pipeline_step_to_public_dict(step)),
+        on_progress=events.append,
+    )
+    assert "generation" in [step["name"] for step in result["steps"]]
+    return {
+        "response": json.dumps(result, default=str),
+        "stream": "".join(tokens),
+        "step_events": json.dumps(steps, default=str),
+        "progress": json.dumps(events, default=str),
+        **persisted_text(pipeline),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("planner_mode", ["default", "simple"])
+async def test_default_settings_leak_no_values_or_fragments(tmp_path, monkeypatch, planner_mode):
+    """Findings 1 to 4 under the default settings, with both planners."""
+    pipeline = build_pipeline(
+        tmp_path, monkeypatch, required=True,
+        retrieval=default_retrieval(planner_mode), doc_text=FRAGMENT_DOC,
+    )
+    pipeline["orchestrator"]._provider = FragmentProvider()
+
+    surfaces = await ask_everywhere(pipeline, FRAGMENT_QUESTION)
+
+    assert surfaces["training_logs"], "expected training log files"
+    for where, text in surfaces.items():
+        assert_no_fragments(text, where)
+
+
+@pytest.mark.asyncio
+async def test_model_text_in_a_citation_is_redacted(tmp_path, monkeypatch):
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True)
+    pipeline["orchestrator"]._provider = FragmentProvider()
+
+    result = await ask(pipeline)
+
+    step = next(s for s in result["steps"] if s["name"] == "citation_verification")
+    invalid = step["details"]["invalid_citations"]
+    assert invalid and all("id" not in item for item in invalid), invalid
+    assert "[EMAIL_REDACTED]" in json.dumps(invalid)
+    for where, text in {"response": json.dumps(result), **persisted_text(pipeline)}.items():
+        assert_no_pii(text, where)
+
+
+@pytest.mark.asyncio
+async def test_word_lists_are_recorded_as_counts_when_redacting(tmp_path, monkeypatch):
+    pipeline = build_pipeline(
+        tmp_path, monkeypatch, required=True,
+        retrieval=default_retrieval("default"), doc_text=FRAGMENT_DOC,
+    )
+    pipeline["orchestrator"]._provider = FragmentProvider()
+
+    result = await pipeline["orchestrator"].answer(FRAGMENT_QUESTION)
+
+    planning = next(s for s in result["steps"] if s["name"] == "planning")["details"]
+    assert "expanded_terms" not in planning
+    assert planning["expanded_terms_count"] > 0
+    blob = json.dumps(result["steps"])
+    for key in ("missing_aspects", "slot_fill_queries", "suggested_retrievals",
+                "refined_query", "clarification_queries", "expanded_terms"):
+        assert f'"{key}"' not in blob, key
+    assert '"missing_aspects_count"' in blob
+
+
+@pytest.mark.asyncio
+async def test_word_lists_are_kept_when_not_redacting(tmp_path, monkeypatch):
+    pipeline = build_pipeline(
+        tmp_path, monkeypatch, required=False,
+        retrieval=default_retrieval("default"), doc_text=FRAGMENT_DOC,
+    )
+    pipeline["orchestrator"]._provider = FragmentProvider()
+
+    result = await pipeline["orchestrator"].answer(FRAGMENT_QUESTION)
+
+    planning = next(s for s in result["steps"] if s["name"] == "planning")["details"]
+    assert "dana" in planning["expanded_terms"]
+
+
+@pytest.mark.asyncio
+async def test_date_of_birth_separated_by_sentence_trimming_is_redacted(tmp_path, monkeypatch):
+    doc = f"Employee record for payroll. d.o.b. {DOB} is on file for payroll checks."
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True, doc_text=doc)
+    pipeline["orchestrator"]._provider = None  # the context summary becomes the answer
+
+    result = await pipeline["orchestrator"].answer("What is on file for payroll checks?", conversation_id="c")
+
+    assert result["chunks"], "expected a retrieved chunk"
+    for where, text in {"response": json.dumps(result), **persisted_text(pipeline)}.items():
+        assert DOB not in text, f"date of birth leaked into {where}"
+
+
+# Summaries cut at a fixed length before anything is redacted.
+
+
+def test_tree_summaries_never_cut_inside_a_value():
+    from app.core.hierarchy import HierarchyBuilder
+
+    builder = HierarchyBuilder(summary_max_length=60)
+    text = "Payroll questions go to the office of dana.whitfield@example.com today."
+    assert text.index(EMAIL) < 60 < text.index(EMAIL) + len(EMAIL)
+
+    summary = builder._summarize_cluster_extractive([text])
+
+    assert "dana" not in summary.lower() or EMAIL in summary, summary
+
+
+@pytest.mark.asyncio
+async def test_graph_community_summary_never_cut_inside_a_value():
+    from app.core.graph_rag import Community, GraphRAG
+
+    reply = "x" * 290 + f" {EMAIL} more"
+
+    class Summarizer:
+        async def chat(self, messages, **kwargs) -> str:
+            return reply
+
+    graph = GraphRAG()
+    graph.communities = [Community(id=1, entities=["Payroll", "Office"])]
+    await graph.summarize_communities(Summarizer())
+
+    summary = graph.communities[0].summary
+    assert "dana" not in summary.lower(), summary[-40:]
+
+
+# Exceptions
+
+
+@pytest.mark.asyncio
+async def test_exception_leaving_answer_is_redacted(tmp_path, monkeypatch):
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True)
+    orchestrator = pipeline["orchestrator"]
+
+    async def fail(query, *args, **kwargs):
+        raise RuntimeError(f"evaluator could not parse {query!r}")
+
+    monkeypatch.setattr(orchestrator._retrieval_evaluator, "evaluate", fail)
+
+    with pytest.raises(RuntimeError) as raised:
+        await orchestrator.answer(QUESTION_WITH_PII)
+
+    assert "[EMAIL_REDACTED]" in str(raised.value)
+    assert_no_pii(str(raised.value), "exception message")
+
+
+def test_stream_error_event_is_redacted(client, monkeypatch):
+    from app.services import get_container
+
+    container = client.app.dependency_overrides[get_container]()
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError(f"failed on {EMAIL} / {SSN}")
+
+    monkeypatch.setattr(container.orchestrator, "answer", fail)
+
+    response = client.post("/query/stream", json={"question": "who handles payroll?"})
+
+    assert response.status_code == 200
+    assert '"error"' in response.text
+    assert "[EMAIL_REDACTED]" in response.text
+    assert_no_pii(response.text, "stream error event")
+
+
+@pytest.mark.asyncio
+async def test_planner_failure_log_holds_only_the_exception_type(capsys):
+    class Failing:
+        async def chat(self, messages, **kwargs) -> str:
+            raise ValueError(f"could not analyse: {messages[-1]['content']}")
+
+    planner = SmartPlanner(AppConfig())
+    planner.set_provider(Failing())
+
+    await planner.analyze_query_llm(QUESTION_WITH_PII)
+
+    out = capsys.readouterr().out
+    assert "ValueError" in out
+    assert_no_pii(out, "log")

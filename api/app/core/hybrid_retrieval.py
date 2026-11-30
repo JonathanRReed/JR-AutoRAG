@@ -2121,7 +2121,8 @@ class HybridRetrievalEngine:
 
             return reranked[:top_k]
         except Exception as e:
-            print(f"Warning: Reranking failed: {e}")
+            # Only the type: the message can quote the question or chunk text.
+            print(f"Warning: Reranking failed: {type(e).__name__}")
             return candidates[:top_k]
 
     def _apply_colbert_rerank(
@@ -2139,7 +2140,7 @@ class HybridRetrievalEngine:
         try:
             query_embed = self._encode_colbert(query)
         except Exception as exc:
-            print(f"Warning: ColBERT query encoding failed: {exc}")
+            print(f"Warning: ColBERT query encoding failed: {type(exc).__name__}")
             return candidates[:top_k]
 
         scored: list[tuple[int, float]] = []
@@ -2157,7 +2158,7 @@ class HybridRetrievalEngine:
                 score = self._colbert_similarity(query_embed, chunk_embed)
                 scored.append((idx, score))
             except Exception as exc:
-                print(f"Warning: ColBERT chunk encoding failed: {exc}")
+                print(f"Warning: ColBERT chunk encoding failed: {type(exc).__name__}")
                 continue
         if not scored:
             return candidates[:top_k]

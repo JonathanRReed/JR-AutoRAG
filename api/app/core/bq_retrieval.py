@@ -562,7 +562,8 @@ class BQRetrievalService:
 
             return [r for r, _ in scored_results[:k]]
         except Exception as e:
-            print(f"Reranking failed: {e}")
+            # Only the type: the message can quote the question or chunk text.
+            print(f"Reranking failed: {type(e).__name__}")
             return results[:k]
 
     def _build_chunks(self, results: list[MilvusSearchResult]) -> list[RetrievedChunk]:

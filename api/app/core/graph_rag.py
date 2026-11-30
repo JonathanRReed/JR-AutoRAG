@@ -21,6 +21,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from .evidence_framing import evidence_rule, new_boundary, render_evidence_block
+from .pii_detector import clip_text
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -261,11 +262,13 @@ STRICT FORMATTING RULES:
                 await asyncio.sleep(0.5 * (attempt + 1))
                 if attempt == 2:
                     # Provide more descriptive error details for debugging
+                    # The message can quote model output about the chunk's
+                    # text, so only the exception type is logged.
                     error_msg = str(e) or "Empty error message"
                     if "Provider request failed" in error_msg:
-                        print(f"GraphRAG Error: LLM Provider failed to process chunk {chunk_id} after 3 retries. Error: {error_msg}")
+                        print(f"GraphRAG Error: LLM Provider failed to process chunk {chunk_id} after 3 retries. Error: {type(e).__name__}")
                     else:
-                        print(f"GraphRAG Warning: Failed to parse extraction JSON for chunk {chunk_id}: {error_msg}")
+                        print(f"GraphRAG Warning: Failed to parse extraction JSON for chunk {chunk_id}: {type(e).__name__}")
 
         return [], []
 
@@ -491,7 +494,9 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
                         {"role": "system", "content": "You are a knowledge graph summarizer."},
                         {"role": "user", "content": prompt},
                     ])
-                community.summary = response.strip()[:300]
+                # A cut inside an email address or phone number would leave a
+                # piece that redaction no longer recognises.
+                community.summary = clip_text(response.strip(), 300)
                 summaries[community.id] = community.summary
             except Exception:
                 community.summary = f"Cluster of {len(community.entities)} related entities"

@@ -18,7 +18,9 @@ from app.core.pii_detector import (
     PII_MAX_MATCH_LEN,
     PII_PATTERNS,
     STREAM_HOLD_BACK,
+    PIIDetector,
     PIIType,
+    PIIValueMemory,
     StreamingRedactor,
     clip_text,
     redact_text,
@@ -286,3 +288,131 @@ def test_clip_text_never_splits_a_value(limit):
         # Either the whole value is kept or none of it.
         kept = len(clipped) - start
         assert kept <= 0 or kept >= len(value), (limit, clipped)
+
+
+# ---------------------------------------------------------------------------
+# Second re-check of #182: value memory, card and phone precision, redact()
+# ---------------------------------------------------------------------------
+
+
+def test_registered_value_is_redacted_after_losing_its_context():
+    """A date of birth cut off from "d.o.b." by sentence trimming is just a
+    date to the patterns. Registered from the original text, it stays redacted."""
+    memory = PIIValueMemory()
+    memory.register("Employee record. d.o.b. 03/14/1985 is on file. Phone (555) 867-5309.")
+    trimmed = "[3f2a::s2] 03/14/1985 is on file. Digits 5558675309, phone (555) 867-5309."
+
+    assert redact_text(trimmed)[0].count("03/14/1985") == 1, "the pattern pass alone misses it"
+    out, changed = redact_text(trimmed, memory=memory)
+
+    assert changed
+    assert out == (
+        "[3f2a::s2] [DATE_OF_BIRTH_REDACTED] is on file. "
+        "Digits [PHONE_REDACTED], phone [PHONE_REDACTED]."
+    )
+
+
+def test_value_memory_registers_whole_values_only():
+    memory = PIIValueMemory()
+    memory.register("call 867-5309 or write to dana at example dot com")
+    assert len(memory) == 0
+    memory.register("Write to Dana.Whitfield@Example.com")
+    assert redact_text("dana.whitfield@example.com", memory=memory)[0] == "[EMAIL_REDACTED]"
+    # Normalised digits match only as a whole number, not inside a longer one.
+    memory.register("SSN 123-45-6789")
+    assert redact_text("ref 91234567890", memory=memory)[0] == "ref 91234567890"
+    assert redact_text("ref 123456789.", memory=memory)[0] == "ref [SSN_REDACTED]."
+
+
+def test_streaming_with_value_memory_matches_one_shot():
+    memory = PIIValueMemory()
+    memory.register("born 03/14/1985")
+    raw = "On file: 03/14/1985 and again 03/14/1985 at the end"
+    once = redact_text(raw, memory=memory)[0]
+    assert "1985" not in once
+    for size in (1, 2, 3, 7):
+        emitted: list[str] = []
+        redactor = StreamingRedactor(emitted.append, memory=memory)
+        for i in range(0, len(raw), size):
+            redactor.feed(raw[i:i + size])
+        redactor.flush()
+        assert "".join(emitted) == once, size
+
+
+def test_consecutive_years_are_not_a_card():
+    row = "Fiscal years 2019 2020 2021 2022 2023 2024 2025 2026 2027 2028 reported"
+    assert redact_text(row)[0] == row
+
+
+def test_table_of_four_digit_figures_is_mostly_kept():
+    """Rows of twelve 4-digit figures. The overlapping search without an
+    issuer prefix or one shared separator redacted 61% of them. With the
+    prefix rule it is about 39%: each row has nine card-shaped windows, and a
+    Luhn-valid window with a plausible prefix cannot be told from a card."""
+    rng = random.Random(168)
+    redacted = 0
+    rows = 2000
+    for _ in range(rows):
+        row = " ".join(f"{rng.randint(1000, 9999)}" for _ in range(12))
+        if redact_text(row)[1]:
+            redacted += 1
+    assert redacted / rows < 0.45, redacted / rows
+
+
+@pytest.mark.parametrize("text", [
+    "4111-1111 1111 1111",      # mixed separators
+    "1111 1111 1111 1117",      # Luhn-valid, no issuer starts with 1
+    "2019 1111 1111 1117",
+])
+def test_card_shaped_numbers_without_issuer_prefix_or_one_separator_are_kept(text):
+    assert redact_text(f"ref {text} ok")[0] == f"ref {text} ok"
+
+
+@pytest.mark.parametrize("card", [
+    "4111 1111 1111 1111",
+    "5555-5555-5555-4444",
+    "2223003122003222",
+    "6011.1111.1111.1117",
+])
+def test_cards_with_issuer_prefix_and_one_separator_are_redacted(card):
+    assert redact_text(f"card {card} ok")[0] == "card [CREDIT_CARD_REDACTED] ok"
+
+
+def test_uuid_chunk_ids_are_never_altered():
+    """1.4% of random UUIDs were mangled by the phone guard, which breaks citations."""
+    import uuid
+
+    rng = random.Random(4)
+    total = 100_000
+    batch = 1_000
+    for _ in range(total // batch):
+        lines = "\n".join(
+            f"ChunkID: {uuid.UUID(int=rng.getrandbits(128), version=4)}-0" for _ in range(batch)
+        )
+        out = redact_text(lines)[0]
+        assert out == lines, next(
+            (a, b) for a, b in zip(lines.splitlines(), out.splitlines(), strict=True) if a != b
+        )
+
+
+@pytest.mark.parametrize("text", [
+    "ORD1234567890",
+    "report_1732999999.pdf",
+    "invoice INV5551234567 paid",
+])
+def test_phone_shaped_identifiers_are_kept(text):
+    assert redact_text(text)[0] == text
+
+
+def test_detector_redact_and_mask_use_merged_spans():
+    detector = PIIDetector()
+    text = "pay 2024 4111 1111 1111 1111 or 123 45 4111 1111 1111 1111 now"
+
+    redacted = detector.redact(text)
+    assert redacted == redact_text(text)[0]
+    assert "4111" not in redacted and "1111" not in redacted, redacted
+
+    masked = detector.mask(text)
+    assert len(masked) == len(text)
+    # Only the last four digits of each masked value are shown.
+    assert re.findall(r"\d+", masked) == ["2024", "1111", "1111"], masked

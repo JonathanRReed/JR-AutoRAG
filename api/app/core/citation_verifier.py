@@ -53,8 +53,11 @@ class VerificationResult:
             "final_pass": self.final_pass,
             "total_citations": len(self.citation_checks),
             "valid_citations": sum(1 for c in self.citation_checks if c.valid),
+            # "citation", not "id": this is the text the model wrote inside
+            # the citation, which can be anything, and "id" is exempt from
+            # PII redaction as a server-generated identifier.
             "invalid_citations": [
-                {"id": c.citation_id, "reason": c.reason}
+                {"citation": c.citation_id, "reason": c.reason}
                 for c in self.citation_checks if not c.valid
             ],
         }
