@@ -12,10 +12,16 @@ interface ConfidenceIndicatorProps {
         evidence?: number;
         coverage?: number;
     };
-    /** Whether the answer passed hallucination check */
-    hallucinationPass?: boolean;
-    /** Whether evidence contract was satisfied */
-    evidenceContractPass?: boolean;
+    /** Whether the answer passed hallucination check. null: the check did not run. */
+    hallucinationPass?: boolean | null;
+    /** Whether evidence contract was satisfied. null: the check did not run. */
+    evidenceContractPass?: boolean | null;
+    /** Checks that lowered the score, from the API's `capped_by` */
+    cappedBy?: string[];
+    /** Score before any cap was applied */
+    uncapped?: number;
+    /** Why the score was set, present when no model produced the answer */
+    reason?: string;
     /** Whether the system abstained from answering */
     abstained?: boolean;
     /** Reason for abstention */
@@ -24,7 +30,7 @@ interface ConfidenceIndicatorProps {
     compact?: boolean;
 }
 
-type ConfidenceLevel = "high" | "medium" | "low" | "abstained" | "unknown";
+type ConfidenceLevel = "high" | "medium" | "low" | "abstained" | "no_generator" | "unknown";
 
 const CONFIDENCE_LEVELS: Record<ConfidenceLevel, {
     label: string;
@@ -56,6 +62,12 @@ const CONFIDENCE_LEVELS: Record<ConfidenceLevel, {
         bgColor: "bg-primary/10",
         Icon: ShieldX,
     },
+    no_generator: {
+        label: "No Model Answer",
+        color: "text-destructive",
+        bgColor: "bg-destructive/10",
+        Icon: ShieldX,
+    },
     unknown: {
         label: "Unknown",
         color: "text-muted-foreground",
@@ -63,6 +75,28 @@ const CONFIDENCE_LEVELS: Record<ConfidenceLevel, {
         Icon: ShieldQuestion,
     },
 };
+
+const CAP_NAMES: Record<string, string> = {
+    hallucination_check: "the hallucination check",
+    evidence_contract: "the evidence contract",
+};
+
+function joinNames(names: string[]): string {
+    if (names.length <= 1) return names[0] ?? "";
+    return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/** One plain sentence naming what lowered the score, or null when nothing did. */
+export function describeCaps(cappedBy: string[] | undefined, uncapped: number | undefined): string | null {
+    const caps = cappedBy ?? [];
+    if (caps.length === 0) return null;
+    const from = typeof uncapped === "number" ? ` from ${Math.round(uncapped * 100)}%` : "";
+    const checks = caps.filter(cap => cap !== "no_generator").map(cap => CAP_NAMES[cap] ?? cap.replace(/_/g, " "));
+    if (caps.includes("no_generator")) {
+        return `Set to 0%${from} because no model produced this answer.`;
+    }
+    return `Lowered${from} by ${joinNames(checks)}.`;
+}
 
 function getConfidenceLevel(score: number): ConfidenceLevel {
     if (score >= 0.8) return "high";
@@ -79,11 +113,17 @@ export function ConfidenceIndicator({
     abstained = false,
     abstentionReason,
     compact = false,
+    cappedBy,
+    uncapped,
+    reason,
 }: ConfidenceIndicatorProps) {
-    const level = useMemo(() => {
+    const noGenerator = Boolean(cappedBy?.includes("no_generator")) || (confidence === 0 && Boolean(reason));
+    const level = useMemo<ConfidenceLevel>(() => {
         if (abstained) return "abstained";
+        if (noGenerator) return "no_generator";
         return getConfidenceLevel(confidence);
-    }, [confidence, abstained]);
+    }, [confidence, abstained, noGenerator]);
+    const capLine = describeCaps(cappedBy, uncapped);
     const config = CONFIDENCE_LEVELS[level];
     const Icon = config.Icon;
     const percentage = Math.round(confidence * 100);
@@ -117,6 +157,14 @@ export function ConfidenceIndicator({
                 </span>
             </div>
 
+            {/* What lowered the score */}
+            {(capLine || reason) && (
+                <div className="-mt-1 mb-3 space-y-1 text-xs text-muted-foreground" data-testid="confidence-caps">
+                    {capLine && <p>{capLine}</p>}
+                    {reason && <p className="text-foreground/80">{reason}</p>}
+                </div>
+            )}
+
             {/* Abstention Banner */}
             {abstained && abstentionReason && (
                 <div className="flex items-start gap-2 p-3 mb-4 rounded-lg bg-primary/5 border border-primary/20">
@@ -139,7 +187,7 @@ export function ConfidenceIndicator({
 
             {/* Quality Checks */}
             <div className="flex flex-wrap gap-2 mb-4">
-                {hallucinationPass !== undefined && (
+                {typeof hallucinationPass === "boolean" && (
                     <div
                         className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[10px] font-medium border ${hallucinationPass
                             ? "bg-primary/5 text-primary border-primary/20"
@@ -148,17 +196,19 @@ export function ConfidenceIndicator({
                     >
                         {hallucinationPass ? <ShieldCheck className="h-3 w-3" /> : <ShieldAlert className="h-3 w-3" />}
                         Hallucination Check
+                        <span className="sr-only">{hallucinationPass ? "passed" : "failed"}</span>
                     </div>
                 )}
-                {evidenceContractPass !== undefined && (
+                {typeof evidenceContractPass === "boolean" && (
                     <div
                         className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[10px] font-medium border ${evidenceContractPass
                             ? "bg-primary/5 text-primary border-primary/20"
-                            : "bg-muted text-muted-foreground border-border"
+                            : "bg-destructive/5 text-destructive border-destructive/20"
                             }`}
                     >
-                        {evidenceContractPass ? <ShieldCheck className="h-3 w-3" /> : <ShieldQuestion className="h-3 w-3" />}
+                        {evidenceContractPass ? <ShieldCheck className="h-3 w-3" /> : <ShieldAlert className="h-3 w-3" />}
                         Evidence Contract
+                        <span className="sr-only">{evidenceContractPass ? "passed" : "failed"}</span>
                     </div>
                 )}
                 {abstained && (

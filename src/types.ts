@@ -253,11 +253,15 @@ export type ModelStatus = {
     local_only_ready?: boolean;
 };
 
+// Server-owned. Absent on APIs older than document trust.
+export type TrustLevel = "verified" | "unverified";
+
 export type DocumentOut = {
     id: string;
     title: string;
     text: string;
     metadata: Record<string, string>;
+    trust_level?: TrustLevel;
     created_at?: string;
     chunk_count?: number;
     processing_status?: string;
@@ -392,7 +396,22 @@ export type ChunkOut = {
     title: string;
     snippet: string;
     score: number;
+    trust_level?: TrustLevel;
 };
+
+// A retrieved document that source screening withheld from the answer or kept
+// and flagged. `matched_spans` is document text and may be attacker-written:
+// render it as plain text only.
+export type ScreenedSource = {
+    document_id: string;
+    title: string;
+    trust_level: TrustLevel;
+    reason: string;
+    detector: string;
+    matched_spans: string[];
+};
+
+export type ConfidenceCap = "hallucination_check" | "evidence_contract" | "no_generator";
 
 export type PipelineStep = {
     name: string;
@@ -440,9 +459,10 @@ export type QueryResponse = {
         snippet_preview?: string;
         citation_number?: number;
         score?: number;
+        trust_level?: TrustLevel;
     }>;
     trace_id: string;
-    metrics: Record<string, number | string>;
+    metrics: Record<string, number | string | boolean>;
     steps: PipelineStep[];
     confidence?: {
         overall: number;
@@ -451,9 +471,17 @@ export type QueryResponse = {
             generation?: number;
             citation?: number;
         };
-        hallucination_pass?: boolean;
-        evidence_contract_pass?: boolean;
+        // null means the check did not run.
+        hallucination_pass?: boolean | null;
+        evidence_contract_pass?: boolean | null;
+        // Checks that lowered `overall` below `uncapped`.
+        capped_by?: Array<ConfidenceCap | string>;
+        uncapped?: number;
+        // Present when no model produced the answer.
+        reason?: string;
     };
+    withheld_sources?: ScreenedSource[];
+    flagged_sources?: ScreenedSource[];
     trace_bundle_available?: boolean;
     needs_clarification?: boolean;
     // 3.0: New grounding and cache fields
