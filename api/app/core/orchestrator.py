@@ -25,6 +25,7 @@ from typing import Any, cast
 from ..schemas.config import AppConfig
 from .abstention import AbstentionResult, get_abstention_rules
 from .adaptive_gate import AdaptiveGate, GateDecision
+from .answer_confidence import build_confidence_block, recap_cached_confidence
 from .artifact_builder import ArtifactStatus, get_artifact_builder
 from .budget_planner import BudgetClass, BudgetPlanner
 from .cache import RetrievalMode, get_cache_manager
@@ -98,6 +99,15 @@ def _pipeline_step_log_record(trace_id: str, step: PipelineStep) -> dict[str, An
         "duration_ms": step.duration_ms,
         "status": step.status,
     }
+
+
+def _no_generator_reason(gen_details: dict[str, Any]) -> str | None:
+    """Say why the answer text did not come from a model, or None if it did."""
+    if gen_details.get("fallback"):
+        return "No provider configured; the answer is a context summary, not a generated answer."
+    if gen_details.get("status") == "error":
+        return "The provider request failed; the answer is a fallback message."
+    return None
 
 
 class Orchestrator:
@@ -926,6 +936,10 @@ class Orchestrator:
             # Return cached result with updated trace
             cached_result["steps"] = [pipeline_step_to_public_dict(s) for s in pipeline_steps]
             cached_result["from_cache"] = True
+            # Entries written before confidence caps existed still carry the raw
+            # reflection score; cap them on the way out.
+            if "confidence" in cached_result:
+                cached_result["confidence"] = recap_cached_confidence(cached_result["confidence"])
             return cached_result
 
         cache_step_details["cache_hit"] = False
@@ -1243,6 +1257,8 @@ class Orchestrator:
         accumulated_chunks = []
         current_query = hyde_enhanced_query if cfg_use_hyde else query
         retrieval_verdict = None
+        eval_result = None
+        plan_coverage_ratio: float | None = None
         plan_queries = [s.query for s in plan.steps if getattr(s, "query", None)]
 
         target_coverage = getattr(plan, "coverage_target", 0.75)
@@ -1715,9 +1731,9 @@ class Orchestrator:
             abstention_result = self._abstention_rules.check(
                 chunks=chunks,
                 retrieval_verdict=retrieval_verdict,
-                verdict_confidence=eval_result.confidence if 'eval_result' in dir() else 0.5,
+                verdict_confidence=eval_result.confidence if eval_result is not None else 0.5,
                 coverage_ratio=final_coverage_ratio,
-                plan_coverage_ratio=plan_coverage_ratio if 'plan_coverage_ratio' in dir() else 0.5,
+                plan_coverage_ratio=plan_coverage_ratio if plan_coverage_ratio is not None else 0.5,
                 query=query,
             )
 
@@ -2030,6 +2046,7 @@ The retrieved evidence contains some conflicting information. When you encounter
             conflict_instruction,
             allow_flare=True,
         )
+        no_generator_reason = _no_generator_reason(gen_details)
 
         def run_firewall_step(
             step_name: str,
@@ -2145,24 +2162,27 @@ The retrieved evidence contains some conflicting information. When you encounter
                     f"compression_contract_retry_{contract_retries}",
                     chunks,
                 )
-                answer, _ = await run_generation_step(
+                answer, retry_gen_details = await run_generation_step(
                     f"generation_contract_retry_{contract_retries}",
                     context,
                     citations,
                     conflict_instruction,
                     allow_flare=False,
                 )
+                no_generator_reason = _no_generator_reason(retry_gen_details)
                 emit_progress(
                     f"generation_contract_retry_{contract_retries}",
                     detail="Verification successful. Finalizing answer...",
                     items_done=contract_retries,
                     items_total=max_evidence_contract_retries
                 )
-                answer, _ = run_firewall_step(
+                answer, retry_firewall_details = run_firewall_step(
                     f"verification_contract_retry_{contract_retries}",
                     answer,
                     chunks,
                 )
+                # The retry replaced the answer, so its firewall result is the one that counts.
+                firewall_passed = retry_firewall_details.get("meets_threshold", True)
                 # Loop continues for another contract check
                 if contract_retries >= max_evidence_contract_retries:
                     break
@@ -2330,7 +2350,7 @@ The retrieved evidence contains some conflicting information. When you encounter
 
             if on_stage:
                 on_stage("generation_retry")
-            answer, _ = await run_generation_step(
+            answer, retry_gen_details = await run_generation_step(
                 "generation_retry",
                 context,
                 citations,
@@ -2338,6 +2358,7 @@ The retrieved evidence contains some conflicting information. When you encounter
                 allow_flare=False,
                 extra_details={"retry": True},
             )
+            no_generator_reason = _no_generator_reason(retry_gen_details)
 
         # Calculate final metrics
         answer, pii_redacted = self._maybe_redact_pii(answer)
@@ -2357,6 +2378,17 @@ The retrieved evidence contains some conflicting information. When you encounter
             retrieval_mode = "raptor"
         flare_retrievals = int(gen_details.get("flare_retrievals", 0)) if gen_details else 0
         firewall_pass_rate = firewall_details.get("pass_rate", 1.0)
+        confidence_block = build_confidence_block(
+            reflection_confidence=reflection_result.confidence if reflection_result else None,
+            factors={
+                "retrieval": min(1.0, final_coverage_ratio / target_coverage) if target_coverage > 0 else 0.5,
+                "generation": reflection_result.confidence if reflection_result else 0.5,
+                "citation": citation_result.pass_rate if citation_result else 0.5,
+            },
+            hallucination_pass=firewall_passed,
+            evidence_contract_pass=contract_passed,
+            no_generator_reason=no_generator_reason,
+        )
         memory_result = None
         if conversation_id and self._memory is not None:
             memory_result = self._memory.record_exchange(
@@ -2390,7 +2422,7 @@ The retrieved evidence contains some conflicting information. When you encounter
                 "firewall_pass_rate": firewall_pass_rate,
                 "quality_rating": reflection_result.quality.value if reflection_result else "unknown",
                 "answer_quality": reflection_result.quality.value if reflection_result else "unknown",
-                "answer_confidence": reflection_result.confidence if reflection_result else 0.0,
+                "answer_confidence": confidence_block["overall"],
                 "faithfulness": ragas_metrics.faithfulness,
                 "coherence": ragas_metrics.overall_score,
                 "ragas": ragas_metrics.to_dict(),
@@ -2442,7 +2474,7 @@ The retrieved evidence contains some conflicting information. When you encounter
                 "firewall_pass_rate": firewall_pass_rate,
                 "quality_rating": reflection_result.quality.value if reflection_result else "unknown",
                 "answer_quality": reflection_result.quality.value if reflection_result else "unknown",
-                "answer_confidence": reflection_result.confidence if reflection_result else 0.0,
+                "answer_confidence": confidence_block["overall"],
                 "faithfulness": ragas_metrics.faithfulness,
                 "coherence": ragas_metrics.overall_score,
                 "ragas": ragas_metrics.to_dict(),
@@ -2457,16 +2489,7 @@ The retrieved evidence contains some conflicting information. When you encounter
                 "memory_score": memory_result.get("memory_score", 0.0) if memory_result else 0.0,
                 "conversation_id": conversation_id or "",
             },
-            "confidence": {
-                "overall": reflection_result.confidence if reflection_result else 0.5,
-                "factors": {
-                    "retrieval": min(1.0, final_coverage_ratio / target_coverage) if target_coverage > 0 else 0.5,
-                    "generation": reflection_result.confidence if reflection_result else 0.5,
-                    "citation": citation_result.pass_rate if 'citation_result' in dir() and citation_result else 0.5,
-                },
-                "hallucination_pass": firewall_passed if 'firewall_passed' in dir() else None,
-                "evidence_contract_pass": contract_passed if 'contract_passed' in dir() else None,
-            },
+            "confidence": confidence_block,
             "steps": steps_out,
         }
 
@@ -2489,7 +2512,7 @@ The retrieved evidence contains some conflicting information. When you encounter
                 "reflection_quality": reflection_result.quality.value if reflection_result else "unknown",
                 "retrieval_verdict": retrieval_verdict.value if retrieval_verdict else "unknown",
             },
-            citation_check=citation_details if 'citation_details' in dir() else {},
+            citation_check=citation_details,
             total_duration_ms=total_duration_ms,
         )
         result["trace_bundle_available"] = True
@@ -2805,15 +2828,17 @@ Be helpful, accurate, and concise."""
                 "pii_redacted": pii_redacted,
             },
             "steps": steps_out,
-            "confidence": {
-                "overall": 0.0,
-                "factors": {
+            "confidence": build_confidence_block(
+                reflection_confidence=0.0,
+                factors={
                     "retrieval": abstention_result.details.get("avg_chunk_score", 0.0),
                     "coverage": abstention_result.details.get("coverage_ratio", 0.0),
                 },
-                "abstained": True,
-                "abstention_reason": abstention_result.reason.value if abstention_result.reason else "unknown",
-            },
+                extra={
+                    "abstained": True,
+                    "abstention_reason": abstention_result.reason.value if abstention_result.reason else "unknown",
+                },
+            ),
         }
 
     # =========================================================================
