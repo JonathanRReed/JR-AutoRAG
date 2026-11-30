@@ -9,6 +9,7 @@ does. When active, nothing that leaves answer() or is persisted for the query
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -231,7 +232,13 @@ async def test_streaming_never_emits_raw_tokens_when_active(tmp_path, monkeypatc
     assert tokens, "the redacted answer must still reach the stream"
     assert_no_pii(stream, "token stream")
     assert_no_pii("\n".join(events), "step and progress events")
-    assert stream == result["answer"]
+    # The stream carries each generation's redacted text, as the unredacted
+    # path carries each generation's raw text. The final result is the
+    # source of truth for the answer, since later steps can still change it.
+    generations = [e for e in events if '"name": "generation' in e]
+    assert generations
+    assert stream == redact_text(REPEATED)[0] * len(generations)
+    assert_no_pii(result["answer"], "answer")
 
 
 @pytest.mark.asyncio
@@ -242,6 +249,111 @@ async def test_streaming_unchanged_when_inactive(tmp_path, monkeypatch):
     await ask(pipeline, on_token=tokens.append)
 
     assert EMAIL in "".join(tokens)
+
+
+DOB = "04/12/1987"
+LONG_RAW_ANSWER = (
+    f"Dana Whitfield handles payroll for the whole office and answers most questions "
+    f"within a day. Write to {EMAIL} or call {PHONE} on weekdays before five. "
+    f"Her SSN on file is {SSN}, and she was born on {DOB} in Austin, Texas [1]. "
+    "Questions about bonuses go through the same contact, and so do tax forms."
+)
+
+
+class CharStreamingProvider:
+    """Fake LLM that streams one character at a time and records the stream."""
+
+    def __init__(self, sink: list[str]) -> None:
+        self.sink = sink
+        self.emitted_before_last_char: int | None = None
+
+    async def chat(self, messages, **kwargs) -> str:
+        return LONG_RAW_ANSWER
+
+    async def chat_stream(self, messages, **kwargs) -> AsyncIterator[str]:
+        for index, char in enumerate(LONG_RAW_ANSWER):
+            if index == len(LONG_RAW_ANSWER) - 1 and self.emitted_before_last_char is None:
+                self.emitted_before_last_char = len("".join(self.sink))
+            yield char
+
+
+@pytest.mark.asyncio
+async def test_streaming_is_incremental_and_redacted_char_by_char(tmp_path, monkeypatch):
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True)
+    tokens: list[str] = []
+    steps: list[str] = []
+    provider = CharStreamingProvider(tokens)
+    pipeline["orchestrator"]._provider = provider
+
+    await ask(pipeline, on_token=tokens.append, on_step=lambda step: steps.append(step.name))
+
+    stream = "".join(tokens)
+    for value in (*PII, DOB):
+        assert value not in stream
+    generations = [name for name in steps if name.startswith("generation")]
+    assert stream == redact_text(LONG_RAW_ANSWER)[0] * len(generations)
+    # Real streaming: most of the answer arrives while the model is still
+    # generating, in many pieces, not as one chunk at the end.
+    assert provider.emitted_before_last_char is not None
+    assert provider.emitted_before_last_char > len(LONG_RAW_ANSWER) // 2
+    assert len(tokens) > 20
+
+
+def cache_files_bytes(db_path: Path) -> bytes:
+    data = b""
+    for path in db_path.parent.glob(db_path.name + "*"):
+        data += path.read_bytes()
+    return data
+
+
+@pytest.mark.asyncio
+async def test_disk_cache_file_never_holds_the_raw_question(tmp_path, monkeypatch):
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True)
+    question = f"Who handles payroll? My SSN is {SSN} and my email is {EMAIL}."
+
+    await pipeline["orchestrator"].answer(question, conversation_id="conv-1")
+
+    disk_cache = pipeline["disk_cache"]
+    rows = disk_cache._get_conn().execute("SELECT query_normalized FROM query_cache").fetchall()
+    assert rows, "the answer should have been cached"
+    assert all(row[0] == "" for row in rows)
+    disk_cache.close()
+    data = cache_files_bytes(tmp_path / "query-cache.db")
+    for value in (SSN, EMAIL, "who handles payroll"):
+        assert value.encode() not in data, f"{value!r} found in the cache database file"
+
+
+def test_disk_cache_does_not_store_question_text_and_still_hits(tmp_path):
+    db_path = tmp_path / "cache.db"
+    cache = DiskQueryCache(QueryCacheConfig(db_path=db_path))
+    question = f"Reach me at {EMAIL}"
+    result = {"answer": "ok", "chunks": [], "sources": [], "steps": [], "metrics": {}}
+
+    cache.set(question, result, corpus_version="v1")
+
+    assert cache.get(question, corpus_version="v1") == result
+    cache.close()
+    assert EMAIL.encode() not in cache_files_bytes(db_path)
+
+
+def test_disk_cache_scrubs_question_text_from_older_databases(tmp_path):
+    db_path = tmp_path / "cache.db"
+    DiskQueryCache(QueryCacheConfig(db_path=db_path)).close()
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "INSERT INTO query_cache VALUES (?, ?, '', 1, 'balanced', '{}', ?, ?, 0)",
+        ("k", f"reach me at {EMAIL}", b"{}", 0.0),
+    )
+    conn.commit()
+    conn.close()
+    assert EMAIL.encode() in db_path.read_bytes()
+
+    DiskQueryCache(QueryCacheConfig(db_path=db_path)).close()
+
+    assert EMAIL.encode() not in cache_files_bytes(db_path)
+    conn = sqlite3.connect(db_path)
+    assert conn.execute("SELECT key, query_normalized FROM query_cache").fetchall() == [("k", "")]
+    conn.close()
 
 
 @pytest.mark.asyncio

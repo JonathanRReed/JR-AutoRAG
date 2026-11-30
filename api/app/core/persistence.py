@@ -368,6 +368,15 @@ class DiskQueryCache(DiskCacheBase):
             CREATE INDEX IF NOT EXISTS idx_query_corpus
             ON query_cache(query_normalized, corpus_version)
         """)
+        # query_normalized is never read: lookups go by the hashed key. It
+        # used to hold the question text, which can contain personal data,
+        # so older databases are scrubbed. secure_delete overwrites the old
+        # text on disk instead of leaving it in free pages.
+        if conn.execute(
+            "SELECT 1 FROM query_cache WHERE query_normalized != '' LIMIT 1"
+        ).fetchone():
+            conn.execute("PRAGMA secure_delete = ON")
+            conn.execute("UPDATE query_cache SET query_normalized = ''")
         conn.commit()
 
     def _normalize_query(self, query: str) -> str:
@@ -523,7 +532,6 @@ class DiskQueryCache(DiskCacheBase):
         key = self._make_key(
             query, corpus_version, retrieval_mode, preset_id, model_ids, scope_key
         )
-        normalized = self._normalize_query(query)
         model_str = json.dumps(model_ids or {}, sort_keys=True)
         conn = self._get_conn()
 
@@ -553,7 +561,7 @@ class DiskQueryCache(DiskCacheBase):
         """,
             (
                 key,
-                normalized,
+                "",  # query_normalized: kept for schema compatibility, never read
                 corpus_version,
                 retrieval_mode,
                 preset_id,

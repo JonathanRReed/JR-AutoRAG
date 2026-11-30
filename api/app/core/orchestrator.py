@@ -53,7 +53,13 @@ from .learned_router import LearnedRouter, RouteDecision, RoutingOutcome
 from .local_first import LocalFirstRegistry
 from .memory import ConversationMemory
 from .persistence import get_disk_query_cache
-from .pii_detector import PIIRedactionState, pii_redaction_state, redact_payload, redact_text
+from .pii_detector import (
+    PIIRedactionState,
+    StreamingRedactor,
+    pii_redaction_state,
+    redact_payload,
+    redact_text,
+)
 from .planner import Planner, PlanStep
 from .prompt_guard import CITATION_POLICY_PROMPT
 from .providers import LLMProvider, ProviderError, ProviderFactory
@@ -133,6 +139,23 @@ class _RequestRedactor:
     def __init__(self, active: bool) -> None:
         self.active = active
         self.redacted = False
+        self._token_stream: StreamingRedactor | None = None
+
+    def token_sink(
+        self, on_token: Callable[[str], None] | None
+    ) -> Callable[[str], None] | None:
+        """Wrap ``on_token`` so streamed text is redacted as it is generated."""
+        if not self.active or on_token is None:
+            return on_token
+        self._token_stream = StreamingRedactor(on_token)
+        return self._token_stream.feed
+
+    def end_token_stream(self) -> None:
+        """Emit the held-back tail of one generation's token stream."""
+        if self._token_stream is None:
+            return
+        self._token_stream.flush()
+        self.redacted = self.redacted or self._token_stream.redacted
 
     def text(self, value: str) -> str:
         if not self.active or not isinstance(value, str):
@@ -978,22 +1001,18 @@ class Orchestrator:
         see. Redaction wraps the outside and decides what leaves the service or
         is stored, so screening fields are redacted like any other text.
 
-        When redaction is active, raw model tokens are held back from
-        ``on_token`` and the redacted answer is emitted once at the end.
+        When redaction is active, tokens still stream: each generation's
+        text is redacted as it arrives and only the last few dozen characters
+        are held back until it is safe to emit them (see StreamingRedactor).
+        As without redaction, the final ``result`` is the source of truth for
+        the answer, since later steps can still change it.
         """
         redactor = _RequestRedactor(self.pii_redaction_state().active)
-        token_sink = on_token
-        tokens_held = False
-        if redactor.active and on_token is not None:
-            def token_sink(_token: str) -> None:
-                nonlocal tokens_held
-                tokens_held = True
-
         result = await self._answer_screened(
             query,
             document_ids=document_ids,
             on_step=on_step,
-            on_token=token_sink,
+            on_token=redactor.token_sink(on_token),
             on_stage=on_stage,
             on_progress=on_progress,
             history=history,
@@ -1003,10 +1022,8 @@ class Orchestrator:
             cache_scope=cache_scope,
             redactor=redactor,
         )
-        result = redactor.result(result)
-        if tokens_held and on_token is not None and result.get("answer"):
-            on_token(result["answer"])
-        return result
+        redactor.end_token_stream()
+        return redactor.result(result)
 
     async def _answer_screened(
         self,
@@ -2466,6 +2483,7 @@ For each question:
                     gen_details["status"] = "error"
                     gen_details["error"] = PUBLIC_PROVIDER_ERROR_MESSAGE
 
+            redactor.end_token_stream()
             citation_payload, chunk_list = with_flare_passages(citation_payload, chunk_list)
             if flare_added:
                 gen_details["flare_sources_added"] = len(flare_added)
@@ -3156,6 +3174,7 @@ Be helpful, accurate, and concise."""
                 gen_details["status"] = "error"
                 gen_details["error"] = PUBLIC_PROVIDER_ERROR_MESSAGE
 
+        redactor.end_token_stream()
         record_step(self._make_step("generation", gen_start, gen_start_time, gen_details))
 
         total_duration_ms = sum(s.duration_ms for s in pipeline_steps)

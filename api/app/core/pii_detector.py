@@ -19,7 +19,8 @@ from __future__ import annotations
 import logging
 import os
 import re
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
@@ -148,6 +149,20 @@ _BIRTH_CONTEXT_AFTER = 20
 def _has_birth_context(text: str, start: int, end: int) -> bool:
     window = text[max(0, start - _BIRTH_CONTEXT_BEFORE):end + _BIRTH_CONTEXT_AFTER]
     return _BIRTH_CONTEXT.search(window) is not None
+
+
+# Longest text each value pattern above can match. EMAIL has no upper bound,
+# but it can never contain whitespace. The longest look-behind is IP_ADDRESS's
+# "version" plus two spaces. tests/test_pii_stream_redaction.py checks these
+# numbers against the compiled patterns.
+PII_MAX_MATCH_LEN = {
+    PIIType.PHONE: 17,
+    PIIType.SSN: 11,
+    PIIType.CREDIT_CARD: 19,
+    PIIType.IP_ADDRESS: 15,
+    PIIType.DATE_OF_BIRTH: 10,
+}
+PII_MAX_LOOKBEHIND = len("version") + 2
 
 
 # Sensitive keyword patterns (lower confidence)
@@ -476,6 +491,25 @@ def pii_redaction_state(required: bool) -> PIIRedactionState:
     )
 
 
+def _value_matches(text: str, detector: PIIDetector, start_at: int = 0) -> list[PIIMatch]:
+    """Matches that ``redact_text`` replaces, starting at or after ``start_at``.
+
+    Sensitive keywords are dropped. Overlapping matches (an SSN that also
+    looks like a phone number) are collapsed to the earliest, longest one so
+    replacement offsets stay valid.
+    """
+    matches = [
+        m for m in detector.detect(text).matches
+        if m.pii_type is not PIIType.UNKNOWN and m.start >= start_at
+    ]
+    kept: list[PIIMatch] = []
+    for match in sorted(matches, key=lambda m: (m.start, -m.length)):
+        if kept and match.start < kept[-1].end:
+            continue
+        kept.append(match)
+    return kept
+
+
 def redact_text(text: str, detector: PIIDetector | None = None) -> tuple[str, bool]:
     """Redact PII values from text. Returns (text, changed).
 
@@ -486,17 +520,104 @@ def redact_text(text: str, detector: PIIDetector | None = None) -> tuple[str, bo
     if not text:
         return text, False
     detector = detector or get_pii_detector()
-    matches = [m for m in detector.detect(text).matches if m.pii_type is not PIIType.UNKNOWN]
-    if not matches:
+    kept = _value_matches(text, detector)
+    if not kept:
         return text, False
-    # Overlapping matches (an SSN that also looks like a phone number) are
-    # collapsed to the earliest, longest one so replacement offsets stay valid.
-    kept: list[PIIMatch] = []
-    for match in sorted(matches, key=lambda m: (m.start, -m.length)):
-        if kept and match.start < kept[-1].end:
-            continue
-        kept.append(match)
     return detector.redact(text, kept), True
+
+
+# Text closer than this to the end of a token stream can still change. A
+# value with spaces in it (phone, SSN, card number) can be completed by the
+# next token and needs one more character for its trailing \b or (?!\w)
+# check, and a date turns into a date of birth when "born" follows it within
+# _BIRTH_CONTEXT_AFTER characters.
+STREAM_HOLD_BACK = max(PII_MAX_MATCH_LEN.values()) + 1 + _BIRTH_CONTEXT_AFTER
+
+# Text kept before the emitted point, so a new match sees the same
+# look-behind and birth context it would see in the whole answer, and a
+# fragment at the start of the kept text cannot form a match that reaches
+# the unemitted part.
+_STREAM_KEEP_BEFORE = (
+    max(_BIRTH_CONTEXT_BEFORE, PII_MAX_LOOKBEHIND) + 2 * max(PII_MAX_MATCH_LEN.values())
+)
+
+
+class StreamingRedactor:
+    """Redact a token stream while it is being generated.
+
+    Tokens are buffered. After each one, the part of the buffer that no later
+    token can change is redacted and passed to ``emit``; the rest waits for
+    more text or for ``flush``. Cuts fall only right after whitespace and
+    never inside a match, so an email address or phone number is never split.
+    Everything emitted, joined, equals ``redact_text`` of the joined tokens.
+
+    Why a cut at least ``STREAM_HOLD_BACK`` characters from the end is safe:
+    a match that crosses the cut contains whitespace, so it is a phone, SSN
+    or card number, at most ``max(PII_MAX_MATCH_LEN)`` long, and is already
+    fully in the buffer, so it is seen now and the cut moves before it. A
+    match wholly before the cut depends only on text up to the cut plus its
+    look-ahead and birth context, which is also already in the buffer.
+    """
+
+    def __init__(self, emit: Callable[[str], None], detector: PIIDetector | None = None) -> None:
+        self._emit = emit
+        self._detector = detector
+        self._buffer = ""
+        self._done = 0  # self._buffer[:self._done] has been emitted
+        self.redacted = False
+
+    def feed(self, token: str) -> None:
+        if not token:
+            return
+        self._buffer += token
+        cut = self._cut_at_or_before(len(self._buffer) - STREAM_HOLD_BACK)
+        if cut <= self._done:
+            return
+        matches = self._pending_matches()
+        moved = True
+        while moved and cut > self._done:
+            moved = False
+            for match in matches:
+                if match.start < cut < match.end:
+                    cut = self._cut_at_or_before(match.start)
+                    moved = True
+                    break
+        if cut > self._done:
+            self._emit_until(cut, matches)
+
+    def flush(self) -> None:
+        """Emit the rest of the buffer, redacted, and start a new stream."""
+        if self._done < len(self._buffer):
+            self._emit_until(len(self._buffer), self._pending_matches())
+        self._buffer = ""
+        self._done = 0
+
+    def _cut_at_or_before(self, limit: int) -> int:
+        """Largest position <= limit that follows whitespace, else the emitted point."""
+        for pos in range(min(limit, len(self._buffer)), self._done, -1):
+            if self._buffer[pos - 1].isspace():
+                return pos
+        return self._done
+
+    def _pending_matches(self) -> list[PIIMatch]:
+        return _value_matches(self._buffer, self._detector or get_pii_detector(), self._done)
+
+    def _emit_until(self, cut: int, matches: list[PIIMatch]) -> None:
+        segment = self._buffer[self._done:cut]
+        local = [
+            replace(m, start=m.start - self._done, end=m.end - self._done)
+            for m in matches
+            if m.end <= cut
+        ]
+        if local:
+            self.redacted = True
+            segment = (self._detector or get_pii_detector()).redact(segment, local)
+        if segment:
+            self._emit(segment)
+        # Keep only the context later matches can look back into.
+        drop = max(0, cut - _STREAM_KEEP_BEFORE)
+        self._buffer = self._buffer[drop:]
+        self._done = cut - drop
 
 
 def redact_payload(value: Any, detector: PIIDetector | None = None) -> tuple[Any, bool]:
@@ -553,4 +674,5 @@ __all__ = [
     "pii_redaction_state",
     "redact_text",
     "redact_payload",
+    "StreamingRedactor",
 ]
