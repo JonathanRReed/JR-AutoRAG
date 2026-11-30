@@ -219,8 +219,10 @@ def test_unranked_corrective_context_is_available_without_reserved_token_budget(
 async def test_multi_resolution_context_cannot_reorder_ranked_evidence(pipeline, monkeypatch):
     orchestrator, engine = pipeline
     orchestrator._config.retrieval.multi_resolution = True
+    # Derived context names its source document; screening drops text without one.
+    source_id = engine._docs.list()[0].id
     monkeypatch.setattr(orchestrator, "_multi_resolution_expand", lambda *args: [
-        EvidenceChunk("context", "Context", "Orion launch context.", 1000.0),
+        EvidenceChunk("context", "Context", "Orion launch context.", 1000.0, doc_id=source_id),
     ])
     result = await orchestrator.answer("Orion launch")
     assert result["chunks"][-1]["id"] == "context"

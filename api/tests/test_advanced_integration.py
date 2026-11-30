@@ -18,8 +18,18 @@ from app.core.flare import FLAREConfig, FLAREGenerator, FLAREStep
 from app.core.gatherer import EvidenceChunk
 from app.core.graph_rag import Community, Entity, EntityType, GraphRAG, Relationship
 from app.core.orchestrator import Orchestrator
+from app.core.documents import Document, DocumentStore
 from app.core.source_screening import SourceScreener
 from app.core.hallucination_firewall import FirewallResult, HallucinationFirewall
+
+
+def _plain_store(tmp_path):
+    """A store holding the 'allowed' and 'secret' documents, neither of which addresses the assistant."""
+    store = DocumentStore(tmp_path / "documents.db")
+    store.upsert(Document(id="allowed", title="Allowed", text="allowed public content", metadata={}))
+    store.upsert(Document(id="secret", title="Secret", text="secret confidential content", metadata={}))
+    return store
+
 
 # ============================================================================
 # Test Fixtures
@@ -198,7 +208,7 @@ class TestGraphRAGIntegration:
         assert restored.chunk_documents == {"allowed-0": "allowed"}
 
     @pytest.mark.asyncio
-    async def test_orchestrator_graph_build_only_uses_scoped_documents(self):
+    async def test_orchestrator_graph_build_only_uses_scoped_documents(self, tmp_path):
         """Scoped GraphRAG builds must not send out-of-scope chunks to the LLM provider."""
 
         class RecordingProvider:
@@ -210,7 +220,7 @@ class TestGraphRAGIntegration:
                 return '{"entities": [{"name": "Allowed", "type": "CONCEPT", "description": "allowed"}], "relationships": []}'
 
         orchestrator = Orchestrator.__new__(Orchestrator)
-        orchestrator._source_screener = SourceScreener()  # no store: nothing to withhold
+        orchestrator._source_screener = SourceScreener(_plain_store(tmp_path))
         orchestrator._config = SimpleNamespace(retrieval=SimpleNamespace(graph=True))
         orchestrator._provider = RecordingProvider()
         orchestrator._chunk_records = [
@@ -230,7 +240,7 @@ class TestGraphRAGIntegration:
         assert orchestrator._graph_scope_document_ids == ("allowed",)
 
     @pytest.mark.asyncio
-    async def test_orchestrator_graph_retrieval_respects_scope_and_entity_api(self):
+    async def test_orchestrator_graph_retrieval_respects_scope_and_entity_api(self, tmp_path):
         """Graph retrieval should use Entity objects and omit out-of-scope communities."""
         graph = GraphRAG()
         graph._graph = object()
@@ -253,7 +263,7 @@ class TestGraphRAGIntegration:
         ]
 
         orchestrator = Orchestrator.__new__(Orchestrator)
-        orchestrator._source_screener = SourceScreener()  # no store: nothing to withhold
+        orchestrator._source_screener = SourceScreener(_plain_store(tmp_path))
         orchestrator._graph_rag = graph
         orchestrator._graph_scope_document_ids = ("allowed",)
 

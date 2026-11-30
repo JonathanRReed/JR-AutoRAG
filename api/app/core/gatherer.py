@@ -7,9 +7,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .retrieval import RetrievalEngine, RetrievalResult
+from .source_screening import result_source_document_id
 
 if TYPE_CHECKING:
     from .source_screening import SourceScreener
+
+# Upper bound on the one refill call: top_k times this.
+_MAX_REFILL_FACTOR = 4
 
 
 @dataclass
@@ -18,6 +22,7 @@ class EvidenceChunk:
     title: str
     snippet: str
     score: float
+    # Id of the stored document the text came from (never a chunk id).
     doc_id: str | None = None
     # One-based position in one engine response, after reranking and MMR.
     # score remains the query-local diagnostic supplied by that engine.
@@ -27,6 +32,9 @@ class EvidenceChunk:
     novelty_text: str | None = None
     # Trust level of the source document, set by source screening.
     trust_level: str = "unverified"
+    # Text derived from several documents (a graph community summary) lists
+    # every one of them here; screening then requires all of them to pass.
+    source_document_ids: tuple[str, ...] = ()
 
 
 def aggregate_evidence(chunks: list[EvidenceChunk]) -> list[EvidenceChunk]:
@@ -73,6 +81,30 @@ class Gatherer:
         routing_params: dict | None = None,
         on_progress: Callable[[str, float], None] | None = None,
     ) -> EvidenceBundle:
+        results, cache_info = await self._retrieve(query, top_k, document_ids, routing_params, on_progress)
+        chunks = self._to_chunks(results)
+        if self._source_screener is not None:
+            screened = self._source_screener.screen_chunks(chunks)
+            dropped = len(chunks) - len(screened)
+            if dropped and top_k and len(results) >= top_k:
+                # Withheld text must not use up retrieval slots. One wider
+                # call, bounded, then keep the first top_k usable chunks.
+                refill_k = min(top_k * _MAX_REFILL_FACTOR, top_k + max(top_k, 2 * dropped))
+                results, cache_info = await self._retrieve(query, refill_k, document_ids, routing_params, on_progress)
+                screened = self._source_screener.screen_chunks(self._to_chunks(results))[:top_k]
+            chunks = screened
+        coverage = min(1.0, len(chunks) / top_k) if top_k else 0.0
+        token_estimate = sum(len(chunk.snippet.split()) for chunk in chunks)
+        return EvidenceBundle(chunks=chunks, coverage=coverage, token_estimate=token_estimate, cache_info=cache_info)
+
+    async def _retrieve(
+        self,
+        query: str,
+        top_k: int,
+        document_ids: list[str] | None,
+        routing_params: dict | None,
+        on_progress: Callable[[str, float], None] | None,
+    ) -> tuple[list[RetrievalResult], dict[str, str]]:
         results: list[RetrievalResult] = await self._retrieval.query(
             query,
             top_k=top_k,
@@ -83,8 +115,11 @@ class Gatherer:
         cache_info = {}
         if hasattr(self._retrieval, "get_last_cache_info"):
             cache_info = self._retrieval.get_last_cache_info()
+        return list(results or []), cache_info
+
+    @staticmethod
+    def _to_chunks(results: list[RetrievalResult]) -> list[EvidenceChunk]:
         chunks = []
-        documents = {}
         for rank, result in enumerate(results, 1):
             chunk_identifier = getattr(result, "chunk_id", None)
             if not chunk_identifier:
@@ -93,20 +128,15 @@ class Gatherer:
             snippet = getattr(result, "chunk_text", None) or result.document.text
             if not snippet.strip():
                 continue
-            documents[result.document.id] = result.document
             chunks.append(
                 EvidenceChunk(
                     id=chunk_identifier,
                     title=result.document.title,
                     snippet=snippet,
                     score=result.score,
-                    doc_id=result.document.id,
+                    doc_id=result_source_document_id(result),
                     retrieval_rank=rank,
                     novelty_text=snippet,
                 )
             )
-        if self._source_screener is not None:
-            chunks = self._source_screener.screen_chunks(chunks, fallback_docs=documents)
-        coverage = min(1.0, len(chunks) / top_k) if top_k else 0.0
-        token_estimate = sum(len(chunk.snippet.split()) for chunk in chunks)
-        return EvidenceBundle(chunks=chunks, coverage=coverage, token_estimate=token_estimate, cache_info=cache_info)
+        return chunks

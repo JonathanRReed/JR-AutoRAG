@@ -485,7 +485,7 @@ class BQRetrievalService:
         for result in results:
             chunks.append(RetrievedChunk(
                 chunk_id=result.chunk_id,
-                doc_id=result.document.id if result.document else "",
+                doc_id=getattr(result, "source_document_id", "") or "",
                 text=result.chunk_text,
                 score=result.score,
                 source=result.document.title if result.document else "",
