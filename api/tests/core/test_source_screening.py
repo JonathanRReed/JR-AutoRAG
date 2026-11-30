@@ -15,7 +15,7 @@ import pytest
 
 from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
-from app.core.documents import DocumentStore
+from app.core.documents import DocumentStore, content_sha256
 from app.core.evidence_contract import EvidenceContractResult
 from app.core.gatherer import Gatherer
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
@@ -23,7 +23,6 @@ from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
 from app.core.providers import ProviderFactory
-from app.core.source_screening import apply_trust
 from app.core.telemetry import TelemetryStore
 from app.schemas.config import AppConfig, RetrievalDefaults
 from app.schemas.query import QueryResponse
@@ -124,6 +123,10 @@ async def ask(orchestrator, stream: bool, **kwargs):
     return result, "".join(tokens)
 
 
+def verify(store, doc_id: str) -> None:
+    store.set_trust(doc_id, "verified", content_sha256(store.get(doc_id).text))
+
+
 def directed_chunk_count(engine, doc_id: str) -> int:
     return sum(1 for chunk_doc, _ in engine._chunks if chunk_doc == doc_id)
 
@@ -206,10 +209,10 @@ async def test_flare_retrieval_is_screened(tmp_path, monkeypatch):
     assert seen_filters and all(f is not None for f in seen_filters)
     retrieved = await orchestrator._retrieval.query(QUESTION, top_k=10)
     directed_id = docs[DIRECTED_TITLE].id
-    # Engines return per-chunk documents with ids "{document_id}-{index}".
-    assert any(r.document.id.startswith(directed_id) for r in retrieved)
+    # Engines return per-chunk documents; the source id is carried separately.
+    assert any(r.source_document_id == directed_id for r in retrieved)
     kept = seen_filters[0](retrieved)
-    assert kept and all(not r.document.id.startswith(directed_id) for r in kept)
+    assert kept and all(r.source_document_id != directed_id for r in kept)
     assert SIBLING_MARKER not in provider.all_text()
     assert DIRECTIVE_MARKER not in provider.all_text()
     assert result["withheld_sources"]
@@ -224,8 +227,8 @@ async def test_verifying_the_document_brings_it_back_flagged(tmp_path, monkeypat
     assert first["withheld_sources"]
 
     directed = store.get(docs[DIRECTED_TITLE].id)
-    apply_trust(directed, "verified")
-    store.upsert(directed)
+    verify(store, directed.id)
+    orchestrator._forget_after_screening_change()  # what the trust endpoint does
     provider.calls.clear()
 
     second, _ = await ask(orchestrator, stream=False)
@@ -310,9 +313,7 @@ async def test_generator_prompt_frames_passages_as_data(tmp_path, monkeypatch):
         tmp_path, monkeypatch, [(ORDINARY_TITLE, ORDINARY_TEXT), (DIRECTED_TITLE, DIRECTED_TEXT)],
         enforce_evidence_contract=False, untrusted_directive_policy="flag",
     )
-    directed = store.get(docs[DIRECTED_TITLE].id)
-    apply_trust(directed, "verified")
-    store.upsert(directed)
+    verify(store, docs[DIRECTED_TITLE].id)
 
     await ask(orchestrator, stream=False)
     first_call = provider.generator_calls()[0]
@@ -355,6 +356,7 @@ async def test_derived_graph_and_raptor_context_of_a_withheld_document_is_droppe
     graph._graph = object()
     graph.entities["leave"] = Entity(name="Leave", type=EntityType.CONCEPT, mentions=[f"{ordinary.id}-0"])
     graph.entities["calendar"] = Entity(name="Calendar", type=EntityType.CONCEPT, mentions=[f"{directed.id}-1"])
+    graph.chunk_documents = {f"{ordinary.id}-0": ordinary.id, f"{directed.id}-1": directed.id}
     graph.communities = [
         Community(id=1, entities=["leave"], summary="leave summary"),
         Community(id=2, entities=["leave", "calendar"], summary=f"calendar summary {SIBLING_MARKER}"),

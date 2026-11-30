@@ -198,7 +198,13 @@ class ContextCompressor:
         passages = []
         chunk_by_id = {chunk.id: chunk for chunk in chunks}
 
-        for i, (chunk_id, sentences) in enumerate(by_source.items(), 1):
+        # Number sources in the caller's chunk order, so [n] means the same
+        # chunk here as in the caller's list.
+        ordered_sources = list(dict.fromkeys(
+            [chunk.id for chunk in chunks if chunk.id in by_source] + list(by_source)
+        ))
+        for i, chunk_id in enumerate(ordered_sources, 1):
+            sentences = by_source[chunk_id]
             # Find original chunk info
             chunk_title = next(
                 (p.chunk_title for p in selected if p.chunk_id == chunk_id),

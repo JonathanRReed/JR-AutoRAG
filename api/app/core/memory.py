@@ -322,6 +322,16 @@ class ConversationMemory:
         """Delete a conversation entirely."""
         self._conversations.pop(conversation_id, None)
 
+    def clear_all(self) -> None:
+        """Forget every stored turn and episodic memory.
+
+        Used when a source's standing changes, so an answer produced while a
+        document was allowed is not replayed as context after it is withheld.
+        """
+        for conversation_id in list(self._conversations):
+            self._conversations[conversation_id] = []
+        self._episodic_memories.clear()
+
 
 __all__ = [
     "ConversationTurn",

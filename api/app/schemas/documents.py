@@ -25,12 +25,20 @@ class DocumentOut(BaseModel):
 
 class DocumentTrustUpdate(BaseModel):
     trust_level: TrustLevelValue
+    content_sha256: str | None = Field(
+        default=None,
+        description=(
+            "Optional SHA-256 of the document text the operator reviewed. If given and the stored "
+            "text differs, the request fails with 409."
+        ),
+    )
 
 
 class DocumentTrustOut(BaseModel):
     document_id: str
     title: str
     trust_level: TrustLevelValue
+    content_sha256: str = Field(description="SHA-256 of the stored text the decision is bound to.")
 
 
 class IngestTextRequest(BaseModel):

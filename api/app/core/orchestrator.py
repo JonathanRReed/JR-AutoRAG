@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -71,9 +72,10 @@ from .source_screening import (
     ScreeningReport,
     SourceScreener,
     begin_screening_report,
+    chunk_source_document_ids,
     current_screening_report,
     end_screening_report,
-    withheld_notice,
+    result_source_document_id,
 )
 
 # Web search disabled for offline-only operation
@@ -193,13 +195,25 @@ class Orchestrator:
         )
         if hasattr(gatherer, "set_source_screener"):
             gatherer.set_source_screener(self._source_screener)
+        if hasattr(retrieval, "set_source_screener"):
+            # Index-time graph builds screen with the same rules.
+            retrieval.set_source_screener(self._source_screener)
+        if hasattr(self._artifact_builder, "set_source_screener"):
+            self._artifact_builder.set_source_screener(self._source_screener)
+        # Content digest of each source document when the chunk records,
+        # trees and graph were taken from the retriever. Derived artifacts
+        # for a document whose text has changed since are not used.
+        self._artifact_source_digests: dict[str, str] = {}
 
     def _untrusted_directive_policy(self) -> str:
         retrieval_config = getattr(self._config, "retrieval", None)
         return getattr(retrieval_config, "untrusted_directive_policy", POLICY_WITHHOLD)
 
     def rebuild(self, config: AppConfig) -> None:
+        previous_policy = self._untrusted_directive_policy() if getattr(self, "_config", None) else None
         self._config = config
+        if previous_policy is not None and previous_policy != self._untrusted_directive_policy():
+            self._forget_after_screening_change()
         self._planner.rebuild(config)
         if config.provider:
             if self._policy_registry is not None:
@@ -224,6 +238,7 @@ class Orchestrator:
                 self._chunk_records = self._retrieval.get_chunk_records()
             except Exception:
                 self._chunk_records = []
+        self._artifact_source_digests = dict(getattr(self._retrieval, "_indexed_source_hashes", None) or {})
 
         # Synchronize GraphRAG if available in retriever
         if hasattr(self._retrieval, "_graph_rag") and self._retrieval._graph_rag:
@@ -256,6 +271,36 @@ class Orchestrator:
 
     def set_planner(self, planner: Planner) -> None:
         self._planner = planner
+
+    def _forget_after_screening_change(self) -> None:
+        """A source's standing changed: drop cached answers and stored turns.
+
+        An answer produced while a document was allowed must not be replayed
+        from cache or from conversation memory after it is withheld.
+        """
+        get_cache_manager().queries.invalidate_all()
+        get_disk_query_cache().clear()
+        memory = getattr(self, "_memory", None)
+        if memory is not None and hasattr(memory, "clear_all"):
+            memory.clear_all()
+
+    def _artifact_is_current(self, doc_id: str) -> bool:
+        """False when a derived artifact was built from text that has since changed."""
+        recorded = (getattr(self, "_artifact_source_digests", None) or {}).get(doc_id)
+        hasher = getattr(self._retrieval, "compute_content_hash", None) if hasattr(self, "_retrieval") else None
+        if recorded is None or hasher is None:
+            # No digest was recorded for this artifact; screening still applies.
+            return True
+        document = self._source_screener.stored_document(doc_id)
+        return document is not None and hasher(document.text) == recorded
+
+    def _screen_derived(self, chunks: list) -> list:
+        """Screen derived context and drop what was built from changed text."""
+        current = [
+            chunk for chunk in chunks
+            if all(self._artifact_is_current(doc_id) for doc_id in chunk_source_document_ids(chunk))
+        ]
+        return self._source_screener.screen_chunks(current)
 
     async def _retrieve_with_raptor(
         self,
@@ -299,7 +344,7 @@ class Orchestrator:
                     ))
 
         # Summaries derive from one document and share its standing.
-        return self._source_screener.screen_chunks(enhanced_chunks)
+        return self._screen_derived(enhanced_chunks)
 
     @staticmethod
     def _normalize_graph_scope(document_ids: list[str] | None) -> tuple[str, ...] | None:
@@ -348,44 +393,58 @@ class Orchestrator:
         if not relevant_entity_names:
             return []
 
-        # Get community summaries for matched entities
-        known_document_ids = self._source_screener_document_ids()
+        # Match communities to the query first, then screen only their sources.
         for community in self._graph_rag.communities:
             community_entity_names = set(community.entities)
-            if self._community_has_withheld_source(community, known_document_ids):
-                # A summary derived from a withheld document is withheld too.
+            if not (relevant_entity_names & community_entity_names and community.summary):
                 continue
-            if relevant_entity_names & community_entity_names and community.summary:
-                chunks.append(EvidenceChunk(
-                    id=f"community_{community.id}",
-                    title=f"Topic: {', '.join(community.entities[:3])}",
-                    snippet=community.summary,
-                    score=0.8,
-                ))
+            sources = self._community_source_documents(community)
+            if not sources:
+                # Missing provenance: the summary cannot be screened, so it is not used.
+                continue
+            chunks.append(EvidenceChunk(
+                id=f"community_{community.id}",
+                title=f"Topic: {', '.join(community.entities[:3])}",
+                snippet=community.summary,
+                score=0.8,
+                source_document_ids=sources,
+            ))
 
-        return chunks[:5]  # Limit community chunks
+        # A summary is used only when every contributing document passes.
+        return self._screen_derived(chunks)[:5]  # Limit community chunks
 
-    def _community_has_withheld_source(self, community: Any, doc_ids: set[str]) -> bool:
+    def _community_source_documents(self, community: Any) -> tuple[str, ...]:
+        """Every document that contributed to a community, or () if any is unknown.
+
+        Contributors are the chunks that mention the community's entities and
+        the chunks behind relationships between them. Chunk ids are mapped
+        through the graph's recorded chunk-to-document table only.
+        """
         graph = self._graph_rag
         if graph is None:
-            return False
-        chunk_documents = getattr(graph, "chunk_documents", {})
-        for name in getattr(community, "entities", []):
-            entity = graph.entities.get(name) if hasattr(graph, "entities") else None
-            for chunk_id in getattr(entity, "mentions", []) or []:
-                doc_id = chunk_documents.get(chunk_id) or next(
-                    (candidate for candidate in doc_ids if str(chunk_id).startswith(candidate)), None
-                )
-                if doc_id and self._source_screener.is_withheld(doc_id):
-                    return True
-        return False
-
-    def _source_screener_document_ids(self) -> set[str]:
-        store = getattr(self._source_screener, "_store", None)
-        try:
-            return {doc.id for doc in store.list()} if store is not None else set()
-        except Exception:
-            return set()
+            return ()
+        chunk_documents = getattr(graph, "chunk_documents", {}) or {}
+        entities = getattr(graph, "entities", {}) or {}
+        members = set(getattr(community, "entities", []) or [])
+        chunk_ids: list[str] = []
+        for name in members:
+            entity = entities.get(name)
+            if entity is None:
+                return ()
+            chunk_ids.extend(getattr(entity, "mentions", []) or [])
+        normalize = getattr(graph, "_normalize_name", lambda value: value)
+        for relationship in getattr(graph, "relationships", []) or []:
+            if normalize(relationship.source) in members and normalize(relationship.target) in members:
+                chunk_ids.extend(relationship.chunk_ids or [])
+        if not chunk_ids:
+            return ()
+        sources: set[str] = set()
+        for chunk_id in chunk_ids:
+            doc_id = chunk_documents.get(chunk_id)
+            if not doc_id:
+                return ()
+            sources.add(str(doc_id))
+        return tuple(sorted(sources))
 
     async def _ensure_graph_context(
         self,
@@ -495,15 +554,6 @@ class Orchestrator:
         except Exception:
             self._hierarchy_ready = False
 
-    def _split_chunk_identifier(self, chunk_id: str) -> tuple[str | None, str | None]:
-        """Split chunk identifier into document and chunk tokens."""
-        if "-" not in chunk_id:
-            return None, None
-        doc_part, _, chunk_part = chunk_id.rpartition("-")
-        if not doc_part or not chunk_part:
-            return None, None
-        return doc_part, chunk_part
-
     def _multi_resolution_expand(
         self,
         chunks: list[EvidenceChunk],
@@ -519,8 +569,12 @@ class Orchestrator:
         expanded: list[EvidenceChunk] = []
         seen_ids = {chunk.id for chunk in chunks}
         for chunk in chunks[:5]:
-            doc_id, chunk_token = self._split_chunk_identifier(chunk.id)
-            if not doc_id or not chunk_token:
+            doc_id = chunk.doc_id
+            prefix = f"{doc_id}-"
+            if not doc_id or chunk.source_document_ids or not chunk.id.startswith(prefix):
+                continue
+            chunk_token = chunk.id[len(prefix):]
+            if not chunk_token:
                 continue
             if document_ids and doc_id not in document_ids:
                 continue
@@ -554,7 +608,7 @@ class Orchestrator:
                     doc_id=doc_id,
                 ))
                 seen_ids.add(sibling_id)
-        return self._source_screener.screen_chunks(expanded)
+        return self._screen_derived(expanded)
 
     async def _run_uncertainty_monitored_generation(
         self,
@@ -569,6 +623,7 @@ class Orchestrator:
         strict_instruction: str,
         continue_instruction: str,
         gen_details: dict[str, Any],
+        context_formatter: Callable[[list], str] | None = None,
     ) -> str:
         """Generate once, then inspect confidence; if low, trigger FLARE refinement."""
         messages = [
@@ -634,6 +689,7 @@ class Orchestrator:
                 answer_instruction=strict_instruction,
                 continue_instruction=continue_instruction,
                 result_filter=self._source_screener.screen_results,
+                context_formatter=context_formatter,
             )
         except Exception as exc:
             gen_details["uncertainty_fallback_error"] = str(exc)
@@ -844,8 +900,8 @@ class Orchestrator:
             isinstance(step, dict) and step.get("name") == "source_screening" for step in steps
         ):
             steps.append(pipeline_step_to_public_dict(self._source_screening_step(report)))
-        if report.withheld:
-            notice = withheld_notice(len(report.withheld))
+        if report.anything_withheld:
+            notice = report.notice()
             answer_text = str(result.get("answer", ""))
             if notice not in answer_text:
                 result["answer"] = f"{answer_text}\n\n{notice}" if answer_text else notice
@@ -856,12 +912,16 @@ class Orchestrator:
         return result
 
     def _trust_for_entry(self, entry: dict, report: ScreeningReport) -> str:
-        entry_id = str(entry.get("chunk_id") or entry.get("id") or "")
-        doc_id = entry.get("doc_id") or next(
-            (candidate for candidate in report.assessments if entry_id.startswith(candidate)), None
-        )
-        assessment = report.assessments.get(doc_id) if doc_id else None
-        return assessment.trust_level if assessment else "unverified"
+        """Trust for a response entry, from its recorded source documents only."""
+        sources = [str(doc_id) for doc_id in (entry.get("source_document_ids") or []) if doc_id]
+        if not sources and entry.get("doc_id"):
+            sources = [str(entry["doc_id"])]
+        if not sources:
+            return "unverified"
+        assessments = [report.assessments.get(doc_id) for doc_id in sources]
+        if all(a is not None and a.trust_level == "verified" and not a.withheld for a in assessments):
+            return "verified"
+        return "unverified"
 
     def _build_withheld_only_response(
         self,
@@ -877,7 +937,7 @@ class Orchestrator:
         record_step(self._source_screening_step(report))
         answer = (
             "No usable evidence remained for this question after source screening. "
-            f"{withheld_notice(len(report.withheld))}"
+            f"{report.notice()}"
         )
         if on_token is not None:
             on_token(answer)
@@ -1791,7 +1851,7 @@ class Orchestrator:
         # document's text stops here. Verified sources go first.
         chunks = order_by_trust(self._source_screener.screen_chunks(chunks))
         screening_report = current_screening_report()
-        if not chunks and screening_report is not None and screening_report.withheld:
+        if not chunks and screening_report is not None and screening_report.anything_withheld:
             return self._build_withheld_only_response(
                 query,
                 screening_report,
@@ -1922,7 +1982,33 @@ class Orchestrator:
         # One random boundary per request delimits the retrieved passages.
         evidence_boundary = new_boundary()
 
-        def run_compression_step(step_name: str, chunk_list: list[EvidenceChunk]) -> tuple[str, list[dict]]:
+        flare_numbers = itertools.count(1)
+
+        def frame_flare_results(results: list) -> str:
+            """Frame FLARE's added passages with the same boundary and labels as the main context."""
+            passages = []
+            for result in results:
+                trust = self._source_screener.trust_of(result_source_document_id(result))
+                document = getattr(result, "document", None)
+                passages.append({
+                    "number": f"A{next(flare_numbers)}",
+                    "chunk_id": getattr(result, "chunk_id", "") or getattr(document, "id", ""),
+                    "title": getattr(document, "title", ""),
+                    "trust_level": trust,
+                    "body": str(getattr(result, "chunk_text", "") or "")[:500],
+                })
+            return render_evidence_block(passages, evidence_boundary)
+
+        def run_compression_step(
+            step_name: str, chunk_list: list[EvidenceChunk]
+        ) -> tuple[str, list[dict], list[EvidenceChunk]]:
+            """Render the context and return the one ordered chunk list.
+
+            Chunk ``n`` of the returned list is the passage numbered [n] in the
+            context and entry n of the citations. Rendering, verification,
+            retries and the response all use this list. Chunks that compression
+            left out of the context follow the numbered ones.
+            """
             if on_stage:
                 on_stage(step_name)
             compression_start_time = datetime.now(UTC)
@@ -1952,6 +2038,10 @@ class Orchestrator:
                     "chunks_total": len(chunk_list),
                 }
                 compression_status = "skipped"
+            chunk_by_id = {chunk.id: chunk for chunk in chunk_list}
+            numbered = [chunk_by_id[passage["chunk_id"]] for passage in passages if passage["chunk_id"] in chunk_by_id]
+            numbered_ids = {chunk.id for chunk in numbered}
+            ordered_chunks = numbered + [chunk for chunk in chunk_list if chunk.id not in numbered_ids]
             context_text = render_evidence_block(passages, evidence_boundary)
             trust_by_chunk = {chunk.id: chunk.trust_level for chunk in chunk_list}
             for citation in citation_payload:
@@ -1965,7 +2055,7 @@ class Orchestrator:
                     status=compression_status,
                 )
             )
-            return context_text, citation_payload
+            return context_text, citation_payload, ordered_chunks
 
         enable_flare = bool(
             self._config
@@ -2006,14 +2096,13 @@ class Orchestrator:
             if extra_details:
                 gen_details.update(extra_details)
             strict_instruction = (
-                "Follow an evidence-first contract: (1) list the exact supporting quotes with citations "
-                "under a short 'Evidence' preface, (2) then write the answer using only those quotes, "
-                "and (3) ensure every factual claim includes an in-line citation. "
-                "Never invent dates or numbers; if unsupported, state 'Unknown' or request more retrieval."
+                "Answer using only the knowledge base passages. Put the bracketed number of its source "
+                "after every factual claim, for example [1]. Quote only text that supports a claim you are "
+                "making. Never invent dates or numbers; if the passages do not support something, say it is unknown."
             )
             continue_instruction = (
-                "Provide just the next sentence of the answer, grounded in the already listed evidence quotes, "
-                "and include the supporting quote with citation. Do not add claims without evidence."
+                "Provide just the next sentence of the answer, grounded in the knowledge base passages, "
+                "with the bracketed number of its source. Do not add claims without evidence."
             )
 
             if provider is None:
@@ -2042,8 +2131,8 @@ For each question:
 5. VERIFY: Confirm each claim has supporting evidence in the context
 
 ## CITATION FORMAT (MANDATORY)
-- Every factual claim needs: "claim [n]." followed by "exact quote" (Source: [n])
-- Number citations sequentially: [1], [2], [3]...
+- Every factual claim ends with the bracketed number of its source: "claim [n]."
+- Use the numbers shown on the passages; do not renumber them.
 - Include a ## Sources section at the end listing each citation
 
 {CITATION_POLICY_PROMPT}
@@ -2081,6 +2170,7 @@ For each question:
                             "answer_instruction": strict_instruction,
                             "continue_instruction": continue_instruction,
                             "result_filter": self._source_screener.screen_results,
+                            "context_formatter": frame_flare_results,
                         }
                         if on_token is not None:
                             flare_result = await self._flare_generator.generate_streaming_with_flare(
@@ -2109,6 +2199,7 @@ For each question:
                                 strict_instruction=strict_instruction,
                                 continue_instruction=continue_instruction,
                                 gen_details=gen_details,
+                                context_formatter=frame_flare_results,
                             )
                         else:
                             messages = [
@@ -2150,7 +2241,7 @@ For each question:
             return answer, gen_details
 
         # Step 3: Context Compression (new!)
-        context, citations = run_compression_step("compression", chunks)
+        context, citations, chunks = run_compression_step("compression", chunks)
 
         # Step 3.5: Conflict Detection
         if on_stage:
@@ -2322,7 +2413,7 @@ Some retrieved sources disagree.
                     items_done=contract_retries,
                     items_total=max_evidence_contract_retries
                 )
-                context, citations = run_compression_step(
+                context, citations, chunks = run_compression_step(
                     f"compression_contract_retry_{contract_retries}",
                     chunks,
                 )
@@ -2507,7 +2598,7 @@ Some retrieved sources disagree.
 
             if on_stage:
                 on_stage("compression_retry")
-            context, citations = run_compression_step("compression_retry", chunks)
+            context, citations, chunks = run_compression_step("compression_retry", chunks)
 
             if on_stage:
                 on_stage("generation_retry")
@@ -2523,8 +2614,8 @@ Some retrieved sources disagree.
         # Source screening summary. The notice names no document content.
         screening_report = current_screening_report() or ScreeningReport()
         record_step(self._source_screening_step(screening_report))
-        if screening_report.withheld:
-            notice = f"\n\n{withheld_notice(len(screening_report.withheld))}"
+        if screening_report.anything_withheld:
+            notice = f"\n\n{screening_report.notice()}"
             answer = f"{answer}{notice}"
             if on_token is not None:
                 on_token(notice)

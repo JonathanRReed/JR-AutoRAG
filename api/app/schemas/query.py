@@ -40,7 +40,12 @@ class ScreenedSourceOut(BaseModel):
     document_id: str
     title: str
     trust_level: Literal["verified", "unverified"]
-    reason: str = Field(description="Stable machine reason, for example 'assistant_directed_text'.")
+    reason: str = Field(
+        description=(
+            "Stable machine reason: 'assistant_directed_text', or 'unresolved_source' when the stored "
+            "document behind retrieved text could not be read."
+        ),
+    )
     detector: str = Field(
         description="Comma-separated detectors that fired: 'assistant_directive' and/or 'prompt_guard:<category>'.",
     )
@@ -74,7 +79,8 @@ class QueryResponse(BaseModel):
         default_factory=list,
         description=(
             "Unverified documents withheld from every model input because they contain text "
-            "addressed to the assistant (policy 'withhold')."
+            "addressed to the assistant (policy 'withhold'), and documents withheld under any policy "
+            "because they could not be resolved (reason 'unresolved_source')."
         ),
     )
     flagged_sources: list[ScreenedSourceOut] = Field(

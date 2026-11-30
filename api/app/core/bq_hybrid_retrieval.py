@@ -614,6 +614,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                     chunk_id=result.chunk_id,
                     start_char=int(result.metadata.get("start_char", 0)),
                     end_char=int(result.metadata.get("end_char", 0)),
+                    source_document_id=doc.id,
                 )
             )
 

@@ -136,6 +136,7 @@ class FLAREGenerator:
         answer_instruction: str | None = None,
         continue_instruction: str | None = None,
         result_filter: Callable[[list], list] | None = None,
+        context_formatter: Callable[[list], str] | None = None,
     ) -> FLAREResult:
         """Generate answer with active retrieval on uncertainty.
 
@@ -250,11 +251,15 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                         all_chunk_ids.update(step.retrieved_chunks)
                         retrieval_count += 1
 
-                        # Add new context
-                        new_context = "\n\n".join([
-                            f"[Additional Context {j+1}]: {r.chunk_text[:500]}"
-                            for j, r in enumerate(results)
-                        ])
+                        # Add new context, framed like the main context when
+                        # the caller supplies a formatter.
+                        if context_formatter is not None:
+                            new_context = context_formatter(list(results))
+                        else:
+                            new_context = "\n\n".join([
+                                f"[Additional Context {j+1}]: {r.chunk_text[:500]}"
+                                for j, r in enumerate(results)
+                            ])
 
                         # Regenerate this sentence with enhanced context
                         regen_messages = [
@@ -311,6 +316,7 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
         answer_instruction: str | None = None,
         continue_instruction: str | None = None,
         result_filter: Callable[[list], list] | None = None,
+        context_formatter: Callable[[list], str] | None = None,
     ) -> FLAREResult:
         """Generate with FLARE and streaming output.
 
@@ -329,6 +335,7 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
             answer_instruction=answer_instruction,
             continue_instruction=continue_instruction,
             result_filter=result_filter,
+            context_formatter=context_formatter,
         )
 
         # Stream the result if callback provided
