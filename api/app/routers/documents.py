@@ -21,6 +21,26 @@ def _invalidate_query_caches_after_document_mutation() -> None:
     get_disk_query_cache().clear()
 
 
+def _create_acl_for_new_document(document_id: str, request: Request) -> None:
+    """Give a newly ingested document its default ACL unless it already has one."""
+    auth_enabled = get_auth().require_auth()
+    user_id = getattr(request.state, "user_id", None)
+    default_public, new_doc_public = resolve_acl_defaults(auth_enabled)
+    enforcer = get_acl_enforcer(default_public=default_public)
+    if enforcer.store.get(document_id) is None:
+        owner_id = user_id or "anonymous"
+        public = new_doc_public if (auth_enabled and user_id) else True
+        enforcer.create_acl_for_document(document_id, owner=owner_id, public=public)
+
+
+def _remove_document(document_id: str, container: ServiceContainer) -> None:
+    """Delete a document, its ACL, its index entries, and any cached answers."""
+    container.document_store.delete(document_id)
+    get_acl_store().delete(document_id)
+    container.retrieval_engine.build()
+    _invalidate_query_caches_after_document_mutation()
+
+
 def _ensure_document_read_access(document_id: str, request: Request) -> None:
     auth_enabled = get_auth().require_auth()
     if not auth_enabled:
@@ -97,7 +117,7 @@ def ingest_text(
     auth_enabled = get_auth().require_auth()
     scopes = getattr(request.state, "scopes", [])
     user_id = getattr(request.state, "user_id", None)
-    default_public, new_doc_public = resolve_acl_defaults(auth_enabled)
+    default_public, _ = resolve_acl_defaults(auth_enabled)
     enforcer = get_acl_enforcer(default_public=default_public)
 
     if auth_enabled and "admin" not in scopes:
@@ -117,10 +137,7 @@ def ingest_text(
             langextract_profile_override=payload.langextract_profile_override,
             langextract_prompt_override=payload.langextract_prompt_override,
         )
-        if enforcer.store.get(result.document_id) is None:
-            owner_id = user_id or "anonymous"
-            public = new_doc_public if (auth_enabled and user_id) else True
-            enforcer.create_acl_for_document(result.document_id, owner=owner_id, public=public)
+        _create_acl_for_new_document(result.document_id, request)
         return IngestResponse(document_id=result.document_id, title=result.title, chunk_count=result.chunk_count)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -146,10 +163,7 @@ def delete_document(
         if not allowed:
             raise HTTPException(status_code=403, detail="Insufficient permissions to delete this document")
 
-    container.document_store.delete(document_id)
-    get_acl_store().delete(document_id)
-    container.retrieval_engine.build()
-    _invalidate_query_caches_after_document_mutation()
+    _remove_document(document_id, container)
 
 
 @router.delete("", status_code=204)
@@ -182,7 +196,7 @@ async def ingest_file(
     auth_enabled = get_auth().require_auth()
     scopes = getattr(request.state, "scopes", [])
     user_id = getattr(request.state, "user_id", None)
-    default_public, new_doc_public = resolve_acl_defaults(auth_enabled)
+    default_public, _ = resolve_acl_defaults(auth_enabled)
     enforcer = get_acl_enforcer(default_public=default_public)
     filename = file.filename or "untitled"
     effective_title = title or filename
@@ -206,10 +220,7 @@ async def ingest_file(
             langextract_profile_override=langextract_profile_override,
             langextract_prompt_override=langextract_prompt_override,
         )
-        if enforcer.store.get(result.document_id) is None:
-            owner_id = user_id or "anonymous"
-            public = new_doc_public if (auth_enabled and user_id) else True
-            enforcer.create_acl_for_document(result.document_id, owner=owner_id, public=public)
+        _create_acl_for_new_document(result.document_id, request)
         return IngestResponse(document_id=result.document_id, title=result.title, chunk_count=result.chunk_count)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
