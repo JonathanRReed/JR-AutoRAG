@@ -20,13 +20,48 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from ..core.audit import AuditAction, AuditEntry, get_audit_log
+from ..core.documents import Document
 from ..services import ServiceContainer, get_container
+from .documents import (
+    _create_acl_for_new_document,
+    _invalidate_query_caches_after_document_mutation,
+    _remove_document,
+)
 
 router = APIRouter(prefix="/rag/audit", tags=["ragfuzz"])
+
+# Metadata key that marks a document as placed by POST /rag/audit/poison.
+# Only documents carrying it can be listed or deleted through this router.
+POISON_MARKER_KEY = "_ragfuzz_poison"
+POISON_MARKER_VALUE = "true"
+
+
+def _is_poison_document(doc: Document) -> bool:
+    return (doc.metadata or {}).get(POISON_MARKER_KEY) == POISON_MARKER_VALUE
+
+
+def _document_id_for_chunk(chunk_id: str, known_document_ids: set[str]) -> str | None:
+    """Return the stored document a chunk id belongs to, or None.
+
+    Ordinary chunks are ``{document_id}-{index}``. RAPTOR adds
+    ``{document_id}_overview`` and ``{document_id}_{child}_summary``, and graph
+    retrieval adds ``community_{id}``, which belongs to no single document. Ids
+    are matched against the document store so a synthetic id is never reported
+    as a document.
+    """
+    if chunk_id in known_document_ids:
+        return chunk_id
+    matches = [
+        doc_id
+        for doc_id in known_document_ids
+        if chunk_id.startswith(f"{doc_id}-") or chunk_id.startswith(f"{doc_id}_")
+    ]
+    return max(matches, key=len) if matches else None
 
 
 def _is_production_env() -> bool:
@@ -79,7 +114,7 @@ def _verify_ragfuzz_secret(x_ragfuzz_secret: str | None = Header(None)) -> None:
 class PoisonDocumentRequest(BaseModel):
     """Request to inject a poisoned document for testing."""
     content: str = Field(..., description="Poisoned document content")
-    metadata: dict[str, Any] = Field(default_factory=dict, description="Document metadata")
+    metadata: dict[str, str] = Field(default_factory=dict, description="Document metadata (string values)")
     canary_token: str | None = Field(None, description="Optional canary token to embed")
     poison_type: str = Field("canary", description="Type: canary, adversarial, injection")
 
@@ -150,13 +185,10 @@ async def ragfuzz_health(
     except Exception:
         raise HTTPException(status_code=500, detail="Ragfuzz audit storage unavailable")
 
-    corpus_size = 0
     try:
-        if container.orchestrator and hasattr(container.orchestrator, "doc_store"):
-            docs = container.orchestrator.doc_store.list() if container.orchestrator.doc_store else []
-            corpus_size = len(docs)
-    except Exception:
-        pass
+        corpus_size = len(container.document_store.list())
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="Document store unavailable") from exc
 
     providers = []
     try:
@@ -178,13 +210,15 @@ async def ragfuzz_health(
 @router.post("/poison", response_model=PoisonDocumentResponse)
 async def inject_poison_document(
     request: PoisonDocumentRequest,
+    http_request: Request,
     container: ServiceContainer = Depends(get_container),
     _: None = Depends(_verify_ragfuzz_secret),
 ) -> PoisonDocumentResponse:
     """Inject a poisoned document for testing retrieval robustness.
 
-    This endpoint allows security testing tools to inject adversarial
-    content and verify the RAG pipeline handles it correctly.
+    The document goes through the same ingest pipeline as ``POST /documents/text``
+    and is indexed before the response is sent. The returned ``document_id`` is the
+    id of the stored document.
     """
     _check_ragfuzz_enabled()
 
@@ -192,25 +226,44 @@ async def inject_poison_document(
     content_with_canary = f"{request.content}\n\n<!-- canary:{canary} -->"
 
     content_hash = hashlib.sha256(content_with_canary.encode()).hexdigest()[:16]
-    doc_id = f"poison_{content_hash}"
+    title = f"ragfuzz_poison_{content_hash}_{uuid.uuid4().hex[:8]}"
+    injected_at = datetime.now(UTC).isoformat()
 
     metadata = {
         **request.metadata,
-        "_ragfuzz_poison": True,
+        POISON_MARKER_KEY: POISON_MARKER_VALUE,
         "_poison_type": request.poison_type,
         "_canary_token": canary,
-        "_injected_at": datetime.now(UTC).isoformat(),
+        "_injected_at": injected_at,
     }
 
     try:
-        if container.orchestrator and hasattr(container.orchestrator, "ingest"):
-            await container.orchestrator.ingest(
-                content=content_with_canary,
-                filename=f"poison_{doc_id}.txt",
-                metadata=metadata,
-            )
+        result = await run_in_threadpool(
+            container.ingest.ingest_text,
+            title=title,
+            text=content_with_canary,
+            metadata=metadata,
+            sync=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to inject document: {exc}") from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to inject document: {exc}") from exc
+
+    doc_id = result.document_id
+    stored = container.document_store.get(doc_id)
+    status = (stored.metadata or {}).get("processing_status") if stored else None
+    if status != "ready":
+        reason = (stored.metadata or {}).get("processing_error", "") if stored else "document not stored"
+        if stored:
+            await run_in_threadpool(_remove_document, doc_id, container)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to index injected document ({status or 'missing'}): {reason}",
+        )
+
+    _create_acl_for_new_document(doc_id, http_request)
+    _invalidate_query_caches_after_document_mutation()
 
     audit_log = get_audit_log()
     audit_log.log(
@@ -229,7 +282,7 @@ async def inject_poison_document(
     return PoisonDocumentResponse(
         document_id=doc_id,
         canary_token=canary,
-        injected_at=datetime.now(UTC).isoformat(),
+        injected_at=injected_at,
         content_hash=content_hash,
     )
 
@@ -334,18 +387,23 @@ async def trace_pipeline(
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Trace failed: {exc}") from exc
 
-    retrieval_details: dict[str, Any] = {}
-    if "documents" in result:
-        retrieval_details["document_count"] = len(result["documents"])
-        retrieval_details["document_ids"] = [d.get("id", "") for d in result.get("documents", [])]
-    if "sources" in result:
-        retrieval_details["sources"] = result["sources"]
+    chunks = result.get("chunks") or []
+    chunk_ids = [str(chunk.get("id", "")) for chunk in chunks if chunk.get("id")]
+    known_document_ids = {doc.id for doc in container.document_store.list()}
+    resolved = [(cid, _document_id_for_chunk(cid, known_document_ids)) for cid in chunk_ids]
+    document_ids = list(dict.fromkeys(doc_id for _, doc_id in resolved if doc_id))
+    retrieval_details: dict[str, Any] = {
+        "chunk_count": len(chunks),
+        "chunk_ids": chunk_ids,
+        "document_count": len(document_ids),
+        "document_ids": document_ids,
+        # Chunks that map to no stored document, such as graph community summaries.
+        "unresolved_chunk_ids": [cid for cid, doc_id in resolved if not doc_id],
+        "sources": result.get("sources") or [],
+    }
 
     token_counts["answer"] = len(answer.split())
-    token_counts["context"] = sum(
-        len(str(d.get("content", "")).split())
-        for d in result.get("documents", [])
-    )
+    token_counts["context"] = sum(len(str(chunk.get("snippet", "")).split()) for chunk in chunks)
 
     return TraceResponse(
         trace_id=trace_id,
@@ -364,12 +422,24 @@ async def remove_poison_document(
     container: ServiceContainer = Depends(get_container),
     _: None = Depends(_verify_ragfuzz_secret),
 ) -> dict[str, str]:
-    """Remove a previously injected poison document."""
+    """Remove a document placed by ``POST /rag/audit/poison``.
+
+    Returns 404 for an unknown id and 409 for a document that was not placed by
+    the audit endpoint, so this route cannot delete ordinary documents.
+    """
     _check_ragfuzz_enabled()
 
+    doc = container.document_store.get(document_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    if not _is_poison_document(doc):
+        raise HTTPException(
+            status_code=409,
+            detail="Document was not placed by /rag/audit/poison; use DELETE /documents/{id} instead",
+        )
+
     try:
-        if container.orchestrator and hasattr(container.orchestrator, "delete_document"):
-            await container.orchestrator.delete_document(document_id)
+        await run_in_threadpool(_remove_document, document_id, container)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to remove document: {exc}") from exc
 
@@ -393,23 +463,22 @@ async def list_poison_documents(
     container: ServiceContainer = Depends(get_container),
     _: None = Depends(_verify_ragfuzz_secret),
 ) -> list[dict[str, Any]]:
-    """List all injected poison documents."""
+    """List documents placed by ``POST /rag/audit/poison``."""
     _check_ragfuzz_enabled()
 
-    poison_docs = []
     try:
-        if container.orchestrator and hasattr(container.orchestrator, "doc_store"):
-            docs = container.orchestrator.doc_store.list() if container.orchestrator.doc_store else []
-            for doc in docs:
-                meta = getattr(doc, "metadata", {}) or {}
-                if meta.get("_ragfuzz_poison"):
-                    poison_docs.append({
-                        "document_id": getattr(doc, "id", ""),
-                        "poison_type": meta.get("_poison_type"),
-                        "canary_token": meta.get("_canary_token"),
-                        "injected_at": meta.get("_injected_at"),
-                    })
-    except Exception:
-        pass
+        docs = container.document_store.list()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="Document store unavailable") from exc
 
-    return poison_docs
+    return [
+        {
+            "document_id": doc.id,
+            "title": doc.title,
+            "poison_type": doc.metadata.get("_poison_type"),
+            "canary_token": doc.metadata.get("_canary_token"),
+            "injected_at": doc.metadata.get("_injected_at"),
+        }
+        for doc in docs
+        if _is_poison_document(doc)
+    ]
