@@ -19,13 +19,12 @@ from starlette.types import Receive, Scope, Send
 from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
 from ..core.query_mode import QueryMode
-from ..core.telemetry import PipelineStep, pipeline_step_to_public_dict
+from ..core.telemetry import PipelineStep, pipeline_step_to_public_dict, trace_to_public_dict
 from ..schemas.query import (
     MAX_QUESTION_LENGTH,
     QueryRequest,
     QueryResponse,
     TraceOut,
-    TraceStepOut,
 )
 from ..services import ServiceContainer, get_container
 from .audit_trail import record_query
@@ -552,18 +551,10 @@ async def ask_stream(
 
 @router.get("/traces", response_model=list[TraceOut])
 def list_traces(container: ServiceContainer = Depends(get_container)):
-    traces = container.telemetry.list()
+    redact_pii = container.orchestrator.pii_redaction_state().active
     return [
-        TraceOut(
-            id=trace.id,
-            prompt=trace.prompt,
-            answer=trace.answer,
-            metrics=trace.metrics,
-            steps=[
-                TraceStepOut(**pipeline_step_to_public_dict(s)) for s in trace.steps
-            ],
-        )
-        for trace in traces
+        TraceOut(**trace_to_public_dict(trace, redact_pii=redact_pii))
+        for trace in container.telemetry.list()
     ]
 
 

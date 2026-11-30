@@ -96,21 +96,23 @@ PII_PATTERNS = {
     ),
     PIIType.PHONE: re.compile(
         r'''
-        (?<![\w.])                 # Not the tail of a longer number or id
+        (?<!\d)(?<!\d\.)           # Not the tail of a longer number (1234 or 1.2)
         (?:
             (?:\+?1[-.\s]?)?        # Optional country code
             (?:\(?\d{3}\)?[-.\s]?)  # Area code
             \d{3}[-.\s]?\d{4}       # Local number
         )
-        (?!\w)                     # Not the head of a longer number or id
+        (?!\d)(?!\.\d)             # Not the head of a longer number
         ''',
         re.VERBOSE
     ),
     PIIType.SSN: re.compile(
         r'\b\d{3}[-.\s]?\d{2}[-.\s]?\d{4}\b'
     ),
+    # 16 digits in groups of four, or 15 in the 4-6-5 grouping that American
+    # Express uses. Both are Luhn checked in _validate_match.
     PIIType.CREDIT_CARD: re.compile(
-        r'\b(?:\d{4}[-.\s]?){3}\d{4}\b'
+        r'\b(?:(?:\d{4}[-.\s]?){3}\d{4}|\d{4}[-.\s]?\d{6}[-.\s]?\d{5})\b'
     ),
     # Valid dotted quads only (each octet 0-255). Not preceded by "v" or
     # "version", and not part of a longer dotted number, so version strings
@@ -134,6 +136,20 @@ PII_PATTERNS = {
         ''',
         re.VERBOSE
     ),
+}
+
+# The same patterns wrapped in a look-ahead, so finditer reports a match at
+# every start position instead of resuming after the previous match. Plain
+# finditer is phase dependent: in "2024 4111 1111 1111 1111" it consumes
+# "2024 4111 1111 1111", which fails the Luhn check, and never tries the real
+# card that starts five characters later. Group 1 is the value.
+_OVERLAPPING_PATTERNS = {
+    # A verbose pattern can end in a comment, so close the groups on a new line.
+    pii_type: re.compile(
+        f"(?=({pattern.pattern}{chr(10) if pattern.flags & re.VERBOSE else ''}))",
+        pattern.flags,
+    )
+    for pii_type, pattern in PII_PATTERNS.items()
 }
 
 # A date is only treated as a date of birth when one of these words sits
@@ -224,19 +240,23 @@ class PIIDetector:
             if pii_type not in self.enabled_types:
                 continue
 
-            for match in pattern.finditer(text):
+            # Every start position is tried, so a match does not hide an
+            # overlapping one (see _OVERLAPPING_PATTERNS).
+            for found in _OVERLAPPING_PATTERNS[pii_type].finditer(text):
+                start, end = found.span(1)
+                value = found.group(1)
                 if pii_type is PIIType.DATE_OF_BIRTH and not _has_birth_context(
-                    text, match.start(), match.end()
+                    text, start, end
                 ):
                     continue
-                confidence = self._validate_match(pii_type, match.group())
+                confidence = self._validate_match(pii_type, value)
 
                 if confidence >= self.min_confidence:
                     matches.append(PIIMatch(
                         pii_type=pii_type,
-                        text=match.group(),
-                        start=match.start(),
-                        end=match.end(),
+                        text=value,
+                        start=start,
+                        end=end,
                         confidence=confidence,
                     ))
 
@@ -492,21 +512,42 @@ def pii_redaction_state(required: bool) -> PIIRedactionState:
 
 
 def _value_matches(text: str, detector: PIIDetector, start_at: int = 0) -> list[PIIMatch]:
-    """Matches that ``redact_text`` replaces, starting at or after ``start_at``.
+    """Spans that ``redact_text`` replaces, ending after ``start_at``.
 
-    Sensitive keywords are dropped. Overlapping matches (an SSN that also
-    looks like a phone number) are collapsed to the earliest, longest one so
-    replacement offsets stay valid.
+    Sensitive keywords are dropped. Overlapping matches (an SSN that runs
+    into a card number, or two card-shaped windows in a run of digit groups)
+    are merged into one span, labelled with the type of its longest match, so
+    nothing that any pattern matched is left partly visible. Because
+    detection tries every start position, the result does not depend on
+    where the scan starts, which is what lets the streaming redactor agree
+    with one-shot redaction.
     """
-    matches = [
-        m for m in detector.detect(text).matches
-        if m.pii_type is not PIIType.UNKNOWN and m.start >= start_at
-    ]
-    kept: list[PIIMatch] = []
-    for match in sorted(matches, key=lambda m: (m.start, -m.length)):
-        if kept and match.start < kept[-1].end:
+    found = sorted(
+        (m for m in detector.detect(text).matches if m.pii_type is not PIIType.UNKNOWN),
+        key=lambda m: (m.start, -m.length),
+    )
+    merged: list[PIIMatch] = []
+    longest: list[PIIMatch] = []
+    for match in found:
+        if merged and match.start < merged[-1].end:
+            last = merged[-1]
+            if match.length > longest[-1].length:
+                longest[-1] = match
+            if match.end > last.end:
+                merged[-1] = replace(last, end=match.end, text=text[last.start:match.end])
             continue
-        kept.append(match)
+        merged.append(match)
+        longest.append(match)
+    kept: list[PIIMatch] = []
+    for span, top in zip(merged, longest, strict=True):
+        if span.end <= start_at:
+            continue
+        if span.start < start_at:
+            # A span that crosses text already emitted. Detection does not
+            # depend on the scan start, so this should not happen; if it
+            # does, still hide the part that has not gone out.
+            span = replace(span, start=start_at, text=text[start_at:span.end])
+        kept.append(replace(span, pii_type=top.pii_type))
     return kept
 
 
@@ -557,6 +598,11 @@ class StreamingRedactor:
     fully in the buffer, so it is seen now and the cut moves before it. A
     match wholly before the cut depends only on text up to the cut plus its
     look-ahead and birth context, which is also already in the buffer.
+    Overlapping matches are merged into one span, which can be longer than
+    any single match, but the cut is moved before the whole span, and a later
+    match cannot join a span that ends before the cut because it starts after
+    the cut. Detection tries every start position, so it does not matter
+    where the trimmed buffer begins.
     """
 
     def __init__(self, emit: Callable[[str], None], detector: PIIDetector | None = None) -> None:
@@ -592,6 +638,16 @@ class StreamingRedactor:
         self._buffer = ""
         self._done = 0
 
+    def discard(self) -> None:
+        """Drop the held-back tail without emitting it, and start a new stream.
+
+        Used when generation fails part way: the tail can hold the first
+        half of a value whose second half never arrived, which no pattern
+        would match.
+        """
+        self._buffer = ""
+        self._done = 0
+
     def _cut_at_or_before(self, limit: int) -> int:
         """Largest position <= limit that follows whitespace, else the emitted point."""
         for pos in range(min(limit, len(self._buffer)), self._done, -1):
@@ -618,6 +674,22 @@ class StreamingRedactor:
         drop = max(0, cut - _STREAM_KEEP_BEFORE)
         self._buffer = self._buffer[drop:]
         self._done = cut - drop
+
+
+def clip_text(text: str, limit: int, detector: PIIDetector | None = None) -> str:
+    """``text[:limit]``, moved back so the cut never falls inside a value.
+
+    For text that must stay unredacted (a search query) but is shortened:
+    a value is either kept whole, so later redaction still finds it, or left
+    out.
+    """
+    if len(text) <= limit:
+        return text
+    cut = limit
+    for span in _value_matches(text, detector or get_pii_detector()):
+        if span.start < cut < span.end:
+            cut = span.start
+    return text[:cut]
 
 
 def redact_payload(value: Any, detector: PIIDetector | None = None) -> tuple[Any, bool]:
@@ -674,5 +746,6 @@ __all__ = [
     "pii_redaction_state",
     "redact_text",
     "redact_payload",
+    "clip_text",
     "StreamingRedactor",
 ]

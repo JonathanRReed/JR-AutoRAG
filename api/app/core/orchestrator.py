@@ -150,12 +150,41 @@ class _RequestRedactor:
         self._token_stream = StreamingRedactor(on_token)
         return self._token_stream.feed
 
-    def end_token_stream(self) -> None:
-        """Emit the held-back tail of one generation's token stream."""
+    def end_token_stream(self, *, discard: bool = False) -> None:
+        """End one generation's token stream.
+
+        Normally the held-back tail is redacted and emitted. When generation
+        failed (``discard``), the tail is dropped: it can hold the first half
+        of a value that no pattern matches on its own.
+        """
         if self._token_stream is None:
             return
-        self._token_stream.flush()
+        if discard:
+            self._token_stream.discard()
+        else:
+            self._token_stream.flush()
         self.redacted = self.redacted or self._token_stream.redacted
+
+    def progress_sink(
+        self, on_progress: Callable[[dict], None] | None
+    ) -> Callable[[dict], None] | None:
+        """Wrap ``on_progress``: details can quote the question or a sub-query."""
+        if not self.active or on_progress is None:
+            return on_progress
+        return lambda event: on_progress(self.payload(event))
+
+    def stage_sink(
+        self, on_stage: Callable[[str], None] | None
+    ) -> Callable[[str], None] | None:
+        if not self.active or on_stage is None:
+            return on_stage
+        return lambda stage: on_stage(self.text(stage))
+
+    def writer(self, target: Any) -> Any:
+        """Proxy for a durable writer (training logs): every argument is redacted."""
+        if not self.active:
+            return target
+        return _RedactingWriter(target, self)
 
     def text(self, value: str) -> str:
         if not self.active or not isinstance(value, str):
@@ -163,6 +192,17 @@ class _RequestRedactor:
         out, changed = redact_text(value)
         self.redacted = self.redacted or changed
         return out
+
+    def clip(self, value: str, limit: int, suffix: str = "") -> str:
+        """Redact, then shorten to ``limit`` characters (plus ``suffix`` if cut).
+
+        Use this for every preview. Cutting first can split an email address
+        or phone number so that redaction no longer recognises it.
+        """
+        if not value:
+            return value
+        safe = self.text(value)
+        return safe[:limit] + suffix if len(safe) > limit else safe
 
     def payload(self, value: Any) -> Any:
         if not self.active:
@@ -185,6 +225,24 @@ class _RequestRedactor:
         if isinstance(metrics, dict):
             metrics["pii_redacted"] = bool(metrics.get("pii_redacted")) or self.redacted
         return out
+
+
+class _RedactingWriter:
+    """Calls the wrapped object's methods with every argument redacted."""
+
+    def __init__(self, target: Any, redactor: _RequestRedactor) -> None:
+        self._target = target
+        self._redactor = redactor
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._target, name)
+        if not callable(attr):
+            return attr
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            return attr(*self._redactor.payload(list(args)), **self._redactor.payload(kwargs))
+
+        return call
 
 
 class Orchestrator:
@@ -737,8 +795,14 @@ class Orchestrator:
         continue_instruction: str,
         gen_details: dict[str, Any],
         context_formatter: Callable[[list], str] | None = None,
+        clip: Callable[[str, int], str] | None = None,
     ) -> str:
-        """Generate once, then inspect confidence; if low, trigger FLARE refinement."""
+        """Generate once, then inspect confidence; if low, trigger FLARE refinement.
+
+        ``clip(text, limit)`` shortens previews; the caller passes one that
+        redacts before cutting.
+        """
+        clip = clip or (lambda text, limit: text[:limit])
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -779,7 +843,7 @@ class Orchestrator:
                     {
                         "index": idx,
                         "confidence": round(signal.aggregate, 3),
-                        "preview": sentence[:160],
+                        "preview": clip(sentence, 160),
                     }
                 )
                 if len(triggers) >= self._flare_generator.config.max_retrievals:
@@ -822,8 +886,13 @@ class Orchestrator:
         provider: LLMProvider | None,
         citations_count: int,
         allow_query_only: bool = False,
+        clip: Callable[[str, int, str], str] | None = None,
     ) -> tuple[str | None, dict[str, Any], str]:
-        """Create a short, user-visible outline without chain-of-thought."""
+        """Create a short, user-visible outline without chain-of-thought.
+
+        ``clip(text, limit, suffix)`` shortens the outline; the caller passes
+        one that redacts before cutting.
+        """
         details: dict[str, Any] = {
             "mode": "outline",
             "sources": citations_count,
@@ -863,7 +932,9 @@ class Orchestrator:
             return None, details, "skipped"
 
         outline = outline.strip()
-        if len(outline) > 1400:
+        if clip is not None:
+            outline = clip(outline, 1400, "...")
+        elif len(outline) > 1400:
             outline = outline[:1400] + "..."
         details["outline"] = outline
         return outline, details, "completed"
@@ -953,6 +1024,18 @@ class Orchestrator:
         data_policy = getattr(getattr(self, "_config", None), "data_policy", None) or ClientDataPolicy()
         return pii_redaction_state(bool(data_policy.pii_redaction_required))
 
+    def redact_for_policy(self, value: Any) -> Any:
+        """Apply the effective PII policy to a string or JSON-like value.
+
+        For callers that return or store text outside ``answer()``: the
+        question echoed by /rag/audit/trace, golden-eval results and reports,
+        and the built GraphRAG and RAPTOR artifacts. Identifier keys and
+        numbers pass through, as in ``redact_payload``.
+        """
+        if not value or not self.pii_redaction_state().active:
+            return value
+        return redact_payload(value)[0]
+
     # Human-readable stage messages for progress updates
     STAGE_MESSAGES = {
         "cache": "Checking query cache...",
@@ -1013,8 +1096,8 @@ class Orchestrator:
             document_ids=document_ids,
             on_step=on_step,
             on_token=redactor.token_sink(on_token),
-            on_stage=on_stage,
-            on_progress=on_progress,
+            on_stage=redactor.stage_sink(on_stage),
+            on_progress=redactor.progress_sink(on_progress),
             history=history,
             conversation_id=conversation_id,
             trace_id=trace_id,
@@ -1180,6 +1263,8 @@ class Orchestrator:
     ) -> dict:
         if trace_id is None:
             trace_id = uuid.uuid4().hex[:16]
+        # Training logs are flushed to disk; every value they get is redacted.
+        decision_log = redactor.writer(self._decision_logger)
 
         # Immediate cleanup check
         if trace_id in self._cancelled_traces:
@@ -1462,7 +1547,7 @@ class Orchestrator:
         record_step(self._make_step("gating", gating_start, gating_start_time, gating_details))
 
         # Log gating decision for training data collection
-        self._decision_logger.log_gate_decision(
+        decision_log.log_gate_decision(
             query=query,
             decision=gate_result.decision.value,
             confidence=gate_result.confidence,
@@ -1519,10 +1604,17 @@ class Orchestrator:
             "use_graph": use_graph,
             "use_colbert_plan": budget_plan.use_colbert,
         }
+        if isinstance(self._retrieval, HybridRetrievalEngine):
+            # Decided here so the routing step carries them: record_step
+            # stores a redacted copy, so keys added to routing_details after
+            # it would be lost. The engine is configured further down.
+            rerank_enabled = learned_route.use_rerank or budget_plan.use_rerank
+            routing_details["rerank_enabled"] = rerank_enabled
+            routing_details["use_colbert"] = budget_plan.use_colbert
         record_step(self._make_step("routing", routing_start, routing_start_time, routing_details))
 
         # Log routing decision
-        self._decision_logger.log_route_decision(
+        decision_log.log_route_decision(
             query=query,
             decision=learned_route.decision.value,
             features=learned_route.features.to_dict(),
@@ -1604,12 +1696,8 @@ class Orchestrator:
         if isinstance(self._retrieval, HybridRetrievalEngine):
             self._retrieval.set_precision_mode(budget_plan.use_colbert)
             # Enable/disable reranker based on learned route + budget
-            rerank_enabled = learned_route.use_rerank or budget_plan.use_rerank
+            # (rerank_enabled was decided with the routing step above).
             self._retrieval.set_rerank_mode(rerank_enabled)
-            routing_details["rerank_enabled"] = rerank_enabled
-            routing_details["use_raptor"] = use_raptor
-            routing_details["use_graph"] = use_graph
-            routing_details["use_colbert"] = budget_plan.use_colbert
 
         # Step 2: Iterative Gatherer with CRAG evaluation
         if on_stage:
@@ -1655,7 +1743,7 @@ class Orchestrator:
                 if hyde_result.hypotheticals:
                     hyde_enhanced_query = hyde_result.embedding_text
                     hyde_details["hypothetical_generated"] = True
-                    hyde_details["hypothetical_preview"] = hyde_result.hypotheticals[0][:200]
+                    hyde_details["hypothetical_preview"] = redactor.clip(hyde_result.hypotheticals[0], 200)
             except Exception as e:
                 hyde_details["error"] = str(e)
 
@@ -1706,7 +1794,7 @@ class Orchestrator:
                 _total_steps: int = total_steps,
             ):
                 step_query = step.query if _iteration == 0 else _current_query
-                query_preview = step_query[:50] + "..." if len(step_query) > 50 else step_query
+                query_preview = redactor.clip(step_query, 50, "...")
                 sub_start = time.perf_counter()
 
                 emit_progress(
@@ -1948,7 +2036,7 @@ class Orchestrator:
                     print(f"GraphRAG initial retrieval failed: {e}")
 
             # Log retrieval verdict for training data
-            self._decision_logger.log_retrieval_verdict(
+            decision_log.log_retrieval_verdict(
                 query=current_query,
                 verdict=eval_result.verdict.value,
                 confidence=eval_result.confidence,
@@ -2231,7 +2319,7 @@ class Orchestrator:
                 return citation_payload, chunk_list
             shown = len(citation_payload)
             added_ids = {chunk.id for chunk in flare_added}
-            _, added_citations = self._compressor.format_passages(flare_added)
+            _, added_citations = self._compressor.format_passages(flare_added, redact=redactor.text)
             for citation, chunk in zip(added_citations, flare_added, strict=True):
                 citation["citation_number"] = flare_numbers[chunk.id]
                 citation["trust_level"] = chunk.trust_level
@@ -2263,6 +2351,7 @@ class Orchestrator:
                     chunk_list,
                     query=query,
                     strategy="extractive",
+                    redact=redactor.text,
                 )
                 passages = compressed.passages
                 citation_payload = compressed.citations
@@ -2274,7 +2363,9 @@ class Orchestrator:
                 }
                 compression_status = "completed"
             else:
-                passages, citation_payload = self._compressor.format_passages(chunk_list)
+                passages, citation_payload = self._compressor.format_passages(
+                    chunk_list, redact=redactor.text
+                )
                 compression_details = {
                     "enabled": False,
                     "chunks_used": len(chunk_list),
@@ -2446,6 +2537,7 @@ For each question:
                                 continue_instruction=continue_instruction,
                                 gen_details=gen_details,
                                 context_formatter=frame_flare_results,
+                                clip=redactor.clip,
                             )
                         else:
                             messages = [
@@ -2483,7 +2575,8 @@ For each question:
                     gen_details["status"] = "error"
                     gen_details["error"] = PUBLIC_PROVIDER_ERROR_MESSAGE
 
-            redactor.end_token_stream()
+            # A failed generation's held-back tail is dropped, not flushed.
+            redactor.end_token_stream(discard=gen_details.get("status") == "error")
             citation_payload, chunk_list = with_flare_passages(citation_payload, chunk_list)
             if flare_added:
                 gen_details["flare_sources_added"] = len(flare_added)
@@ -2511,7 +2604,7 @@ For each question:
         conflict_instruction = ""
         if conflict_result.has_conflicts:
             conflict_details["conflicts_summary"] = [
-                f"{c1[:50]}... vs {c2[:50]}..."
+                f"{redactor.clip(c1, 50)}... vs {redactor.clip(c2, 50)}..."
                 for c1, c2, _ in conflict_result.conflicts[:3]
             ]
             conflict_instruction = """
@@ -2535,6 +2628,7 @@ Some retrieved sources disagree.
             provider=self._provider,
             citations_count=len(citations),
             allow_query_only=False,
+            clip=redactor.clip,
         )
         record_step(self._make_step(
             "thinking",
@@ -2767,7 +2861,7 @@ Some retrieved sources disagree.
                     "support": critic_result.support.value,
                     "utility": critic_result.utility.value,
                     "should_regenerate": critic_result.should_regenerate,
-                    "critique": critic_result.critique[:200] if critic_result.critique else "",
+                    "critique": redactor.clip(critic_result.critique or "", 200),
                 }
                 # Override retry decision if critic strongly recommends regeneration
                 if critic_result.should_regenerate and critic_result.utility <= 2:
@@ -2788,7 +2882,7 @@ Some retrieved sources disagree.
             answer_quality=ragas_metrics.overall_score,
         )
 
-        self._decision_logger.log_answer_quality(
+        decision_log.log_answer_quality(
             query=query,
             answer_length=len(answer),
             chunks_used=len(chunks),
@@ -2802,7 +2896,7 @@ Some retrieved sources disagree.
         )
 
         # Update final training outcome
-        self._decision_logger.update_outcome(
+        decision_log.update_outcome(
             query=query,
             outcome_quality=ragas_metrics.overall_score,
         )
@@ -2814,7 +2908,8 @@ Some retrieved sources disagree.
                 success = ragas_metrics.overall_score >= 0.65
                 self._learned_router.record_outcome(
                     RoutingOutcome(
-                        query=query,
+                        # Saved to disk with the routing history.
+                        query=redactor.text(query),
                         features=learned_route.features,
                         decision=learned_route.decision,
                         success=success,
@@ -3111,6 +3206,7 @@ Some retrieved sources disagree.
             provider=self._provider,
             citations_count=0,
             allow_query_only=True,
+            clip=redactor.clip,
         )
         record_step(self._make_step(
             "thinking",
@@ -3174,7 +3270,8 @@ Be helpful, accurate, and concise."""
                 gen_details["status"] = "error"
                 gen_details["error"] = PUBLIC_PROVIDER_ERROR_MESSAGE
 
-        redactor.end_token_stream()
+        # A failed generation's held-back tail is dropped, not flushed.
+        redactor.end_token_stream(discard=gen_details.get("status") == "error")
         record_step(self._make_step("generation", gen_start, gen_start_time, gen_details))
 
         total_duration_ms = sum(s.duration_ms for s in pipeline_steps)
@@ -3360,7 +3457,7 @@ Be helpful, accurate, and concise."""
             {
                 "id": c.id,
                 "title": c.title,
-                "snippet_preview": c.snippet[:200] if len(c.snippet) > 200 else c.snippet,
+                "snippet_preview": redactor.clip(c.snippet, 200),
                 "score": c.score,
             }
             for c in chunks[:5]

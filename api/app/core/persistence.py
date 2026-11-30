@@ -369,14 +369,17 @@ class DiskQueryCache(DiskCacheBase):
             ON query_cache(query_normalized, corpus_version)
         """)
         # query_normalized is never read: lookups go by the hashed key. It
-        # used to hold the question text, which can contain personal data,
-        # so older databases are scrubbed. secure_delete overwrites the old
-        # text on disk instead of leaving it in free pages.
+        # used to hold the question text, and rows written before PII
+        # redaction ran by default also hold unredacted answers and sources
+        # in ``result``. Those rows are the ones with a non-empty
+        # query_normalized (this version writes ''), so they are deleted once
+        # on open; it is a cache, so they are simply recomputed. secure_delete
+        # overwrites the old text on disk instead of leaving it in free pages.
         if conn.execute(
             "SELECT 1 FROM query_cache WHERE query_normalized != '' LIMIT 1"
         ).fetchone():
             conn.execute("PRAGMA secure_delete = ON")
-            conn.execute("UPDATE query_cache SET query_normalized = ''")
+            conn.execute("DELETE FROM query_cache WHERE query_normalized != ''")
         conn.commit()
 
     def _normalize_query(self, query: str) -> str:

@@ -10,6 +10,7 @@ This module provides intelligent context trimming to:
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -49,6 +50,13 @@ class CitedPassage:
     verified: bool = False
 
 
+Redact = Callable[[str], str]
+
+
+def _unchanged(text: str) -> str:
+    return text
+
+
 class ContextCompressor:
     """Compress retrieved context to fit LLM token limits.
 
@@ -56,6 +64,11 @@ class ContextCompressor:
     1. Sentence-level extraction: Keep most relevant sentences
     2. Truncation: Simply cut at token limit
     3. Summarization: Use LLM to summarize (when available)
+
+    ``redact`` (optional on each method) is applied to any text before it is
+    shortened: previews, key quotes and truncated bodies. A cut made first
+    can split an email address or phone number so that redaction no longer
+    recognises it. Text passed through whole is left as it is.
     """
 
     # Rough estimate: 1 token ≈ 4 characters for English
@@ -94,8 +107,10 @@ class ContextCompressor:
         self,
         chunks: list[EvidenceChunk],
         max_tokens: int | None = None,
+        redact: Redact | None = None,
     ) -> CompressedContext:
         """Simple truncation-based compression."""
+        redact = redact or _unchanged
         max_tokens = max_tokens or self.max_tokens
         max_chars = max_tokens * self.CHARS_PER_TOKEN
 
@@ -111,13 +126,13 @@ class ContextCompressor:
                 # Truncate this chunk
                 remaining = max_chars - current_chars
                 if remaining > 100:  # Only add if meaningful
-                    truncated = chunk.snippet[:remaining] + "..."
+                    truncated = redact(chunk.snippet)[:remaining] + "..."
                     texts.append(f"[{i+1}] {truncated}")
                     passages.append(_passage(i + 1, chunk, chunk.id, chunk.title, truncated))
                     citations.append({
                         "id": chunk.id,
                         "title": chunk.title,
-                        "snippet_preview": chunk.snippet[:100],
+                        "snippet_preview": redact(chunk.snippet)[:100],
                         "citation_number": i + 1,
                     })
                 break
@@ -127,7 +142,7 @@ class ContextCompressor:
             citations.append({
                 "id": chunk.id,
                 "title": chunk.title,
-                "snippet_preview": chunk.snippet[:100],
+                "snippet_preview": redact(chunk.snippet)[:100],
                 "citation_number": i + 1,
             })
             current_chars += chunk_chars
@@ -146,8 +161,10 @@ class ContextCompressor:
         chunks: list[EvidenceChunk],
         query: str,
         max_tokens: int | None = None,
+        redact: Redact | None = None,
     ) -> CompressedContext:
         """Extractive compression: keep most relevant sentences."""
+        redact = redact or _unchanged
         max_tokens = max_tokens or self.max_tokens
 
         # Extract query terms for scoring
@@ -222,7 +239,7 @@ class ContextCompressor:
             citations.append({
                 "id": chunk_id,
                 "title": chunk_title,
-                "snippet_preview": combined[:100],
+                "snippet_preview": redact(combined)[:100],
                 "citation_number": i,
             })
 
@@ -241,6 +258,7 @@ class ContextCompressor:
         query: str = "",
         max_tokens: int | None = None,
         strategy: str = "extractive",
+        redact: Redact | None = None,
     ) -> CompressedContext:
         """Compress context using specified strategy.
 
@@ -260,15 +278,16 @@ class ContextCompressor:
             )
 
         if strategy == "simple" or not query:
-            return self.compress_simple(chunks, max_tokens)
+            return self.compress_simple(chunks, max_tokens, redact=redact)
         else:
-            return self.compress_extractive(chunks, query, max_tokens)
+            return self.compress_extractive(chunks, query, max_tokens, redact=redact)
 
     def format_with_citations(
         self,
         chunks: list[EvidenceChunk],
         include_numbers: bool = True,
         rich_format: bool = True,
+        redact: Redact | None = None,
     ) -> tuple[str, list[dict]]:
         """Format chunks with inline citation numbers and rich metadata.
 
@@ -280,7 +299,7 @@ class ContextCompressor:
         Returns:
             Tuple of (formatted_text, citations_list)
         """
-        passages, citations = self.format_passages(chunks)
+        passages, citations = self.format_passages(chunks, redact=redact)
         texts = []
         for passage, chunk in zip(passages, chunks, strict=True):
             i = passage["number"]
@@ -294,22 +313,29 @@ class ContextCompressor:
                 texts.append(chunk.snippet)
         return "\n\n".join(texts), citations
 
-    def format_passages(self, chunks: list[EvidenceChunk]) -> tuple[list[dict], list[dict]]:
+    def format_passages(
+        self,
+        chunks: list[EvidenceChunk],
+        redact: Redact | None = None,
+    ) -> tuple[list[dict], list[dict]]:
         """Number chunks without compression and return (passages, citations)."""
+        redact = redact or _unchanged
         passages = []
         citations = []
 
         for i, chunk in enumerate(chunks, 1):
-            body = f"{chunk.snippet[:200]}..." if len(chunk.snippet) > 200 else chunk.snippet
+            # Everything shortened below is cut from this redacted copy.
+            safe_snippet = redact(chunk.snippet)
+            body = f"{safe_snippet[:200]}..." if len(chunk.snippet) > 200 else chunk.snippet
             passages.append(_passage(i, chunk, chunk.id, chunk.title, body))
 
             # Extract a key quote (first sentence or first 100 chars)
-            key_quote = chunk.snippet.split('.')[0][:100] if '.' in chunk.snippet else chunk.snippet[:100]
+            key_quote = safe_snippet.split('.')[0][:100] if '.' in safe_snippet else safe_snippet[:100]
 
             citations.append({
                 "id": chunk.id,
                 "title": chunk.title,
-                "snippet_preview": chunk.snippet[:150] + "..." if len(chunk.snippet) > 150 else chunk.snippet,
+                "snippet_preview": safe_snippet[:150] + "..." if len(safe_snippet) > 150 else safe_snippet,
                 "key_quote": key_quote,
                 "citation_number": i,
                 "score": chunk.score,

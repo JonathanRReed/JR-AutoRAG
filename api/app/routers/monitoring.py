@@ -5,8 +5,8 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends
 
 from ..core.cache import get_cache_manager
-from ..core.telemetry import pipeline_step_to_public_dict
-from ..schemas.query import TraceOut, TraceStepOut
+from ..core.telemetry import trace_to_public_dict
+from ..schemas.query import TraceOut
 from ..services import ServiceContainer, get_container
 
 router = APIRouter(prefix="/monitoring", tags=["monitoring"])
@@ -14,19 +14,10 @@ router = APIRouter(prefix="/monitoring", tags=["monitoring"])
 
 @router.get("/traces", response_model=list[TraceOut])
 def traces(container: ServiceContainer = Depends(get_container)):
-    traces = container.telemetry.list()
+    redact_pii = container.orchestrator.pii_redaction_state().active
     return [
-        TraceOut(
-            id=trace.id,
-            prompt=trace.prompt,
-            answer=trace.answer,
-            metrics=trace.metrics,
-            steps=[
-                TraceStepOut(**pipeline_step_to_public_dict(s))
-                for s in trace.steps
-            ],
-        )
-        for trace in traces
+        TraceOut(**trace_to_public_dict(trace, redact_pii=redact_pii))
+        for trace in container.telemetry.list()
     ]
 
 

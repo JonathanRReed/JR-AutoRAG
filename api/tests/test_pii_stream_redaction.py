@@ -20,6 +20,7 @@ from app.core.pii_detector import (
     STREAM_HOLD_BACK,
     PIIType,
     StreamingRedactor,
+    clip_text,
     redact_text,
 )
 
@@ -155,3 +156,133 @@ def test_email_pattern_never_spans_whitespace():
     for text in ("dana @example.com", "dana@ example.com", "dana@example. com", "dana@exam ple.com"):
         for match in email.finditer(text):
             assert not any(ch.isspace() for ch in match.group()), text
+
+
+# ---------------------------------------------------------------------------
+# Detection must not depend on where the scan starts (review of #182)
+# ---------------------------------------------------------------------------
+
+CARD = "4111 1111 1111 1111"
+DIGIT_GROUP = re.compile(r"\d{4}")
+
+
+def test_repeated_cards_streamed_char_by_char_never_emit_a_card():
+    """After a trim in the middle of a card, plain finditer grouped the blocks
+    one block out of phase and the fifth card went out raw."""
+    raw = f"{CARD}\n" * 7
+    emitted, _ = stream(list(raw))
+    joined = "".join(emitted)
+    assert joined == redact_text(raw)[0]
+    assert not DIGIT_GROUP.search(joined), joined
+
+
+def test_card_after_a_year_is_found():
+    # The scan used to consume "2024 4111 1111 1111", fail Luhn, and never
+    # try the real card that starts five characters later.
+    out, changed = redact_text(f"2024 {CARD}")
+    assert changed
+    assert out == "2024 [CREDIT_CARD_REDACTED]"
+
+
+def test_ssn_overlapping_a_card_does_not_leave_card_digits():
+    # The SSN match "123 45 4111" used to win and the card was discarded,
+    # leaving "1111 1111 1111" in the output.
+    out, changed = redact_text(f"123 45 {CARD}")
+    assert changed
+    assert not re.search(r"\d", out), out
+
+
+@pytest.mark.parametrize("text", [
+    "3782 822463 10005",
+    "3782-822463-10005",
+    "378282246310005",
+])
+def test_fifteen_digit_cards_are_redacted(text):
+    out, changed = redact_text(f"Amex {text} on file")
+    assert changed
+    assert out == "Amex [CREDIT_CARD_REDACTED] on file"
+
+
+def test_fifteen_digit_number_failing_luhn_is_kept():
+    assert redact_text("ref 3782 822463 10006 ok")[0] == "ref 3782 822463 10006 ok"
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("555-123-4567x12", "[PHONE_REDACTED]x12"),
+    ("_555-123-4567_", "_[PHONE_REDACTED]_"),
+    ("Ph.555-123-4567", "Ph.[PHONE_REDACTED]"),
+    ("电话555-123-4567号", "电话[PHONE_REDACTED]号"),
+])
+def test_phone_next_to_letters_underscores_dots_and_cjk(text, expected):
+    assert redact_text(text)[0] == expected
+
+
+@pytest.mark.parametrize("text", [
+    "order 9555-123-4567",    # tail of a longer number
+    "id 555-123-45678",       # head of a longer number
+    "build 3.555-123-4567",   # part of a dotted number
+    "build 555-123-4567.8",
+])
+def test_phone_inside_longer_numbers_is_kept(text):
+    assert redact_text(text)[0] == text
+
+
+STANDALONE = (CARD, "378282246310005", "3782 822463 10005", "123-45-6789", "(214) 555 0142")
+
+
+def _random_digit_text(rng: random.Random) -> str:
+    """Long runs of repeated digit groups, with real values set off by "; "."""
+    groups = ["4111", "1111", "2024", "3782", "822463", "10005", "123", "45", "6789", "555", "0142"]
+    seps = [" ", " ", "-", ".", "\n", "", " x "]
+    parts = []
+    for _ in range(rng.randint(5, 60)):
+        if rng.random() < 0.25:
+            parts.append(f"; {rng.choice(STANDALONE)} ;")
+        else:
+            parts.append(rng.choice(groups))
+        parts.append(rng.choice(seps))
+    return "".join(parts)
+
+
+def test_property_long_runs_of_digit_groups():
+    """Streaming equals one-shot, and no standalone value survives however
+    the digit runs around it line up."""
+    rng = random.Random(182)
+    for _ in range(250):
+        raw = _random_digit_text(rng)
+        once = redact_text(raw)[0]
+        for value in STANDALONE:
+            assert f"; {value} ;" not in once, (value, raw)
+        # Text before the run does not change how the run is redacted.
+        assert redact_text("Card list; " + raw)[0] == "Card list; " + once, raw
+        tokens, i = [], 0
+        while i < len(raw):
+            size = rng.randint(1, 7)
+            tokens.append(raw[i:i + size])
+            i += size
+        emitted, _ = stream(tokens)
+        assert "".join(emitted) == once, raw
+
+
+def test_discard_drops_a_half_generated_value():
+    emitted: list[str] = []
+    redactor = StreamingRedactor(emitted.append)
+    redactor.feed("Her SSN is 123-45-")
+    redactor.discard()
+    assert "123" not in "".join(emitted)
+    redactor.feed("next stream")
+    redactor.flush()
+    assert "".join(emitted).endswith("next stream")
+
+
+@pytest.mark.parametrize("limit", range(1, 40))
+def test_clip_text_never_splits_a_value(limit):
+    text = f"to {EMAIL} or {PHONE}"
+    clipped = clip_text(text, limit)
+    assert text.startswith(clipped)
+    assert len(clipped) <= limit
+    for value in (EMAIL, PHONE):
+        start = text.index(value)
+        # Either the whole value is kept or none of it.
+        kept = len(clipped) - start
+        assert kept <= 0 or kept >= len(value), (limit, clipped)

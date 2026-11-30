@@ -12,6 +12,7 @@ from threading import RLock
 from typing import Any
 
 from .paths import data_path
+from .pii_detector import redact_payload
 
 
 @dataclass
@@ -75,6 +76,25 @@ def pipeline_step_to_public_dict(step: PipelineStep) -> dict[str, Any]:
         "started_at": step.started_at.isoformat(),
         "completed_at": step.completed_at.isoformat(),
     }
+
+
+def trace_to_public_dict(trace: Trace, *, redact_pii: bool) -> dict[str, Any]:
+    """A stored trace as the trace APIs return it.
+
+    With ``redact_pii``, PII is redacted on the way out. Traces written
+    before redaction ran by default are still raw in traces.json; the file is
+    left as it is, but they are not returned raw.
+    """
+    out: dict[str, Any] = {
+        "id": trace.id,
+        "prompt": trace.prompt,
+        "answer": trace.answer,
+        "metrics": trace.metrics,
+        "steps": [pipeline_step_to_public_dict(step) for step in trace.steps],
+    }
+    if redact_pii:
+        out, _ = redact_payload(out)
+    return out
 
 
 class TelemetryStore:

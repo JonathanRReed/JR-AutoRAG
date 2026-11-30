@@ -73,9 +73,15 @@ class LocalFirstRegistry:
     def pii_redaction_state(self) -> PIIRedactionState:
         return pii_redaction_state(self._config.data_policy.pii_redaction_required)
 
-    def describe(self) -> dict[str, object]:
+    def describe(self, pii_redaction: PIIRedactionState | None = None) -> dict[str, object]:
+        """Describe the policy.
+
+        Pass ``pii_redaction`` from the orchestrator so the report says what
+        is running: this registry is refreshed before a config is applied, so
+        after a failed update it can hold a config that never took effect.
+        """
         data_policy = self._config.data_policy.model_dump(mode="json")
-        pii_redaction = self.pii_redaction_state()
+        pii_redaction = pii_redaction or self.pii_redaction_state()
         guardrails = {
             "cloud_backends_allowed": self._config.deployment_profile
             not in {DeploymentProfile.LOCAL_ONLY, DeploymentProfile.CLIENT_SAFE},

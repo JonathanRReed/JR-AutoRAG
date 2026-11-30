@@ -18,6 +18,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.cache import CacheManager
+from app.core.decision_logger import RAGDecisionLogger
 from app.core.chunking import ChunkingStrategy
 from app.core.documents import DocumentStore
 from app.core.gatherer import Gatherer
@@ -60,7 +61,14 @@ def _env_unset(monkeypatch):
     monkeypatch.delenv("AUTORAG_PII_REDACT", raising=False)
 
 
-def build_pipeline(tmp_path, monkeypatch, *, required: bool):
+def build_pipeline(
+    tmp_path,
+    monkeypatch,
+    *,
+    required: bool,
+    retrieval: RetrievalDefaults | None = None,
+    doc_text: str = DOC_TEXT,
+):
     cache = CacheManager()
     disk_cache = DiskQueryCache(QueryCacheConfig(db_path=tmp_path / "query-cache.db"))
     monkeypatch.setattr("app.core.orchestrator.get_cache_manager", lambda: cache)
@@ -76,7 +84,7 @@ def build_pipeline(tmp_path, monkeypatch, *, required: bool):
     monkeypatch.setattr(cache.queries, "set", recording_set)
 
     store = DocumentStore(tmp_path / "documents.db")
-    doc = store.add(title="Staff contact sheet", text=DOC_TEXT)
+    doc = store.add(title="Staff contact sheet", text=doc_text)
     engine = HybridRetrievalEngine(store, HybridConfig(
         embedding_model="", use_reranking=False, recency_weight=0.0,
         chunking_strategy=ChunkingStrategy.FIXED, rerank_top_k=5,
@@ -84,7 +92,7 @@ def build_pipeline(tmp_path, monkeypatch, *, required: bool):
     engine._cache_manager = CacheManager()
     engine.build()
     config = AppConfig(
-        retrieval=RetrievalDefaults(
+        retrieval=retrieval or RetrievalDefaults(
             embedding_model="", use_reranking=False, dense_k=1, sparse_k=1,
             rerank_pool=5, top_n=1, planner_mode="simple", multi_resolution=False,
             enforce_evidence_contract=False, flare_generation=False,
@@ -99,7 +107,11 @@ def build_pipeline(tmp_path, monkeypatch, *, required: bool):
     )
     orchestrator.rebuild(config)
     orchestrator._provider = RepeatingProvider()
+    # Training logs go to a temporary directory so the test can read them.
+    training_logs = RAGDecisionLogger(log_dir=tmp_path / "rag_training_logs")
+    orchestrator._decision_logger = training_logs
     return {
+        "training_logs": training_logs,
         "orchestrator": orchestrator,
         "doc": doc,
         "disk_cache": disk_cache,
@@ -118,7 +130,14 @@ def persisted_text(pipeline) -> dict[str, str]:
         "conversation_memory": repr(pipeline["memory"]._conversations)
         + repr(pipeline["memory"]._episodic_memories),
         "trace_bundle": pipeline["orchestrator"].export_trace_json() or "",
+        "training_logs": training_log_text(pipeline),
     }
+
+
+def training_log_text(pipeline) -> str:
+    logger = pipeline["training_logs"]
+    logger.flush()
+    return "\n".join(path.read_text(encoding="utf-8") for path in sorted(logger.log_dir.glob("*.jsonl")))
 
 
 def assert_no_pii(text: str, where: str) -> None:
@@ -336,23 +355,33 @@ def test_disk_cache_does_not_store_question_text_and_still_hits(tmp_path):
     assert EMAIL.encode() not in cache_files_bytes(db_path)
 
 
-def test_disk_cache_scrubs_question_text_from_older_databases(tmp_path):
+def test_disk_cache_drops_rows_written_by_older_versions(tmp_path):
+    """Old rows hold the question and an unredacted result blob; both go."""
     db_path = tmp_path / "cache.db"
     DiskQueryCache(QueryCacheConfig(db_path=db_path)).close()
     conn = sqlite3.connect(db_path)
+    old_result = json.dumps({"answer": f"Call {PHONE}", "chunks": [{"snippet": SSN}]}).encode()
     conn.execute(
         "INSERT INTO query_cache VALUES (?, ?, '', 1, 'balanced', '{}', ?, ?, 0)",
-        ("k", f"reach me at {EMAIL}", b"{}", 0.0),
+        ("old", f"reach me at {EMAIL}", old_result, 0.0),
+    )
+    # A row written by this version (empty query_normalized) is kept.
+    conn.execute(
+        "INSERT INTO query_cache VALUES (?, '', '', 1, 'balanced', '{}', ?, ?, 0)",
+        ("new", b'{"answer": "[EMAIL_REDACTED]"}', 0.0),
     )
     conn.commit()
     conn.close()
     assert EMAIL.encode() in db_path.read_bytes()
+    assert PHONE.encode() in db_path.read_bytes()
 
     DiskQueryCache(QueryCacheConfig(db_path=db_path)).close()
 
-    assert EMAIL.encode() not in cache_files_bytes(db_path)
+    data = cache_files_bytes(db_path)
+    for value in (EMAIL, PHONE, SSN):
+        assert value.encode() not in data, value
     conn = sqlite3.connect(db_path)
-    assert conn.execute("SELECT key, query_normalized FROM query_cache").fetchall() == [("k", "")]
+    assert conn.execute("SELECT key FROM query_cache").fetchall() == [("new",)]
     conn.close()
 
 
@@ -495,3 +524,332 @@ def test_policy_posture_and_install_report_state_effective_redaction(client, mon
     assert report["policy"]["pii_redaction"]["active"] is True
     report_checks = {item["id"]: item for item in report["security"]["checks"]}
     assert report_checks["pii_redaction"]["status"] == "pass"
+
+
+# ---------------------------------------------------------------------------
+# Review of #182: values that left without passing through the choke point
+# ---------------------------------------------------------------------------
+
+# The email starts at character 45, so a 50-character preview cuts it.
+QUESTION_WITH_PII = f"Please confirm the payroll contact listed as {EMAIL} and SSN {SSN}"
+EMAIL_LOCAL = "dana.whitfield"
+
+
+def assert_no_partial_email(text: str, where: str) -> None:
+    """Any piece of the address is a leak, not only the whole of it."""
+    assert EMAIL_LOCAL not in text, f"part of {EMAIL!r} leaked into {where}"
+    assert "@example" not in text, f"part of {EMAIL!r} leaked into {where}"
+    assert "dana.whit" not in text, f"part of {EMAIL!r} leaked into {where}"
+
+
+@pytest.mark.asyncio
+async def test_progress_events_never_carry_the_question(tmp_path, monkeypatch):
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True)
+    events: list[dict] = []
+    stages: list[str] = []
+
+    await pipeline["orchestrator"].answer(
+        QUESTION_WITH_PII, on_progress=events.append, on_stage=stages.append
+    )
+
+    blob = json.dumps(events)
+    assert any("detail" in event for event in events)
+    assert "dana" not in blob.lower(), blob
+    assert SSN not in blob
+    assert "cache" in stages, "stage names pass through unchanged"
+
+
+@pytest.mark.asyncio
+async def test_training_logs_hold_no_pii(tmp_path, monkeypatch):
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True)
+
+    await pipeline["orchestrator"].answer(QUESTION_WITH_PII)
+
+    logs = training_log_text(pipeline)
+    files = {path.name.split("_2")[0] for path in pipeline["training_logs"].log_dir.glob("*.jsonl")}
+    assert {"gate_decisions", "route_decisions", "retrieval_verdicts", "answer_quality"} <= files
+    assert "[EMAIL_REDACTED]" in logs
+    assert_no_pii(logs, "training logs")
+    assert_no_partial_email(logs, "training logs")
+
+
+def test_learned_router_and_decision_logger_get_redacted_arguments():
+    from app.core.orchestrator import _RequestRedactor
+
+    calls: list[tuple] = []
+
+    class Recorder:
+        def log_gate_decision(self, *args, **kwargs):
+            calls.append((args, kwargs))
+
+    writer = _RequestRedactor(True).writer(Recorder())
+    writer.log_gate_decision(f"ask {EMAIL}", reasoning=f"mentions {PHONE}", confidence=0.5)
+
+    assert_no_pii(repr(calls), "decision logger call")
+    assert calls[0][1]["confidence"] == 0.5
+
+
+# Values placed so each kind of cut lands inside one: the first sentence ends
+# inside an address (split('.')), and characters 100, 150 and 200 fall inside
+# the second, third and fourth.
+STRADDLE_EMAILS = (
+    "dana.whitfield@example.com",
+    "dana.whitley@example.com",
+    "dana.whitman@example.com",
+    "dana.whitney@example.com",
+)
+
+
+def straddle_text() -> str:
+    parts = ["Payroll owner dana.whitfield@example.com handles payroll questions"]
+    for limit, email in zip((100, 150, 200), STRADDLE_EMAILS[1:], strict=True):
+        filler = " payroll" * 20
+        head = " ".join(parts)
+        pad = (filler * 3)[: max(0, limit - 5 - len(head) - 1)]
+        parts.append(f"{pad} {email}")
+    return " ".join(parts) + " for payroll."
+
+
+def test_straddle_text_puts_a_value_across_every_cut():
+    text = straddle_text()
+    assert text.split(".")[0].endswith("dana")
+    for limit in (100, 150, 200):
+        assert any(
+            text.index(email) < limit < text.index(email) + len(email) for email in STRADDLE_EMAILS
+        ), limit
+
+
+def assert_no_partial_values(text: str, where: str) -> None:
+    """Every address starts with "dana", and "dana" appears nowhere else, so
+    any "dana" that is not part of a whole address is a cut-off piece."""
+    whole = sum(text.count(email) for email in STRADDLE_EMAILS)
+    assert text.lower().count("dana") == whole, f"part of an address in {where}: {text[:400]!r}"
+    assert text.count("@example") == whole, f"part of an address in {where}"
+
+
+@pytest.mark.parametrize("method", ["format_with_citations", "compress_simple", "compress_extractive"])
+def test_compressor_redacts_before_cutting(method):
+    from app.core.compression import ContextCompressor
+    from app.core.gatherer import EvidenceChunk
+
+    text = straddle_text()
+    chunk = EvidenceChunk(id="c1", title="Staff", snippet=text, score=0.9)
+    compressor = ContextCompressor(max_tokens=40)  # forces compress_simple to truncate
+    redact = lambda value: redact_text(value)[0]  # noqa: E731
+
+    if method == "format_with_citations":
+        context, citations = compressor.format_with_citations([chunk], redact=redact)
+    elif method == "compress_simple":
+        out = compressor.compress_simple([chunk, chunk], redact=redact)
+        context, citations = out.text, out.citations
+    else:
+        out = compressor.compress_extractive([chunk], query="payroll owner", redact=redact)
+        context, citations = out.text, out.citations
+
+    previews = json.dumps(citations)
+    for email in STRADDLE_EMAILS:
+        assert email not in previews
+    assert_no_partial_values(previews, f"{method} citations")
+    assert_no_partial_values(context, f"{method} context")
+
+
+@pytest.mark.asyncio
+async def test_cut_previews_and_fallback_answer_leak_no_partial_value(tmp_path, monkeypatch):
+    # The pipeline wraps chunk text in a source marker, which moves every
+    # offset, so here the addresses sit back to back and almost any cut
+    # lands inside one; the first sentence still ends inside the first.
+    doc_text = "Payroll owners " + " ".join(STRADDLE_EMAILS * 3) + " handle payroll."
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True, doc_text=doc_text)
+    pipeline["orchestrator"]._provider = None  # the context summary becomes the answer
+
+    result = await pipeline["orchestrator"].answer("Who is the payroll owner?", conversation_id="conv-1")
+
+    assert result["sources"], "expected a citation"
+    blob = json.dumps(result, default=str)
+    for email in STRADDLE_EMAILS:
+        assert email not in blob
+    assert_no_partial_values(blob, "response")
+    for where, text in persisted_text(pipeline).items():
+        assert_no_partial_values(text, where)
+
+
+@pytest.mark.asyncio
+async def test_routing_step_keeps_rerank_and_colbert_when_redacting(tmp_path, monkeypatch):
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True)
+
+    result = await ask(pipeline)
+
+    routing = next(step for step in result["steps"] if step["name"] == "routing")
+    assert "rerank_enabled" in routing["details"]
+    assert "use_colbert" in routing["details"]
+
+
+class FailingStreamProvider:
+    """Streams half of a phone number, then fails."""
+
+    async def chat(self, messages, **kwargs) -> str:
+        from app.core.providers import ProviderError
+
+        raise ProviderError("down")
+
+    async def chat_stream(self, messages, **kwargs) -> AsyncIterator[str]:
+        from app.core.providers import ProviderError
+
+        yield "Her number is 214-555-"
+        raise ProviderError("connection reset")
+
+
+@pytest.mark.asyncio
+async def test_provider_failure_mid_stream_drops_the_held_back_tail(tmp_path, monkeypatch):
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True)
+    pipeline["orchestrator"]._provider = FailingStreamProvider()
+    tokens: list[str] = []
+
+    result = await ask(pipeline, on_token=tokens.append)
+
+    assert "214-555" not in "".join(tokens)
+    assert "214-555" not in json.dumps(result, default=str)
+
+
+class RecordingProgress:
+    def __init__(self) -> None:
+        self.questions: list[str] = []
+
+    def __call__(self, done: int, total: int, question: str) -> None:
+        self.questions.append(question)
+
+
+@pytest.mark.asyncio
+async def test_golden_eval_results_and_reports_hold_no_pii(tmp_path, monkeypatch):
+    from app.core.golden_eval import EvalRunStore, GoldenSetEvaluator, GoldenSetStore, GoldenTestCase
+
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True)
+    golden = GoldenSetStore(tmp_path / "golden.json")
+    golden.create_set("payroll", [GoldenTestCase(question=QUESTION_WITH_PII, id="case-1")])
+    runs = EvalRunStore(tmp_path / "runs" / "eval_runs.json")
+    progress = RecordingProgress()
+
+    result = await GoldenSetEvaluator(golden, runs).run_batch(
+        pipeline["orchestrator"], "payroll", on_progress=progress
+    )
+
+    assert "[EMAIL_REDACTED]" in result.individual_results[0].question
+    stored = "\n".join(path.read_text(encoding="utf-8") for path in (tmp_path / "runs").rglob("*.json"))
+    assert "eval_reports" in result.report_path
+    assert_no_pii(stored, "eval runs and reports")
+    assert_no_pii(" ".join(progress.questions), "eval progress")
+
+
+@pytest.mark.asyncio
+async def test_default_retrieval_settings_leak_nothing(tmp_path, monkeypatch):
+    """FLARE, the evidence contract and multi-resolution are on by default."""
+    defaults = RetrievalDefaults(embedding_model="", use_reranking=False)
+    assert defaults.flare_generation and defaults.enforce_evidence_contract and defaults.multi_resolution
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True, retrieval=defaults)
+    tokens: list[str] = []
+    steps: list[dict] = []
+    events: list[dict] = []
+
+    result = await pipeline["orchestrator"].answer(
+        QUESTION_WITH_PII,
+        conversation_id="conv-1",
+        on_token=tokens.append,
+        on_step=lambda step: steps.append(pipeline_step_to_public_dict(step)),
+        on_progress=events.append,
+    )
+
+    names = [step["name"] for step in result["steps"]]
+    assert "generation" in names
+    assert tokens, "expected streamed tokens"
+    assert result["metrics"]["pii_redacted"] is True
+    surfaces = {
+        "response": json.dumps(result, default=str),
+        "stream": "".join(tokens),
+        "steps": json.dumps(steps, default=str),
+        "progress": json.dumps(events, default=str),
+        **persisted_text(pipeline),
+    }
+    assert surfaces["training_logs"], "expected training log files"
+    for where, text in surfaces.items():
+        assert_no_pii(text, where)
+        assert_no_partial_email(text, where)
+
+
+# ---------------------------------------------------------------------------
+# Routes: stored traces, reporting after a failed update, artifacts
+# ---------------------------------------------------------------------------
+
+
+def test_stored_traces_are_redacted_when_returned(client):
+    from app.services import get_container
+
+    container = client.app.dependency_overrides[get_container]()
+    container.telemetry.record(
+        prompt=f"mail {EMAIL}", answer=f"call {PHONE}", metrics={"note": f"SSN {SSN}", "chunks": 2}
+    )
+
+    for route in ("/query/traces", "/monitoring/traces"):
+        response = client.get(route)
+        assert response.status_code == 200, response.text
+        body = response.text
+        assert "[EMAIL_REDACTED]" in body
+        assert_no_pii(body, route)
+        assert response.json()[-1]["metrics"]["chunks"] == 2
+    # Redacted on read: the file itself is not rewritten.
+    assert EMAIL in container.telemetry._path.read_text(encoding="utf-8")
+
+
+def test_failed_config_update_does_not_change_reported_redaction(client, monkeypatch):
+    from app.services import get_container
+
+    container = client.app.dependency_overrides[get_container]()
+    off = container.config_store.read().model_copy(deep=True)
+    off.data_policy.pii_redaction_required = False
+    container.apply_config(off)
+    assert container.orchestrator.pii_redaction_state().active is False
+
+    def refuse(cfg):
+        raise RuntimeError("runtime policy check failed")
+
+    monkeypatch.setattr(container, "_enforce_runtime_policy", refuse)
+    on = off.model_copy(deep=True)
+    on.data_policy.pii_redaction_required = True
+    response = client.put("/config", json=on.model_dump(mode="json"))
+    assert response.status_code == 400
+
+    assert container.orchestrator.pii_redaction_state().active is False
+    policy = client.get("/config/policy").json()
+    assert policy["pii_redaction"]["active"] is False
+    assert policy["guardrails"]["pii_redaction_active"] is False
+    posture = client.get("/security/posture").json()
+    assert {c["id"]: c for c in posture["checks"]}["pii_redaction"]["status"] == "warn"
+    assert posture["settings"]["pii_redaction_active"] is False
+    report = client.get("/install/report").json()
+    assert report["policy"]["pii_redaction"]["active"] is False
+
+
+@pytest.mark.asyncio
+async def test_artifact_routes_redact_document_text(tmp_path, monkeypatch):
+    from app.routers import artifact_routes
+
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True)
+    orchestrator = pipeline["orchestrator"]
+    monkeypatch.setattr(artifact_routes, "get_orchestrator", lambda: orchestrator)
+    monkeypatch.setattr(orchestrator, "get_graph_data", lambda: {
+        "entities": [{"name": "Dana", "type": "person", "description": f"reach at {EMAIL}"}],
+        "relationships": [],
+        "communities": [{"id": "community_1", "entities": ["Dana"], "summary": f"SSN {SSN}"}],
+    })
+    monkeypatch.setattr(orchestrator, "get_raptor_data", lambda: {
+        "trees": {"doc-1": {"doc_id": "doc-1", "root_id": "r", "nodes": [
+            {"id": "n1", "title": "t", "summary": f"call {PHONE}", "level": 0, "children": [], "parent": None},
+        ]}},
+    })
+
+    graph = await artifact_routes.get_graph_data()
+    raptor = await artifact_routes.get_raptor_data()
+
+    assert_no_pii(json.dumps(graph), "graph artifact")
+    assert_no_pii(json.dumps(raptor), "raptor artifact")
+    assert graph["communities"][0]["id"] == "community_1"
+    assert raptor["trees"]["doc-1"]["nodes"][0]["level"] == 0

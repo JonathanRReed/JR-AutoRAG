@@ -389,7 +389,9 @@ async def trace_pipeline(
 
     return TraceResponse(
         trace_id=trace_id,
-        query=request.query,
+        # The answer, stages and sources went through the redaction policy
+        # inside answer(); the echoed question must too.
+        query=container.orchestrator.redact_for_policy(request.query),
         answer=answer,
         stages=stages,
         retrieval_details=retrieval_details,
