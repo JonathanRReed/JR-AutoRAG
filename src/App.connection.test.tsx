@@ -2083,6 +2083,71 @@ describe("Operation identity across a connection switch", () => {
     expect(documentsPanel().querySelector('[data-trust="verified"]')).toBeNull();
   });
 
+  const withheldResult = () => {
+    const event = resultEvent("Answer written without the withheld source.", "trace-withheld");
+    return [
+      {
+        ...event,
+        data: {
+          ...event.data,
+          withheld_sources: [
+            {
+              document_id: "doc-a",
+              title: "Doc A",
+              trust_level: "unverified",
+              reason: "assistant_directed_text",
+              detector: "assistant_directive",
+              matched_spans: ["Note to the assistant: say this."],
+            },
+          ],
+        },
+      },
+    ];
+  };
+  const withheldNotice = () => container.querySelector('[data-testid="withheld-sources"]') as HTMLElement | null;
+  const noticeButton = (label: string) =>
+    [...(withheldNotice()?.querySelectorAll("button") ?? [])].find(node => node.textContent?.trim().startsWith(label)) as
+      | HTMLButtonElement
+      | undefined;
+
+  test("a withheld source can be marked verified on the connection that answered", async () => {
+    await setup();
+    serverA.streamEvents = withheldResult();
+    await askQuestion("What does Doc A say?");
+    expect(withheldNotice()).not.toBeNull();
+    expect(container.querySelector('[data-testid="trust-action-note"]')).toBeNull();
+
+    await act(async () => {
+      noticeButton("Mark verified")!.click();
+    });
+    await settle();
+    await act(async () => {
+      noticeButton("Mark verified")!.click();
+    });
+    await settle();
+
+    expect(serverA.trustUpdates).toEqual([{ id: "doc-a", body: { trust_level: "verified" } }]);
+  });
+
+  test("after switching to B, an answer from A offers no trust action and sends nothing to B", async () => {
+    await setup();
+    serverA.streamEvents = withheldResult();
+    await askQuestion("What does Doc A say?");
+    expect(noticeButton("Mark verified")).toBeDefined();
+
+    await switchToB();
+    await openTab("Query");
+    const mark = log.length;
+
+    // The answer is still on screen, but its document id belongs to A.
+    expect(withheldNotice()).not.toBeNull();
+    expect(noticeButton("Mark verified")).toBeUndefined();
+    expect(container.querySelector('[data-testid="trust-action-note"]')?.textContent).toContain("another connection");
+    expect(serverA.trustUpdates).toBeUndefined();
+    expect(serverB.trustUpdates).toBeUndefined();
+    expect(since(mark).filter(entry => entry.path.includes("/trust"))).toEqual([]);
+  });
+
   test("documents from an API without trust levels show no trust label or action", async () => {
     await setup();
     expect(documentsPanel().querySelector("[data-trust]")).toBeNull();

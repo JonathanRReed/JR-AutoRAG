@@ -392,6 +392,8 @@ export function App() {
   const [securityPosture, setSecurityPosture] = useState<SecurityPostureResponse | null>(null);
   const [question, setQuestion] = useState("");
   const [queryResult, setQueryResult] = useState<QueryResponse | null>(null);
+  // The connection that produced queryResult. null when it is unknown (a restored session).
+  const [queryResultScope, setQueryResultScope] = useState<ConnectionScope | null>(null);
   const [chatHistory, setChatHistory] = useState<{ role: string; content: string }[]>(() => {
     return readStoredJson("chatHistory", []);
   });
@@ -683,6 +685,19 @@ export function App() {
       void refreshAll(scope);
     }
     return result;
+  };
+
+  // A withheld source belongs to the connection that answered. After a switch
+  // to another API, or when a saved session is restored, the answer is still on
+  // screen but its document ids mean nothing to the applied connection, or
+  // worse, name a different document there. Trust actions from the answer are
+  // only offered while the answer's connection is the applied one.
+  const answerTrustAllowed = queryResultScope !== null && isCurrentScope(queryResultScope);
+  const handleSetDocumentTrustFromAnswer = async (documentId: string, trustLevel: TrustLevel): Promise<TrustUpdateResult> => {
+    if (queryResultScope === null || !isCurrentScope(queryResultScope)) {
+      return { ok: false, status: null, message: "This answer came from another connection. Ask again to change its sources." };
+    }
+    return handleSetDocumentTrust(documentId, trustLevel);
   };
 
   const handleToggleDocumentTrust = async (doc: DocumentOut) => {
@@ -1244,6 +1259,7 @@ export function App() {
 
     setIsQuerying(true);
     setQueryResult(null);
+    setQueryResultScope(null);
     setActiveStage("planning");
     setProgress(null);
 
@@ -1376,6 +1392,7 @@ export function App() {
 
             if (mayApplyQueryUi() && localSessionId === currentSessionIdRef.current) {
               setQueryResult(event.data);
+              setQueryResultScope(queryScope);
               setStatus("Query succeeded");
               setActiveStage(null);
               setProgress(null);
@@ -1496,6 +1513,7 @@ export function App() {
   const handleNewChat = () => {
     setChatHistory([]);
     setQueryResult(null);
+    setQueryResultScope(null);
     setCurrentSessionId(null);
     setActiveStage(null);
     setProgress(null);
@@ -1514,6 +1532,8 @@ export function App() {
     setCurrentSessionId(session.id);
     setChatHistory(session.history);
     setQueryResult(session.queryResult);
+    // A saved session does not record which API answered it.
+    setQueryResultScope(null);
     setActiveTab("query");
     toast({ title: "Session restored", description: session.title });
   };
@@ -2455,7 +2475,8 @@ export function App() {
                   preset={activePreset}
                   queryMode={queryMode}
                   onQueryModeChange={setQueryMode}
-                  onSetDocumentTrust={handleSetDocumentTrust}
+                  onSetDocumentTrust={answerTrustAllowed ? handleSetDocumentTrustFromAnswer : undefined}
+                  trustActionNote={answerTrustAllowed ? undefined : "This answer came from another connection or a saved session. Ask again to change its sources."}
                   onPresetChange={async (preset) => {
                     const scope = currentScope();
                     setActivePreset(preset);

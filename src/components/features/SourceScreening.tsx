@@ -169,9 +169,12 @@ function MarkVerified({ source, onSetTrust }: { source: ScreenedSource; onSetTru
 export function WithheldSourcesNotice({
     sources,
     onSetTrust,
+    actionNote,
 }: {
     sources: ScreenedSource[];
     onSetTrust?: SetDocumentTrust;
+    /** Why "Mark verified" is not offered, when it is not. */
+    actionNote?: string;
 }) {
     const titleId = useId();
     if (sources.length === 0) return null;
@@ -198,6 +201,9 @@ export function WithheldSourcesNotice({
                         </li>
                     ))}
                 </ul>
+                {!onSetTrust && actionNote && (
+                    <p className="mt-3 text-xs" data-testid="trust-action-note">{actionNote}</p>
+                )}
             </AlertDescription>
         </Alert>
     );

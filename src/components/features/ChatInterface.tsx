@@ -90,6 +90,8 @@ interface ChatInterfaceProps {
     onQueryModeChange?: (mode: QueryMode) => void;
     // Sets a document's trust level through the app's scoped API transport.
     onSetDocumentTrust?: SetDocumentTrust;
+    /** Shown with withheld sources when trust actions are not offered for this answer. */
+    trustActionNote?: string;
 }
 
 const MessageContent = ({ content, onCitationClick }: { content: string; onCitationClick?: (id: string) => void }) => {
@@ -1041,6 +1043,7 @@ export function ChatInterface({
     queryMode = "grounded",
     onQueryModeChange,
     onSetDocumentTrust,
+    trustActionNote,
 }: ChatInterfaceProps) {
     const [highlightedSourceId, setHighlightedSourceId] = useState<string | null>(null);
     const [selectedDoc, setSelectedDoc] = useState<DocumentOut | null>(null);
@@ -1538,7 +1541,7 @@ export function ChatInterface({
                             {!isQuerying && queryResult && (piiRedacted || withheldSources.length > 0 || flaggedSources.length > 0) && (
                                 <div className="space-y-3">
                                     {piiRedacted && <RedactionNote />}
-                                    <WithheldSourcesNotice sources={withheldSources} onSetTrust={onSetDocumentTrust} />
+                                    <WithheldSourcesNotice sources={withheldSources} onSetTrust={onSetDocumentTrust} actionNote={trustActionNote} />
                                     <FlaggedSourcesNote sources={flaggedSources} />
                                 </div>
                             )}
