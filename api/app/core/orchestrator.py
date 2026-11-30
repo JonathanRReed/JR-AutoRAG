@@ -986,6 +986,7 @@ class Orchestrator:
                 "decomposed": decomposed,
                 "planner_mode": planner_mode,
                 "expanded_terms": getattr(plan, "expanded_terms", []),
+                "planner_discarded": getattr(plan, "planner_discarded", 0),
                 "iterative": getattr(plan, "iterative", False),
                 "max_iterations": getattr(plan, "max_iterations", 1),
             },
