@@ -170,6 +170,30 @@ def test_singleton_built_before_container_follows_it(isolated: Path) -> None:
     assert paths.get_data_dir() == isolated / "start" / "data"
 
 
+def test_removed_container_directory_lapses(isolated: Path) -> None:
+    """A container that outlives its directory must not pin writes to it.
+
+    Test fixtures build containers in temporary directories that are deleted
+    while something still references the container. The audit log singleton
+    then pointed at a directory that no longer existed and the next write
+    raised FileNotFoundError.
+    """
+    import shutil
+
+    container_dir = isolated / "container"
+    container = ServiceContainer(base_path=container_dir)
+    assert get_audit_log()._log_dir == container_dir / "audit"
+
+    shutil.rmtree(container_dir)
+
+    assert paths.get_active_data_dir() is None
+    assert paths.get_data_dir() == isolated / "start" / "data"
+    get_audit_log().log(AuditEntry(timestamp=datetime.now(UTC), action=AuditAction.SYSTEM, details={}))
+    assert list((isolated / "start" / "data" / "audit").glob("audit_*.jsonl"))
+    assert not container_dir.exists()
+    assert container is not None  # still referenced, as in the failing fixture
+
+
 def test_injected_singleton_is_not_replaced(isolated: Path) -> None:
     custom = audit.AuditLog(log_dir=isolated / "custom-audit")
     audit._audit_instance = custom

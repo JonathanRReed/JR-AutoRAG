@@ -62,10 +62,20 @@ def set_active_data_dir(path: Path | str | None, owner: object | None = None) ->
 
 
 def get_active_data_dir() -> Path | None:
-    """The directory set by the running container, if it is still alive."""
+    """The directory set by the running container, if it is still in use.
+
+    The choice lapses when the container is gone, and also when the directory
+    itself has been removed. A container can outlive its directory: a test or
+    demo temporary directory is deleted on exit while something still holds a
+    reference to the container. Writing into a removed directory fails, so the
+    resolver falls back to the configured one. Outside demo mode and tests the
+    two are the same directory, so this never redirects a real install.
+    """
     if _active_dir is None:
         return None
     if _active_owner is not None and _active_owner() is None:
+        return None
+    if not _active_dir.is_dir():
         return None
     return _active_dir
 
