@@ -21,6 +21,101 @@ import contextlib
 
 from ..schemas.config import AppConfig
 
+# Most sub-queries the LLM planner may add on top of the user's question.
+MAX_PLANNER_SUB_QUERIES = 15
+
+# The answer format the LLM planner is asked to follow. The prompt is built from
+# these constants and so is the filter that drops echoed prompt text, so the two
+# cannot drift apart.
+PLANNER_FORMAT: dict[str, str] = {
+    "TYPE": "[factual|comparative|analytical|summary|procedural|conversational]",
+    "SUB_QUERIES": (
+        f"[semicolon-separated list of 1-{MAX_PLANNER_SUB_QUERIES} sub-queries, or \"none\"]"
+    ),
+    "KEY_TERMS": "[comma-separated list of 3-5 key terms]",
+    "COMPLEXITY": "[low|medium|high]",
+}
+# Worked example of the format only. Its content is symbolic so a model that
+# copies it produces text the filter recognises instead of a real search.
+PLANNER_FORMAT_EXAMPLE: dict[str, str] = {
+    "TYPE": "comparative",
+    "SUB_QUERIES": "What is <topic A>?; What is <topic B>?; How do <topic A> and <topic B> compare?",
+    "KEY_TERMS": "<topic A>, <topic B>, comparison",
+    "COMPLEXITY": "medium",
+}
+
+_WRAPPER_PAIRS = {"[": "]", "(": ")", "{": "}", '"': '"', "'": "'", "`": "`", "\u201c": "\u201d", "\u2018": "\u2019"}
+# A "[a|b|c]" choice list, inside an item or as the whole item once its brackets are stripped.
+_CHOICE_LIST = re.compile(r"\[[^\[\]]*\|[^\[\]]*\]|^[\w\s-]+(?:\|[\w\s-]+)+$")
+
+
+def _strip_wrappers(text: str) -> str:
+    """Remove matching brackets or quotes that surround the whole string."""
+    text = text.strip()
+    while len(text) >= 2 and _WRAPPER_PAIRS.get(text[0]) == text[-1]:
+        text = text[1:-1].strip()
+    return text
+
+
+def _normalize_query(text: str) -> str:
+    return " ".join(_strip_wrappers(text).casefold().split())
+
+
+# Hyphenated template words such as "semicolon-separated" and "sub-queries".
+_TEMPLATE_WORDS = frozenset(
+    word for value in PLANNER_FORMAT.values() for word in re.findall(r"[a-z]+-[a-z]+", value)
+)
+# Symbolic slots from the worked example, such as "<topic a>".
+_EXAMPLE_SLOTS = frozenset(
+    slot.casefold() for value in PLANNER_FORMAT_EXAMPLE.values() for slot in re.findall(r"<[^<>]+>", value)
+)
+_PLACEHOLDERS = frozenset(_normalize_query(value) for value in PLANNER_FORMAT.values())
+
+
+def _is_prompt_echo(item: str) -> bool:
+    """True when a planner item is the prompt's own template or example text."""
+    normalized = _normalize_query(item)
+    return (
+        normalized in _PLACEHOLDERS
+        or bool(_CHOICE_LIST.search(item))
+        or any(word in normalized for word in _TEMPLATE_WORDS)
+        or any(slot in normalized for slot in _EXAMPLE_SLOTS)
+    )
+
+
+def _clean_planner_list(raw: str, separator: str) -> tuple[list[str], int]:
+    """Split one planner answer line into items, dropping echoed prompt text.
+
+    Returns the kept items and how many items were discarded as prompt text.
+    ``none``, ``"none"``, ``[none]`` and an empty value all mean no items.
+    """
+    kept: list[str] = []
+    discarded = 0
+    for part in _strip_wrappers(raw).split(separator):
+        item = _strip_wrappers(part)
+        if not item or item.casefold() == "none":
+            continue
+        if _is_prompt_echo(item):
+            discarded += 1
+            continue
+        kept.append(item)
+    return kept, discarded
+
+
+def _merge_queries(question: str, candidates: list[str], limit: int) -> list[str]:
+    """Return the question first, then distinct candidates, at most ``limit`` in total."""
+    queries = [question]
+    seen = {_normalize_query(question)}
+    for candidate in candidates:
+        if len(queries) >= limit:
+            break
+        key = _normalize_query(candidate)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        queries.append(candidate)
+    return queries
+
 
 class QueryType(str, Enum):
     """Classification of query types for routing."""
@@ -62,6 +157,8 @@ class RetrievalPlan:
     max_iterations: int = 1
     stop_threshold: float = 0.05  # Stop when marginal gain < this
     routing_params: dict = field(default_factory=dict)  # Full routing strategy
+    # Planner items dropped because they echoed the prompt's template or example.
+    planner_discarded: int = 0
 
 
 @dataclass
@@ -71,6 +168,8 @@ class QueryAnalysis:
     sub_queries: list[str]
     expanded_terms: list[str]
     complexity_score: float  # 0-1, higher = more complex
+    # Planner items dropped because they echoed the prompt's template or example.
+    discarded_items: int = 0
 
 
 def compute_marginal_gain(
@@ -455,27 +554,23 @@ class SmartPlanner:
         if not self._provider:
             return None
 
+        format_block = "\n".join(f"{key}: {value}" for key, value in PLANNER_FORMAT.items())
+        example_block = "\n".join(f"{key}: {value}" for key, value in PLANNER_FORMAT_EXAMPLE.items())
         prompt = f"""Analyze this query and respond in the exact format below.
 
 Guidelines:
 - Keep sub-queries short and information-seeking.
 - Prefer terms that will surface documents in a knowledge base.
-- Use 1 sub-query for simple factual questions, up to 15 for complex or comparative ones.
+- Use 1 sub-query for simple factual questions, up to {MAX_PLANNER_SUB_QUERIES} for complex or comparative ones.
 - If the query is already specific, keep sub-queries close to the original intent.
 
 Query: {query}
 
 Respond with:
-TYPE: [factual|comparative|analytical|summary|procedural|conversational]
-SUB_QUERIES: [semicolon-separated list of 1-15 sub-queries, or "none"]
-KEY_TERMS: [comma-separated list of 3-5 key terms]
-COMPLEXITY: [low|medium|high]
+{format_block}
 
-Example response:
-TYPE: comparative
-SUB_QUERIES: What is Python?; What is JavaScript?; How do they compare?
-KEY_TERMS: python, javascript, programming, comparison
-COMPLEXITY: medium"""
+Example of the format only. Replace every <...> with terms from the query; never copy it:
+{example_block}"""
 
         try:
             response = await self._provider.chat([
@@ -517,38 +612,42 @@ Be concise, deterministic, and follow the format exactly.""",
             return None
 
     def _parse_llm_analysis(self, response: str, original_query: str) -> QueryAnalysis:
-        """Parse LLM response into QueryAnalysis."""
+        """Parse LLM response into QueryAnalysis.
+
+        The user's question is always the first query. Planner sub-queries can
+        only add to it, and items that echo the prompt's template or worked
+        example are discarded and counted in ``discarded_items``.
+        """
         lines = response.strip().split('\n')
 
         query_type = QueryType.FACTUAL
-        sub_queries = [original_query]
-        expanded_terms = []
+        candidates: list[str] = []
+        expanded_terms: list[str] = []
         complexity = 0.5
+        discarded = 0
 
         for line in lines:
             line = line.strip()
             if line.startswith('TYPE:'):
-                type_str = line.split(':', 1)[1].strip().lower()
+                type_str = _strip_wrappers(line.split(':', 1)[1]).lower()
                 with contextlib.suppress(ValueError):
                     query_type = QueryType(type_str)
             elif line.startswith('SUB_QUERIES:'):
-                queries_str = line.split(':', 1)[1].strip()
-                if queries_str.lower() != 'none':
-                    sub_queries = [q.strip() for q in queries_str.split(';') if q.strip()]
-                    if not sub_queries:
-                        sub_queries = [original_query]
+                candidates, dropped = _clean_planner_list(line.split(':', 1)[1], ';')
+                discarded += dropped
             elif line.startswith('KEY_TERMS:'):
-                terms_str = line.split(':', 1)[1].strip()
-                expanded_terms = [t.strip() for t in terms_str.split(',') if t.strip()]
+                expanded_terms, dropped = _clean_planner_list(line.split(':', 1)[1], ',')
+                discarded += dropped
             elif line.startswith('COMPLEXITY:'):
-                comp_str = line.split(':', 1)[1].strip().lower()
+                comp_str = _strip_wrappers(line.split(':', 1)[1]).lower()
                 complexity = {'low': 0.3, 'medium': 0.5, 'high': 0.8}.get(comp_str, 0.5)
 
         return QueryAnalysis(
             query_type=query_type,
-            sub_queries=sub_queries,
+            sub_queries=_merge_queries(original_query, candidates, 1 + MAX_PLANNER_SUB_QUERIES),
             expanded_terms=expanded_terms,
             complexity_score=complexity,
+            discarded_items=discarded,
         )
 
     def analyze_query(self, query: str) -> QueryAnalysis:
@@ -585,15 +684,17 @@ Be concise, deterministic, and follow the format exactly.""",
         defaults = self._config.retrieval
         params = self._get_retrieval_params(analysis.query_type, analysis.complexity_score)
 
+        # The question always leads the plan, whatever the analysis returned.
+        queries = _merge_queries(query, analysis.sub_queries, 1 + MAX_PLANNER_SUB_QUERIES)
         steps = []
-        for i, sub_query in enumerate(analysis.sub_queries):
+        for i, sub_query in enumerate(queries):
             step = PlanStep(
                 query=sub_query,
                 dense_k=params['dense_k'],
                 sparse_k=params['sparse_k'],
                 rerank_pool=params['rerank_pool'],
                 compression=params['compression'],
-                priority=len(analysis.sub_queries) - i,  # First query highest priority
+                priority=len(queries) - i,  # First query highest priority
             )
             steps.append(step)
 
@@ -607,11 +708,12 @@ Be concise, deterministic, and follow the format exactly.""",
             coverage_target=defaults.coverage_target,
             original_query=query,
             query_type=analysis.query_type,
-            decomposed=len(analysis.sub_queries) > 1,
+            decomposed=len(queries) > 1,
             expanded_terms=analysis.expanded_terms,
             iterative=iterative,
             max_iterations=max_iterations,
             routing_params=params,
+            planner_discarded=analysis.discarded_items,
         )
 
 
