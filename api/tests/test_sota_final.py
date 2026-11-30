@@ -23,7 +23,19 @@ class TestConflictDetector:
         ]
         result = detector.detect(chunks)
         assert result.has_conflicts
-        assert result.resolution_strategy in ["prefer_higher_score", "multi_view_answer"]
+        # Both sources are unverified: report the disagreement, no score-based winner.
+        assert result.resolution_strategy == "state_disagreement"
+
+    def test_verified_source_prevails_over_unverified(self):
+        detector = ConflictDetector()
+        chunks = [
+            EvidenceChunk(id="1", title="A", snippet="Python is not easy to learn. It has complex syntax.", score=0.2),
+            EvidenceChunk(id="2", title="B", snippet="Python is easy to learn. It is beginner-friendly.", score=0.9),
+        ]
+        chunks[0].trust_level = "verified"
+        result = detector.detect(chunks)
+        assert result.has_conflicts
+        assert result.resolution_strategy == "prefer_verified"
 
 class TestBudgetPlanner:
     def test_minimal_budget(self):

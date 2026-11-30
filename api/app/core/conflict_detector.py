@@ -157,17 +157,19 @@ class ConflictDetector:
             ConflictResult with detected conflicts and resolution strategy
         """
         # Extract all claims with their source
-        all_claims: list[tuple[str, str, float]] = []  # (claim, chunk_id, score)
+        all_claims: list[tuple[str, str, float, str]] = []  # (claim, chunk_id, score, trust_level)
         for chunk in chunks:
+            trust = getattr(chunk, "trust_level", "unverified")
             for claim in self._extract_claims(chunk):
-                all_claims.append((claim, chunk.id, chunk.score))
+                all_claims.append((claim, chunk.id, chunk.score, trust))
 
         # Compare claims pairwise
         conflicts: list[tuple[str, str, str]] = []
-        conflict_sources: dict[str, float] = {}  # chunk_id -> score for conflict resolution
+        conflict_sources: dict[str, float] = {}  # chunk_id -> score, reported for diagnostics only
+        mixed_trust_conflicts = 0
 
-        for i, (claim1, id1, score1) in enumerate(all_claims):
-            for _j, (claim2, id2, score2) in enumerate(all_claims[i+1:], i+1):
+        for i, (claim1, id1, score1, trust1) in enumerate(all_claims):
+            for _j, (claim2, id2, score2, trust2) in enumerate(all_claims[i+1:], i+1):
                 # Skip claims from same chunk
                 if id1 == id2:
                     continue
@@ -177,30 +179,32 @@ class ConflictDetector:
                     conflicts.append((claim1, claim2, conflict_type))
                     conflict_sources[id1] = max(conflict_sources.get(id1, 0), score1)
                     conflict_sources[id2] = max(conflict_sources.get(id2, 0), score2)
+                    if trust1 != trust2:
+                        mixed_trust_conflicts += 1
 
-        # Determine resolution strategy
+        # Resolution depends on trust, never on retrieval score or recency.
+        # A verified source prevails over an unverified one. Sources with the
+        # same trust level are reported as disagreeing, without a winner.
         if not conflicts:
             strategy = "none_needed"
-        elif len(conflicts) == 1:
-            strategy = "prefer_higher_score"
-        elif len({c[2] for c in conflicts}) == 1:
-            # All conflicts are same type
-            strategy = "prefer_higher_score"
+        elif mixed_trust_conflicts == len(conflicts):
+            strategy = "prefer_verified"
         else:
-            strategy = "multi_view_answer"
+            strategy = "state_disagreement"
 
         # Extract consensus claims (non-conflicting)
         conflicting_claims = set()
         for c1, c2, _ in conflicts:
             conflicting_claims.add(c1)
             conflicting_claims.add(c2)
-        consensus = [c for c, _, _ in all_claims if c not in conflicting_claims]
+        consensus = [c for c, _, _, _ in all_claims if c not in conflicting_claims]
 
         # Build details
         details = {
             "total_claims_analyzed": len(all_claims),
             "conflict_types": list({c[2] for c in conflicts}),
             "conflicting_sources": list(conflict_sources.keys()),
+            "mixed_trust_conflicts": mixed_trust_conflicts,
         }
 
         return ConflictResult(

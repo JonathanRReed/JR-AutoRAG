@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -134,6 +135,7 @@ class FLAREGenerator:
         system_prompt: str | None = None,
         answer_instruction: str | None = None,
         continue_instruction: str | None = None,
+        result_filter: Callable[[list], list] | None = None,
     ) -> FLAREResult:
         """Generate answer with active retrieval on uncertainty.
 
@@ -238,6 +240,9 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                         top_k=self.config.retrieval_top_k,
                         document_ids=document_ids,
                     )
+                    if result_filter is not None:
+                        # Source screening: withheld documents never join the context.
+                        results = result_filter(list(results or []))
 
                     if results:
                         step.triggered_retrieval = True
@@ -305,6 +310,7 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
         system_prompt: str | None = None,
         answer_instruction: str | None = None,
         continue_instruction: str | None = None,
+        result_filter: Callable[[list], list] | None = None,
     ) -> FLAREResult:
         """Generate with FLARE and streaming output.
 
@@ -322,6 +328,7 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
             system_prompt=system_prompt,
             answer_instruction=answer_instruction,
             continue_instruction=continue_instruction,
+            result_filter=result_filter,
         )
 
         # Stream the result if callback provided

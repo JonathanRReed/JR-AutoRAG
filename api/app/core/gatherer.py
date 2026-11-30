@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from .prompt_guard import wrap_ingested_content
 from .retrieval import RetrievalEngine, RetrievalResult
+
+if TYPE_CHECKING:
+    from .source_screening import SourceScreener
 
 
 @dataclass
@@ -19,9 +22,11 @@ class EvidenceChunk:
     # One-based position in one engine response, after reranking and MMR.
     # score remains the query-local diagnostic supplied by that engine.
     retrieval_rank: int | None = None
-    # Original retrieved body, before prompt guards or query-specific trimming.
+    # Original retrieved body, before query-specific trimming.
     # Only novelty checks read this metadata; generated context uses snippet.
     novelty_text: str | None = None
+    # Trust level of the source document, set by source screening.
+    trust_level: str = "unverified"
 
 
 def aggregate_evidence(chunks: list[EvidenceChunk]) -> list[EvidenceChunk]:
@@ -52,8 +57,13 @@ class EvidenceBundle:
 
 
 class Gatherer:
-    def __init__(self, retrieval: RetrievalEngine) -> None:
+    def __init__(self, retrieval: RetrievalEngine, source_screener: SourceScreener | None = None) -> None:
         self._retrieval = retrieval
+        self._source_screener = source_screener
+
+    def set_source_screener(self, source_screener: SourceScreener | None) -> None:
+        """Screen every bundle so withheld documents never leave the gatherer."""
+        self._source_screener = source_screener
 
     async def gather(
         self,
@@ -74,6 +84,7 @@ class Gatherer:
         if hasattr(self._retrieval, "get_last_cache_info"):
             cache_info = self._retrieval.get_last_cache_info()
         chunks = []
+        documents = {}
         for rank, result in enumerate(results, 1):
             chunk_identifier = getattr(result, "chunk_id", None)
             if not chunk_identifier:
@@ -82,18 +93,20 @@ class Gatherer:
             snippet = getattr(result, "chunk_text", None) or result.document.text
             if not snippet.strip():
                 continue
-            wrapped_snippet = wrap_ingested_content(snippet, chunk_identifier)
+            documents[result.document.id] = result.document
             chunks.append(
                 EvidenceChunk(
                     id=chunk_identifier,
                     title=result.document.title,
-                    snippet=wrapped_snippet,
+                    snippet=snippet,
                     score=result.score,
                     doc_id=result.document.id,
                     retrieval_rank=rank,
                     novelty_text=snippet,
                 )
             )
+        if self._source_screener is not None:
+            chunks = self._source_screener.screen_chunks(chunks, fallback_docs=documents)
         coverage = min(1.0, len(chunks) / top_k) if top_k else 0.0
         token_estimate = sum(len(chunk.snippet.split()) for chunk in chunks)
         return EvidenceBundle(chunks=chunks, coverage=coverage, token_estimate=token_estimate, cache_info=cache_info)

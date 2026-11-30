@@ -18,6 +18,7 @@ from app.core.flare import FLAREConfig, FLAREGenerator, FLAREStep
 from app.core.gatherer import EvidenceChunk
 from app.core.graph_rag import Community, Entity, EntityType, GraphRAG, Relationship
 from app.core.orchestrator import Orchestrator
+from app.core.source_screening import SourceScreener
 from app.core.hallucination_firewall import FirewallResult, HallucinationFirewall
 
 # ============================================================================
@@ -209,6 +210,7 @@ class TestGraphRAGIntegration:
                 return '{"entities": [{"name": "Allowed", "type": "CONCEPT", "description": "allowed"}], "relationships": []}'
 
         orchestrator = Orchestrator.__new__(Orchestrator)
+        orchestrator._source_screener = SourceScreener()  # no store: nothing to withhold
         orchestrator._config = SimpleNamespace(retrieval=SimpleNamespace(graph=True))
         orchestrator._provider = RecordingProvider()
         orchestrator._chunk_records = [
@@ -251,6 +253,7 @@ class TestGraphRAGIntegration:
         ]
 
         orchestrator = Orchestrator.__new__(Orchestrator)
+        orchestrator._source_screener = SourceScreener()  # no store: nothing to withhold
         orchestrator._graph_rag = graph
         orchestrator._graph_scope_document_ids = ("allowed",)
 

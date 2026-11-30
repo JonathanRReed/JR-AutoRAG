@@ -73,6 +73,20 @@ def test_update_config_persists_after_successful_apply() -> None:
     assert container.events == ["prepare", "apply"]
 
 
+
+def test_untrusted_directive_policy_round_trips_through_put_config() -> None:
+    assert AppConfig().retrieval.untrusted_directive_policy == "withhold"
+    container = RecordingContainer()
+    payload = AppConfig().model_dump(mode="json")
+    payload["retrieval"]["untrusted_directive_policy"] = "flag"
+
+    stored = update_config(AppConfig.model_validate(payload), container=container)
+
+    assert stored.retrieval.untrusted_directive_policy == "flag"
+    assert stored.model_dump(mode="json")["retrieval"]["untrusted_directive_policy"] == "flag"
+    with pytest.raises(ValueError):
+        AppConfig.model_validate({"retrieval": {"untrusted_directive_policy": "ignore"}})
+
 @pytest.mark.asyncio
 async def test_model_discovery_uses_active_deployment_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     container = RecordingContainer()
