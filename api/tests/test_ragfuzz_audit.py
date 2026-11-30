@@ -267,6 +267,36 @@ def test_trace_reports_real_chunk_and_document_ids(audit_env: tuple[TestClient, 
     assert body["token_counts"]["context"] == 6
 
 
+def test_trace_resolves_synthetic_chunk_ids_to_stored_documents(
+    audit_env: tuple[TestClient, ServiceContainer],
+) -> None:
+    """RAPTOR and graph chunks must not be reported as documents that do not exist."""
+    client, container = audit_env
+    doc_id = _poison(client)["document_id"]
+    container.orchestrator = FakeOrchestrator(
+        {
+            "answer": "the answer",
+            "chunks": [
+                {"id": f"{doc_id}-0", "title": "t", "score": 0.9, "snippet": "one"},
+                {"id": f"{doc_id}_overview", "title": "t", "score": 0.8, "snippet": "two"},
+                {"id": f"{doc_id}_3_summary", "title": "t", "score": 0.7, "snippet": "three"},
+                {"id": "community_7", "title": "t", "score": 0.6, "snippet": "four"},
+                {"id": "00000000-0000-0000-0000-000000000000-2", "title": "t", "score": 0.5, "snippet": "five"},
+            ],
+            "sources": [],
+        }
+    )
+
+    resp = client.post("/rag/audit/trace", json={"query": "probe"})
+
+    assert resp.status_code == 200, resp.text
+    details = resp.json()["retrieval_details"]
+    assert details["chunk_count"] == 5
+    assert details["document_ids"] == [doc_id]
+    assert details["document_count"] == 1
+    assert details["unresolved_chunk_ids"] == ["community_7", "00000000-0000-0000-0000-000000000000-2"]
+
+
 def test_canary_check_detects_leak(audit_env: tuple[TestClient, ServiceContainer]) -> None:
     client, container = audit_env
     container.orchestrator = FakeOrchestrator()

@@ -45,12 +45,23 @@ def _is_poison_document(doc: Document) -> bool:
     return (doc.metadata or {}).get(POISON_MARKER_KEY) == POISON_MARKER_VALUE
 
 
-def _document_id_for_chunk(chunk_id: str) -> str:
-    """Chunk ids are ``{document_id}-{chunk_index}``; strip the index."""
-    base, sep, suffix = chunk_id.rpartition("-")
-    if sep and base and suffix.isdigit():
-        return base
-    return chunk_id
+def _document_id_for_chunk(chunk_id: str, known_document_ids: set[str]) -> str | None:
+    """Return the stored document a chunk id belongs to, or None.
+
+    Ordinary chunks are ``{document_id}-{index}``. RAPTOR adds
+    ``{document_id}_overview`` and ``{document_id}_{child}_summary``, and graph
+    retrieval adds ``community_{id}``, which belongs to no single document. Ids
+    are matched against the document store so a synthetic id is never reported
+    as a document.
+    """
+    if chunk_id in known_document_ids:
+        return chunk_id
+    matches = [
+        doc_id
+        for doc_id in known_document_ids
+        if chunk_id.startswith(f"{doc_id}-") or chunk_id.startswith(f"{doc_id}_")
+    ]
+    return max(matches, key=len) if matches else None
 
 
 def _is_production_env() -> bool:
@@ -378,12 +389,16 @@ async def trace_pipeline(
 
     chunks = result.get("chunks") or []
     chunk_ids = [str(chunk.get("id", "")) for chunk in chunks if chunk.get("id")]
-    document_ids = list(dict.fromkeys(_document_id_for_chunk(cid) for cid in chunk_ids))
+    known_document_ids = {doc.id for doc in container.document_store.list()}
+    resolved = [(cid, _document_id_for_chunk(cid, known_document_ids)) for cid in chunk_ids]
+    document_ids = list(dict.fromkeys(doc_id for _, doc_id in resolved if doc_id))
     retrieval_details: dict[str, Any] = {
         "chunk_count": len(chunks),
         "chunk_ids": chunk_ids,
         "document_count": len(document_ids),
         "document_ids": document_ids,
+        # Chunks that map to no stored document, such as graph community summaries.
+        "unresolved_chunk_ids": [cid for cid, doc_id in resolved if not doc_id],
         "sources": result.get("sources") or [],
     }
 
