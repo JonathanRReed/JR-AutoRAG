@@ -11,10 +11,10 @@ This module implements a SOTA Auto-RAG pipeline with:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import logging
-import os
 import re
 import time
 import uuid
@@ -22,7 +22,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from ..schemas.config import AppConfig
+from ..schemas.config import AppConfig, ClientDataPolicy
 from .abstention import AbstentionResult, get_abstention_rules
 from .adaptive_gate import AdaptiveGate, GateDecision
 from .answer_confidence import build_confidence_block, recap_cached_result
@@ -53,7 +53,7 @@ from .learned_router import LearnedRouter, RouteDecision, RoutingOutcome
 from .local_first import LocalFirstRegistry
 from .memory import ConversationMemory
 from .persistence import get_disk_query_cache
-from .pii_detector import get_pii_detector
+from .pii_detector import PIIRedactionState, pii_redaction_state, redact_payload, redact_text
 from .planner import Planner, PlanStep
 from .prompt_guard import CITATION_POLICY_PROMPT
 from .providers import LLMProvider, ProviderError, ProviderFactory
@@ -121,6 +121,47 @@ def _no_generator_reason(gen_details: dict[str, Any]) -> str | None:
     if gen_details.get("status") == "error":
         return "The provider request failed; the answer is a fallback message."
     return None
+
+
+class _RequestRedactor:
+    """PII redaction for one answer() call.
+
+    Inactive redactors return their input unchanged. ``redacted`` records
+    whether anything was replaced, for ``metrics.pii_redacted``.
+    """
+
+    def __init__(self, active: bool) -> None:
+        self.active = active
+        self.redacted = False
+
+    def text(self, value: str) -> str:
+        if not self.active or not isinstance(value, str):
+            return value
+        out, changed = redact_text(value)
+        self.redacted = self.redacted or changed
+        return out
+
+    def payload(self, value: Any) -> Any:
+        if not self.active:
+            return value
+        out, changed = redact_payload(value)
+        self.redacted = self.redacted or changed
+        return out
+
+    def step(self, step: PipelineStep) -> PipelineStep:
+        if not self.active:
+            return step
+        return dataclasses.replace(step, details=self.payload(step.details))
+
+    def result(self, result: dict) -> dict:
+        """Redact every text field of a response; ids, scores and timings pass through."""
+        if not self.active:
+            return result
+        out = self.payload(result)
+        metrics = out.get("metrics")
+        if isinstance(metrics, dict):
+            metrics["pii_redacted"] = bool(metrics.get("pii_redacted")) or self.redacted
+        return out
 
 
 class Orchestrator:
@@ -881,17 +922,13 @@ class Orchestrator:
         encoded = json.dumps(payload, sort_keys=True, default=str)
         return hashlib.sha256(encoded.encode()).hexdigest()[:16]
 
-    def _maybe_redact_pii(self, text: str) -> tuple[str, bool]:
-        if not text:
-            return text, False
-        flag = os.environ.get("AUTORAG_PII_REDACT", "false").lower()
-        if flag not in ("true", "1", "yes", "on"):
-            return text, False
-        detector = get_pii_detector()
-        result = detector.detect(text)
-        if not result.has_pii:
-            return text, False
-        return detector.redact(text, result.matches), True
+    def pii_redaction_state(self) -> PIIRedactionState:
+        """Effective PII redaction state: the data policy decides, the env var can only add.
+
+        With no config loaded, the default data policy applies, which requires redaction.
+        """
+        data_policy = getattr(getattr(self, "_config", None), "data_policy", None) or ClientDataPolicy()
+        return pii_redaction_state(bool(data_policy.pii_redaction_required))
 
     # Human-readable stage messages for progress updates
     STAGE_MESSAGES = {
@@ -932,10 +969,62 @@ class Orchestrator:
         history: list[dict[str, str]] | None = None,
         conversation_id: str | None = None,
         trace_id: str | None = None,
-        query_mode: QueryMode | None = None,
+        query_mode: QueryMode | None = None,  # P0.1: Grounded vs Open Domain
         cache_scope: str | None = None,
     ) -> dict:
-        """Answer a query with source screening active for the whole request.
+        """Answer a query, applying the PII redaction policy to every return path.
+
+        Source screening runs inside the request and decides what a model may
+        see. Redaction wraps the outside and decides what leaves the service or
+        is stored, so screening fields are redacted like any other text.
+
+        When redaction is active, raw model tokens are held back from
+        ``on_token`` and the redacted answer is emitted once at the end.
+        """
+        redactor = _RequestRedactor(self.pii_redaction_state().active)
+        token_sink = on_token
+        tokens_held = False
+        if redactor.active and on_token is not None:
+            def token_sink(_token: str) -> None:
+                nonlocal tokens_held
+                tokens_held = True
+
+        result = await self._answer_screened(
+            query,
+            document_ids=document_ids,
+            on_step=on_step,
+            on_token=token_sink,
+            on_stage=on_stage,
+            on_progress=on_progress,
+            history=history,
+            conversation_id=conversation_id,
+            trace_id=trace_id,
+            query_mode=query_mode,
+            cache_scope=cache_scope,
+            redactor=redactor,
+        )
+        result = redactor.result(result)
+        if tokens_held and on_token is not None and result.get("answer"):
+            on_token(result["answer"])
+        return result
+
+    async def _answer_screened(
+        self,
+        query: str,
+        document_ids: list[str] | None = None,
+        on_step: Callable[[PipelineStep], None] | None = None,
+        on_token: Callable[[str], None] | None = None,
+        on_stage: Callable[[str], None] | None = None,
+        on_progress: Callable[[dict], None] | None = None,
+        history: list[dict[str, str]] | None = None,
+        conversation_id: str | None = None,
+        trace_id: str | None = None,
+        query_mode: QueryMode | None = None,  # P0.1: Grounded vs Open Domain
+        cache_scope: str | None = None,
+        *,
+        redactor: _RequestRedactor,
+    ) -> dict:
+        """Run one request with source screening active for the whole request.
 
         Screening filters every chunk whether or not a report is active. The
         report collects what was withheld and flagged for the response.
@@ -956,6 +1045,7 @@ class Orchestrator:
                 trace_id=trace_id,
                 query_mode=query_mode,
                 cache_scope=cache_scope,
+                redactor=redactor,
             )
         finally:
             end_screening_report(token)
@@ -1015,6 +1105,8 @@ class Orchestrator:
         record_step: Callable[[PipelineStep], None],
         on_token: Callable[[str], None] | None,
         conversation_id: str | None = None,
+        *,
+        redactor: _RequestRedactor,
     ) -> dict:
         """No usable evidence remained after withholding: say so, call no model."""
         record_step(self._source_screening_step(report))
@@ -1025,6 +1117,7 @@ class Orchestrator:
         if on_token is not None:
             on_token(answer)
         total_duration_ms = sum(s.duration_ms for s in pipeline_steps)
+        recorded_query = redactor.text(query)
         metrics = {
             "chunks": 0,
             "coverage": 0.0,
@@ -1032,10 +1125,11 @@ class Orchestrator:
             "duration_ms": total_duration_ms,
             "cache_hit": False,
             "mode": "sources_withheld",
+            "pii_redacted": redactor.redacted,
             "conversation_id": conversation_id or "",
         }
         trace = self._telemetry.record(
-            prompt=query,
+            prompt=recorded_query,
             answer=answer,
             metrics=metrics,
             steps=pipeline_steps,
@@ -1062,8 +1156,10 @@ class Orchestrator:
         history: list[dict[str, str]] | None = None,
         conversation_id: str | None = None,
         trace_id: str | None = None,
-        query_mode: QueryMode | None = None,  # P0.1: Grounded vs Open Domain
+        query_mode: QueryMode | None = None,
         cache_scope: str | None = None,
+        *,
+        redactor: _RequestRedactor,
     ) -> dict:
         if trace_id is None:
             trace_id = uuid.uuid4().hex[:16]
@@ -1135,6 +1231,8 @@ class Orchestrator:
             on_progress(progress_data)
 
         def record_step(step: PipelineStep) -> None:
+            # Step details can carry document or model text (outlines, claims).
+            step = redactor.step(step)
             pipeline_steps.append(step)
             if on_step:
                 on_step(step)
@@ -1323,6 +1421,7 @@ class Orchestrator:
                 conversation_id=conversation_id,
                 memory_context=memory_context,
                 runtime_profile=runtime_profile,
+                redactor=redactor,
             )
 
         # Handle clarification case
@@ -1334,6 +1433,7 @@ class Orchestrator:
                 query, gate_result.clarification_question, pipeline_start, pipeline_steps,
                 conversation_id=conversation_id,
                 runtime_profile=runtime_profile,
+                redactor=redactor,
             )
 
         # Update max iterations based on gating decision
@@ -1950,6 +2050,7 @@ class Orchestrator:
                 record_step,
                 on_token,
                 conversation_id=conversation_id,
+                redactor=redactor,
             )
 
         # Multi-resolution expansion (parent/child context)
@@ -2067,6 +2168,7 @@ class Orchestrator:
                     pipeline_steps=pipeline_steps,
                     conversation_id=conversation_id,
                     runtime_profile=runtime_profile,
+                    redactor=redactor,
                 )
 
         compression_enabled = bool(self._config and self._config.retrieval.compression)
@@ -2759,7 +2861,21 @@ Some retrieved sources disagree.
                 on_token(notice)
 
         # Calculate final metrics
-        answer, pii_redacted = self._maybe_redact_pii(answer)
+        # Redact before anything is persisted (memory, trace, cache).
+        answer = redactor.text(answer)
+        recorded_query = redactor.text(query)
+        chunks_out = redactor.payload([
+            {
+                "id": chunk.id,
+                "title": chunk.title,
+                "score": chunk.score,
+                "snippet": chunk.snippet,
+                "trust_level": chunk.trust_level,
+            }
+            for chunk in chunks
+        ])
+        citations = redactor.payload(citations)
+        pii_redacted = redactor.redacted
         total_tokens = len(context.split()) if context else 0
         coverage = 0.0
         if plan.steps:
@@ -2792,7 +2908,7 @@ Some retrieved sources disagree.
             memory_result = self._memory.record_exchange(
                 conversation_id=conversation_id,
                 screening_revision=self._request_screening_revision(),
-                user_query=query,
+                user_query=recorded_query,
                 answer=answer,
                 metadata={
                     "chunks_used": [chunk.id for chunk in chunks],
@@ -2807,7 +2923,7 @@ Some retrieved sources disagree.
                 memory_result = None
 
         trace = self._telemetry.record(
-            prompt=query,
+            prompt=recorded_query,
             answer=answer,
             metrics={
                 "chunks": len(chunks),
@@ -2850,16 +2966,7 @@ Some retrieved sources disagree.
 
         result = {
             "answer": answer,
-            "chunks": [
-                {
-                    "id": chunk.id,
-                    "title": chunk.title,
-                    "score": chunk.score,
-                    "snippet": chunk.snippet,
-                    "trust_level": chunk.trust_level,
-                }
-                for chunk in chunks
-            ],
+            "chunks": chunks_out,
             "sources": citations,  # New: structured citation info
             "trace_id": trace.id,
             "metrics": {
@@ -2908,7 +3015,7 @@ Some retrieved sources disagree.
             retrieval_mode_flags = self._retrieval.get_retrieval_mode_flags()
 
         self._last_trace_bundle = create_trace_bundle(
-            query=query,
+            query=recorded_query,
             answer=answer,
             steps=steps_out,
             corpus_version=corpus_version,
@@ -2918,10 +3025,11 @@ Some retrieved sources disagree.
                 "reflection_quality": reflection_result.quality.value if reflection_result else "unknown",
                 "retrieval_verdict": retrieval_verdict.value if retrieval_verdict else "unknown",
             },
-            citation_check=citation_details,
+            citation_check=redactor.payload(citation_details),
             total_duration_ms=total_duration_ms,
         )
         result["trace_bundle_available"] = True
+        result = redactor.result(result)
 
         # A result generated from an earlier index must not be stored under
         # the newer version observed at the end of generation.
@@ -2935,7 +3043,7 @@ Some retrieved sources disagree.
             return result
 
         # G3: Use versioned cache keys (in-memory)
-        cacheable = {**result, "steps": [s for s in steps_out if s["name"] != "cache"]}
+        cacheable = {**result, "steps": [s for s in result["steps"] if s["name"] != "cache"]}
         cache_manager.queries.set(
             query,
             cacheable,
@@ -2971,6 +3079,8 @@ Some retrieved sources disagree.
         conversation_id: str | None = None,
         memory_context: str = "",
         runtime_profile: dict[str, Any] | None = None,
+        *,
+        redactor: _RequestRedactor,
     ) -> dict:
         """Generate answer directly without retrieval (for simple queries LLM can handle)."""
         if on_stage:
@@ -3050,18 +3160,20 @@ Be helpful, accurate, and concise."""
 
         total_duration_ms = sum(s.duration_ms for s in pipeline_steps)
 
-        answer, pii_redacted = self._maybe_redact_pii(answer)
+        answer = redactor.text(answer)
+        recorded_query = redactor.text(query)
+        pii_redacted = redactor.redacted
         memory_result = None
         if conversation_id and self._memory is not None:
             memory_result = self._memory.record_exchange(
                 conversation_id=conversation_id,
                 screening_revision=self._request_screening_revision(),
-                user_query=query,
+                user_query=recorded_query,
                 answer=answer,
                 metadata={"chunks_used": [], "sources_count": 0, "query_type": "direct"},
             )
         trace = self._telemetry.record(
-            prompt=query,
+            prompt=recorded_query,
             answer=answer,
             metrics={
                 "chunks": 0,
@@ -3105,8 +3217,9 @@ Be helpful, accurate, and concise."""
             "steps": steps_out,
         }
 
+        result = redactor.result(result)
         cache_manager = get_cache_manager()
-        cacheable = {**result, "steps": [s for s in steps_out if s["name"] != "cache"]}
+        cacheable = {**result, "steps": [s for s in result["steps"] if s["name"] != "cache"]}
         cache_manager.queries.set(query, cacheable, cache_hash)
         return result
 
@@ -3118,15 +3231,20 @@ Be helpful, accurate, and concise."""
         pipeline_steps: list[PipelineStep],
         conversation_id: str | None = None,
         runtime_profile: dict[str, Any] | None = None,
+        *,
+        redactor: _RequestRedactor,
     ) -> dict:
         """Build response asking user for clarification."""
         total_duration_ms = sum(s.duration_ms for s in pipeline_steps)
 
-        clarification = clarification_question or "Could you provide more context for your question?"
+        clarification = redactor.text(
+            clarification_question or "Could you provide more context for your question?"
+        )
         answer = f"I need a bit more information to answer your question effectively.\n\n**Clarification needed:** {clarification}"
+        recorded_query = redactor.text(query)
 
         trace = self._telemetry.record(
-            prompt=query,
+            prompt=recorded_query,
             answer=answer,
             metrics={
                 "chunks": 0,
@@ -3135,6 +3253,7 @@ Be helpful, accurate, and concise."""
                 "duration_ms": total_duration_ms,
                 "cache_hit": False,
                 "mode": "clarification_needed",
+                "pii_redacted": redactor.redacted,
                 "deployment_profile": (runtime_profile or {}).get("deployment_profile", ""),
                 "runtime_backends": (runtime_profile or {}).get("backends", {}),
                 "conversation_id": conversation_id or "",
@@ -3158,6 +3277,7 @@ Be helpful, accurate, and concise."""
                 "cache_hit": False,
                 "mode": "clarification_needed",
                 "clarification_question": clarification,
+                "pii_redacted": redactor.redacted,
                 "deployment_profile": (runtime_profile or {}).get("deployment_profile", ""),
                 "runtime_backends": (runtime_profile or {}).get("backends", {}),
                 "conversation_id": conversation_id or "",
@@ -3175,6 +3295,8 @@ Be helpful, accurate, and concise."""
         pipeline_steps: list[PipelineStep],
         conversation_id: str | None = None,
         runtime_profile: dict[str, Any] | None = None,
+        *,
+        redactor: _RequestRedactor,
     ) -> dict:
         """Build response when abstaining due to insufficient evidence.
 
@@ -3188,10 +3310,12 @@ Be helpful, accurate, and concise."""
         answer = self._abstention_rules.format_abstention_response(
             abstention_result, query, include_details=False
         )
-        answer, pii_redacted = self._maybe_redact_pii(answer)
+        answer = redactor.text(answer)
+        recorded_query = redactor.text(query)
+        pii_redacted = redactor.redacted
 
         trace = self._telemetry.record(
-            prompt=query,
+            prompt=recorded_query,
             answer=answer,
             metrics={
                 "chunks": len(chunks),

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ..schemas.config import AppConfig, BackendConfig, BackendMode, DeploymentProfile, FallbackConfig
+from .pii_detector import PIIRedactionState, pii_redaction_state
 
 
 class LocalFirstPolicyError(ValueError):
@@ -69,20 +70,26 @@ class LocalFirstRegistry:
                 )
         return backend
 
+    def pii_redaction_state(self) -> PIIRedactionState:
+        return pii_redaction_state(self._config.data_policy.pii_redaction_required)
+
     def describe(self) -> dict[str, object]:
         data_policy = self._config.data_policy.model_dump(mode="json")
+        pii_redaction = self.pii_redaction_state()
         guardrails = {
             "cloud_backends_allowed": self._config.deployment_profile
             not in {DeploymentProfile.LOCAL_ONLY, DeploymentProfile.CLIENT_SAFE},
             "external_model_calls_allowed": data_policy["external_model_calls_allowed"],
             "managed_cloud_hosting_allowed": data_policy["managed_cloud_hosting_allowed"],
             "pii_redaction_required": data_policy["pii_redaction_required"],
+            "pii_redaction_active": pii_redaction.active,
             "report_export_mode": data_policy["report_export_mode"],
         }
         return {
             "deployment_profile": self._config.deployment_profile.value,
             "data_policy": data_policy,
             "guardrails": guardrails,
+            "pii_redaction": pii_redaction.to_dict(),
             "backends": {
                 key: backend.model_dump()
                 for key, backend in self._backends.items()

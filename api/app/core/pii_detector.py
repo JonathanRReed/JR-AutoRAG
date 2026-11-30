@@ -17,6 +17,7 @@ This helps ensure sensitive data isn't exposed in RAG responses.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from enum import Enum
@@ -94,11 +95,13 @@ PII_PATTERNS = {
     ),
     PIIType.PHONE: re.compile(
         r'''
+        (?<![\w.])                 # Not the tail of a longer number or id
         (?:
             (?:\+?1[-.\s]?)?        # Optional country code
             (?:\(?\d{3}\)?[-.\s]?)  # Area code
             \d{3}[-.\s]?\d{4}       # Local number
         )
+        (?!\w)                     # Not the head of a longer number or id
         ''',
         re.VERBOSE
     ),
@@ -108,8 +111,17 @@ PII_PATTERNS = {
     PIIType.CREDIT_CARD: re.compile(
         r'\b(?:\d{4}[-.\s]?){3}\d{4}\b'
     ),
+    # Valid dotted quads only (each octet 0-255). Not preceded by "v" or
+    # "version", and not part of a longer dotted number, so version strings
+    # such as v1.2.3.4 survive.
     PIIType.IP_ADDRESS: re.compile(
-        r'\b(?:\d{1,3}\.){3}\d{1,3}\b'
+        r'''
+        (?<![\w.])(?<!version\s)(?<!version\s\s)
+        (?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}
+        (?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)
+        (?![\w.]*\d)
+        ''',
+        re.VERBOSE | re.IGNORECASE
     ),
     PIIType.DATE_OF_BIRTH: re.compile(
         r'''
@@ -122,6 +134,21 @@ PII_PATTERNS = {
         re.VERBOSE
     ),
 }
+
+# A date is only treated as a date of birth when one of these words sits
+# close to it. Ordinary dates ("inspected on 2025-11-30") are left alone.
+_BIRTH_CONTEXT = re.compile(
+    r'\b(?:born|birth|birthday|birthdate|dob|d\.o\.b)\b',
+    re.IGNORECASE,
+)
+_BIRTH_CONTEXT_BEFORE = 40
+_BIRTH_CONTEXT_AFTER = 20
+
+
+def _has_birth_context(text: str, start: int, end: int) -> bool:
+    window = text[max(0, start - _BIRTH_CONTEXT_BEFORE):end + _BIRTH_CONTEXT_AFTER]
+    return _BIRTH_CONTEXT.search(window) is not None
+
 
 # Sensitive keyword patterns (lower confidence)
 SENSITIVE_KEYWORDS = {
@@ -183,6 +210,10 @@ class PIIDetector:
                 continue
 
             for match in pattern.finditer(text):
+                if pii_type is PIIType.DATE_OF_BIRTH and not _has_birth_context(
+                    text, match.start(), match.end()
+                ):
+                    continue
                 confidence = self._validate_match(pii_type, match.group())
 
                 if confidence >= self.min_confidence:
@@ -371,6 +402,133 @@ class PIIDetector:
 
 
 # =============================================================================
+# Redaction policy
+# =============================================================================
+
+PII_REDACT_ENV = "AUTORAG_PII_REDACT"
+_TRUTHY = {"true", "1", "yes", "on"}
+
+# Keys whose string values are identifiers, not content. They are never run
+# through the detector, so ids that happen to look like numbers survive.
+_IDENTIFIER_KEYS = frozenset({
+    "id",
+    "ids",
+    "trace_id",
+    "doc_id",
+    "document_id",
+    "document_ids",
+    "chunk_id",
+    "chunk_ids",
+    "chunks_used",
+    "source_id",
+    "conversation_id",
+    "config_hash",
+    "key",
+    "cache_key",
+    "hash",
+    "fingerprint",
+    "corpus_version",
+    "preset_id",
+    "started_at",
+    "completed_at",
+})
+
+
+@dataclass(frozen=True)
+class PIIRedactionState:
+    """Effective PII redaction state for the running config."""
+
+    required: bool
+    env_enabled: bool
+    active: bool
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "required": self.required,
+            "env_enabled": self.env_enabled,
+            "active": self.active,
+            "reason": self.reason,
+        }
+
+
+def pii_redaction_state(required: bool) -> PIIRedactionState:
+    """Resolve whether redaction runs.
+
+    ``data_policy.pii_redaction_required`` decides. ``AUTORAG_PII_REDACT`` can
+    turn redaction on for a config that does not require it, but it cannot
+    turn a required control off.
+    """
+    raw_env = os.environ.get(PII_REDACT_ENV, "").strip().lower()
+    env_enabled = raw_env in _TRUTHY
+    if required:
+        reason = "required by data_policy.pii_redaction_required"
+        if raw_env and not env_enabled:
+            reason += f"; {PII_REDACT_ENV}={raw_env} is ignored because the policy requires redaction"
+        return PIIRedactionState(True, env_enabled, True, reason)
+    if env_enabled:
+        return PIIRedactionState(False, True, True, f"enabled by {PII_REDACT_ENV}")
+    return PIIRedactionState(
+        False,
+        False,
+        False,
+        f"not required by data_policy and {PII_REDACT_ENV} is not set",
+    )
+
+
+def redact_text(text: str, detector: PIIDetector | None = None) -> tuple[str, bool]:
+    """Redact PII values from text. Returns (text, changed).
+
+    Sensitive keywords ("password", "ssn") are labels, not personal data, so
+    they are reported by ``detect`` but not replaced here. That also keeps the
+    function idempotent: "[SSN_REDACTED]" is not redacted a second time.
+    """
+    if not text:
+        return text, False
+    detector = detector or get_pii_detector()
+    matches = [m for m in detector.detect(text).matches if m.pii_type is not PIIType.UNKNOWN]
+    if not matches:
+        return text, False
+    # Overlapping matches (an SSN that also looks like a phone number) are
+    # collapsed to the earliest, longest one so replacement offsets stay valid.
+    kept: list[PIIMatch] = []
+    for match in sorted(matches, key=lambda m: (m.start, -m.length)):
+        if kept and match.start < kept[-1].end:
+            continue
+        kept.append(match)
+    return detector.redact(text, kept), True
+
+
+def redact_payload(value: Any, detector: PIIDetector | None = None) -> tuple[Any, bool]:
+    """Return a copy of a JSON-like value with PII redacted from its strings.
+
+    Identifier keys (``id``, ``trace_id``, ``document_id`` and similar) and
+    non-string scalars (scores, timings, flags) are returned unchanged.
+    """
+    if isinstance(value, str):
+        return redact_text(value, detector)
+    if isinstance(value, dict):
+        changed = False
+        out: dict[Any, Any] = {}
+        for key, item in value.items():
+            if isinstance(key, str) and key.lower() in _IDENTIFIER_KEYS:
+                out[key] = item
+                continue
+            out[key], item_changed = redact_payload(item, detector)
+            changed = changed or item_changed
+        return out, changed
+    if isinstance(value, (list, tuple)):
+        changed = False
+        items = []
+        for item in value:
+            new_item, item_changed = redact_payload(item, detector)
+            items.append(new_item)
+            changed = changed or item_changed
+        return (items if isinstance(value, list) else tuple(items)), changed
+    return value, False
+
+
+# =============================================================================
 # Singleton
 # =============================================================================
 
@@ -391,4 +549,8 @@ __all__ = [
     "DetectionResult",
     "PIIDetector",
     "get_pii_detector",
+    "PIIRedactionState",
+    "pii_redaction_state",
+    "redact_text",
+    "redact_payload",
 ]

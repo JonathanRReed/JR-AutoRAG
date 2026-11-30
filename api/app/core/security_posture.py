@@ -6,6 +6,7 @@ import os
 from urllib.parse import urlparse
 
 from ..schemas.security import SecurityPostureCheck, SecurityPostureResponse, SecurityPostureSettings
+from .pii_detector import PII_REDACT_ENV, PIIRedactionState
 from .prompt_guard import INJECTION_PATTERNS
 from .security_middleware import get_allowed_origins, is_exposed_mode
 
@@ -28,7 +29,33 @@ def _is_local_origin(origin: str) -> bool:
     return parsed.hostname in {"localhost", "127.0.0.1", "::1"}
 
 
-def build_security_posture() -> SecurityPostureResponse:
+PII_DETECTOR_SCOPE = (
+    "Pattern based: email addresses, phone numbers, SSNs, card numbers, IP addresses, "
+    "and dates next to birth wording. Names and street addresses are not detected."
+)
+
+
+def _pii_redaction_check(state: PIIRedactionState) -> SecurityPostureCheck:
+    if state.active:
+        return SecurityPostureCheck(
+            id="pii_redaction",
+            status="pass",
+            message="PII redaction is active",
+            detail=f"{state.reason[:1].upper()}{state.reason[1:]}. {PII_DETECTOR_SCOPE}",
+        )
+    return SecurityPostureCheck(
+        id="pii_redaction",
+        status="warn",
+        message="PII redaction is off",
+        detail=f"{state.reason[:1].upper()}{state.reason[1:]}.",
+        remediation=(
+            f"Set data_policy.pii_redaction_required=true or {PII_REDACT_ENV}=true "
+            "to redact answers, sources, and stored traces."
+        ),
+    )
+
+
+def build_security_posture(pii_redaction: PIIRedactionState | None = None) -> SecurityPostureResponse:
     """Return a redacted operator-facing security posture report."""
     auth_enabled = _truthy("AUTORAG_AUTH_ENABLED")
     api_keys_configured = _api_keys_configured()
@@ -152,6 +179,9 @@ def build_security_posture() -> SecurityPostureResponse:
         ),
     ))
 
+    if pii_redaction is not None:
+        checks.append(_pii_redaction_check(pii_redaction))
+
     recommendations = [
         check.remediation
         for check in checks
@@ -184,6 +214,8 @@ def build_security_posture() -> SecurityPostureResponse:
             allowed_origin_count=len(allowed_origins),
             wildcard_cors=wildcard_cors,
             docs_public=docs_public,
+            pii_redaction_required=pii_redaction.required if pii_redaction else None,
+            pii_redaction_active=pii_redaction.active if pii_redaction else None,
         ),
         checks=checks,
         recommendations=recommendations,

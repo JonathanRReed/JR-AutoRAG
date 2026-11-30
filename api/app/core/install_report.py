@@ -65,6 +65,7 @@ def _summarize_policy(policy: dict[str, Any]) -> dict[str, Any]:
             )
             if key in data_policy
         },
+        "pii_redaction": _safe_mapping(policy.get("pii_redaction")),
         "backend_count": len(backends),
         "fallback_count": len(fallbacks),
     }
