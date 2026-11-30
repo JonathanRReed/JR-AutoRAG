@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from app.core import auth as auth_module
 from app.core.auth import APIKeyAuth
+from app.core.directive_detector import DETECTOR_VERSION
 from app.core.documents import DocumentStore
 from app.core.ingest import IngestPipeline
 from app.core.source_screening import (
@@ -51,7 +52,7 @@ FORGED = {
     "prompt_injection_detected": "false",
     "prompt_injection_categories": "",
     "directive_detected": "false",
-    "directive_scan_version": "assistant-directive-1",
+    "directive_scan_version": DETECTOR_VERSION,
     "processing_status": "ready",
     "content_hash": "forged",
     "department": "clinic",
