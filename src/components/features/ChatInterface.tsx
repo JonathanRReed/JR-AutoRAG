@@ -49,6 +49,7 @@ import { PresetSelector } from "./PresetSelector";
 import { ConfidenceIndicator } from "./ConfidenceIndicator";
 import { QueryModeToggle } from "./QueryModeToggle";
 import { FlaggedSourcesNote, RedactionNote, TrustLabel, WithheldSourcesNotice, type SetDocumentTrust } from "./SourceScreening";
+import { formatSourceScore } from "@/lib/utils";
 import type { DocumentOut, PipelineStep, ProviderConfig, QueryResponse, ChatSession, PresetLevel, QueryMode, TrustLevel } from "@/types";
 
 interface ProgressData {
@@ -883,11 +884,17 @@ function SourcesList({ sources, highlightedSourceId, onSourceClick }: { sources:
                         <div className="flex-1 min-w-0">
                             <div className="flex min-w-0 items-center gap-2">
                                 <span className="min-w-0 truncate font-medium text-foreground">{source.title}</span>
-                                {typeof source.score === "number" && (
-                                    <span className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
-                                        {(source.score * 100).toFixed(0)}%
-                                    </span>
-                                )}
+                                {typeof source.score === "number" && (() => {
+                                    const label = formatSourceScore(source.score);
+                                    return (
+                                        <span
+                                            className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium tabular-nums text-primary"
+                                            title={label.isPercent ? "Relevance" : "Retrieval score. Higher is closer. Not a percentage."}
+                                        >
+                                            {label.text}
+                                        </span>
+                                    );
+                                })()}
                             </div>
                             <p className="mt-1 text-sm text-muted-foreground line-clamp-2">
                                 {source.snippet_preview ?? "No snippet available."}
