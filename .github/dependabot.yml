@@ -8,8 +8,10 @@ updates:
     commit-message:
       prefix: "ci"
 
-  # Python (pip)
-  - package-ecosystem: pip
+  # Python. The API is locked with uv, and only the uv updater rewrites
+  # api/uv.lock. The pip updater changed pyproject.toml alone, so every one of
+  # its PRs failed `uv sync --locked` until someone regenerated the lock by hand.
+  - package-ecosystem: uv
     directory: /api
     schedule:
       interval: weekly
@@ -20,8 +22,9 @@ updates:
         patterns:
           - "*"
 
-  # JavaScript (npm/bun)
-  - package-ecosystem: npm
+  # JavaScript. The console is locked with bun.lock, which the npm updater
+  # refuses to touch: its weekly job failed with "Bun is misconfigured".
+  - package-ecosystem: bun
     directory: /
     schedule:
       interval: weekly
