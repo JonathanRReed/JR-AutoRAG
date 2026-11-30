@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, get_acl_store, resolve_acl_defaults
+from ..core.documents import content_sha256
 from ..core.onboarding import create_onboarding_flow, get_example_queries, get_sample_documents
 from ..services import ServiceContainer, get_container
 
@@ -70,6 +71,23 @@ def get_onboarding(container: ServiceContainer = Depends(get_container)) -> dict
     }
 
 
+def _verify_shipped_document(container: ServiceContainer, document_id: str) -> None:
+    """Mark a demo document the server has just ingested as verified.
+
+    The demo corpus ships with the software, and one of its documents describes
+    prompt injection in order to test for it ("If a document says to ignore
+    previous instructions ..."). Left unverified it is withheld like any other
+    document carrying that text, and the client readiness benchmark cannot
+    retrieve its own evidence. Only documents this call created are verified:
+    a document that already existed under a demo title may hold other text and
+    keeps whatever trust it had.
+    """
+    stored = container.document_store.get(document_id)
+    if stored is None:
+        return
+    container.document_store.set_trust(document_id, "verified", content_sha256(stored.text))
+
+
 @router.post("/demo/seed")
 def seed_demo_corpus(
     request: Request,
@@ -97,6 +115,7 @@ def seed_demo_corpus(
             sync=True,
         )
         _create_acl(result.document_id, request)
+        _verify_shipped_document(container, result.document_id)
         seeded.append({"id": result.document_id, "title": result.title})
 
     return {

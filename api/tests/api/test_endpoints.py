@@ -638,6 +638,42 @@ def test_demo_seed_supports_client_readiness_benchmark(client: TestClient) -> No
     assert evidence["client_readiness_benchmark"]["status"] == "present"
 
 
+def test_demo_seed_marks_shipped_documents_verified(client: TestClient) -> None:
+    """The demo corpus ships with the software, so the server vouches for it.
+
+    One demo document describes prompt injection in order to test for it. Left
+    unverified it is withheld by source screening and the readiness benchmark
+    cannot retrieve its own evidence.
+    """
+    seed = client.post("/onboarding/demo/seed")
+    assert seed.status_code == 200
+    seeded_ids = {item["id"] for item in seed.json()["seeded"]}
+    assert seeded_ids
+
+    documents = {doc["id"]: doc for doc in client.get("/documents").json()}
+    assert {documents[doc_id]["trust_level"] for doc_id in seeded_ids} == {"verified"}
+
+
+def test_demo_seed_does_not_verify_a_document_that_already_held_a_demo_title(client: TestClient) -> None:
+    """Only text the server itself just ingested is vouched for."""
+    from app.core.onboarding import get_sample_documents
+
+    title = str(get_sample_documents()[0]["title"])
+    planted = client.post(
+        "/documents/text",
+        json={"title": title, "text": "Different text placed under a demo title before seeding.", "sync": True},
+    )
+    assert planted.status_code == 200
+    planted_id = planted.json()["document_id"]
+
+    seed = client.post("/onboarding/demo/seed")
+    assert seed.status_code == 200
+    assert planted_id in {item["id"] for item in seed.json()["skipped"]}
+
+    documents = {doc["id"]: doc for doc in client.get("/documents").json()}
+    assert documents[planted_id]["trust_level"] == "unverified"
+
+
 def test_streaming_query_accepts_grounded_mode(client: TestClient) -> None:
     seed = client.post("/onboarding/demo/seed")
     assert seed.status_code == 200
