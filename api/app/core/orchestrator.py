@@ -819,7 +819,20 @@ class Orchestrator:
         """Mark a trace as cancelled."""
         self._cancelled_traces.add(trace_id)
 
-    async def answer(self, query: str, *args: Any, **kwargs: Any) -> dict:
+    async def answer(
+        self,
+        query: str,
+        document_ids: list[str] | None = None,
+        on_step: Callable[[PipelineStep], None] | None = None,
+        on_token: Callable[[str], None] | None = None,
+        on_stage: Callable[[str], None] | None = None,
+        on_progress: Callable[[dict], None] | None = None,
+        history: list[dict[str, str]] | None = None,
+        conversation_id: str | None = None,
+        trace_id: str | None = None,
+        query_mode: QueryMode | None = None,
+        cache_scope: str | None = None,
+    ) -> dict:
         """Answer a query with source screening active for the whole request.
 
         Screening filters every chunk whether or not a report is active. The
@@ -827,7 +840,19 @@ class Orchestrator:
         """
         report, token = begin_screening_report(self._source_screener.policy())
         try:
-            result = await self._answer(query, *args, **kwargs)
+            result = await self._answer(
+                query,
+                document_ids=document_ids,
+                on_step=on_step,
+                on_token=on_token,
+                on_stage=on_stage,
+                on_progress=on_progress,
+                history=history,
+                conversation_id=conversation_id,
+                trace_id=trace_id,
+                query_mode=query_mode,
+                cache_scope=cache_scope,
+            )
         finally:
             end_screening_report(token)
         return self._attach_screening(result, report)
