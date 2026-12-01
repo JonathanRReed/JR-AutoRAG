@@ -1432,7 +1432,7 @@ class Orchestrator:
         if base_use_raptor and not self._hierarchy_ready:
             await self._ensure_hierarchy_context(
                 force=False,
-                on_progress=lambda s, c, t: emit_progress(s, items_done=c, items_total=t)
+                on_progress=lambda s, c, t, d=None: emit_progress(s, detail=d, items_done=c, items_total=t)
             )
 
         if base_use_graph:
@@ -1469,7 +1469,7 @@ class Orchestrator:
                 await self._ensure_graph_context(
                     force=False,
                     document_ids=document_ids,
-                    on_progress=lambda s, c, t: emit_progress(s, items_done=c, items_total=t)
+                    on_progress=lambda s, c, t, d=None: emit_progress(s, detail=d, items_done=c, items_total=t)
                 )
                 graph_build_details["graph_ready"] = self._graph_ready
                 graph_build_details["entity_count"] = len(self._graph_rag.entities) if self._graph_rag else 0
