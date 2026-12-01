@@ -112,16 +112,19 @@ PII_PATTERNS = {
     # 16 digits in groups of four, or 15 in the 4-6-5 grouping that American
     # Express uses. Both are Luhn checked in _validate_match. The first group
     # must carry an issuer prefix (3 to 6, or 2221 to 2720 for Mastercard's
-    # 2-series) and the groups must share one separator (space, hyphen, dot
-    # or none), so a row of years or a table of 4-digit figures is not read
-    # as a card.
+    # 2-series) and the groups must share one separator, so a row of years
+    # or a table of 4-digit figures is not read as a card. The separator is a
+    # hyphen, a dot, nothing, or one horizontal space character: a space, a
+    # tab, or a no-break, thin or narrow no-break space, which formatted
+    # documents use between the groups. A line break is not a separator, so
+    # a column of figures is left alone.
     PIIType.CREDIT_CARD: re.compile(
         r'''
         \b(?:
             (?:[3-6]\d{3}|2(?:22[1-9]|2[3-9]\d|[3-6]\d{2}|7[01]\d|720))
-            (?P<card_sep>[-. ]?)\d{4}(?P=card_sep)\d{4}(?P=card_sep)\d{4}
+            (?P<card_sep>[-.\ \t\xa0\u2009\u202f]?)\d{4}(?P=card_sep)\d{4}(?P=card_sep)\d{4}
             |
-            3[47]\d{2}(?P<amex_sep>[-. ]?)\d{6}(?P=amex_sep)\d{5}
+            3[47]\d{2}(?P<amex_sep>[-.\ \t\xa0\u2009\u202f]?)\d{6}(?P=amex_sep)\d{5}
         )\b
         ''',
         re.VERBOSE

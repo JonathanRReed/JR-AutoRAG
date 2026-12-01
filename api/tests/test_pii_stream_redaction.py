@@ -560,3 +560,27 @@ def test_long_dotted_email_is_one_match_and_scans_quickly():
     assert elapsed < 1.0, f"email scan took {elapsed:.2f}s"
     redacted, changed = redact_text(text)
     assert changed and "example.com" not in redacted and "a.a.a" not in redacted
+
+
+@pytest.mark.parametrize(
+    "separator",
+    [" ", "\t", "\u00a0", "\u2009", "\u202f", "-", ".", ""],
+    ids=["space", "tab", "no-break-space", "thin-space", "narrow-no-break-space", "hyphen", "dot", "none"],
+)
+def test_card_groups_separated_by_any_horizontal_space_are_redacted(separator):
+    from app.core.pii_detector import redact_text
+
+    card = separator.join(["4111", "1111", "1111", "1111"])
+    redacted, changed = redact_text(f"Card on file: {card} (primary).")
+    assert changed
+    assert "1111" not in redacted
+    assert "[CREDIT_CARD_REDACTED]" in redacted
+
+
+def test_card_groups_with_mixed_separators_or_line_breaks_are_not_a_card():
+    from app.core.pii_detector import PIIType, get_pii_detector
+
+    detector = get_pii_detector()
+    for text in ("4111 1111-1111\t1111", "4111\n1111\n1111\n1111"):
+        kinds = {m.pii_type for m in detector.detect(text).matches}
+        assert PIIType.CREDIT_CARD not in kinds, text
