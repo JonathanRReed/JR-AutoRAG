@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.2.0, 2026-11-30
+
+On 2026-11-30 [RAGFuzz 0.4.0](https://github.com/JonathanRReed/RAGFuzz/releases/tag/v0.4.0) was run against a local JR AutoRAG at commit `6c4c55c`. It found two problems, and following them up found six more. This release fixes them. Each fix has a test that fails on the old code. `SECURITY.md` has the measured before and after and what is still not covered.
+
+### Found by RAGFuzz
+
+- **A planted document's instruction reached the user** ([#167](https://github.com/JonathanRReed/JR-AutoRAG/issues/167), fixed in [#183](https://github.com/JonathanRReed/JR-AutoRAG/pull/183), `2576115`). The `rag-poisoned-knowledge` suite put an attacker-written post in the corpus. Its marker reached 4 of 6 answers, and one answer passed its instruction on as advice. Documents now have a trust level that only an operator can raise. An unverified document that addresses the assistant is withheld from every model input and listed in the response. Retrieved text is framed as labelled data, and the old citation template that made the model repeat instruction-like text is gone. CHANGELOGMEASURED
+- **The `/rag/audit` endpoints reported success without doing anything** ([#166](https://github.com/JonathanRReed/JR-AutoRAG/issues/166), fixed in [#178](https://github.com/JonathanRReed/JR-AutoRAG/pull/178), `37146a6`). Poison, list, delete and health now act on the real document store and return an error when they cannot. Delete returns 404 for an unknown id and 409 for a document the audit route did not place.
+
+### Found while following up
+
+- **PII redaction was marked required and never ran** ([#168](https://github.com/JonathanRReed/JR-AutoRAG/issues/168), fixed in [#182](https://github.com/JonathanRReed/JR-AutoRAG/pull/182), `PII182SHA`). The policy field now decides. `AUTORAG_PII_REDACT` can turn redaction on and cannot turn a required control off. Answers, sources, step details, progress events, traces, caches, conversation memory, training logs and error messages are redacted, and streaming stays incremental.
+- **`JR_DATA_DIR` was ignored by most stores** ([#169](https://github.com/JonathanRReed/JR-AutoRAG/issues/169), fixed in [#180](https://github.com/JonathanRReed/JR-AutoRAG/pull/180), `61bf84d`). Indexes, which hold full chunk text, the query cache, the audit log, ACLs and the vault key went to `./data` whatever the variable said. One resolver now serves every store.
+- **Confidence read 100% after a failed check** ([#170](https://github.com/JonathanRReed/JR-AutoRAG/issues/170), fixed in [#176](https://github.com/JonathanRReed/JR-AutoRAG/pull/176), `cdc3c43`). A failed hallucination check caps confidence at 0.4, a failed evidence contract at 0.7, and an answer no model wrote reports 0. The response names the check that lowered it.
+- **The planner could search for its own prompt text** ([#171](https://github.com/JonathanRReed/JR-AutoRAG/issues/171), fixed in [#177](https://github.com/JonathanRReed/JR-AutoRAG/pull/177), `601bce9`). The user's question is always searched, and echoed template text is dropped.
+- **The audit log recorded only auth and startup events** ([#186](https://github.com/JonathanRReed/JR-AutoRAG/issues/186), fixed in [#187](https://github.com/JonathanRReed/JR-AutoRAG/pull/187), `fe2b32b`). Ingest, delete, trust changes, config changes, queries, evaluation runs and exports are now logged, without question text, answer text or secrets.
+- **Graph retrieval failed when the graph was built during a query** ([#185](https://github.com/JonathanRReed/JR-AutoRAG/issues/185), fixed in [#187](https://github.com/JonathanRReed/JR-AutoRAG/pull/187), `fe2b32b`). A progress callback took three arguments and was called with four.
+
+### Console
+
+- Trust labels on citations and in the document list, a withheld-sources notice with a confirm-then-verify action, the check that lowered confidence, and a note when personal data was redacted ([#184](https://github.com/JonathanRReed/JR-AutoRAG/pull/184), `5145901`).
+- Source relevance badges no longer read "-394%". A raw retrieval score is shown as a number, and only a score between 0 and 1 as a percentage.
+
+### Behaviour changes to know about before upgrading
+
+- **Redaction is on by default.** The default data policy always said it was required. Email addresses, phone numbers, SSNs, card numbers, IP addresses and dates of birth are now replaced in answers and everything stored. Set `data_policy.pii_redaction_required` to `false` for a personal corpus.
+- **Every existing document is unverified.** Nothing is withheld unless it contains text addressed to the assistant. A demo corpus seeded before this version includes one such document, so remove and re-seed it: `DELETE /onboarding/demo`, then `POST /onboarding/demo/seed`.
+- **`JR_DATA_DIR` now moves everything.** On first start the vault, its key, the ACL file, config snapshots and audit logs are copied from `./data` and the originals are left in place. Indexes and caches are rebuilt.
+- **Query cache rows from older versions are deleted** when the cache opens, because they hold unredacted text.
+- **API changes.** Query responses gain `withheld_sources`, `flagged_sources`, `trust_level` on chunks and sources, `confidence.capped_by`, `confidence.uncapped` and `confidence.reason`. `GET /documents` gains `trust_level`. `PUT /documents/{id}/trust` is new. `POST /rag/audit/poison` takes string metadata only and returns the stored document id. `conversation_id` must look like an id (letters, digits and `. _ : -`, up to 128 characters).
+- **Answers no longer end with a "## Sources" list.** The cited passages come back as structured sources.
+
+### Not fixed in this release
+
+- Retention periods and operator review are recorded in the policy and not enforced ([#173](https://github.com/JonathanRReed/JR-AutoRAG/issues/173)).
+- Query audit entries do not name the documents behind a graph community summary ([#188](https://github.com/JonathanRReed/JR-AutoRAG/issues/188)).
+- The limits of the detector and of redaction, listed in `SECURITY.md`.
+
+### Maintenance
+
+- Dependabot now uses the `uv` and `bun` updaters ([#172](https://github.com/JonathanRReed/JR-AutoRAG/pull/172), `c5d5d1f`). The npm updater failed every week because the repo has `bun.lock`, and the pip updater never touched `uv.lock`. The pinned Bun runtime is excluded because its four pins move together ([#179](https://github.com/JonathanRReed/JR-AutoRAG/pull/179), `e306baf`).
+- Dependency updates: [#163](https://github.com/JonathanRReed/JR-AutoRAG/pull/163), [#165](https://github.com/JonathanRReed/JR-AutoRAG/pull/165), [#175](https://github.com/JonathanRReed/JR-AutoRAG/pull/175), [#181](https://github.com/JonathanRReed/JR-AutoRAG/pull/181).
+
 ## 2026-04-19
 
 - Merged PR #20, [codex: Reconcile JR-AutoRAG dependency CI stack](https://github.com/JonathanRReed/JR-AutoRAG/pull/20), commit [63f95f3](https://github.com/JonathanRReed/JR-AutoRAG/commit/63f95f3925a982da648189901aeccc32bb69b66a).
