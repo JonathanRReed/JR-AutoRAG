@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -134,6 +135,8 @@ class FLAREGenerator:
         system_prompt: str | None = None,
         answer_instruction: str | None = None,
         continue_instruction: str | None = None,
+        result_filter: Callable[[list], list] | None = None,
+        context_formatter: Callable[[list], str] | None = None,
     ) -> FLAREResult:
         """Generate answer with active retrieval on uncertainty.
 
@@ -238,6 +241,9 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                         top_k=self.config.retrieval_top_k,
                         document_ids=document_ids,
                     )
+                    if result_filter is not None:
+                        # Source screening: withheld documents never join the context.
+                        results = result_filter(list(results or []))
 
                     if results:
                         step.triggered_retrieval = True
@@ -245,11 +251,15 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                         all_chunk_ids.update(step.retrieved_chunks)
                         retrieval_count += 1
 
-                        # Add new context
-                        new_context = "\n\n".join([
-                            f"[Additional Context {j+1}]: {r.chunk_text[:500]}"
-                            for j, r in enumerate(results)
-                        ])
+                        # Add new context, framed like the main context when
+                        # the caller supplies a formatter.
+                        if context_formatter is not None:
+                            new_context = context_formatter(list(results))
+                        else:
+                            new_context = "\n\n".join([
+                                f"[Additional Context {j+1}]: {r.chunk_text[:500]}"
+                                for j, r in enumerate(results)
+                            ])
 
                         # Regenerate this sentence with enhanced context
                         regen_messages = [
@@ -305,6 +315,8 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
         system_prompt: str | None = None,
         answer_instruction: str | None = None,
         continue_instruction: str | None = None,
+        result_filter: Callable[[list], list] | None = None,
+        context_formatter: Callable[[list], str] | None = None,
     ) -> FLAREResult:
         """Generate with FLARE and streaming output.
 
@@ -322,6 +334,8 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
             system_prompt=system_prompt,
             answer_instruction=answer_instruction,
             continue_instruction=continue_instruction,
+            result_filter=result_filter,
+            context_formatter=context_formatter,
         )
 
         # Stream the result if callback provided

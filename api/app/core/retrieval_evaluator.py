@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from .evidence_framing import evidence_rule, new_boundary, render_chunk_block
+
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
     from .providers import LLMProvider
@@ -269,18 +271,15 @@ INCORRECT means the context is irrelevant to the query."""
                 should_fallback_web=True,
             )
 
-        # Build context string
-        context_parts = []
-        for i, chunk in enumerate(chunks[:5]):  # Limit to top 5
-            text = chunk.snippet if hasattr(chunk, 'snippet') else str(chunk)
-            context_parts.append(f"[{i+1}] {text[:500]}")
-        context = "\n\n".join(context_parts)
+        # Build context in the same delimited block as the generator's (top 5)
+        boundary = new_boundary()
+        context = render_chunk_block(chunks[:5], boundary, max_chars=500)
 
         prompt = self.LLM_EVALUATION_PROMPT.format(query=query, context=context)
 
         try:
             response = await provider.chat([
-                {"role": "system", "content": "You are a retrieval quality evaluator."},
+                {"role": "system", "content": "You are a retrieval quality evaluator. " + evidence_rule(boundary)},
                 {"role": "user", "content": prompt},
             ])
             return self._parse_llm_response(response, query, chunks)

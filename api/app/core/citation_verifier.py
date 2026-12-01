@@ -17,6 +17,8 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from .evidence_framing import evidence_rule, new_boundary, render_chunk_block
+
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
     from .providers import LLMProvider
@@ -81,7 +83,7 @@ class CitationVerifier:
 
     REPAIR_PROMPT = """The following answer contains citations that do not match the provided source documents.
 
-## Retrieved Sources (use ONLY these chunk IDs for citations)
+## Retrieved Sources (use ONLY these source numbers for citations)
 {chunk_list}
 
 ## Answer with invalid citations
@@ -208,13 +210,11 @@ Output ONLY the corrected answer text, nothing else."""
         for attempt in range(self._max_repair_attempts):
             result.repair_attempts = attempt + 1
 
-            # Build chunk list for repair prompt
-            chunk_list_parts = []
-            for i, c in enumerate(chunks):
-                chunk_id = getattr(c, 'id', None) or getattr(c, 'chunk_id', f"chunk_{i}")
-                snippet = getattr(c, 'snippet', str(c))[:150]
-                chunk_list_parts.append(f"[{i+1}] ID: {chunk_id}\n    Excerpt: {snippet}...")
-            chunk_list = "\n".join(chunk_list_parts)
+            # Sources go inside the same delimited evidence block as the
+            # generator's, with the same rule, because the repaired text
+            # replaces the answer.
+            boundary = new_boundary()
+            chunk_list = render_chunk_block(chunks, boundary, max_chars=150)
 
             invalid_ids = [c.citation_id for c in result.citation_checks if not c.valid]
 
@@ -227,7 +227,11 @@ Output ONLY the corrected answer text, nothing else."""
             try:
                 repaired = await asyncio.wait_for(
                     provider.chat([
-                        {"role": "system", "content": "You are a citation repair assistant. Fix invalid citations."},
+                        {
+                            "role": "system",
+                            "content": "You are a citation repair assistant. Fix invalid citations. "
+                            + evidence_rule(boundary),
+                        },
                         {"role": "user", "content": prompt},
                     ]),
                     timeout=self._repair_timeout,

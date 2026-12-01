@@ -396,6 +396,10 @@ class RetrievalDefaults(BaseModel):
     use_hyde: bool = False
     abstain_when_unverified: bool = False
     self_rag_critic: bool = False
+    # What to do with an unverified document that contains text addressed to
+    # the assistant: "withhold" keeps it out of every model input, "flag"
+    # keeps it in context and reports it.
+    untrusted_directive_policy: Literal["withhold", "flag"] = "withhold"
     retrieval_mode: str = "float32"
     bq_enabled: bool = False
     bq_normalize: bool = False

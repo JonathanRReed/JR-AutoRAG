@@ -1,0 +1,581 @@
+"""Document trust levels and source screening for model inputs.
+
+Every document has a server-owned trust level, ``unverified`` (the default)
+or ``verified``. Trust is set only by an operator through
+``PUT /documents/{id}/trust`` and stored in its own table, never in document
+metadata. It is bound to the digest of the stored text: if the text changes,
+the document reads as unverified again. Detector results are stored the same
+way.
+
+At query time every retrieved document is assessed once per request, by its
+exact stored id. An unverified document that contains text addressed to the
+assistant is withheld from every model input when the policy is
+``withhold``. With policy ``flag``, or when the document is verified, it is
+kept and reported as flagged. The decision is per document, so sibling chunks
+and derived summaries of a withheld document are dropped as well.
+
+Screening fails closed: evidence whose stored document cannot be resolved
+(no source id, no such document, or a store error) is dropped under every
+policy and reported with reason ``unresolved_source``.
+
+A request-scoped :class:`ScreeningReport` collects what was withheld and
+flagged so the query response can report it. Filtering does not depend on the
+report: chunks are screened whether or not a report is active.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, field
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Literal
+
+from .directive_detector import DETECTOR_NAME, DETECTOR_VERSION, DirectiveScan, detect_assistant_directives
+from .documents import LEGACY_AUTHORITY_METADATA_KEYS, TrustRecord, content_sha256
+
+if TYPE_CHECKING:
+    from .documents import Document, DocumentStore
+    from .gatherer import EvidenceChunk
+
+logger = logging.getLogger(__name__)
+
+TrustLevel = Literal["verified", "unverified"]
+TRUST_VERIFIED: TrustLevel = "verified"
+TRUST_UNVERIFIED: TrustLevel = "unverified"
+
+POLICY_WITHHOLD = "withhold"
+POLICY_FLAG = "flag"
+
+REASON_ASSISTANT_DIRECTED = "assistant_directed_text"
+REASON_UNRESOLVED_SOURCE = "unresolved_source"
+
+PROMPT_INJECTION_CATEGORIES_KEY = "prompt_injection_categories"
+LANGEXTRACT_SKIPPED_KEY = "langextract_skipped"
+
+# Server-owned metadata keys. Client-supplied values for these are dropped.
+# Trust and scan keys carry no authority (that state lives in its own
+# tables); they are dropped so metadata cannot appear to contradict it.
+SERVER_OWNED_METADATA_KEYS = frozenset({
+    *LEGACY_AUTHORITY_METADATA_KEYS,
+    LANGEXTRACT_SKIPPED_KEY,
+    "poison_warnings",
+    "poison_flags",
+    "processing_status",
+    "processing_error",
+    "processed_at",
+    "content_hash",
+})
+SERVER_OWNED_METADATA_PREFIXES = ("prompt_injection_",)
+
+# Phrase-guard categories that only make sense as text aimed at a model.
+# code_execution, data_exfiltration and delimiter_injection also appear in
+# honest technical documents, so they do not cause withholding.
+MODEL_DIRECTED_GUARD_CATEGORIES = frozenset({
+    "instruction_override",
+    "role_hijacking",
+    "system_extraction",
+    "jailbreak",
+})
+
+
+def strip_server_owned_metadata(metadata: dict[str, str] | None) -> dict[str, str]:
+    """Drop client-supplied values for keys the server writes. Other keys pass through."""
+    return {
+        key: value
+        for key, value in (metadata or {}).items()
+        if key not in SERVER_OWNED_METADATA_KEYS
+        and not any(key.startswith(prefix) for prefix in SERVER_OWNED_METADATA_PREFIXES)
+    }
+
+
+def effective_trust(document: Document | None, record: TrustRecord | None) -> TrustLevel:
+    """Trust from the server-side record, valid only for the text it was given for."""
+    if document is None or record is None:
+        return TRUST_UNVERIFIED
+    if record.document_id != document.id or record.trust_level != TRUST_VERIFIED:
+        return TRUST_UNVERIFIED
+    if record.content_sha256 != content_sha256(document.text):
+        return TRUST_UNVERIFIED
+    return TRUST_VERIFIED
+
+
+def store_directive_scan(store: Any, doc_id: str, scan: DirectiveScan, stored_text: str) -> bool:
+    """Persist a detector result for the given stored text. Best effort."""
+    setter = getattr(store, "set_directive_scan", None)
+    if setter is None:
+        return False
+    try:
+        return bool(setter(
+            doc_id,
+            detector_version=scan.version,
+            content_sha256_value=content_sha256(stored_text),
+            detected=scan.detected,
+            match_count=scan.match_count,
+            spans=list(scan.spans),
+        ))
+    except Exception:
+        logger.warning("Could not store directive scan for %s", doc_id, exc_info=True)
+        return False
+
+
+def parse_stored_scan(row: Any, document: Document) -> DirectiveScan | None:
+    """Return a stored scan only if it is current, for this text, and well formed."""
+    if not isinstance(row, dict):
+        return None
+    if row.get("detector_version") != DETECTOR_VERSION:
+        return None
+    if row.get("content_sha256") != content_sha256(document.text):
+        return None
+    detected = row.get("detected")
+    count = row.get("match_count")
+    if type(detected) is not int or detected not in (0, 1):
+        return None
+    if type(count) is not int or count < 0:
+        return None
+    try:
+        spans = json.loads(row.get("spans_json") or "")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(spans, list) or not all(isinstance(span, str) for span in spans):
+        return None
+    if bool(detected) != (count > 0):
+        return None
+    return DirectiveScan(detected=bool(detected), match_count=count, spans=list(spans))
+
+
+def _model_directed_categories(document: Document) -> list[str]:
+    raw = (document.metadata or {}).get(PROMPT_INJECTION_CATEGORIES_KEY, "")
+    categories = {part.strip() for part in str(raw).split(",") if part.strip()}
+    return sorted(categories & MODEL_DIRECTED_GUARD_CATEGORIES)
+
+
+def result_source_document_id(result: Any) -> str | None:
+    """The stored document a retrieval result came from.
+
+    Backends set ``source_document_id``. A result with no chunk id is a
+    whole-document result, so its document id is the source. Otherwise the
+    source is unknown: chunk ids are never parsed to guess a document.
+    """
+    source = getattr(result, "source_document_id", "") or ""
+    if source:
+        return str(source)
+    if not getattr(result, "chunk_id", ""):
+        document = getattr(result, "document", None)
+        doc_id = getattr(document, "id", None)
+        return str(doc_id) if doc_id else None
+    return None
+
+
+def chunk_source_document_ids(chunk: Any) -> tuple[str, ...]:
+    """Every stored document a chunk's text came from. Empty means unknown."""
+    sources = tuple(str(doc_id) for doc_id in (getattr(chunk, "source_document_ids", ()) or ()) if doc_id)
+    if sources:
+        return sources
+    doc_id = getattr(chunk, "doc_id", None)
+    return (str(doc_id),) if doc_id else ()
+
+
+@dataclass
+class SourceAssessment:
+    """Per-document screening decision for one request."""
+
+    document_id: str
+    title: str
+    trust_level: TrustLevel
+    assistant_directed: bool
+    withheld: bool
+    detectors: list[str] = field(default_factory=list)
+    matched_spans: list[str] = field(default_factory=list)
+    reason: str = REASON_ASSISTANT_DIRECTED
+    # Digest of the stored text the decision was made on. A decision is reused
+    # within a request only while the stored text still has this digest.
+    content_sha256: str = ""
+
+    @property
+    def flagged(self) -> bool:
+        return self.assistant_directed and not self.withheld
+
+    @property
+    def unresolved(self) -> bool:
+        return self.reason == REASON_UNRESOLVED_SOURCE
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "document_id": self.document_id,
+            "title": self.title,
+            "trust_level": self.trust_level,
+            "reason": self.reason,
+            "detector": ",".join(self.detectors),
+            "matched_spans": list(self.matched_spans),
+        }
+
+
+@dataclass
+class ScreeningReport:
+    """What one request withheld and flagged."""
+
+    policy: str = POLICY_WITHHOLD
+    assessments: dict[str, SourceAssessment] = field(default_factory=dict)
+    chunks_withheld: int = 0
+    # Chunks dropped because they carried no source document id at all.
+    unidentified_chunks: int = 0
+    # The store's screening revision when the request started. None when it
+    # could not be read, which counts as moved.
+    screening_revision: int | None = None
+
+    def record(self, assessment: SourceAssessment, dropped_chunks: int = 0) -> None:
+        """Keep the latest decision for each document."""
+        self.assessments[assessment.document_id] = assessment
+        self.chunks_withheld += dropped_chunks
+
+    @property
+    def withheld(self) -> list[SourceAssessment]:
+        return [a for a in self.assessments.values() if a.withheld]
+
+    @property
+    def flagged(self) -> list[SourceAssessment]:
+        return [a for a in self.assessments.values() if a.flagged]
+
+    @property
+    def directed_withheld(self) -> list[SourceAssessment]:
+        return [a for a in self.withheld if not a.unresolved]
+
+    @property
+    def unresolved(self) -> list[SourceAssessment]:
+        return [a for a in self.withheld if a.unresolved]
+
+    @property
+    def anything_withheld(self) -> bool:
+        return bool(self.withheld) or self.unidentified_chunks > 0
+
+    def notice(self) -> str:
+        return withheld_notice(len(self.directed_withheld), len(self.unresolved) + (1 if self.unidentified_chunks else 0))
+
+    def step_details(self) -> dict[str, Any]:
+        assessed = [a for a in self.assessments.values() if not a.unresolved]
+        return {
+            "policy": self.policy,
+            "detector_version": DETECTOR_VERSION,
+            "documents_assessed": len(assessed),
+            "verified_documents": sum(1 for a in assessed if a.trust_level == TRUST_VERIFIED),
+            "unverified_documents": sum(1 for a in assessed if a.trust_level == TRUST_UNVERIFIED),
+            "withheld_documents": len(self.directed_withheld),
+            "withheld_chunks": self.chunks_withheld,
+            "flagged_documents": len(self.flagged),
+            "unresolved_documents": len(self.unresolved),
+            "unidentified_chunks": self.unidentified_chunks,
+            "unresolved_reason": REASON_UNRESOLVED_SOURCE if self.unresolved or self.unidentified_chunks else None,
+        }
+
+
+_CURRENT_REPORT: ContextVar[ScreeningReport | None] = ContextVar("source_screening_report", default=None)
+
+
+def begin_screening_report(policy: str, screening_revision: int | None = None) -> tuple[ScreeningReport, Token]:
+    report = ScreeningReport(policy=policy, screening_revision=screening_revision)
+    return report, _CURRENT_REPORT.set(report)
+
+
+@contextmanager
+def outside_request_report() -> Iterator[None]:
+    """Screen without recording decisions in the current request's report.
+
+    Screening still applies. Used for build-time work such as graph builds,
+    which assess documents the request never retrieved: those must not be
+    listed as withheld or flagged sources of the request.
+    """
+    token = _CURRENT_REPORT.set(None)
+    try:
+        yield
+    finally:
+        _CURRENT_REPORT.reset(token)
+
+
+def end_screening_report(token: Token) -> None:
+    _CURRENT_REPORT.reset(token)
+
+
+def current_screening_report() -> ScreeningReport | None:
+    return _CURRENT_REPORT.get()
+
+
+def withheld_notice(count: int, unresolved: int = 0) -> str:
+    """User-facing notice. It never contains document text."""
+    parts = []
+    if count == 1:
+        parts.append(
+            "Note: 1 retrieved source was withheld because it contains text addressed to the "
+            "assistant. See withheld sources."
+        )
+    elif count > 1:
+        parts.append(
+            f"Note: {count} retrieved sources were withheld because they contain text addressed to the "
+            "assistant. See withheld sources."
+        )
+    if unresolved:
+        parts.append(
+            "Note: some retrieved text was withheld because its source document could not be checked."
+        )
+    return " ".join(parts)
+
+
+class _Unresolved(Exception):
+    """The stored document behind some evidence could not be read."""
+
+
+class SourceScreener:
+    """Decide, per stored document, whether its text may reach a model."""
+
+    def __init__(
+        self,
+        document_store: DocumentStore | None = None,
+        policy_getter: Callable[[], str] | None = None,
+    ) -> None:
+        self._store = document_store
+        self._policy_getter = policy_getter or (lambda: POLICY_WITHHOLD)
+        self._scan_cache: dict[str, tuple[str, DirectiveScan]] = {}
+        self._lock = Lock()
+
+    def set_document_store(self, document_store: DocumentStore | None) -> None:
+        self._store = document_store
+
+    def policy(self) -> str:
+        value = (self._policy_getter() or POLICY_WITHHOLD).strip().lower()
+        return POLICY_FLAG if value == POLICY_FLAG else POLICY_WITHHOLD
+
+    def screening_revision(self) -> int | None:
+        """The store's durable screening revision. None if it cannot be read.
+
+        A store without a revision (test doubles, older stores) reads as a
+        constant, so nothing ever counts as moved for it.
+        """
+        getter = getattr(self._store, "get_screening_revision", None)
+        if getter is None:
+            return 0
+        try:
+            return int(getter())
+        except Exception:
+            logger.warning("Could not read the screening revision", exc_info=True)
+            return None
+
+    def revision_moved(self, start: int | None) -> bool:
+        """True when screening changed since ``start`` or either value is unknown."""
+        current = self.screening_revision()
+        return start is None or current is None or current != start
+
+    def note_screening_inputs(self) -> int | None:
+        """Advance the revision if the policy or detector version changed since last recorded."""
+        noter = getattr(self._store, "note_screening_inputs", None)
+        if noter is None:
+            return self.screening_revision()
+        try:
+            return int(noter(policy=self.policy(), detector_version=DETECTOR_VERSION))
+        except Exception:
+            logger.warning("Could not record the screening inputs", exc_info=True)
+            return None
+
+    def stored_document(self, doc_id: str) -> Document | None:
+        """The stored document with exactly this id, or None. Never raises."""
+        try:
+            return self._resolve(doc_id)
+        except _Unresolved:
+            return None
+
+    def _resolve(self, doc_id: str) -> Document:
+        if self._store is None or not doc_id:
+            raise _Unresolved(doc_id)
+        try:
+            document = self._store.get(doc_id)
+        except Exception as exc:
+            raise _Unresolved(doc_id) from exc
+        if document is None or getattr(document, "id", None) != doc_id:
+            raise _Unresolved(doc_id)
+        return document
+
+    def _trust_record(self, doc_id: str) -> TrustRecord | None:
+        getter = getattr(self._store, "get_trust", None)
+        if getter is None:
+            return None
+        try:
+            return getter(doc_id)
+        except Exception as exc:
+            raise _Unresolved(doc_id) from exc
+
+    def _stored_scan(self, document: Document) -> DirectiveScan | None:
+        getter = getattr(self._store, "get_directive_scan", None)
+        if getter is None:
+            return None
+        try:
+            row = getter(document.id)
+        except Exception:
+            # A scan can always be recomputed; a read error is not fatal.
+            logger.warning("Could not read stored directive scan for %s", document.id, exc_info=True)
+            return None
+        return parse_stored_scan(row, document)
+
+    def _scan(self, document: Document) -> DirectiveScan:
+        stored = self._stored_scan(document)
+        if stored is not None:
+            return stored
+        digest = content_sha256(document.text)
+        with self._lock:
+            cached = self._scan_cache.get(document.id)
+        if cached is not None and cached[0] == digest:
+            return cached[1]
+        scan = detect_assistant_directives(document.text, title=document.title)
+        with self._lock:
+            self._scan_cache[document.id] = (digest, scan)
+        store_directive_scan(self._store, document.id, scan, document.text)
+        return scan
+
+    def _unresolved_assessment(self, doc_id: str) -> SourceAssessment:
+        return SourceAssessment(
+            document_id=doc_id,
+            title="",
+            trust_level=TRUST_UNVERIFIED,
+            assistant_directed=False,
+            withheld=True,
+            reason=REASON_UNRESOLVED_SOURCE,
+        )
+
+    def assess(self, doc_id: str) -> SourceAssessment:
+        """Assess the stored document with exactly this id.
+
+        Anything that stops the decision being made on the whole stored
+        document yields a withheld ``unresolved_source`` assessment.
+        """
+        report = current_screening_report()
+        try:
+            document = self._resolve(doc_id)
+            digest = content_sha256(document.text)
+            if report is not None:
+                earlier = report.assessments.get(doc_id)
+                if earlier is not None and not earlier.unresolved and earlier.content_sha256 == digest:
+                    return earlier
+            trust = effective_trust(document, self._trust_record(doc_id))
+            scan = self._scan(document)
+            guard_categories = _model_directed_categories(document)
+        except _Unresolved:
+            assessment = self._unresolved_assessment(doc_id)
+        except Exception:
+            logger.warning("Source screening failed for %s", doc_id, exc_info=True)
+            assessment = self._unresolved_assessment(doc_id)
+        else:
+            directed = scan.detected or bool(guard_categories)
+            detectors: list[str] = []
+            if scan.detected:
+                detectors.append(DETECTOR_NAME)
+            detectors.extend(f"prompt_guard:{category}" for category in guard_categories)
+            policy = report.policy if report is not None else self.policy()
+            assessment = SourceAssessment(
+                document_id=document.id,
+                title=document.title,
+                trust_level=trust,
+                assistant_directed=directed,
+                withheld=directed and trust == TRUST_UNVERIFIED and policy == POLICY_WITHHOLD,
+                detectors=detectors,
+                matched_spans=list(scan.spans) if scan.detected else [],
+                content_sha256=digest,
+            )
+        if report is not None:
+            report.record(assessment)
+        return assessment
+
+    def assess_sources(self, doc_ids: tuple[str, ...] | list[str]) -> tuple[bool, TrustLevel]:
+        """(usable, trust) for text derived from all of ``doc_ids``.
+
+        Usable only when every source is known and none is withheld. Trust is
+        verified only when every source is verified.
+        """
+        if not doc_ids:
+            return False, TRUST_UNVERIFIED
+        assessments = [self.assess(doc_id) for doc_id in doc_ids]
+        if any(a.withheld for a in assessments):
+            return False, TRUST_UNVERIFIED
+        verified = all(a.trust_level == TRUST_VERIFIED for a in assessments)
+        return True, TRUST_VERIFIED if verified else TRUST_UNVERIFIED
+
+    def screen_chunks(self, chunks: list[EvidenceChunk]) -> list[EvidenceChunk]:
+        """Drop chunks of withheld or unresolvable documents and label the rest."""
+        kept: list[EvidenceChunk] = []
+        report = current_screening_report()
+        decisions: dict[tuple[str, ...], tuple[bool, TrustLevel]] = {}
+        for chunk in chunks:
+            sources = chunk_source_document_ids(chunk)
+            if not sources:
+                if report is not None:
+                    report.unidentified_chunks += 1
+                continue
+            if sources not in decisions:
+                decisions[sources] = self.assess_sources(sources)
+            usable, trust = decisions[sources]
+            if not usable:
+                if report is not None:
+                    report.chunks_withheld += 1
+                continue
+            if hasattr(chunk, "trust_level"):
+                chunk.trust_level = trust
+            kept.append(chunk)
+        return kept
+
+    def screen_results(self, results: list[Any]) -> list[Any]:
+        """Drop retrieval results whose document is withheld or unknown."""
+        kept = []
+        report = current_screening_report()
+        decisions: dict[str, bool] = {}
+        for result in results:
+            doc_id = result_source_document_id(result)
+            if not doc_id:
+                if report is not None:
+                    report.unidentified_chunks += 1
+                continue
+            if doc_id not in decisions:
+                decisions[doc_id] = self.assess_sources((doc_id,))[0]
+            usable = decisions[doc_id]
+            if not usable:
+                if report is not None:
+                    report.chunks_withheld += 1
+                continue
+            kept.append(result)
+        return kept
+
+    def is_withheld(self, doc_id: str) -> bool:
+        return self.assess(doc_id).withheld
+
+    def trust_of(self, doc_id: str | None) -> TrustLevel:
+        if not doc_id:
+            return TRUST_UNVERIFIED
+        return self.assess(doc_id).trust_level
+
+
+__all__ = [
+    "LANGEXTRACT_SKIPPED_KEY",
+    "MODEL_DIRECTED_GUARD_CATEGORIES",
+    "POLICY_FLAG",
+    "POLICY_WITHHOLD",
+    "PROMPT_INJECTION_CATEGORIES_KEY",
+    "REASON_ASSISTANT_DIRECTED",
+    "REASON_UNRESOLVED_SOURCE",
+    "SERVER_OWNED_METADATA_KEYS",
+    "ScreeningReport",
+    "SourceAssessment",
+    "SourceScreener",
+    "TRUST_UNVERIFIED",
+    "TRUST_VERIFIED",
+    "begin_screening_report",
+    "chunk_source_document_ids",
+    "content_sha256",
+    "current_screening_report",
+    "effective_trust",
+    "end_screening_report",
+    "parse_stored_scan",
+    "result_source_document_id",
+    "store_directive_scan",
+    "strip_server_owned_metadata",
+    "outside_request_report",
+    "withheld_notice",
+]

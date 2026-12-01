@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from .evidence_framing import evidence_rule, new_boundary, render_chunk_block
+
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
     from .providers import LLMProvider
@@ -197,11 +199,9 @@ SUGGESTIONS: [comma-separated improvements]"""
         provider: LLMProvider,
     ) -> CriticResult:
         """Use LLM for Self-RAG critique."""
-        # Format evidence
-        evidence_text = "\n\n".join(
-            f"[{i+1}] {c.title}: {c.snippet[:500]}"
-            for i, c in enumerate(chunks[:8])
-        )
+        # Format evidence in the same delimited block as the generator's.
+        boundary = new_boundary()
+        evidence_text = render_chunk_block(chunks[:8], boundary, max_chars=500)
 
         prompt = self.CRITIQUE_PROMPT.format(
             query=query,
@@ -210,7 +210,10 @@ SUGGESTIONS: [comma-separated improvements]"""
         )
 
         llm_response = await provider.chat([
-            {"role": "system", "content": "You are a precise quality evaluator for RAG systems."},
+            {
+                "role": "system",
+                "content": "You are a precise quality evaluator for RAG systems. " + evidence_rule(boundary),
+            },
             {"role": "user", "content": prompt},
         ])
 

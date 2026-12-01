@@ -15,7 +15,6 @@ from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
-from app.core.prompt_guard import wrap_ingested_content
 from app.core.providers import ProviderFactory
 from app.core.retrieval_evaluator import EvaluationResult, RetrievalEvaluator, RetrievalVerdict
 from app.core.smart_planner import PlanStep, RetrievalPlan, compute_marginal_gain
@@ -131,8 +130,9 @@ async def test_novelty_compares_gathered_content_without_source_wrappers(
     first = await orchestrator._gatherer.gather("Orion launch", top_k=2)
     second = await orchestrator._gatherer.gather("launch Orion", top_k=2)
     assert first.chunks[0].id != second.chunks[0].id
-    assert first.chunks[0].snippet == wrap_ingested_content(first_body, first.chunks[0].id)
-    assert second.chunks[0].snippet == wrap_ingested_content(second_body, second.chunks[0].id)
+    # Snippets are no longer wrapped by the gatherer; framing happens at prompt assembly.
+    assert first.chunks[0].snippet == first_body
+    assert second.chunks[0].snippet == second_body
     orchestrator._retrieval_evaluator = RefiningEvaluator()
     result = await orchestrator.answer("Orion launch")
     details = next(step["details"] for step in result["steps"] if step["name"] == "gatherer")
@@ -219,8 +219,10 @@ def test_unranked_corrective_context_is_available_without_reserved_token_budget(
 async def test_multi_resolution_context_cannot_reorder_ranked_evidence(pipeline, monkeypatch):
     orchestrator, engine = pipeline
     orchestrator._config.retrieval.multi_resolution = True
+    # Derived context names its source document; screening drops text without one.
+    source_id = engine._docs.list()[0].id
     monkeypatch.setattr(orchestrator, "_multi_resolution_expand", lambda *args: [
-        EvidenceChunk("context", "Context", "Orion launch context.", 1000.0),
+        EvidenceChunk("context", "Context", "Orion launch context.", 1000.0, doc_id=source_id),
     ])
     result = await orchestrator.answer("Orion launch")
     assert result["chunks"][-1]["id"] == "context"

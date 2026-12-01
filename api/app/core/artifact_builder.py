@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from .graph_rag import GraphRAG
     from .hierarchy import DocumentTree
     from .providers import LLMProvider
+    from .source_screening import SourceScreener
 
 
 class ArtifactStatus(str, Enum):
@@ -130,6 +131,11 @@ class ArtifactBuilder:
         # Cached built artifacts
         self._graph: GraphRAG | None = None
         self._trees: dict[str, DocumentTree] = {}
+        # Screens chunks before graph extraction sends them to a model.
+        self._source_screener: SourceScreener | None = None
+
+    def set_source_screener(self, source_screener: SourceScreener | None) -> None:
+        self._source_screener = source_screener
 
     @property
     def progress(self) -> BuildProgress:
@@ -274,6 +280,13 @@ class ArtifactBuilder:
             from .graph_rag import GraphRAG
 
             graph = GraphRAG()
+
+            if self._source_screener is not None:
+                # Withheld or unidentified documents never reach graph extraction.
+                from .source_screening import outside_request_report
+
+                with outside_request_report():
+                    chunks = self._source_screener.screen_chunks(list(chunks))
 
             # Build from chunks (async method)
             await graph.build_from_chunks(chunks, provider, on_progress=on_graph_progress)

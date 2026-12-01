@@ -152,6 +152,10 @@ class RetrievalResult:
     chunk_id: str = ""  # Unique ID for this chunk (doc_id-chunk_index)
     start_char: int = 0  # Start offset in original document text
     end_char: int = 0  # End offset in original document text
+    # Id of the stored document this chunk came from. ``document`` is a
+    # transient per-chunk copy whose id is the chunk id, so screening and
+    # response assembly read the source from here, never from the chunk id.
+    source_document_id: str = ""
 
 
 class _ReconfigurationRejected(ValueError):
@@ -1178,10 +1182,15 @@ class HybridRetrievalEngine:
                     max_graph_chunks = 100  # Safety limit for build phase
                     evidence = [
                         EvidenceChunk(
-                            id=f"{did}-{c.index}", title=did, snippet=c.text, score=1.0
+                            id=f"{did}-{c.index}", title=did, snippet=c.text, score=1.0, doc_id=did
                         )
-                        for did, c in self._chunks[:max_graph_chunks]
+                        for did, c in self._chunks
                     ]
+                    # Withheld documents never reach graph extraction.
+                    from .source_screening import outside_request_report
+
+                    with outside_request_report():
+                        evidence = self._graph_source_screener().screen_chunks(evidence)[:max_graph_chunks]
 
                     async def build_g():
                         await self._graph_rag.build_from_chunks(evidence, provider)
@@ -1989,6 +1998,19 @@ class HybridRetrievalEngine:
             scores.sort(key=lambda x: x[1], reverse=True)
             return scores[:top_k]
 
+    def set_source_screener(self, source_screener: Any) -> None:
+        """Screener used before index-time graph extraction sends chunks to a model."""
+        self._source_screener = source_screener
+
+    def _graph_source_screener(self) -> Any:
+        screener = getattr(self, "_source_screener", None)
+        if screener is None:
+            from .source_screening import SourceScreener
+
+            # Not wired to an orchestrator yet: screen with the default policy.
+            screener = SourceScreener(self._docs)
+        return screener
+
     def get_document_trees(self) -> dict[str, DocumentTree]:
         """Expose built document trees for RAPTOR-style retrieval."""
         with self._index_lock:
@@ -2495,6 +2517,7 @@ class HybridRetrievalEngine:
                             chunk_id=f"{doc.id}-{chunk.index}",
                             start_char=chunk.start_char,
                             end_char=chunk.end_char,
+                            source_document_id=doc.id,
                         )
                     )
 

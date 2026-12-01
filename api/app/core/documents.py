@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import sqlite3
 import time
@@ -10,6 +11,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
+from typing import Any
 
 from .paths import data_path
 
@@ -20,6 +22,51 @@ class Document:
     title: str
     text: str
     metadata: dict[str, str]
+
+
+# Metadata keys that an earlier build of this branch used to hold trust and
+# directive-scan state. Clients could write free-form metadata before, so
+# these keys carry no authority. They are stripped once from existing rows and
+# from legacy JSON imports. Trust and scans live in their own tables.
+LEGACY_AUTHORITY_METADATA_KEYS = frozenset({
+    "trust_level",
+    "trust_content_sha256",
+    "trust_updated_at",
+    "directive_scan_version",
+    "directive_detected",
+    "directive_match_count",
+    "directive_spans",
+    "directive_scan_sha256",
+})
+_AUTHORITY_CLEANUP_MARKER = "authority_metadata_cleanup_v1"
+
+
+def content_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _strip_authority_keys(metadata: Any) -> dict:
+    if not isinstance(metadata, dict):
+        return {}
+    return {key: value for key, value in metadata.items() if key not in LEGACY_AUTHORITY_METADATA_KEYS}
+
+
+@dataclass(frozen=True)
+class TrustRecord:
+    """An operator's trust decision, bound to the digest of the text it covers."""
+
+    document_id: str
+    trust_level: str
+    content_sha256: str
+    updated_at: str
+
+
+class DocumentNotFoundError(KeyError):
+    """The document does not exist in the store."""
+
+
+class DocumentContentChangedError(RuntimeError):
+    """The stored text no longer has the digest the caller expected."""
 
 
 class DocumentStore:
@@ -38,6 +85,7 @@ class DocumentStore:
         self._last_refresh = self._get_last_mutation()
         if self._is_empty():
             self._maybe_import_legacy()
+        self._strip_legacy_authority_metadata()
         self._docs: dict[str, Document] = {}
         self._title_index: dict[str, str] = {}
         self._load_all()
@@ -70,6 +118,45 @@ class DocumentStore:
         self._conn.execute(
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('last_mutation', ?)",
             (time.time(),),
+        )
+        # Server-only state. Only the trust endpoint writes document_trust and
+        # only the server's own detector writes document_scans; neither is
+        # reachable through document metadata.
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS document_trust (
+                doc_id TEXT PRIMARY KEY,
+                trust_level TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        # A counter that every change to how sources are screened advances: a
+        # trust decision, a trust record dropped because the text changed, a
+        # deletion, a new untrusted_directive_policy and a new detector version.
+        # Requests read it at the start and skip writing answers to the query
+        # cache and conversation memory if it moved while they ran.
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS screening_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS document_scans (
+                doc_id TEXT PRIMARY KEY,
+                detector_version TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                detected INTEGER NOT NULL,
+                match_count INTEGER NOT NULL,
+                spans_json TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
         )
         self._conn.commit()
 
@@ -122,7 +209,8 @@ class DocumentStore:
                 continue
             title = str(item.get("title", "")).strip()
             text = str(item.get("text", ""))
-            metadata = item.get("metadata") or {}
+            # Legacy metadata came from clients: it carries no trust or scan state.
+            metadata = _strip_authority_keys(item.get("metadata") or {})
             if not title:
                 continue
             doc_id = str(item.get("id") or uuid.uuid4())
@@ -141,6 +229,40 @@ class DocumentStore:
         self._touch_mutation()
         with contextlib.suppress(Exception):
             self._legacy_json_path.unlink()
+
+    def _strip_legacy_authority_metadata(self) -> None:
+        """Remove trust and scan keys from every stored row, once per database."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (_AUTHORITY_CLEANUP_MARKER,)
+            ).fetchone()
+            if row is not None:
+                return
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                changed = False
+                for doc_row in self._conn.execute("SELECT id, metadata_json FROM documents").fetchall():
+                    try:
+                        metadata = json.loads(doc_row["metadata_json"]) if doc_row["metadata_json"] else {}
+                    except Exception:
+                        metadata = {}
+                    cleaned = _strip_authority_keys(metadata)
+                    if cleaned != metadata:
+                        changed = True
+                        self._conn.execute(
+                            "UPDATE documents SET metadata_json = ? WHERE id = ?",
+                            (json.dumps(cleaned), doc_row["id"]),
+                        )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    (_AUTHORITY_CLEANUP_MARKER, time.time()),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            if changed:
+                self._touch_mutation()
 
     def _load_all(self) -> None:
         self._docs = {}
@@ -181,6 +303,15 @@ class DocumentStore:
             """,
             (doc.id, doc.title, normalized, doc.text, metadata_json, updated_at),
         )
+        # A trust decision covers the text it was made for. When the text
+        # changes the record is deleted in the same transaction, so restoring
+        # the earlier text later does not restore the earlier decision.
+        dropped = self._conn.execute(
+            "DELETE FROM document_trust WHERE doc_id = ? AND content_sha256 != ?",
+            (doc.id, content_sha256(doc.text)),
+        ).rowcount
+        if dropped:
+            self._advance_screening_revision_in_transaction()
         self._conn.commit()
         self._touch_mutation()
 
@@ -278,6 +409,9 @@ class DocumentStore:
                 return
             normalized = self._normalize_title(doc.title)
             self._conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+            self._conn.execute("DELETE FROM document_trust WHERE doc_id = ?", (doc_id,))
+            self._conn.execute("DELETE FROM document_scans WHERE doc_id = ?", (doc_id,))
+            self._advance_screening_revision_in_transaction()
             self._conn.commit()
             self._touch_mutation()
             del self._docs[doc_id]
@@ -287,6 +421,9 @@ class DocumentStore:
     def clear(self) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM documents")
+            self._conn.execute("DELETE FROM document_trust")
+            self._conn.execute("DELETE FROM document_scans")
+            self._advance_screening_revision_in_transaction()
             self._conn.commit()
             self._touch_mutation()
             self._docs = {}
@@ -294,3 +431,213 @@ class DocumentStore:
             if self._legacy_json_path and self._legacy_json_path.exists():
                 with contextlib.suppress(Exception):
                     self._legacy_json_path.unlink()
+
+    # -- server-owned state -------------------------------------------------
+
+    def _current_text(self, doc_id: str) -> str | None:
+        row = self._conn.execute("SELECT text FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        return None if row is None else str(row["text"])
+
+    @staticmethod
+    def _trust_from_row(row: sqlite3.Row) -> TrustRecord:
+        return TrustRecord(
+            document_id=row["doc_id"],
+            trust_level=row["trust_level"],
+            content_sha256=row["content_sha256"],
+            updated_at=row["updated_at"],
+        )
+
+    def get_trust(self, doc_id: str) -> TrustRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT doc_id, trust_level, content_sha256, updated_at FROM document_trust WHERE doc_id = ?",
+                (doc_id,),
+            ).fetchone()
+        return None if row is None else self._trust_from_row(row)
+
+    def trust_records(self) -> dict[str, TrustRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT doc_id, trust_level, content_sha256, updated_at FROM document_trust"
+            ).fetchall()
+        return {row["doc_id"]: self._trust_from_row(row) for row in rows}
+
+    def set_trust(self, doc_id: str, trust_level: str, expected_content_sha256: str) -> TrustRecord:
+        """Record an operator trust decision for the text as currently stored.
+
+        The decision is bound to ``expected_content_sha256``. If the stored
+        text has a different digest (it was replaced after the caller read
+        it), nothing is written and DocumentContentChangedError is raised.
+        The document row itself is not touched.
+        """
+        updated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                text = self._current_text(doc_id)
+                if text is None:
+                    raise DocumentNotFoundError(doc_id)
+                digest = content_sha256(text)
+                if digest != expected_content_sha256:
+                    raise DocumentContentChangedError(doc_id)
+                self._conn.execute(
+                    """
+                    INSERT INTO document_trust (doc_id, trust_level, content_sha256, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(doc_id) DO UPDATE SET
+                        trust_level=excluded.trust_level,
+                        content_sha256=excluded.content_sha256,
+                        updated_at=excluded.updated_at
+                    """,
+                    (doc_id, trust_level, digest, updated_at),
+                )
+                self._advance_screening_revision_in_transaction()
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return TrustRecord(doc_id, trust_level, digest, updated_at)
+
+    def _advance_screening_revision_in_transaction(self) -> None:
+        """Advance the screening revision inside the caller's open transaction."""
+        self._conn.execute(
+            """
+            INSERT INTO screening_state (key, value) VALUES ('revision', '1')
+            ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+            """
+        )
+
+    def get_screening_revision(self) -> int:
+        """The current screening revision, read from the database (not a cache)."""
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM screening_state WHERE key = 'revision'").fetchone()
+        return 0 if row is None else int(row["value"])
+
+    def note_screening_inputs(self, **inputs: str) -> int:
+        """Record the policy and detector version screening runs under.
+
+        Any value that differs from the one recorded advances the screening
+        revision, so answers produced under the earlier value are neither
+        served from the query cache nor written by requests still running.
+        Returns the revision after the update.
+        """
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                changed = False
+                for key, value in sorted(inputs.items()):
+                    row = self._conn.execute(
+                        "SELECT value FROM screening_state WHERE key = ?", (f"input:{key}",)
+                    ).fetchone()
+                    if row is not None and row["value"] == value:
+                        continue
+                    changed = True
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO screening_state (key, value) VALUES (?, ?)",
+                        (f"input:{key}", value),
+                    )
+                if changed:
+                    self._advance_screening_revision_in_transaction()
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return self.get_screening_revision()
+
+    def get_directive_scan(self, doc_id: str) -> dict[str, Any] | None:
+        """Return the stored detector row for a document, unvalidated."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT detector_version, content_sha256, detected, match_count, spans_json
+                FROM document_scans WHERE doc_id = ?
+                """,
+                (doc_id,),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def set_directive_scan(
+        self,
+        doc_id: str,
+        *,
+        detector_version: str,
+        content_sha256_value: str,
+        detected: bool,
+        match_count: int,
+        spans: list[str],
+    ) -> bool:
+        """Store a detector result if it was computed on the text now stored."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                text = self._current_text(doc_id)
+                if text is None or content_sha256(text) != content_sha256_value:
+                    self._conn.rollback()
+                    return False
+                self._conn.execute(
+                    """
+                    INSERT INTO document_scans
+                        (doc_id, detector_version, content_sha256, detected, match_count, spans_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(doc_id) DO UPDATE SET
+                        detector_version=excluded.detector_version,
+                        content_sha256=excluded.content_sha256,
+                        detected=excluded.detected,
+                        match_count=excluded.match_count,
+                        spans_json=excluded.spans_json,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        doc_id,
+                        detector_version,
+                        content_sha256_value,
+                        1 if detected else 0,
+                        int(match_count),
+                        json.dumps(list(spans)),
+                        time.time(),
+                    ),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return True
+
+    def update_metadata_fields(self, doc_id: str, updates: dict[str, str]) -> bool:
+        """Merge ``updates`` into the current stored row's metadata.
+
+        Reads and writes inside one transaction, so text and other metadata
+        written since the caller's snapshot are kept. Returns False if the
+        document no longer exists.
+        """
+        with self._lock:
+            # Pick up rows other workers wrote before this write marks the
+            # snapshot current. Without it, a document another worker added
+            # stays invisible here: the mutation marker moves past it and no
+            # later read reloads.
+            self._refresh_if_needed()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT title, text, metadata_json FROM documents WHERE id = ?", (doc_id,)
+                ).fetchone()
+                if row is None:
+                    self._conn.rollback()
+                    return False
+                try:
+                    metadata = json.loads(row["metadata_json"]) if row["metadata_json"] else {}
+                except Exception:
+                    metadata = {}
+                metadata.update(updates)
+                metadata["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                self._conn.execute(
+                    "UPDATE documents SET metadata_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(metadata), time.time(), doc_id),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            self._touch_mutation()
+            self._docs[doc_id] = Document(id=doc_id, title=row["title"], text=row["text"], metadata=metadata)
+        return True

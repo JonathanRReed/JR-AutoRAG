@@ -43,6 +43,7 @@ from .archive_safety import validate_docx_archive
 from .audit import AuditAction, AuditEntry, get_audit_log
 from .chunking import Chunk
 from .contextual_enrichment import ContextualEnricher, EnrichmentConfig
+from .directive_detector import combine_scans, detect_assistant_directives
 from .documents import DocumentStore
 from .document_parser import DocumentParserRouter, parser_result_from_text, parser_result_to_metadata
 from .langextract_enricher import LangExtractEnricher
@@ -50,6 +51,14 @@ from .local_first import LocalFirstRegistry
 from .ocr import OCRRouter
 from .prompt_guard import ThreatLevel, sanitize_at_ingest
 from .retrieval import RetrievalEngine
+from .source_screening import (
+    LANGEXTRACT_SKIPPED_KEY,
+    MODEL_DIRECTED_GUARD_CATEGORIES,
+    PROMPT_INJECTION_CATEGORIES_KEY,
+    REASON_ASSISTANT_DIRECTED,
+    store_directive_scan,
+    strip_server_owned_metadata,
+)
 
 _INDEX_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autorag-index")
 _INDEX_LOCK = Lock()
@@ -113,6 +122,7 @@ class IngestPipeline:
         meta = self._prepare_metadata(metadata)
         meta.setdefault("processing_status", "processing")
 
+        guard_categories: set[str] = set()
         sanitized_text, injection_attempts = sanitize_at_ingest(
             text,
             source=f"document:{title}",
@@ -124,12 +134,24 @@ class IngestPipeline:
             meta["prompt_injection_detected"] = "true"
             meta["prompt_injection_attempts"] = str(len(injection_attempts))
             meta["prompt_injection_threat_level"] = highest_threat.value
+            guard_categories = {attempt.pattern_matched for attempt in injection_attempts}
+            meta[PROMPT_INJECTION_CATEGORIES_KEY] = ",".join(sorted(guard_categories))
+        # Scan the text as submitted, before phrase filtering, for text
+        # addressed to the assistant. The result is stored server-side and
+        # bound to the stored text.
+        directive_scan = detect_assistant_directives(text, title=title)
+        # New content has no operator decision yet, so flagged text is not
+        # sent to the LangExtract model.
+        assistant_directed = directive_scan.detected or bool(guard_categories & MODEL_DIRECTED_GUARD_CATEGORIES)
 
         langextract_result = self._run_langextract(
             text=sanitized_text,
             profile_override=langextract_profile_override,
             prompt_override=langextract_prompt_override,
+            skip_reason=REASON_ASSISTANT_DIRECTED if assistant_directed else None,
         )
+        if langextract_result.get("status") == "skipped":
+            meta[LANGEXTRACT_SKIPPED_KEY] = str(langextract_result.get("skip_reason", ""))
         augmented_text = self._append_langextract_sections(sanitized_text, langextract_result.get("synthetic_sections", []))
         self._apply_langextract_metadata(meta, langextract_result)
 
@@ -149,7 +171,13 @@ class IngestPipeline:
         contextualized = self._enrich_chunks(chunks, augmented_text, title, meta)
         combined = "\n\n".join(contextualized)
 
+        # Enrichment can add text the first scan never saw (a "Document:"
+        # heading taken from the filename, LangExtract sections), so the text
+        # as stored is scanned too. The stored result is the union: phrase
+        # filtering can remove what the first scan found.
+        directive_scan = combine_scans(directive_scan, detect_assistant_directives(combined, title=title))
         doc = self._store.add(title=title, text=combined, metadata=meta, on_duplicate=on_duplicate)
+        store_directive_scan(self._store, doc.id, directive_scan, combined)
 
         self._persist_langextract_artifact(doc.id, title, langextract_result, doc)
         self._log_langextract_audit(doc.id, title, langextract_result)
@@ -164,13 +192,15 @@ class IngestPipeline:
                         self._retrieval.build()
                         if hasattr(self._retrieval, "increment_corpus_version"):
                             self._retrieval.increment_corpus_version()
-                doc.metadata["processing_status"] = "ready"
-                doc.metadata["processed_at"] = datetime.now(UTC).isoformat()
-                self._store.upsert(doc)
+                self._update_stored_metadata(doc, {
+                    "processing_status": "ready",
+                    "processed_at": datetime.now(UTC).isoformat(),
+                })
             except Exception as exc:
-                doc.metadata["processing_status"] = "error"
-                doc.metadata["processing_error"] = str(exc)
-                self._store.upsert(doc)
+                self._update_stored_metadata(doc, {
+                    "processing_status": "error",
+                    "processing_error": str(exc),
+                })
 
         if sync:
             do_build()
@@ -282,11 +312,20 @@ class IngestPipeline:
         # Proceed with full ingest and intentionally replace the existing title when changed.
         return self.ingest_text(title=title, text=text, metadata=metadata, on_duplicate="replace")
 
+    def _update_stored_metadata(self, doc, fields: dict[str, str]) -> None:
+        """Merge fields into the current stored row, not a stale snapshot of it."""
+        doc.metadata.update(fields)
+        if hasattr(self._store, "update_metadata_fields"):
+            self._store.update_metadata_fields(doc.id, fields)
+        else:
+            self._store.upsert(doc)
+
     def _run_langextract(
         self,
         text: str,
         profile_override: str | None,
         prompt_override: str | None,
+        skip_reason: str | None = None,
     ) -> dict[str, object]:
         cfg = self._read_config()
         if cfg is None:
@@ -310,6 +349,21 @@ class IngestPipeline:
         if not self._langextract.is_enabled(cfg, per_doc_override=override_bundle):
             return {
                 "status": "disabled",
+                "profile": "",
+                "model_source": getattr(cfg.retrieval, "langextract_model_source", "gatherer"),
+                "entities_count": 0,
+                "relations_count": 0,
+                "claims_count": 0,
+                "warnings_count": 0,
+                "synthetic_sections": [],
+                "error": None,
+                "raw": None,
+            }
+
+        if skip_reason:
+            return {
+                "status": "skipped",
+                "skip_reason": skip_reason,
                 "profile": "",
                 "model_source": getattr(cfg.retrieval, "langextract_model_source", "gatherer"),
                 "entities_count": 0,
@@ -380,7 +434,7 @@ class IngestPipeline:
         doc,
     ) -> None:
         status = str(result.get("status", "disabled"))
-        if status == "disabled":
+        if status in ("disabled", "skipped"):
             return
         payload = {
             "document_id": doc_id,
@@ -401,11 +455,9 @@ class IngestPipeline:
         }
         try:
             artifact = self._langextract.persist_artifact(doc_id, payload)
-            doc.metadata["langextract_artifact_path"] = str(artifact)
-            self._store.upsert(doc)
+            self._update_stored_metadata(doc, {"langextract_artifact_path": str(artifact)})
         except Exception as exc:
-            doc.metadata["langextract_error"] = str(exc)
-            self._store.upsert(doc)
+            self._update_stored_metadata(doc, {"langextract_error": str(exc)})
 
     def _log_langextract_audit(self, doc_id: str, title: str, result: dict[str, object]) -> None:
         status = str(result.get("status", "disabled"))
@@ -528,7 +580,9 @@ class IngestPipeline:
         return [f"{header}\n{chunk}" for chunk in chunks]
 
     def _prepare_metadata(self, metadata: dict[str, str] | None) -> dict[str, str]:
-        meta = {**(metadata or {})}
+        # Keys the server writes (trust, detector results, processing state)
+        # cannot be set by the client.
+        meta = strip_server_owned_metadata(metadata)
         meta.setdefault("uploaded_at", datetime.now(UTC).isoformat())
         return meta
 

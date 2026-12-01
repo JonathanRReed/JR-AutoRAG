@@ -139,6 +139,7 @@ class ServiceContainer:
             telemetry=self.telemetry,
             memory_store=self.memory,
             policy_registry=self.local_first,
+            document_store=self.document_store,
         )
         self.orchestrator.rebuild(cfg)
 
