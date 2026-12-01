@@ -2201,7 +2201,7 @@ For each question:
 ## CITATION FORMAT (MANDATORY)
 - Every factual claim ends with the bracketed number of its source: "claim [n]."
 - Use the numbers shown on the passages; do not renumber them.
-- Include a ## Sources section at the end listing each citation
+- Do not add a sources or references list at the end. The cited passages are returned with the answer.
 
 {CITATION_POLICY_PROMPT}
 
