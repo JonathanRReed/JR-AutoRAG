@@ -19,13 +19,13 @@ from starlette.types import Receive, Scope, Send
 from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
 from ..core.query_mode import QueryMode
-from ..core.telemetry import PipelineStep, pipeline_step_to_public_dict
+from ..core.telemetry import PipelineStep, pipeline_step_to_public_dict, trace_to_public_dict
 from ..schemas.query import (
     MAX_QUESTION_LENGTH,
     QueryRequest,
     QueryResponse,
     TraceOut,
-    TraceStepOut,
+    conversation_id_error,
 )
 from ..services import ServiceContainer, get_container
 from .audit_trail import record_query
@@ -448,6 +448,17 @@ def _resolve_query_access(
     )
 
 
+def _check_conversation_id(payload: QueryRequest) -> None:
+    """Refuse a conversation_id that is not shaped like an id.
+
+    It is echoed in the response's metrics under an identifier key that PII
+    redaction leaves alone. The message is fixed: it never quotes the value.
+    """
+    error = conversation_id_error(payload.conversation_id)
+    if error:
+        raise HTTPException(status_code=422, detail=error)
+
+
 @router.post("", response_model=QueryResponse)
 async def ask(
     payload: QueryRequest,
@@ -461,6 +472,7 @@ async def ask(
             status_code=400,
             detail=f"Question exceeds maximum length of {MAX_QUESTION_LENGTH} characters",
         )
+    _check_conversation_id(payload)
     document_ids, cache_scope, memory_conversation_id = _resolve_query_access(
         payload, request, container
     )
@@ -491,6 +503,7 @@ async def ask_stream(
             status_code=400,
             detail=f"Question exceeds maximum length of {MAX_QUESTION_LENGTH} characters",
         )
+    _check_conversation_id(payload)
 
     document_ids, cache_scope, memory_conversation_id = _resolve_query_access(
         payload, request, container
@@ -540,7 +553,13 @@ async def ask_stream(
             # result and no error event, as before.
             return
         except Exception as exc:
-            channel.finish({"type": "error", "data": {"message": str(exc)}})
+            # The message can quote the question or a document. If applying
+            # the policy fails, the stream still ends, with a generic message.
+            try:
+                message = container.orchestrator.redact_for_policy(str(exc))
+            except Exception:
+                message = "Query failed"
+            channel.finish({"type": "error", "data": {"message": message}})
             return
         if payload.conversation_id:
             result.setdefault("metrics", {})["conversation_id"] = payload.conversation_id
@@ -552,18 +571,10 @@ async def ask_stream(
 
 @router.get("/traces", response_model=list[TraceOut])
 def list_traces(container: ServiceContainer = Depends(get_container)):
-    traces = container.telemetry.list()
+    redact_pii = container.orchestrator.pii_redaction_state().active
     return [
-        TraceOut(
-            id=trace.id,
-            prompt=trace.prompt,
-            answer=trace.answer,
-            metrics=trace.metrics,
-            steps=[
-                TraceStepOut(**pipeline_step_to_public_dict(s)) for s in trace.steps
-            ],
-        )
-        for trace in traces
+        TraceOut(**trace_to_public_dict(trace, redact_pii=redact_pii))
+        for trace in container.telemetry.list()
     ]
 
 

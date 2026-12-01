@@ -498,6 +498,10 @@ class GoldenSetEvaluator:
         max_concurrent = max(1, max_concurrent)
         completed_count = 0
 
+        # Results and reports are stored, so the question copied into them
+        # gets the same PII policy as the answer next to it.
+        redact_question = getattr(orchestrator, "redact_for_policy", None) or (lambda text: text)
+
         async def process_case(case: GoldenTestCase) -> TestCaseResult:
             nonlocal completed_count
             case_start = time.perf_counter()
@@ -542,7 +546,7 @@ class GoldenSetEvaluator:
 
             result = TestCaseResult(
                 test_case_id=case.id,
-                question=case.question,
+                question=redact_question(case.question),
                 answer=response.get("answer", ""),
                 retrieved_source_ids=retrieved_ids,
                 retrieval_metrics=retrieval_metrics,
@@ -553,7 +557,7 @@ class GoldenSetEvaluator:
 
             completed_count += 1
             if on_progress:
-                on_progress(completed_count, len(test_cases), case.question)
+                on_progress(completed_count, len(test_cases), result.question)
 
             return result
 

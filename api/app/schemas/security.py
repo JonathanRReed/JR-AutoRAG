@@ -27,6 +27,8 @@ class SecurityPostureSettings(BaseModel):
     allowed_origin_count: int = Field(ge=0)
     wildcard_cors: bool
     docs_public: bool
+    pii_redaction_required: bool | None = None
+    pii_redaction_active: bool | None = None
 
 
 class SecurityPostureResponse(BaseModel):

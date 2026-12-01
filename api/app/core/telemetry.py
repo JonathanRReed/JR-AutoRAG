@@ -12,6 +12,7 @@ from threading import RLock
 from typing import Any
 
 from .paths import data_path
+from .pii_detector import PIIValueMemory, redact_payload
 
 
 @dataclass
@@ -75,6 +76,43 @@ def pipeline_step_to_public_dict(step: PipelineStep) -> dict[str, Any]:
         "started_at": step.started_at.isoformat(),
         "completed_at": step.completed_at.isoformat(),
     }
+
+
+def trace_to_public_dict(trace: Trace, *, redact_pii: bool) -> dict[str, Any]:
+    """A stored trace as the trace APIs return it.
+
+    With ``redact_pii``, PII is redacted on the way out. Traces written
+    before redaction ran by default are still raw in traces.json; the file is
+    left as it is, but they are not returned raw.
+    """
+    out: dict[str, Any] = {
+        "id": trace.id,
+        "prompt": trace.prompt,
+        "answer": trace.answer,
+        "metrics": trace.metrics,
+        "steps": [pipeline_step_to_public_dict(step) for step in trace.steps],
+    }
+    if redact_pii:
+        # A value is often recognisable in one field and not in another: a
+        # date in the prompt next to "date of birth" and the same date alone
+        # in the answer. Register every value the trace's own text gives away
+        # first, then redact, so the context found in one field protects the
+        # others.
+        memory = PIIValueMemory()
+        memory.register(*_strings_in(out))
+        out, _ = redact_payload(out, memory=memory)
+    return out
+
+
+def _strings_in(value: Any) -> list[str]:
+    """Every string in a JSON-like value, in order."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [text for item in value.values() for text in _strings_in(item)]
+    if isinstance(value, (list, tuple)):
+        return [text for item in value for text in _strings_in(item)]
+    return []
 
 
 class TelemetryStore:

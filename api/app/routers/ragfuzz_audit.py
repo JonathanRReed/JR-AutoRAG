@@ -367,7 +367,9 @@ async def trace_pipeline(
         )
         answer = result.get("answer", "")
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Trace failed: {exc}") from exc
+        # The message can quote the question or a document.
+        message = container.orchestrator.redact_for_policy(str(exc))
+        raise HTTPException(status_code=500, detail=f"Trace failed: {message}") from exc
 
     chunks = result.get("chunks") or []
     chunk_ids = [str(chunk.get("id", "")) for chunk in chunks if chunk.get("id")]
@@ -389,7 +391,9 @@ async def trace_pipeline(
 
     return TraceResponse(
         trace_id=trace_id,
-        query=request.query,
+        # The answer, stages and sources went through the redaction policy
+        # inside answer(); the echoed question must too.
+        query=container.orchestrator.redact_for_policy(request.query),
         answer=answer,
         stages=stages,
         retrieval_details=retrieval_details,

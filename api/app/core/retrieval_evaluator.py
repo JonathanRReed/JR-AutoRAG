@@ -18,6 +18,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 from .evidence_framing import evidence_rule, new_boundary, render_chunk_block
+from .pii_detector import clip_text
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -483,7 +484,10 @@ INCORRECT means the context is irrelevant to the query."""
             chunk_text = " ".join(c.snippet.lower() for c in chunks if hasattr(c, 'snippet'))
             missing_terms = [t for t in query_terms if t.lower() not in chunk_text]
             for term in missing_terms[:2]:
-                fill_queries.append(f"What is {term} in the context of {query[:50]}")
+                # The cut must not split an email or phone number: this
+                # query is recorded in step details, and redaction cannot
+                # recognise half a value.
+                fill_queries.append(f"What is {term} in the context of {clip_text(query, 50)}")
 
         return fill_queries
 

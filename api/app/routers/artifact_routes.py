@@ -14,7 +14,9 @@ async def get_graph_data() -> dict:
     if orchestrator is None:
         raise HTTPException(status_code=503, detail="Orchestrator not initialized")
 
-    return orchestrator.get_graph_data()
+    # Entity descriptions and community summaries are written from document
+    # text, so the redaction policy applies to them.
+    return orchestrator.redact_for_policy(orchestrator.get_graph_data())
 
 
 @router.get("/raptor")
@@ -24,7 +26,8 @@ async def get_raptor_data() -> dict:
     if orchestrator is None:
         raise HTTPException(status_code=503, detail="Orchestrator not initialized")
 
-    return orchestrator.get_raptor_data()
+    # Node summaries are written from document text.
+    return orchestrator.redact_for_policy(orchestrator.get_raptor_data())
 
 
 @router.post("/build")

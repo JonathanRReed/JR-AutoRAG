@@ -651,7 +651,8 @@ Be concise, deterministic, and follow the format exactly.""",
             self._last_planner_mode = "llm"
             return self._parse_llm_analysis(response, query)
         except Exception as e:
-            print(f"LLM query analysis failed: {e}")
+            # Only the type: the message can quote the question or model output.
+            print(f"LLM query analysis failed: {type(e).__name__}")
             return None
 
     def _parse_llm_analysis(self, response: str, original_query: str) -> QueryAnalysis:

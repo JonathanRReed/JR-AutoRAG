@@ -45,6 +45,9 @@ class FakeOrchestrator:
         self.calls.append({"query": query, "document_ids": document_ids})
         return self.result
 
+    def redact_for_policy(self, value: Any) -> Any:
+        return value
+
 
 class FailingAuditLog:
     def __init__(self) -> None:
@@ -265,6 +268,31 @@ def test_trace_reports_real_chunk_and_document_ids(audit_env: tuple[TestClient, 
     assert details["document_count"] == 1
     assert details["sources"][0]["id"] == f"{doc_id}-0"
     assert body["token_counts"]["context"] == 6
+
+
+def test_trace_applies_redaction_policy_to_the_echoed_query(
+    audit_env: tuple[TestClient, ServiceContainer],
+) -> None:
+    """The default policy requires redaction; the question echoed back must follow it."""
+    client, container = audit_env
+    assert container.orchestrator.pii_redaction_state().active
+
+    resp = client.post(
+        "/rag/audit/trace",
+        json={"query": "Is dana.whitfield@example.com on payroll, SSN 123-45-6789?"},
+    )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert "[EMAIL_REDACTED]" in body["query"]
+    assert "dana.whitfield@example.com" not in resp.text
+    assert "123-45-6789" not in resp.text
+
+
+def test_fake_orchestrator_matches_real_redact_for_policy() -> None:
+    real = inspect.signature(Orchestrator.redact_for_policy).parameters
+    fake = inspect.signature(FakeOrchestrator.redact_for_policy).parameters
+    assert set(fake) == set(real)
 
 
 def test_trace_resolves_synthetic_chunk_ids_to_stored_documents(

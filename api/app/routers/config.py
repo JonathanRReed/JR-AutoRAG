@@ -167,7 +167,9 @@ def model_status(payload: ModelStatusRequest, container: ServiceContainer = Depe
 
 @router.get("/policy")
 def local_first_policy(container: ServiceContainer = Depends(get_container)):
-    return container.local_first.describe()
+    # Redaction state comes from the orchestrator, which is what answers
+    # queries, not from the registry, which a failed update can leave ahead.
+    return container.local_first.describe(pii_redaction=container.orchestrator.pii_redaction_state())
 
 
 @router.get("/recommendations")

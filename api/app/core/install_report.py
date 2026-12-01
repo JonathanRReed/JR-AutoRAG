@@ -65,6 +65,7 @@ def _summarize_policy(policy: dict[str, Any]) -> dict[str, Any]:
             )
             if key in data_policy
         },
+        "pii_redaction": _safe_mapping(policy.get("pii_redaction")),
         "backend_count": len(backends),
         "fallback_count": len(fallbacks),
     }
@@ -297,7 +298,9 @@ def build_install_report(
 ) -> InstallReportResponse:
     """Build a single redacted report for client install evidence."""
     corpus = _collect_corpus(container)
-    policy = _summarize_policy(container.local_first.describe())
+    policy = _summarize_policy(
+        container.local_first.describe(pii_redaction=container.orchestrator.pii_redaction_state())
+    )
     evidence = _build_evidence(corpus, evaluations, artifacts)
     actions = _build_actions(readiness, security, corpus, evaluations)
 

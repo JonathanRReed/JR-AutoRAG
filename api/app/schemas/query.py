@@ -2,13 +2,38 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from ..core.pii_detector import PIIType, get_pii_detector
+
 MAX_QUESTION_LENGTH = 10000
 MAX_DOCUMENT_IDS = 100
+# A conversation id names a session (the console sends a UUID). It is echoed
+# back in metrics.conversation_id, which PII redaction treats as an
+# identifier, so it is held to the shape of one: letters, digits and . _ : -
+# and no value the PII detector recognises. The query routes check it with
+# conversation_id_error() and answer 422 with a fixed message: FastAPI's own
+# validation error would quote the rejected value back.
+MAX_CONVERSATION_ID_LENGTH = 128
+_CONVERSATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
+
+
+def conversation_id_error(value: str | None) -> str | None:
+    """Why ``value`` is not an acceptable conversation id, or None if it is."""
+    if not value:
+        return None
+    if len(value) > MAX_CONVERSATION_ID_LENGTH or not _CONVERSATION_ID.fullmatch(value):
+        return (
+            f"conversation_id must be 1 to {MAX_CONVERSATION_ID_LENGTH} characters: "
+            "letters, digits and . _ : - only"
+        )
+    if any(m.pii_type is not PIIType.UNKNOWN for m in get_pii_detector().detect(value).matches):
+        return "conversation_id must be an id, not personal data"
+    return None
 
 
 class QueryRequest(BaseModel):
@@ -19,6 +44,7 @@ class QueryRequest(BaseModel):
         description="Optional document scope for retrieval.",
     )
     history: list[dict[str, str]] | None = None
+    # Checked by the query routes with conversation_id_error().
     conversation_id: str | None = None
     query_mode: Literal["grounded", "open_domain"] | None = None
 

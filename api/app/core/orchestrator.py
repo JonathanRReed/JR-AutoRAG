@@ -11,10 +11,10 @@ This module implements a SOTA Auto-RAG pipeline with:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import logging
-import os
 import re
 import time
 import uuid
@@ -22,7 +22,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from ..schemas.config import AppConfig
+from ..schemas.config import AppConfig, ClientDataPolicy
 from .abstention import AbstentionResult, get_abstention_rules
 from .adaptive_gate import AdaptiveGate, GateDecision
 from .answer_confidence import build_confidence_block, recap_cached_result
@@ -53,7 +53,14 @@ from .learned_router import LearnedRouter, RouteDecision, RoutingOutcome
 from .local_first import LocalFirstRegistry
 from .memory import ConversationMemory
 from .persistence import get_disk_query_cache
-from .pii_detector import get_pii_detector
+from .pii_detector import (
+    PIIRedactionState,
+    PIIValueMemory,
+    StreamingRedactor,
+    pii_redaction_state,
+    redact_payload,
+    redact_text,
+)
 from .planner import Planner, PlanStep
 from .prompt_guard import CITATION_POLICY_PROMPT
 from .providers import LLMProvider, ProviderError, ProviderFactory
@@ -121,6 +128,221 @@ def _no_generator_reason(gen_details: dict[str, Any]) -> str | None:
     if gen_details.get("status") == "error":
         return "The provider request failed; the answer is a fallback message."
     return None
+
+
+_PLANNER_STATE_ATTRS = ("_config", "_provider")
+
+
+def planner_config_state(planner: Any) -> dict[str, Any]:
+    """The attributes a config update sets on a planner (rebuild, set_provider)."""
+    return {name: getattr(planner, name) for name in _PLANNER_STATE_ATTRS if hasattr(planner, name)}
+
+
+def restore_planner_config_state(planner: Any, state: dict[str, Any]) -> None:
+    for name, value in state.items():
+        setattr(planner, name, value)
+
+
+class _RequestRedactor:
+    """PII redaction for one answer() call.
+
+    Inactive redactors return their input unchanged. ``redacted`` records
+    whether anything was replaced, for ``metrics.pii_redacted``.
+    """
+
+    def __init__(self, active: bool) -> None:
+        self.active = active
+        self.redacted = False
+        self._token_stream: StreamingRedactor | None = None
+        # Values seen in the request's text, redacted wherever they turn up
+        # later, even once trimming or reordering has made them unrecognisable
+        # to the patterns (see PIIValueMemory).
+        self.memory = PIIValueMemory()
+
+    def register(self, *texts: str | None) -> None:
+        """Remember the values in text entering the request, in its full context."""
+        if not self.active:
+            return
+        self.memory.register(*texts)
+
+    def register_chunks(self, chunks: Any) -> None:
+        """Register retrieved chunks by their original text, before any trimming."""
+        if not self.active:
+            return
+        texts: list[str | None] = []
+        for chunk in chunks or []:
+            original = getattr(chunk, "novelty_text", None)
+            texts.append(original if original is not None else getattr(chunk, "snippet", None))
+            texts.append(getattr(chunk, "title", None))
+        self.memory.register(*texts)
+
+    def retriever(self, retriever: Any) -> Any:
+        """Wrap a retriever so the text it returns is registered (FLARE additions)."""
+        if not self.active or retriever is None:
+            return retriever
+        return _RegisteringRetriever(retriever, self)
+
+    def words(self, details: dict[str, Any], key: str, values: Any) -> None:
+        """Record a list of words cut out of the question, chunks or answer.
+
+        Pieces of a value ("867-5309" from a phone number, "dana" from an
+        address) no longer look like values, so redaction cannot find them.
+        When redaction is active only the count is recorded, under
+        ``<key>_count``.
+        """
+        if self.active:
+            details[f"{key}_count"] = len(values or [])
+        else:
+            details[key] = values
+
+    def error(self, exc: BaseException) -> str:
+        """Exception text for a log line: only its type when redaction is active."""
+        return type(exc).__name__ if self.active else str(exc)
+
+    def exception(self, exc: BaseException) -> None:
+        """Redact the message of an exception about to leave answer()."""
+        if not self.active:
+            return
+        try:
+            exc.args = tuple(self.text(arg) if isinstance(arg, str) else arg for arg in exc.args)
+        except Exception:  # pragma: no cover - read-only args
+            pass
+
+    def token_sink(
+        self, on_token: Callable[[str], None] | None
+    ) -> Callable[[str], None] | None:
+        """Wrap ``on_token`` so streamed text is redacted as it is generated."""
+        if not self.active or on_token is None:
+            return on_token
+        self._token_stream = StreamingRedactor(on_token, memory=self.memory)
+        return self._token_stream.feed
+
+    def end_token_stream(self, *, discard: bool = False) -> None:
+        """End one generation's token stream.
+
+        Normally the held-back tail is redacted and emitted. When generation
+        failed (``discard``), the tail is dropped: it can hold the first half
+        of a value that no pattern matches on its own.
+        """
+        if self._token_stream is None:
+            return
+        if discard:
+            self._token_stream.discard()
+        else:
+            self._token_stream.flush()
+        self.redacted = self.redacted or self._token_stream.redacted
+
+    def progress_sink(
+        self, on_progress: Callable[[dict], None] | None
+    ) -> Callable[[dict], None] | None:
+        """Wrap ``on_progress``: details can quote the question or a sub-query."""
+        if not self.active or on_progress is None:
+            return on_progress
+        return lambda event: on_progress(self.payload(event))
+
+    def stage_sink(
+        self, on_stage: Callable[[str], None] | None
+    ) -> Callable[[str], None] | None:
+        if not self.active or on_stage is None:
+            return on_stage
+        return lambda stage: on_stage(self.text(stage))
+
+    def writer(self, target: Any) -> Any:
+        """Proxy for a durable writer (training logs): every argument is redacted."""
+        if not self.active:
+            return target
+        return _RedactingWriter(target, self)
+
+    def text(self, value: str) -> str:
+        if not self.active or not isinstance(value, str):
+            return value
+        out, changed = redact_text(value, memory=self.memory)
+        self.redacted = self.redacted or changed
+        return out
+
+    def clip(self, value: str, limit: int, suffix: str = "") -> str:
+        """Redact, then shorten to ``limit`` characters (plus ``suffix`` if cut).
+
+        Use this for every preview. Cutting first can split an email address
+        or phone number so that redaction no longer recognises it.
+        """
+        if not value:
+            return value
+        safe = self.text(value)
+        return safe[:limit] + suffix if len(safe) > limit else safe
+
+    def payload(self, value: Any) -> Any:
+        if not self.active:
+            return value
+        out, changed = redact_payload(value, memory=self.memory)
+        self.redacted = self.redacted or changed
+        return out
+
+    def step(self, step: PipelineStep) -> PipelineStep:
+        if not self.active:
+            return step
+        return dataclasses.replace(step, details=self.payload(step.details))
+
+    def result(self, result: dict) -> dict:
+        """Redact every text field of a response; ids, scores and timings pass through."""
+        if not self.active:
+            return result
+        out = self.payload(result)
+        metrics = out.get("metrics")
+        if isinstance(metrics, dict):
+            metrics["pii_redacted"] = bool(metrics.get("pii_redacted")) or self.redacted
+            # The value memory stopped growing at its cap: values seen after
+            # that are redacted by the pattern pass only.
+            metrics["value_memory_full"] = bool(metrics.get("value_memory_full")) or self.memory.full
+        return out
+
+
+class _RegisteringRetriever:
+    """Passes calls through to a retriever and registers the text of what it returns."""
+
+    def __init__(self, target: Any, redactor: _RequestRedactor) -> None:
+        self._target = target
+        self._redactor = redactor
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target, name)
+
+    async def query(self, *args: Any, **kwargs: Any) -> Any:
+        results = await self._target.query(*args, **kwargs)
+        self._redactor.register(*(getattr(item, "chunk_text", None) for item in results or []))
+        return results
+
+
+def _iteration_query_field(redacting: bool, iteration: int, query: str) -> dict[str, Any]:
+    """How a retrieval iteration records the query it searched for.
+
+    The first iteration searches the user's question, which the redactor can
+    still recognise values in. Later iterations search a refined query built
+    from words lifted out of chunk text ("dana whitfield" from an email
+    address). Those fragments are no longer recognisable as a value, so while
+    redaction is active only the length is recorded.
+    """
+    if redacting and iteration > 0:
+        return {"query_words": len(query.split())}
+    return {"query": query}
+
+
+class _RedactingWriter:
+    """Calls the wrapped object's methods with every argument redacted."""
+
+    def __init__(self, target: Any, redactor: _RequestRedactor) -> None:
+        self._target = target
+        self._redactor = redactor
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._target, name)
+        if not callable(attr):
+            return attr
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            return attr(*self._redactor.payload(list(args)), **self._redactor.payload(kwargs))
+
+        return call
 
 
 class Orchestrator:
@@ -220,19 +442,108 @@ class Orchestrator:
         retrieval_config = getattr(self._config, "retrieval", None)
         return getattr(retrieval_config, "untrusted_directive_policy", POLICY_WITHHOLD)
 
-    def rebuild(self, config: AppConfig) -> None:
-        previous_policy = self._untrusted_directive_policy() if getattr(self, "_config", None) else None
-        self._config = config
+    def rebuild(
+        self,
+        config: AppConfig,
+        policy_registry: LocalFirstRegistry | None = None,
+        provider: Any = None,
+        *,
+        update_screening: bool = True,
+    ) -> None:
+        """Apply ``config``, all or nothing.
+
+        ``policy_registry`` checks the provider against the new config's own
+        policy when the shared registry has not been moved to it yet.
+        ``provider`` is the provider already built for ``config`` (see
+        ``build_provider``); without it, it is built here before anything
+        changes. If any step fails, every attribute this method assigns is
+        put back and the error is raised.
+
+        Clearing conversation memory and advancing the screening revision on
+        a policy change cannot be undone, so they run only once the update
+        has succeeded. A caller with later steps that can still fail passes
+        ``update_screening=False`` and calls ``apply_screening_inputs``
+        itself once they have succeeded.
+        """
+        registry = policy_registry or self._policy_registry
+        if config.provider and registry is not None:
+            registry.ensure_runtime_allowed("llm")
+        if provider is None:
+            # Built before anything is assigned, so a provider that cannot be
+            # built leaves the running config in place.
+            provider = self.build_provider(config)
+        previous_policy = self.screening_policy()
+        state = self.config_state()
+        try:
+            self._apply_rebuild(config, provider)
+        except BaseException:
+            self.restore_config_state(state)
+            raise
+        if update_screening:
+            self.apply_screening_inputs(previous_policy)
+
+    def screening_policy(self) -> str | None:
+        """The running config's untrusted-directive policy, or None with no config."""
+        return self._untrusted_directive_policy() if getattr(self, "_config", None) else None
+
+    def apply_screening_inputs(self, previous_policy: str | None) -> None:
+        """Screening side effects of a config update that has succeeded.
+
+        A policy change drops cached answers and conversation memory, and the
+        durable screening revision advances when the policy or the detector
+        version differs from the one recorded, including across restarts.
+        """
         if previous_policy is not None and previous_policy != self._untrusted_directive_policy():
             self._forget_after_screening_change()
-        # Advances the durable screening revision when the policy or the
-        # detector version differs from the one recorded, including across restarts.
         self._source_screener.note_screening_inputs()
+
+    # Attributes rebuild() assigns. config_state()/restore_config_state()
+    # let a failed config update put all of them back.
+    _CONFIG_STATE_ATTRS = (
+        "_config",
+        "_planner",
+        "_provider",
+        "_document_trees",
+        "_hierarchy_ready",
+        "_chunk_records",
+        "_graph_rag",
+        "_graph_ready",
+        "_graph_scope_document_ids",
+        "_compressor",
+        "_artifact_source_digests",
+    )
+
+    def build_provider(self, config: AppConfig) -> Any:
+        """The provider ``config`` asks for, or None when it names none."""
+        return self._providers.build(config.provider) if config.provider else None
+
+    def config_state(self) -> dict[str, Any]:
+        """Snapshot of everything rebuild() changes, for restore_config_state().
+
+        That includes the planner's own config and provider, which rebuild()
+        sets on it.
+        """
+        state = {
+            name: getattr(self, name)
+            for name in self._CONFIG_STATE_ATTRS
+            if hasattr(self, name)
+        }
+        planner = getattr(self, "_planner", None)
+        state["__planner__"] = (planner, planner_config_state(planner))
+        return state
+
+    def restore_config_state(self, state: dict[str, Any]) -> None:
+        state = dict(state)
+        planner, planner_state = state.pop("__planner__", (None, {}))
+        for name, value in state.items():
+            setattr(self, name, value)
+        restore_planner_config_state(planner, planner_state)
+
+    def _apply_rebuild(self, config: AppConfig, provider: Any) -> None:
+        self._config = config
         self._planner.rebuild(config)
-        if config.provider:
-            if self._policy_registry is not None:
-                self._policy_registry.ensure_runtime_allowed("llm")
-            self._provider = self._providers.build(config.provider)
+        if provider is not None:
+            self._provider = provider
         if hasattr(self._planner, "set_provider"):
             self._planner.set_provider(self._provider)
 
@@ -673,8 +984,14 @@ class Orchestrator:
         continue_instruction: str,
         gen_details: dict[str, Any],
         context_formatter: Callable[[list], str] | None = None,
+        clip: Callable[[str, int], str] | None = None,
     ) -> str:
-        """Generate once, then inspect confidence; if low, trigger FLARE refinement."""
+        """Generate once, then inspect confidence; if low, trigger FLARE refinement.
+
+        ``clip(text, limit)`` shortens previews; the caller passes one that
+        redacts before cutting.
+        """
+        clip = clip or (lambda text, limit: text[:limit])
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -715,7 +1032,7 @@ class Orchestrator:
                     {
                         "index": idx,
                         "confidence": round(signal.aggregate, 3),
-                        "preview": sentence[:160],
+                        "preview": clip(sentence, 160),
                     }
                 )
                 if len(triggers) >= self._flare_generator.config.max_retrievals:
@@ -758,8 +1075,13 @@ class Orchestrator:
         provider: LLMProvider | None,
         citations_count: int,
         allow_query_only: bool = False,
+        clip: Callable[[str, int, str], str] | None = None,
     ) -> tuple[str | None, dict[str, Any], str]:
-        """Create a short, user-visible outline without chain-of-thought."""
+        """Create a short, user-visible outline without chain-of-thought.
+
+        ``clip(text, limit, suffix)`` shortens the outline; the caller passes
+        one that redacts before cutting.
+        """
         details: dict[str, Any] = {
             "mode": "outline",
             "sources": citations_count,
@@ -799,7 +1121,9 @@ class Orchestrator:
             return None, details, "skipped"
 
         outline = outline.strip()
-        if len(outline) > 1400:
+        if clip is not None:
+            outline = clip(outline, 1400, "...")
+        elif len(outline) > 1400:
             outline = outline[:1400] + "..."
         details["outline"] = outline
         return outline, details, "completed"
@@ -870,6 +1194,11 @@ class Orchestrator:
                 "detector_version": DETECTOR_VERSION,
             },
             "retrieval": config.retrieval.model_dump() if config else {},
+            # An answer cached while redaction was off was built without the
+            # request's value memory. Serving it after redaction is turned on
+            # could return a value whose context was trimmed away, so the two
+            # states never share an entry.
+            "pii_redaction_active": self.pii_redaction_state().active,
             "provider": {
                 "name": provider.name if provider else "",
                 "base_url": str(provider.base_url) if provider else "",
@@ -881,17 +1210,25 @@ class Orchestrator:
         encoded = json.dumps(payload, sort_keys=True, default=str)
         return hashlib.sha256(encoded.encode()).hexdigest()[:16]
 
-    def _maybe_redact_pii(self, text: str) -> tuple[str, bool]:
-        if not text:
-            return text, False
-        flag = os.environ.get("AUTORAG_PII_REDACT", "false").lower()
-        if flag not in ("true", "1", "yes", "on"):
-            return text, False
-        detector = get_pii_detector()
-        result = detector.detect(text)
-        if not result.has_pii:
-            return text, False
-        return detector.redact(text, result.matches), True
+    def pii_redaction_state(self) -> PIIRedactionState:
+        """Effective PII redaction state: the data policy decides, the env var can only add.
+
+        With no config loaded, the default data policy applies, which requires redaction.
+        """
+        data_policy = getattr(getattr(self, "_config", None), "data_policy", None) or ClientDataPolicy()
+        return pii_redaction_state(bool(data_policy.pii_redaction_required))
+
+    def redact_for_policy(self, value: Any) -> Any:
+        """Apply the effective PII policy to a string or JSON-like value.
+
+        For callers that return or store text outside ``answer()``: the
+        question echoed by /rag/audit/trace, golden-eval results and reports,
+        and the built GraphRAG and RAPTOR artifacts. Identifier keys and
+        numbers pass through, as in ``redact_payload``.
+        """
+        if not value or not self.pii_redaction_state().active:
+            return value
+        return redact_payload(value)[0]
 
     # Human-readable stage messages for progress updates
     STAGE_MESSAGES = {
@@ -932,10 +1269,66 @@ class Orchestrator:
         history: list[dict[str, str]] | None = None,
         conversation_id: str | None = None,
         trace_id: str | None = None,
-        query_mode: QueryMode | None = None,
+        query_mode: QueryMode | None = None,  # P0.1: Grounded vs Open Domain
         cache_scope: str | None = None,
     ) -> dict:
-        """Answer a query with source screening active for the whole request.
+        """Answer a query, applying the PII redaction policy to every return path.
+
+        Source screening runs inside the request and decides what a model may
+        see. Redaction wraps the outside and decides what leaves the service or
+        is stored, so screening fields are redacted like any other text.
+
+        When redaction is active, tokens still stream: each generation's
+        text is redacted as it arrives and only the last few dozen characters
+        are held back until it is safe to emit them (see StreamingRedactor).
+        As without redaction, the final ``result`` is the source of truth for
+        the answer, since later steps can still change it.
+        """
+        redactor = _RequestRedactor(self.pii_redaction_state().active)
+        # The question and history are registered in full, before anything
+        # trims or splits them.
+        redactor.register(query, *[turn.get("content") for turn in history or [] if isinstance(turn, dict)])
+        try:
+            result = await self._answer_screened(
+                query,
+                document_ids=document_ids,
+                on_step=on_step,
+                on_token=redactor.token_sink(on_token),
+                on_stage=redactor.stage_sink(on_stage),
+                on_progress=redactor.progress_sink(on_progress),
+                history=history,
+                conversation_id=conversation_id,
+                trace_id=trace_id,
+                query_mode=query_mode,
+                cache_scope=cache_scope,
+                redactor=redactor,
+            )
+        except Exception as exc:
+            # The message can quote the question or a document, and callers
+            # send it to the client (the stream's error event) or log it.
+            redactor.end_token_stream(discard=True)
+            redactor.exception(exc)
+            raise
+        redactor.end_token_stream()
+        return redactor.result(result)
+
+    async def _answer_screened(
+        self,
+        query: str,
+        document_ids: list[str] | None = None,
+        on_step: Callable[[PipelineStep], None] | None = None,
+        on_token: Callable[[str], None] | None = None,
+        on_stage: Callable[[str], None] | None = None,
+        on_progress: Callable[[dict], None] | None = None,
+        history: list[dict[str, str]] | None = None,
+        conversation_id: str | None = None,
+        trace_id: str | None = None,
+        query_mode: QueryMode | None = None,  # P0.1: Grounded vs Open Domain
+        cache_scope: str | None = None,
+        *,
+        redactor: _RequestRedactor,
+    ) -> dict:
+        """Run one request with source screening active for the whole request.
 
         Screening filters every chunk whether or not a report is active. The
         report collects what was withheld and flagged for the response.
@@ -956,9 +1349,11 @@ class Orchestrator:
                 trace_id=trace_id,
                 query_mode=query_mode,
                 cache_scope=cache_scope,
+                redactor=redactor,
             )
         finally:
             end_screening_report(token)
+        self._register_screened_sources(redactor, report)
         return self._attach_screening(result, report)
 
     def _source_screening_step(self, report: ScreeningReport) -> PipelineStep:
@@ -994,6 +1389,25 @@ class Orchestrator:
                     entry["trust_level"] = self._trust_for_entry(entry, report)
         return result
 
+    def _register_screened_sources(self, redactor: _RequestRedactor, report: ScreeningReport | None) -> None:
+        """Register withheld and flagged documents' text with the value memory.
+
+        A withheld document never reaches a model, but its title and matched
+        spans are returned to the operator. A span can cut a value off from the
+        context that makes it recognisable, so the stored text is registered in
+        full as well.
+        """
+        if not redactor.active or report is None:
+            return
+        for assessment in [*report.withheld, *report.flagged]:
+            document = self._source_screener.stored_document(assessment.document_id)
+            redactor.register(
+                getattr(document, "text", None),
+                getattr(document, "title", None),
+                assessment.title,
+                *assessment.matched_spans,
+            )
+
     def _trust_for_entry(self, entry: dict, report: ScreeningReport) -> str:
         """Trust for a response entry, from its recorded source documents only."""
         sources = [str(doc_id) for doc_id in (entry.get("source_document_ids") or []) if doc_id]
@@ -1015,6 +1429,8 @@ class Orchestrator:
         record_step: Callable[[PipelineStep], None],
         on_token: Callable[[str], None] | None,
         conversation_id: str | None = None,
+        *,
+        redactor: _RequestRedactor,
     ) -> dict:
         """No usable evidence remained after withholding: say so, call no model."""
         record_step(self._source_screening_step(report))
@@ -1025,6 +1441,7 @@ class Orchestrator:
         if on_token is not None:
             on_token(answer)
         total_duration_ms = sum(s.duration_ms for s in pipeline_steps)
+        recorded_query = redactor.text(query)
         metrics = {
             "chunks": 0,
             "coverage": 0.0,
@@ -1032,10 +1449,11 @@ class Orchestrator:
             "duration_ms": total_duration_ms,
             "cache_hit": False,
             "mode": "sources_withheld",
+            "pii_redacted": redactor.redacted,
             "conversation_id": conversation_id or "",
         }
         trace = self._telemetry.record(
-            prompt=query,
+            prompt=recorded_query,
             answer=answer,
             metrics=metrics,
             steps=pipeline_steps,
@@ -1062,11 +1480,15 @@ class Orchestrator:
         history: list[dict[str, str]] | None = None,
         conversation_id: str | None = None,
         trace_id: str | None = None,
-        query_mode: QueryMode | None = None,  # P0.1: Grounded vs Open Domain
+        query_mode: QueryMode | None = None,
         cache_scope: str | None = None,
+        *,
+        redactor: _RequestRedactor,
     ) -> dict:
         if trace_id is None:
             trace_id = uuid.uuid4().hex[:16]
+        # Training logs are flushed to disk; every value they get is redacted.
+        decision_log = redactor.writer(self._decision_logger)
 
         # Immediate cleanup check
         if trace_id in self._cancelled_traces:
@@ -1082,6 +1504,11 @@ class Orchestrator:
             # Another worker may have changed screening since memory was written.
             self._memory.forget_if_screening_moved(self._request_screening_revision())
             memory_context = self._memory.build_context_prompt(conversation_id, query)
+            # Turns remembered from before redaction was turned on are raw.
+            # The generator is about to see them, so register their values:
+            # "My date of birth is 03/14/1985" in a stored turn must still be
+            # redacted when the follow-up answer repeats the date alone.
+            redactor.register(memory_context)
 
         # Progress tracking
         query_start_time = time.perf_counter()
@@ -1135,6 +1562,8 @@ class Orchestrator:
             on_progress(progress_data)
 
         def record_step(step: PipelineStep) -> None:
+            # Step details can carry document or model text (outlines, claims).
+            step = redactor.step(step)
             pipeline_steps.append(step)
             if on_step:
                 on_step(step)
@@ -1277,24 +1706,21 @@ class Orchestrator:
         query_type = getattr(plan, 'query_type', 'factual')
         decomposed = getattr(plan, 'decomposed', False)
 
-        record_step(self._make_step(
-            "planning",
-            plan_start,
-            plan_start_time,
-            {
-                "num_steps": len(plan.steps),
-                "target_tokens": plan.target_tokens,
-                "coverage_target": plan.coverage_target,
-                "queries": [s.query for s in plan.steps],
-                "query_type": str(query_type),
-                "decomposed": decomposed,
-                "planner_mode": planner_mode,
-                "expanded_terms": getattr(plan, "expanded_terms", []),
-                "planner_discarded": getattr(plan, "planner_discarded", 0),
-                "iterative": getattr(plan, "iterative", False),
-                "max_iterations": getattr(plan, "max_iterations", 1),
-            },
-        ))
+        planning_details: dict[str, Any] = {
+            "num_steps": len(plan.steps),
+            "target_tokens": plan.target_tokens,
+            "coverage_target": plan.coverage_target,
+            "queries": [s.query for s in plan.steps],
+            "query_type": str(query_type),
+            "decomposed": decomposed,
+            "planner_mode": planner_mode,
+            "planner_discarded": getattr(plan, "planner_discarded", 0),
+            "iterative": getattr(plan, "iterative", False),
+            "max_iterations": getattr(plan, "max_iterations", 1),
+        }
+        # Words cut out of the question: only their count when redacting.
+        redactor.words(planning_details, "expanded_terms", getattr(plan, "expanded_terms", []))
+        record_step(self._make_step("planning", plan_start, plan_start_time, planning_details))
         routing_params = dict(getattr(plan, "routing_params", {}) or {})
 
         # Step 1.5: Adaptive Gating (new agentic step)
@@ -1323,6 +1749,7 @@ class Orchestrator:
                 conversation_id=conversation_id,
                 memory_context=memory_context,
                 runtime_profile=runtime_profile,
+                redactor=redactor,
             )
 
         # Handle clarification case
@@ -1334,6 +1761,7 @@ class Orchestrator:
                 query, gate_result.clarification_question, pipeline_start, pipeline_steps,
                 conversation_id=conversation_id,
                 runtime_profile=runtime_profile,
+                redactor=redactor,
             )
 
         # Update max iterations based on gating decision
@@ -1345,8 +1773,9 @@ class Orchestrator:
         record_step(self._make_step("gating", gating_start, gating_start_time, gating_details))
 
         # Log gating decision for training data collection
-        self._decision_logger.log_gate_decision(
+        decision_log.log_gate_decision(
             query=query,
+            request_id=trace_id,
             decision=gate_result.decision.value,
             confidence=gate_result.confidence,
             reasoning=gate_result.reasoning,
@@ -1402,11 +1831,19 @@ class Orchestrator:
             "use_graph": use_graph,
             "use_colbert_plan": budget_plan.use_colbert,
         }
+        if isinstance(self._retrieval, HybridRetrievalEngine):
+            # Decided here so the routing step carries them: record_step
+            # stores a redacted copy, so keys added to routing_details after
+            # it would be lost. The engine is configured further down.
+            rerank_enabled = learned_route.use_rerank or budget_plan.use_rerank
+            routing_details["rerank_enabled"] = rerank_enabled
+            routing_details["use_colbert"] = budget_plan.use_colbert
         record_step(self._make_step("routing", routing_start, routing_start_time, routing_details))
 
         # Log routing decision
-        self._decision_logger.log_route_decision(
+        decision_log.log_route_decision(
             query=query,
+            request_id=trace_id,
             decision=learned_route.decision.value,
             features=learned_route.features.to_dict(),
             suggested_k=learned_route.suggested_k,
@@ -1487,12 +1924,8 @@ class Orchestrator:
         if isinstance(self._retrieval, HybridRetrievalEngine):
             self._retrieval.set_precision_mode(budget_plan.use_colbert)
             # Enable/disable reranker based on learned route + budget
-            rerank_enabled = learned_route.use_rerank or budget_plan.use_rerank
+            # (rerank_enabled was decided with the routing step above).
             self._retrieval.set_rerank_mode(rerank_enabled)
-            routing_details["rerank_enabled"] = rerank_enabled
-            routing_details["use_raptor"] = use_raptor
-            routing_details["use_graph"] = use_graph
-            routing_details["use_colbert"] = budget_plan.use_colbert
 
         # Step 2: Iterative Gatherer with CRAG evaluation
         if on_stage:
@@ -1538,7 +1971,7 @@ class Orchestrator:
                 if hyde_result.hypotheticals:
                     hyde_enhanced_query = hyde_result.embedding_text
                     hyde_details["hypothetical_generated"] = True
-                    hyde_details["hypothetical_preview"] = hyde_result.hypotheticals[0][:200]
+                    hyde_details["hypothetical_preview"] = redactor.clip(hyde_result.hypotheticals[0], 200)
             except Exception as e:
                 hyde_details["error"] = str(e)
 
@@ -1567,7 +2000,11 @@ class Orchestrator:
                 raise asyncio.CancelledError(f"Trace {trace_id} cancelled by user")
             iteration_start = time.perf_counter()
             iteration_chunks = []
-            iteration_details = {"iteration": iteration + 1, "query": current_query, "sub_queries": []}
+            iteration_details: dict[str, Any] = {
+                "iteration": iteration + 1,
+                **_iteration_query_field(redactor.active, iteration, current_query),
+                "sub_queries": [],
+            }
 
             # Emit per-iteration progress
             emit_progress(
@@ -1589,7 +2026,12 @@ class Orchestrator:
                 _total_steps: int = total_steps,
             ):
                 step_query = step.query if _iteration == 0 else _current_query
-                query_preview = step_query[:50] + "..." if len(step_query) > 50 else step_query
+                if redactor.active and step_query != step.query:
+                    # A refined query carries words cut out of chunk text,
+                    # which redaction cannot recognise as parts of a value.
+                    query_preview = f"refined query ({len(step_query.split())} words)"
+                else:
+                    query_preview = redactor.clip(step_query, 50, "...")
                 sub_start = time.perf_counter()
 
                 emit_progress(
@@ -1645,8 +2087,15 @@ class Orchestrator:
                     "embedding_cache": embedding_cache,
                     "literal_hits": literal_hits,
                 }
+                if redactor.active and step_query != step.query:
+                    del sub_query_info["query"]
+                    sub_query_info["refined_query_words"] = len(step_query.split())
                 gatherer_details["sub_queries"].append(sub_query_info)
                 iteration_details["sub_queries"].append(sub_query_info)
+
+            # Registered before the evaluator trims chunks to their most
+            # relevant sentences, which can cut a value off from its context.
+            redactor.register_chunks(iteration_chunks)
 
             # CRAG: Evaluate retrieval quality
             eval_result = await self._retrieval_evaluator.evaluate(
@@ -1666,7 +2115,7 @@ class Orchestrator:
                 current_query, iteration_chunks
             )
             iteration_details["coverage_ratio"] = coverage_ratio
-            iteration_details["missing_aspects"] = missing_aspects[:3]  # Limit for logging
+            redactor.words(iteration_details, "missing_aspects", missing_aspects[:3])  # Limit for logging
             final_coverage_ratio = coverage_ratio
             plan_coverage_ratio, missing_plan_queries = self._retrieval_evaluator.evaluate_plan_coverage(
                 plan_queries, iteration_chunks
@@ -1710,7 +2159,7 @@ class Orchestrator:
                             iteration_chunks.extend(raptor_chunks)
                             iteration_details["raptor_chunks_added"] = len(raptor_chunks)
                     except Exception as e:
-                        print(f"RAPTOR corrective retrieval failed: {e}")
+                        print(f"RAPTOR corrective retrieval failed: {redactor.error(e)}")
                 if self._graph_rag is not None and iteration_details.get("graph_chunks_added") is None:
                     try:
                         if on_stage:
@@ -1722,7 +2171,7 @@ class Orchestrator:
                             iteration_chunks.extend(graph_chunks)
                             iteration_details["graph_chunks_added"] = len(graph_chunks)
                     except Exception as e:
-                        print(f"GraphRAG corrective retrieval failed: {e}")
+                        print(f"GraphRAG corrective retrieval failed: {redactor.error(e)}")
 
                 # Web fallback only if available (fixed null check)
                 if self._web_search is not None and hasattr(self._web_search, 'available') and self._web_search.available:
@@ -1749,7 +2198,7 @@ class Orchestrator:
                     current_query, iteration_chunks, self._provider
                 )
                 iteration_details["corrective_action"] = "slot_fill"
-                iteration_details["slot_fill_queries"] = slot_fill_queries
+                redactor.words(iteration_details, "slot_fill_queries", slot_fill_queries)
 
                 # Execute slot-fill queries for targeted retrieval
                 for sq in slot_fill_queries[: policy_config["max_slot_fill_queries"]]:
@@ -1772,7 +2221,7 @@ class Orchestrator:
                     current_query, iteration_chunks
                 )
                 if clarification_queries:
-                    iteration_details["clarification_queries"] = clarification_queries
+                    redactor.words(iteration_details, "clarification_queries", clarification_queries)
                     for cq in clarification_queries[: policy_config["max_clarification_queries"]]:
                         clar_evidence = await self._gatherer.gather(
                             cq,
@@ -1812,7 +2261,7 @@ class Orchestrator:
                         iteration_details["raptor_enabled"] = True
                         total_raptor_chunks += len(raptor_chunks)
                 except Exception as e:
-                    print(f"RAPTOR initial retrieval failed: {e}")
+                    print(f"RAPTOR initial retrieval failed: {redactor.error(e)}")
 
             # GraphRAG: Add community summaries if enabled on first hop
             if use_graph and self._graph_rag is not None and iteration == 0:
@@ -1828,19 +2277,24 @@ class Orchestrator:
                         iteration_details["graph_enabled"] = True
                         total_graph_chunks += len(graph_chunks)
                 except Exception as e:
-                    print(f"GraphRAG initial retrieval failed: {e}")
+                    print(f"GraphRAG initial retrieval failed: {redactor.error(e)}")
 
             # Log retrieval verdict for training data
-            self._decision_logger.log_retrieval_verdict(
-                query=current_query,
+            # A refined query and the missing aspects carry words cut out of
+            # chunk text, so with redaction on the log gets the question and
+            # no word list.
+            decision_log.log_retrieval_verdict(
+                query=query if redactor.active else current_query,
                 verdict=eval_result.verdict.value,
                 confidence=eval_result.confidence,
                 chunks_count=len(iteration_chunks),
                 iteration=iteration + 1,
                 corrective_action=iteration_details.get("corrective_action"),
                 coverage_ratio=coverage_ratio,
-                missing_aspects=missing_aspects[:5],
+                missing_aspects=None if redactor.active else missing_aspects[:5],
             )
+            # Chunks added by corrective retrieval above.
+            redactor.register_chunks(iteration_chunks)
 
             # Preserve the previous batch explicitly, including empty iterations.
             previous_count = len(accumulated_chunks)
@@ -1883,7 +2337,10 @@ class Orchestrator:
             # Refine query for next iteration if needed
             if eval_result.suggested_query and iteration < max_iterations - 1:
                 current_query = eval_result.suggested_query
-                iteration_details["refined_query"] = current_query
+                if redactor.active:
+                    iteration_details["refined_query_words"] = len(current_query.split())
+                else:
+                    iteration_details["refined_query"] = current_query
 
             iteration += 1
 
@@ -1942,6 +2399,7 @@ class Orchestrator:
         chunks = order_by_trust(self._source_screener.screen_chunks(chunks))
         screening_report = current_screening_report()
         if not chunks and screening_report is not None and screening_report.anything_withheld:
+            self._register_screened_sources(redactor, screening_report)
             return self._build_withheld_only_response(
                 query,
                 screening_report,
@@ -1950,6 +2408,7 @@ class Orchestrator:
                 record_step,
                 on_token,
                 conversation_id=conversation_id,
+                redactor=redactor,
             )
 
         # Multi-resolution expansion (parent/child context)
@@ -1959,6 +2418,7 @@ class Orchestrator:
             if extra_context:
                 # Aggregation sorts by retrieval rank; put verified sources first again.
                 chunks = order_by_trust(aggregate_evidence(chunks + extra_context))
+        redactor.register_chunks(chunks)
 
         if document_ids:
             retrieval_details["document_filter"] = document_ids
@@ -2067,6 +2527,7 @@ class Orchestrator:
                     pipeline_steps=pipeline_steps,
                     conversation_id=conversation_id,
                     runtime_profile=runtime_profile,
+                    redactor=redactor,
                 )
 
         compression_enabled = bool(self._config and self._config.retrieval.compression)
@@ -2112,7 +2573,7 @@ class Orchestrator:
                 return citation_payload, chunk_list
             shown = len(citation_payload)
             added_ids = {chunk.id for chunk in flare_added}
-            _, added_citations = self._compressor.format_passages(flare_added)
+            _, added_citations = self._compressor.format_passages(flare_added, redact=redactor.text)
             for citation, chunk in zip(added_citations, flare_added, strict=True):
                 citation["citation_number"] = flare_numbers[chunk.id]
                 citation["trust_level"] = chunk.trust_level
@@ -2144,6 +2605,7 @@ class Orchestrator:
                     chunk_list,
                     query=query,
                     strategy="extractive",
+                    redact=redactor.text,
                 )
                 passages = compressed.passages
                 citation_payload = compressed.citations
@@ -2155,7 +2617,9 @@ class Orchestrator:
                 }
                 compression_status = "completed"
             else:
-                passages, citation_payload = self._compressor.format_passages(chunk_list)
+                passages, citation_payload = self._compressor.format_passages(
+                    chunk_list, redact=redactor.text
+                )
                 compression_details = {
                     "enabled": False,
                     "chunks_used": len(chunk_list),
@@ -2186,7 +2650,10 @@ class Orchestrator:
             and getattr(self._config.retrieval, "flare_generation", False)
             and isinstance(self._retrieval, HybridRetrievalEngine)
         )
-        retriever_for_flare = cast(HybridRetrievalEngine, self._retrieval) if enable_flare else None
+        # FLARE's own retrievals are registered as they come back.
+        retriever_for_flare = (
+            cast(HybridRetrievalEngine, redactor.retriever(self._retrieval)) if enable_flare else None
+        )
         enforce_evidence_contract = bool(
             self._config and getattr(self._config.retrieval, "enforce_evidence_contract", False)
         )
@@ -2327,6 +2794,7 @@ For each question:
                                 continue_instruction=continue_instruction,
                                 gen_details=gen_details,
                                 context_formatter=frame_flare_results,
+                                clip=redactor.clip,
                             )
                         else:
                             messages = [
@@ -2364,6 +2832,9 @@ For each question:
                     gen_details["status"] = "error"
                     gen_details["error"] = PUBLIC_PROVIDER_ERROR_MESSAGE
 
+            # A failed generation's held-back tail is dropped, not flushed.
+            redactor.end_token_stream(discard=gen_details.get("status") == "error")
+            redactor.register(answer)
             citation_payload, chunk_list = with_flare_passages(citation_payload, chunk_list)
             if flare_added:
                 gen_details["flare_sources_added"] = len(flare_added)
@@ -2391,7 +2862,7 @@ For each question:
         conflict_instruction = ""
         if conflict_result.has_conflicts:
             conflict_details["conflicts_summary"] = [
-                f"{c1[:50]}... vs {c2[:50]}..."
+                f"{redactor.clip(c1, 50)}... vs {redactor.clip(c2, 50)}..."
                 for c1, c2, _ in conflict_result.conflicts[:3]
             ]
             conflict_instruction = """
@@ -2415,6 +2886,7 @@ Some retrieved sources disagree.
             provider=self._provider,
             citations_count=len(citations),
             allow_query_only=False,
+            clip=redactor.clip,
         )
         record_step(self._make_step(
             "thinking",
@@ -2470,7 +2942,7 @@ Some retrieved sources disagree.
         try:
             answer, firewall_details = run_firewall_step("verification", answer, chunks)
         except Exception as fw_err:
-            print(f"Hallucination firewall error (non-blocking): {fw_err}")
+            print(f"Hallucination firewall error (non-blocking): {redactor.error(fw_err)}")
             firewall_details = {"pass_rate": 1.0, "skipped": True, "error": str(fw_err)}
         else:
             firewall_passed = firewall_details.get("meets_threshold", True)
@@ -2514,8 +2986,8 @@ Some retrieved sources disagree.
                     "pass_threshold": contract_result.pass_threshold,
                     "verified_claims": len(contract_result.verified_claims),
                     "unsupported_claims": len(contract_result.unsupported_claims),
-                    "suggested_retrievals": contract_result.suggested_retrievals[:3],
                 }
+                redactor.words(contract_details, "suggested_retrievals", contract_result.suggested_retrievals[:3])
                 record_step(self._make_step(contract_step_name, contract_start, contract_start_time, contract_details))
                 if contract_result.pass_threshold or contract_retries >= max_evidence_contract_retries:
                     break
@@ -2536,6 +3008,7 @@ Some retrieved sources disagree.
                         continue
                 if not targeted_chunks:
                     break
+                redactor.register_chunks(targeted_chunks)
                 chunks.extend(targeted_chunks)
                 chunks = aggregate_evidence(chunks)
                 contract_retries += 1
@@ -2647,7 +3120,7 @@ Some retrieved sources disagree.
                     "support": critic_result.support.value,
                     "utility": critic_result.utility.value,
                     "should_regenerate": critic_result.should_regenerate,
-                    "critique": critic_result.critique[:200] if critic_result.critique else "",
+                    "critique": redactor.clip(critic_result.critique or "", 200),
                 }
                 # Override retry decision if critic strongly recommends regeneration
                 if critic_result.should_regenerate and critic_result.utility <= 2:
@@ -2668,7 +3141,7 @@ Some retrieved sources disagree.
             answer_quality=ragas_metrics.overall_score,
         )
 
-        self._decision_logger.log_answer_quality(
+        decision_log.log_answer_quality(
             query=query,
             answer_length=len(answer),
             chunks_used=len(chunks),
@@ -2682,9 +3155,10 @@ Some retrieved sources disagree.
         )
 
         # Update final training outcome
-        self._decision_logger.update_outcome(
+        decision_log.update_outcome(
             query=query,
             outcome_quality=ragas_metrics.overall_score,
+            request_id=trace_id,
         )
 
         # Feed telemetry back into learned router for continual training signal
@@ -2694,7 +3168,8 @@ Some retrieved sources disagree.
                 success = ragas_metrics.overall_score >= 0.65
                 self._learned_router.record_outcome(
                     RoutingOutcome(
-                        query=query,
+                        # Saved to disk with the routing history.
+                        query=redactor.text(query),
                         features=learned_route.features,
                         decision=learned_route.decision,
                         success=success,
@@ -2720,6 +3195,7 @@ Some retrieved sources disagree.
                 routing_params=routing_params,
             )
             chunks = retry_evidence.chunks
+            redactor.register_chunks(chunks)
             record_step(
                 self._make_step(
                     "retrieval_retry",
@@ -2751,6 +3227,8 @@ Some retrieved sources disagree.
 
         # Source screening summary. The notice names no document content.
         screening_report = current_screening_report() or ScreeningReport()
+        # Before the answer, memory, trace and cache are redacted below.
+        self._register_screened_sources(redactor, screening_report)
         record_step(self._source_screening_step(screening_report))
         if screening_report.anything_withheld:
             notice = f"\n\n{screening_report.notice()}"
@@ -2759,7 +3237,21 @@ Some retrieved sources disagree.
                 on_token(notice)
 
         # Calculate final metrics
-        answer, pii_redacted = self._maybe_redact_pii(answer)
+        # Redact before anything is persisted (memory, trace, cache).
+        answer = redactor.text(answer)
+        recorded_query = redactor.text(query)
+        chunks_out = redactor.payload([
+            {
+                "id": chunk.id,
+                "title": chunk.title,
+                "score": chunk.score,
+                "snippet": chunk.snippet,
+                "trust_level": chunk.trust_level,
+            }
+            for chunk in chunks
+        ])
+        citations = redactor.payload(citations)
+        pii_redacted = redactor.redacted
         total_tokens = len(context.split()) if context else 0
         coverage = 0.0
         if plan.steps:
@@ -2792,7 +3284,7 @@ Some retrieved sources disagree.
             memory_result = self._memory.record_exchange(
                 conversation_id=conversation_id,
                 screening_revision=self._request_screening_revision(),
-                user_query=query,
+                user_query=recorded_query,
                 answer=answer,
                 metadata={
                     "chunks_used": [chunk.id for chunk in chunks],
@@ -2807,7 +3299,7 @@ Some retrieved sources disagree.
                 memory_result = None
 
         trace = self._telemetry.record(
-            prompt=query,
+            prompt=recorded_query,
             answer=answer,
             metrics={
                 "chunks": len(chunks),
@@ -2850,16 +3342,7 @@ Some retrieved sources disagree.
 
         result = {
             "answer": answer,
-            "chunks": [
-                {
-                    "id": chunk.id,
-                    "title": chunk.title,
-                    "score": chunk.score,
-                    "snippet": chunk.snippet,
-                    "trust_level": chunk.trust_level,
-                }
-                for chunk in chunks
-            ],
+            "chunks": chunks_out,
             "sources": citations,  # New: structured citation info
             "trace_id": trace.id,
             "metrics": {
@@ -2908,7 +3391,7 @@ Some retrieved sources disagree.
             retrieval_mode_flags = self._retrieval.get_retrieval_mode_flags()
 
         self._last_trace_bundle = create_trace_bundle(
-            query=query,
+            query=recorded_query,
             answer=answer,
             steps=steps_out,
             corpus_version=corpus_version,
@@ -2918,10 +3401,11 @@ Some retrieved sources disagree.
                 "reflection_quality": reflection_result.quality.value if reflection_result else "unknown",
                 "retrieval_verdict": retrieval_verdict.value if retrieval_verdict else "unknown",
             },
-            citation_check=citation_details,
+            citation_check=redactor.payload(citation_details),
             total_duration_ms=total_duration_ms,
         )
         result["trace_bundle_available"] = True
+        result = redactor.result(result)
 
         # A result generated from an earlier index must not be stored under
         # the newer version observed at the end of generation.
@@ -2935,7 +3419,7 @@ Some retrieved sources disagree.
             return result
 
         # G3: Use versioned cache keys (in-memory)
-        cacheable = {**result, "steps": [s for s in steps_out if s["name"] != "cache"]}
+        cacheable = {**result, "steps": [s for s in result["steps"] if s["name"] != "cache"]}
         cache_manager.queries.set(
             query,
             cacheable,
@@ -2971,6 +3455,8 @@ Some retrieved sources disagree.
         conversation_id: str | None = None,
         memory_context: str = "",
         runtime_profile: dict[str, Any] | None = None,
+        *,
+        redactor: _RequestRedactor,
     ) -> dict:
         """Generate answer directly without retrieval (for simple queries LLM can handle)."""
         if on_stage:
@@ -2983,6 +3469,7 @@ Some retrieved sources disagree.
             provider=self._provider,
             citations_count=0,
             allow_query_only=True,
+            clip=redactor.clip,
         )
         record_step(self._make_step(
             "thinking",
@@ -3046,22 +3533,27 @@ Be helpful, accurate, and concise."""
                 gen_details["status"] = "error"
                 gen_details["error"] = PUBLIC_PROVIDER_ERROR_MESSAGE
 
+        # A failed generation's held-back tail is dropped, not flushed.
+        redactor.end_token_stream(discard=gen_details.get("status") == "error")
+        redactor.register(answer)
         record_step(self._make_step("generation", gen_start, gen_start_time, gen_details))
 
         total_duration_ms = sum(s.duration_ms for s in pipeline_steps)
 
-        answer, pii_redacted = self._maybe_redact_pii(answer)
+        answer = redactor.text(answer)
+        recorded_query = redactor.text(query)
+        pii_redacted = redactor.redacted
         memory_result = None
         if conversation_id and self._memory is not None:
             memory_result = self._memory.record_exchange(
                 conversation_id=conversation_id,
                 screening_revision=self._request_screening_revision(),
-                user_query=query,
+                user_query=recorded_query,
                 answer=answer,
                 metadata={"chunks_used": [], "sources_count": 0, "query_type": "direct"},
             )
         trace = self._telemetry.record(
-            prompt=query,
+            prompt=recorded_query,
             answer=answer,
             metrics={
                 "chunks": 0,
@@ -3105,8 +3597,9 @@ Be helpful, accurate, and concise."""
             "steps": steps_out,
         }
 
+        result = redactor.result(result)
         cache_manager = get_cache_manager()
-        cacheable = {**result, "steps": [s for s in steps_out if s["name"] != "cache"]}
+        cacheable = {**result, "steps": [s for s in result["steps"] if s["name"] != "cache"]}
         cache_manager.queries.set(query, cacheable, cache_hash)
         return result
 
@@ -3118,15 +3611,20 @@ Be helpful, accurate, and concise."""
         pipeline_steps: list[PipelineStep],
         conversation_id: str | None = None,
         runtime_profile: dict[str, Any] | None = None,
+        *,
+        redactor: _RequestRedactor,
     ) -> dict:
         """Build response asking user for clarification."""
         total_duration_ms = sum(s.duration_ms for s in pipeline_steps)
 
-        clarification = clarification_question or "Could you provide more context for your question?"
+        clarification = redactor.text(
+            clarification_question or "Could you provide more context for your question?"
+        )
         answer = f"I need a bit more information to answer your question effectively.\n\n**Clarification needed:** {clarification}"
+        recorded_query = redactor.text(query)
 
         trace = self._telemetry.record(
-            prompt=query,
+            prompt=recorded_query,
             answer=answer,
             metrics={
                 "chunks": 0,
@@ -3135,6 +3633,7 @@ Be helpful, accurate, and concise."""
                 "duration_ms": total_duration_ms,
                 "cache_hit": False,
                 "mode": "clarification_needed",
+                "pii_redacted": redactor.redacted,
                 "deployment_profile": (runtime_profile or {}).get("deployment_profile", ""),
                 "runtime_backends": (runtime_profile or {}).get("backends", {}),
                 "conversation_id": conversation_id or "",
@@ -3158,6 +3657,7 @@ Be helpful, accurate, and concise."""
                 "cache_hit": False,
                 "mode": "clarification_needed",
                 "clarification_question": clarification,
+                "pii_redacted": redactor.redacted,
                 "deployment_profile": (runtime_profile or {}).get("deployment_profile", ""),
                 "runtime_backends": (runtime_profile or {}).get("backends", {}),
                 "conversation_id": conversation_id or "",
@@ -3175,6 +3675,8 @@ Be helpful, accurate, and concise."""
         pipeline_steps: list[PipelineStep],
         conversation_id: str | None = None,
         runtime_profile: dict[str, Any] | None = None,
+        *,
+        redactor: _RequestRedactor,
     ) -> dict:
         """Build response when abstaining due to insufficient evidence.
 
@@ -3188,10 +3690,12 @@ Be helpful, accurate, and concise."""
         answer = self._abstention_rules.format_abstention_response(
             abstention_result, query, include_details=False
         )
-        answer, pii_redacted = self._maybe_redact_pii(answer)
+        answer = redactor.text(answer)
+        recorded_query = redactor.text(query)
+        pii_redacted = redactor.redacted
 
         trace = self._telemetry.record(
-            prompt=query,
+            prompt=recorded_query,
             answer=answer,
             metrics={
                 "chunks": len(chunks),
@@ -3217,7 +3721,7 @@ Be helpful, accurate, and concise."""
             {
                 "id": c.id,
                 "title": c.title,
-                "snippet_preview": c.snippet[:200] if len(c.snippet) > 200 else c.snippet,
+                "snippet_preview": redactor.clip(c.snippet, 200),
                 "score": c.score,
             }
             for c in chunks[:5]
