@@ -430,6 +430,7 @@ The older phrase filter still runs at ingest. It replaces a short list of known 
 **Limits:**
 
 - The detector is pattern based. It does not find names or street addresses.
+- The corpus is not redacted. Documents and the indexes built from them are stored as ingested, in `documents.db` and the index files. Redaction covers what the service returns and what it records about a query. Do not rely on it to clean stored data.
 - The configured model provider receives the raw question and retrieved text. Redaction covers what the service returns and stores, not what it sends to the model. With the default local-only profile the provider is on the same machine or network.
 - Values broken up by Unicode dashes or zero-width characters are not detected. Neither are email addresses with non-ASCII local parts.
 - Technical text reads oddly with redaction on. `127.0.0.1` and `0.0.0.0` are IPv4 addresses and are replaced. Any bare 9-digit number or `NNN-NN-NNNN` value is treated as an SSN, and a bare 10-digit number such as `1073741824` as a phone number. About 4 in 10 random rows of twelve 4-digit figures lose one card-shaped window.
