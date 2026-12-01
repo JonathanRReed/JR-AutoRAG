@@ -82,6 +82,32 @@ def render_chunk_block(chunks: Iterable[Any], boundary: str, max_chars: int) -> 
     )
 
 
+def plain_evidence_text(block: str, boundary: str) -> str:
+    """Turn a rendered evidence block into text a person can read.
+
+    The block is model input. When no model is configured the passages are
+    shown to the user directly, so the boundary lines go and each label line
+    becomes "[n] title". Passage text cannot contain the boundary (it is
+    escaped on the way in), so a line that starts with it is always a label.
+    """
+    label = re.compile(
+        rf"^<<<{re.escape(boundary)} SOURCE \[(\d+)\] \| title: (.*) \| chunk: .* \| trust: (?:verified|unverified)>>>$"
+    )
+    edges = {f"<<<{boundary} BEGIN>>>", f"<<<{boundary} END>>>"}
+    lines: list[str] = []
+    for line in block.split("\n"):
+        if line in edges:
+            continue
+        match = label.match(line)
+        if match:
+            if lines:
+                lines.append("")
+            lines.append(f"[{match.group(1)}] {match.group(2)}".rstrip())
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def evidence_rule(boundary: str) -> str:
     """One plain rule for the system prompt."""
     return (
@@ -98,6 +124,7 @@ __all__ = [
     "evidence_rule",
     "new_boundary",
     "order_by_trust",
+    "plain_evidence_text",
     "render_chunk_block",
     "render_evidence_block",
 ]

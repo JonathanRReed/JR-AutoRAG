@@ -14,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core import orchestrator as orchestrator_module
+from app.core.abstention import AbstentionReason, AbstentionResult
 from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
 from app.core.citation_verifier import CitationVerifier
@@ -534,3 +535,44 @@ async def test_raptor_summary_without_a_recorded_digest_is_not_used(tmp_path):
 
     orchestrator._artifact_source_digests = {"rules": content_sha256(ORDINARY_TEXT)}
     assert await orchestrator._retrieve_with_raptor(QUESTION, None, [])
+
+
+# --- 0.2.0 release review: what a person is shown ------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_answer_without_a_provider_shows_passages_not_prompt_scaffolding(tmp_path, monkeypatch):
+    orchestrator, _, _ = build_pipeline(
+        tmp_path, monkeypatch, [("rules", "Lending rules", ORDINARY_TEXT)],
+    )
+    orchestrator._provider = None
+
+    result = await ask(orchestrator)
+
+    answer = result["answer"]
+    assert answer.startswith("(No provider configured.) Context summary:\n[1] Lending rules\n")
+    assert "Book renewal is allowed twice per loan." in answer
+    for scaffolding in ("<<<", ">>>", "EVIDENCE-", "| chunk:", "trust:"):
+        assert scaffolding not in answer
+
+
+@pytest.mark.asyncio
+async def test_abstention_sources_keep_the_trust_of_their_document(tmp_path, monkeypatch):
+    orchestrator, _, store = build_pipeline(
+        tmp_path, monkeypatch,
+        [("rules", "Lending rules", ORDINARY_TEXT), ("desk", "Desk guide", CLEAN_TEXT)],
+        abstain_when_unverified=True,
+    )
+    verify(store, "desk")
+    monkeypatch.setattr(
+        orchestrator._abstention_rules, "check",
+        lambda **kwargs: AbstentionResult(
+            should_abstain=True, reason=AbstentionReason.LOW_COVERAGE, details={"coverage_ratio": 0.0},
+        ),
+    )
+
+    result = await ask(orchestrator)
+
+    assert result["metrics"]["mode"] == "abstained"
+    trust_by_document = {source["id"].split("-")[0]: source["trust_level"] for source in result["sources"]}
+    assert trust_by_document == {"desk": "verified", "rules": "unverified"}
