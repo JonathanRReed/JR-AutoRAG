@@ -399,3 +399,17 @@ def test_trust_endpoint_requires_admin_scope_when_auth_is_on(api, monkeypatch):
     )
     assert allowed.status_code == 200
     assert trust_of(store, doc.id) == "verified"
+
+
+def test_metadata_update_does_not_hide_another_workers_document(tmp_path):
+    """Two stores over one database stand in for two API workers."""
+    worker_a = DocumentStore(tmp_path / "documents.db")
+    worker_b = DocumentStore(tmp_path / "documents.db")
+    own = worker_a.add(title="Clinic hours", text=PLAIN_TEXT)
+
+    other = worker_b.add(title="Parking notes", text="Visitor parking is on level two.")
+    assert worker_a.update_metadata_fields(own.id, {"processing_status": "ready"})
+
+    assert worker_a.get(other.id) is not None
+    assert {doc.id for doc in worker_a.list()} == {own.id, other.id}
+    assert worker_a.get(own.id).metadata["processing_status"] == "ready"

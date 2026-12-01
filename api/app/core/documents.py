@@ -611,6 +611,11 @@ class DocumentStore:
         document no longer exists.
         """
         with self._lock:
+            # Pick up rows other workers wrote before this write marks the
+            # snapshot current. Without it, a document another worker added
+            # stays invisible here: the mutation marker moves past it and no
+            # later read reloads.
+            self._refresh_if_needed()
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 row = self._conn.execute(
