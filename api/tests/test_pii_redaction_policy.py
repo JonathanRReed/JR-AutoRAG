@@ -1356,6 +1356,9 @@ async def test_values_in_remembered_turns_are_registered_before_the_follow_up(tm
         user_query=f"My date of birth is {date}.",
         answer="Noted.",
         metadata={},
+        # As a real request records it. A turn written under another
+        # screening revision is cleared before the follow-up loads memory.
+        screening_revision=orchestrator._source_screener.screening_revision(),
     )
     assert date in orchestrator._memory.build_context_prompt("c1", "What date is on file?")
 
