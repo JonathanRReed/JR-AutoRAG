@@ -366,6 +366,8 @@ async def test_derived_graph_and_raptor_context_of_a_withheld_document_is_droppe
     orchestrator._source_screener = SourceScreener(store)
     orchestrator._graph_rag = graph
     orchestrator._graph_scope_document_ids = None
+    # Provenance recorded when the artifacts were built.
+    orchestrator._artifact_source_digests = {doc.id: content_sha256(doc.text) for doc in (ordinary, directed)}
     builder = HierarchyBuilder()
     orchestrator._document_trees = {
         doc.id: builder.build(doc.text, document_id=doc.id, title=doc.title) for doc in (ordinary, directed)

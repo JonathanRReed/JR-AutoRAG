@@ -49,11 +49,12 @@ def _create_acl_for_new_document(document_id: str, request: Request) -> None:
 
 
 def _remove_document(document_id: str, container: ServiceContainer) -> None:
-    """Delete a document, its ACL, its index entries, and any cached answers."""
+    """Delete a document, its ACL, its index entries, cached answers and stored turns."""
     container.document_store.delete(document_id)
     get_acl_store().delete(document_id)
     container.retrieval_engine.build()
     _invalidate_query_caches_after_document_mutation()
+    _forget_conversations(container)
 
 
 def _forget_conversations(container: ServiceContainer) -> None:
@@ -252,6 +253,7 @@ def delete_all_documents(
     get_acl_store().clear()
     container.retrieval_engine.build()
     _invalidate_query_caches_after_document_mutation()
+    _forget_conversations(container)
 
 
 @router.post("/upload", response_model=IngestResponse)

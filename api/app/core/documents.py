@@ -132,6 +132,19 @@ class DocumentStore:
             )
             """
         )
+        # A counter that every change to how sources are screened advances: a
+        # trust decision, a trust record dropped because the text changed, a
+        # deletion, a new untrusted_directive_policy and a new detector version.
+        # Requests read it at the start and skip writing answers to the query
+        # cache and conversation memory if it moved while they ran.
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS screening_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS document_scans (
@@ -290,6 +303,15 @@ class DocumentStore:
             """,
             (doc.id, doc.title, normalized, doc.text, metadata_json, updated_at),
         )
+        # A trust decision covers the text it was made for. When the text
+        # changes the record is deleted in the same transaction, so restoring
+        # the earlier text later does not restore the earlier decision.
+        dropped = self._conn.execute(
+            "DELETE FROM document_trust WHERE doc_id = ? AND content_sha256 != ?",
+            (doc.id, content_sha256(doc.text)),
+        ).rowcount
+        if dropped:
+            self._advance_screening_revision_in_transaction()
         self._conn.commit()
         self._touch_mutation()
 
@@ -389,6 +411,7 @@ class DocumentStore:
             self._conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
             self._conn.execute("DELETE FROM document_trust WHERE doc_id = ?", (doc_id,))
             self._conn.execute("DELETE FROM document_scans WHERE doc_id = ?", (doc_id,))
+            self._advance_screening_revision_in_transaction()
             self._conn.commit()
             self._touch_mutation()
             del self._docs[doc_id]
@@ -400,6 +423,7 @@ class DocumentStore:
             self._conn.execute("DELETE FROM documents")
             self._conn.execute("DELETE FROM document_trust")
             self._conn.execute("DELETE FROM document_scans")
+            self._advance_screening_revision_in_transaction()
             self._conn.commit()
             self._touch_mutation()
             self._docs = {}
@@ -467,11 +491,58 @@ class DocumentStore:
                     """,
                     (doc_id, trust_level, digest, updated_at),
                 )
+                self._advance_screening_revision_in_transaction()
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
                 raise
         return TrustRecord(doc_id, trust_level, digest, updated_at)
+
+    def _advance_screening_revision_in_transaction(self) -> None:
+        """Advance the screening revision inside the caller's open transaction."""
+        self._conn.execute(
+            """
+            INSERT INTO screening_state (key, value) VALUES ('revision', '1')
+            ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+            """
+        )
+
+    def get_screening_revision(self) -> int:
+        """The current screening revision, read from the database (not a cache)."""
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM screening_state WHERE key = 'revision'").fetchone()
+        return 0 if row is None else int(row["value"])
+
+    def note_screening_inputs(self, **inputs: str) -> int:
+        """Record the policy and detector version screening runs under.
+
+        Any value that differs from the one recorded advances the screening
+        revision, so answers produced under the earlier value are neither
+        served from the query cache nor written by requests still running.
+        Returns the revision after the update.
+        """
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                changed = False
+                for key, value in sorted(inputs.items()):
+                    row = self._conn.execute(
+                        "SELECT value FROM screening_state WHERE key = ?", (f"input:{key}",)
+                    ).fetchone()
+                    if row is not None and row["value"] == value:
+                        continue
+                    changed = True
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO screening_state (key, value) VALUES (?, ?)",
+                        (f"input:{key}", value),
+                    )
+                if changed:
+                    self._advance_screening_revision_in_transaction()
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return self.get_screening_revision()
 
     def get_directive_scan(self, doc_id: str) -> dict[str, Any] | None:
         """Return the stored detector row for a document, unvalidated."""

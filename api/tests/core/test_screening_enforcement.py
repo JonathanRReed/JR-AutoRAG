@@ -320,6 +320,8 @@ async def test_graph_community_uses_recorded_provenance_not_id_prefixes(tmp_path
     orchestrator._source_screener = SourceScreener(store)
     orchestrator._graph_rag = graph
     orchestrator._graph_scope_document_ids = None
+    # Provenance recorded when the graph was built.
+    orchestrator._artifact_source_digests = {"desk": content_sha256(ORDINARY_TEXT), "desk-notes": content_sha256(DIRECTED_TEXT)}
 
     report, token = begin_screening_report("withhold")
     try:
@@ -529,6 +531,8 @@ async def test_graph_community_is_dropped_when_a_relationship_source_is_withheld
     orchestrator._source_screener = SourceScreener(store)
     orchestrator._graph_rag = graph
     orchestrator._graph_scope_document_ids = None
+    # Provenance recorded when the graph was built.
+    orchestrator._artifact_source_digests = {"desk": content_sha256(ORDINARY_TEXT), "kiosk": content_sha256(DIRECTED_TEXT)}
 
     assert await orchestrator._retrieve_with_graph("reset identity", None) == []
 
@@ -554,6 +558,8 @@ async def test_graph_query_screens_only_matching_communities(tmp_path):
     orchestrator._source_screener = SourceScreener(store)
     orchestrator._graph_rag = graph
     orchestrator._graph_scope_document_ids = None
+    # Provenance recorded when the graph was built.
+    orchestrator._artifact_source_digests = {"desk": content_sha256(ORDINARY_TEXT)}
 
     report, token = begin_screening_report("withhold")
     try:

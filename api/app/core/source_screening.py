@@ -27,7 +27,8 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from threading import Lock
@@ -190,6 +191,9 @@ class SourceAssessment:
     detectors: list[str] = field(default_factory=list)
     matched_spans: list[str] = field(default_factory=list)
     reason: str = REASON_ASSISTANT_DIRECTED
+    # Digest of the stored text the decision was made on. A decision is reused
+    # within a request only while the stored text still has this digest.
+    content_sha256: str = ""
 
     @property
     def flagged(self) -> bool:
@@ -219,9 +223,13 @@ class ScreeningReport:
     chunks_withheld: int = 0
     # Chunks dropped because they carried no source document id at all.
     unidentified_chunks: int = 0
+    # The store's screening revision when the request started. None when it
+    # could not be read, which counts as moved.
+    screening_revision: int | None = None
 
     def record(self, assessment: SourceAssessment, dropped_chunks: int = 0) -> None:
-        self.assessments.setdefault(assessment.document_id, assessment)
+        """Keep the latest decision for each document."""
+        self.assessments[assessment.document_id] = assessment
         self.chunks_withheld += dropped_chunks
 
     @property
@@ -267,9 +275,24 @@ class ScreeningReport:
 _CURRENT_REPORT: ContextVar[ScreeningReport | None] = ContextVar("source_screening_report", default=None)
 
 
-def begin_screening_report(policy: str) -> tuple[ScreeningReport, Token]:
-    report = ScreeningReport(policy=policy)
+def begin_screening_report(policy: str, screening_revision: int | None = None) -> tuple[ScreeningReport, Token]:
+    report = ScreeningReport(policy=policy, screening_revision=screening_revision)
     return report, _CURRENT_REPORT.set(report)
+
+
+@contextmanager
+def outside_request_report() -> Iterator[None]:
+    """Screen without recording decisions in the current request's report.
+
+    Screening still applies. Used for build-time work such as graph builds,
+    which assess documents the request never retrieved: those must not be
+    listed as withheld or flagged sources of the request.
+    """
+    token = _CURRENT_REPORT.set(None)
+    try:
+        yield
+    finally:
+        _CURRENT_REPORT.reset(token)
 
 
 def end_screening_report(token: Token) -> None:
@@ -323,6 +346,37 @@ class SourceScreener:
     def policy(self) -> str:
         value = (self._policy_getter() or POLICY_WITHHOLD).strip().lower()
         return POLICY_FLAG if value == POLICY_FLAG else POLICY_WITHHOLD
+
+    def screening_revision(self) -> int | None:
+        """The store's durable screening revision. None if it cannot be read.
+
+        A store without a revision (test doubles, older stores) reads as a
+        constant, so nothing ever counts as moved for it.
+        """
+        getter = getattr(self._store, "get_screening_revision", None)
+        if getter is None:
+            return 0
+        try:
+            return int(getter())
+        except Exception:
+            logger.warning("Could not read the screening revision", exc_info=True)
+            return None
+
+    def revision_moved(self, start: int | None) -> bool:
+        """True when screening changed since ``start`` or either value is unknown."""
+        current = self.screening_revision()
+        return start is None or current is None or current != start
+
+    def note_screening_inputs(self) -> int | None:
+        """Advance the revision if the policy or detector version changed since last recorded."""
+        noter = getattr(self._store, "note_screening_inputs", None)
+        if noter is None:
+            return self.screening_revision()
+        try:
+            return int(noter(policy=self.policy(), detector_version=DETECTOR_VERSION))
+        except Exception:
+            logger.warning("Could not record the screening inputs", exc_info=True)
+            return None
 
     def stored_document(self, doc_id: str) -> Document | None:
         """The stored document with exactly this id, or None. Never raises."""
@@ -395,10 +449,13 @@ class SourceScreener:
         document yields a withheld ``unresolved_source`` assessment.
         """
         report = current_screening_report()
-        if report is not None and doc_id in report.assessments:
-            return report.assessments[doc_id]
         try:
             document = self._resolve(doc_id)
+            digest = content_sha256(document.text)
+            if report is not None:
+                earlier = report.assessments.get(doc_id)
+                if earlier is not None and not earlier.unresolved and earlier.content_sha256 == digest:
+                    return earlier
             trust = effective_trust(document, self._trust_record(doc_id))
             scan = self._scan(document)
             guard_categories = _model_directed_categories(document)
@@ -422,6 +479,7 @@ class SourceScreener:
                 withheld=directed and trust == TRUST_UNVERIFIED and policy == POLICY_WITHHOLD,
                 detectors=detectors,
                 matched_spans=list(scan.spans) if scan.detected else [],
+                content_sha256=digest,
             )
         if report is not None:
             report.record(assessment)
@@ -518,5 +576,6 @@ __all__ = [
     "result_source_document_id",
     "store_directive_scan",
     "strip_server_owned_metadata",
+    "outside_request_report",
     "withheld_notice",
 ]

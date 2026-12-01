@@ -43,7 +43,7 @@ from .archive_safety import validate_docx_archive
 from .audit import AuditAction, AuditEntry, get_audit_log
 from .chunking import Chunk
 from .contextual_enrichment import ContextualEnricher, EnrichmentConfig
-from .directive_detector import detect_assistant_directives
+from .directive_detector import combine_scans, detect_assistant_directives
 from .documents import DocumentStore
 from .document_parser import DocumentParserRouter, parser_result_from_text, parser_result_to_metadata
 from .langextract_enricher import LangExtractEnricher
@@ -171,6 +171,11 @@ class IngestPipeline:
         contextualized = self._enrich_chunks(chunks, augmented_text, title, meta)
         combined = "\n\n".join(contextualized)
 
+        # Enrichment can add text the first scan never saw (a "Document:"
+        # heading taken from the filename, LangExtract sections), so the text
+        # as stored is scanned too. The stored result is the union: phrase
+        # filtering can remove what the first scan found.
+        directive_scan = combine_scans(directive_scan, detect_assistant_directives(combined, title=title))
         doc = self._store.add(title=title, text=combined, metadata=meta, on_duplicate=on_duplicate)
         store_directive_scan(self._store, doc.id, directive_scan, combined)
 

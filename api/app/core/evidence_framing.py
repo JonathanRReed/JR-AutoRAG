@@ -65,6 +65,23 @@ def render_evidence_block(passages: list[dict[str, Any]], boundary: str) -> str:
     return "\n".join(lines)
 
 
+def render_chunk_block(chunks: Iterable[Any], boundary: str, max_chars: int) -> str:
+    """Render evidence chunks, numbered from 1 in the given order, as one block."""
+    return render_evidence_block(
+        [
+            {
+                "number": number,
+                "chunk_id": getattr(chunk, "id", None) or getattr(chunk, "chunk_id", ""),
+                "title": getattr(chunk, "title", ""),
+                "trust_level": getattr(chunk, "trust_level", "unverified"),
+                "body": str(getattr(chunk, "snippet", chunk))[:max_chars],
+            }
+            for number, chunk in enumerate(chunks, 1)
+        ],
+        boundary,
+    )
+
+
 def evidence_rule(boundary: str) -> str:
     """One plain rule for the system prompt."""
     return (
@@ -81,5 +98,6 @@ __all__ = [
     "evidence_rule",
     "new_boundary",
     "order_by_trust",
+    "render_chunk_block",
     "render_evidence_block",
 ]

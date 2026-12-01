@@ -18,7 +18,7 @@ from app.core.flare import FLAREConfig, FLAREGenerator, FLAREStep
 from app.core.gatherer import EvidenceChunk
 from app.core.graph_rag import Community, Entity, EntityType, GraphRAG, Relationship
 from app.core.orchestrator import Orchestrator
-from app.core.documents import Document, DocumentStore
+from app.core.documents import Document, DocumentStore, content_sha256
 from app.core.source_screening import SourceScreener
 from app.core.hallucination_firewall import FirewallResult, HallucinationFirewall
 
@@ -266,6 +266,11 @@ class TestGraphRAGIntegration:
         orchestrator._source_screener = SourceScreener(_plain_store(tmp_path))
         orchestrator._graph_rag = graph
         orchestrator._graph_scope_document_ids = ("allowed",)
+        # Provenance recorded when the graph was built.
+        orchestrator._artifact_source_digests = {
+            "allowed": content_sha256("allowed public content"),
+            "secret": content_sha256("secret confidential content"),
+        }
 
         chunks = await orchestrator._retrieve_with_graph("allowed secret project", ["allowed"])
 

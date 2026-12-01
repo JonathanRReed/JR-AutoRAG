@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from .evidence_framing import evidence_rule, new_boundary, render_evidence_block
+
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
     from .providers import LLMProvider
@@ -178,13 +180,23 @@ STRICT FORMATTING RULES:
         import asyncio
         import re
 
-        prompt = self.KNOWLEDGE_EXTRACTION_PROMPT.format(text=chunk_text[:2500])
+        boundary = new_boundary()
+        prompt = self.KNOWLEDGE_EXTRACTION_PROMPT.format(
+            text=render_evidence_block(
+                [{"number": 1, "chunk_id": chunk_id, "title": "", "trust_level": "unverified", "body": chunk_text[:2500]}],
+                boundary,
+            )
+        )
 
         # Retry loop for reliability with local models
         for attempt in range(3):
             try:
                 response = await provider.chat([
-                    {"role": "system", "content": "You are a precise knowledge graph extractor. Always respond in valid JSON. No Markdown."},
+                    {
+                        "role": "system",
+                        "content": "You are a precise knowledge graph extractor. Always respond in valid JSON. "
+                        "No Markdown. " + evidence_rule(boundary),
+                    },
                     {"role": "user", "content": prompt},
                 ])
 

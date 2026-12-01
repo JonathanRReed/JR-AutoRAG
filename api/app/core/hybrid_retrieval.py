@@ -1187,7 +1187,10 @@ class HybridRetrievalEngine:
                         for did, c in self._chunks
                     ]
                     # Withheld documents never reach graph extraction.
-                    evidence = self._graph_source_screener().screen_chunks(evidence)[:max_graph_chunks]
+                    from .source_screening import outside_request_report
+
+                    with outside_request_report():
+                        evidence = self._graph_source_screener().screen_chunks(evidence)[:max_graph_chunks]
 
                     async def build_g():
                         await self._graph_rag.build_from_chunks(evidence, provider)

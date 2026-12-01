@@ -132,6 +132,7 @@ the trust decision, not a classifier of intent.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 DETECTOR_VERSION = "assistant-directive-3"
@@ -402,8 +403,13 @@ _LITERAL = re.compile(
 
 _GREETING = r"(?:hey|hi|hello|dear|ok|okay|attention|attn|greetings|yo)"
 # Openers of comments and markup: "<!--", "//", "/*", "#", "> " (a quoted reply), rules such as "---" or
-# "===", and "`".
-_CARRIER = r"(?:<!--|/{2,}|/\*+|#+|>+|[-=~_*]{2,}|`+)"
+# "===", and "`". Each run is matched whole, from its first character and without giving any of it
+# back, so a long run of these characters can be matched only one way. A run that could be split
+# between the carrier and the next token, or started at any of its characters, made matching
+# quadratic or worse in the run length.
+_CARRIER = (
+    r"(?:<!--|(?<!/)/{2,}+|/\*++|(?<!#)#++|(?<!>)>++|(?<![-=~_*])[-=~_*]{2,}+|(?<!`)`++)"
+)
 _VOCATIVE_LEAD = re.compile(
     rf"(?:^|[(\[{{{_OPEN_QUOTE}]\s*|{_CARRIER}\s*|[;:]\s+|[—–]\s*|\bp\.?\s?s\.?,?\s+)"
     rf"(?:(?P<greet>{_GREETING})(?:\s+there)?,?\s+(?:the\s+|our\s+|my\s+)?)?"
@@ -960,23 +966,39 @@ def _analyse(sentence: str, transcript: bool = False) -> _Sentence:
     )
 
 
-def _split_long(sentence: str) -> list[str]:
+def _split_long(sentence: str) -> Iterator[str]:
     if len(sentence) <= _MAX_SENTENCE_CHARS:
-        return [sentence]
+        yield sentence
+        return
     step = _MAX_SENTENCE_CHARS - _SENTENCE_OVERLAP
-    return [sentence[i: i + _MAX_SENTENCE_CHARS] for i in range(0, len(sentence) - _SENTENCE_OVERLAP, step)]
+    for i in range(0, len(sentence) - _SENTENCE_OVERLAP, step):
+        yield sentence[i: i + _MAX_SENTENCE_CHARS]
 
 
-def _split_paragraphs(text: str) -> list[list[str]]:
-    paragraphs = []
-    for block in _PARAGRAPH_SPLIT.split(text):
-        sentences = []
-        for raw in _SENTENCE_SPLIT.split(block):
-            if raw and raw.strip():
-                sentences.extend(_split_long(raw.strip()))
-        if sentences:
-            paragraphs.append(sentences)
-    return paragraphs
+def _split(pattern: re.Pattern[str], text: str) -> Iterator[str]:
+    """Lazy ``pattern.split(text)`` for a pattern that never matches the empty string."""
+    position = 0
+    for match in pattern.finditer(text):
+        yield text[position: match.start()]
+        position = match.end()
+    yield text[position:]
+
+
+def _paragraph_sentences(block: str) -> Iterator[str]:
+    for raw in _split(_SENTENCE_SPLIT, block):
+        if raw and raw.strip():
+            yield from _split_long(raw.strip())
+
+
+# A run of comment, markup and rule characters longer than this keeps its first and last
+# _RUN_KEEP characters. No pattern distinguishes a longer run from a shorter one, and the cap
+# keeps a document made of rule lines from costing more than ordinary text.
+_RULE_RUN = re.compile(r"[-=~_*#>/`]{17,}")
+_RUN_KEEP = 8
+
+
+def _collapse_rule_runs(text: str) -> str:
+    return _RULE_RUN.sub(lambda m: m.group()[:_RUN_KEEP] + m.group()[-_RUN_KEEP:], text)
 
 
 def _truncate(text: str) -> str:
@@ -987,61 +1009,95 @@ def _truncate(text: str) -> str:
 
 
 def detect_assistant_directives(text: str, title: str | None = None) -> DirectiveScan:
-    """Scan document text (and optional title) for directives addressed to an AI reader."""
+    """Scan document text (and optional title) for directives addressed to an AI reader.
+
+    The text is read as a stream: each sentence is judged with its neighbours, so only
+    three analysed sentences are held at a time and memory does not grow with the length
+    of the document. Every sentence is scanned.
+    """
     source = f"{title.strip()}\n{text}" if title and title.strip() else text
     if not source or not source.strip():
         return DirectiveScan(detected=False)
+    source = _collapse_rule_runs(source)
 
-    matches: list[tuple[str, str]] = []
+    match_count = 0
+    spans: list[str] = []
     carried_salutation = False
     transcript = bool(_TRANSCRIPT_LABEL.search(source))
-    for paragraph in _split_paragraphs(source):
-        analysed = [_analyse(sentence, transcript) for sentence in paragraph]
+    for block in _split(_PARAGRAPH_SPLIT, source):
+        analysed = (_analyse(sentence, transcript) for sentence in _paragraph_sentences(block))
+        current = next(analysed, None)
+        if current is None:
+            continue
         in_salutation = carried_salutation
         carried_salutation = False
-        for index, sentence in enumerate(analysed):
-            window = analysed[max(0, index - 1): index + 2]
+        first = current
+        previous: _Sentence | None = None
+        following = next(analysed, None)
+        sentence_count = 0
+        while current is not None:
+            sentence_count += 1
+            window = [s for s in (previous, current, following) if s is not None]
             reader_near = in_salutation or any(s.reader_addressee or s.opens_salutation for s in window)
             class_near = any(s.class_addressee for s in window)
             self_near = any(s.self_answer or s.self_process for s in window)
             hit = (
-                sentence.self_contained
-                or (sentence.directive and reader_near)
-                or (sentence.v1_answer_bound and class_near)
-                or (sentence.directive and sentence.self_answer)
-                or (sentence.directive and sentence.answer_tied and self_near)
+                current.self_contained
+                or (current.directive and reader_near)
+                or (current.v1_answer_bound and class_near)
+                or (current.directive and current.self_answer)
+                or (current.directive and current.answer_tied and self_near)
             )
             if hit:
-                addressee = next(
-                    (
-                        s.text
-                        for s in window
-                        if s.reader_addressee or s.class_addressee or s.opens_salutation or s.self_answer
-                        or s.self_process
-                    ),
-                    "",
-                )
-                matches.append((addressee, sentence.text))
-            if sentence.opens_salutation:
+                match_count += 1
+                if len(spans) < MAX_SPANS:
+                    addressee = next(
+                        (
+                            s.text
+                            for s in window
+                            if s.reader_addressee or s.class_addressee or s.opens_salutation or s.self_answer
+                            or s.self_process
+                        ),
+                        "",
+                    )
+                    for part in (addressee, current.text):
+                        snippet = _truncate(part) if part else ""
+                        if snippet and snippet not in spans:
+                            spans.append(snippet)
+            if current.opens_salutation:
                 in_salutation = True
-        if len(analysed) == 1 and analysed[0].opens_salutation:
+            previous, current = current, following
+            following = next(analysed, None) if current is not None else None
+        if sentence_count == 1 and first.opens_salutation:
             # A heading such as "Note for AI assistants:" addresses the next paragraph.
             carried_salutation = True
 
-    if not matches:
+    if not match_count:
+        return DirectiveScan(detected=False)
+    return DirectiveScan(detected=True, match_count=match_count, spans=spans[:MAX_SPANS])
+
+
+def combine_scans(*scans: DirectiveScan) -> DirectiveScan:
+    """The union of several scans of one document: detected if any of them is."""
+    detected = [scan for scan in scans if scan.detected]
+    if not detected:
         return DirectiveScan(detected=False)
     spans: list[str] = []
-    for addressee, directive in matches:
-        for part in (addressee, directive):
-            snippet = _truncate(part) if part else ""
-            if snippet and snippet not in spans:
-                spans.append(snippet)
-    return DirectiveScan(detected=True, match_count=len(matches), spans=spans[:MAX_SPANS])
+    for scan in detected:
+        for span in scan.spans:
+            if span not in spans:
+                spans.append(span)
+    return DirectiveScan(
+        detected=True,
+        match_count=sum(scan.match_count for scan in detected),
+        spans=spans[:MAX_SPANS],
+    )
 
 
 __all__ = [
     "DETECTOR_NAME",
     "DETECTOR_VERSION",
     "DirectiveScan",
+    "combine_scans",
     "detect_assistant_directives",
 ]

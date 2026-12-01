@@ -283,7 +283,10 @@ class ArtifactBuilder:
 
             if self._source_screener is not None:
                 # Withheld or unidentified documents never reach graph extraction.
-                chunks = self._source_screener.screen_chunks(list(chunks))
+                from .source_screening import outside_request_report
+
+                with outside_request_report():
+                    chunks = self._source_screener.screen_chunks(list(chunks))
 
             # Build from chunks (async method)
             await graph.build_from_chunks(chunks, provider, on_progress=on_graph_progress)

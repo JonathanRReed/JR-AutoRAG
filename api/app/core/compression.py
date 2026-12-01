@@ -46,6 +46,7 @@ class CitedPassage:
     chunk_id: str
     chunk_title: str
     relevance_score: float
+    verified: bool = False
 
 
 class ContextCompressor:
@@ -164,11 +165,15 @@ class ContextCompressor:
                     chunk_id=chunk.id,
                     chunk_title=chunk.title,
                     relevance_score=score,
+                    verified=getattr(chunk, "trust_level", "unverified") == "verified",
                 ))
 
-        # Stable ties preserve the aggregated evidence order. Raw scores from
-        # different retrieval calls must not override sentence relevance.
-        scored_passages.sort(key=lambda p: p.relevance_score, reverse=True)
+        # The token budget is filled from verified sources first, then
+        # unverified ones, so an unverified passage cannot displace a verified
+        # one. Within each group sentences go by relevance; stable ties
+        # preserve the aggregated evidence order. Raw scores from different
+        # retrieval calls must not override sentence relevance.
+        scored_passages.sort(key=lambda p: (not p.verified, -p.relevance_score))
 
         # Build compressed context respecting token limit
         max_chars = max_tokens * self.CHARS_PER_TOKEN

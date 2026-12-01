@@ -8,6 +8,7 @@ from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, get_acl_store, resolve_acl_defaults
 from ..core.documents import content_sha256
 from ..core.onboarding import create_onboarding_flow, get_example_queries, get_sample_documents
+from .documents import _forget_conversations
 from ..services import ServiceContainer, get_container
 
 router = APIRouter(prefix="/onboarding", tags=["onboarding"])
@@ -147,4 +148,5 @@ def clear_demo_corpus(
         deleted += 1
     if deleted:
         container.retrieval_engine.build()
+        _forget_conversations(container)
     return {"deleted": deleted, "document_count": len(container.document_store.list())}

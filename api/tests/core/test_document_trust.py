@@ -138,7 +138,8 @@ def test_upsert_with_new_text_reads_unverified(pipeline):
     doc.text = doc.text + " Walk-ins are welcome on Sundays."
     store.upsert(doc)
 
-    assert store.get_trust(doc.id).trust_level == "verified"  # the decision is kept, for the old text
+    # The decision covered the old text, so it is deleted with that text.
+    assert store.get_trust(doc.id) is None
     assert trust_of(store, doc.id) == "unverified"
 
 

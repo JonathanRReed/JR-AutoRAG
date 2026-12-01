@@ -34,6 +34,8 @@ from .cache import RetrievalMode, get_cache_manager
 # vNext Expansion: G1-G4 Guarantees
 from .citation_verifier import CitationVerifier
 from .compression import ContextCompressor
+from .directive_detector import DETECTOR_VERSION
+from .documents import content_sha256
 from .conflict_detector import ConflictDetector
 from .decision_logger import get_decision_logger
 from .evidence_contract import EvidenceContract
@@ -76,6 +78,7 @@ from .source_screening import (
     chunk_source_document_ids,
     current_screening_report,
     end_screening_report,
+    outside_request_report,
     result_source_document_id,
 )
 
@@ -224,6 +227,9 @@ class Orchestrator:
         self._config = config
         if previous_policy is not None and previous_policy != self._untrusted_directive_policy():
             self._forget_after_screening_change()
+        # Advances the durable screening revision when the policy or the
+        # detector version differs from the one recorded, including across restarts.
+        self._source_screener.note_screening_inputs()
         self._planner.rebuild(config)
         if config.provider:
             if self._policy_registry is not None:
@@ -294,13 +300,22 @@ class Orchestrator:
         if memory is not None and hasattr(memory, "clear_all"):
             memory.clear_all()
 
+    def _screening_changed_during_request(self) -> bool:
+        """True when the screening revision moved since this request started."""
+        report = current_screening_report()
+        start = report.screening_revision if report is not None else None
+        return self._source_screener.revision_moved(start)
+
     def _artifact_is_current(self, doc_id: str) -> bool:
-        """False when a derived artifact was built from text that has since changed."""
+        """True only when a derived artifact provably came from the text now stored.
+
+        Missing provenance means drop: with no digest recorded for the source
+        document at build time, the artifact is not used.
+        """
         recorded = (getattr(self, "_artifact_source_digests", None) or {}).get(doc_id)
-        hasher = getattr(self._retrieval, "compute_content_hash", None) if hasattr(self, "_retrieval") else None
-        if recorded is None or hasher is None:
-            # No digest was recorded for this artifact; screening still applies.
-            return True
+        if not recorded:
+            return False
+        hasher = getattr(getattr(self, "_retrieval", None), "compute_content_hash", None) or content_sha256
         document = self._source_screener.stored_document(doc_id)
         return document is not None and hasher(document.text) == recorded
 
@@ -476,12 +491,15 @@ class Orchestrator:
             graph_builder = GraphRAG()
             evidence_chunks: list[EvidenceChunk] = []
             scoped_document_ids = set(target_scope) if target_scope is not None else None
-            scoped_records = [
-                (doc_id, chunk)
-                for doc_id, chunk in self._chunk_records
-                if (scoped_document_ids is None or doc_id in scoped_document_ids)
-                and not self._source_screener.is_withheld(doc_id)
-            ]
+            # Build-time screening: documents assessed for the build are not
+            # sources of the request that triggered it.
+            with outside_request_report():
+                scoped_records = [
+                    (doc_id, chunk)
+                    for doc_id, chunk in self._chunk_records
+                    if (scoped_document_ids is None or doc_id in scoped_document_ids)
+                    and not self._source_screener.is_withheld(doc_id)
+                ]
             # Tighten limit to 100 for faster builds as requested by user
             max_chunks = min(len(scoped_records), 100)
             for doc_id, chunk in scoped_records[:max_chunks]:
@@ -820,9 +838,16 @@ class Orchestrator:
     ) -> str:
         config = self._config
         provider = config.provider if config else None
+        report = current_screening_report()
         payload = {
             "document_ids": document_ids or [],
             "cache_scope": cache_scope or "",
+            # Answers depend on what screening allowed: an entry written under
+            # an earlier trust decision, policy or detector is not served.
+            "screening": {
+                "revision": report.screening_revision if report is not None else None,
+                "detector_version": DETECTOR_VERSION,
+            },
             "retrieval": config.retrieval.model_dump() if config else {},
             "provider": {
                 "name": provider.name if provider else "",
@@ -894,7 +919,9 @@ class Orchestrator:
         Screening filters every chunk whether or not a report is active. The
         report collects what was withheld and flagged for the response.
         """
-        report, token = begin_screening_report(self._source_screener.policy())
+        report, token = begin_screening_report(
+            self._source_screener.policy(), self._source_screener.screening_revision()
+        )
         try:
             result = await self._answer(
                 query,
@@ -1907,7 +1934,8 @@ class Orchestrator:
         if getattr(self._config.retrieval, "multi_resolution", False):
             extra_context = self._multi_resolution_expand(chunks, document_ids)
             if extra_context:
-                chunks = aggregate_evidence(chunks + extra_context)
+                # Aggregation sorts by retrieval rank; put verified sources first again.
+                chunks = order_by_trust(aggregate_evidence(chunks + extra_context))
 
         if document_ids:
             retrieval_details["document_filter"] = document_ids
@@ -2695,7 +2723,7 @@ Some retrieved sources disagree.
             no_generator_reason=no_generator_reason,
         )
         memory_result = None
-        if conversation_id and self._memory is not None:
+        if conversation_id and self._memory is not None and not self._screening_changed_during_request():
             memory_result = self._memory.record_exchange(
                 conversation_id=conversation_id,
                 user_query=query,
@@ -2706,6 +2734,11 @@ Some retrieved sources disagree.
                     "query_type": str(query_type),
                 },
             )
+            if self._screening_changed_during_request():
+                # Screening changed between the check and the write: the change
+                # cleared memory first, so clear what this request just added.
+                self._forget_after_screening_change()
+                memory_result = None
 
         trace = self._telemetry.record(
             prompt=query,
@@ -2828,6 +2861,11 @@ Some retrieved sources disagree.
         # the newer version observed at the end of generation.
         if corpus_version != cache_corpus_version or retrieval_mode_flags != cache_retrieval_mode:
             result["metrics"]["cache_write_skipped"] = "corpus_changed"
+            return result
+        # Trust, policy and detector changes do not change the corpus version.
+        # An answer produced under the earlier screening is not stored.
+        if self._screening_changed_during_request():
+            result["metrics"]["cache_write_skipped"] = "screening_changed"
             return result
 
         # G3: Use versioned cache keys (in-memory)
