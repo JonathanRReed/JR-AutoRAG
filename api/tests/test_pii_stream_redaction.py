@@ -622,3 +622,37 @@ def test_stream_still_cuts_only_after_whitespace_with_tracked_breaks():
         redactor.flush()
         assert "".join(out) == redact_text(text)[0]
         assert all(piece == "" or piece[-1].isspace() or index == len(out) - 1 for index, piece in enumerate(out))
+
+
+def test_uuid_overlap_lookup_matches_a_linear_scan():
+    from app.core.pii_detector import _overlaps_a_span
+
+    spans = [(10, 46), (60, 96), (200, 236)]
+    for start in range(0, 250):
+        for length in (1, 5, 12, 40):
+            end = start + length
+            expected = any(start < u_end and u_start < end for u_start, u_end in spans)
+            assert _overlaps_a_span(spans, start, end) is expected, (start, end)
+    assert _overlaps_a_span([], 3, 9) is False
+
+
+def test_many_uuids_next_to_numbers_scan_in_near_linear_time():
+    """A log of UUIDs each followed by a phone number must not cost their product."""
+    import time
+    import uuid
+
+    from app.core.pii_detector import redact_text
+
+    def seconds_for(lines: int) -> float:
+        text = "\n".join(f"{uuid.UUID(int=index)} 214-555-0142" for index in range(lines))
+        started = time.perf_counter()
+        redacted, changed = redact_text(text)
+        elapsed = time.perf_counter() - started
+        assert changed and "214-555-0142" not in redacted
+        assert str(uuid.UUID(int=lines - 1)) in redacted
+        return elapsed
+
+    seconds_for(200)  # warm up
+    small, large = seconds_for(1_000), seconds_for(8_000)
+    # Eight times the input. A scan of every UUID per match would cost about 64 times as much.
+    assert large < max(small, 0.01) * 24, (small, large)

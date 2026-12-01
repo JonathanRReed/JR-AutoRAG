@@ -193,6 +193,18 @@ def _has_birth_context(text: str, start: int, end: int) -> bool:
 # Chunk ids and trace ids contain UUIDs. A run of digits inside one can look
 # like a phone number or an SSN, and redacting it breaks citations, so no
 # number value is reported inside a UUID.
+def _overlaps_a_span(spans: list[tuple[int, int]], start: int, end: int) -> bool:
+    """True when ``[start, end)`` overlaps one of ``spans``.
+
+    ``spans`` are in text order and do not overlap each other, as finditer
+    returns them, so only the last span that starts before ``end`` can
+    overlap. Looking it up by binary search keeps a document with thousands
+    of UUIDs and thousands of numbers from costing their product.
+    """
+    index = bisect_right(spans, (end - 1, float("inf"))) - 1
+    return index >= 0 and spans[index][1] > start
+
+
 _UUID = re.compile(
     r'(?<![0-9A-Fa-f])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![0-9A-Fa-f])'
 )
@@ -308,9 +320,7 @@ class PIIDetector:
                     continue
                 if pii_type is PIIType.PHONE and not _phone_context_ok(text, start, value):
                     continue
-                if pii_type is not PIIType.EMAIL and any(
-                    start < u_end and u_start < end for u_start, u_end in uuid_spans
-                ):
+                if pii_type is not PIIType.EMAIL and _overlaps_a_span(uuid_spans, start, end):
                     continue
                 confidence = self._validate_match(pii_type, value)
 
@@ -691,7 +701,7 @@ def _literal_context_ok(
     """
     if not _numeric_context_ok(text, start, end):
         return False
-    if any(start < u_end and u_start < end for u_start, u_end in uuid_spans):
+    if _overlaps_a_span(uuid_spans, start, end):
         return False
     if pii_type is PIIType.PHONE and not _phone_context_ok(text, start, text[start:end]):
         return False
