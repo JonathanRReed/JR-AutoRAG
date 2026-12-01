@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import time
 import uuid
 import weakref
 from pathlib import Path
@@ -25,12 +26,25 @@ logger = logging.getLogger(__name__)
 
 # Files that cannot be rebuilt from documents. Older releases wrote these to
 # ./data even when JR_DATA_DIR was set, so they are copied across once.
+# The key goes before the vault it opens, so the data directory never holds a
+# vault without its key.
 LEGACY_PRESERVED_FILES = (
-    "secrets.vault",
     ".vault_key",
+    "secrets.vault",
     "document_acls.json",
     "config_snapshots.json",
 )
+
+# Files the service must not start without once they exist in the legacy
+# location. Starting with no ACL file makes every document public by default,
+# and starting with a vault but not its key makes the stored provider keys
+# unreadable and the next save overwrite them. A failed copy of one of these
+# stops startup.
+LEGACY_REQUIRED_FILES = frozenset({".vault_key", "secrets.vault", "document_acls.json"})
+
+
+class LegacyMigrationError(RuntimeError):
+    """A file the service needs could not be copied into the data directory."""
 
 # Audit history is a record, so it follows the data directory too.
 LEGACY_AUDIT_SUBDIR = "audit"
@@ -129,6 +143,10 @@ def _copy_atomic(source: Path, target: Path) -> bool:
     may already be appending to an audit file or saving new ACLs, so the
     temporary file is published with a hard link, which fails if the target
     exists, instead of a rename, which would overwrite it.
+
+    On a filesystem without hard links both rules are kept with a lock file:
+    one worker at a time checks that the target is absent and renames its
+    complete temporary file into place.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
@@ -139,19 +157,49 @@ def _copy_atomic(source: Path, target: Path) -> bool:
         except FileExistsError:
             return False
         except OSError:
-            # No hard links on this filesystem. Create the target exclusively
-            # and fill it. A reader could see it before it is complete, which
-            # is the lesser problem next to overwriting a file in use.
-            try:
-                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
-                return False
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(temporary.read_bytes())
-            shutil.copystat(temporary, target)
+            return _publish_under_lock(temporary, target)
         return True
     finally:
         temporary.unlink(missing_ok=True)
+
+
+# How long a worker waits for another worker's migration of the same file.
+_MIGRATION_LOCK_WAIT_SECONDS = 10.0
+
+
+def _publish_under_lock(temporary: Path, target: Path) -> bool:
+    """Rename ``temporary`` to ``target`` unless ``target`` exists, one worker at a time.
+
+    ``os.replace`` is atomic but overwrites, and checking first leaves a gap in
+    which another worker can publish the file and start writing to it. The
+    lock file is created exclusively, so only its holder checks and renames.
+    A worker that cannot get the lock waits for the holder to finish. If the
+    lock is still held after the wait (a worker died holding it), this raises
+    and the caller decides whether that stops startup.
+    """
+    lock = target.with_name(f".{target.name}.migrating")
+    deadline = time.monotonic() + _MIGRATION_LOCK_WAIT_SECONDS
+    while True:
+        try:
+            fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            if target.exists():
+                return False
+            if time.monotonic() >= deadline:
+                raise OSError(
+                    f"another process holds {lock.name} and {target.name} has not appeared. "
+                    f"If no other JR AutoRAG process is starting, delete {lock}."
+                ) from None
+            time.sleep(0.05)
+            continue
+        try:
+            os.close(fd)
+            if target.exists():
+                return False
+            os.replace(temporary, target)
+            return True
+        finally:
+            lock.unlink(missing_ok=True)
 
 
 def migrate_legacy_file(name: str) -> Path:
@@ -159,6 +207,11 @@ def migrate_legacy_file(name: str) -> Path:
 
     The file is copied when it is missing in the data directory and the legacy
     ``./data`` has it. The legacy file is left in place.
+
+    A failed copy of a file in ``LEGACY_REQUIRED_FILES`` raises
+    ``LegacyMigrationError``: carrying on without the ACL file or the vault
+    key would open private documents or lose the stored provider keys. Other
+    files log a warning and are skipped.
     """
     target_dir = get_data_dir()
     target = target_dir / name
@@ -173,6 +226,12 @@ def migrate_legacy_file(name: str) -> Path:
     try:
         created = _copy_atomic(source, target)
     except OSError as exc:
+        if name in LEGACY_REQUIRED_FILES:
+            raise LegacyMigrationError(
+                f"Could not copy {name} from {legacy_dir} to JR_DATA_DIR {target_dir}: {exc}. "
+                f"JR AutoRAG will not start without it, because the copy in {legacy_dir} holds "
+                "access rules or stored keys. Fix the cause, or copy the file there yourself, and start again."
+            ) from exc
         logger.warning("Could not copy %s from %s to %s: %s", name, legacy_dir, target_dir, exc)
         return target
     if created:
@@ -240,6 +299,8 @@ def is_stale(instance: Any) -> bool:
 
 __all__ = [
     "LEGACY_PRESERVED_FILES",
+    "LEGACY_REQUIRED_FILES",
+    "LegacyMigrationError",
     "bind_to_data_dir",
     "configured_data_dir",
     "data_path",
