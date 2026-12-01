@@ -37,6 +37,17 @@ On 2026-11-30 [RAGFuzz 0.4.0](https://github.com/JonathanRReed/RAGFuzz/releases/
 - **Answers no longer end with a "## Sources" list.** The cited passages come back as structured sources.
 - **With no model configured, the answer lists the retrieved passages** by number and title ([#192](https://github.com/JonathanRReed/JR-AutoRAG/pull/192), `7e4307e`).
 
+### Also in this release
+
+0.2.0 is the first tag since 0.1.0 on 2026-08-05, so it also carries everything merged in between. That work was not part of the RAGFuzz follow-up and was not measured again here. The [full comparison](https://github.com/JonathanRReed/JR-AutoRAG/compare/v0.1.0...v0.2.0) lists every commit.
+
+- **Retrieval.** MMR and contextual enrichment at ingest. Scoped candidate selection, exact source offsets, and a fixed iterative score contract ([#143](https://github.com/JonathanRReed/JR-AutoRAG/pull/143), [#146](https://github.com/JonathanRReed/JR-AutoRAG/pull/146)). Indexes built from a source snapshot that has since changed are discarded ([#144](https://github.com/JonathanRReed/JR-AutoRAG/pull/144)). See the [October retrieval report](docs/retrieval-quality-2026-10-11.md).
+- **Index files are JSON, not pickle.** Sparse indexes, binary indexes and the embedding cache are stored as validated JSON ([#133](https://github.com/JonathanRReed/JR-AutoRAG/pull/133), [#141](https://github.com/JonathanRReed/JR-AutoRAG/pull/141)). Indexes saved by 0.1.0 are rebuilt once. Source documents are kept.
+- **Embedding presets.** Pinned profiles for EmbeddingGemma 2, Harrier 0.6B and Qwen3 Embedding 4B. Saved selections are kept. See the [modernization notes](docs/modernization-research-2026-10-21.md).
+- **Console.** Connection status and the Connect flow ([#151](https://github.com/JonathanRReed/JR-AutoRAG/pull/151), [#152](https://github.com/JonathanRReed/JR-AutoRAG/pull/152), [#153](https://github.com/JonathanRReed/JR-AutoRAG/pull/153)), contrast and keyboard fixes.
+- **Graph extraction** keeps JSON string contents intact ([#150](https://github.com/JonathanRReed/JR-AutoRAG/pull/150)).
+- Dead modules removed, and dependency and CI updates.
+
 ### Not fixed in this release
 
 - Retention periods and operator review are recorded in the policy and not enforced ([#173](https://github.com/JonathanRReed/JR-AutoRAG/issues/173)).
