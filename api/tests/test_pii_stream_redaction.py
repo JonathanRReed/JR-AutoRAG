@@ -584,3 +584,41 @@ def test_card_groups_with_mixed_separators_or_line_breaks_are_not_a_card():
     for text in ("4111 1111-1111\t1111", "4111\n1111\n1111\n1111"):
         kinds = {m.pii_type for m in detector.detect(text).matches}
         assert PIIType.CREDIT_CARD not in kinds, text
+
+
+def test_whitespace_free_stream_is_not_rescanned_on_every_token():
+    """Buffering a long value with no spaces must stay close to linear."""
+    import time
+
+    from app.core.pii_detector import StreamingRedactor
+
+    def seconds_for(characters: int) -> float:
+        out: list[str] = []
+        redactor = StreamingRedactor(out.append)
+        token = "Ab9+"
+        started = time.perf_counter()
+        for _ in range(characters // len(token)):
+            redactor.feed(token)
+        elapsed = time.perf_counter() - started
+        redactor.flush()
+        assert "".join(out) == token * (characters // len(token))
+        return elapsed
+
+    seconds_for(4_000)  # warm up
+    small, large = seconds_for(10_000), seconds_for(80_000)
+    # Eight times the input. Quadratic buffering would cost about 64 times as much.
+    assert large < max(small, 0.005) * 24, (small, large)
+
+
+def test_stream_still_cuts_only_after_whitespace_with_tracked_breaks():
+    from app.core.pii_detector import StreamingRedactor, redact_text
+
+    text = "Reach Dana at dana.whitfield@example.com or 214-555-0142 before the review on Friday. " * 6
+    for size in (1, 3, 7, 40):
+        out: list[str] = []
+        redactor = StreamingRedactor(out.append)
+        for start in range(0, len(text), size):
+            redactor.feed(text[start:start + size])
+        redactor.flush()
+        assert "".join(out) == redact_text(text)[0]
+        assert all(piece == "" or piece[-1].isspace() or index == len(out) - 1 for index, piece in enumerate(out))

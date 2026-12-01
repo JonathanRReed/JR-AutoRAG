@@ -12,7 +12,7 @@ from threading import RLock
 from typing import Any
 
 from .paths import data_path
-from .pii_detector import redact_payload
+from .pii_detector import PIIValueMemory, redact_payload
 
 
 @dataclass
@@ -93,8 +93,26 @@ def trace_to_public_dict(trace: Trace, *, redact_pii: bool) -> dict[str, Any]:
         "steps": [pipeline_step_to_public_dict(step) for step in trace.steps],
     }
     if redact_pii:
-        out, _ = redact_payload(out)
+        # A value is often recognisable in one field and not in another: a
+        # date in the prompt next to "date of birth" and the same date alone
+        # in the answer. Register every value the trace's own text gives away
+        # first, then redact, so the context found in one field protects the
+        # others.
+        memory = PIIValueMemory()
+        memory.register(*_strings_in(out))
+        out, _ = redact_payload(out, memory=memory)
     return out
+
+
+def _strings_in(value: Any) -> list[str]:
+    """Every string in a JSON-like value, in order."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [text for item in value.values() for text in _strings_in(item)]
+    if isinstance(value, (list, tuple)):
+        return [text for item in value for text in _strings_in(item)]
+    return []
 
 
 class TelemetryStore:

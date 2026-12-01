@@ -1319,3 +1319,27 @@ def test_later_iterations_record_the_query_length_not_its_words():
     assert _iteration_query_field(True, 0, "What is on file?") == {"query": "What is on file?"}
     # With redaction off nothing changes.
     assert _iteration_query_field(False, 1, refined) == {"query": refined}
+
+
+def test_stored_trace_redaction_uses_context_from_the_whole_trace():
+    """A date recognised in the prompt is also redacted where it stands alone."""
+    from datetime import UTC, datetime
+
+    from app.core.telemetry import Trace, trace_to_public_dict
+
+    date = "03/14/1985"
+    now = datetime.now(UTC)
+    trace = Trace(
+        id="trace-1",
+        started_at=now,
+        completed_at=now,
+        prompt=f"My date of birth is {date}. What date is on file?",
+        answer=f"The date on file is {date}.",
+        metrics={},
+        steps=[],
+    )
+
+    public = trace_to_public_dict(trace, redact_pii=True)
+
+    assert date not in json.dumps(public)
+    assert trace_to_public_dict(trace, redact_pii=False)["answer"] == f"The date on file is {date}."

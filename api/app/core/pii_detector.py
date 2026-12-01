@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
+from bisect import bisect_right
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -884,12 +885,19 @@ class StreamingRedactor:
         self._memory = memory
         self._buffer = ""
         self._done = 0  # self._buffer[:self._done] has been emitted
+        # Positions in the buffer that follow a whitespace character, in order.
+        # Recorded as tokens arrive, so finding a place to cut never rescans
+        # the buffer: a long value with no spaces (base64, minified text)
+        # would otherwise be searched again on every token.
+        self._breaks: list[int] = []
         self.redacted = False
 
     def feed(self, token: str) -> None:
         if not token:
             return
+        base = len(self._buffer)
         self._buffer += token
+        self._breaks.extend(base + i + 1 for i, ch in enumerate(token) if ch.isspace())
         hold = STREAM_HOLD_BACK
         if self._memory is not None:
             hold = max(hold, self._memory.longest_spaced + 2)
@@ -914,6 +922,7 @@ class StreamingRedactor:
             self._emit_until(len(self._buffer), self._pending_matches())
         self._buffer = ""
         self._done = 0
+        self._breaks = []
 
     def discard(self) -> None:
         """Drop the held-back tail without emitting it, and start a new stream.
@@ -924,12 +933,13 @@ class StreamingRedactor:
         """
         self._buffer = ""
         self._done = 0
+        self._breaks = []
 
     def _cut_at_or_before(self, limit: int) -> int:
         """Largest position <= limit that follows whitespace, else the emitted point."""
-        for pos in range(min(limit, len(self._buffer)), self._done, -1):
-            if self._buffer[pos - 1].isspace():
-                return pos
+        index = bisect_right(self._breaks, min(limit, len(self._buffer))) - 1
+        if index >= 0 and self._breaks[index] > self._done:
+            return self._breaks[index]
         return self._done
 
     def _pending_matches(self) -> list[PIIMatch]:
@@ -953,6 +963,7 @@ class StreamingRedactor:
         drop = max(0, cut - _STREAM_KEEP_BEFORE)
         self._buffer = self._buffer[drop:]
         self._done = cut - drop
+        self._breaks = [pos - drop for pos in self._breaks if pos - drop > self._done]
 
 
 def clip_text(text: str, limit: int, detector: PIIDetector | None = None) -> str:
