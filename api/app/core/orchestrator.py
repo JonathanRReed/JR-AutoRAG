@@ -313,6 +313,20 @@ class _RegisteringRetriever:
         return results
 
 
+def _iteration_query_field(redacting: bool, iteration: int, query: str) -> dict[str, Any]:
+    """How a retrieval iteration records the query it searched for.
+
+    The first iteration searches the user's question, which the redactor can
+    still recognise values in. Later iterations search a refined query built
+    from words lifted out of chunk text ("dana whitfield" from an email
+    address). Those fragments are no longer recognisable as a value, so while
+    redaction is active only the length is recorded.
+    """
+    if redacting and iteration > 0:
+        return {"query_words": len(query.split())}
+    return {"query": query}
+
+
 class _RedactingWriter:
     """Calls the wrapped object's methods with every argument redacted."""
 
@@ -1180,6 +1194,11 @@ class Orchestrator:
                 "detector_version": DETECTOR_VERSION,
             },
             "retrieval": config.retrieval.model_dump() if config else {},
+            # An answer cached while redaction was off was built without the
+            # request's value memory. Serving it after redaction is turned on
+            # could return a value whose context was trimmed away, so the two
+            # states never share an entry.
+            "pii_redaction_active": self.pii_redaction_state().active,
             "provider": {
                 "name": provider.name if provider else "",
                 "base_url": str(provider.base_url) if provider else "",
@@ -1751,6 +1770,7 @@ class Orchestrator:
         # Log gating decision for training data collection
         decision_log.log_gate_decision(
             query=query,
+            request_id=trace_id,
             decision=gate_result.decision.value,
             confidence=gate_result.confidence,
             reasoning=gate_result.reasoning,
@@ -1818,6 +1838,7 @@ class Orchestrator:
         # Log routing decision
         decision_log.log_route_decision(
             query=query,
+            request_id=trace_id,
             decision=learned_route.decision.value,
             features=learned_route.features.to_dict(),
             suggested_k=learned_route.suggested_k,
@@ -1974,7 +1995,11 @@ class Orchestrator:
                 raise asyncio.CancelledError(f"Trace {trace_id} cancelled by user")
             iteration_start = time.perf_counter()
             iteration_chunks = []
-            iteration_details = {"iteration": iteration + 1, "query": current_query, "sub_queries": []}
+            iteration_details: dict[str, Any] = {
+                "iteration": iteration + 1,
+                **_iteration_query_field(redactor.active, iteration, current_query),
+                "sub_queries": [],
+            }
 
             # Emit per-iteration progress
             emit_progress(
@@ -3128,6 +3153,7 @@ Some retrieved sources disagree.
         decision_log.update_outcome(
             query=query,
             outcome_quality=ragas_metrics.overall_score,
+            request_id=trace_id,
         )
 
         # Feed telemetry back into learned router for continual training signal

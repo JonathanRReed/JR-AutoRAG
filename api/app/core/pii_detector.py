@@ -512,6 +512,7 @@ _IDENTIFIER_KEYS = frozenset({
     "preset_id",
     "started_at",
     "completed_at",
+    "request_id",
 })
 
 

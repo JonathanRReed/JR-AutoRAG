@@ -389,7 +389,13 @@ def test_disk_cache_drops_rows_written_by_older_versions(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_cache_hit_is_redacted_even_if_stored_before_policy_changed(tmp_path, monkeypatch):
+async def test_answer_cached_before_redaction_was_required_is_not_served(tmp_path, monkeypatch):
+    """Turning redaction on must not reuse an answer cached while it was off.
+
+    The cached answer was built without this request's value memory, so a
+    value whose context was trimmed away could come back raw. The redaction
+    state is part of the cache identity, and the question is answered again.
+    """
     pipeline = build_pipeline(tmp_path, monkeypatch, required=False)
     first = await ask(pipeline)
     assert EMAIL in first["answer"]
@@ -400,11 +406,15 @@ async def test_cache_hit_is_redacted_even_if_stored_before_policy_changed(tmp_pa
     orchestrator.rebuild(config)
     orchestrator._provider = RepeatingProvider()
 
-    cached = await ask(pipeline)
+    second = await ask(pipeline)
 
-    assert cached.get("from_cache") is True
-    assert_no_pii(json.dumps(cached, default=str), "cache-hit response")
-    assert cached["metrics"]["pii_redacted"] is True
+    assert not second.get("from_cache")
+    assert_no_pii(json.dumps(second, default=str), "response after the policy change")
+    assert second["metrics"]["pii_redacted"] is True
+
+    third = await ask(pipeline)
+    assert third.get("from_cache") is True
+    assert_no_pii(json.dumps(third, default=str), "cache-hit response")
 
 
 @pytest.mark.asyncio
@@ -1245,3 +1255,67 @@ def test_id_shaped_conversation_ids_are_accepted_and_echoed(client, conversation
     response = client.post("/query", json={"question": "hello", "conversation_id": conversation_id})
     assert response.status_code == 200, response.text
     assert response.json()["metrics"]["conversation_id"] == conversation_id
+
+
+# Review follow-ups on the cache identity, training outcomes and iteration details.
+
+
+def test_training_outcomes_are_matched_by_request_not_by_redacted_text(tmp_path):
+    """Two questions that read the same once redacted must not swap scores."""
+    from app.core.decision_logger import RAGDecisionLogger
+
+    logger = RAGDecisionLogger(log_dir=tmp_path / "logs")
+    redacted = "Find records for [EMAIL_REDACTED]"
+    for request_id in ("alice-request", "bob-request"):
+        logger.log_gate_decision(query=redacted, decision="single", confidence=0.9, reasoning="", request_id=request_id)
+        logger.log_route_decision(
+            query=redacted, decision="single", features={}, suggested_k=5, use_rerank=True,
+            max_iterations=1, request_id=request_id,
+        )
+
+    # Bob's request finishes first.
+    logger.update_outcome(query=redacted, outcome_quality=0.2, request_id="bob-request")
+    logger.update_outcome(query=redacted, outcome_quality=0.9, request_id="alice-request")
+
+    assert {log.request_id: log.outcome_quality for log in logger._gate_logs} == {
+        "alice-request": 0.9, "bob-request": 0.2,
+    }
+    assert {log.request_id: log.outcome_quality for log in logger._route_logs} == {
+        "alice-request": 0.9, "bob-request": 0.2,
+    }
+
+
+def test_training_outcome_without_a_request_id_still_matches_on_the_question(tmp_path):
+    from app.core.decision_logger import RAGDecisionLogger
+
+    logger = RAGDecisionLogger(log_dir=tmp_path / "logs")
+    logger.log_gate_decision(query="plain question", decision="single", confidence=0.9, reasoning="")
+    logger.update_outcome(query="plain question", outcome_quality=0.5)
+    assert logger._gate_logs[0].outcome_quality == 0.5
+
+
+def test_cache_identity_differs_between_redaction_states(tmp_path, monkeypatch):
+    """An answer cached with redaction off is never served once it is on."""
+    (tmp_path / "on").mkdir()
+    (tmp_path / "off").mkdir()
+    on = build_pipeline(tmp_path / "on", monkeypatch, required=True)["orchestrator"]
+    off = build_pipeline(tmp_path / "off", monkeypatch, required=False)["orchestrator"]
+    assert on.pii_redaction_state().active and not off.pii_redaction_state().active
+    assert on._cache_config_hash(None) != off._cache_config_hash(None)
+
+    monkeypatch.setenv("AUTORAG_PII_REDACT", "true")
+    assert off.pii_redaction_state().active
+    assert on._cache_config_hash(None) == off._cache_config_hash(None)
+
+
+def test_later_iterations_record_the_query_length_not_its_words():
+    """A refined query is built from chunk words, so its text is not recorded."""
+    from app.core.orchestrator import _iteration_query_field
+
+    refined = "payroll records dana whitfield"
+    assert _iteration_query_field(True, 1, refined) == {"query_words": 4}
+    assert _iteration_query_field(True, 2, refined) == {"query_words": 4}
+    # The first iteration searches the question itself, which the redactor handles.
+    assert _iteration_query_field(True, 0, "What is on file?") == {"query": "What is on file?"}
+    # With redaction off nothing changes.
+    assert _iteration_query_field(False, 1, refined) == {"query": refined}

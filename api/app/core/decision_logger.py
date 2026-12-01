@@ -32,6 +32,9 @@ class GateDecisionLog:
     reasoning: str
     outcome_quality: float | None = None  # Filled after answer evaluation
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    # Server-generated id of the request that made this decision. Outcomes are
+    # matched on it, because two questions can be the same text once redacted.
+    request_id: str = ""
 
 
 @dataclass
@@ -45,6 +48,9 @@ class RouteDecisionLog:
     max_iterations: int
     outcome_quality: float | None = None
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    # Server-generated id of the request that made this decision. Outcomes are
+    # matched on it, because two questions can be the same text once redacted.
+    request_id: str = ""
 
 
 @dataclass
@@ -126,6 +132,7 @@ class RAGDecisionLogger:
         decision: str,
         confidence: float,
         reasoning: str,
+        request_id: str = "",
     ) -> None:
         """Log a gating decision."""
         log = GateDecisionLog(
@@ -133,6 +140,7 @@ class RAGDecisionLogger:
             decision=decision,
             confidence=confidence,
             reasoning=reasoning,
+            request_id=request_id,
         )
         self._gate_logs.append(log)
         self._maybe_flush()
@@ -145,6 +153,7 @@ class RAGDecisionLogger:
         suggested_k: int,
         use_rerank: bool,
         max_iterations: int,
+            request_id: str = "",
     ) -> None:
         """Log a routing decision."""
         log = RouteDecisionLog(
@@ -154,6 +163,7 @@ class RAGDecisionLogger:
             suggested_k=suggested_k,
             use_rerank=use_rerank,
             max_iterations=max_iterations,
+            request_id=request_id,
         )
         self._route_logs.append(log)
         self._maybe_flush()
@@ -235,20 +245,32 @@ class RAGDecisionLogger:
         self,
         query: str,
         outcome_quality: float,
+        request_id: str = "",
     ) -> None:
         """Update logs with final outcome quality.
 
-        Links quality back to decisions for reward signals.
+        Links quality back to decisions for reward signals. When the caller
+        gives a request id, the decision is matched on it. Matching on the
+        question text alone hands one request's score to another whenever two
+        questions read the same, which is common once personal data in them
+        has been redacted ("Find records for [EMAIL_REDACTED]").
         """
+        def owns(log: GateDecisionLog | RouteDecisionLog) -> bool:
+            if log.outcome_quality is not None:
+                return False
+            if request_id:
+                return log.request_id == request_id
+            return log.query == query
+
         # Update gate logs
         for log in self._gate_logs[-10:]:  # Check recent logs
-            if log.query == query and log.outcome_quality is None:
+            if owns(log):
                 log.outcome_quality = outcome_quality
                 break
 
         # Update route logs
         for log in self._route_logs[-10:]:
-            if log.query == query and log.outcome_quality is None:
+            if owns(log):
                 log.outcome_quality = outcome_quality
                 break
 
