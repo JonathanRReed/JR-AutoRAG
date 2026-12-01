@@ -1343,3 +1343,45 @@ def test_stored_trace_redaction_uses_context_from_the_whole_trace():
 
     assert date not in json.dumps(public)
     assert trace_to_public_dict(trace, redact_pii=False)["answer"] == f"The date on file is {date}."
+
+
+@pytest.mark.asyncio
+async def test_values_in_remembered_turns_are_registered_before_the_follow_up(tmp_path, monkeypatch):
+    """A turn stored while redaction was off must not leak through a later answer."""
+    date = "03/14/1985"
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=False)
+    orchestrator = pipeline["orchestrator"]
+    orchestrator._memory.record_exchange(
+        conversation_id="c1",
+        user_query=f"My date of birth is {date}.",
+        answer="Noted.",
+        metadata={},
+    )
+    assert date in orchestrator._memory.build_context_prompt("c1", "What date is on file?")
+
+    config = orchestrator._config.model_copy(deep=True)
+    config.data_policy.pii_redaction_required = True
+    orchestrator.rebuild(config)
+
+    class EchoDateProvider:
+        async def chat(self, messages, **kwargs) -> str:
+            return f"The date on file is {date} [1]."
+
+        async def complete(self, prompt, **kwargs) -> str:
+            return await self.chat([])
+
+        async def chat_stream(self, messages, **kwargs):
+            raise NotImplementedError
+            yield  # pragma: no cover
+
+    orchestrator._provider = EchoDateProvider()
+    result = await orchestrator.answer("What date is on file?", conversation_id="c1")
+
+    assert date not in json.dumps(result, default=str)
+    for where, text in persisted_text(pipeline).items():
+        if where == "conversation_memory":
+            # The turn planted above is still there, raw, by construction.
+            # What this request added to memory must be redacted.
+            assert text.count(date) == 1, "the follow-up exchange stored the date again"
+            continue
+        assert date not in text, f"date of birth leaked into {where}"

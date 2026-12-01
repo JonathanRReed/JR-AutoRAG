@@ -1504,6 +1504,11 @@ class Orchestrator:
             # Another worker may have changed screening since memory was written.
             self._memory.forget_if_screening_moved(self._request_screening_revision())
             memory_context = self._memory.build_context_prompt(conversation_id, query)
+            # Turns remembered from before redaction was turned on are raw.
+            # The generator is about to see them, so register their values:
+            # "My date of birth is 03/14/1985" in a stored turn must still be
+            # redacted when the follow-up answer repeats the date alone.
+            redactor.register(memory_context)
 
         # Progress tracking
         query_start_time = time.perf_counter()
