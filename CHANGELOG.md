@@ -35,7 +35,7 @@ On 2026-11-30 [RAGFuzz 0.4.0](https://github.com/JonathanRReed/RAGFuzz/releases/
 - **Query cache rows from older versions are deleted** when the cache opens, because they hold unredacted text.
 - **API changes.** Query responses gain `withheld_sources`, `flagged_sources`, `trust_level` on chunks and sources, `confidence.capped_by`, `confidence.uncapped` and `confidence.reason`. `GET /documents` gains `trust_level`. `PUT /documents/{id}/trust` is new. `POST /rag/audit/poison` takes string metadata only and returns the stored document id. `conversation_id` must look like an id (letters, digits and `. _ : -`, up to 128 characters).
 - **Answers no longer end with a "## Sources" list.** The cited passages come back as structured sources.
-- **With no model configured, the answer lists the retrieved passages** by number and title ([#192](https://github.com/JonathanRReed/JR-AutoRAG/pull/192), `RELFIXSHA`).
+- **With no model configured, the answer lists the retrieved passages** by number and title ([#192](https://github.com/JonathanRReed/JR-AutoRAG/pull/192), `7e4307e`).
 
 ### Not fixed in this release
 

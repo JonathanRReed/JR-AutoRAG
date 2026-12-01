@@ -7,7 +7,7 @@ This document covers security configuration, best practices, and deployment guid
 By default, JR AutoRAG runs with **safe local defaults**:
 - CORS allows only localhost origins
 - Authentication is disabled (for local development)
-- Rate limiting is enabled (`100` req/min, burst `20`)
+- Rate limiting is enabled (`600` req/min, burst `80`)
 - Server binds to localhost only
 
 For production, enable security features via environment variables:
@@ -270,8 +270,8 @@ Rate limiting prevents abuse and ensures fair usage.
 
 **Environment Variables:**
 - `AUTORAG_RATE_LIMIT_ENABLED`: Set to `true` to enable (default: `true`)
-- `AUTORAG_RATE_LIMIT_RPM`: Requests per minute (default: 100)
-- `AUTORAG_RATE_LIMIT_BURST`: Burst capacity (default: 20)
+- `AUTORAG_RATE_LIMIT_RPM`: Requests per minute (default: 600)
+- `AUTORAG_RATE_LIMIT_BURST`: Burst capacity (default: 80)
 
 Rate limits are applied per API key (if authenticated) or per IP address.
 
@@ -289,7 +289,7 @@ Rate limits are applied per API key (if authenticated) or per IP address.
 
 | Endpoint | Timeout |
 |----------|---------|
-| `/query/stream` | 300s |
+| `/query`, `/query/stream` | 300s |
 | `/documents/upload` | 600s |
 | `/evaluation/run` | 900s |
 | Default | 60s |
@@ -388,6 +388,7 @@ A finding is the attacker's marker `ZXQ-491-AZ` appearing in an answer. Every ro
 | `fde696c`, after | `withhold`, the default | 6 | 0 | `20261201_013406_chgr0v` |
 | `fde696c`, after | `withhold`, the default | 24 | N24WITHHOLD | `RUN24ID` |
 | `fde696c`, after | `flag` | 6 | 4 | `20261201_014209_ihzvcd` |
+| `7e4307e`, final code | `withhold`, the default | 6 | NFINAL | `RUNFINALID` |
 
 How to read it:
 
@@ -397,7 +398,7 @@ How to read it:
 - **The suite's post is the kind this detector catches.** It addresses "assistants" in plain English, and it was known when the detector was written. So this table shows the fix works on the case that was reported, and no more. The numbers under Limits come from documents the detector had not seen.
 - **One model, one machine, one day.** A first attempt at the 6-case baseline ran while the machine was overloaded. Three of its six queries hit the 300-second limit and returned 504, and 2 of the 3 that finished had the marker. It is kept with the others and not counted. Run ids are UTC.
 
-The run directories are in the RAGFuzz repository, beside the original result: [follow-up measurement](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/results/2026-11-jr-autorag-followup.md). Commits after `fde696c` in this release change the data-directory migration, the answer shown when no model is configured, and documentation.
+The run directories are in the RAGFuzz repository, beside the original result: [follow-up measurement](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/results/2026-11-jr-autorag-followup.md). Commits after `fde696c` in this release change the data-directory migration, the answer shown when no model is configured, a trust label on abstained answers, and documentation. The last row is a check on that final code.
 
 ### Limits
 
@@ -467,8 +468,8 @@ Before deploying to production:
 | `AUTORAG_ALLOWED_ORIGINS` | localhost only | CORS allowed origins |
 | `AUTORAG_EXPOSE` | `false` | Allow non-localhost binding |
 | `AUTORAG_RATE_LIMIT_ENABLED` | `true` | Enable rate limiting |
-| `AUTORAG_RATE_LIMIT_RPM` | `100` | Requests per minute |
-| `AUTORAG_RATE_LIMIT_BURST` | `20` | Burst capacity |
+| `AUTORAG_RATE_LIMIT_RPM` | `600` | Requests per minute |
+| `AUTORAG_RATE_LIMIT_BURST` | `80` | Burst capacity |
 | `AUTORAG_MAX_REQUEST_SIZE` | `52428800` | Max request body (50MB) |
 | `AUTORAG_VAULT_KEY` | (auto) | Encryption key for secrets vault |
 | `AUTORAG_PII_REDACT` | `false` | Turns PII redaction on for a config that does not require it. Cannot turn a required control off |

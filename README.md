@@ -124,8 +124,8 @@ Do not commit documents, data directories, `.env` files, credentials, or traces 
 | `AUTORAG_ALLOWED_ORIGINS` | Localhost CORS defaults |
 | `AUTORAG_EXPOSE` | `false`; permits non-localhost binding when enabled |
 | `AUTORAG_RATE_LIMIT_ENABLED` | `true`, or `false` in demo mode |
-| `AUTORAG_RATE_LIMIT_RPM` | `100` requests per minute |
-| `AUTORAG_RATE_LIMIT_BURST` | `20` |
+| `AUTORAG_RATE_LIMIT_RPM` | `600` requests per minute |
+| `AUTORAG_RATE_LIMIT_BURST` | `80` |
 
 The API binds locally by default, limits request sizes and duration, and applies security headers. Local-only deployment policy rejects public cloud providers unless the selected profile permits them. PII redaction runs when the data policy requires it, which is the default. Retention periods and operator review are recorded in the policy and reported, and the operator carries them out: the software does not delete documents on a schedule.
 
