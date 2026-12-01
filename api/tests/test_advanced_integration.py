@@ -227,6 +227,11 @@ class TestGraphRAGIntegration:
             ("allowed", SimpleNamespace(index=0, text="allowed public content")),
             ("secret", SimpleNamespace(index=0, text="secret confidential content")),
         ]
+        # Digests of the source text when the records were taken.
+        orchestrator._artifact_source_digests = {
+            "allowed": content_sha256("allowed public content"),
+            "secret": content_sha256("secret confidential content"),
+        }
         orchestrator._document_trees = {}
         orchestrator._graph_rag = None
         orchestrator._graph_ready = False

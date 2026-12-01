@@ -6,6 +6,7 @@ assertions are about what a model was actually given.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import sqlite3
 
@@ -440,6 +441,46 @@ async def test_policy_change_clears_conversation_memory(tmp_path, monkeypatch):
     assert SIBLING_MARKER not in provider.all_text()
 
 
+@pytest.mark.asyncio
+async def test_trust_change_in_one_worker_clears_memory_in_the_others(tmp_path, monkeypatch):
+    """Two orchestrators with their own ConversationMemory stand in for two API workers over one store."""
+    documents = [("desk-guide", "Service desk guide", ORDINARY_TEXT), ("kiosk-note", "Kiosk note", DIRECTED_TEXT)]
+    worker_a, _, store_a = build_pipeline(tmp_path, monkeypatch, documents)
+    worker_b, _, store_b = build_pipeline(tmp_path, monkeypatch, documents)
+    provider_b = RecordingProvider(answer=f"Requests go to the {SIBLING_MARKER} kiosk [2].")
+    worker_b._provider = provider_b
+    memory_a, memory_b = ConversationMemory(), ConversationMemory()
+    worker_a._memory, worker_b._memory = memory_a, memory_b
+
+    store_a.set_trust("kiosk-note", "verified", content_sha256(DIRECTED_TEXT))
+    await ask(worker_b, conversation_id="conv-1")
+    assert SIBLING_MARKER in provider_b.all_text(), "fixture: the verified note was used"
+    assert memory_b.get_turns("conv-1")
+
+    # Worker A handles the trust change and clears only its own memory.
+    store_a.set_trust("kiosk-note", "unverified", content_sha256(DIRECTED_TEXT))
+    worker_a._forget_after_screening_change()
+    assert memory_b.get_turns("conv-1"), "worker B has not been told"
+
+    provider_b.calls.clear()
+    provider_b.answer = ANSWER
+    await ask(worker_b, "And what about the kiosk?", conversation_id="conv-1")
+
+    assert SIBLING_MARKER not in provider_b.all_text()
+    assert [turn.content for turn in memory_b.get_turns("conv-1")][0] == "And what about the kiosk?"
+
+
+def test_conversation_memory_clears_when_the_screening_revision_moves():
+    memory = ConversationMemory()
+    memory.record_exchange("conv-1", "question", "answer", screening_revision=3)
+    assert memory.forget_if_screening_moved(3) is False
+    assert memory.get_turns("conv-1")
+    assert memory.forget_if_screening_moved(4) is True
+    assert memory.get_turns("conv-1") == []
+    memory.record_exchange("conv-1", "question", "answer", screening_revision=4)
+    assert memory.forget_if_screening_moved(None) is True, "an unreadable revision clears"
+
+
 # --- FIX 6: withheld chunks do not use up retrieval slots ----------------------
 
 
@@ -608,6 +649,50 @@ async def test_manual_artifact_graph_build_skips_withheld_documents(tmp_path):
     assert SIBLING_MARKER not in sent and "no source id" not in sent
 
 
+CLEAN_KIOSK_TEXT = "Kiosk opening hours: the lobby kiosk is open from nine to five on weekdays."
+
+
+@pytest.mark.asyncio
+async def test_graph_builds_drop_chunk_records_of_replaced_text(tmp_path, monkeypatch):
+    orchestrator, provider, store = build_pipeline(
+        tmp_path, monkeypatch,
+        [("desk-guide", "Service desk guide", ORDINARY_TEXT), ("kiosk-note", "Kiosk note", DIRECTED_TEXT)],
+    )
+    snapshot = " ".join(chunk.text for _, chunk in orchestrator._chunk_records)
+    assert SIBLING_MARKER in snapshot, "fixture: the snapshot holds the flagged text"
+    # The flagged note is replaced by clean text after the snapshot was taken.
+    store.upsert(Document(id="kiosk-note", title="Kiosk note", text=CLEAN_KIOSK_TEXT, metadata={}))
+
+    await orchestrator._ensure_graph_context(force=True)
+
+    sent = provider.all_text()
+    assert "identity check" in sent
+    assert SIBLING_MARKER not in sent and FLAG_MARKER not in sent
+
+    built: list[list[EvidenceChunk]] = []
+
+    async def capture(chunks, *args, **kwargs):
+        built.append(list(chunks))
+
+    monkeypatch.setattr(orchestrator._artifact_builder, "build_all_async", capture)
+    assert orchestrator.trigger_artifact_build(force=True)["status"] == "triggered"
+    await asyncio.sleep(0)
+    assert built, "the manual build ran"
+    texts = " ".join(chunk.snippet for chunk in built[0])
+    assert "identity check" in texts
+    assert SIBLING_MARKER not in texts and FLAG_MARKER not in texts
+    assert {chunk.doc_id for chunk in built[0]} == {"desk-guide"}
+
+
+def test_chunk_record_without_a_recorded_digest_is_dropped(tmp_path, monkeypatch):
+    orchestrator, _, _ = build_pipeline(
+        tmp_path, monkeypatch, [("desk-guide", "Service desk guide", ORDINARY_TEXT)],
+    )
+    assert orchestrator._current_chunk_records()
+    orchestrator._artifact_source_digests = {}
+    assert orchestrator._current_chunk_records() == []
+
+
 def test_index_time_graph_build_skips_withheld_documents(tmp_path, monkeypatch):
     store = DocumentStore(tmp_path / "documents.db")
     store.upsert(Document(id="desk", title="Service desk guide", text=ORDINARY_TEXT, metadata={}))
@@ -645,10 +730,100 @@ async def test_flare_added_context_uses_the_evidence_framing(tmp_path, monkeypat
 
     added = [
         str(call[-1]["content"]) for call in provider.calls
-        if "SOURCE [A1]" in str(call[-1]["content"])
+        if "Continue the answer after" in str(call[-1]["content"])
     ]
     assert added, "FLARE retrieved and regenerated at least once"
     boundary = re.search(r"<<<(EVIDENCE-[0-9a-f]+) BEGIN>>>", added[0]).group(1)
-    assert re.search(rf"<<<{boundary} SOURCE \[A1\] \| title: .*? \| chunk: \S+ \| trust: unverified>>>", added[0])
+    blocks = re.findall(rf"<<<{boundary} BEGIN>>>.*?<<<{boundary} END>>>", added[0], re.DOTALL)
+    assert len(blocks) == 2, "the main context and FLARE's added passages, each framed"
+    assert re.search(rf"<<<{boundary} SOURCE \[\d+\] \| title: .*? \| chunk: \S+ \| trust: unverified>>>", blocks[1])
     assert "[Additional Context" not in provider.all_text()
+    assert "SOURCE [A" not in provider.all_text()
     assert SIBLING_MARKER not in provider.all_text()
+
+
+RENEWAL_TEXT = "Badge renewal rules: the renewal limit is five weeks after expiry."
+
+
+class FlareProvider(RecordingProvider):
+    """Regenerated sentences cite the passage FLARE added, by the number shown."""
+
+    def _reply(self, messages: list[dict]) -> str:
+        user = str(messages[-1].get("content", ""))
+        if "Continue the answer after" in user:
+            number = re.search(r"SOURCE \[(\d+)\] \| title: Renewal rules", user).group(1)
+            return f"The renewal limit is five weeks [{number}]."
+        return super()._reply(messages)
+
+
+@pytest.mark.asyncio
+async def test_flare_added_passages_are_numbered_after_the_shown_sources(tmp_path, monkeypatch):
+    from app.core.hybrid_retrieval import RetrievalResult
+
+    orchestrator, _, store = build_pipeline(
+        tmp_path, monkeypatch,
+        [("desk-guide", "Service desk guide", ORDINARY_TEXT), ("renewal-rules", "Renewal rules", RENEWAL_TEXT)],
+        flare_generation=True, enforce_evidence_contract=True,
+    )
+    provider = FlareProvider()
+    orchestrator._provider = provider
+    monkeypatch.setattr(orchestrator._flare_generator._monitor, "should_trigger", lambda signal: True)
+
+    engine = orchestrator._retrieval
+    real_query = engine.query
+    renewal_result = RetrievalResult(
+        document=Document(id="renewal-rules-0", title="Renewal rules", text=RENEWAL_TEXT, metadata={}),
+        score=1.0, chunk_text=RENEWAL_TEXT, chunk_id="renewal-rules-0", source_document_id="renewal-rules",
+    )
+
+    async def query(text, *args, **kwargs):
+        if "routing_params" not in kwargs:
+            return [renewal_result]  # FLARE's mid-generation retrieval
+        results = await real_query(text, *args, **kwargs)
+        return [r for r in results if r.source_document_id != "renewal-rules"]
+
+    monkeypatch.setattr(engine, "query", query)
+
+    seen_by_contract: list[list[str]] = []
+
+    def contract(answer, chunks):
+        seen_by_contract.append([chunk.id for chunk in chunks])
+        return EvidenceContractResult([], [], 1.0, True, [])
+
+    monkeypatch.setattr(orchestrator._evidence_contract, "verify_answer", contract)
+    verified: list[tuple[str, list]] = []
+    real_verify = orchestrator._citation_verifier.verify
+
+    def recording_verify(answer, chunks):
+        verified.append((answer, list(chunks)))
+        return real_verify(answer, chunks)
+
+    monkeypatch.setattr(orchestrator._citation_verifier, "verify", recording_verify)
+
+    result = await ask(orchestrator)
+
+    first_prompt = str(provider.generator_calls()[0][-1]["content"])
+    shown = len(re.findall(r"SOURCE \[\d+\]", first_prompt))
+    assert shown >= 1 and "Renewal rules" not in first_prompt
+    added = shown + 1
+    regen = [str(c[-1]["content"]) for c in provider.calls if "Continue the answer after" in str(c[-1]["content"])]
+    assert regen and all(f"SOURCE [{added}] | title: Renewal rules" in prompt for prompt in regen)
+    assert f"[{added}]" in result["answer"]
+
+    sources = {int(s["citation_number"]): s for s in result["sources"]}
+    assert sorted(sources) == list(range(1, added + 1)), "the added passage continues the list; nothing moved"
+    assert sources[added]["id"] == "renewal-rules-0"
+    assert sources[added]["trust_level"] == "unverified"
+    assert result["chunks"][added - 1]["id"] == "renewal-rules-0"
+    assert result["chunks"][added - 1]["trust_level"] == "unverified"
+    assert seen_by_contract[0][added - 1] == "renewal-rules-0"
+
+    answer, chunks = verified[0]
+    check = real_verify(answer, chunks)
+    assert check.all_valid
+    assert any(c.citation_id == str(added) and c.matched_chunk_id == "renewal-rules-0" for c in check.citation_checks)
+    citation_step = next(step for step in result["steps"] if step["name"] == "citation_verification")
+    assert citation_step["status"] == "passed"
+
+    missing = real_verify(f"The renewal limit is five weeks [{added + 1}].", chunks)
+    assert not missing.all_valid

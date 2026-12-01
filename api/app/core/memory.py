@@ -84,6 +84,9 @@ class ConversationMemory:
         self._context_window = context_window_turns
         self._conversations: dict[str, list[ConversationTurn]] = {}
         self._episodic_memories: dict[str, list[EpisodicMemory]] = {}
+        # Screening revision of the store when the stored turns were written.
+        # Another worker can change a source's standing; the revision tells.
+        self._screening_revision: int | None = None
         self._follow_up_re = [
             re.compile(p, re.IGNORECASE) for p in self.FOLLOW_UP_PATTERNS
         ]
@@ -273,7 +276,9 @@ class ConversationMemory:
         user_query: str,
         answer: str,
         metadata: dict[str, Any] | None = None,
+        screening_revision: int | None = None,
     ) -> dict[str, Any]:
+        self._screening_revision = screening_revision
         user_turn = self.add_turn(conversation_id, "user", user_query, metadata=metadata or {})
         assistant_turn = self.add_turn(
             conversation_id,
@@ -331,6 +336,22 @@ class ConversationMemory:
         for conversation_id in list(self._conversations):
             self._conversations[conversation_id] = []
         self._episodic_memories.clear()
+
+    def forget_if_screening_moved(self, revision: int | None) -> bool:
+        """Clear everything written under a different screening revision.
+
+        Call before memory is loaded for a request. With several workers over
+        one store, the worker that handled a trust or policy change clears its
+        own memory; the others find out here. An unknown revision clears too.
+        Returns True when something was cleared.
+        """
+        stored = any(self._conversations.values()) or any(self._episodic_memories.values())
+        moved = revision is None or revision != self._screening_revision
+        self._screening_revision = revision
+        if stored and moved:
+            self.clear_all()
+            return True
+        return False
 
 
 __all__ = [

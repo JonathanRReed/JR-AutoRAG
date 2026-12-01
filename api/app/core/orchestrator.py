@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import itertools
 import json
 import logging
 import os
@@ -79,7 +78,6 @@ from .source_screening import (
     current_screening_report,
     end_screening_report,
     outside_request_report,
-    result_source_document_id,
 )
 
 # Web search disabled for offline-only operation
@@ -300,6 +298,13 @@ class Orchestrator:
         if memory is not None and hasattr(memory, "clear_all"):
             memory.clear_all()
 
+    def _request_screening_revision(self) -> int | None:
+        """The screening revision this request started under."""
+        report = current_screening_report()
+        if report is not None:
+            return report.screening_revision
+        return self._source_screener.screening_revision()
+
     def _screening_changed_during_request(self) -> bool:
         """True when the screening revision moved since this request started."""
         report = current_screening_report()
@@ -318,6 +323,22 @@ class Orchestrator:
         hasher = getattr(getattr(self, "_retrieval", None), "compute_content_hash", None) or content_sha256
         document = self._source_screener.stored_document(doc_id)
         return document is not None and hasher(document.text) == recorded
+
+    def _current_chunk_records(self) -> list[tuple[str, Any]]:
+        """Chunk records whose source text is still the text stored now.
+
+        ``_chunk_records`` is a snapshot from the last rebuild; ingest can
+        replace a document after it. A record whose document has no recorded
+        digest, or whose digest no longer matches, is dropped.
+        """
+        current: dict[str, bool] = {}
+        kept = []
+        for doc_id, chunk in self._chunk_records:
+            if doc_id not in current:
+                current[doc_id] = self._artifact_is_current(doc_id)
+            if current[doc_id]:
+                kept.append((doc_id, chunk))
+        return kept
 
     def _screen_derived(self, chunks: list) -> list:
         """Screen derived context and drop what was built from changed text."""
@@ -496,7 +517,7 @@ class Orchestrator:
             with outside_request_report():
                 scoped_records = [
                     (doc_id, chunk)
-                    for doc_id, chunk in self._chunk_records
+                    for doc_id, chunk in self._current_chunk_records()
                     if (scoped_document_ids is None or doc_id in scoped_document_ids)
                     and not self._source_screener.is_withheld(doc_id)
                 ]
@@ -1058,6 +1079,8 @@ class Orchestrator:
         runtime_profile = self._retrieval.get_runtime_profile() if hasattr(self._retrieval, "get_runtime_profile") else {}
         memory_context = ""
         if conversation_id and self._memory is not None:
+            # Another worker may have changed screening since memory was written.
+            self._memory.forget_if_screening_moved(self._request_screening_revision())
             memory_context = self._memory.build_context_prompt(conversation_id, query)
 
         # Progress tracking
@@ -2050,22 +2073,55 @@ class Orchestrator:
         # One random boundary per request delimits the retrieved passages.
         evidence_boundary = new_boundary()
 
-        flare_numbers = itertools.count(1)
+        # FLARE's added passages continue the numbering of the context the
+        # model was shown. A generation step starts the numbering after its
+        # own sources; afterwards the added chunks join the one ordered list.
+        flare_numbers: dict[str, int] = {}
+        flare_added: list[EvidenceChunk] = []
+
+        def start_flare_numbering(citation_payload: list[dict]) -> None:
+            flare_numbers.clear()
+            flare_added.clear()
+            for citation in citation_payload:
+                flare_numbers[str(citation.get("id"))] = int(citation["citation_number"])
 
         def frame_flare_results(results: list) -> str:
-            """Frame FLARE's added passages with the same boundary and labels as the main context."""
+            """Frame FLARE's added passages with the same boundary and numbering as the main context."""
             passages = []
-            for result in results:
-                trust = self._source_screener.trust_of(result_source_document_id(result))
-                document = getattr(result, "document", None)
+            added = self._source_screener.screen_chunks(Gatherer._to_chunks(list(results)))
+            for chunk in added:
+                number = flare_numbers.get(chunk.id)
+                if number is None:
+                    number = len(flare_numbers) + 1
+                    flare_numbers[chunk.id] = number
+                    flare_added.append(chunk)
                 passages.append({
-                    "number": f"A{next(flare_numbers)}",
-                    "chunk_id": getattr(result, "chunk_id", "") or getattr(document, "id", ""),
-                    "title": getattr(document, "title", ""),
-                    "trust_level": trust,
-                    "body": str(getattr(result, "chunk_text", "") or "")[:500],
+                    "number": number,
+                    "chunk_id": chunk.id,
+                    "title": chunk.title,
+                    "trust_level": chunk.trust_level,
+                    "body": chunk.snippet[:500],
                 })
             return render_evidence_block(passages, evidence_boundary)
+
+        def with_flare_passages(
+            citation_payload: list[dict], chunk_list: list[EvidenceChunk]
+        ) -> tuple[list[dict], list[EvidenceChunk]]:
+            """Number FLARE's added chunks after the shown sources, so existing numbers never move."""
+            if not flare_added:
+                return citation_payload, chunk_list
+            shown = len(citation_payload)
+            added_ids = {chunk.id for chunk in flare_added}
+            _, added_citations = self._compressor.format_passages(flare_added)
+            for citation, chunk in zip(added_citations, flare_added, strict=True):
+                citation["citation_number"] = flare_numbers[chunk.id]
+                citation["trust_level"] = chunk.trust_level
+            merged_chunks = (
+                chunk_list[:shown]
+                + flare_added
+                + [chunk for chunk in chunk_list[shown:] if chunk.id not in added_ids]
+            )
+            return citation_payload + added_citations, merged_chunks
 
         def run_compression_step(
             step_name: str, chunk_list: list[EvidenceChunk]
@@ -2141,11 +2197,14 @@ class Orchestrator:
             context_text: str,
             citation_payload: list[dict],
             conflict_text: str,
+            chunk_list: list[EvidenceChunk],
             allow_flare: bool = True,
             extra_details: dict[str, Any] | None = None,
-        ) -> tuple[str, dict]:
+        ) -> tuple[str, dict, list[dict], list[EvidenceChunk]]:
+            """Generate, then return the sources and chunks including any FLARE added."""
             if on_stage:
                 on_stage(step_name)
+            start_flare_numbering(citation_payload)
             # Emit progress for generation
             emit_progress(
                 step_name,
@@ -2305,8 +2364,11 @@ For each question:
                     gen_details["status"] = "error"
                     gen_details["error"] = PUBLIC_PROVIDER_ERROR_MESSAGE
 
+            citation_payload, chunk_list = with_flare_passages(citation_payload, chunk_list)
+            if flare_added:
+                gen_details["flare_sources_added"] = len(flare_added)
             record_step(self._make_step(step_name, gen_start, gen_start_time, gen_details))
-            return answer, gen_details
+            return answer, gen_details, citation_payload, chunk_list
 
         # Step 3: Context Compression (new!)
         context, citations, chunks = run_compression_step("compression", chunks)
@@ -2363,11 +2425,12 @@ Some retrieved sources disagree.
         ))
 
         # Step 4: Generation (with optional FLARE mid-generation retrieval)
-        answer, gen_details = await run_generation_step(
+        answer, gen_details, citations, chunks = await run_generation_step(
             "generation",
             context,
             citations,
             conflict_instruction,
+            chunks,
             allow_flare=True,
         )
         no_generator_reason = _no_generator_reason(gen_details)
@@ -2486,11 +2549,12 @@ Some retrieved sources disagree.
                     f"compression_contract_retry_{contract_retries}",
                     chunks,
                 )
-                answer, retry_gen_details = await run_generation_step(
+                answer, retry_gen_details, citations, chunks = await run_generation_step(
                     f"generation_contract_retry_{contract_retries}",
                     context,
                     citations,
                     conflict_instruction,
+                    chunks,
                     allow_flare=False,
                 )
                 no_generator_reason = _no_generator_reason(retry_gen_details)
@@ -2674,11 +2738,12 @@ Some retrieved sources disagree.
 
             if on_stage:
                 on_stage("generation_retry")
-            answer, retry_gen_details = await run_generation_step(
+            answer, retry_gen_details, citations, chunks = await run_generation_step(
                 "generation_retry",
                 context,
                 citations,
                 conflict_instruction,
+                chunks,
                 allow_flare=False,
                 extra_details={"retry": True},
             )
@@ -2726,6 +2791,7 @@ Some retrieved sources disagree.
         if conversation_id and self._memory is not None and not self._screening_changed_during_request():
             memory_result = self._memory.record_exchange(
                 conversation_id=conversation_id,
+                screening_revision=self._request_screening_revision(),
                 user_query=query,
                 answer=answer,
                 metadata={
@@ -2989,6 +3055,7 @@ Be helpful, accurate, and concise."""
         if conversation_id and self._memory is not None:
             memory_result = self._memory.record_exchange(
                 conversation_id=conversation_id,
+                screening_revision=self._request_screening_revision(),
                 user_query=query,
                 answer=answer,
                 metadata={"chunks_used": [], "sources_count": 0, "query_type": "direct"},
@@ -3220,7 +3287,8 @@ Be helpful, accurate, and concise."""
                 corpus_version = self._retrieval.get_corpus_version()
             # Create evidence chunks from records
             evidence_chunks = []
-            for doc_id, chunk in self._chunk_records:
+            # Records from text replaced since the snapshot are left out.
+            for doc_id, chunk in self._current_chunk_records():
                 # Basic reconstruction - title lookup would be better but this is sufficient for v1
                 evidence_chunks.append(EvidenceChunk(
                     id=f"{doc_id}-{chunk.index}",
