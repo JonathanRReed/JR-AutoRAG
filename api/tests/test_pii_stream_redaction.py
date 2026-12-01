@@ -540,3 +540,23 @@ def test_streaming_holds_back_enough_for_a_long_remembered_value():
             redactor.feed(raw[i:i + size])
         redactor.flush()
         assert "".join(emitted) == once, size
+
+
+def test_long_dotted_email_is_one_match_and_scans_quickly():
+    """A long dotted local part must not be enumerated suffix by suffix."""
+    import time
+
+    from app.core.pii_detector import PIIType, get_pii_detector, redact_text
+
+    address = "a." * 10000 + "a@example.com"
+    text = f"Contact {address} for details."
+
+    started = time.perf_counter()
+    matches = [m for m in get_pii_detector().detect(text).matches if m.pii_type is PIIType.EMAIL]
+    elapsed = time.perf_counter() - started
+
+    assert len(matches) == 1
+    assert matches[0].text == address
+    assert elapsed < 1.0, f"email scan took {elapsed:.2f}s"
+    redacted, changed = redact_text(text)
+    assert changed and "example.com" not in redacted and "a.a.a" not in redacted

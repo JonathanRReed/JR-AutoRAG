@@ -164,6 +164,13 @@ _OVERLAPPING_PATTERNS = {
     for pii_type, pattern in PII_PATTERNS.items()
 }
 
+# Patterns whose matches are unbounded in length and never rejected after
+# matching. The overlapping search is for bounded numeric values, where a
+# rejected window (a failed Luhn check) can hide a valid one. Applied to an
+# email it enumerates every suffix of a long dotted local part: 10,000 "a."
+# before the "@" gave 20,001 matches and about 200 MB of substrings.
+_SINGLE_PASS_TYPES = frozenset({PIIType.EMAIL})
+
 # A date is only treated as a date of birth when one of these words sits
 # close to it. Ordinary dates ("inspected on 2025-11-30") are left alone.
 _BIRTH_CONTEXT = re.compile(
@@ -279,10 +286,18 @@ class PIIDetector:
                 continue
 
             # Every start position is tried, so a match does not hide an
-            # overlapping one (see _OVERLAPPING_PATTERNS).
-            for found in _OVERLAPPING_PATTERNS[pii_type].finditer(text):
-                start, end = found.span(1)
-                value = found.group(1)
+            # overlapping one (see _OVERLAPPING_PATTERNS). An email match is
+            # already maximal and nothing later can reject it, so it is
+            # scanned once: trying every start position of a long dotted
+            # token would report every suffix as its own match.
+            if pii_type in _SINGLE_PASS_TYPES:
+                candidates = ((found.span(), found.group()) for found in pattern.finditer(text))
+            else:
+                candidates = (
+                    (found.span(1), found.group(1))
+                    for found in _OVERLAPPING_PATTERNS[pii_type].finditer(text)
+                )
+            for (start, end), value in candidates:
                 if pii_type is PIIType.DATE_OF_BIRTH and not _has_birth_context(
                     text, start, end
                 ):
