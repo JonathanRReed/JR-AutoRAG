@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from ..core.audit import AuditAction, AuditEntry, get_audit_log
 from ..core.documents import Document
 from ..services import ServiceContainer, get_container
+from .audit_trail import document_id_for_chunk as _document_id_for_chunk
 from .documents import (
     _create_acl_for_new_document,
     _invalidate_query_caches_after_document_mutation,
@@ -43,25 +44,6 @@ POISON_MARKER_VALUE = "true"
 
 def _is_poison_document(doc: Document) -> bool:
     return (doc.metadata or {}).get(POISON_MARKER_KEY) == POISON_MARKER_VALUE
-
-
-def _document_id_for_chunk(chunk_id: str, known_document_ids: set[str]) -> str | None:
-    """Return the stored document a chunk id belongs to, or None.
-
-    Ordinary chunks are ``{document_id}-{index}``. RAPTOR adds
-    ``{document_id}_overview`` and ``{document_id}_{child}_summary``, and graph
-    retrieval adds ``community_{id}``, which belongs to no single document. Ids
-    are matched against the document store so a synthetic id is never reported
-    as a document.
-    """
-    if chunk_id in known_document_ids:
-        return chunk_id
-    matches = [
-        doc_id
-        for doc_id in known_document_ids
-        if chunk_id.startswith(f"{doc_id}-") or chunk_id.startswith(f"{doc_id}_")
-    ]
-    return max(matches, key=len) if matches else None
 
 
 def _is_production_env() -> bool:

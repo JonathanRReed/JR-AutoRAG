@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
+from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
 from ..embedding_profiles import EMBEDDING_PROFILES
@@ -16,6 +17,7 @@ from ..schemas.config import (
     RetrievalDefaults,
 )
 from ..services import ServiceContainer, get_container
+from . import audit_trail
 
 router = APIRouter()
 
@@ -99,10 +101,12 @@ def read_config(container: ServiceContainer = Depends(get_container)):
 @router.put("", response_model=AppConfig)
 def update_config(
     cfg: AppConfig,
+    request: Request,
     container: ServiceContainer = Depends(get_container),
     active_profile: str | None = Query(default=None, description="Optional provider profile to activate"),
 ):
     try:
+        before = container.config_store.read()
         if active_profile and cfg.provider_profiles:
             profile = next((p for p in cfg.provider_profiles if p.name == active_profile), None)
             if not profile:
@@ -112,9 +116,13 @@ def update_config(
         sanitized = container.prepare_config_for_storage(cfg)
         container.apply_config(sanitized)
         stored = container.config_store.write(sanitized)
-        return stored
     except Exception as e:
+        audit_trail.record_config_failure(request, "put_config", e)
         raise HTTPException(status_code=400, detail=str(e)) from e
+    audit_trail.record(
+        request, AuditAction.CONFIG_CHANGE, audit_trail.config_change_details(before, stored, "put_config")
+    )
+    return stored
 
 
 @router.post("/models", response_model=list[str])
@@ -336,6 +344,7 @@ def get_active_preset(container: ServiceContainer = Depends(get_container)):
 @router.post("/presets/{preset_name}", response_model=AppConfig)
 def apply_preset(
     preset_name: str,
+    request: Request,
     container: ServiceContainer = Depends(get_container),
 ):
     """Apply a retrieval preset to the current configuration."""
@@ -346,8 +355,14 @@ def apply_preset(
             detail=f"Preset '{preset_name}' not found. Available: {list(RETRIEVAL_PRESETS.keys())}"
         )
 
-    cfg = container.config_store.read()
+    before = container.config_store.read()
+    cfg = before.model_copy(deep=True)
     cfg.retrieval = RETRIEVAL_PRESETS[preset_name_lower].model_copy()
     stored = container.config_store.write(cfg)
     container.apply_config(stored)
+    audit_trail.record(
+        request,
+        AuditAction.CONFIG_CHANGE,
+        audit_trail.config_change_details(before, stored, f"preset:{preset_name_lower}"),
+    )
     return stored

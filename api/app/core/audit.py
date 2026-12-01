@@ -27,6 +27,7 @@ class AuditAction(str, Enum):
     INGEST = "ingest"
     DELETE = "delete"
     CONFIG_CHANGE = "config_change"
+    TRUST_CHANGE = "trust_change"
     AUTH_SUCCESS = "auth_success"
     AUTH_FAILURE = "auth_failure"
     EXPORT = "export"

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, get_acl_store, resolve_acl_defaults
 from ..core.documents import content_sha256
 from ..core.onboarding import create_onboarding_flow, get_example_queries, get_sample_documents
+from . import audit_trail
 from .documents import _forget_conversations
 from ..services import ServiceContainer, get_container
 
@@ -119,6 +121,12 @@ def seed_demo_corpus(
         _verify_shipped_document(container, result.document_id)
         seeded.append({"id": result.document_id, "title": result.title})
 
+    audit_trail.record(request, AuditAction.INGEST, {
+        "source": "demo_seed",
+        "seeded": seeded,
+        "seeded_trust_level": "verified",
+        "refreshed": skipped,
+    })
     return {
         "seeded": seeded,
         "skipped": skipped,
@@ -149,4 +157,9 @@ def clear_demo_corpus(
     if deleted:
         container.retrieval_engine.build()
         _forget_conversations(container)
+    audit_trail.record(request, AuditAction.DELETE, {
+        "source": "demo_clear",
+        "documents": [{"id": doc.id, "title": doc.title} for doc in demo_docs],
+        "count": deleted,
+    })
     return {"deleted": deleted, "document_count": len(container.document_store.list())}
