@@ -337,3 +337,120 @@ def test_legacy_copy_skipped_without_jr_data_dir(isolated: Path) -> None:
 def test_default_stays_in_cwd_data(isolated: Path) -> None:
     assert paths.get_data_dir() == isolated / "start" / "data"
     assert persistence.IndexPersistence()._base_path == isolated / "start" / "data" / "indexes"
+
+
+def _legacy_and_state(isolated: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, bytes]) -> tuple[Path, Path]:
+    legacy = isolated / "start" / "data"
+    legacy.mkdir(exist_ok=True)
+    for name, data in files.items():
+        (legacy / name).write_bytes(data)
+    state_dir = isolated / "state"
+    state_dir.mkdir(exist_ok=True)
+    monkeypatch.setenv("JR_DATA_DIR", str(state_dir))
+    return legacy, state_dir
+
+
+def _fail_copies_of(monkeypatch: pytest.MonkeyPatch, failing_name: str) -> None:
+    real_copy2 = paths.shutil.copy2
+
+    def copy2(source, destination, *args, **kwargs):
+        if Path(source).name == failing_name:
+            raise OSError("disk full")
+        return real_copy2(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(paths.shutil, "copy2", copy2)
+
+
+@pytest.mark.parametrize("name", ["document_acls.json", ".vault_key", "secrets.vault"])
+def test_failed_copy_of_a_required_file_stops_startup(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Carrying on without the ACL file or the vault key would open documents or lose keys."""
+    _legacy_and_state(isolated, monkeypatch, {name: b"needed"})
+    _fail_copies_of(monkeypatch, name)
+
+    with pytest.raises(paths.LegacyMigrationError) as raised:
+        paths.migrate_legacy_files()
+
+    assert name in str(raised.value)
+    assert "JR_DATA_DIR" in str(raised.value)
+
+
+def test_failed_acl_copy_keeps_the_service_from_starting(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _legacy_and_state(isolated, monkeypatch, {"document_acls.json": b'{"doc": {"public": false}}'})
+    _fail_copies_of(monkeypatch, "document_acls.json")
+
+    with pytest.raises(paths.LegacyMigrationError):
+        ServiceContainer()
+
+
+def test_failed_copy_of_an_optional_file_only_warns(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, state_dir = _legacy_and_state(isolated, monkeypatch, {"config_snapshots.json": b"{}"})
+    _fail_copies_of(monkeypatch, "config_snapshots.json")
+
+    with caplog.at_level(logging.WARNING, logger="app.core.paths"):
+        paths.migrate_legacy_files()
+
+    assert not (state_dir / "config_snapshots.json").exists()
+    assert any("Could not copy config_snapshots.json" in r.getMessage() for r in caplog.records)
+
+
+def test_vault_key_is_copied_before_the_vault(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """If the vault copy fails, the data directory holds the key alone, never a vault without its key."""
+    _, state_dir = _legacy_and_state(
+        isolated, monkeypatch, {".vault_key": b"key-bytes", "secrets.vault": b"vault-bytes"}
+    )
+    _fail_copies_of(monkeypatch, "secrets.vault")
+
+    with pytest.raises(paths.LegacyMigrationError):
+        paths.migrate_legacy_files()
+
+    assert (state_dir / ".vault_key").read_bytes() == b"key-bytes"
+    assert not (state_dir / "secrets.vault").exists()
+
+
+def test_copy_without_hard_links_publishes_a_complete_file(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, state_dir = _legacy_and_state(isolated, monkeypatch, {"document_acls.json": b'{"doc": {"public": false}}'})
+    target = state_dir / "document_acls.json"
+    sizes_seen: list[int] = []
+    real_replace = paths.os.replace
+
+    def no_hard_links(source, destination):
+        raise OSError("operation not supported")
+
+    def watching_replace(source, destination):
+        sizes_seen.append(Path(source).stat().st_size)
+        assert not Path(destination).exists()
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(paths.os, "link", no_hard_links)
+    monkeypatch.setattr(paths.os, "replace", watching_replace)
+
+    paths.migrate_legacy_file("document_acls.json")
+
+    assert sizes_seen == [len(b'{"doc": {"public": false}}')]
+    assert target.read_bytes() == b'{"doc": {"public": false}}'
+    assert [p.name for p in state_dir.iterdir()] == ["document_acls.json"]
+
+
+def test_vault_that_cannot_be_read_is_set_aside_not_overwritten(tmp_path: Path) -> None:
+    """The wrong key must not cost the operator every stored secret."""
+    from app.core.secrets_vault import EncryptedVaultBackend
+
+    vault_path = tmp_path / "secrets.vault"
+    original = EncryptedVaultBackend(vault_path=vault_path, encryption_key="first-passphrase")
+    original.set("PROVIDER_KEY", "sk-original")
+    stored = vault_path.read_bytes()
+
+    other = EncryptedVaultBackend(vault_path=vault_path, encryption_key="another-passphrase")
+    assert other.get("PROVIDER_KEY") is None
+    other.set("NEW_KEY", "sk-new")
+
+    backups = [p for p in tmp_path.iterdir() if p.name.startswith("secrets.vault.unreadable-")]
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == stored
+    reopened = EncryptedVaultBackend(vault_path=backups[0], encryption_key="first-passphrase")
+    assert reopened.get("PROVIDER_KEY") == "sk-original"
+    assert EncryptedVaultBackend(vault_path=vault_path, encryption_key="another-passphrase").get("NEW_KEY") == "sk-new"

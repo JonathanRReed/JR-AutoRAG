@@ -125,8 +125,9 @@ class EncryptedVaultBackend:
             )
 
         if vault_path is None:
-            vault_path = migrate_legacy_file("secrets.vault")
+            # Key first, so a vault never sits in the data directory without it.
             migrate_legacy_file(".vault_key")
+            vault_path = migrate_legacy_file("secrets.vault")
         self.vault_path = vault_path
         self._fernet: Fernet | None = None
         self._data: dict[str, str] = {}
@@ -194,12 +195,37 @@ class EncryptedVaultBackend:
                 for k, v in vault_data.get("metadata", {}).items()
             }
         except Exception as e:
-            print(f"Warning: Could not load vault: {e}")
+            print(f"Warning: Could not load vault: {type(e).__name__}")
             self._data = {}
             self._metadata = {}
+            # The file is there and this key cannot read it. Remember that, so
+            # the next save sets it aside instead of writing over it.
+            self._unreadable = True
+
+    def _set_aside_unreadable_vault(self) -> None:
+        """Move a vault this key cannot read out of the way before saving a new one.
+
+        An unreadable vault usually means the wrong key, not a lost one: the
+        key file was not copied with it, or AUTORAG_VAULT_KEY changed. Saving
+        over it would destroy every stored secret for good, so it is renamed
+        and left for the operator.
+        """
+        if not getattr(self, "_unreadable", False) or not self.vault_path.exists():
+            self._unreadable = False
+            return
+        backup = self.vault_path.with_name(
+            f"{self.vault_path.name}.unreadable-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
+        )
+        os.replace(self.vault_path, backup)
+        self._unreadable = False
+        print(
+            f"Warning: {self.vault_path.name} could not be read with the current key. "
+            f"It was kept as {backup.name} and a new vault was started."
+        )
 
     def _save(self) -> None:
         """Save vault to disk."""
+        self._set_aside_unreadable_vault()
         vault_data = {
             "secrets": self._data,
             "metadata": {
