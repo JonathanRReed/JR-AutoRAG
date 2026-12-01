@@ -38,7 +38,13 @@ from .documents import content_sha256
 from .conflict_detector import ConflictDetector
 from .decision_logger import get_decision_logger
 from .evidence_contract import EvidenceContract
-from .evidence_framing import evidence_rule, new_boundary, order_by_trust, render_evidence_block
+from .evidence_framing import (
+    evidence_rule,
+    new_boundary,
+    order_by_trust,
+    plain_evidence_text,
+    render_evidence_block,
+)
 
 # SOTA enhancements
 from .flare import FLAREConfig, FLAREGenerator
@@ -2700,8 +2706,11 @@ class Orchestrator:
             )
 
             if provider is None:
+                # The framed block is model input. A person gets the passages
+                # without the boundary and label lines.
                 answer = (
-                    f"(No provider configured.) Context summary:\n{context_text}"
+                    "(No provider configured.) Context summary:\n"
+                    f"{plain_evidence_text(context_text, evidence_boundary)}"
                     if context_text
                     else "No documents ingested yet."
                 )
@@ -3723,6 +3732,7 @@ Be helpful, accurate, and concise."""
                 "title": c.title,
                 "snippet_preview": redactor.clip(c.snippet, 200),
                 "score": c.score,
+                "trust_level": getattr(c, "trust_level", "unverified"),
             }
             for c in chunks[:5]
         ]
