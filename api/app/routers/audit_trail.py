@@ -74,10 +74,16 @@ def query_details(result: dict[str, Any], known_document_ids: set[str]) -> dict[
     """Trace id, cache use and document ids of a query result. No question or answer text."""
     metrics = result.get("metrics") or {}
     chunk_ids = [str(chunk.get("id", "")) for chunk in result.get("chunks") or [] if isinstance(chunk, dict)]
+    unattributed = [cid for cid in chunk_ids if cid and document_id_for_chunk(cid, known_document_ids) is None]
     return {
         "trace_id": result.get("trace_id"),
         "from_cache": bool(result.get("from_cache") or metrics.get("cache_hit")),
         "documents_used": _document_ids(chunk_ids, known_document_ids),
+        # Chunks that belong to no single stored document, such as a graph
+        # community summary built from several. Their contributing documents
+        # are not in the query result, so the entry says how many there were
+        # instead of reading as a complete list.
+        "unattributed_chunks": len(unattributed),
         "documents_withheld": sorted({
             str(source.get("document_id"))
             for source in result.get("withheld_sources") or []

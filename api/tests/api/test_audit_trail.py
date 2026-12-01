@@ -324,12 +324,31 @@ def test_query_writes_trace_and_document_ids_but_no_question_or_answer(answering
         "trace_id": resp.json()["trace_id"],
         "from_cache": False,
         "documents_used": [used],
+        "unattributed_chunks": 0,
         "documents_withheld": [withheld],
     }
     assert entry["duration_ms"] == 12.5
     audit_text = _audit_text(tmp_path)
     assert "QUESTION-MARKER-7731" not in audit_text
     assert "ANSWER-MARKER-4402" not in audit_text
+
+
+def test_query_details_count_chunks_that_belong_to_no_single_document() -> None:
+    """A graph community summary has no one document. The entry says so."""
+    from app.routers.audit_trail import query_details
+
+    details = query_details(
+        {
+            "trace_id": "t1",
+            "chunks": [{"id": "doc-a-0"}, {"id": "doc-a_overview"}, {"id": "community_7"}],
+            "withheld_sources": [],
+            "metrics": {},
+        },
+        {"doc-a"},
+    )
+
+    assert details["documents_used"] == ["doc-a"]
+    assert details["unattributed_chunks"] == 1
 
 
 def test_streamed_query_writes_a_query_entry(answering, tmp_path) -> None:
