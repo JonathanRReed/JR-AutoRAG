@@ -416,3 +416,127 @@ def test_detector_redact_and_mask_use_merged_spans():
     assert len(masked) == len(text)
     # Only the last four digits of each masked value are shown.
     assert re.findall(r"\d+", masked) == ["2024", "1111", "1111"], masked
+
+
+# ---------------------------------------------------------------------------
+# Third re-check of #182: clip_text context, value memory boundaries and cost
+# ---------------------------------------------------------------------------
+
+_DATE = re.compile(r"\d{2}/\d{2}/\d{4}")
+
+
+def test_clip_text_drops_a_date_whose_birth_context_is_cut_off():
+    text = "Record 01/02/1985, she was born then."
+    # Cutting after the date would keep it and drop "born": alone, the kept
+    # date is no longer a date of birth and survives redaction.
+    assert redact_text(text)[0] == "Record [DATE_OF_BIRTH_REDACTED], she was born then."
+    for limit in range(len("Record 01/02/1985"), len(text) - len("rn then.")):
+        clipped = clip_text(text, limit)
+        assert "01/02/1985" not in redact_text(clipped)[0], (limit, clipped)
+    # Context before the date is kept with it, so the date stays.
+    assert clip_text("She was born 01/02/1985, filed.", 24) == "She was born 01/02/1985,"
+
+
+def test_clip_text_prefix_redacts_the_same_alone_property():
+    """For random texts with dates and birth words on either side, and random
+    cut lengths, the clipped text never shows a date that redacting the
+    whole text removed."""
+    rng = random.Random(1682)
+    fillers = ["record", "filed", "on", "the", "payroll", "she", "was", "and", "updated", "x"]
+    births = ["born", "dob", "d.o.b.", "birth", "birthday"]
+    for _ in range(1500):
+        words = []
+        for _ in range(rng.randint(3, 14)):
+            roll = rng.random()
+            if roll < 0.25:
+                words.append(f"{rng.randint(1, 12):02d}/{rng.randint(1, 28):02d}/{rng.randint(1950, 2010)}")
+            elif roll < 0.4:
+                words.append(rng.choice(births))
+            else:
+                words.append(rng.choice(fillers))
+        text = " ".join(words)
+        full = redact_text(text)[0]
+        removed = set(_DATE.findall(text)) - set(_DATE.findall(full))
+        limit = rng.randint(0, len(text))
+        clipped = clip_text(text, limit)
+        assert text.startswith(clipped) and len(clipped) <= limit
+        shown = redact_text(clipped)[0]
+        assert not removed & set(_DATE.findall(shown)), (text, limit, clipped)
+
+
+def test_value_memory_registers_only_maximal_values():
+    memory = PIIValueMemory()
+    memory.register("Write to Dana.Whitfield@example.com today")
+    assert len(memory) == 1
+    # The pieces the overlapping search also matches are not registered: a
+    # piece is only redacted where the pattern pass itself finds it.
+    found = memory.find("x .whitfield@example.com whitfield@example.com Dana.Whitfield@example.com")
+    assert [m.text for m in found] == ["Dana.Whitfield@example.com"]
+
+
+def test_remembered_email_is_not_matched_inside_a_longer_address():
+    memory = PIIValueMemory()
+    memory.register("mail dana@example.com")
+    assert [m.text for m in memory.find("mail dana@example.com.")] == ["dana@example.com"]
+    assert memory.find("mail xdana@example.com") == []
+    assert memory.find("mail dana@example.community") == []
+    assert memory.find("mail dana@example.com.au") == []
+
+
+def test_remembered_ip_keeps_the_patterns_guards():
+    memory = PIIValueMemory()
+    memory.register("Gateway 1.1.1.1 is down")
+    assert len(memory) == 1
+    for text in ("version1.1.1.1", "v1.1.1.1", "version 1.1.1.1", "2.1.1.1.1", "1.1.1.1.5"):
+        assert redact_text(text, memory=memory)[0] == text, text
+    assert redact_text("ping 1.1.1.1.", memory=memory)[0] == "ping [IP_ADDRESS_REDACTED]."
+
+
+def test_remembered_date_is_not_matched_inside_a_longer_number():
+    memory = PIIValueMemory()
+    memory.register("born 03/14/1985")
+    for text in ("ref 103/14/19850", "ref 2-03/14/1985", "ref 03/14/1985-7", "id 03141985123"):
+        assert redact_text(text, memory=memory)[0] == text, text
+    assert redact_text("on 03/14/1985.", memory=memory)[0] == "on [DATE_OF_BIRTH_REDACTED]."
+    assert redact_text("(03141985)", memory=memory)[0] == "([DATE_OF_BIRTH_REDACTED])"
+
+
+def test_value_memory_is_capped_and_its_lookup_does_not_grow_with_values():
+    import time
+
+    from app.core.pii_detector import MAX_REMEMBERED_VALUES
+
+    memory = PIIValueMemory()
+    values = [f"user{i}@example.com" for i in range(3000)]
+    values += [f"(214) 555-{i:04d}" for i in range(3000)]
+    started = time.perf_counter()
+    memory.register(*[f"contact {value} on file" for value in values])
+    assert len(memory) == MAX_REMEMBERED_VALUES
+    assert memory.full
+    # Values past the cap are still redacted by the pattern pass.
+    assert redact_text(f"write to {values[2999]}", memory=memory)[0] == "write to [EMAIL_REDACTED]"
+    text = " ".join(values[:50]) + " and 2145550007 again"
+    for _ in range(200):
+        out = redact_text(text, memory=memory)[0]
+    assert "2145550007" not in out
+    assert time.perf_counter() - started < 20
+
+
+def test_streaming_holds_back_enough_for_a_long_remembered_value():
+    """A merged span can be longer than any single pattern match. The stream
+    holds back enough to see a remembered value with spaces whole."""
+    memory = PIIValueMemory()
+    long_value = "1234 5678 9012 3456 7890 1234 5678 9012 3456 7890"
+    assert len(long_value) > STREAM_HOLD_BACK
+    memory._add(long_value, PIIType.CREDIT_CARD)
+    memory._rebuild_lookup()
+    raw = f"Numbers {long_value} end of the line here"
+    once = redact_text(raw, memory=memory)[0]
+    assert once == "Numbers [CREDIT_CARD_REDACTED] end of the line here"
+    for size in (1, 3, 5):
+        emitted: list[str] = []
+        redactor = StreamingRedactor(emitted.append, memory=memory)
+        for i in range(0, len(raw), size):
+            redactor.feed(raw[i:i + size])
+        redactor.flush()
+        assert "".join(emitted) == once, size

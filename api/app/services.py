@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import tempfile
 from functools import lru_cache
@@ -28,8 +29,11 @@ from .core import (
     SmartPlanner,  # Phase 2: Smart planning
     TelemetryStore,
 )
+from .core.orchestrator import planner_config_state, restore_planner_config_state
 from .core.paths import configured_data_dir, migrate_legacy_files, set_active_data_dir
 from .schemas.config import AppConfig
+
+logger = logging.getLogger(__name__)
 
 
 def _build_retrieval_config(cfg: AppConfig) -> HybridConfig:
@@ -281,23 +285,85 @@ class ServiceContainer:
             registry.ensure_runtime_allowed("llm")
 
     def apply_config(self, cfg: AppConfig) -> None:
-        # The shared registry is what /config/policy, the posture report and
-        # the install report read. It moves to the new config only after the
-        # orchestrator has taken it, so a failed update leaves every report
-        # describing the config that is still running.
+        """Apply ``cfg`` to the running service, all or nothing.
+
+        Everything the new config needs (provider, retrieval and binary
+        retrieval configs) is built before anything changes. If a later step
+        fails, the planners, the orchestrator and the retrieval engine are put
+        back as they were and the error is raised, so the service keeps
+        running the previous config and every report agrees with it. The
+        shared registry, which /config/policy, the posture report and the
+        install report read, moves to the new config only after every other
+        step has succeeded.
+        """
         self._enforce_runtime_policy(cfg)
-        self.simple_planner.rebuild(cfg)
-        self.smart_planner.rebuild(cfg)
-        self.planner = self.smart_planner if cfg.retrieval.planner_mode != "simple" else self.simple_planner
-        self.orchestrator.set_planner(self.planner)
         retrieval_config = _build_retrieval_config(cfg)
-        self.retrieval_engine.reconfigure(retrieval_config)
-        self.orchestrator.rebuild(cfg, policy_registry=LocalFirstRegistry(cfg))
+        bq_settings = (
+            self._build_bq_config(cfg) if hasattr(self.retrieval_engine, "set_bq_config") else None
+        )
+        provider = self.orchestrator.build_provider(cfg)
+
+        previous_screening_policy = self.orchestrator.screening_policy()
+        snapshot = self._config_snapshot()
+        try:
+            self.simple_planner.rebuild(cfg)
+            self.smart_planner.rebuild(cfg)
+            self.planner = self.smart_planner if cfg.retrieval.planner_mode != "simple" else self.simple_planner
+            self.orchestrator.set_planner(self.planner)
+            self.retrieval_engine.reconfigure(retrieval_config)
+            self.orchestrator.rebuild(
+                cfg,
+                policy_registry=LocalFirstRegistry(cfg),
+                provider=provider,
+                update_screening=False,
+            )
+            if bq_settings is not None:
+                bq_config, bq_enabled = bq_settings
+                self.retrieval_engine.set_bq_config(bq_config, enabled=bq_enabled, rebuild=True)
+        except BaseException:
+            self._restore_config_snapshot(snapshot)
+            raise
+        # Clearing conversation memory and advancing the screening revision
+        # cannot be undone, so they wait until every step has succeeded.
+        self.orchestrator.apply_screening_inputs(previous_screening_policy)
         self.local_first.refresh(cfg)
 
-        if hasattr(self.retrieval_engine, "set_bq_config"):
-            bq_config, bq_enabled = self._build_bq_config(cfg)
-            self.retrieval_engine.set_bq_config(bq_config, enabled=bq_enabled, rebuild=True)
+    def _config_snapshot(self) -> dict:
+        engine = self.retrieval_engine
+        return {
+            "planner": self.planner,
+            "planners": [
+                (planner, planner_config_state(planner))
+                for planner in (self.simple_planner, self.smart_planner)
+            ],
+            "orchestrator": self.orchestrator.config_state(),
+            "retrieval": getattr(engine, "_config", None),
+            "bq": (
+                (engine._bq_config, engine._bq_enabled)
+                if hasattr(engine, "_bq_config") and hasattr(engine, "_bq_enabled")
+                else None
+            ),
+        }
+
+    def _restore_config_snapshot(self, snapshot: dict) -> None:
+        """Put back what apply_config changed. Each step is tried on its own."""
+        self.planner = snapshot["planner"]
+        for planner, state in snapshot["planners"]:
+            restore_planner_config_state(planner, state)
+        self.orchestrator.restore_config_state(snapshot["orchestrator"])
+        engine = self.retrieval_engine
+        previous = snapshot["retrieval"]
+        if previous is not None and getattr(engine, "_config", None) is not previous:
+            try:
+                engine.reconfigure(previous)
+            except Exception as exc:  # pragma: no cover - best effort
+                logger.error("Could not restore the retrieval config: %s", type(exc).__name__)
+        bq = snapshot["bq"]
+        if bq is not None and (engine._bq_config, engine._bq_enabled) != bq:
+            try:
+                engine.set_bq_config(bq[0], enabled=bq[1], rebuild=True)
+            except Exception as exc:  # pragma: no cover - best effort
+                logger.error("Could not restore the binary retrieval config: %s", type(exc).__name__)
 
 
 @lru_cache(maxsize=1)

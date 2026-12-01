@@ -1095,3 +1095,153 @@ async def test_planner_failure_log_holds_only_the_exception_type(capsys):
     out = capsys.readouterr().out
     assert "ValueError" in out
     assert_no_pii(out, "log")
+
+
+# ---------------------------------------------------------------------------
+# Third re-check of #182: failed config updates, value memory cap, the
+# echoed conversation_id
+# ---------------------------------------------------------------------------
+
+
+def _reported_redaction(client) -> dict[str, bool]:
+    policy = client.get("/config/policy").json()
+    posture = client.get("/security/posture").json()
+    report = client.get("/install/report").json()
+    return {
+        "policy.active": policy["pii_redaction"]["active"],
+        "policy.required": policy["pii_redaction"]["required"],
+        "policy.data_policy": policy["data_policy"]["pii_redaction_required"],
+        "policy.guardrails": policy["guardrails"]["pii_redaction_active"],
+        "posture.active": posture["settings"]["pii_redaction_active"],
+        "posture.required": posture["settings"]["pii_redaction_required"],
+        "report.active": report["policy"]["pii_redaction"]["active"],
+        "report.data_policy": report["policy"]["data_policy"]["pii_redaction_required"],
+    }
+
+
+def _fail_provider_build(container, monkeypatch):
+    def refuse(provider_config):
+        raise RuntimeError("provider could not be built")
+
+    monkeypatch.setattr(container.provider_factory, "build", refuse)
+
+
+def _fail_retrieval_reconfigure(container, monkeypatch):
+    def refuse(config, rebuild=None):
+        raise RuntimeError("retrieval reconfigure failed")
+
+    monkeypatch.setattr(container.retrieval_engine, "reconfigure", refuse)
+
+
+def _fail_bq_config(container, monkeypatch):
+    def refuse(config, enabled=None, rebuild=True):
+        raise RuntimeError("binary retrieval config failed")
+
+    monkeypatch.setattr(container.retrieval_engine, "set_bq_config", refuse)
+
+
+@pytest.mark.parametrize("required_before", [True, False])
+@pytest.mark.parametrize(
+    "fail", [_fail_provider_build, _fail_retrieval_reconfigure, _fail_bq_config],
+    ids=["provider_build", "retrieval_reconfigure", "bq_config"],
+)
+def test_failed_config_update_changes_nothing(client, monkeypatch, required_before, fail):
+    """A PUT /config that fails part way leaves the running config in place."""
+    from app.schemas.config import ProviderConfig
+    from app.services import get_container
+
+    container = client.app.dependency_overrides[get_container]()
+    before = container.config_store.read().model_copy(deep=True)
+    before.data_policy.pii_redaction_required = required_before
+    container.apply_config(before)
+    container.config_store.write(before)
+    assert container.orchestrator.pii_redaction_state().active is required_before
+    reported_before = _reported_redaction(client)
+    assert set(reported_before.values()) == {required_before}
+    planners_before = (container.simple_planner._config, container.smart_planner._config)
+    planner_before = container.planner
+    retrieval_before = container.retrieval_engine._config
+
+    update = before.model_copy(deep=True)
+    update.data_policy.pii_redaction_required = not required_before
+    update.retrieval.planner_mode = "simple" if before.retrieval.planner_mode != "simple" else "smart"
+    update.retrieval.top_n = before.retrieval.top_n + 1
+    update.provider = ProviderConfig(name="ollama", base_url="http://127.0.0.1:11434", model="fake-model")
+    fail(container, monkeypatch)
+    response = client.put("/config", json=update.model_dump(mode="json"))
+    assert response.status_code == 400, response.text
+
+    orchestrator = container.orchestrator
+    assert orchestrator.pii_redaction_state().active is required_before
+    assert orchestrator._config.data_policy.pii_redaction_required is required_before
+    assert _reported_redaction(client) == reported_before
+    assert container.planner is planner_before and orchestrator._planner is planner_before
+    assert (container.simple_planner._config, container.smart_planner._config) == planners_before
+    assert container.retrieval_engine._config is retrieval_before
+    assert container.config_store.read().data_policy.pii_redaction_required is required_before
+
+    response = client.post("/query", json={"question": f"Who uses {EMAIL} and {PHONE}?"})
+    assert response.status_code == 200, response.text
+    if required_before:
+        assert_no_pii(response.text, "query response after a failed update")
+    else:
+        assert EMAIL in response.text, "redaction must stay off, as before the update"
+
+
+@pytest.mark.asyncio
+async def test_retrieval_with_thousands_of_values_reports_a_full_value_memory(tmp_path, monkeypatch):
+    import time
+
+    from app.core.pii_detector import MAX_REMEMBERED_VALUES
+
+    rows = [f"Contact {i}: user{i}@example.com, (214) 555-{i:04d}." for i in range(3000)]
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True, doc_text=" ".join(rows))
+    engine = pipeline["orchestrator"]._retrieval
+    # One chunk holds every row, so the retrieval carries all 6000 values.
+    engine.reconfigure(HybridConfig(
+        embedding_model="", use_reranking=False, recency_weight=0.0,
+        chunking_strategy=ChunkingStrategy.FIXED, rerank_top_k=5, chunk_size=200_000,
+    ))
+    assert len(engine._chunks) == 1
+
+    started = time.perf_counter()
+    result = await pipeline["orchestrator"].answer("Which contact uses user7@example.com?")
+    elapsed = time.perf_counter() - started
+
+    assert result["metrics"]["value_memory_full"] is True
+    assert MAX_REMEMBERED_VALUES < 6000
+    assert elapsed < 60, elapsed
+    for where, text in {"response": json.dumps(result), **persisted_text(pipeline)}.items():
+        assert "user7@example.com" not in text, where
+        assert "555-0007" not in text, where
+
+
+@pytest.mark.asyncio
+async def test_value_memory_flag_is_false_for_a_normal_request(tmp_path, monkeypatch):
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True)
+    result = await ask(pipeline)
+    assert result["metrics"]["value_memory_full"] is False
+
+
+@pytest.mark.parametrize(
+    "conversation_id",
+    [EMAIL, f"session {EMAIL}", PHONE, SSN, "conv/1", "x" * 129, " leading-space"],
+)
+def test_conversation_id_must_be_an_id(client, conversation_id):
+    for route in ("/query", "/query/stream"):
+        response = client.post(route, json={"question": "hello", "conversation_id": conversation_id})
+        assert response.status_code == 422, (route, response.text)
+        assert conversation_id not in response.text, "the error must not quote the value"
+
+
+def test_an_email_in_conversation_id_never_comes_back(client):
+    response = client.post("/query", json={"question": "hello", "conversation_id": f"conv-{EMAIL}"})
+    assert response.status_code == 422
+    assert EMAIL not in response.text
+
+
+@pytest.mark.parametrize("conversation_id", ["session-1", "3f2a9c1e-0b7d-4c55-9f1e-2a3b4c5d6e7f", "demo.test:2"])
+def test_id_shaped_conversation_ids_are_accepted_and_echoed(client, conversation_id):
+    response = client.post("/query", json={"question": "hello", "conversation_id": conversation_id})
+    assert response.status_code == 200, response.text
+    assert response.json()["metrics"]["conversation_id"] == conversation_id

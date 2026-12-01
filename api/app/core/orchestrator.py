@@ -130,6 +130,19 @@ def _no_generator_reason(gen_details: dict[str, Any]) -> str | None:
     return None
 
 
+_PLANNER_STATE_ATTRS = ("_config", "_provider")
+
+
+def planner_config_state(planner: Any) -> dict[str, Any]:
+    """The attributes a config update sets on a planner (rebuild, set_provider)."""
+    return {name: getattr(planner, name) for name in _PLANNER_STATE_ATTRS if hasattr(planner, name)}
+
+
+def restore_planner_config_state(planner: Any, state: dict[str, Any]) -> None:
+    for name, value in state.items():
+        setattr(planner, name, value)
+
+
 class _RequestRedactor:
     """PII redaction for one answer() call.
 
@@ -150,17 +163,18 @@ class _RequestRedactor:
         """Remember the values in text entering the request, in its full context."""
         if not self.active:
             return
-        for text in texts:
-            self.memory.register(text)
+        self.memory.register(*texts)
 
     def register_chunks(self, chunks: Any) -> None:
         """Register retrieved chunks by their original text, before any trimming."""
         if not self.active:
             return
+        texts: list[str | None] = []
         for chunk in chunks or []:
             original = getattr(chunk, "novelty_text", None)
-            self.memory.register(original if original is not None else getattr(chunk, "snippet", None))
-            self.memory.register(getattr(chunk, "title", None))
+            texts.append(original if original is not None else getattr(chunk, "snippet", None))
+            texts.append(getattr(chunk, "title", None))
+        self.memory.register(*texts)
 
     def retriever(self, retriever: Any) -> Any:
         """Wrap a retriever so the text it returns is registered (FLARE additions)."""
@@ -277,6 +291,9 @@ class _RequestRedactor:
         metrics = out.get("metrics")
         if isinstance(metrics, dict):
             metrics["pii_redacted"] = bool(metrics.get("pii_redacted")) or self.redacted
+            # The value memory stopped growing at its cap: values seen after
+            # that are redacted by the pattern pass only.
+            metrics["value_memory_full"] = bool(metrics.get("value_memory_full")) or self.memory.full
         return out
 
 
@@ -292,8 +309,7 @@ class _RegisteringRetriever:
 
     async def query(self, *args: Any, **kwargs: Any) -> Any:
         results = await self._target.query(*args, **kwargs)
-        for item in results or []:
-            self._redactor.register(getattr(item, "chunk_text", None))
+        self._redactor.register(*(getattr(item, "chunk_text", None) for item in results or []))
         return results
 
 
@@ -412,25 +428,108 @@ class Orchestrator:
         retrieval_config = getattr(self._config, "retrieval", None)
         return getattr(retrieval_config, "untrusted_directive_policy", POLICY_WITHHOLD)
 
-    def rebuild(self, config: AppConfig, policy_registry: LocalFirstRegistry | None = None) -> None:
-        """Apply ``config``.
+    def rebuild(
+        self,
+        config: AppConfig,
+        policy_registry: LocalFirstRegistry | None = None,
+        provider: Any = None,
+        *,
+        update_screening: bool = True,
+    ) -> None:
+        """Apply ``config``, all or nothing.
 
         ``policy_registry`` checks the provider against the new config's own
         policy when the shared registry has not been moved to it yet.
+        ``provider`` is the provider already built for ``config`` (see
+        ``build_provider``); without it, it is built here before anything
+        changes. If any step fails, every attribute this method assigns is
+        put back and the error is raised.
+
+        Clearing conversation memory and advancing the screening revision on
+        a policy change cannot be undone, so they run only once the update
+        has succeeded. A caller with later steps that can still fail passes
+        ``update_screening=False`` and calls ``apply_screening_inputs``
+        itself once they have succeeded.
         """
         registry = policy_registry or self._policy_registry
         if config.provider and registry is not None:
             registry.ensure_runtime_allowed("llm")
-        previous_policy = self._untrusted_directive_policy() if getattr(self, "_config", None) else None
-        self._config = config
+        if provider is None:
+            # Built before anything is assigned, so a provider that cannot be
+            # built leaves the running config in place.
+            provider = self.build_provider(config)
+        previous_policy = self.screening_policy()
+        state = self.config_state()
+        try:
+            self._apply_rebuild(config, provider)
+        except BaseException:
+            self.restore_config_state(state)
+            raise
+        if update_screening:
+            self.apply_screening_inputs(previous_policy)
+
+    def screening_policy(self) -> str | None:
+        """The running config's untrusted-directive policy, or None with no config."""
+        return self._untrusted_directive_policy() if getattr(self, "_config", None) else None
+
+    def apply_screening_inputs(self, previous_policy: str | None) -> None:
+        """Screening side effects of a config update that has succeeded.
+
+        A policy change drops cached answers and conversation memory, and the
+        durable screening revision advances when the policy or the detector
+        version differs from the one recorded, including across restarts.
+        """
         if previous_policy is not None and previous_policy != self._untrusted_directive_policy():
             self._forget_after_screening_change()
-        # Advances the durable screening revision when the policy or the
-        # detector version differs from the one recorded, including across restarts.
         self._source_screener.note_screening_inputs()
+
+    # Attributes rebuild() assigns. config_state()/restore_config_state()
+    # let a failed config update put all of them back.
+    _CONFIG_STATE_ATTRS = (
+        "_config",
+        "_planner",
+        "_provider",
+        "_document_trees",
+        "_hierarchy_ready",
+        "_chunk_records",
+        "_graph_rag",
+        "_graph_ready",
+        "_graph_scope_document_ids",
+        "_compressor",
+        "_artifact_source_digests",
+    )
+
+    def build_provider(self, config: AppConfig) -> Any:
+        """The provider ``config`` asks for, or None when it names none."""
+        return self._providers.build(config.provider) if config.provider else None
+
+    def config_state(self) -> dict[str, Any]:
+        """Snapshot of everything rebuild() changes, for restore_config_state().
+
+        That includes the planner's own config and provider, which rebuild()
+        sets on it.
+        """
+        state = {
+            name: getattr(self, name)
+            for name in self._CONFIG_STATE_ATTRS
+            if hasattr(self, name)
+        }
+        planner = getattr(self, "_planner", None)
+        state["__planner__"] = (planner, planner_config_state(planner))
+        return state
+
+    def restore_config_state(self, state: dict[str, Any]) -> None:
+        state = dict(state)
+        planner, planner_state = state.pop("__planner__", (None, {}))
+        for name, value in state.items():
+            setattr(self, name, value)
+        restore_planner_config_state(planner, planner_state)
+
+    def _apply_rebuild(self, config: AppConfig, provider: Any) -> None:
+        self._config = config
         self._planner.rebuild(config)
-        if config.provider:
-            self._provider = self._providers.build(config.provider)
+        if provider is not None:
+            self._provider = provider
         if hasattr(self._planner, "set_provider"):
             self._planner.set_provider(self._provider)
 

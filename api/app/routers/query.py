@@ -25,6 +25,7 @@ from ..schemas.query import (
     QueryRequest,
     QueryResponse,
     TraceOut,
+    conversation_id_error,
 )
 from ..services import ServiceContainer, get_container
 from .audit_trail import record_query
@@ -447,6 +448,17 @@ def _resolve_query_access(
     )
 
 
+def _check_conversation_id(payload: QueryRequest) -> None:
+    """Refuse a conversation_id that is not shaped like an id.
+
+    It is echoed in the response's metrics under an identifier key that PII
+    redaction leaves alone. The message is fixed: it never quotes the value.
+    """
+    error = conversation_id_error(payload.conversation_id)
+    if error:
+        raise HTTPException(status_code=422, detail=error)
+
+
 @router.post("", response_model=QueryResponse)
 async def ask(
     payload: QueryRequest,
@@ -460,6 +472,7 @@ async def ask(
             status_code=400,
             detail=f"Question exceeds maximum length of {MAX_QUESTION_LENGTH} characters",
         )
+    _check_conversation_id(payload)
     document_ids, cache_scope, memory_conversation_id = _resolve_query_access(
         payload, request, container
     )
@@ -490,6 +503,7 @@ async def ask_stream(
             status_code=400,
             detail=f"Question exceeds maximum length of {MAX_QUESTION_LENGTH} characters",
         )
+    _check_conversation_id(payload)
 
     document_ids, cache_scope, memory_conversation_id = _resolve_query_access(
         payload, request, container
