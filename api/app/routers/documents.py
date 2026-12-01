@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 
+from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.cache import get_cache_manager
 from ..core.document_acl import get_acl_enforcer, get_acl_store, resolve_acl_defaults
@@ -26,6 +27,7 @@ from ..schemas.documents import (
     IngestTextRequest,
 )
 from ..services import ServiceContainer, get_container
+from . import audit_trail
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -62,6 +64,17 @@ def _forget_conversations(container: ServiceContainer) -> None:
     memory = getattr(container, "memory", None)
     if memory is not None and hasattr(memory, "clear_all"):
         memory.clear_all()
+
+
+def _record_ingest(request: Request, result, existing: Document | None, *, source: str) -> None:
+    """`existing` is the document stored under the same title before the ingest, if any."""
+    audit_trail.record(request, AuditAction.INGEST, {
+        "source": source,
+        "document_id": result.document_id,
+        "title": result.title,
+        "replaced_existing": existing is not None and existing.id == result.document_id,
+        "chunk_count": result.chunk_count,
+    })
 
 
 def _document_out(doc: Document, trust: TrustRecord | None) -> DocumentOut:
@@ -161,6 +174,7 @@ def set_document_trust(
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
     expected = payload.content_sha256 or content_sha256(doc.text)
+    previous_level = effective_trust(doc, store.get_trust(document_id))
     try:
         record = store.set_trust(document_id, payload.trust_level, expected)
     except DocumentNotFoundError as exc:
@@ -173,10 +187,18 @@ def set_document_trust(
     _invalidate_query_caches_after_document_mutation()
     _forget_conversations(container)
     current = store.get(document_id) or doc
+    new_level = effective_trust(current, record)
+    audit_trail.record(request, AuditAction.TRUST_CHANGE, {
+        "document_id": document_id,
+        "title": current.title,
+        "from": previous_level,
+        "to": new_level,
+        "content_sha256": record.content_sha256,
+    })
     return DocumentTrustOut(
         document_id=document_id,
         title=current.title,
-        trust_level=effective_trust(current, record),
+        trust_level=new_level,
         content_sha256=record.content_sha256,
     )
 
@@ -193,8 +215,8 @@ def ingest_text(
     default_public, _ = resolve_acl_defaults(auth_enabled)
     enforcer = get_acl_enforcer(default_public=default_public)
 
+    existing = container.document_store.get_by_title(payload.title)
     if auth_enabled and "admin" not in scopes:
-        existing = container.document_store.get_by_title(payload.title)
         if existing and not enforcer.check_access(existing.id, user_id, "write")[0]:
             raise HTTPException(status_code=403, detail="Insufficient permissions to update this document")
 
@@ -211,9 +233,10 @@ def ingest_text(
             langextract_prompt_override=payload.langextract_prompt_override,
         )
         _create_acl_for_new_document(result.document_id, request)
-        return IngestResponse(document_id=result.document_id, title=result.title, chunk_count=result.chunk_count)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _record_ingest(request, result, existing, source="text")
+    return IngestResponse(document_id=result.document_id, title=result.title, chunk_count=result.chunk_count)
 
 
 @router.delete("/{document_id}", status_code=204)
@@ -237,6 +260,7 @@ def delete_document(
             raise HTTPException(status_code=403, detail="Insufficient permissions to delete this document")
 
     _remove_document(document_id, container)
+    audit_trail.record(request, AuditAction.DELETE, {"document_id": document_id, "title": doc.title})
 
 
 @router.delete("", status_code=204)
@@ -249,11 +273,13 @@ def delete_all_documents(
     if auth_enabled and "admin" not in scopes:
         raise HTTPException(status_code=403, detail="Admin scope required to delete all documents")
 
+    count = len(container.document_store.list())
     container.document_store.clear()
     get_acl_store().clear()
     container.retrieval_engine.build()
     _invalidate_query_caches_after_document_mutation()
     _forget_conversations(container)
+    audit_trail.record(request, AuditAction.DELETE, {"all_documents": True, "count": count})
 
 
 @router.post("/upload", response_model=IngestResponse)
@@ -275,8 +301,8 @@ async def ingest_file(
     filename = file.filename or "untitled"
     effective_title = title or filename
 
+    existing = container.document_store.get_by_title(effective_title)
     if auth_enabled and "admin" not in scopes:
-        existing = container.document_store.get_by_title(effective_title)
         if existing and not enforcer.check_access(existing.id, user_id, "write")[0]:
             raise HTTPException(status_code=403, detail="Insufficient permissions to update this document")
 
@@ -295,6 +321,7 @@ async def ingest_file(
             langextract_prompt_override=langextract_prompt_override,
         )
         _create_acl_for_new_document(result.document_id, request)
-        return IngestResponse(document_id=result.document_id, title=result.title, chunk_count=result.chunk_count)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _record_ingest(request, result, existing, source="upload")
+    return IngestResponse(document_id=result.document_id, title=result.title, chunk_count=result.chunk_count)

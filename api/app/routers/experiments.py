@@ -6,6 +6,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.experiments import (
     ExperimentConfig as CoreExperimentConfig,
@@ -15,6 +16,7 @@ from ..core.experiments import (
 )
 from ..schemas.experiments import ExperimentConfig, ExperimentPromoteResponse, ExperimentRun
 from ..services import ServiceContainer, get_container
+from . import audit_trail
 
 router = APIRouter(prefix="/experiments", tags=["experiments"])
 
@@ -88,8 +90,14 @@ def promote_experiment(
     if run is None:
         raise HTTPException(status_code=404, detail="Experiment not found")
     preset_name = str(run.get("winning_preset") or "balanced")
-    cfg = apply_winning_preset(container.config_store.read(), preset_name)
+    before = container.config_store.read()
+    cfg = apply_winning_preset(before, preset_name)
     stored = container.config_store.write(cfg)
     container.apply_config(stored)
     promoted = store.mark_promoted(experiment_id) or run
+    audit_trail.record(
+        request,
+        AuditAction.CONFIG_CHANGE,
+        audit_trail.config_change_details(before, stored, f"experiment_promote:{experiment_id}"),
+    )
     return ExperimentPromoteResponse(run=promoted, promoted_preset=preset_name)

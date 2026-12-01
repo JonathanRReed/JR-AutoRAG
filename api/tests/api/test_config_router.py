@@ -6,6 +6,8 @@ import pytest
 from fastapi import HTTPException
 
 from app.core.providers import ProviderError
+from app.core.audit import AuditAction
+from app.routers import audit_trail
 from app.routers import config as config_router
 from app.routers.config import list_models, update_config
 from app.schemas.config import AppConfig, DeploymentProfile, ProviderConfig
@@ -39,7 +41,22 @@ class RecordingContainer:
             raise ProviderError("Ollama Cloud requires an API key")
 
 
-def test_update_config_does_not_persist_when_apply_fails() -> None:
+class RecordingAuditLog:
+    def __init__(self) -> None:
+        self.entries: list = []
+
+    def log(self, entry) -> None:
+        self.entries.append(entry)
+
+
+@pytest.fixture(autouse=True)
+def audit_log(monkeypatch: pytest.MonkeyPatch) -> RecordingAuditLog:
+    log = RecordingAuditLog()
+    monkeypatch.setattr(audit_trail, "get_audit_log", lambda: log)
+    return log
+
+
+def test_update_config_does_not_persist_when_apply_fails(audit_log: RecordingAuditLog) -> None:
     container = RecordingContainer(fail_apply=True)
     cfg = AppConfig(
         deployment_profile=DeploymentProfile.CLOUD_ACCELERATED,
@@ -54,19 +71,22 @@ def test_update_config_does_not_persist_when_apply_fails() -> None:
     )
 
     with pytest.raises(HTTPException) as exc_info:
-        update_config(cfg, container=container)
+        update_config(cfg, request=None, container=container)
 
     assert exc_info.value.status_code == 400
     assert "Ollama Cloud requires an API key" in str(exc_info.value.detail)
     assert container.config_store.writes == []
     assert container.events == ["prepare", "apply"]
+    [entry] = audit_log.entries
+    assert (entry.action, entry.success) == (AuditAction.CONFIG_CHANGE, False)
+    assert entry.details == {"source": "put_config", "error": "ProviderError"}
 
 
 def test_update_config_persists_after_successful_apply() -> None:
     container = RecordingContainer()
     cfg = AppConfig()
 
-    stored = update_config(cfg, container=container)
+    stored = update_config(cfg, request=None, container=container)
 
     assert stored == cfg
     assert container.config_store.writes == [cfg]
@@ -80,7 +100,7 @@ def test_untrusted_directive_policy_round_trips_through_put_config() -> None:
     payload = AppConfig().model_dump(mode="json")
     payload["retrieval"]["untrusted_directive_policy"] = "flag"
 
-    stored = update_config(AppConfig.model_validate(payload), container=container)
+    stored = update_config(AppConfig.model_validate(payload), request=None, container=container)
 
     assert stored.retrieval.untrusted_directive_policy == "flag"
     assert stored.model_dump(mode="json")["retrieval"]["untrusted_directive_policy"] == "flag"

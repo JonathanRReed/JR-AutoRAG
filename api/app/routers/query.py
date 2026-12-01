@@ -28,6 +28,7 @@ from ..schemas.query import (
     TraceStepOut,
 )
 from ..services import ServiceContainer, get_container
+from .audit_trail import record_query
 
 router = APIRouter(prefix="/query", tags=["query"])
 
@@ -473,6 +474,7 @@ async def ask(
     )
     if payload.conversation_id:
         result.setdefault("metrics", {})["conversation_id"] = payload.conversation_id
+    record_query(request, result, container.document_store)
     return QueryResponse(**result)
 
 
@@ -542,6 +544,7 @@ async def ask_stream(
             return
         if payload.conversation_id:
             result.setdefault("metrics", {})["conversation_id"] = payload.conversation_id
+        record_query(request, result, container.document_store)
         channel.finish({"type": "result", "data": result})
 
     return _OwnedEventStreamResponse(channel, run_query)

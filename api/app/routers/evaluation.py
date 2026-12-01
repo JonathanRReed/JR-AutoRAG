@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
+from ..core.audit import AuditAction
 from ..core.golden_eval import (
     EvalRunStore,
     GoldenSetEvaluator,
@@ -27,6 +28,7 @@ from ..schemas.evaluation import (
     TestCaseResultSchema,
 )
 from ..services import ServiceContainer, get_container
+from . import audit_trail
 
 router = APIRouter(prefix="/evaluation", tags=["evaluation"])
 
@@ -65,7 +67,11 @@ def get_evaluator() -> GoldenSetEvaluator:
 # ============================================================================
 
 @router.post("", response_model=EvaluationRun)
-async def run_evaluation(payload: EvaluationRequest, container: ServiceContainer = Depends(get_container)):
+async def run_evaluation(
+    payload: EvaluationRequest,
+    request: Request,
+    container: ServiceContainer = Depends(get_container),
+):
     """Run ad-hoc evaluation on a list of questions."""
     if not payload.questions:
         raise HTTPException(status_code=400, detail="Must supply at least one question")
@@ -89,6 +95,9 @@ async def run_evaluation(payload: EvaluationRequest, container: ServiceContainer
                 },
                 "steps": [],
             })
+        audit_trail.record(request, AuditAction.EVAL_RUN, {
+            "kind": "adhoc", "question_count": len(responses), "trace_ids": [], "corpus_empty": True,
+        })
         return EvaluationRun(
             name=payload.name,
             responses=responses,
@@ -103,6 +112,11 @@ async def run_evaluation(payload: EvaluationRequest, container: ServiceContainer
     avg_coverage = sum(r["metrics"].get("coverage", 0.0) for r in responses) / len(responses)
     avg_tokens = sum(r["metrics"].get("tokens", 0.0) for r in responses) / len(responses)
 
+    audit_trail.record(request, AuditAction.EVAL_RUN, {
+        "kind": "adhoc",
+        "question_count": len(responses),
+        "trace_ids": [r.get("trace_id") for r in responses],
+    })
     return EvaluationRun(
         name=payload.name,
         responses=responses,
@@ -190,6 +204,7 @@ async def delete_golden_set(set_name: str):
 @router.post("/batch/{set_name}", response_model=EvalRunResultSchema)
 async def run_batch_evaluation(
     set_name: str,
+    request: Request,
     container: ServiceContainer = Depends(get_container),
 ):
     """Run batch evaluation on a golden set."""
@@ -203,6 +218,9 @@ async def run_batch_evaluation(
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
+    audit_trail.record(request, AuditAction.EVAL_RUN, {
+        "kind": "batch", "golden_set": set_name, "run_id": result.run_id,
+    }, duration_ms=result.duration_ms)
     # Convert to schema
     return EvalRunResultSchema(
         run_id=result.run_id,
@@ -239,12 +257,13 @@ async def list_eval_runs(limit: int = 50):
 
 
 @router.get("/runs/{run_id}/report", response_model=dict[str, Any])
-async def get_eval_run_report(run_id: str):
+async def get_eval_run_report(run_id: str, request: Request):
     """Get the durable JSON report artifact for an evaluation run."""
     store = get_eval_run_store()
     report = store.get_report(run_id)
     if report is None:
         raise HTTPException(status_code=404, detail=f"Evaluation report '{run_id}' not found")
+    audit_trail.record(request, AuditAction.EXPORT, {"kind": "evaluation_report", "run_id": run_id})
     return report
 
 
@@ -264,6 +283,7 @@ async def compare_eval_runs(run_id: str, other_run_id: str):
 @router.post("/gates/{set_name}", response_model=dict[str, Any])
 async def run_eval_gates(
     set_name: str,
+    request: Request,
     strict: bool = False,
     container: ServiceContainer = Depends(get_container),
 ):
@@ -292,4 +312,8 @@ async def run_eval_gates(
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
+    audit_trail.record(request, AuditAction.EVAL_RUN, {
+        "kind": "gates", "golden_set": set_name, "run_id": result.run_id,
+        "strict": strict, "all_passed": result.all_passed,
+    })
     return result.to_dict()
