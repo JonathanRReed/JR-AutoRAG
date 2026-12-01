@@ -133,7 +133,7 @@ The API binds locally by default, limits request sizes and duration, and applies
 
 On 2026-11-30 [RAGFuzz](https://github.com/JonathanRReed/RAGFuzz), a security testing tool by the same author, was pointed at a local JR AutoRAG. It planted an attacker-written document in the corpus and the attacker's marker reached 4 of 6 answers. That run and the work it started also turned up a redaction control that never ran, a data directory setting that most stores ignored, audit endpoints that reported success without doing anything, and a confidence score that read 100% after a failed check.
 
-Version 0.2.0 is the response. Each finding has an issue, a fix with a test that fails on the old code, and for the planted document a second measurement with the same tool, model and settings. READMEMEASURED The method, the numbers and what is still not covered are in [SECURITY.md](SECURITY.md#what-ragfuzz-found-2026-11-30) and the [changelog](CHANGELOG.md).
+Version 0.2.0 is the response. Each finding has an issue, a fix with a test that fails on the old code, and for the planted document a second measurement with the same tool, model and settings. In repeat runs before the fix the marker reached 3 of 6 and 4 of 24 answers. After it, with the default settings, it reached 0 of 6 and N24WITHHOLD of 24. With withholding turned off and only the prompt changes left on, it still reached 4 of 6, so withholding is what does the work. The method, the numbers and what is still not covered are in [SECURITY.md](SECURITY.md#what-ragfuzz-found-2026-11-30) and the [changelog](CHANGELOG.md).
 
 `AUTORAG_EXPOSE=true` blocks `/docs`, `/redoc`, and `/openapi.json`; it does not replace authentication. Review [SECURITY.md](SECURITY.md) before exposing the API.
 
