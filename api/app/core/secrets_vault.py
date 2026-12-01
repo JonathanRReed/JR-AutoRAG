@@ -14,6 +14,7 @@ import base64
 import contextlib
 import json
 import os
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -213,10 +214,32 @@ class EncryptedVaultBackend:
         if not getattr(self, "_unreadable", False) or not self.vault_path.exists():
             self._unreadable = False
             return
+        # Another worker may have set the old vault aside and saved a new one
+        # since this one loaded. Look again: only a file this key still cannot
+        # read is moved, so a readable vault is never mistaken for the old one.
+        try:
+            self._fernet.decrypt(self.vault_path.read_bytes())
+        except Exception:
+            pass
+        else:
+            self._unreadable = False
+            return
+        # A name no other worker can pick, linked into place so an existing
+        # backup is never replaced.
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         backup = self.vault_path.with_name(
-            f"{self.vault_path.name}.unreadable-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
+            f"{self.vault_path.name}.unreadable-{stamp}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         )
-        os.replace(self.vault_path, backup)
+        try:
+            os.link(self.vault_path, backup)
+            os.unlink(self.vault_path)
+        except FileNotFoundError:
+            # Another worker moved it between the check and here.
+            self._unreadable = False
+            return
+        except OSError:
+            # No hard links here. The name is unique, so a rename cannot land on another backup.
+            os.replace(self.vault_path, backup)
         self._unreadable = False
         print(
             f"Warning: {self.vault_path.name} could not be read with the current key. "

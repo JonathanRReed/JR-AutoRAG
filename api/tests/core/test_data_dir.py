@@ -435,6 +435,47 @@ def test_copy_without_hard_links_publishes_a_complete_file(isolated: Path, monke
     assert [p.name for p in state_dir.iterdir()] == ["document_acls.json"]
 
 
+def test_copy_without_hard_links_never_replaces_a_file_another_worker_published(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without hard links the publish step still must not overwrite a live file."""
+    _, state_dir = _legacy_and_state(isolated, monkeypatch, {"document_acls.json": b'{"doc": {"public": true}}'})
+    target = state_dir / "document_acls.json"
+    real_copy2 = paths.shutil.copy2
+
+    def no_hard_links(source, destination):
+        raise OSError("operation not supported")
+
+    def copy_then_lose_the_race(source, destination, *args, **kwargs):
+        result = real_copy2(source, destination, *args, **kwargs)
+        # Another worker publishes and then applies a private ACL.
+        target.write_bytes(b'{"doc": {"public": false}}')
+        return result
+
+    monkeypatch.setattr(paths.os, "link", no_hard_links)
+    monkeypatch.setattr(paths.shutil, "copy2", copy_then_lose_the_race)
+
+    paths.migrate_legacy_file("document_acls.json")
+
+    assert target.read_bytes() == b'{"doc": {"public": false}}'
+    assert [p.name for p in state_dir.iterdir()] == ["document_acls.json"]
+
+
+def test_migration_waits_for_a_lock_and_gives_up_on_a_stale_one(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, state_dir = _legacy_and_state(isolated, monkeypatch, {"document_acls.json": b"{}"})
+    (state_dir / ".document_acls.json.migrating").write_bytes(b"")
+    monkeypatch.setattr(paths.os, "link", lambda source, destination: (_ for _ in ()).throw(OSError("no links")))
+    monkeypatch.setattr(paths, "_MIGRATION_LOCK_WAIT_SECONDS", 0.2)
+
+    with pytest.raises(paths.LegacyMigrationError) as raised:
+        paths.migrate_legacy_file("document_acls.json")
+
+    assert ".document_acls.json.migrating" in str(raised.value)
+    assert not (state_dir / "document_acls.json").exists()
+
+
 def test_vault_that_cannot_be_read_is_set_aside_not_overwritten(tmp_path: Path) -> None:
     """The wrong key must not cost the operator every stored secret."""
     from app.core.secrets_vault import EncryptedVaultBackend
@@ -454,3 +495,21 @@ def test_vault_that_cannot_be_read_is_set_aside_not_overwritten(tmp_path: Path) 
     reopened = EncryptedVaultBackend(vault_path=backups[0], encryption_key="first-passphrase")
     assert reopened.get("PROVIDER_KEY") == "sk-original"
     assert EncryptedVaultBackend(vault_path=vault_path, encryption_key="another-passphrase").get("NEW_KEY") == "sk-new"
+
+
+def test_second_worker_does_not_replace_the_backup_of_an_unreadable_vault(tmp_path: Path) -> None:
+    """Two workers load the same unreadable vault, then both save."""
+    from app.core.secrets_vault import EncryptedVaultBackend
+
+    vault_path = tmp_path / "secrets.vault"
+    EncryptedVaultBackend(vault_path=vault_path, encryption_key="first-passphrase").set("PROVIDER_KEY", "sk-original")
+    stored = vault_path.read_bytes()
+
+    worker_a = EncryptedVaultBackend(vault_path=vault_path, encryption_key="another-passphrase")
+    worker_b = EncryptedVaultBackend(vault_path=vault_path, encryption_key="another-passphrase")
+    worker_a.set("A_KEY", "sk-a")
+    worker_b.set("B_KEY", "sk-b")
+
+    backups = [p for p in tmp_path.iterdir() if p.name.startswith("secrets.vault.unreadable-")]
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == stored
