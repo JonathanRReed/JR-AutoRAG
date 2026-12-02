@@ -312,6 +312,13 @@ class IngestPipeline:
         # Proceed with full ingest and intentionally replace the existing title when changed.
         return self.ingest_text(title=title, text=text, metadata=metadata, on_duplicate="replace")
 
+    def remove_document_artifacts(self, doc_id: str | None = None) -> None:
+        """Remove what ingest stored beside a deleted document, or beside every document."""
+        if doc_id is None:
+            self._langextract.delete_all_artifacts()
+        else:
+            self._langextract.delete_artifact(doc_id)
+
     def _update_stored_metadata(self, doc, fields: dict[str, str]) -> None:
         """Merge fields into the current stored row, not a stale snapshot of it."""
         doc.metadata.update(fields)

@@ -323,6 +323,14 @@ class LangExtractEnricher:
         path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
         return path
 
+    def delete_artifact(self, doc_id: str) -> None:
+        """Remove a document's artifact: it holds the facts extracted from its text."""
+        self.artifact_path(doc_id).unlink(missing_ok=True)
+
+    def delete_all_artifacts(self) -> None:
+        for path in self._artifact_dir.glob("*.json"):
+            path.unlink(missing_ok=True)
+
     def _build_examples(self, profile: dict[str, Any], example_cls: Any, extraction_cls: Any) -> list[Any]:
         examples: list[Any] = []
         for sample in profile.get("examples", []):

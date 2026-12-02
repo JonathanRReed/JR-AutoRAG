@@ -54,6 +54,7 @@ def _remove_document(document_id: str, container: ServiceContainer) -> None:
     """Delete a document, its ACL, its index entries, cached answers and stored turns."""
     container.document_store.delete(document_id)
     get_acl_store().delete(document_id)
+    container.ingest.remove_document_artifacts(document_id)
     container.retrieval_engine.build()
     _invalidate_query_caches_after_document_mutation()
     _forget_conversations(container)
@@ -276,6 +277,7 @@ def delete_all_documents(
     count = len(container.document_store.list())
     container.document_store.clear()
     get_acl_store().clear()
+    container.ingest.remove_document_artifacts()
     container.retrieval_engine.build()
     _invalidate_query_caches_after_document_mutation()
     _forget_conversations(container)
