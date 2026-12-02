@@ -181,9 +181,16 @@ def clear_demo_corpus(
             container.retrieval_engine.build()
             _forget_conversations(container)
         finally:
-            # After the rebuild and always attempted, as in the other delete routes.
+            # After the rebuild and always attempted, as in the other delete
+            # routes. Every document's artifact is tried even if one fails.
+            failed: Exception | None = None
             for doc in demo_docs:
-                container.ingest.remove_document_artifacts(doc.id)
+                try:
+                    container.ingest.remove_document_artifacts(doc.id)
+                except Exception as exc:
+                    failed = failed or exc
+            if failed is not None:
+                raise failed
     audit_trail.record(request, AuditAction.DELETE, {
         "source": "demo_clear",
         "documents": [{"id": doc.id, "title": doc.title} for doc in demo_docs],

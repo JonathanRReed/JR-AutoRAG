@@ -182,3 +182,22 @@ def test_a_failed_index_rebuild_still_removes_the_artifact(env, monkeypatch, rou
         client.delete(path)
 
     assert removed
+
+
+def test_clearing_the_demo_tries_every_artifact_when_one_cannot_be_removed(env, monkeypatch) -> None:
+    client, container = env
+    assert client.post("/onboarding/demo/seed").status_code == 200
+    demo_ids = [doc.id for doc in container.document_store.list()]
+    assert len(demo_ids) > 1
+    tried: list[str | None] = []
+
+    def fail_first(doc_id: str | None = None) -> None:
+        tried.append(doc_id)
+        if len(tried) == 1:
+            raise OSError("artifact file is read-only")
+
+    monkeypatch.setattr(container.ingest, "remove_document_artifacts", fail_first)
+    with pytest.raises(OSError):
+        client.delete("/onboarding/demo")
+
+    assert sorted(tried) == sorted(demo_ids)
