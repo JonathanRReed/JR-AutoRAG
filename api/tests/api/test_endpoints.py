@@ -543,6 +543,33 @@ def test_onboarding_demo_respects_document_write_acl(
     assert container.document_store.get(protected_doc.id).metadata["retention"] == "disposable"
 
 
+def test_demo_seed_does_not_name_the_id_of_a_document_the_caller_cannot_write(
+    monkeypatch: pytest.MonkeyPatch, client: TestClient
+) -> None:
+    """A same-title document owned by someone else is left alone and its id is not handed out."""
+    auth = APIKeyAuth(enabled=True)
+    write_key, _ = auth.generate_key("writer", scopes=["write"])
+    monkeypatch.setattr(auth_module, "_auth_instance", auth)
+    get_acl_store().clear()
+
+    container = app.dependency_overrides[get_container]()
+    private_doc = Document(
+        id="someone-elses-document",
+        title="JR AutoRAG Evaluation Brief",
+        text="Private notes that happen to use a demo title.",
+        metadata={},
+    )
+    container.document_store.upsert(private_doc)
+    get_acl_store().set(DocumentACL.create_private(private_doc.id, owner="admin-user"))
+
+    response = client.post("/onboarding/demo/seed", headers={"X-API-Key": write_key})
+
+    assert response.status_code == 200
+    in_use = [item for item in response.json()["skipped"] if item["reason"] == "title_in_use"]
+    assert in_use == [{"title": "JR AutoRAG Evaluation Brief", "reason": "title_in_use"}]
+    assert "demo_corpus" not in container.document_store.get(private_doc.id).metadata
+
+
 def test_onboarding_demo_clear_respects_document_write_acl(
     monkeypatch: pytest.MonkeyPatch, client: TestClient
 ) -> None:

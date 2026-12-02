@@ -51,6 +51,19 @@ def _ensure_document_write_access(document_id: str, request: Request) -> None:
         raise HTTPException(status_code=403, detail="Insufficient permissions to update this document")
 
 
+def _title_in_use_entry(doc: dict[str, str], request: Request) -> dict[str, str]:
+    """What the seed response says about a same-title document it left alone.
+
+    The id is included only for a caller who may write to that document. The
+    audit entry always has it.
+    """
+    try:
+        _ensure_document_write_access(doc["id"], request)
+    except HTTPException:
+        return {"title": doc["title"], "reason": "title_in_use"}
+    return {**doc, "reason": "title_in_use"}
+
+
 @router.get("")
 def get_onboarding(container: ServiceContainer = Depends(get_container)) -> dict:
     """Return first-run checklist, demo corpus metadata, and example prompts."""
@@ -138,7 +151,7 @@ def seed_demo_corpus(
     return {
         "seeded": seeded,
         "skipped": [{**doc, "reason": "refreshed"} for doc in refreshed]
-        + [{**doc, "reason": "title_in_use"} for doc in title_in_use],
+        + [_title_in_use_entry(doc, request) for doc in title_in_use],
         "document_count": len(container.document_store.list()),
         "example_queries": get_example_queries(),
         "demo_mode": container.demo_mode,

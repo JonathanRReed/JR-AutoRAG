@@ -2493,10 +2493,11 @@ class Orchestrator:
             record_step(no_evidence_step)
 
             # Recorded like the other early returns, so the trace_id leads to a trace.
+            recorded_query = redactor.text(query)
             no_evidence_response["metrics"]["pii_redacted"] = redactor.redacted
             no_evidence_response["metrics"]["conversation_id"] = conversation_id or ""
             trace = self._telemetry.record(
-                prompt=redactor.text(query),
+                prompt=recorded_query,
                 answer=no_evidence_response["answer"],
                 metrics=no_evidence_response["metrics"],
                 steps=pipeline_steps,
