@@ -1022,3 +1022,40 @@ def test_a_period_longer_than_time_itself_does_not_break_the_policy_endpoint(env
     assert resp.json()["retention"]["overdue"] == {
         "documents": 0, "traces": 0, "oldest_document_age_days": None, "oldest_trace": None,
     }
+
+
+def test_two_processes_adding_the_age_column_at_once_do_not_fail(tmp_path: Path) -> None:
+    """The second one finds the column already there and carries on."""
+    import sqlite3
+
+    path = tmp_path / "documents.db"
+    DocumentStore(path).add(title="Memo", text="Shelving rules.")
+    conn = sqlite3.connect(path)
+    conn.execute("ALTER TABLE documents DROP COLUMN text_stored_at")
+    conn.commit()
+    conn.close()
+
+    class LosesTheRace(DocumentStore):
+        def _ensure_schema(self) -> None:
+            # The other process adds the column after this one looked and before it adds it.
+            real_execute = self._conn.execute
+
+            class Conn:
+                def __getattr__(inner, name):
+                    return getattr(self._conn_real, name)
+
+                def execute(inner, sql, *args):
+                    if sql.startswith("ALTER TABLE documents ADD COLUMN text_stored_at"):
+                        real_execute(sql)
+                    return real_execute(sql, *args)
+
+            self._conn_real = self._conn
+            self._conn = Conn()
+            try:
+                super()._ensure_schema()
+            finally:
+                self._conn = self._conn_real
+
+    store = LosesTheRace(path)
+
+    assert [doc.title for doc in store.list()] == ["Memo"]

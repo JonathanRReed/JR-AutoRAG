@@ -115,7 +115,12 @@ class DocumentStore:
         # a document look newer than it is. That errs toward keeping data.
         columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(documents)")}
         if "text_stored_at" not in columns:
-            self._conn.execute("ALTER TABLE documents ADD COLUMN text_stored_at REAL")
+            try:
+                self._conn.execute("ALTER TABLE documents ADD COLUMN text_stored_at REAL")
+            except sqlite3.OperationalError as exc:
+                # Another process opening the same store added it first.
+                if "duplicate column" not in str(exc).lower():
+                    raise
         self._conn.execute("UPDATE documents SET text_stored_at = updated_at WHERE text_stored_at IS NULL")
         self._conn.execute(
             """
