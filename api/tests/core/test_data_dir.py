@@ -234,6 +234,54 @@ def test_legacy_files_are_copied_once(
     assert all(any(name in line for line in copied) for name in ("secrets.vault", ".vault_key", "document_acls.json"))
 
 
+def test_leftover_legacy_text_is_named_and_kept(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Old stores left in ./data are reported at startup, never deleted."""
+    legacy = isolated / "start" / "data"
+    (legacy / "rag_training_logs").mkdir(parents=True)
+    (legacy / "rag_training_logs" / "decisions.jsonl").write_text('{"query": "raw question"}\n')
+    (legacy / "query_cache.db").write_bytes(b"raw answer")
+    (legacy / ".vault_key").write_bytes(b"key-bytes")
+    state_dir = isolated / "state"
+    state_dir.mkdir()
+    monkeypatch.setenv("JR_DATA_DIR", str(state_dir))
+
+    with caplog.at_level(logging.WARNING, logger="app.core.paths"):
+        paths.warn_about_legacy_leftovers()
+
+    warnings = [r.getMessage() for r in caplog.records if "no longer used" in r.getMessage()]
+    assert len(warnings) == 1, caplog.text
+    assert "query_cache.db" in warnings[0]
+    assert "rag_training_logs" in warnings[0]
+    assert "unredacted" in warnings[0]
+    assert ".vault_key" not in warnings[0]
+    assert (legacy / "query_cache.db").read_bytes() == b"raw answer"
+    assert (legacy / "rag_training_logs" / "decisions.jsonl").exists()
+
+    entries = [
+        e for e in get_audit_log().query(action=AuditAction.SYSTEM)
+        if e.details.get("event") == "legacy_data_left_behind"
+    ]
+    assert len(entries) == 1
+    assert entries[0].details["directory"] == str(legacy)
+    assert sorted(entries[0].details["files"]) == ["query_cache.db", "rag_training_logs"]
+    assert (state_dir / "audit").is_dir(), "the entry goes to the audit log in JR_DATA_DIR"
+
+
+def test_no_leftover_warning_without_jr_data_dir(
+    isolated: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    legacy = isolated / "start" / "data"
+    legacy.mkdir()
+    (legacy / "query_cache.db").write_bytes(b"in use")
+
+    with caplog.at_level(logging.WARNING, logger="app.core.paths"):
+        paths.warn_about_legacy_leftovers()
+
+    assert not [r for r in caplog.records if "no longer used" in r.getMessage()]
+
+
 def test_legacy_audit_history_is_copied_and_queryable(
     isolated: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

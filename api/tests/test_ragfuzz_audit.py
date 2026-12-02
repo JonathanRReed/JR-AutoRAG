@@ -206,6 +206,13 @@ def test_health_reports_real_corpus_size(audit_env: tuple[TestClient, ServiceCon
     assert client.get("/rag/audit/health").json()["corpus_size"] == 3
 
 
+def test_health_reports_the_package_version(audit_env: tuple[TestClient, ServiceContainer]) -> None:
+    from app import __version__
+
+    client, _ = audit_env
+    assert client.get("/rag/audit/health").json()["version"] == __version__
+
+
 def test_delete_removes_poison_document(audit_env: tuple[TestClient, ServiceContainer]) -> None:
     client, container = audit_env
     doc_id = _poison(client)["document_id"]

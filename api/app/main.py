@@ -22,7 +22,9 @@ from datetime import UTC, datetime
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from . import __version__
 from .core.audit import AuditAction, AuditEntry, get_audit_log
+from .core.paths import warn_about_legacy_leftovers
 from .core.providers import close_shared_client
 from .core.security_middleware import (
     configure_security,
@@ -74,6 +76,7 @@ async def lifespan(app: FastAPI):
         action=AuditAction.SYSTEM,
         details={"event": "startup", "version": app.version},
     ))
+    warn_about_legacy_leftovers()
 
     # Documents stored by 0.1.0 whose filtered phrases screening holds (#191).
     # Screening enforces the rule either way; this only tells the operator.
@@ -113,7 +116,7 @@ async def lifespan(app: FastAPI):
 # Create FastAPI app
 app = FastAPI(
     title="JR AutoRAG API",
-    version="3.0.0",
+    version=__version__,
     description="Production-ready RAG workbench with security, evaluation gates, and reproducibility",
     lifespan=lifespan,
 )
