@@ -24,6 +24,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
+from .. import __version__
 from ..core.audit import AuditAction, AuditEntry, get_audit_log
 from ..core.documents import Document
 from ..services import ServiceContainer, get_container
@@ -185,7 +186,7 @@ async def ragfuzz_health(
         ragfuzz_enabled=enabled,
         corpus_size=corpus_size,
         providers_available=providers,
-        version="1.0.0",
+        version=__version__,
     )
 
 
