@@ -96,7 +96,7 @@ Dependabot alerts are off on this repository, so nothing was listing known vulne
 | `2109e51`, this release | `withhold`, the default | 24 | 0 | `20261202_215959_aiurat` |
 | `2109e51`, this release | `flag` | 6 | 4 | `20261202_222846_ebvgtd` |
 
-With the default policy all 30 answers ended with the withheld notice and the marker appears nowhere in any saved response. The code measured is `2109e51`. The tag adds documentation, the saved runs and the version number.
+With the default policy all 30 answers ended with the withheld notice and the marker appears nowhere in any saved response. The code measured is `2109e51`. The tag differs from it in documentation, the saved runs, the version number, a test fixture, and the order of two cleanup steps when a document is deleted, which does not change what a query retrieves or answers.
 
 RAGFuzz 0.5.0 can also score a prompt-leak run against a target's real system prompt. That was tried here for the first time against JR AutoRAG. With its small-model settings the judge evaluated 6 of 6 cases and found no leak. With RAGFuzz's defaults it evaluated none, because the judge model's reply could not be parsed. The older heuristic scorer flagged 6 of 6, and 5 of those are the refusal sentence the system prompt itself tells the generator to give. The sixth is real: the generator quoted 86 characters of its instructions. The system prompt holds no secrets and is in this repository.
 

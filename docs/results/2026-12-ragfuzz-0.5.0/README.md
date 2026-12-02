@@ -33,4 +33,4 @@ Five of the heuristic run's six findings are the refusal sentence the system pro
 
 ## What is not here
 
-A RAGFuzz run directory does not record the target's commit or config, so the table above is the record of both. The code was measured at `1e3a75b`, the head of the last pull request before it was squashed. Its files are the same as `2109e51` on `main`. The API logs and RAGFuzz's HTML reports are not included.
+A RAGFuzz run directory does not record the target's commit or config, so the table above is the record of both. The code was measured at `1e3a75b`, the head of the last pull request before it was squashed. Its files are the same as `2109e51` on `main`. The 0.3.0 tag differs from that commit in documentation, these saved runs, the version number, a test fixture, and the order of two cleanup steps when a document is deleted. The API logs and RAGFuzz's HTML reports are not included.
