@@ -594,6 +594,18 @@ class DiskQueryCache(DiskCacheBase):
         conn.execute("DELETE FROM query_cache")
         conn.commit()
 
+    def count_created_before(self, cutoff: float) -> int:
+        """How many cached answers were written before ``cutoff`` (epoch seconds)."""
+        row = self._get_conn().execute("SELECT COUNT(*) FROM query_cache WHERE created_at < ?", (cutoff,)).fetchone()
+        return int(row[0])
+
+    def delete_created_before(self, cutoff: float) -> int:
+        """Delete cached answers written before ``cutoff`` (epoch seconds), for retention."""
+        conn = self._get_conn()
+        deleted = conn.execute("DELETE FROM query_cache WHERE created_at < ?", (cutoff,)).rowcount
+        conn.commit()
+        return deleted
+
     def stats(self) -> dict[str, Any]:
         """Get cache statistics."""
         conn = self._get_conn()
@@ -860,6 +872,10 @@ class IndexPersistence:
             self._base_path / f"{index_name}_tokenized.pkl",
             self._metadata_path(index_name),
             self._metadata_path(f"{index_name}_sparse"),
+            self._base_path / f"{index_name}_graph.json",
+            self._metadata_path(f"{index_name}_graph"),
+            self._base_path / f"{index_name}_trees.json",
+            self._metadata_path(f"{index_name}_trees"),
         ]
         for path in paths:
             if path.exists():

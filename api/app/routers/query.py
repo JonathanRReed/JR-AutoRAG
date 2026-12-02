@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
+from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
 from ..core.query_mode import QueryMode
@@ -28,6 +29,7 @@ from ..schemas.query import (
     conversation_id_error,
 )
 from ..services import ServiceContainer, get_container
+from . import audit_trail
 from .audit_trail import record_query
 
 router = APIRouter(prefix="/query", tags=["query"])
@@ -570,12 +572,15 @@ async def ask_stream(
 
 
 @router.get("/traces", response_model=list[TraceOut])
-def list_traces(container: ServiceContainer = Depends(get_container)):
+def list_traces(request: Request, container: ServiceContainer = Depends(get_container)):
+    """Every stored trace. Audited as an export; the console reads /monitoring/traces instead."""
     redact_pii = container.orchestrator.pii_redaction_state().active
-    return [
+    traces = [
         TraceOut(**trace_to_public_dict(trace, redact_pii=redact_pii))
         for trace in container.telemetry.list()
     ]
+    audit_trail.record(request, AuditAction.EXPORT, {"kind": "traces", "count": len(traces)})
+    return traces
 
 
 @router.post("/cancel")

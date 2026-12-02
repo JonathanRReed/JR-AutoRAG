@@ -14,6 +14,8 @@ Environment variables:
 - AUTORAG_MAX_REQUEST_SIZE: Maximum request body size in bytes
 """
 
+import asyncio
+import contextlib
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -23,6 +25,7 @@ from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import __version__
+from .core import retention
 from .core.audit import AuditAction, AuditEntry, get_audit_log
 from .core.paths import warn_about_legacy_leftovers
 from .core.providers import close_shared_client
@@ -50,6 +53,7 @@ from .routers import (
     security,
     traces,
 )
+from .routers import retention as retention_routes
 from .services import get_container
 
 logger = logging.getLogger(__name__)
@@ -84,7 +88,20 @@ async def lifespan(app: FastAPI):
     logger.info(f"  Auth Enabled: {os.environ.get('AUTORAG_AUTH_ENABLED', 'false')}")
     logger.info("")
 
+    # Retention runs now and hourly. Each run reads the stored config and
+    # deletes only when data_policy.retention_enforcement is "enforce".
+    retention.resume()
+    retention_task = asyncio.create_task(retention.run_periodically(container))
+
     yield
+
+    retention_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await retention_task
+    # Cancelling stops the schedule. A purge already in its thread keeps
+    # going, so stop new ones and give that one time to finish before the
+    # stores it writes to are closed.
+    await asyncio.to_thread(retention.stop_and_wait)
 
     # Cleanup on shutdown
     logger.info("Shutting down Orchestrator...")
@@ -206,6 +223,10 @@ app.include_router(
 )
 app.include_router(
     ragfuzz_audit.router,
+    dependencies=[Depends(verify_api_key)],
+)
+app.include_router(
+    retention_routes.router,
     dependencies=[Depends(verify_api_key)],
 )
 

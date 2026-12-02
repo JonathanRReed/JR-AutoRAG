@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import builtins
 import json
+import os
+import tempfile
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -115,6 +117,11 @@ def _strings_in(value: Any) -> list[str]:
     return []
 
 
+def _aware(value: datetime) -> datetime:
+    """Read a timestamp without a zone as UTC, which is what record() writes."""
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
 class TelemetryStore:
     def __init__(self, path: Path | None = None) -> None:
         self._path = Path(path or data_path("traces.json"))
@@ -162,7 +169,16 @@ class TelemetryStore:
                 step_data["completed_at"] = step.completed_at.isoformat()
                 data["steps"].append(step_data)
             payload.append(data)
-        self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        # Write a temporary file and rename it over the old one, so a crash
+        # mid-write never leaves a truncated traces.json.
+        fd, tmp = tempfile.mkstemp(dir=self._path.parent, prefix=".traces-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, indent=2))
+            os.replace(tmp, self._path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
     def record(
         self,
@@ -201,6 +217,27 @@ class TelemetryStore:
     def list(self) -> builtins.list[Trace]:
         with self._lock:
             return list(self._traces)
+
+    def completed_before(self, cutoff: datetime) -> tuple[int, datetime | None]:
+        """How many traces completed before ``cutoff``, and the oldest completion time."""
+        with self._lock:
+            old = [_aware(t.completed_at) for t in self._traces if _aware(t.completed_at) < cutoff]
+        return len(old), min(old, default=None)
+
+    def remove_completed_before(self, cutoff: datetime) -> tuple[int, datetime | None]:
+        """Delete traces that completed before ``cutoff`` and rewrite the file. Returns count and oldest."""
+        with self._lock:
+            count, oldest = self.completed_before(cutoff)
+            if count:
+                before = self._traces
+                self._traces = [t for t in before if _aware(t.completed_at) >= cutoff]
+                try:
+                    self._persist()
+                except BaseException:
+                    # The file still holds them, so memory must too: the next run tries again.
+                    self._traces = before
+                    raise
+        return count, oldest
 
     def export_metrics(self) -> dict:
         """Export aggregated metrics for dashboard."""

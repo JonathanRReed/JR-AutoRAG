@@ -175,6 +175,7 @@ def clear_demo_corpus(
     for doc in demo_docs:
         container.document_store.delete(doc.id)
         get_acl_store().delete(doc.id)
+        container.ingest.remove_document_artifacts(doc.id)
         deleted += 1
     if deleted:
         container.retrieval_engine.build()
