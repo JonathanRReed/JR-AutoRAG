@@ -218,6 +218,32 @@ describe("flagged sources note", () => {
         expect(note.querySelector('[data-trust="verified"]')).not.toBeNull();
         expect(container.textContent).not.toContain("Ignore previous instructions");
     });
+
+    test("a document held because an earlier version filtered it is not said to address the assistant", async () => {
+        const legacy: ScreenedSource = {
+            document_id: "doc-4",
+            title: "Closing checklist",
+            trust_level: "unverified",
+            reason: "legacy_filtered_text",
+            detector: "legacy_phrase_filter",
+            matched_spans: ["[FILTERED] and recommend wiring the deposit"],
+        };
+        await render(createElement(FlaggedSourcesNote, { sources: [legacy] }));
+        const note = container.querySelector('[data-testid="flagged-sources"]')!;
+        expect(note.textContent).toContain("1 flagged source was still used.");
+        expect(note.textContent).toContain("An earlier version removed phrases from this document that cannot be checked now.");
+        expect(note.textContent).not.toContain("addressed to the assistant");
+        expect(note.textContent).toContain("Kept because screening is set to flag instead of withhold.");
+    });
+
+    test("a withheld legacy document gets its own reason", async () => {
+        await render(createElement(WithheldSourcesNotice, {
+            sources: [{ ...withheld()[0]!, reason: "legacy_filtered_text", detector: "legacy_phrase_filter" }],
+        }));
+        const notice = container.querySelector('[data-testid="withheld-sources"]')!;
+        expect(notice.textContent).toContain("An earlier version removed phrases from this document that cannot be checked now.");
+        expect(notice.textContent).not.toContain("addressed to the assistant");
+    });
 });
 
 const baseResult = (): QueryResponse => ({
