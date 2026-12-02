@@ -64,6 +64,7 @@ import type {
   OCRPolicy,
   DemoSeedResponse,
   OnboardingState,
+  PIIRedactionState,
   TrustLevel,
 } from "@/types";
 
@@ -390,6 +391,14 @@ export function App() {
   const [traces, setTraces] = useState<TraceOut[]>([]);
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const [securityPosture, setSecurityPosture] = useState<SecurityPostureResponse | null>(null);
+  // What the server is running, from GET /config/policy. null when unknown.
+  const [piiRedaction, setPiiRedaction] = useState<PIIRedactionState | null>(null);
+  // An unsaved change to the redaction checkbox. null when there is none. It
+  // is kept out of the config draft, which every save sends: only the provider
+  // settings' Save Configuration sends it, so applying a provider or saving
+  // another panel cannot turn redaction off as a side effect.
+  const [piiRequiredDraft, setPiiRequiredDraft] = useState<boolean | null>(null);
+  const latestPolicyRead = useRef(0);
   const [question, setQuestion] = useState("");
   const [queryResult, setQueryResult] = useState<QueryResponse | null>(null);
   // The connection that produced queryResult. null when it is unknown (a restored session).
@@ -745,11 +754,30 @@ export function App() {
     }
   };
 
+  // Redaction can be on although the saved config says off (AUTORAG_PII_REDACT),
+  // so the control needs the running state. Admin-only and absent on older
+  // APIs: a failure means unknown, not an error worth reporting.
+  const refreshPiiRedaction = async (scope: ConnectionScope, signal?: AbortSignal) => {
+    // Only the latest read applies: one started before a save must not land after it.
+    const read = ++latestPolicyRead.current;
+    const isCurrent = () => !signal?.aborted && isCurrentScope(scope) && read === latestPolicyRead.current;
+    try {
+      const policy = await fetchJson<{ pii_redaction?: PIIRedactionState }>(scope, "/config/policy", { signal });
+      if (!isCurrent()) return;
+      setPiiRedaction(policy.pii_redaction ?? null);
+    } catch {
+      if (!isCurrent()) return;
+      setPiiRedaction(null);
+    }
+  };
+
   // The scope is required: a refresh always reads through, and may only apply
   // to, the connection its operation started on.
   const refreshAll = async (scope: ConnectionScope, signal?: AbortSignal) => {
     const isCurrent = () => !signal?.aborted && isCurrentScope(scope);
     if (!isCurrent()) return;
+    // Not part of the load status below: it is optional.
+    void refreshPiiRedaction(scope, signal);
 
     type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown; aborted: boolean };
 
@@ -1066,10 +1094,12 @@ export function App() {
       activities.reset();
       discardActiveQuery();
       setConfig(null);
+      setPiiRequiredDraft(null);
       setDocuments([]);
       setTraces([]);
       setCacheStats(null);
       setSecurityPosture(null);
+      setPiiRedaction(null);
       setOnboarding(null);
       setLocalProviders([]);
       setLocalSelections({});
@@ -1122,6 +1152,18 @@ export function App() {
       });
       if (!isCurrentScope(scope)) return;
       setConfig(updated);
+      // What was read before the save no longer says what is running. Unknown
+      // until it is read again, and the posture depends on it too.
+      // A server-side override does not change with a save, so the lock it
+      // puts on the control stays until a fresh read says otherwise.
+      setPiiRedaction(previous => (previous?.env_enabled ? previous : null));
+      void refreshPiiRedaction(scope);
+      void fetchJson<SecurityPostureResponse>(scope, "/security/posture").then(
+        posture => {
+          if (isCurrentScope(scope)) setSecurityPosture(posture);
+        },
+        () => {},
+      );
       setStatus(message);
       toast({ title: "Configuration saved", description: nextConfig.provider?.name || "Provider updated", variant: "success" });
     } catch (error) {
@@ -1142,6 +1184,27 @@ export function App() {
       return;
     }
     await persistConfig(config);
+  };
+
+  // Save Configuration in the provider settings: the one save that sends an
+  // unsaved redaction change.
+  const handleSaveProviderConfig = async () => {
+    if (!config) {
+      return;
+    }
+    // Not while the server forces redaction on: the box is locked then, and
+    // an edit made before that was known must not be saved from behind it.
+    const draft = piiRedaction?.env_enabled ? null : piiRequiredDraft;
+    const scope = currentScope();
+    await persistConfigIn(
+      scope,
+      draft !== null && config.data_policy
+        ? { ...config, data_policy: { ...config.data_policy, pii_redaction_required: draft } }
+        : config,
+    );
+    // Saved on this connection. Clear the edit that was sent, and keep a
+    // newer one, or one made on another connection since.
+    if (isCurrentScope(scope)) setPiiRequiredDraft(current => (current === draft ? null : current));
   };
 
   const handleDiscoverModels = async () => {
@@ -1773,6 +1836,16 @@ export function App() {
     setConfig(cfg => (cfg ? { ...cfg, deployment_profile: value } : cfg));
   };
 
+  const updatePiiRedactionRequired = (value: boolean) => {
+    setPiiRequiredDraft(value);
+  };
+
+  // Once the server says redaction is forced on, the box is locked. Drop an
+  // edit made before that was known.
+  useEffect(() => {
+    if (piiRedaction?.env_enabled) setPiiRequiredDraft(null);
+  }, [piiRedaction?.env_enabled]);
+
   const updateIngestOcrPolicy = (value: OCRPolicy) => {
     setConfig(cfg =>
       cfg
@@ -2232,8 +2305,11 @@ export function App() {
                       config={config}
                       setConfig={setConfig}
                       updateDeploymentProfile={updateDeploymentProfile}
+                      piiRedaction={piiRedaction}
+                      piiRequiredDraft={piiRequiredDraft}
+                      updatePiiRedactionRequired={updatePiiRedactionRequired}
                       updateBackend={updateBackend}
-                      handleSaveConfig={handleSaveConfig}
+                      handleSaveConfig={handleSaveProviderConfig}
                       modelOptions={modelOptions}
                       handleDiscoverModels={handleDiscoverModels}
                       isSavingConfig={isSavingConfig}
@@ -2242,7 +2318,10 @@ export function App() {
                       handleAddProfile={handleAddProfile}
                       newProfileName={newProfileName}
                       setNewProfileName={setNewProfileName}
-                      refreshAll={() => void refreshAll(currentScope())}
+                      refreshAll={() => {
+                        setPiiRequiredDraft(null);
+                        void refreshAll(currentScope());
+                      }}
                     />
                   </Suspense>
 
