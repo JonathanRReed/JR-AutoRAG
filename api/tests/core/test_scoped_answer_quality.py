@@ -88,6 +88,7 @@ async def test_no_evidence_answer_returns_a_trace_id_that_was_recorded(tmp_path,
     assert "ann.lee@example.com" not in trace.prompt
     assert trace.metrics["pii_redacted"] is True
     assert trace.metrics["conversation_id"] == "conv-7"
+    assert trace.metrics["duration_ms"] == result["metrics"]["total_duration_ms"]
     assert "no_evidence" in {step.name for step in trace.steps}
 
 

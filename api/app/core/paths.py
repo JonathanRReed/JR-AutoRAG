@@ -56,6 +56,7 @@ LEGACY_TEXT_LEFTOVERS = (
     "query_cache.db-wal",
     "query_cache.db-shm",
     "rag_training_logs",
+    "extractions",
     "traces.json",
     "indexes",
     "documents.db",
