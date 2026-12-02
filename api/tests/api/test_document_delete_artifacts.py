@@ -159,3 +159,26 @@ def test_a_failed_artifact_removal_does_not_leave_the_text_indexed(env, monkeypa
 
     assert rebuilt == [1]
     assert container.document_store.list() == []
+
+
+@pytest.mark.parametrize("route", ["one", "all", "demo"])
+def test_a_failed_index_rebuild_still_removes_the_artifact(env, monkeypatch, route) -> None:
+    """The row is gone by then, so nothing would come back for the artifact later."""
+    client, container = env
+    if route == "demo":
+        assert client.post("/onboarding/demo/seed").status_code == 200
+    else:
+        _ingest_with_artifact(client, container, "Shelf memo")
+    removed: list[str | None] = []
+    monkeypatch.setattr(container.ingest, "remove_document_artifacts", lambda doc_id=None: removed.append(doc_id))
+
+    def fail(*args, **kwargs) -> None:
+        raise RuntimeError("index build failed")
+
+    monkeypatch.setattr(container.retrieval_engine, "build", fail)
+    doc_id = container.document_store.list()[0].id
+    path = {"one": f"/documents/{doc_id}", "all": "/documents", "demo": "/onboarding/demo"}[route]
+    with pytest.raises(RuntimeError):
+        client.delete(path)
+
+    assert removed

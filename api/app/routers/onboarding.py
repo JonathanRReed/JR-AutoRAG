@@ -177,11 +177,13 @@ def clear_demo_corpus(
         get_acl_store().delete(doc.id)
         deleted += 1
     if deleted:
-        container.retrieval_engine.build()
-        _forget_conversations(container)
-        # After the rebuild, as in the other delete routes.
-        for doc in demo_docs:
-            container.ingest.remove_document_artifacts(doc.id)
+        try:
+            container.retrieval_engine.build()
+            _forget_conversations(container)
+        finally:
+            # After the rebuild and always attempted, as in the other delete routes.
+            for doc in demo_docs:
+                container.ingest.remove_document_artifacts(doc.id)
     audit_trail.record(request, AuditAction.DELETE, {
         "source": "demo_clear",
         "documents": [{"id": doc.id, "title": doc.title} for doc in demo_docs],

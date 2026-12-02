@@ -54,12 +54,15 @@ def _remove_document(document_id: str, container: ServiceContainer) -> None:
     """Delete a document, its ACL, its index entries, cached answers and stored turns."""
     container.document_store.delete(document_id)
     get_acl_store().delete(document_id)
-    container.retrieval_engine.build()
-    _invalidate_query_caches_after_document_mutation()
-    _forget_conversations(container)
-    # Last: if removing the file fails, the index, the caches and the stored
-    # turns no longer hold the document's text.
-    container.ingest.remove_document_artifacts(document_id)
+    try:
+        container.retrieval_engine.build()
+        _invalidate_query_caches_after_document_mutation()
+        _forget_conversations(container)
+    finally:
+        # Last, so that if removing the file fails the index, the caches and
+        # the stored turns no longer hold the document's text. And always
+        # attempted: the row is gone, so nothing comes back for it later.
+        container.ingest.remove_document_artifacts(document_id)
 
 
 def _forget_conversations(container: ServiceContainer) -> None:
@@ -287,10 +290,12 @@ def delete_all_documents(
     count = len(container.document_store.list())
     container.document_store.clear()
     get_acl_store().clear()
-    container.retrieval_engine.build()
-    _invalidate_query_caches_after_document_mutation()
-    _forget_conversations(container)
-    container.ingest.remove_document_artifacts()
+    try:
+        container.retrieval_engine.build()
+        _invalidate_query_caches_after_document_mutation()
+        _forget_conversations(container)
+    finally:
+        container.ingest.remove_document_artifacts()
     audit_trail.record(request, AuditAction.DELETE, {"all_documents": True, "count": count})
 
 
