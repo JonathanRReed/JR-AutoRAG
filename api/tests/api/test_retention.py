@@ -565,3 +565,17 @@ def test_the_posture_warns_under_local_only(env) -> None:
 
     _backdate(container.document_store, _ingest(client, "Old memo"), 40)
     assert _retention_check(client)["status"] == "warn"
+
+
+def test_trace_bundle_routes_are_audited_as_exports(env, tmp_path: Path) -> None:
+    client, container = env
+    container.orchestrator._last_trace_bundle = TraceBundle(
+        query="q", answer="a", corpus_version="v", config_hash="h", retrieval_mode_flags=0,
+    )
+
+    assert client.get("/api/traces/last").status_code == 200
+    assert client.get("/api/traces/download").status_code == 200
+    assert client.get("/query/traces").status_code == 200
+
+    kinds = [e["details"].get("kind") for e in _entries(tmp_path, AuditAction.EXPORT)]
+    assert kinds == ["trace_bundle", "trace_bundle", "traces"]
