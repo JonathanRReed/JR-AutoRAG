@@ -4,7 +4,7 @@
 
 0.2.0 shipped with four open issues, each a place where the product said more than it did or left a gap it named. This release closes all four. Each fix has a test that fails on the old code. `SECURITY.md` has the limits.
 
-It is 0.3.0 and not 0.2.1 because it adds a setting, an endpoint, a command and response fields, and because two things behave differently after you upgrade. They are listed under "Behaviour changes" below. Nothing is deleted by upgrading.
+It is 0.3.0 and not 0.2.1 because it adds a setting, an endpoint, a command and response fields, and because two things behave differently after you upgrade. A `client_safe` install fails its security posture check, and with it the evidence bundle and the handoff gate, until retention is enforced. And a corpus stored by 0.1.0 can have documents withheld that were not withheld before. Both are under "Behaviour changes" below. Upgrading does not delete a document or a trace.
 
 ### Retention can be enforced, and the policy says what is only recorded
 
@@ -38,9 +38,9 @@ Screening now holds a 0.1.0 document unless every `[FILTERED]` marker in it is e
 
 A held document is withheld while it is unverified, like any document that addresses the assistant, and is never withheld once you mark it verified. The response gives it the reason `legacy_filtered_text` and the text around the markers. Nothing is stored and there is no migration.
 
-To list them, run `uv run python -m app.rescreen` from `api/`. It reads the document store and changes nothing. Startup logs the count and writes one audit entry naming the held documents.
+To list them, run `uv run python -m app.rescreen` from `api/`. It reads the document store and changes nothing. Each start logs the count and writes an audit entry naming the held documents, for as long as any are held.
 
-Measured on a store built by running 0.1.0's own ingest code over 18 documents: all 8 planted documents are held, where 0.2.0 withheld none of them. Of the 10 honest documents 0.1.0 had flagged, 5 are held and 5 are clear. The 5 held are a real cost. They are `curl` used in a sentence, one prose mention of `wget`, a URL ending in `?`, a transcript with `[user]` and `[system]` labels, and a `### System requirements` heading.
+Measured on a fixture: a store built by running 0.1.0's own ingest code over 19 documents, 18 of which it flagged. On that fixture all 8 planted documents are held, where 0.2.0 withheld none of them. Of the 10 honest documents 0.1.0 had flagged, 5 are held and 5 are clear. The 5 held are a real cost. They are `curl` used in a sentence, one prose mention of `wget`, a URL ending in `?`, a transcript with `[user]` and `[system]` labels, and a `### System requirements` heading. The fixture was written alongside the rule and the rule was reviewed against it, so these are not blind numbers.
 
 ### Query audit entries name the documents behind a graph summary
 
@@ -66,6 +66,7 @@ These were true before this release.
 - **The ACL file could be left unreadable by a failed or interleaved write.** A file that cannot be read loads as no ACLs, and a missing ACL reads as public under the default. It is now written to a temporary file and renamed, under a lock.
 - **Listing or previewing documents while one was being deleted** could return that document to a caller who had no access to it, because its ACL went with it. Both routes now check the document is still stored after the access check.
 - **The in-process binary index kept the chunks of a deleted last document.**
+- **Deleting a document removes its LangExtract artifact last,** after the index is rebuilt and the caches are cleared. If removing the file fails, the document's text is already out of the index.
 
 ### Dependencies
 
@@ -75,12 +76,13 @@ Dependabot alerts are off on this repository, so nothing was listing known vulne
 
 ### Behaviour changes to know about before upgrading
 
-- **Upgrading deletes nothing.** Retention stays in `report` until you set `data_policy.retention_enforcement` to `enforce`. Check what it would remove first with `POST /retention/purge`, which is a dry run unless you pass `dry_run=false`.
+- **Upgrading does not delete a document or a trace.** Retention stays in `report` until you set `data_policy.retention_enforcement` to `enforce`. Check what it would remove first with `POST /retention/purge`, which is a dry run unless you pass `dry_run=false`.
+- **Cached answers do not carry over.** An answer cached before this release is not served again, because the rule for 0.1.0 documents changes what screening can decide. And as in 0.2.0, query cache rows written before 0.2.0 are deleted when the cache opens, which now also happens when `POST /retention/purge` counts what is in it.
 - **A `client_safe` install fails its posture check until retention is enforced.** The check fails unless the mode is `enforce` and both periods are above zero. `evidence-bundle.sh` then stops on a blocked install report and the handoff gate fails. Under the other profiles it is a warning.
 - **A corpus stored by 0.1.0 may lose sources after upgrading.** Documents the new rule holds are withheld until you verify them. On a technical corpus expect honest documents among them. List them with `uv run python -m app.rescreen`, then mark the ones you vouch for verified with `PUT /documents/{id}/trust`, or delete one and ingest the original again. Ingesting under an existing title is rejected, so delete first.
 - **Trace downloads are in the audit log.** `GET /api/traces/download`, `GET /api/traces/last` and `GET /query/traces` each write an `export` entry. `GET /monitoring/traces` does not, because the console reads it after every query.
 - **`chromadb` is no longer installed.** Nothing in JR AutoRAG used it. If your own scripts imported it from this environment, install it yourself.
-- **The demo seed can skip a document.** If one of your documents already holds a demo title, that demo document is not added, and the response lists it under `skipped` with `reason: "title_in_use"`.
+- **The demo seed can skip a document.** If one of your documents already holds a demo title, that demo document is not added, and the response lists it under `skipped` with `reason: "title_in_use"`. Demo documents that were already there are listed with `reason: "refreshed"`.
 - **API changes.** `chunks` and `sources` gain `source_document_ids`. `withheld_sources` and `flagged_sources` can carry the reason `legacy_filtered_text` and the detector `legacy_phrase_filter`. `data_policy` gains `retention_enforcement`. `GET /config/policy` gains `retention` and `recorded_only`. The security posture gains a `retention` check. `POST /retention/purge` is new. The API's reported version is now the package version.
 
 ### Measured again
