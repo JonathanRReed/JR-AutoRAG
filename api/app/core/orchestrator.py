@@ -34,6 +34,7 @@ from .cache import RetrievalMode, get_cache_manager
 from .citation_verifier import CitationVerifier
 from .compression import ContextCompressor
 from .directive_detector import DETECTOR_VERSION
+from .legacy_filter import LEGACY_FILTER_VERSION
 from .documents import content_sha256
 from .conflict_detector import ConflictDetector
 from .decision_logger import get_decision_logger
@@ -1198,6 +1199,7 @@ class Orchestrator:
             "screening": {
                 "revision": report.screening_revision if report is not None else None,
                 "detector_version": DETECTOR_VERSION,
+                "legacy_filter_version": LEGACY_FILTER_VERSION,
             },
             "retrieval": config.retrieval.model_dump() if config else {},
             # An answer cached while redaction was off was built without the
