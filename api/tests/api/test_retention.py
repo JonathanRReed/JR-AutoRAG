@@ -53,7 +53,6 @@ class FailingAuditLog:
 
 
 from app.core import retention as _retention_module  # noqa: E402
-from app.core.rate_limiter import get_rate_limiter  # noqa: E402
 
 
 def _retention():
@@ -92,9 +91,6 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TestC
     app.dependency_overrides[get_container] = lambda: container
     # A test that ran the service lifespan left the module stopped, as shutdown does.
     _retention_module.resume()
-    # The limiter is shared by every test client in the run, and this file
-    # alone sends more than one burst of requests.
-    get_rate_limiter().reset()
     try:
         yield TestClient(app), container
     finally:
