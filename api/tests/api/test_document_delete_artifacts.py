@@ -95,3 +95,38 @@ def test_clearing_the_demo_corpus_removes_its_langextract_artifacts(env) -> None
     assert client.delete("/onboarding/demo").status_code == 200
 
     assert [path for path in artifacts if path.exists()] == []
+
+
+def test_an_id_with_path_parts_cannot_delete_a_file_outside_the_artifact_directory(tmp_path: Path) -> None:
+    from app.core.langextract_enricher import LangExtractEnricher
+
+    enricher = LangExtractEnricher(data_dir=tmp_path / "data")
+    outside = tmp_path / "data" / "keep.json"
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_text("{}")
+
+    enricher.delete_artifact("../keep")
+
+    assert outside.exists()
+
+
+def test_a_failed_acl_write_leaves_the_stored_acls_readable(tmp_path: Path, monkeypatch) -> None:
+    """The ACL file decides who may read a document, so a write never truncates it first."""
+    from app.core import document_acl
+    from app.core.document_acl import ACLStore, DocumentACL
+
+    path = tmp_path / "document_acls.json"
+    store = ACLStore(path)
+    store.set(DocumentACL.create_private("doc-1", owner="ann"))
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(document_acl.json, "dump", fail)
+    try:
+        store.set(DocumentACL.create_private("doc-2", owner="bo"))
+    except OSError:
+        pass
+    monkeypatch.undo()
+
+    assert ACLStore(path).get("doc-1") is not None

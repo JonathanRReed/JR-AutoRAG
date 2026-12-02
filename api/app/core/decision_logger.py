@@ -317,22 +317,28 @@ class RAGDecisionLogger:
             for log in logs:
                 f.write(json.dumps(asdict(log)) + "\n")
 
-    def delete_files_before(self, cutoff: datetime) -> int:
-        """Delete log files flushed before ``cutoff``, for retention.
+    def files_before(self, cutoff: datetime) -> list[Path]:
+        """Log files flushed before ``cutoff``.
 
         A file is named for the time it was flushed, and holds entries from
-        that time or earlier. Files whose names carry no timestamp are kept.
+        that time or earlier. Files whose names carry no timestamp are left out.
         """
-        deleted = 0
+        old: list[Path] = []
         for path in self.log_dir.glob("*.jsonl"):
             try:
                 flushed = datetime.strptime(path.stem[-15:], "%Y%m%d_%H%M%S").replace(tzinfo=UTC)
             except ValueError:
                 continue
             if flushed < cutoff:
-                path.unlink(missing_ok=True)
-                deleted += 1
-        return deleted
+                old.append(path)
+        return old
+
+    def delete_files_before(self, cutoff: datetime) -> int:
+        """Delete log files flushed before ``cutoff``, for retention."""
+        old = self.files_before(cutoff)
+        for path in old:
+            path.unlink(missing_ok=True)
+        return len(old)
 
     def get_stats(self) -> dict[str, int]:
         """Get logging statistics."""

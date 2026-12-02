@@ -71,6 +71,7 @@ def _retention_check(state: dict[str, Any], deployment_profile: str | None) -> S
             detail=(
                 f"retention_enforcement is '{mode}' ({periods})."
                 + (f" Zero days turns off deletion for: {', '.join(zero)}." if zero else "")
+                + f" Past the period: {state['overdue']['documents']} document(s), {state['overdue']['traces']} trace(s)."
             ),
             remediation=(
                 "Set data_policy.retention_enforcement=enforce and both retention periods above zero."
@@ -83,6 +84,15 @@ def _retention_check(state: dict[str, Any], deployment_profile: str | None) -> S
         message = "The last retention run failed"
     elif overdue["documents"] or overdue["traces"]:
         message = "Data is past the retention period and waits for the next run"
+    elif zero:
+        # Enforced for one store and switched off for the other is not "enforced".
+        return SecurityPostureCheck(
+            id="retention",
+            status="warn",
+            message="A retention period of zero turns deletion off",
+            detail=f"retention_enforcement is '{mode}' ({periods}). Nothing is deleted for: {', '.join(zero)}.",
+            remediation="Set the period above zero, or keep it at zero if that data should never expire.",
+        )
     else:
         return SecurityPostureCheck(
             id="retention",

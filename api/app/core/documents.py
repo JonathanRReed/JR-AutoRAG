@@ -8,6 +8,7 @@ import json
 import sqlite3
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
@@ -438,12 +439,18 @@ class DocumentStore:
             ).fetchall()
         return [(row["id"], row["title"], float(row["text_stored_at"])) for row in rows]
 
-    def delete_if_stored_before(self, doc_id: str, cutoff: float) -> bool:
+    def delete_if_stored_before(
+        self, doc_id: str, cutoff: float, before_commit: Callable[[], None] | None = None
+    ) -> bool:
         """Delete a document only if its text is still older than ``cutoff``.
 
         The condition is checked by the DELETE itself, so text written under
         the same id since the caller looked is kept. Returns whether a row
         was deleted; trust and scan rows go with it in the same transaction.
+
+        ``before_commit`` runs after the row is deleted and before the
+        transaction commits. If it raises, the deletion is rolled back, so a
+        caller that writes its audit entry there never deletes without one.
         """
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -455,6 +462,8 @@ class DocumentStore:
                     self._conn.execute("DELETE FROM document_trust WHERE doc_id = ?", (doc_id,))
                     self._conn.execute("DELETE FROM document_scans WHERE doc_id = ?", (doc_id,))
                     self._advance_screening_revision_in_transaction()
+                    if before_commit is not None:
+                        before_commit()
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()

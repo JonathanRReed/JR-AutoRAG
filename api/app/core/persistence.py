@@ -594,6 +594,11 @@ class DiskQueryCache(DiskCacheBase):
         conn.execute("DELETE FROM query_cache")
         conn.commit()
 
+    def count_created_before(self, cutoff: float) -> int:
+        """How many cached answers were written before ``cutoff`` (epoch seconds)."""
+        row = self._get_conn().execute("SELECT COUNT(*) FROM query_cache WHERE created_at < ?", (cutoff,)).fetchone()
+        return int(row[0])
+
     def delete_created_before(self, cutoff: float) -> int:
         """Delete cached answers written before ``cutoff`` (epoch seconds), for retention."""
         conn = self._get_conn()

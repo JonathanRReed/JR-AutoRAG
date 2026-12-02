@@ -21,13 +21,11 @@ def purge_retention(
     Deletes in either enforcement mode: this is the operator asking. Each
     deleted document and each trace purge gets an audit entry. Admin scope.
     """
-    planned = retention.plan(container)
     if dry_run:
-        return {"dry_run": True, "plan": planned.to_dict()}
+        return {"dry_run": True, "plan": retention.plan(container).to_dict()}
     try:
         result = retention.purge(
             container,
-            planned=planned,
             user_id=getattr(request.state, "user_id", None),
             ip_address=request.client.host if request.client else None,
         )
@@ -36,4 +34,5 @@ def purge_retention(
             status_code=500,
             detail=f"Retention purge stopped: {type(exc).__name__}. See /config/policy for what ran.",
         ) from exc
-    return {"dry_run": False, "plan": planned.to_dict(), "result": result}
+    # The plan the purge acted on, read after it took its turn.
+    return {"dry_run": False, "plan": result.pop("plan"), "result": result}

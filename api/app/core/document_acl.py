@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -166,6 +168,8 @@ class ACLStore:
     def __init__(self, path: Path | None = None) -> None:
         self._path = path or migrate_legacy_file("document_acls.json")
         self._acls: dict[str, DocumentACL] = {}
+        # Ingest, delete and the retention purge write from different threads.
+        self._write_lock = threading.Lock()
         self._load()
 
     def _load(self) -> None:
@@ -183,14 +187,26 @@ class ACLStore:
                 self._acls = {}
 
     def _save(self) -> None:
-        """Save ACLs to disk."""
+        """Save ACLs to disk.
+
+        Written to a temporary file and renamed over the old one. A reader, or
+        a restart after a failed write, never sees a truncated file: a file
+        that cannot be read loads as no ACLs, which makes documents public
+        under the default.
+        """
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._path, "w") as f:
-            json.dump(
-                {doc_id: acl.to_dict() for doc_id, acl in self._acls.items()},
-                f,
-                indent=2,
-            )
+        fd, tmp = tempfile.mkstemp(dir=self._path.parent, prefix=".document_acls-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(
+                    {doc_id: acl.to_dict() for doc_id, acl in self._acls.items()},
+                    f,
+                    indent=2,
+                )
+            os.replace(tmp, self._path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
     def get(self, document_id: str) -> DocumentACL | None:
         """Get ACL for a document."""
@@ -198,21 +214,24 @@ class ACLStore:
 
     def set(self, acl: DocumentACL) -> None:
         """Set ACL for a document."""
-        self._acls[acl.document_id] = acl
-        self._save()
+        with self._write_lock:
+            self._acls[acl.document_id] = acl
+            self._save()
 
     def delete(self, document_id: str) -> bool:
         """Delete ACL for a document."""
-        if document_id in self._acls:
-            del self._acls[document_id]
-            self._save()
-            return True
-        return False
+        with self._write_lock:
+            if document_id in self._acls:
+                del self._acls[document_id]
+                self._save()
+                return True
+            return False
 
     def clear(self) -> None:
         """Delete all ACLs."""
-        self._acls = {}
-        self._save()
+        with self._write_lock:
+            self._acls = {}
+            self._save()
 
     def list_by_owner(self, owner: str) -> list[DocumentACL]:
         """List all ACLs owned by a user."""

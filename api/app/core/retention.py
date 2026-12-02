@@ -134,18 +134,24 @@ def _purge_documents(container: Any, planned: RetentionPlan, result: dict[str, A
     with _INDEX_LOCK:
         try:
             for doc in planned.documents:
-                # Checked again by the DELETE: text written since the plan is kept.
-                if not store.delete_if_stored_before(doc.id, planned.document_cutoff):
-                    continue
-                deleted += 1
-                get_acl_store().delete(doc.id)
-                container.ingest.remove_document_artifacts(doc.id)
-                _audit_delete({
+                details = {
                     "document_id": doc.id,
                     "title": doc.title,
                     "age_days": doc.age_days,
                     "document_retention_days": planned.document_retention_days,
-                }, user_id, ip_address)
+                }
+                # The DELETE checks the age again, so text written since the
+                # plan is kept. The audit entry is written inside the same
+                # transaction: if it cannot be written the row is not deleted.
+                if not store.delete_if_stored_before(
+                    doc.id,
+                    planned.document_cutoff,
+                    before_commit=lambda details=details: _audit_delete(details, user_id, ip_address),
+                ):
+                    continue
+                deleted += 1
+                get_acl_store().delete(doc.id)
+                container.ingest.remove_document_artifacts(doc.id)
         finally:
             result["documents_deleted"] = deleted
             if deleted:
@@ -162,27 +168,45 @@ def _purge_traces(container: Any, planned: RetentionPlan, result: dict[str, Any]
     cutoff = planned.trace_cutoff
     if cutoff is None:
         return
-    count, oldest = container.telemetry.remove_completed_before(cutoff)
+    cache, decisions = get_disk_query_cache(), get_decision_logger()
+    count, oldest = container.telemetry.completed_before(cutoff)
+    rows = cache.count_created_before(cutoff.timestamp())
+    files = len(decisions.files_before(cutoff))
+    bundle = container.orchestrator.forget_trace_bundle_before(cutoff, dry_run=True)
+    if not (count or rows or files or bundle):
+        return
+    # Written before anything is removed: if it cannot be written, nothing is.
+    _audit_delete({
+        "kind": "traces",
+        "count": count,
+        "oldest": oldest.isoformat() if oldest else None,
+        "trace_bundle": bundle,
+        "query_cache_rows": rows,
+        "training_log_files": files,
+        "trace_retention_days": planned.trace_retention_days,
+    }, user_id, ip_address)
+    removed, _ = container.telemetry.remove_completed_before(cutoff)
     container.orchestrator.forget_trace_bundle_before(cutoff)
-    rows = get_disk_query_cache().delete_created_before(cutoff.timestamp())
-    files = get_decision_logger().delete_files_before(cutoff)
-    result.update(traces_deleted=count, query_cache_rows_deleted=rows, training_log_files_deleted=files)
-    if count or rows or files:
-        _audit_delete({
-            "kind": "traces",
-            "count": count,
-            "oldest": oldest.isoformat() if oldest else None,
-            "query_cache_rows": rows,
-            "training_log_files": files,
-            "trace_retention_days": planned.trace_retention_days,
-        }, user_id, ip_address)
+    result.update(
+        traces_deleted=removed,
+        query_cache_rows_deleted=cache.delete_created_before(cutoff.timestamp()),
+        training_log_files_deleted=decisions.delete_files_before(cutoff),
+    )
 
 
-def purge(container: Any, now: float | None = None, *, planned: RetentionPlan | None = None,
-          user_id: str | None = None, ip_address: str | None = None) -> dict[str, Any]:
-    """Delete what is past the retention periods. Raises, after recording the error, if a step fails."""
+def purge(container: Any, now: float | None = None, *, only_if_enforced: bool = False,
+          user_id: str | None = None, ip_address: str | None = None) -> dict[str, Any] | None:
+    """Delete what is past the retention periods. Raises, after recording the error, if a step fails.
+
+    The policy is read after the lock is taken, so a run that waited for
+    another one acts on the config as it is now, not as it was when it was
+    asked. With ``only_if_enforced`` it returns None unless the mode is
+    ``enforce``.
+    """
     with _purge_lock:
-        planned = planned or plan(container, now)
+        planned = plan(container, now)
+        if only_if_enforced and planned.enforcement != "enforce":
+            return None
         result: dict[str, Any] = {
             "documents_deleted": 0,
             "traces_deleted": 0,
@@ -196,14 +220,18 @@ def purge(container: Any, now: float | None = None, *, planned: RetentionPlan | 
             _record_run(container, result, f"{type(exc).__name__}: {exc}")
             raise
         _record_run(container, result, None)
-        return result
+        return {**result, "plan": planned.to_dict()}
 
 
 def run_if_enforced(container: Any, now: float | None = None) -> dict[str, Any] | None:
     """The scheduled run: purge only when the stored config says ``enforce``."""
-    if container.config_store.read().data_policy.retention_enforcement != "enforce":
-        return None
-    return purge(container, now)
+    return purge(container, now, only_if_enforced=True)
+
+
+def wait_until_idle() -> None:
+    """Return once no purge is running. Shutdown calls it before closing the stores."""
+    with _purge_lock:
+        pass
 
 
 async def run_periodically(container: Any, interval_seconds: float = SCHEDULE_SECONDS) -> None:
@@ -250,4 +278,4 @@ def status(container: Any, now: float | None = None) -> dict[str, Any]:
 
 
 __all__ = ["OverdueDocument", "RetentionPlan", "last_run", "plan", "purge", "run_if_enforced",
-           "run_periodically", "status"]
+           "run_periodically", "status", "wait_until_idle"]

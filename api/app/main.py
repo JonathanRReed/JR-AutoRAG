@@ -94,6 +94,9 @@ async def lifespan(app: FastAPI):
     retention_task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await retention_task
+    # Cancelling stops new runs. A purge already in its thread keeps going,
+    # so wait for it before the stores it writes to are closed.
+    await asyncio.to_thread(retention.wait_until_idle)
 
     # Cleanup on shutdown
     logger.info("Shutting down Orchestrator...")

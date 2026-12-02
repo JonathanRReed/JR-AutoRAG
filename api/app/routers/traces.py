@@ -33,13 +33,14 @@ async def download_trace(request: Request) -> Response:
     if orchestrator is None:
         raise HTTPException(status_code=503, detail="Orchestrator not initialized")
 
+    # One read: the bundle that is audited is the bundle that is served.
     bundle = orchestrator.get_trace_bundle()
-    trace_json = orchestrator.export_trace_json()
-    if bundle is None or trace_json is None:
+    if bundle is None:
         raise HTTPException(
             status_code=404,
             detail="No trace bundle available. Run a query first."
         )
+    trace_json = bundle.to_json()
     _record_bundle_export(request, "download", bundle.created_at)
 
     return Response(

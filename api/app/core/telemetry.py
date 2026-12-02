@@ -229,8 +229,14 @@ class TelemetryStore:
         with self._lock:
             count, oldest = self.completed_before(cutoff)
             if count:
-                self._traces = [t for t in self._traces if _aware(t.completed_at) >= cutoff]
-                self._persist()
+                before = self._traces
+                self._traces = [t for t in before if _aware(t.completed_at) >= cutoff]
+                try:
+                    self._persist()
+                except BaseException:
+                    # The file still holds them, so memory must too: the next run tries again.
+                    self._traces = before
+                    raise
         return count, oldest
 
     def export_metrics(self) -> dict:

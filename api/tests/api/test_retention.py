@@ -49,7 +49,6 @@ class FailingAuditLog:
         self.entries: list[AuditEntry] = []
 
     def log(self, entry: AuditEntry) -> None:
-        self.entries.append(entry)
         raise OSError("audit write failed")
 
 
@@ -269,17 +268,22 @@ def test_a_client_supplied_created_at_does_not_change_the_age(env) -> None:
     assert container.document_store.get(old) is None
 
 
-def test_a_document_replaced_between_plan_and_purge_survives(env, tmp_path: Path) -> None:
+def test_a_document_replaced_between_plan_and_purge_survives(env, tmp_path: Path, monkeypatch) -> None:
     client, container = env
     store = container.document_store
     old = _ingest(client, "Old memo")
     _backdate(store, old, 40)
     _policy(container, retention_enforcement="enforce")
-    planned = _retention().plan(container)
-    assert [d.id for d in planned.documents] == [old]
+    real_plan = _retention().plan
 
-    store.upsert(Document(id=old, title="Old memo", text="Rewritten today.", metadata={}))
-    _retention().purge(container, planned=planned)
+    def plan_then_rewrite(*args: Any, **kwargs: Any):
+        planned = real_plan(*args, **kwargs)
+        assert [d.id for d in planned.documents] == [old]
+        store.upsert(Document(id=old, title="Old memo", text="Rewritten today.", metadata={}))
+        return planned
+
+    monkeypatch.setattr(_retention(), "plan", plan_then_rewrite)
+    _retention().purge(container)
 
     assert store.get(old) is not None
     assert store.get(old).text == "Rewritten today."
@@ -334,10 +338,67 @@ def test_a_failed_audit_write_stops_the_purge_and_is_reported(env, monkeypatch) 
     with pytest.raises(OSError):
         _retention().purge(container)
 
+    # The entry is written before the delete commits: no entry, no deletion.
     remaining = [doc_id for doc_id in ids if container.document_store.get(doc_id) is not None]
-    assert len(remaining) == 1
-    assert len(failing.entries) == 1
+    assert remaining == ids
     assert "audit write failed" in (_retention().last_run(container) or {}).get("error", "")
+
+
+def test_a_failed_audit_write_keeps_the_traces(env, monkeypatch) -> None:
+    _, container = env
+    _age_traces(container, days=20, count=2)
+    _policy(container, retention_enforcement="enforce", trace_retention_days=14)
+    monkeypatch.setattr(audit_module, "get_audit_log", lambda: FailingAuditLog())
+
+    with pytest.raises(OSError):
+        _retention().purge(container)
+
+    assert len(container.telemetry.list()) == 2
+
+
+def test_a_scheduled_run_rereads_the_mode_after_waiting_for_another_purge(env) -> None:
+    """Switching to report while a run waits its turn must stop that run deleting."""
+    import threading
+
+    client, container = env
+    old = _ingest(client, "Old memo")
+    _backdate(container.document_store, old, 40)
+    _policy(container, retention_enforcement="enforce")
+    retention = _retention()
+
+    retention._purge_lock.acquire()
+    try:
+        waiting = threading.Thread(target=retention.run_if_enforced, args=(container,))
+        waiting.start()
+        time.sleep(0.3)
+        _policy(container, retention_enforcement="report")
+    finally:
+        retention._purge_lock.release()
+    waiting.join(timeout=30)
+
+    assert not waiting.is_alive()
+    assert container.document_store.get(old) is not None
+
+
+def test_shutdown_waits_for_a_purge_that_is_running(env) -> None:
+    import threading
+
+    retention = _retention()
+    released: list[float] = []
+
+    def hold() -> None:
+        with retention._purge_lock:
+            time.sleep(0.3)
+            released.append(time.monotonic())
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    time.sleep(0.05)
+    retention.wait_until_idle()
+    returned = time.monotonic()
+    holder.join()
+
+    assert released and returned >= released[0]
 
 
 def test_a_queued_background_build_does_not_reindex_a_purged_document(env, monkeypatch) -> None:
@@ -385,7 +446,7 @@ def test_traces_past_the_period_are_removed_and_the_file_stays_valid(env, tmp_pa
     assert entries[0]["details"]["oldest"].startswith(str((datetime.now(UTC) - timedelta(days=21)).date()))
 
 
-def test_the_last_trace_bundle_older_than_the_period_is_dropped(env) -> None:
+def test_the_last_trace_bundle_older_than_the_period_is_dropped(env, tmp_path: Path) -> None:
     _, container = env
     old = (datetime.now(UTC) - timedelta(days=20)).isoformat()
     container.orchestrator._last_trace_bundle = TraceBundle(
@@ -396,6 +457,28 @@ def test_the_last_trace_bundle_older_than_the_period_is_dropped(env) -> None:
     _retention().run_if_enforced(container)
 
     assert container.orchestrator.get_trace_bundle() is None
+    # Dropping only the bundle is still a deletion, and is audited as one.
+    entries = [e["details"] for e in _retention_entries(tmp_path)]
+    assert len(entries) == 1
+    assert entries[0]["kind"] == "traces"
+    assert entries[0]["trace_bundle"] is True
+
+
+def test_a_failed_trace_file_write_keeps_the_traces_in_memory(env, monkeypatch) -> None:
+    from app.core import telemetry
+
+    _, container = env
+    _age_traces(container, days=20, count=2)
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(telemetry.os, "replace", fail)
+    with pytest.raises(OSError):
+        container.telemetry.remove_completed_before(datetime.now(UTC) - timedelta(days=14))
+
+    # Memory still matches the file, so the next run tries again.
+    assert len(container.telemetry.list()) == 2
 
 
 def test_query_cache_rows_and_training_logs_past_the_trace_period_are_removed(env) -> None:
@@ -565,6 +648,16 @@ def test_the_posture_warns_under_local_only(env) -> None:
 
     _backdate(container.document_store, _ingest(client, "Old memo"), 40)
     assert _retention_check(client)["status"] == "warn"
+
+
+def test_the_posture_does_not_call_a_zero_period_enforced(env) -> None:
+    client, container = env
+    _policy(container, retention_enforcement="enforce", document_retention_days=0)
+
+    check = _retention_check(client)
+
+    assert check["status"] == "warn"
+    assert "document_retention_days" in check["detail"]
 
 
 def test_trace_bundle_routes_are_audited_as_exports(env, tmp_path: Path) -> None:

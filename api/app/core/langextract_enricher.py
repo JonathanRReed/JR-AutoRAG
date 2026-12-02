@@ -325,7 +325,11 @@ class LangExtractEnricher:
 
     def delete_artifact(self, doc_id: str) -> None:
         """Remove a document's artifact: it holds the facts extracted from its text."""
-        self.artifact_path(doc_id).unlink(missing_ok=True)
+        path = self.artifact_path(doc_id)
+        # Ids from an imported store are arbitrary strings. Never unlink outside the directory.
+        if path.name != f"{doc_id}.json" or path.parent != self._artifact_dir:
+            return
+        path.unlink(missing_ok=True)
 
     def delete_all_artifacts(self) -> None:
         for path in self._artifact_dir.glob("*.json"):
