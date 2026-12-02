@@ -3267,9 +3267,13 @@ Some retrieved sources disagree.
                 "score": chunk.score,
                 "snippet": chunk.snippet,
                 "trust_level": chunk.trust_level,
+                "source_document_ids": list(chunk_source_document_ids(chunk)),
             }
             for chunk in chunks
         ])
+        sources_by_chunk = {chunk.id: list(chunk_source_document_ids(chunk)) for chunk in chunks}
+        for citation in citations:
+            citation["source_document_ids"] = sources_by_chunk.get(str(citation.get("id")), [])
         citations = redactor.payload(citations)
         pii_redacted = redactor.redacted
         total_tokens = len(context.split()) if context else 0
@@ -3731,13 +3735,23 @@ Be helpful, accurate, and concise."""
                 "snippet_preview": redactor.clip(c.snippet, 200),
                 "score": c.score,
                 "trust_level": getattr(c, "trust_level", "unverified"),
+                "source_document_ids": list(chunk_source_document_ids(c)),
             }
             for c in chunks[:5]
         ]
 
         return {
             "answer": answer,
-            "chunks": [{"id": c.id, "title": c.title, "snippet": c.snippet, "score": c.score} for c in chunks[:5]],
+            "chunks": [
+                {
+                    "id": c.id,
+                    "title": c.title,
+                    "snippet": c.snippet,
+                    "score": c.score,
+                    "source_document_ids": list(chunk_source_document_ids(c)),
+                }
+                for c in chunks[:5]
+            ],
             "sources": sources,
             "trace_id": trace.id,
             "metrics": {

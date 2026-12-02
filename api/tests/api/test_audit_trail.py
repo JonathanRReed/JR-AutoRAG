@@ -444,3 +444,216 @@ def test_entries_carry_the_authenticated_user_id(env, tmp_path, monkeypatch) -> 
     assert entry["user_id"] not in write_key
     assert entry["ip_address"] == CLIENT_IP
     assert write_key not in _audit_text(tmp_path)
+
+
+# --- documents behind each returned chunk (issue #188) ---------------------------
+
+DESK_TEXT = (
+    "Password reset requests need an identity check by the service desk. "
+    "A password reset takes effect within fifteen minutes."
+)
+KIOSK_TEXT = (
+    "The lobby kiosk accepts password reset requests after a badge scan. "
+    "Kiosk requests reach the service desk queue."
+)
+GRAPH_QUESTION = "How do password reset requests work at the kiosk?"
+
+
+class GraphProvider:
+    """Fake provider: answers every role with a short fixed reply."""
+
+    def _reply(self, messages: list[dict]) -> str:
+        system = str(messages[0].get("content", "")) if messages else ""
+        if "query analyzer" in system:
+            return "DECISION: SINGLE\nCONFIDENCE: 0.9\nREASONING: needs documents"
+        if "retrieval quality evaluator" in system:
+            return "VERDICT: CORRECT\nCONFIDENCE: 0.9\nREASONING: relevant\nRELEVANT_PARTS: none\nSUGGESTED_QUERY: none"
+        if "answer outline" in system:
+            return "- identity\n- kiosk"
+        return "Password reset requests need an identity check [1]."
+
+    async def chat(self, messages, **kwargs):
+        return self._reply(messages)
+
+    async def chat_stream(self, messages, **kwargs):
+        for word in self._reply(messages).split(" "):
+            yield word + " "
+
+
+def _graph_backed_orchestrator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A real orchestrator over two documents, with a graph community built from both."""
+    from app.core.cache import CacheManager
+    from app.core.chunking import ChunkingStrategy
+    from app.core.documents import Document, DocumentStore
+    from app.core.gatherer import Gatherer
+    from app.core.graph_rag import Community, Entity, EntityType, GraphRAG
+    from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
+    from app.core.orchestrator import Orchestrator
+    from app.core.persistence import DiskQueryCache, QueryCacheConfig
+    from app.core.planner import Planner
+    from app.core.providers import ProviderFactory
+    from app.core.telemetry import TelemetryStore
+    from app.schemas.config import AppConfig, RetrievalDefaults
+
+    cache = CacheManager()
+    disk_cache = DiskQueryCache(QueryCacheConfig(db_path=tmp_path / "query-cache.db"))
+    monkeypatch.setattr("app.core.orchestrator.get_cache_manager", lambda: cache)
+    monkeypatch.setattr("app.core.orchestrator.get_disk_query_cache", lambda: disk_cache)
+    store = DocumentStore(tmp_path / "documents.db")
+    store.upsert(Document(id="desk", title="Service desk guide", text=DESK_TEXT, metadata={}))
+    store.upsert(Document(id="kiosk", title="Kiosk guide", text=KIOSK_TEXT, metadata={}))
+    engine = HybridRetrievalEngine(store, HybridConfig(
+        embedding_model="", use_reranking=False, recency_weight=0.0,
+        chunking_strategy=ChunkingStrategy.FIXED, chunk_size=40, chunk_overlap=0, rerank_top_k=10,
+    ), persist_path=None)
+    engine._cache_manager = CacheManager()
+    engine.build()
+    config = AppConfig(retrieval=RetrievalDefaults(
+        embedding_model="", use_reranking=False, dense_k=6, sparse_k=6,
+        rerank_pool=10, top_n=6, planner_mode="simple", multi_resolution=False,
+        enforce_evidence_contract=False, flare_generation=False, graph=True,
+    ))
+    orchestrator = Orchestrator(Planner(config), engine, Gatherer(engine),
+                                ProviderFactory(), TelemetryStore(tmp_path / "traces.json"))
+    orchestrator.rebuild(config)
+    orchestrator._provider = GraphProvider()
+
+    graph = GraphRAG()
+    graph._graph = object()
+    graph.entities["reset"] = Entity(name="Reset", type=EntityType.CONCEPT, mentions=["desk-0"])
+    graph.entities["kiosk"] = Entity(name="Kiosk", type=EntityType.CONCEPT, mentions=["kiosk-0"])
+    graph.chunk_documents = {"desk-0": "desk", "kiosk-0": "kiosk"}
+    graph.communities = [Community(id=3, entities=["reset", "kiosk"], summary="Kiosk resets reach the desk.")]
+    orchestrator._graph_rag = graph
+    orchestrator._graph_ready = True
+    orchestrator._graph_scope_document_ids = None
+    return orchestrator, store
+
+
+@pytest.mark.asyncio
+async def test_query_result_chunks_and_sources_name_their_documents(tmp_path, monkeypatch) -> None:
+    """An ordinary chunk names its one document; a community summary names every contributor."""
+    from app.routers.audit_trail import query_details
+    from app.schemas.query import QueryResponse
+
+    orchestrator, store = _graph_backed_orchestrator(tmp_path, monkeypatch)
+
+    result = await orchestrator.answer(GRAPH_QUESTION)
+
+    chunks = {chunk["id"]: chunk for chunk in result["chunks"]}
+    assert "community_3" in chunks, list(chunks)
+    assert chunks["community_3"]["source_document_ids"] == ["desk", "kiosk"]
+    ordinary = [chunk for chunk_id, chunk in chunks.items() if chunk_id != "community_3"]
+    assert ordinary, list(chunks)
+    for chunk in ordinary:
+        expected = "desk" if chunk["id"].startswith("desk-") else "kiosk"
+        assert chunk["source_document_ids"] == [expected], chunk
+    assert result["sources"], "expected citations"
+    for source in result["sources"]:
+        assert source["source_document_ids"] == chunks[source["id"]]["source_document_ids"], source
+
+    response = QueryResponse(**result)
+    community = next(chunk for chunk in response.chunks if chunk.id == "community_3")
+    assert community.source_document_ids == ["desk", "kiosk"]
+
+    details = query_details(result, {doc.id for doc in store.list()})
+    assert details["documents_used"] == ["desk", "kiosk"]
+    assert details["unattributed_chunks"] == 0
+
+
+class GraphFakeAnswer(FakeAnswer):
+    """A graph-backed answer: one community summary built from both documents, nothing else."""
+
+    def __init__(self, used: str, other: str) -> None:
+        super().__init__(used, withheld="")
+        self.other = other
+
+    async def __call__(self, query: str, document_ids: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+        result = await super().__call__(query, document_ids, **kwargs)
+        sources = sorted([self.used, self.other])
+        result["chunks"] = [{
+            "id": "community_3", "title": "Topic: renewals", "snippet": "summary", "score": 0.8,
+            "source_document_ids": sources,
+        }]
+        result["sources"] = [{
+            "id": "community_3", "title": "Topic: renewals", "snippet_preview": "s", "citation_number": 1,
+            "source_document_ids": sources,
+        }]
+        result["withheld_sources"] = []
+        return result
+
+
+def test_query_entry_names_every_document_behind_a_graph_backed_answer(env, monkeypatch, tmp_path) -> None:
+    client, container = env
+    used = _ingest(client)
+    other = _ingest(client, title="Shelf map", text="Renewal slips sit by the entrance.")
+    monkeypatch.setattr(container.orchestrator, "answer", GraphFakeAnswer(used, other))
+
+    resp = client.post("/query", json={"question": QUESTION})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["chunks"][0]["source_document_ids"] == sorted([used, other])
+
+    entry = _only(_entries(tmp_path, AuditAction.QUERY))
+    assert entry["details"]["documents_used"] == sorted([used, other])
+    assert entry["details"]["unattributed_chunks"] == 0
+
+
+def test_query_details_for_a_result_cached_before_chunks_named_their_documents() -> None:
+    """A result cached by an earlier version has no source_document_ids.
+
+    Ordinary chunk ids still name their document; a community summary cannot,
+    so it is counted and the entry does not read as a complete list.
+    """
+    from app.routers.audit_trail import query_details
+
+    details = query_details(
+        {
+            "trace_id": "t2",
+            "from_cache": True,
+            "chunks": [{"id": "doc-a-0"}, {"id": "community_7"}],
+            "sources": [{"id": "doc-a-0", "citation_number": 1}],
+            "metrics": {"cache_hit": True},
+        },
+        {"doc-a", "doc-b"},
+    )
+
+    assert details["from_cache"] is True
+    assert details["documents_used"] == ["doc-a"]
+    assert details["unattributed_chunks"] == 1
+
+
+def test_query_details_read_document_ids_from_the_result_not_from_chunk_ids() -> None:
+    """Recorded ids are used as given; an entry whose sources are unknown is counted, not guessed."""
+    from app.routers.audit_trail import query_details
+
+    details = query_details(
+        {
+            "trace_id": "t3",
+            "chunks": [
+                {"id": "doc-a-0", "source_document_ids": ["doc-a"]},
+                {"id": "community_7", "source_document_ids": ["doc-b", "doc-c"]},
+                # Recorded as unknown: no prefix guess, even though "doc-a" would match.
+                {"id": "doc-a-9", "source_document_ids": []},
+            ],
+            "sources": [{"id": "community_7", "source_document_ids": ["doc-b", "doc-c"]}],
+            "metrics": {},
+        },
+        {"doc-a", "doc-b", "doc-c"},
+    )
+
+    assert details["documents_used"] == ["doc-a", "doc-b", "doc-c"]
+    assert details["unattributed_chunks"] == 1
+
+
+def test_source_document_ids_survive_pii_redaction() -> None:
+    """Document ids are identifiers: redaction leaves them as the chunk id leaves them."""
+    from app.core.pii_detector import redact_payload
+
+    doc_id = "doc-123-45-6789"
+    payload = {"id": f"{doc_id}-0", "snippet": "call 555-867-5309", "source_document_ids": [doc_id]}
+
+    out, changed = redact_payload(payload)
+
+    assert changed is True
+    assert out["source_document_ids"] == [doc_id]
+    assert out["id"] == f"{doc_id}-0"

@@ -58,6 +58,13 @@ class ChunkOut(BaseModel):
         default="unverified",
         description="Trust level of the chunk's document. Derived summaries are unverified.",
     )
+    source_document_ids: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Ids of the stored documents the chunk's text came from: one for an ordinary chunk, "
+            "several for a graph community summary. Empty when unknown."
+        ),
+    )
 
 
 class ScreenedSourceOut(BaseModel):
