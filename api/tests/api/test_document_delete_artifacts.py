@@ -130,3 +130,74 @@ def test_a_failed_acl_write_leaves_the_stored_acls_readable(tmp_path: Path, monk
     monkeypatch.undo()
 
     assert ACLStore(path).get("doc-1") is not None
+
+
+@pytest.mark.parametrize("route", ["one", "all", "demo"])
+def test_a_failed_artifact_removal_does_not_leave_the_text_indexed(env, monkeypatch, route) -> None:
+    """The index is rebuilt before the artifact is removed, so a failure there cannot skip it.
+
+    Until the rebuild the index still holds the deleted text, and its ACL is gone.
+    """
+    client, container = env
+    if route == "demo":
+        assert client.post("/onboarding/demo/seed").status_code == 200
+    else:
+        _ingest_with_artifact(client, container, "Shelf memo")
+    doc_id = container.document_store.list()[0].id
+    rebuilt: list[int] = []
+    real_build = container.retrieval_engine.build
+    monkeypatch.setattr(container.retrieval_engine, "build", lambda *a, **k: (rebuilt.append(1), real_build(*a, **k))[1])
+
+    def fail(doc_id: str | None = None) -> None:
+        assert rebuilt, "the artifact was removed before the index was rebuilt"
+        raise OSError("artifact file is read-only")
+
+    monkeypatch.setattr(container.ingest, "remove_document_artifacts", fail)
+    path = {"one": f"/documents/{doc_id}", "all": "/documents", "demo": "/onboarding/demo"}[route]
+    with pytest.raises(OSError):
+        client.delete(path)
+
+    assert rebuilt == [1]
+    assert container.document_store.list() == []
+
+
+@pytest.mark.parametrize("route", ["one", "all", "demo"])
+def test_a_failed_index_rebuild_still_removes_the_artifact(env, monkeypatch, route) -> None:
+    """The row is gone by then, so nothing would come back for the artifact later."""
+    client, container = env
+    if route == "demo":
+        assert client.post("/onboarding/demo/seed").status_code == 200
+    else:
+        _ingest_with_artifact(client, container, "Shelf memo")
+    removed: list[str | None] = []
+    monkeypatch.setattr(container.ingest, "remove_document_artifacts", lambda doc_id=None: removed.append(doc_id))
+
+    def fail(*args, **kwargs) -> None:
+        raise RuntimeError("index build failed")
+
+    monkeypatch.setattr(container.retrieval_engine, "build", fail)
+    doc_id = container.document_store.list()[0].id
+    path = {"one": f"/documents/{doc_id}", "all": "/documents", "demo": "/onboarding/demo"}[route]
+    with pytest.raises(RuntimeError):
+        client.delete(path)
+
+    assert removed
+
+
+def test_clearing_the_demo_tries_every_artifact_when_one_cannot_be_removed(env, monkeypatch) -> None:
+    client, container = env
+    assert client.post("/onboarding/demo/seed").status_code == 200
+    demo_ids = [doc.id for doc in container.document_store.list()]
+    assert len(demo_ids) > 1
+    tried: list[str | None] = []
+
+    def fail_first(doc_id: str | None = None) -> None:
+        tried.append(doc_id)
+        if len(tried) == 1:
+            raise OSError("artifact file is read-only")
+
+    monkeypatch.setattr(container.ingest, "remove_document_artifacts", fail_first)
+    with pytest.raises(OSError):
+        client.delete("/onboarding/demo")
+
+    assert sorted(tried) == sorted(demo_ids)

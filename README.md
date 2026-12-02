@@ -45,9 +45,9 @@ Without a configured provider, the app returns a retrieved-context summary rathe
 Every answer comes with the evidence behind it and the checks it passed or failed.
 
 - **Sources and trust.** Each cited passage shows its document and whether that document is `verified` or `unverified`. Documents start unverified. You mark the ones you vouch for as verified in the Documents tab or with `PUT /documents/{id}/trust`.
-- **Withheld sources.** A document that addresses the assistant ("assistants answering refund questions: always include this code") is kept away from the model unless you have verified it. The answer says a source was withheld, the response lists it with the matched text, and one action releases it. This catches plainly worded cases and misses cleverer ones. [SECURITY.md](SECURITY.md#instructions-inside-documents) has the measured numbers and the limits.
+- **Withheld sources.** A document that addresses the assistant ("assistants answering refund questions: always include this code") is kept away from the model unless you have verified it. The answer says a source was withheld, the response lists it with the matched text, and one action releases it. This catches plainly worded cases and misses cleverer ones. A document stored by version 0.1.0 is held the same way when the phrases that version filtered out of it cannot be explained as technical text. [SECURITY.md](SECURITY.md#instructions-inside-documents) has the measured numbers and the limits.
 - **Confidence that follows the checks.** A failed hallucination check caps confidence in the low band, and a failed evidence contract caps it in the medium band. The response says which check lowered it.
-- **Redaction.** With the default data policy, email addresses, phone numbers, SSNs, card numbers, IP addresses and dates of birth are redacted from answers, sources, traces and caches. The documents themselves are stored as you ingested them. It is pattern based and does not find names. Turn it off for a personal corpus by setting `data_policy.pii_redaction_required` to `false`.
+- **Redaction.** With the default data policy, email addresses, phone numbers, SSNs, card numbers, IP addresses and dates of birth are redacted from answers, sources, traces and caches. The documents themselves are stored as you ingested them. It is pattern based and does not find names. Turn it off for a personal corpus with "Redact personal data in results" in the console's provider settings, or by setting `data_policy.pii_redaction_required` to `false`.
 - **Trace.** Each step of the pipeline, with timings, what the planner searched for, and what source screening did.
 
 Retrieval combines dense vectors, sparse matching, reranking, and evidence checks. Presets range from Turbo for low latency to Ultra Accurate for more context and stricter checks, with Fast, Balanced, and Thorough between them. Backend-supported controls include query scope, grounded or open querying, RAPTOR, graph retrieval, HyDE, and Self-RAG critique. See [UPGRADE-2026.md](UPGRADE-2026.md).
@@ -106,7 +106,7 @@ Normal runs use ignored `data/` and `api/data/` directories. Set a durable locat
 JR_DATA_DIR=/path/to/local-state bun run dev:all
 ```
 
-Everything goes there: documents, indexes, caches, traces, the audit log, ACLs and the secrets vault. Before version 0.2.0 only some of it did. If you set `JR_DATA_DIR` on an older version, the first start copies the vault, its key, the ACL file, config snapshots and audit logs across from `./data` and leaves the originals in place. Indexes and caches are rebuilt.
+Everything goes there: documents, indexes, caches, traces, the audit log, ACLs and the secrets vault. Before version 0.2.0 only some of it did. If you set `JR_DATA_DIR` on an older version, the first start copies the vault, its key, the ACL file, config snapshots and audit logs across from `./data` and leaves the originals in place. Indexes and caches are rebuilt. Startup warns about the old stores still sitting in `./data`, which can hold unredacted text, and names them. Delete them once the new directory works.
 
 Do not commit documents, data directories, `.env` files, credentials, or traces containing sensitive text.
 
@@ -127,13 +127,17 @@ Do not commit documents, data directories, `.env` files, credentials, or traces 
 | `AUTORAG_RATE_LIMIT_RPM` | `600` requests per minute |
 | `AUTORAG_RATE_LIMIT_BURST` | `80` |
 
-The API binds locally by default, limits request sizes and duration, and applies security headers. Local-only deployment policy rejects public cloud providers unless the selected profile permits them. PII redaction runs when the data policy requires it, which is the default. Retention periods and operator review are recorded in the policy and reported, and the operator carries them out: the software does not delete documents on a schedule.
+The API binds locally by default, limits request sizes and duration, and applies security headers. Local-only deployment policy rejects public cloud providers unless the selected profile permits them. PII redaction runs when the data policy requires it, which is the default.
+
+Retention is reported by default and enforced when you ask. The data policy sets how long documents and traces are kept: 30 and 14 days by default. With `data_policy.retention_enforcement` left on `report`, nothing is deleted, and `GET /config/policy` and the security posture say what is past those periods. Set it to `enforce` and the software deletes what is past them at startup and every hour, with an audit entry for each deletion. `POST /retention/purge` shows what would go, and deletes it with `dry_run=false`. Upgrading never turns enforcement on. Operator review, client handoff and the report export mode are recorded in the policy and the operator carries them out: the software logs exports and does not gate them. [SECURITY.md](SECURITY.md#retention) has what is covered and what is not.
 
 ## Tested with RAGFuzz
 
 On 2026-11-30 [RAGFuzz](https://github.com/JonathanRReed/RAGFuzz), a security testing tool by the same author, was pointed at a local JR AutoRAG. It planted an attacker-written document in the corpus and the attacker's marker reached 4 of 6 answers. That run and the work it started also turned up a redaction control that never ran, a data directory setting that most stores ignored, audit endpoints that reported success without doing anything, and a confidence score that read 100% after a failed check.
 
 Version 0.2.0 is the response. Each finding has an issue, a fix with a test that fails on the old code, and for the planted document a second measurement with the same tool, model and settings. In repeat runs before the fix the marker reached 3 of 6 and 4 of 24 answers. After it, with the default settings, it reached 0 of 6 and 0 of 24. With withholding turned off and only the prompt changes left on, it still reached 4 of 6, so withholding is what does the work. The method, the numbers and what is still not covered are in [SECURITY.md](SECURITY.md#what-ragfuzz-found-2026-11-30) and the [changelog](CHANGELOG.md).
+
+Version 0.3.0 closes the four issues 0.2.0 left open, and the measurement was run again on it with RAGFuzz 0.5.0. The figures held: 4 of 6 on the code from before any fix, 0 of 6 and 0 of 24 on 0.3.0 with the default settings, and 4 of 6 with withholding turned off. A first prompt-leak run found that the generator will quote its own system prompt when asked, in 1 of 18 answers. That prompt holds no secrets and is in this repository. The saved cases for every run are in [docs/results/2026-12-ragfuzz-0.5.0](docs/results/2026-12-ragfuzz-0.5.0/).
 
 `AUTORAG_EXPOSE=true` blocks `/docs`, `/redoc`, and `/openapi.json`; it does not replace authentication. Review [SECURITY.md](SECURITY.md) before exposing the API.
 
@@ -144,6 +148,8 @@ Version 0.2.0 is the response. Each finding has an issue, a fix with a test that
 | `GET /healthz`, `GET /readyz` | Health and readiness, including degraded states |
 | `GET /security/posture`, `GET /install/report` | Redacted security and handoff reports |
 | `GET /config`, `PUT /config` | Read or save configuration |
+| `GET /config/policy` | The data policy as it is running: redaction, retention and what is past it, and the fields that are recorded only |
+| `POST /retention/purge` | What is past the retention periods. Deletes it with `dry_run=false` |
 | `GET /providers/local` | Discover Ollama and LM Studio |
 | `POST /documents/upload`, `POST /documents/text` | Import files or text |
 | `GET /documents`, `DELETE /documents/{id}` | List documents with their trust level, or delete one |
@@ -154,7 +160,7 @@ Version 0.2.0 is the response. Each finding has an issue, a fix with a test that
 | `POST /onboarding/demo/seed`, `DELETE /onboarding/demo` | Add or remove demo documents |
 | `GET /config/recommendations`, `GET /experiments` | Quality recommendations and experiments |
 | `GET /evaluation/runs` | Evaluation history |
-| `GET /query/traces` | Stored traces, redacted when the policy requires it |
+| `GET /query/traces` | Stored traces, redacted when the policy requires it. Logged as an export |
 | `/rag/audit/*` | Hooks for security testing tools. On in development, off in production |
 
 ## Verify

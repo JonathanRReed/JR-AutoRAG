@@ -1,6 +1,6 @@
 [project]
 name = "jr-autorag-api"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local-first FastAPI backend for JR AutoRAG."
 requires-python = ">=3.11,<3.15"
 authors = [

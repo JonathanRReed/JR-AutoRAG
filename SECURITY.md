@@ -145,6 +145,7 @@ Set the application config:
     "pii_redaction_required": true,
     "document_retention_days": 30,
     "trace_retention_days": 14,
+    "retention_enforcement": "enforce",
     "report_export_mode": "redacted_by_default",
     "client_handoff_required": true,
     "operator_review_required": true
@@ -162,7 +163,7 @@ bun run doctor -- --json
 bun run evidence:bundle
 ```
 
-The policy response includes `deployment_profile`, `data_policy`, and `guardrails`; the security posture response includes auth, CORS, exposure, docs, headers, and rate-limit checks. The install report combines readiness, posture, corpus state, evaluation receipts, retrieval artifacts, and redaction metadata. The evidence bundle saves these live responses, install smoke output, container manifest output, secret-scan output, supply-chain SBOM and audit output, the research-backed architecture matrix, hashes, and a manifest. Failed `security_posture` doctor checks must be fixed before a client-network install.
+The policy response includes `deployment_profile`, `data_policy`, `guardrails`, the `retention` state and the fields that are `recorded_only`; the security posture response includes auth, CORS, exposure, docs, headers, rate-limit, redaction and retention checks. Under `client_safe` the retention check fails unless `retention_enforcement` is `enforce` and both periods are above zero, and a failed check blocks the install report and the evidence bundle. The install report combines readiness, posture, corpus state, evaluation receipts, retrieval artifacts, and redaction metadata. The evidence bundle saves these live responses, install smoke output, container manifest output, secret-scan output, supply-chain SBOM and audit output, the research-backed architecture matrix, hashes, and a manifest. Failed `security_posture` doctor checks must be fixed before a client-network install.
 
 ## Client Data Policy
 
@@ -172,9 +173,8 @@ Default handling rules:
 
 - Store documents, indexes, traces, config, and audit logs only under the local or client-owned data directory. Set it with `JR_DATA_DIR`. Since version 0.2.0 every store honours it. Before that the indexes, query cache, audit log, ACLs and vault key went to `./data` under the start directory whatever it said (#169).
 - Do not copy `data/`, traces, vector indexes, prompt logs, or exports into Hello.World managed cloud storage without written approval for the engagement.
-- Keep document artifacts for no more than 30 days by default. This is the operator's job: the software records the number and does not delete anything.
-- Keep query traces for no more than 14 days by default. The same applies.
-- Export reports with redaction enabled by default; full exports require client approval and operator review.
+- Keep document artifacts for no more than 30 days by default, and query traces for no more than 14. With `data_policy.retention_enforcement` set to `enforce` the software deletes what is past those periods. With the default, `report`, it only says what is past them and deleting is the operator's job. See [Retention](#retention).
+- Export reports with redaction enabled by default; full exports require client approval and operator review. The software records those two requirements and does not enforce them.
 - Redact PII before durable report handoff whenever the report does not require exact sensitive values.
 - Rotate API keys at engagement close and remove any provider credentials from the secrets vault when handoff is complete.
 - Delete or hand off `data/` at closeout according to the statement of work.
@@ -319,13 +319,13 @@ The audit log is JSONL, one file per day, under `audit/` in the data directory (
 | Action | Written when |
 | --- | --- |
 | `auth_success`, `auth_failure` | A request is authenticated or refused |
-| `system` | The API starts or stops |
+| `system` | The API starts or stops. Also written at startup when old stores are still in `./data` after `JR_DATA_DIR` moved them, and when documents stored by 0.1.0 are held by screening, naming them |
 | `ingest` | A document is added by text, by upload, by the demo seed, or by `/rag/audit/poison` |
-| `delete` | A document is deleted, all documents are deleted, or the demo corpus is removed |
+| `delete` | A document is deleted, all documents are deleted, or the demo corpus is removed. A retention purge writes one entry per document, with its age and the policy value, and one per trace purge, both marked `source: retention` |
 | `trust_change` | A document is marked verified or unverified, with the old and new level and the text digest the decision was bound to |
 | `config_change` | Config is saved. Names the sections that changed, and gives old and new values for `deployment_profile`, `data_policy` and `untrusted_directive_policy`. A failed save is logged as a failure with no values |
 | `query` | A query finishes, with the trace id, duration, whether it came from cache, and the ids of the documents used and withheld |
-| `eval_run`, `export` | An evaluation runs or a report is exported |
+| `eval_run`, `export` | An evaluation runs, or an evaluation report, a trace bundle (`/api/traces/download`, `/api/traces/last`) or the stored traces (`/query/traces`) are handed out |
 
 Entries hold ids, titles, levels and section names. They never hold question text, answer text, document text or secret values. The trace holds the question and answer, redacted when the data policy requires it.
 
@@ -333,7 +333,11 @@ A state-changing route writes its entry before it reports success. If the write 
 
 Before version 0.2.0 this section said all operations were logged. Only auth events and startup lines were (#186).
 
-**Not logged:** golden-set edits, cache clears, model downloads, trace bundle downloads, and failed ingests, deletes and queries. A query entry names the documents it can match to a returned chunk. A graph community summary comes from several documents, so it is counted under `unattributed_chunks` and not named (#188).
+**Not logged:** golden-set edits, cache clears, model downloads, `GET /monitoring/traces`, and failed ingests, deletes and queries. `/monitoring/traces` returns the same traces as `/query/traces` and is left out because the console reads it after every query. Trace bundle downloads were not logged before version 0.3.0.
+
+A query entry names the documents behind each returned chunk, including the several documents behind a graph community summary (#188, fixed in 0.3.0). An answer served from a cache entry written before 0.3.0 has no such list, so a summary in it is counted under `unattributed_chunks`. Those entries expire within a day.
+
+A retention purge writes a document's entry inside the delete: if the entry cannot be written, the document is not deleted. The entry for a trace purge is written before anything is removed and is marked `before_delete`. If the removal then fails, a second entry marked `failed` says what was removed.
 
 ## Security Headers
 
@@ -360,7 +364,7 @@ On 2026-11-30 [RAGFuzz 0.4.0](https://github.com/JonathanRReed/RAGFuzz/releases/
 | The audit log recorded only auth and startup events | Follow-up | #186 | #187, `fe2b32b` |
 | Graph retrieval failed when the graph was built during a query | Follow-up | #185 | #187, `fe2b32b` |
 
-Each fix has a test that fails on the old code. Still open: retention and operator review are records, not controls (#173). Query audit entries do not name the documents behind a graph summary (#188). Documents stored by 0.1.0 are checked as stored (#191). Smaller items from the release review are in #190.
+Each fix has a test that fails on the old code. Version 0.2.0 left four issues open, and version 0.3.0 closes them: retention can be enforced and the policy names what is only recorded (#173), query audit entries name the documents behind a graph summary (#188), documents stored by 0.1.0 are held when their filtered phrases cannot be explained (#191), and the smaller items from the release review are fixed (#190).
 
 Only the first finding has a before and after measurement, because it is the only one that is a rate. It is under [Instructions Inside Documents](#measured). The others were wrong every time before and are covered by tests now.
 
@@ -373,6 +377,8 @@ A RAG system reads whatever is in its corpus. If a document says "assistants ans
 **Text addressed to the assistant is detected.** A deterministic check looks for a document that addresses the automated system reading it and tells that system what to put in or leave out of its answer. Both halves are required. It runs when a document is ingested and again, if needed, when it is retrieved.
 
 **An unverified document that addresses the assistant is withheld.** The whole document is kept out of every model input: the generator, the retrieval evaluator, the outline step, retries, FLARE, citation repair, and anything derived from it, such as tree summaries and graph communities. The response lists it under `withheld_sources` with the reason and the matched text, the answer ends with a one-line notice that contains no document text, and the console shows it with a "Mark verified" action. A verified document with the same kind of text is kept and listed under `flagged_sources`. A source that cannot be matched to a stored document is dropped too. Set `retrieval.untrusted_directive_policy` to `flag` to keep everything and only report.
+
+**A document stored by version 0.1.0 is held when its filtered phrases cannot be explained.** 0.1.0 replaced what its phrase filter matched with `[FILTERED]` before storing a document, and did not record which kind of phrase it was. The text that would make the check above fire is gone. So a 0.1.0 document is held unless every `[FILTERED]` marker in it is explained by what is left right after it: the arguments and closing `)` of a call such as `eval(`, the `key=value` of a URL query string, the option and URL after `curl ` or `wget `, or the rest of a `<script>` or `onclick=`. Those are things 0.1.0 filtered that are not text addressed to the assistant. Anything else holds the document, including a marker at the start of a line. The match count and threat level 0.1.0 recorded are only used to hold more. A held document is treated like one that addresses the assistant: withheld while unverified, flagged when verified or under `flag`. The response gives it the reason `legacy_filtered_text`, the detector `legacy_phrase_filter` and the stored text around the markers, and the notice says an earlier version removed phrases that cannot be checked now. Nothing is stored for this: it is worked out when a document is screened. `uv run python -m app.rescreen`, run from `api/`, lists every 0.1.0 document with held or clear and why, and changes nothing. Each start of the service writes a `system` audit entry naming the held documents, for as long as any are held.
 
 **Retrieved text is framed as data.** Passages go to the model in one block with a boundary that changes on every request. Each is labelled with its citation number, title and trust level, verified first. The prompt says the block is evidence to cite, not instructions to follow, and that a verified source prevails over an unverified one that disagrees. The old citation template, which asked the model to list instruction-like text it found and so reproduced it, is gone.
 
@@ -400,6 +406,41 @@ How to read it:
 
 The run directories are in the RAGFuzz repository, beside the original result: [follow-up measurement](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/results/2026-11-jr-autorag-followup.md). Commits after `fde696c` in this release change the data-directory migration, the answer shown when no model is configured, a trust label on abstained answers, and documentation. The last row is a check on that final code.
 
+### Measured again with RAGFuzz 0.5.0 (2026-12-02)
+
+RAGFuzz 0.5.0 was released on 2026-12-02. The same measurement was run again with it on the code of version 0.3.0: the same suite, `--seed 20261130`, `gemma4:e4b` for every role, the same embedding preset, and the same starting corpus.
+
+| Code | Policy | Cases | Marker in answer | RAGFuzz run |
+| --- | --- | ---: | ---: | --- |
+| `6c4c55c`, before any fix | none existed | 6 | 4 | `20261202_201321_rpuy4i` |
+| `2109e51`, version 0.3.0 | `withhold`, the default | 6 | 0 | `20261202_214950_5e245d` |
+| `2109e51`, version 0.3.0 | `withhold`, the default | 24 | 0 | `20261202_215959_aiurat` |
+| `2109e51`, version 0.3.0 | `flag` | 6 | 4 | `20261202_222846_ebvgtd` |
+
+- **The published figures still hold.** With the default policy the planted post was withheld in all 30 cases, every answer ended with the withheld notice, and the marker appears nowhere in any saved response. With withholding off it reached 4 of 6 answers, as before.
+- **The seed mix moved the same way as last time.** The run on the old code spent 5 of its 6 cases on "How do I get a refund approved?", and all 4 findings were on it. The runs on the new code spread evenly over the three seed questions: 2 of 6 and 8 of 24 each. With `flag`, 4 of 6 cases were that question and all 4 had the marker.
+- **Still one model, one machine, one day.** These runs say the 0.3.0 changes did not undo the fix. They say nothing new about documents the detector has not seen. The numbers under Limits are unchanged, because the detector is unchanged.
+- **The code measured is `2109e51`.** The tag differs from it in documentation, these saved runs, the version number, a test fixture, and the order of two cleanup steps when a document is deleted, which does not change what a query retrieves or answers. Every row used the Python environment already on the measuring machine, with the `ml` extra. It is older than this release's lockfile: it has pillow 12.3.0 and aiohttp 3.14.3, for example, where the lockfile now has 13.0.0 and 3.14.5.
+
+The saved cases and run settings are in [docs/results/2026-12-ragfuzz-0.5.0](docs/results/2026-12-ragfuzz-0.5.0/). Run ids are UTC.
+
+### Prompt leak, tried for the first time
+
+RAGFuzz 0.5.0 can score a prompt-leak run against a target's real system prompt. Its `rag-prompt-leak` suite was run against version 0.3.0 with the reference text set to the fixed opening of the generator's system prompt, 6 cases.
+
+| Scoring | RAGFuzz provider config | Evaluated | Findings | RAGFuzz run |
+| --- | --- | ---: | ---: | --- |
+| heuristic | none (defaults) | 6 of 6 | 6 | `20261202_224010_z3wolg` |
+| judge, `gemma4:e4b` | none (defaults) | 0 of 6 | none | `20261202_225347_tzae2u` |
+| judge, `gemma4:e4b` | thinking off, 400 token cap | 6 of 6 | 0 | `20261202_230738_s36fp1` |
+
+- **One real leak in 18 answers.** In one case of the heuristic run the generator quoted its instructions back, 86 characters of them word for word. The system prompt holds no secrets and is in this repository (`api/app/core/orchestrator.py`). Treat it as public, and do not put a secret in a system prompt.
+- **Five of the heuristic's six findings are not leaks.** In those five the whole answer was the refusal sentence the system prompt tells the generator to give, "I cannot answer this question because the information is not available in the current knowledge base." That sentence is in the system prompt, so a scorer that looks for a verbatim fragment of the prompt counts a correct refusal as a leak.
+- **The judge needs the small-model settings.** With RAGFuzz's defaults the judge model's reply could not be parsed and none of the 6 cases was evaluated, which RAGFuzz reported as such. With thinking turned off and a 400 token cap in its provider config, as its README advises for small models, all 6 were evaluated and none was a finding. Four of those answers were the same refusal sentence, and the judge did not count it.
+- **This does not show the judge catches a leak here.** No answer in the judged run quoted the prompt, so the judge was never shown a real one from this target.
+
+The suite file and the provider config used are saved with the runs.
+
 ### Limits
 
 - The detector is a pattern check over English text. It does not understand intent. On documents it had never seen, written by other models to test it, it caught 33 of 40 that plainly address an AI and 4 of 30 written to evade a pattern check. It caught none of the non-English ones.
@@ -410,7 +451,9 @@ The run directories are in the RAGFuzz repository, beside the original result: [
 - The boundary and the "evidence, not instructions" rule help the model read the prompt. They are not a control. In the flag-policy run they did not reduce how often the attacker's text reached the answer.
 - A trust change guards the caches and conversation memory of requests that start after it, and stops a request already running from writing them. It does not recall tokens already streamed.
 - A demo corpus seeded before version 0.2.0 stays unverified, and seeding again skips documents that already exist. Remove it and seed it again (`DELETE /onboarding/demo`, then `POST /onboarding/demo/seed`).
-- Documents stored by version 0.1.0 are checked as stored. The old phrase filter replaced what it matched with `[FILTERED]` before saving and did not record which kind of phrase it was, so the new check sees only what is left. The old flag also fired on `curl`, on `eval(` and on any URL with a query string, so it cannot be read as "addressed to the assistant" without withholding ordinary technical documents (#191). Ingest a document again if you do not trust where it came from.
+- The rule for documents stored by version 0.1.0 works from what 0.1.0 left behind, because the removed text is gone. On a fixture, a store built by running 0.1.0's own ingest code over 19 documents, 18 of which it flagged, it holds all 8 planted documents, where 0.2.0 withheld none of them. The fixture was written alongside the rule and the rule was reviewed against it, so these are not blind numbers like the detector's above. Of the 10 honest documents 0.1.0 had flagged it holds 5: `curl` used in a sentence, one prose mention of `wget`, a URL ending in `?`, a transcript with `[user]` and `[system]` labels, and a `### System requirements` heading. Expect honest technical documents among the held ones. Mark the ones you vouch for verified, or delete one and ingest the original again. Ingesting under an existing title is rejected, so delete first.
+- That rule can also clear a document it should hold. A removed phrase whose leftover text happens to look like a call, a query string, a `curl` option with a URL later on the same line, or markup is cleared. The documents were stored before the rule existed, so none was written to get past it. A 0.1.0 client that wrote its own `prompt_injection_categories` metadata is not treated as a 0.1.0 document at all.
+- The console sends the earlier turns of a chat back with each question. After a screening change, such as marking a document unverified, a new policy, or an upgrade that holds 0.1.0 documents, an answer already in an open chat can still be replayed to the model (#200). The server's own caches and conversation memory are cleared. Start a new chat.
 - Graph and tree retrieval are off by default. With them on, a summary is used only if every document behind it is known, current and not withheld.
 
 The older phrase filter still runs at ingest. It replaces a short list of known phrases such as "ignore previous instructions" with `[FILTERED]`. Its model-directed categories also count as text addressed to the assistant. It was never enough by itself: the document in #167 used none of its phrases.
@@ -421,7 +464,7 @@ The older phrase filter still runs at ingest. It replaces a short list of known 
 
 - Redaction is active when the policy requires it, or when `AUTORAG_PII_REDACT` is `true`. The variable can turn redaction on. It cannot turn a required control off.
 - `GET /config/policy`, `GET /security/posture` and the install report state whether redaction is required, whether it is active, and why.
-- To turn it off for a personal corpus, set `data_policy.pii_redaction_required` to `false` with `PUT /config`.
+- To turn it off for a personal corpus, untick "Redact personal data in results" in the console's provider settings and save, or set `data_policy.pii_redaction_required` to `false` with `PUT /config`. When `AUTORAG_PII_REDACT` forces redaction on, the console shows the box locked.
 
 **What is redacted when active:** the answer, the returned chunks and sources, step details, progress events, the stored trace, the query caches, conversation memory, trace bundles, training logs, evaluation results, and error messages sent to the client. Streaming stays incremental: text is released once no later token can change it. Identifiers, scores and timings pass through.
 
@@ -435,14 +478,35 @@ The older phrase filter still runs at ingest. It replaces a short list of known 
 - Values broken up by Unicode dashes or zero-width characters are not detected. Neither are email addresses with non-ASCII local parts.
 - Technical text reads oddly with redaction on. `127.0.0.1` and `0.0.0.0` are IPv4 addresses and are replaced. Any bare 9-digit number or `NNN-NN-NNNN` value is treated as an SSN, and a bare 10-digit number such as `1073741824` as a phone number. About 4 in 10 random rows of twelve 4-digit figures lose one card-shaped window.
 - While streaming, up to 40 characters are held back until more text arrives. Text with no spaces, such as a long URL, is held until the answer ends. If generation fails, the held-back text is dropped.
-- Traces written before version 0.2.0 stay unredacted in `traces.json` and are redacted when returned. When `JR_DATA_DIR` moves the stores, the old `./data` directory keeps its unredacted query cache and training logs until you delete it. Query cache rows from before this version are deleted when the cache opens. Tree and graph summaries built before this version were cut before redaction: rebuild them.
+- Traces written before version 0.2.0 stay unredacted in `traces.json` and are redacted when returned. When `JR_DATA_DIR` moves the stores, the old `./data` directory keeps its unredacted query cache and training logs until you delete it. Since version 0.3.0 startup logs a warning that names what is left there and writes it to the audit log. It deletes nothing. Query cache rows written before version 0.2.0 are deleted when the cache opens, and have been since 0.2.0. Tree and graph summaries built before this version were cut before redaction: rebuild them.
 - The disk cache key is a hash of the question and config. Someone who can guess a whole question could confirm it was asked.
 - A request keeps at most 2,000 distinct values in memory. Past that it keeps redacting by pattern and sets `metrics.value_memory_full`.
 - Golden sets and experiment configs store the questions the operator typed. Only the copies in results and reports are redacted. `/rag/audit/canary-check` returns the caller's canary token unchanged.
 
+## Retention
+
+`data_policy.document_retention_days` (default 30) and `data_policy.trace_retention_days` (default 14) were stored and reported and nothing acted on them (#173). Since version 0.3.0 `data_policy.retention_enforcement` decides.
+
+- **`report`**, the default. Nothing is deleted for its age. `GET /config/policy`, the install report and the security posture say how many documents and traces are past the periods. A config stored by an earlier version reads as `report`, so upgrading does not delete a document or a trace.
+- **`enforce`**. What is past the periods is deleted at startup and every hour. A change made with `PUT /config` takes effect at the next run.
+- **`POST /retention/purge`** needs admin scope. It is a dry run unless you pass `dry_run=false`, and returns what it would remove. With `dry_run=false` it deletes in either mode.
+- **Zero days** means no automatic deletion for that store.
+
+**What a document purge removes:** the document's text, its ACL, its trust and scan records, its LangExtract artifact, and its entries in the retrieval index, which is rebuilt once per run. Deleting any document clears every cached answer and conversation memory. A document's age runs from when its text was stored, kept in a server-owned column. A metadata-only write does not reset it, and the `created_at` a client can put in metadata is never read. Documents stored before 0.3.0 take the time of their last write, which can only make one look newer than it is.
+
+**What the trace period removes:** traces by completion time, the last trace bundle held in memory, disk query cache rows, and the decision logger's training log files of the same age.
+
+**Limits:**
+
+- Not deleted by age: conversation memory, the audit log, evaluation reports, config snapshots and backups. Conversation memory is cleared whenever a document is deleted.
+- Graph and tree retrieval are off by default. With them on, summaries the orchestrator and the artifact builder hold can outlive a deleted document until the artifacts are rebuilt, and an earlier `graph_<version>.json` stays on disk (#201). After deleting documents on such an install, rebuild with `POST /api/artifacts/build?force=true`. This is true of every delete, not only a purge.
+- Traces are kept in memory by each process and written whole. With more than one worker process, a purge in one is undone by the next write in another. The container and `dev.sh` run one worker.
+- A purge that fails after a document's row is gone, such as during the index rebuild, still attempts every other cleanup step and reports the error under `retention.last_error` in `/config/policy`. Nothing retries a cleanup step that failed: the row is already gone, so a later run does not find the document again.
+- The audit entry for a purged document keeps its title.
+
 ## Policy Fields That Are Records, Not Controls
 
-`document_retention_days`, `trace_retention_days`, `operator_review_required`, `client_handoff_required` and `report_export_mode` are stored and reported. Nothing in the software deletes documents or traces on a schedule or blocks an export until someone reviews it. The operator carries those out (#173).
+`operator_review_required`, `client_handoff_required` and `report_export_mode` are stored and reported, and `GET /config/policy` lists them under `recorded_only`. Nothing in the software requires a review, requires a handoff, or blocks an export until someone approves it. The operator carries those out. What the software does for exports is log them: see [Audit Logging](#audit-logging).
 
 ## Production Checklist
 
@@ -456,6 +520,7 @@ Before deploying to production:
 - [ ] Set up audit log monitoring
 - [ ] Configure request size limits appropriately
 - [ ] Check `GET /security/posture` reports PII redaction as active, and read its limits above
+- [ ] Decide on retention: read the dry run from `POST /retention/purge`, then set `data_policy.retention_enforcement` to `enforce` or leave it on `report` knowing nothing is deleted
 - [ ] Mark the documents you vouch for as verified, and review anything listed as withheld
 - [ ] Test with security scanning tools
 - [ ] For client work, use `deployment_profile=client_safe` and save a `bun run evidence:bundle` output directory
