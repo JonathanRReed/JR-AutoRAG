@@ -63,6 +63,9 @@ function PiiRedactionSetting({
         On: <code className="font-mono">AUTORAG_PII_REDACT</code> is set on the server, and this setting cannot turn it off.
       </>
     );
+  } else if (!required && !running) {
+    // Unknown is not off: the server may still be redacting.
+    state = "Off in the saved settings. The console could not read what the server is running.";
   } else if (!required && running?.active) {
     state = "Off once saved. Answers, sources and logs will then show personal data as written.";
   } else if (!required) {

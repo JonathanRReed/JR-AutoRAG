@@ -106,6 +106,8 @@ type Server = {
   configPuts?: Array<Record<string, unknown>>;
   // AUTORAG_PII_REDACT on the server: turns redaction on, cannot turn it off.
   redactEnv?: boolean;
+  // An API whose GET /config/policy does not report pii_redaction.
+  policyWithoutRedactionState?: boolean;
 };
 type LiveStreamHandle = {
   push: (events: Array<Record<string, unknown>>) => void;
@@ -225,7 +227,7 @@ const protectedBody = (path: string, server: Server) => {
       deployment_profile: "local_only",
       data_policy: dataPolicyFor(server),
       guardrails: { pii_redaction_required: pii.required, pii_redaction_active: pii.active },
-      pii_redaction: pii,
+      ...(server.policyWithoutRedactionState ? {} : { pii_redaction: pii }),
       backends: {},
       fallbacks: {},
     };
@@ -2399,6 +2401,9 @@ describe("PII redaction control", () => {
   };
 
   test("turning redaction off is saved through Save Configuration and the rest of the policy is kept", async () => {
+    // Values that differ from the defaults, so a save that reset the policy would show.
+    const savedPolicy = { ...DEFAULT_DATA_POLICY, document_retention_days: 7, operator_review_required: false };
+    serverA.dataPolicy = savedPolicy;
     await open();
     const box = redactionBox();
     expect(box).not.toBeNull();
@@ -2421,7 +2426,7 @@ describe("PII redaction control", () => {
     await settle();
     const puts = serverA.configPuts ?? [];
     expect(puts.length).toBe(1);
-    expect(puts[0]!.data_policy).toEqual({ ...DEFAULT_DATA_POLICY, pii_redaction_required: false });
+    expect(puts[0]!.data_policy).toEqual({ ...savedPolicy, pii_redaction_required: false });
     // After the save the control reads the server's running state again.
     expect(log.filter(entry => entry.path === "/config/policy").length).toBeGreaterThanOrEqual(2);
     expect(redactionBox()!.checked).toBe(false);
@@ -2441,5 +2446,16 @@ describe("PII redaction control", () => {
     expect(redactionRow()?.textContent).toContain(note);
     expect(box!.getAttribute("aria-describedby") ?? "").toContain("piiRedactionState");
     expect(container.querySelector("#piiRedactionState")?.textContent).toBe(note);
+  });
+
+  test("when the running state cannot be read, a saved Off is shown as saved, not as what the server runs", async () => {
+    serverA.dataPolicy = { ...DEFAULT_DATA_POLICY, pii_redaction_required: false };
+    serverA.redactEnv = true;
+    serverA.policyWithoutRedactionState = true;
+    await open();
+    expect(redactionBox()!.checked).toBe(false);
+    const state = container.querySelector("#piiRedactionState")?.textContent ?? "";
+    expect(state).toBe("Off in the saved settings. The console could not read what the server is running.");
+    expect(state).not.toContain("show personal data as written");
   });
 });
