@@ -101,6 +101,11 @@ type Server = {
   uploads?: string[];
   // Per-file-name hold on POST /documents/upload. Ignores abort like a server mid-write.
   uploadGates?: Record<string, Promise<unknown>>;
+  // Saved data_policy (defaults to the API's). PUT /config bodies are recorded.
+  dataPolicy?: Record<string, unknown>;
+  configPuts?: Array<Record<string, unknown>>;
+  // AUTORAG_PII_REDACT on the server: turns redaction on, cannot turn it off.
+  redactEnv?: boolean;
 };
 type LiveStreamHandle = {
   push: (events: Array<Record<string, unknown>>) => void;
@@ -109,7 +114,33 @@ type LiveStreamHandle = {
 };
 let liveStreams: LiveStreamHandle[] = [];
 let providerCredentialLog: Array<{origin:string;key:string}> = [];
-const ADMIN_PATHS = ["/config", "/monitoring/traces", "/providers/local"];
+const ADMIN_PATHS = ["/config", "/config/policy", "/monitoring/traces", "/providers/local"];
+
+// api/app/schemas/config.py ClientDataPolicy defaults.
+const DEFAULT_DATA_POLICY = {
+  classification: "client_confidential",
+  storage_boundary: "client_owned",
+  managed_cloud_hosting_allowed: false,
+  external_model_calls_allowed: false,
+  pii_redaction_required: true,
+  document_retention_days: 30,
+  trace_retention_days: 14,
+  report_export_mode: "redacted_by_default",
+  client_handoff_required: true,
+  operator_review_required: true,
+};
+const dataPolicyFor = (server: Server) => server.dataPolicy ?? DEFAULT_DATA_POLICY;
+// Same resolution as api/app/core/pii_detector.py pii_redaction_state.
+const redactionFor = (server: Server) => {
+  const required = Boolean(dataPolicyFor(server).pii_redaction_required);
+  const envEnabled = Boolean(server.redactEnv);
+  const reason = required
+    ? "required by data_policy.pii_redaction_required"
+    : envEnabled
+      ? "enabled by AUTORAG_PII_REDACT"
+      : "not required by data_policy and AUTORAG_PII_REDACT is not set";
+  return { required, env_enabled: envEnabled, active: required || envEnabled, reason };
+};
 
 const postureFor = (server: Server) =>
   server.postureBody ?? {
@@ -187,7 +218,18 @@ const protectedBody = (path: string, server: Server) => {
   if (path === "/config/recommendations") return { document_count: server.provider === "Provider A" ? 99 : 2, recommendations: [], low_confidence_documents: 0 };
   if (path === "/experiments" || path === "/evaluation/runs") return [];
   if (path === "/evaluation/golden-sets/builtins") return {};
-  if (path === "/config") return configFor(server.provider);
+  if (path === "/config") return { ...configFor(server.provider), data_policy: dataPolicyFor(server) };
+  if (path === "/config/policy") {
+    const pii = redactionFor(server);
+    return {
+      deployment_profile: "local_only",
+      data_policy: dataPolicyFor(server),
+      guardrails: { pii_redaction_required: pii.required, pii_redaction_active: pii.active },
+      pii_redaction: pii,
+      backends: {},
+      fallbacks: {},
+    };
+  }
   if (path === "/monitoring/cache") return {};
   if (path === "/security/posture") return postureFor(server);
   if (path === "/onboarding") {
@@ -391,6 +433,12 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     ];
     const payload = events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("");
     return new Response(payload, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+  }
+  if (method === "PUT" && url.pathname === "/config") {
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    server.configPuts = [...(server.configPuts ?? []), body];
+    if (body.data_policy) server.dataPolicy = body.data_policy as Record<string, unknown>;
+    return json(200, body);
   }
   const body = protectedBody(url.pathname, server);
   return body === undefined ? json(404, { detail: "Not modeled by this test" }) : json(200, body);
@@ -2336,4 +2384,62 @@ test("main navigation tabs label their corresponding panels", async () => {
     const panel = container.querySelector(`#${tab.getAttribute("aria-controls")}`)!;
     expect(panel.getAttribute("aria-labelledby")).toBe(tab.id);
   }
+});
+
+describe("PII redaction control", () => {
+  const redactionBox = () => container.querySelector("#piiRedactionRequired") as HTMLInputElement | null;
+  const redactionRow = () => redactionBox()?.closest("[data-pii-redaction]") ?? null;
+  const saveButton = () => [...container.querySelectorAll("button")].find(
+    node => node.textContent?.trim() === "Save Configuration",
+  ) as HTMLButtonElement;
+  const open = async () => {
+    storeSessionKey(GOOD_KEY);
+    await mount();
+    await openTab("Configuration");
+  };
+
+  test("turning redaction off is saved through Save Configuration and the rest of the policy is kept", async () => {
+    await open();
+    const box = redactionBox();
+    expect(box).not.toBeNull();
+    // A real label, keyboard-operable native control, state exposed as checked.
+    const label = container.querySelector('label[for="piiRedactionRequired"]');
+    expect(label?.textContent).toBe("Redact personal data in results");
+    expect(box!.type).toBe("checkbox");
+    expect(box!.checked).toBe(true);
+    expect(box!.disabled).toBe(false);
+    const described = (box!.getAttribute("aria-describedby") ?? "").split(" ").map(id => container.querySelector(`#${id}`)?.textContent ?? "").join(" ");
+    expect(described).toContain("not in your stored documents");
+
+    await act(async () => { box!.click(); });
+    await settle();
+    expect(redactionBox()!.checked).toBe(false);
+    expect(redactionRow()?.textContent).toContain("Off once saved");
+    expect(serverA.configPuts ?? []).toEqual([]);
+
+    await act(async () => { saveButton().click(); });
+    await settle();
+    const puts = serverA.configPuts ?? [];
+    expect(puts.length).toBe(1);
+    expect(puts[0]!.data_policy).toEqual({ ...DEFAULT_DATA_POLICY, pii_redaction_required: false });
+    // After the save the control reads the server's running state again.
+    expect(log.filter(entry => entry.path === "/config/policy").length).toBeGreaterThanOrEqual(2);
+    expect(redactionBox()!.checked).toBe(false);
+    expect(redactionRow()?.textContent).toContain("Off. Answers, sources and logs show personal data as written.");
+  });
+
+  test("when AUTORAG_PII_REDACT forces redaction on, the control shows it on and says the setting cannot turn it off", async () => {
+    serverA.dataPolicy = { ...DEFAULT_DATA_POLICY, pii_redaction_required: false };
+    serverA.redactEnv = true;
+    await open();
+    const box = redactionBox();
+    expect(box).not.toBeNull();
+    // The saved value is off, but redaction is running: show what runs.
+    expect(box!.checked).toBe(true);
+    expect(box!.disabled).toBe(true);
+    const note = "On: AUTORAG_PII_REDACT is set on the server, and this setting cannot turn it off.";
+    expect(redactionRow()?.textContent).toContain(note);
+    expect(box!.getAttribute("aria-describedby") ?? "").toContain("piiRedactionState");
+    expect(container.querySelector("#piiRedactionState")?.textContent).toBe(note);
+  });
 });

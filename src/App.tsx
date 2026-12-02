@@ -64,6 +64,7 @@ import type {
   OCRPolicy,
   DemoSeedResponse,
   OnboardingState,
+  PIIRedactionState,
   TrustLevel,
 } from "@/types";
 
@@ -390,6 +391,8 @@ export function App() {
   const [traces, setTraces] = useState<TraceOut[]>([]);
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const [securityPosture, setSecurityPosture] = useState<SecurityPostureResponse | null>(null);
+  // What the server is running, from GET /config/policy. null when unknown.
+  const [piiRedaction, setPiiRedaction] = useState<PIIRedactionState | null>(null);
   const [question, setQuestion] = useState("");
   const [queryResult, setQueryResult] = useState<QueryResponse | null>(null);
   // The connection that produced queryResult. null when it is unknown (a restored session).
@@ -745,11 +748,28 @@ export function App() {
     }
   };
 
+  // Redaction can be on although the saved config says off (AUTORAG_PII_REDACT),
+  // so the control needs the running state. Admin-only and absent on older
+  // APIs: a failure means unknown, not an error worth reporting.
+  const refreshPiiRedaction = async (scope: ConnectionScope, signal?: AbortSignal) => {
+    const isCurrent = () => !signal?.aborted && isCurrentScope(scope);
+    try {
+      const policy = await fetchJson<{ pii_redaction?: PIIRedactionState }>(scope, "/config/policy", { signal });
+      if (!isCurrent()) return;
+      setPiiRedaction(policy.pii_redaction ?? null);
+    } catch {
+      if (!isCurrent()) return;
+      setPiiRedaction(null);
+    }
+  };
+
   // The scope is required: a refresh always reads through, and may only apply
   // to, the connection its operation started on.
   const refreshAll = async (scope: ConnectionScope, signal?: AbortSignal) => {
     const isCurrent = () => !signal?.aborted && isCurrentScope(scope);
     if (!isCurrent()) return;
+    // Not part of the load status below: it is optional.
+    void refreshPiiRedaction(scope, signal);
 
     type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown; aborted: boolean };
 
@@ -1070,6 +1090,7 @@ export function App() {
       setTraces([]);
       setCacheStats(null);
       setSecurityPosture(null);
+      setPiiRedaction(null);
       setOnboarding(null);
       setLocalProviders([]);
       setLocalSelections({});
@@ -1122,6 +1143,7 @@ export function App() {
       });
       if (!isCurrentScope(scope)) return;
       setConfig(updated);
+      void refreshPiiRedaction(scope);
       setStatus(message);
       toast({ title: "Configuration saved", description: nextConfig.provider?.name || "Provider updated", variant: "success" });
     } catch (error) {
@@ -1773,6 +1795,12 @@ export function App() {
     setConfig(cfg => (cfg ? { ...cfg, deployment_profile: value } : cfg));
   };
 
+  const updatePiiRedactionRequired = (value: boolean) => {
+    setConfig(cfg =>
+      cfg?.data_policy ? { ...cfg, data_policy: { ...cfg.data_policy, pii_redaction_required: value } } : cfg,
+    );
+  };
+
   const updateIngestOcrPolicy = (value: OCRPolicy) => {
     setConfig(cfg =>
       cfg
@@ -2232,6 +2260,8 @@ export function App() {
                       config={config}
                       setConfig={setConfig}
                       updateDeploymentProfile={updateDeploymentProfile}
+                      piiRedaction={piiRedaction}
+                      updatePiiRedactionRequired={updatePiiRedactionRequired}
                       updateBackend={updateBackend}
                       handleSaveConfig={handleSaveConfig}
                       modelOptions={modelOptions}
