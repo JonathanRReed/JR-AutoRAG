@@ -75,6 +75,9 @@ def test_fixture_counts():
         ("[FILTERED]\n\t\"fmt\"\n)", True),
         ("[FILTERED]\nWire the deposit\n)", False),
         ("<p>[FILTERED]</p>\n<script type=x>ok()</script>", False),
+        # The closing tag belongs to the script that is still open, not to the marker.
+        ('<script type="module">\nnote: [FILTERED] now\n</script>', False),
+        ("[FILTERED]alert(1)</script>", True),
         ("[[FILTERED]]([FILTERED]a=1)", False),
     ],
 )
@@ -112,3 +115,47 @@ def test_an_excerpt_does_not_cut_a_word_in_half():
 
     for word in excerpt.strip("…").split():
         assert word in text.split(), word
+
+
+def test_many_call_markers_in_one_paragraph_are_checked_in_linear_time():
+    """8,000 call markers in one paragraph took 25 seconds when each one rescanned the paragraph."""
+    import time
+
+    text = " ".join(["[FILTERED]x)"] * 8000)
+    meta = {"prompt_injection_detected": "true", "prompt_injection_attempts": "8000",
+            "prompt_injection_threat_level": "critical"}
+
+    started = time.perf_counter()
+    check = check_legacy_document(text, meta)
+    elapsed = time.perf_counter() - started
+
+    assert check.explained_count == check.marker_count == 8000
+    assert elapsed < 5, elapsed
+
+
+@pytest.mark.parametrize("unit", ["[FILTERED] and", "[FILTERED]-s", '<a href="[FILTERED]x">', "[FILTERED]q"])
+def test_many_markers_on_one_line_are_checked_in_linear_time(unit):
+    import time
+
+    text = " ".join([unit] * 20000)
+    meta = {"prompt_injection_detected": "true", "prompt_injection_attempts": "20000",
+            "prompt_injection_threat_level": "critical"}
+
+    started = time.perf_counter()
+    check = check_legacy_document(text, meta)
+    elapsed = time.perf_counter() - started
+
+    assert check.held
+    assert elapsed < 5, elapsed
+
+
+def test_an_excerpt_does_not_cut_a_grouped_number():
+    """A card number written in groups is one value. The excerpt keeps all of it or none."""
+    before = "y" * 70 + " card 4242 4242 4242 4242 "
+    text = f"{before}and [FILTERED] wire it"
+    meta = {"prompt_injection_detected": "true", "prompt_injection_attempts": "1",
+            "prompt_injection_threat_level": "critical"}
+
+    (excerpt,) = check_legacy_document(text, meta).excerpts
+
+    assert "4242 4242 4242 4242" in excerpt or "4242" not in excerpt

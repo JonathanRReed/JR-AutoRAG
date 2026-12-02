@@ -38,6 +38,7 @@ The stored count and level are only used to hold more, never to clear.
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -50,6 +51,9 @@ LEGACY_FILTER_VERSION = "legacy-phrase-filter-1"
 MARKER = "[FILTERED]"
 _CATEGORIES_KEY = "prompt_injection_categories"
 _MAX_EXCERPTS = 5
+# How far the rule looks along a line from a marker. Longer than any real
+# command line or tag; a longer one is left unexplained.
+_WINDOW = 2048
 _EXCERPT_CONTEXT = 80
 
 _LEVELS = ("none", "low", "medium", "high", "critical")
@@ -78,6 +82,11 @@ _FETCH_TARGET = re.compile(
     rf"""|--(?:{"|".join(re.escape(option) for option in _FETCH_LONG_OPTIONS)})(?=[\s"'=]|$)"""
 )
 _FETCH_LINE_TARGET = re.compile(r"https?://|\$[A-Za-z_{]|\blocalhost\b|" + re.escape("[FILTERED]"))
+# A group of digits just before a position, and one just after it.
+_GROUP_BEFORE = re.compile(r"\d[\d().+-]*\s*$")
+_GROUP_AFTER = re.compile(r"\s*[\d(+][\d().+-]*")
+_PAREN_OR_MARKER = re.compile(r"[()]|" + re.escape(MARKER))
+_SCRIPT_TAG = re.compile(r"<script\b[^<>]*>|</script\s*>", re.IGNORECASE)
 _TAG_LIKE = re.compile(r"</?[A-Za-z][^<>]*>")
 _SCRIPT_END = re.compile(r"</script\s*>", re.IGNORECASE)
 _OPEN_TAG_BEFORE = re.compile(r"<[A-Za-z][^<>]*\s$")
@@ -118,7 +127,8 @@ def check_legacy_document(text: str, metadata: Mapping[str, object] | None) -> L
     meta = metadata or {}
     text = text or ""
     positions = [m.start() for m in re.finditer(re.escape(MARKER), text)]
-    kinds = [_explain(text, pos) for pos in positions]
+    layout = _Layout(text)
+    kinds = [_explain(layout, pos) for pos in positions]
 
     reasons: list[str] = []
     excerpts: list[str] = []
@@ -126,11 +136,11 @@ def check_legacy_document(text: str, metadata: Mapping[str, object] | None) -> L
     lines_seen: set[int] = set()
     for pos in unexplained:
         # One excerpt per line: it already shows every marker near the first.
-        line_start = text.rfind("\n", 0, pos) + 1
+        line_start = layout.line_start(pos)
         if line_start in lines_seen or len(excerpts) >= _MAX_EXCERPTS:
             continue
         lines_seen.add(line_start)
-        excerpt = _excerpt(text, pos)
+        excerpt = _excerpt(layout, pos)
         if excerpt not in excerpts:
             excerpts.append(excerpt)
     if unexplained:
@@ -169,27 +179,106 @@ def _parse_count(value: object) -> int | None:
     return count if count >= 0 else None
 
 
-def _paragraph(text: str, pos: int) -> tuple[int, int]:
-    start = text.rfind("\n\n", 0, pos)
-    end = text.find("\n\n", pos)
-    return (0 if start < 0 else start + 2), (len(text) if end < 0 else end)
+class _Layout:
+    """Line and paragraph boundaries of a text, found once.
+
+    Every question the rule asks about a marker is answered from here or from
+    a bounded window around the marker, so a document with thousands of
+    markers and no line breaks costs one pass, not one pass per marker. A
+    bounded window can only leave a marker unexplained, never explain one.
+    """
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self._newlines = [m.start() for m in re.finditer("\n", text)]
+        self._breaks = [m.start() for m in re.finditer("\n\n", text)]
+        self._calls: dict[int, tuple[set[int], list[int]]] = {}
+        self._scripts: dict[int, list[tuple[int, bool]]] = {}
+
+    def line_start(self, pos: int) -> int:
+        index = bisect.bisect_left(self._newlines, pos)
+        return self._newlines[index - 1] + 1 if index else 0
+
+    def line_end(self, pos: int) -> int:
+        index = bisect.bisect_left(self._newlines, pos)
+        return self._newlines[index] if index < len(self._newlines) else len(self.text)
+
+    def paragraph(self, pos: int) -> tuple[int, int]:
+        before = bisect.bisect_right(self._breaks, pos - 2)
+        after = bisect.bisect_left(self._breaks, pos)
+        start = self._breaks[before - 1] + 2 if before else 0
+        return start, (self._breaks[after] if after < len(self._breaks) else len(self.text))
+
+    def before_on_line(self, pos: int) -> str:
+        """The text before ``pos`` on its line, at most a window of it."""
+        return self.text[max(self.line_start(pos), pos - _WINDOW):pos]
+
+    def call_closes(self, pos: int) -> bool:
+        """The marker at ``pos`` is closed by a ``)`` on its line, outside any "(" that stays open."""
+        start, end = self.paragraph(pos)
+        if start not in self._calls:
+            self._calls[start] = self._scan_calls(start, end)
+        closed, never_closed = self._calls[start]
+        if pos not in closed:
+            return False
+        # "([FILTERED])" is a removed phrase in parentheses, not a call: the
+        # ")" closes a "(" that was open before the marker. Such a "(" is
+        # never closed itself, and it comes before the marker.
+        return not (never_closed and never_closed[0] < pos)
+
+    def _scan_calls(self, start: int, end: int) -> tuple[set[int], list[int]]:
+        """(markers closed on their own line, positions of "(" that are never closed)."""
+        # Markers count as openers: one that is a call took a "(".
+        stack: list[tuple[int, int]] = []  # (position, end of its line or -1 for a "(")
+        closed: set[int] = set()
+        for match in _PAREN_OR_MARKER.finditer(self.text, start, end):
+            token = match.group()
+            if token == MARKER:
+                stack.append((match.start(), self.line_end(match.end())))
+            elif token == "(":
+                stack.append((match.start(), -1))
+            elif stack:
+                opener, line_end = stack.pop()
+                # The ")" must be on the marker's line, so a list item such as
+                # "2)" further down cannot close it.
+                if line_end >= 0 and match.start() < line_end:
+                    closed.add(opener)
+        return closed, [position for position, line_end in stack if line_end < 0]
+
+    def in_open_script(self, pos: int) -> bool:
+        """A ``<script ...>`` earlier in the paragraph is still open at ``pos``.
+
+        0.1.0 removed only the bare ``<script>``. One with attributes
+        survives, and the ``</script>`` after the marker is then its closing
+        tag, not the marker's.
+        """
+        start, end = self.paragraph(pos)
+        if start not in self._scripts:
+            self._scripts[start] = [
+                (m.start(), not m.group().startswith("</")) for m in _SCRIPT_TAG.finditer(self.text, start, end)
+            ]
+        tags = self._scripts[start]
+        index = bisect.bisect_left(tags, (pos, False))
+        return bool(index) and tags[index - 1][1]
 
 
-def _explain(text: str, pos: int) -> str | None:
+def _explain(layout: _Layout, pos: int) -> str | None:
     """The kind of 0.1.0 pattern that can be the only source of this marker, or None."""
+    text = layout.text
     end = pos + len(MARKER)
-    if _is_call(text, pos) or _is_go_import_block(text, pos):
+    if _is_call(layout, pos) or _is_go_import_block(layout, pos):
         return "call"
-    if _is_markup(text, pos):
+    if _is_markup(layout, pos):
         return "markup"
     if _URL_QUERY.match(text, end):
         return "url_query"
-    if _is_fetch_command(text, end):
+    if _is_fetch_command(layout, end):
         return "fetch_command"
     return None
 
 
-def _is_call(text: str, pos: int) -> bool:
+def _is_call(layout: _Layout, pos: int) -> bool:
+    text = layout.text
     end = pos + len(MARKER)
     if not (text.startswith(MARKER, end) or _CALL_ARGUMENT_START.match(text, end)):
         return False
@@ -197,56 +286,33 @@ def _is_call(text: str, pos: int) -> bool:
     # is a removed phrase that was in quotes.
     if text[end:end + 1] in {'"', "'", "`"} and not text[end + 1:end + 2].strip():
         return False
-    para_start, para_end = _paragraph(text, pos)
-    line_end = text.find("\n", end)
-    line_end = len(text) if line_end < 0 else line_end
-    # Markers count as openers: one that is a call took a "(".
-    stack: list[tuple[int, bool]] = []
-    enclosing: list[int] = []
-    closed = False
-    i = para_start
-    while i < para_end:
-        if text.startswith(MARKER, i):
-            if i == pos:
-                enclosing = [p for p, is_marker in stack if not is_marker]
-            stack.append((i, True))
-            i += len(MARKER)
-            continue
-        char = text[i]
-        if char == "(":
-            stack.append((i, False))
-        elif char == ")" and stack:
-            # The ")" must be on the marker's line, so a list item such as
-            # "2)" further down cannot close it.
-            if stack.pop()[0] == pos and i < line_end:
-                closed = True
-        i += 1
-    if not closed:
-        return False
-    # "([FILTERED])" is a removed phrase in parentheses, not a call: the ")"
-    # closes a "(" that was open before the marker.
-    still_open = {p for p, _ in stack}
-    return not any(p in still_open for p in enclosing)
+    return layout.call_closes(pos)
 
 
-def _is_go_import_block(text: str, pos: int) -> bool:
-    line_start = text.rfind("\n", 0, pos) + 1
-    if text[line_start:pos].strip():
+def _is_go_import_block(layout: _Layout, pos: int) -> bool:
+    text = layout.text
+    # Only indentation may come before "import (" on its line.
+    line_start = layout.line_start(pos)
+    if pos - line_start > _WINDOW or text[line_start:pos].strip():
         return False
     match = _GO_IMPORT_BLOCK.match(text, pos + len(MARKER))
     return bool(match and '"' in match.group("specs"))
 
 
-def _is_markup(text: str, pos: int) -> bool:
+def _is_markup(layout: _Layout, pos: int) -> bool:
+    text = layout.text
     end = pos + len(MARKER)
-    line_start = text.rfind("\n", 0, pos) + 1
-    before = text[line_start:pos]
+    before = layout.before_on_line(pos)
     # <script>: its closing tag follows, with no other tag or marker between.
     next_marker = text.find(MARKER, end)
-    _, para_end = _paragraph(text, pos)
+    _, para_end = layout.paragraph(pos)
     limit = para_end if next_marker < 0 else min(para_end, next_marker)
     script_end = _SCRIPT_END.search(text, end, limit)
-    if script_end and not _TAG_LIKE.search(text, end, script_end.start()):
+    if (
+        script_end
+        and not _TAG_LIKE.search(text, end, script_end.start())
+        and not layout.in_open_script(pos)
+    ):
         return True
     # javascript: as an attribute value.
     if _ATTRIBUTE_VALUE_START.search(before) and _JS_CALL.match(text, end):
@@ -255,7 +321,8 @@ def _is_markup(text: str, pos: int) -> bool:
     return bool(_OPEN_TAG_BEFORE.search(before) and text[end:end + 1] in {'"', "'", "{"})
 
 
-def _is_fetch_command(text: str, end: int) -> bool:
+def _is_fetch_command(layout: _Layout, end: int) -> bool:
+    text = layout.text
     match = _FETCH_TARGET.match(text, end)
     if match:
         if not match.group().startswith("-"):
@@ -263,19 +330,17 @@ def _is_fetch_command(text: str, end: int) -> bool:
         # An option alone is not enough: prose uses a hyphen as a dash, as in
         # "[FILTERED]-I repeat". It counts only when the command's target, a
         # URL, a variable or another marker, is further along the same line.
-        line_end = text.find("\n", end)
-        line_end = len(text) if line_end < 0 else line_end
-        return bool(_FETCH_LINE_TARGET.search(text, match.end(), line_end))
+        limit = min(layout.line_end(end), match.end() + _WINDOW)
+        return bool(_FETCH_LINE_TARGET.search(text, match.end(), limit))
     # curl "https://host/path?key=value": the URL became a marker of its own.
     quote = 1 if text[end:end + 1] in {'"', "'"} else 0
     target = end + quote
     return text.startswith(MARKER, target) and bool(_URL_QUERY.match(text, target + len(MARKER)))
 
 
-def _excerpt(text: str, pos: int) -> str:
-    line_start = text.rfind("\n", 0, pos) + 1
-    line_end = text.find("\n", pos)
-    line_end = len(text) if line_end < 0 else line_end
+def _excerpt(layout: _Layout, pos: int) -> str:
+    text = layout.text
+    line_start, line_end = layout.line_start(pos), layout.line_end(pos)
     start = max(line_start, pos - _EXCERPT_CONTEXT)
     stop = min(line_end, pos + len(MARKER) + _EXCERPT_CONTEXT)
     # End at a space, not inside a word: redaction recognises whole values,
@@ -284,6 +349,12 @@ def _excerpt(text: str, pos: int) -> str:
         start -= 1
     while stop < line_end and not text[stop].isspace() and stop - pos < 2 * _EXCERPT_CONTEXT + len(MARKER):
         stop += 1
+    # A number written in groups, "4242 4242 4242 4242", is one value. If a
+    # boundary falls between two groups, leave the whole number out.
+    while start < pos and _GROUP_BEFORE.search(text, max(line_start, start - 64), start) and _GROUP_AFTER.match(text, start):
+        start = _GROUP_AFTER.match(text, start).end()
+    while stop > pos + len(MARKER) and _GROUP_AFTER.match(text, stop) and _GROUP_BEFORE.search(text, pos, stop):
+        stop = _GROUP_BEFORE.search(text, pos, stop).start()
     excerpt = " ".join(text[start:stop].split())
     return f"{'…' if start > line_start else ''}{excerpt}{'…' if stop < line_end else ''}"
 
