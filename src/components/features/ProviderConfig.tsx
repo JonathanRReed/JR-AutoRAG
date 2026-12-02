@@ -18,6 +18,8 @@ interface ProviderConfigProps {
   setConfig: React.Dispatch<React.SetStateAction<AppConfig | null>>;
   updateDeploymentProfile: (value: DeploymentProfile) => void;
   piiRedaction: PIIRedactionState | null;
+  // An unsaved change to the checkbox, or null. Sent only by Save Configuration here.
+  piiRequiredDraft: boolean | null;
   updatePiiRedactionRequired: (value: boolean) => void;
   updateBackend: (subsystem: string, patch: Partial<SubsystemBackendConfig>) => void;
   selectedProfile: string;
@@ -108,6 +110,7 @@ export function ProviderConfig({
   setConfig,
   updateDeploymentProfile,
   piiRedaction,
+  piiRequiredDraft,
   updatePiiRedactionRequired,
   updateBackend,
   selectedProfile,
@@ -318,7 +321,7 @@ export function ProviderConfig({
 
             {config?.data_policy && (
               <PiiRedactionSetting
-                required={config.data_policy.pii_redaction_required}
+                required={piiRequiredDraft ?? config.data_policy.pii_redaction_required}
                 running={piiRedaction}
                 onChange={updatePiiRedactionRequired}
               />

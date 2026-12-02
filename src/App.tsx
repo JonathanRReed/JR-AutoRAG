@@ -393,10 +393,12 @@ export function App() {
   const [securityPosture, setSecurityPosture] = useState<SecurityPostureResponse | null>(null);
   // What the server is running, from GET /config/policy. null when unknown.
   const [piiRedaction, setPiiRedaction] = useState<PIIRedactionState | null>(null);
-  // The data policy as the server last returned it. Only Save Configuration
-  // sends the draft policy: other saves, such as applying a provider, send
-  // this, so they cannot turn redaction off as a side effect.
-  const savedDataPolicy = useRef<AppConfig["data_policy"]>(undefined);
+  // An unsaved change to the redaction checkbox. null when there is none. It
+  // is kept out of the config draft, which every save sends: only the provider
+  // settings' Save Configuration sends it, so applying a provider or saving
+  // another panel cannot turn redaction off as a side effect.
+  const [piiRequiredDraft, setPiiRequiredDraft] = useState<boolean | null>(null);
+  const latestPolicyRead = useRef(0);
   const [question, setQuestion] = useState("");
   const [queryResult, setQueryResult] = useState<QueryResponse | null>(null);
   // The connection that produced queryResult. null when it is unknown (a restored session).
@@ -756,7 +758,9 @@ export function App() {
   // so the control needs the running state. Admin-only and absent on older
   // APIs: a failure means unknown, not an error worth reporting.
   const refreshPiiRedaction = async (scope: ConnectionScope, signal?: AbortSignal) => {
-    const isCurrent = () => !signal?.aborted && isCurrentScope(scope);
+    // Only the latest read applies: one started before a save must not land after it.
+    const read = ++latestPolicyRead.current;
+    const isCurrent = () => !signal?.aborted && isCurrentScope(scope) && read === latestPolicyRead.current;
     try {
       const policy = await fetchJson<{ pii_redaction?: PIIRedactionState }>(scope, "/config/policy", { signal });
       if (!isCurrent()) return;
@@ -817,7 +821,6 @@ export function App() {
         setDocuments(value);
       }),
       apply<AppConfig>("/config", "config", value => {
-        savedDataPolicy.current = value.data_policy;
         setConfig(value);
         setSelectedProfile(value.profile);
         setNewProfileName(value.profile);
@@ -1091,7 +1094,7 @@ export function App() {
       activities.reset();
       discardActiveQuery();
       setConfig(null);
-      savedDataPolicy.current = undefined;
+      setPiiRequiredDraft(null);
       setDocuments([]);
       setTraces([]);
       setCacheStats(null);
@@ -1139,23 +1142,18 @@ export function App() {
     toast({ title: "Profile saved", description: profile.name, variant: "success" });
   };
 
-  const persistConfigIn = async (
-    scope: ConnectionScope,
-    nextConfig: AppConfig,
-    message = "Configuration saved",
-    withPolicyDraft = false,
-  ) => {
+  const persistConfigIn = async (scope: ConnectionScope, nextConfig: AppConfig, message = "Configuration saved") => {
     const finishActivity = activities.begin(scope, setIsSavingConfig);
     try {
-      const dataPolicy = withPolicyDraft ? nextConfig.data_policy : savedDataPolicy.current ?? nextConfig.data_policy;
       const updated = await fetchJson<AppConfig>(scope, "/config", {
         method: "PUT",
         headers: JSON_HEADERS,
-        body: JSON.stringify({ ...nextConfig, data_policy: dataPolicy, profile: selectedProfile }),
+        body: JSON.stringify({ ...nextConfig, profile: selectedProfile }),
       });
       if (!isCurrentScope(scope)) return;
-      savedDataPolicy.current = updated.data_policy;
       setConfig(updated);
+      // The control shows the saved setting again, whichever save this was.
+      setPiiRequiredDraft(null);
       void refreshPiiRedaction(scope);
       setStatus(message);
       toast({ title: "Configuration saved", description: nextConfig.provider?.name || "Provider updated", variant: "success" });
@@ -1176,7 +1174,20 @@ export function App() {
     if (!config) {
       return;
     }
-    await persistConfigIn(currentScope(), config, undefined, true);
+    await persistConfig(config);
+  };
+
+  // Save Configuration in the provider settings: the one save that sends an
+  // unsaved redaction change.
+  const handleSaveProviderConfig = async () => {
+    if (!config) {
+      return;
+    }
+    await persistConfig(
+      piiRequiredDraft !== null && config.data_policy
+        ? { ...config, data_policy: { ...config.data_policy, pii_redaction_required: piiRequiredDraft } }
+        : config,
+    );
   };
 
   const handleDiscoverModels = async () => {
@@ -1691,7 +1702,6 @@ export function App() {
       try {
         const cfg = await fetchJson<AppConfig>(scope, "/config");
         if (!isCurrentScope(scope)) return null;
-        savedDataPolicy.current = cfg.data_policy;
         setConfig(cfg);
         setSelectedProfile(cfg.profile);
         setNewProfileName(cfg.profile);
@@ -1810,9 +1820,7 @@ export function App() {
   };
 
   const updatePiiRedactionRequired = (value: boolean) => {
-    setConfig(cfg =>
-      cfg?.data_policy ? { ...cfg, data_policy: { ...cfg.data_policy, pii_redaction_required: value } } : cfg,
-    );
+    setPiiRequiredDraft(value);
   };
 
   const updateIngestOcrPolicy = (value: OCRPolicy) => {
@@ -2275,9 +2283,10 @@ export function App() {
                       setConfig={setConfig}
                       updateDeploymentProfile={updateDeploymentProfile}
                       piiRedaction={piiRedaction}
+                      piiRequiredDraft={piiRequiredDraft}
                       updatePiiRedactionRequired={updatePiiRedactionRequired}
                       updateBackend={updateBackend}
-                      handleSaveConfig={handleSaveConfig}
+                      handleSaveConfig={handleSaveProviderConfig}
                       modelOptions={modelOptions}
                       handleDiscoverModels={handleDiscoverModels}
                       isSavingConfig={isSavingConfig}

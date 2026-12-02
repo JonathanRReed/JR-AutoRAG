@@ -2448,7 +2448,8 @@ describe("PII redaction control", () => {
     expect(container.querySelector("#piiRedactionState")?.textContent).toBe(note);
   });
 
-  test("when the running state cannot be read, Off is not shown as what the server runs or as saved", async () => {
+  test("when the running state cannot be read, the control says only that", async () => {
+    // Saved off, forced on by the environment, and the API does not report it.
     serverA.dataPolicy = { ...DEFAULT_DATA_POLICY, pii_redaction_required: false };
     serverA.redactEnv = true;
     serverA.policyWithoutRedactionState = true;
@@ -2456,13 +2457,19 @@ describe("PII redaction control", () => {
     expect(redactionBox()!.checked).toBe(false);
     const unknown = "The console could not read whether the server is redacting.";
     expect(container.querySelector("#piiRedactionState")?.textContent).toBe(unknown);
+  });
 
-    // Same line for an unsaved edit: nothing here says the edit was saved.
-    serverA.dataPolicy = { ...DEFAULT_DATA_POLICY };
-    await act(async () => { redactionBox()!.click(); });
+  test("an unsaved uncheck with an unreadable running state is not called saved or off", async () => {
+    serverA.policyWithoutRedactionState = true;
+    await open();
+    expect(redactionBox()!.checked).toBe(true);
     await act(async () => { redactionBox()!.click(); });
     await settle();
-    expect(container.querySelector("#piiRedactionState")?.textContent).toBe(unknown);
+    expect(redactionBox()!.checked).toBe(false);
+    expect(container.querySelector("#piiRedactionState")?.textContent).toBe(
+      "The console could not read whether the server is redacting.",
+    );
+    expect(serverA.configPuts ?? []).toEqual([]);
   });
 
   test("applying a provider does not save an unsaved redaction change", async () => {
