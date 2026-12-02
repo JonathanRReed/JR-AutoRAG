@@ -154,9 +154,26 @@ export type StageBudgets = {
 // 3.0: Query mode types
 export type QueryMode = "grounded" | "open_domain";
 
+// api/app/schemas/config.py ClientDataPolicy. The console edits only
+// pii_redaction_required and sends the rest back as it came.
+export type ClientDataPolicy = {
+    pii_redaction_required: boolean;
+    [field: string]: unknown;
+};
+
+// GET /config/policy `pii_redaction`: what is running, which can differ from
+// the saved setting because AUTORAG_PII_REDACT can turn redaction on.
+export type PIIRedactionState = {
+    required: boolean;
+    env_enabled: boolean;
+    active: boolean;
+    reason: string;
+};
+
 export type AppConfig = {
     profile: string;
     deployment_profile: DeploymentProfile;
+    data_policy?: ClientDataPolicy;
     provider?: ProviderConfig;
     provider_profiles: ProviderProfile[];
     retrieval: RetrievalDefaults;
