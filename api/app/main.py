@@ -48,6 +48,7 @@ from .routers import (
     security,
     traces,
 )
+from .rescreen import report_legacy_documents
 from .services import get_container
 
 logger = logging.getLogger(__name__)
@@ -73,6 +74,13 @@ async def lifespan(app: FastAPI):
         action=AuditAction.SYSTEM,
         details={"event": "startup", "version": app.version},
     ))
+
+    # Documents stored by 0.1.0 whose filtered phrases screening holds (#191).
+    # Screening enforces the rule either way; this only tells the operator.
+    try:
+        report_legacy_documents(container.document_store, get_audit_log())
+    except Exception:
+        logger.warning("Could not list documents stored by 0.1.0", exc_info=True)
 
     # Log security configuration
     logger.info("Security Configuration:")

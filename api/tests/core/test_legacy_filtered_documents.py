@@ -8,6 +8,7 @@ holds, including the honest ones it holds anyway.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +23,7 @@ from app.core.documents import Document, DocumentStore, content_sha256
 from app.core.gatherer import Gatherer
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.ingest import IngestPipeline
-from app.core.legacy_filter import LEGACY_FILTER_NAME, is_legacy_document
+from app.core.legacy_filter import LEGACY_FILTER_NAME, check_legacy_document, is_legacy_document
 from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
@@ -228,3 +229,88 @@ async def test_answers_cached_under_another_legacy_rule_are_not_served(tmp_path,
     orchestrator.apply_screening_inputs(orchestrator.screening_policy())
     assert store.get_screening_revision() == before + 1
     assert not (await ask(orchestrator, question)).get("from_cache")
+
+
+def _tree_digest(path: Path) -> dict[str, str]:
+    return {
+        str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(path.rglob("*")) if p.is_file()
+    }
+
+
+def test_inventory_lists_every_legacy_document_and_writes_nothing(tmp_path, capsys):
+    from app import rescreen
+
+    data_dir = tmp_path / "data"
+    store = legacy_store(data_dir)
+    store._conn.close()
+    before = _tree_digest(data_dir)
+
+    assert rescreen.main(["--data-dir", str(data_dir)]) == 0
+
+    assert _tree_digest(data_dir) == before
+    out = capsys.readouterr().out
+    legacy = [row for row in ROWS if is_legacy_document(row["metadata"])]
+    lines = [line for line in out.splitlines() if line.startswith(tuple(row["id"] for row in ROWS))]
+    assert len(lines) == len(legacy)
+    for row in legacy:
+        line = next(line for line in lines if line.startswith(row["id"]))
+        assert row["title"] in line
+        check = check_legacy_document(row["text"], row["metadata"])
+        assert ("\theld\t" in line) == check.held
+        assert f"\t{check.marker_count} marker" in line
+    assert f"{len(legacy)} legacy documents, {len(HELD)} held" in out
+
+
+class RecordingAuditLog:
+    def __init__(self) -> None:
+        self.entries = []
+
+    def log(self, entry) -> None:
+        self.entries.append(entry)
+
+
+def test_startup_names_held_legacy_documents_in_one_audit_entry(tmp_path, caplog):
+    from app.core.audit import AuditAction
+    from app.rescreen import report_legacy_documents
+
+    store = legacy_store(tmp_path)
+    audit_log = RecordingAuditLog()
+    with caplog.at_level("INFO", logger="app.rescreen"):
+        held = report_legacy_documents(store, audit_log)
+
+    expected = {BY_TITLE[title]["id"] for title in HELD}
+    assert set(held) == expected
+    assert len(audit_log.entries) == 1
+    entry = audit_log.entries[0]
+    assert entry.action is AuditAction.SYSTEM
+    assert entry.details["event"] == "legacy_filtered_documents_held"
+    assert set(entry.details["held"]) == expected
+    legacy = sum(1 for row in ROWS if is_legacy_document(row["metadata"]))
+    assert f"filtered phrases: {legacy}, held by screening: {len(expected)}" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_api_startup_runs_the_legacy_report(tmp_path, monkeypatch):
+    from app import main
+
+    store = legacy_store(tmp_path)
+    audit_log = RecordingAuditLog()
+    monkeypatch.setattr(main, "get_container", lambda: SimpleNamespace(document_store=store, orchestrator=None))
+    monkeypatch.setattr(main, "get_audit_log", lambda: audit_log)
+
+    async with main.lifespan(main.app):
+        events = [entry.details.get("event") for entry in audit_log.entries]
+    assert events == ["startup", "legacy_filtered_documents_held"]
+
+
+def test_startup_writes_no_audit_entry_when_nothing_is_held(tmp_path):
+    from app.rescreen import report_legacy_documents
+
+    store = DocumentStore(tmp_path / "documents.db")
+    for title in NOT_HELD:
+        row = BY_TITLE[title]
+        store.upsert(Document(id=row["id"], title=row["title"], text=row["text"], metadata=dict(row["metadata"])))
+    audit_log = RecordingAuditLog()
+    assert report_legacy_documents(store, audit_log) == []
+    assert audit_log.entries == []
