@@ -860,6 +860,10 @@ class IndexPersistence:
             self._base_path / f"{index_name}_tokenized.pkl",
             self._metadata_path(index_name),
             self._metadata_path(f"{index_name}_sparse"),
+            self._base_path / f"{index_name}_graph.json",
+            self._metadata_path(f"{index_name}_graph"),
+            self._base_path / f"{index_name}_trees.json",
+            self._metadata_path(f"{index_name}_trees"),
         ]
         for path in paths:
             if path.exists():
