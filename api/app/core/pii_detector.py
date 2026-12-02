@@ -531,6 +531,7 @@ _IDENTIFIER_KEYS = frozenset({
     "doc_id",
     "document_id",
     "document_ids",
+    "source_document_ids",
     "chunk_id",
     "chunk_ids",
     "chunks_used",
