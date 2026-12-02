@@ -2448,14 +2448,43 @@ describe("PII redaction control", () => {
     expect(container.querySelector("#piiRedactionState")?.textContent).toBe(note);
   });
 
-  test("when the running state cannot be read, a saved Off is shown as saved, not as what the server runs", async () => {
+  test("when the running state cannot be read, Off is not shown as what the server runs or as saved", async () => {
     serverA.dataPolicy = { ...DEFAULT_DATA_POLICY, pii_redaction_required: false };
     serverA.redactEnv = true;
     serverA.policyWithoutRedactionState = true;
     await open();
     expect(redactionBox()!.checked).toBe(false);
-    const state = container.querySelector("#piiRedactionState")?.textContent ?? "";
-    expect(state).toBe("Off in the saved settings. The console could not read what the server is running.");
-    expect(state).not.toContain("show personal data as written");
+    const unknown = "The console could not read whether the server is redacting.";
+    expect(container.querySelector("#piiRedactionState")?.textContent).toBe(unknown);
+
+    // Same line for an unsaved edit: nothing here says the edit was saved.
+    serverA.dataPolicy = { ...DEFAULT_DATA_POLICY };
+    await act(async () => { redactionBox()!.click(); });
+    await act(async () => { redactionBox()!.click(); });
+    await settle();
+    expect(container.querySelector("#piiRedactionState")?.textContent).toBe(unknown);
+  });
+
+  test("applying a provider does not save an unsaved redaction change", async () => {
+    serverA.localProviders = [
+      { kind: "ollama", name: "Ollama on A", base_url: "http://ollama-a.test:11434", models: ["gemma4:e4b"], running: [] },
+    ];
+    await open();
+    await act(async () => { redactionBox()!.click(); });
+    await settle();
+    expect(redactionBox()!.checked).toBe(false);
+
+    const apply = [...container.querySelectorAll("button")].find(
+      node => node.textContent?.trim() === "Apply Ollama on A",
+    ) as HTMLButtonElement;
+    expect(apply).toBeDefined();
+    await act(async () => { apply.click(); });
+    await settle();
+
+    const puts = serverA.configPuts ?? [];
+    expect(puts.length).toBe(1);
+    expect((puts[0]!.data_policy as Record<string, unknown>).pii_redaction_required).toBe(true);
+    // The control shows the saved setting again.
+    expect(redactionBox()!.checked).toBe(true);
   });
 });

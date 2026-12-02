@@ -393,6 +393,10 @@ export function App() {
   const [securityPosture, setSecurityPosture] = useState<SecurityPostureResponse | null>(null);
   // What the server is running, from GET /config/policy. null when unknown.
   const [piiRedaction, setPiiRedaction] = useState<PIIRedactionState | null>(null);
+  // The data policy as the server last returned it. Only Save Configuration
+  // sends the draft policy: other saves, such as applying a provider, send
+  // this, so they cannot turn redaction off as a side effect.
+  const savedDataPolicy = useRef<AppConfig["data_policy"]>(undefined);
   const [question, setQuestion] = useState("");
   const [queryResult, setQueryResult] = useState<QueryResponse | null>(null);
   // The connection that produced queryResult. null when it is unknown (a restored session).
@@ -813,6 +817,7 @@ export function App() {
         setDocuments(value);
       }),
       apply<AppConfig>("/config", "config", value => {
+        savedDataPolicy.current = value.data_policy;
         setConfig(value);
         setSelectedProfile(value.profile);
         setNewProfileName(value.profile);
@@ -1086,6 +1091,7 @@ export function App() {
       activities.reset();
       discardActiveQuery();
       setConfig(null);
+      savedDataPolicy.current = undefined;
       setDocuments([]);
       setTraces([]);
       setCacheStats(null);
@@ -1133,15 +1139,22 @@ export function App() {
     toast({ title: "Profile saved", description: profile.name, variant: "success" });
   };
 
-  const persistConfigIn = async (scope: ConnectionScope, nextConfig: AppConfig, message = "Configuration saved") => {
+  const persistConfigIn = async (
+    scope: ConnectionScope,
+    nextConfig: AppConfig,
+    message = "Configuration saved",
+    withPolicyDraft = false,
+  ) => {
     const finishActivity = activities.begin(scope, setIsSavingConfig);
     try {
+      const dataPolicy = withPolicyDraft ? nextConfig.data_policy : savedDataPolicy.current ?? nextConfig.data_policy;
       const updated = await fetchJson<AppConfig>(scope, "/config", {
         method: "PUT",
         headers: JSON_HEADERS,
-        body: JSON.stringify({ ...nextConfig, profile: selectedProfile }),
+        body: JSON.stringify({ ...nextConfig, data_policy: dataPolicy, profile: selectedProfile }),
       });
       if (!isCurrentScope(scope)) return;
+      savedDataPolicy.current = updated.data_policy;
       setConfig(updated);
       void refreshPiiRedaction(scope);
       setStatus(message);
@@ -1163,7 +1176,7 @@ export function App() {
     if (!config) {
       return;
     }
-    await persistConfig(config);
+    await persistConfigIn(currentScope(), config, undefined, true);
   };
 
   const handleDiscoverModels = async () => {
@@ -1678,6 +1691,7 @@ export function App() {
       try {
         const cfg = await fetchJson<AppConfig>(scope, "/config");
         if (!isCurrentScope(scope)) return null;
+        savedDataPolicy.current = cfg.data_policy;
         setConfig(cfg);
         setSelectedProfile(cfg.profile);
         setNewProfileName(cfg.profile);

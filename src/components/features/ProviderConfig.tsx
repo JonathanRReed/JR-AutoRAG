@@ -65,7 +65,7 @@ function PiiRedactionSetting({
     );
   } else if (!required && !running) {
     // Unknown is not off: the server may still be redacting.
-    state = "Off in the saved settings. The console could not read what the server is running.";
+    state = "The console could not read whether the server is redacting.";
   } else if (!required && running?.active) {
     state = "Off once saved. Answers, sources and logs will then show personal data as written.";
   } else if (!required) {
