@@ -1154,7 +1154,9 @@ export function App() {
       setConfig(updated);
       // What was read before the save no longer says what is running. Unknown
       // until it is read again, and the posture depends on it too.
-      setPiiRedaction(null);
+      // A server-side override does not change with a save, so the lock it
+      // puts on the control stays until a fresh read says otherwise.
+      setPiiRedaction(previous => (previous?.env_enabled ? previous : null));
       void refreshPiiRedaction(scope);
       void fetchJson<SecurityPostureResponse>(scope, "/security/posture").then(
         posture => {
@@ -1193,13 +1195,16 @@ export function App() {
     // Not while the server forces redaction on: the box is locked then, and
     // an edit made before that was known must not be saved from behind it.
     const draft = piiRedaction?.env_enabled ? null : piiRequiredDraft;
-    await persistConfig(
+    const scope = currentScope();
+    await persistConfigIn(
+      scope,
       draft !== null && config.data_policy
         ? { ...config, data_policy: { ...config.data_policy, pii_redaction_required: draft } }
         : config,
     );
-    // Saved. Clear the edit that was sent, and keep a newer one made meanwhile.
-    setPiiRequiredDraft(current => (current === draft ? null : current));
+    // Saved on this connection. Clear the edit that was sent, and keep a
+    // newer one, or one made on another connection since.
+    if (isCurrentScope(scope)) setPiiRequiredDraft(current => (current === draft ? null : current));
   };
 
   const handleDiscoverModels = async () => {

@@ -2558,6 +2558,24 @@ describe("PII redaction control", () => {
     expect(log.filter(entry => entry.path === "/security/posture").length).toBeGreaterThan(before);
   });
 
+  test("a save does not unlock a box the server forces on", async () => {
+    serverA.redactEnv = true;
+    await open();
+    expect(redactionBox()!.disabled).toBe(true);
+
+    // Hold the read that follows the save open: the lock must not lapse meanwhile.
+    const policy = deferred();
+    serverA.gates["/config/policy"] = policy.promise;
+    await act(async () => { saveButton().click(); });
+    await settle();
+    expect(redactionBox()!.checked).toBe(true);
+    expect(redactionBox()!.disabled).toBe(true);
+
+    await release(policy);
+    await settle();
+    expect(redactionBox()!.disabled).toBe(true);
+  });
+
   test("a saved Off that the server still reports as on is not called off", async () => {
     // No pending edit here, so nothing is "once saved".
     serverA.dataPolicy = { ...DEFAULT_DATA_POLICY, pii_redaction_required: false };
