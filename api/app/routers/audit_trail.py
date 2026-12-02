@@ -12,7 +12,6 @@ or answer text, document text, or secret values.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -65,25 +64,36 @@ def document_id_for_chunk(chunk_id: str, known_document_ids: set[str]) -> str | 
     return max(matches, key=len) if matches else None
 
 
-def _document_ids(chunk_ids: Iterable[str], known_document_ids: set[str]) -> list[str]:
-    found = {document_id_for_chunk(str(cid), known_document_ids) for cid in chunk_ids if cid}
-    return sorted(doc_id for doc_id in found if doc_id)
+def _entry_document_ids(entry: dict[str, Any], known_document_ids: set[str]) -> list[str]:
+    """Documents one ``chunks`` or ``sources`` entry came from. Empty means unknown.
+
+    Entries carry ``source_document_ids``. A result cached before they did has
+    only the chunk id, so that is matched against the document store instead;
+    a graph community summary's id names no document and stays unknown.
+    """
+    if "source_document_ids" in entry:
+        return [str(doc_id) for doc_id in entry.get("source_document_ids") or [] if doc_id]
+    doc_id = document_id_for_chunk(str(entry.get("id", "")), known_document_ids)
+    return [doc_id] if doc_id else []
 
 
 def query_details(result: dict[str, Any], known_document_ids: set[str]) -> dict[str, Any]:
     """Trace id, cache use and document ids of a query result. No question or answer text."""
     metrics = result.get("metrics") or {}
-    chunk_ids = [str(chunk.get("id", "")) for chunk in result.get("chunks") or [] if isinstance(chunk, dict)]
-    unattributed = [cid for cid in chunk_ids if cid and document_id_for_chunk(cid, known_document_ids) is None]
+    by_entry: dict[str, list[str]] = {}
+    for key in ("chunks", "sources"):
+        for entry in result.get(key) or []:
+            if isinstance(entry, dict) and entry.get("id") and not by_entry.get(str(entry["id"])):
+                by_entry[str(entry["id"])] = _entry_document_ids(entry, known_document_ids)
     return {
         "trace_id": result.get("trace_id"),
         "from_cache": bool(result.get("from_cache") or metrics.get("cache_hit")),
-        "documents_used": _document_ids(chunk_ids, known_document_ids),
-        # Chunks that belong to no single stored document, such as a graph
-        # community summary built from several. Their contributing documents
-        # are not in the query result, so the entry says how many there were
-        # instead of reading as a complete list.
-        "unattributed_chunks": len(unattributed),
+        "documents_used": sorted({doc_id for doc_ids in by_entry.values() for doc_id in doc_ids}),
+        # Entries whose documents are not known, such as a graph community
+        # summary in a result cached before entries named their documents.
+        # The entry says how many there were instead of reading as a complete
+        # list.
+        "unattributed_chunks": sum(1 for doc_ids in by_entry.values() if not doc_ids),
         "documents_withheld": sorted({
             str(source.get("document_id"))
             for source in result.get("withheld_sources") or []
