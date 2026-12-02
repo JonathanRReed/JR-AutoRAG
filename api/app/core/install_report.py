@@ -67,10 +67,15 @@ def _summarize_policy(policy: dict[str, Any]) -> dict[str, Any]:
             if key in data_policy
         },
         "pii_redaction": _safe_mapping(policy.get("pii_redaction")),
+        # Not the error text: this report is handed to a client, and an error
+        # can name a local path. /config/policy has it for the operator.
         "retention": {
-            key: value
-            for key, value in _safe_mapping(policy.get("retention")).items()
-            if key in {"enforcement", "document_retention_days", "trace_retention_days", "overdue", "last_error"}
+            **{
+                key: value
+                for key, value in _safe_mapping(policy.get("retention")).items()
+                if key in {"enforcement", "document_retention_days", "trace_retention_days", "overdue"}
+            },
+            "last_run_failed": bool(_safe_mapping(policy.get("retention")).get("last_error")),
         },
         "recorded_only": _safe_mapping(policy.get("recorded_only")),
         "backend_count": len(backends),

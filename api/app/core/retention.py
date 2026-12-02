@@ -95,11 +95,18 @@ class RetentionPlan:
             "trace_bundle": self.trace_bundle,
             "query_cache_rows": self.query_cache_rows,
             "training_log_files": self.training_log_files,
+            # Deleting any document clears every cached answer, whatever its age.
+            "clears_query_cache": bool(self.documents),
         }
 
 
-def plan(container: Any, now: float | None = None) -> RetentionPlan:
-    """What is past the retention periods in the config as stored now."""
+def plan(container: Any, now: float | None = None, *, for_status: bool = False) -> RetentionPlan:
+    """What is past the retention periods in the config as stored now.
+
+    ``for_status`` leaves out the trace bundle, query cache and training log
+    counts. Status is read on every policy, posture and install report
+    request, and must not depend on those stores opening.
+    """
     now = time.time() if now is None else now
     policy = container.config_store.read().data_policy
     doc_days, trace_days = policy.document_retention_days, policy.trace_retention_days
@@ -111,7 +118,7 @@ def plan(container: Any, now: float | None = None) -> RetentionPlan:
     ]
     trace_count, oldest = (0, None) if trace_cutoff is None else container.telemetry.completed_before(trace_cutoff)
     bundle, rows, files = False, 0, 0
-    if trace_cutoff is not None:
+    if trace_cutoff is not None and not for_status:
         bundle = container.orchestrator.forget_trace_bundle_before(trace_cutoff, dry_run=True)
         rows = get_disk_query_cache().count_created_before(trace_cutoff.timestamp())
         files = len(get_decision_logger().files_before(trace_cutoff))
@@ -189,10 +196,10 @@ def _purge_documents(container: Any, planned: RetentionPlan, result: dict[str, A
             # index still holds the text, and a missing ACL reads as public
             # under the default.
             _attempt_all([
-                get_cache_manager().queries.invalidate_all,
-                get_disk_query_cache().clear,
-                container.memory.clear_all,
-                container.retrieval_engine.build,
+                lambda: get_cache_manager().queries.invalidate_all(),
+                lambda: get_disk_query_cache().clear(),
+                lambda: container.memory.clear_all(),
+                lambda: container.retrieval_engine.build(),
                 *[lambda doc_id=doc_id: container.ingest.remove_document_artifacts(doc_id) for doc_id in deleted],
                 *[lambda doc_id=doc_id: get_acl_store().delete(doc_id) for doc_id in deleted],
             ])
@@ -266,9 +273,12 @@ def purge(container: Any, now: float | None = None, *, only_if_enforced: bool = 
                 # Again after the wait for the index lock: shutdown may have begun.
                 if _stopping.is_set():
                     return None
-                planned = plan(container, now)
-                if only_if_enforced and planned.enforcement != "enforce":
+                # The mode first, and nothing else unless it says enforce: a
+                # scheduled run in report mode opens no store.
+                mode = container.config_store.read().data_policy.retention_enforcement
+                if only_if_enforced and mode != "enforce":
                     return None
+                planned = plan(container, now)
                 _purge_documents(container, planned, result, user_id, ip_address)
             _purge_traces(container, planned, result, user_id, ip_address)
         except Exception as exc:
@@ -323,7 +333,7 @@ def last_run(container: Any) -> dict[str, Any] | None:
 
 def status(container: Any, now: float | None = None) -> dict[str, Any]:
     """The retention block of ``/config/policy`` and the input to the posture check."""
-    planned = plan(container, now)
+    planned = plan(container, now, for_status=True)
     run = last_run(container)
     return {
         "enforcement": planned.enforcement,

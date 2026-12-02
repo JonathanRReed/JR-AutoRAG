@@ -53,6 +53,7 @@ class FailingAuditLog:
 
 
 from app.core import retention as _retention_module  # noqa: E402
+from app.core.rate_limiter import get_rate_limiter  # noqa: E402
 
 
 def _retention():
@@ -91,6 +92,9 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TestC
     app.dependency_overrides[get_container] = lambda: container
     # A test that ran the service lifespan left the module stopped, as shutdown does.
     _retention_module.resume()
+    # The limiter is shared by every test client in the run, and this file
+    # alone sends more than one burst of requests.
+    get_rate_limiter().reset()
     try:
         yield TestClient(app), container
     finally:
@@ -898,3 +902,59 @@ def test_a_list_does_not_return_a_private_document_deleted_while_it_ran(env, mon
 
     assert resp.status_code == 200
     assert private not in {doc["id"] for doc in resp.json()}
+
+
+# --- review round 4 --------------------------------------------------------------
+
+
+def test_reading_the_policy_does_not_open_the_query_cache_or_the_training_logs(env, monkeypatch) -> None:
+    """Status is read on every posture and install report. It must work when those stores do not."""
+    client, _ = env
+
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise OSError("query cache is unreadable")
+
+    monkeypatch.setattr(_retention(), "get_disk_query_cache", broken)
+    monkeypatch.setattr(_retention(), "get_decision_logger", broken)
+
+    resp = client.get("/config/policy")
+
+    assert resp.status_code == 200
+    assert resp.json()["retention"]["enforcement"] == "report"
+
+
+def test_a_scheduled_run_in_report_mode_reads_nothing_but_the_mode(env, monkeypatch) -> None:
+    _, container = env
+
+    def planned(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("report mode must not plan a purge")
+
+    monkeypatch.setattr(_retention(), "plan", planned)
+
+    assert _retention().run_if_enforced(container) is None
+
+
+def test_a_dry_run_says_a_document_purge_clears_the_query_cache(env) -> None:
+    client, container = env
+    _backdate(container.document_store, _ingest(client, "Old memo"), 40)
+
+    assert client.post("/retention/purge").json()["plan"]["clears_query_cache"] is True
+
+
+def test_the_install_report_does_not_copy_the_text_of_a_retention_error(env, monkeypatch) -> None:
+    """The report is handed to a client. An error string can hold a local path."""
+    client, container = env
+    old = _ingest(client, "Old memo")
+    _backdate(container.document_store, old, 40)
+    _policy(container, retention_enforcement="enforce")
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise OSError("cannot remove /Users/someone/data/extractions/x.json")
+
+    monkeypatch.setattr(container.retrieval_engine, "build", fail)
+    with pytest.raises(OSError):
+        _retention().purge(container)
+
+    report = client.get("/install/report").text
+    assert "/Users/someone" not in report
+    assert client.get("/install/report").json()["policy"]["retention"]["last_run_failed"] is True
