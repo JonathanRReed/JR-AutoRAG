@@ -19,6 +19,7 @@ import shutil
 import time
 import uuid
 import weakref
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,23 @@ LEGACY_REQUIRED_FILES = frozenset({".vault_key", "secrets.vault", "document_acls
 
 class LegacyMigrationError(RuntimeError):
     """A file the service needs could not be copied into the data directory."""
+
+# Stores an older release left in ./data that hold questions, answers or
+# document text, written before redaction applied to them. Once JR_DATA_DIR
+# points elsewhere nothing reads them. They are reported at startup and never
+# deleted automatically.
+LEGACY_TEXT_LEFTOVERS = (
+    "query_cache.db",
+    "query_cache.db-wal",
+    "query_cache.db-shm",
+    "rag_training_logs",
+    "extractions",
+    "traces.json",
+    "indexes",
+    "documents.db",
+    "documents.db-wal",
+    "documents.db-shm",
+)
 
 # Audit history is a record, so it follows the data directory too.
 LEGACY_AUDIT_SUBDIR = "audit"
@@ -279,6 +297,37 @@ def migrate_legacy_files() -> None:
     migrate_legacy_audit_logs()
 
 
+def warn_about_legacy_leftovers() -> list[Path]:
+    """Name the old stores ``./data`` still holds after ``JR_DATA_DIR`` moved them.
+
+    Logs a warning and writes a SYSTEM audit entry. Deletes nothing: the
+    operator decides when the new directory works and the old files can go.
+    """
+    target_dir = get_data_dir()
+    legacy_dir = _legacy_dir_to_migrate(target_dir)
+    if legacy_dir is None:
+        return []
+    leftovers = [legacy_dir / name for name in LEGACY_TEXT_LEFTOVERS if (legacy_dir / name).exists()]
+    if not leftovers:
+        return []
+    names = [path.name for path in leftovers]
+    logger.warning(
+        "%s is no longer used: JR_DATA_DIR is %s. It still holds %s, which can contain "
+        "unredacted questions, answers and document text. JR AutoRAG does not delete them. "
+        "Delete them once the new data directory works.",
+        legacy_dir, target_dir, ", ".join(names),
+    )
+    # The audit module imports this one.
+    from .audit import AuditAction, AuditEntry, get_audit_log
+
+    get_audit_log().log(AuditEntry(
+        timestamp=datetime.now(UTC),
+        action=AuditAction.SYSTEM,
+        details={"event": "legacy_data_left_behind", "directory": str(legacy_dir), "files": names},
+    ))
+    return leftovers
+
+
 def bind_to_data_dir(instance: Any, data_dir: Path | None = None) -> Any:
     """Mark a singleton as built for ``data_dir`` (default: the current one)."""
     setattr(instance, _BOUND_ATTR, data_dir or get_data_dir())
@@ -300,6 +349,7 @@ def is_stale(instance: Any) -> bool:
 __all__ = [
     "LEGACY_PRESERVED_FILES",
     "LEGACY_REQUIRED_FILES",
+    "LEGACY_TEXT_LEFTOVERS",
     "LegacyMigrationError",
     "bind_to_data_dir",
     "configured_data_dir",
@@ -312,4 +362,5 @@ __all__ = [
     "migrate_legacy_file",
     "migrate_legacy_files",
     "set_active_data_dir",
+    "warn_about_legacy_leftovers",
 ]
