@@ -98,17 +98,24 @@ def seed_demo_corpus(
 ) -> dict:
     """Seed an evaluator-friendly local demo corpus."""
     seeded: list[dict[str, str]] = []
-    skipped: list[dict[str, str]] = []
+    refreshed: list[dict[str, str]] = []
+    title_in_use: list[dict[str, str]] = []
 
     for index, item in enumerate(get_sample_documents(), start=1):
         title = str(item["title"])
         existing = container.document_store.get_by_title(title)
+        if existing and existing.metadata.get("demo_corpus") != "true":
+            # Someone else's document holds this title. Tagging it would make
+            # DELETE /onboarding/demo remove it, so it is left as it is and
+            # this demo document is not added.
+            title_in_use.append({"id": existing.id, "title": existing.title})
+            continue
         if existing:
             _ensure_document_write_access(existing.id, request)
             existing.metadata.update(_demo_metadata(list(item.get("tags", [])), index))
             container.document_store.upsert(existing)
             _create_acl(existing.id, request)
-            skipped.append({"id": existing.id, "title": existing.title})
+            refreshed.append({"id": existing.id, "title": existing.title})
             continue
 
         result = container.ingest.ingest_text(
@@ -125,11 +132,13 @@ def seed_demo_corpus(
         "source": "demo_seed",
         "seeded": seeded,
         "seeded_trust_level": "verified",
-        "refreshed": skipped,
+        "refreshed": refreshed,
+        "title_in_use": title_in_use,
     })
     return {
         "seeded": seeded,
-        "skipped": skipped,
+        "skipped": [{**doc, "reason": "refreshed"} for doc in refreshed]
+        + [{**doc, "reason": "title_in_use"} for doc in title_in_use],
         "document_count": len(container.document_store.list()),
         "example_queries": get_example_queries(),
         "demo_mode": container.demo_mode,

@@ -519,11 +519,12 @@ def test_onboarding_demo_respects_document_write_acl(
     get_acl_store().clear()
 
     container = app.dependency_overrides[get_container]()
+    # A demo document an earlier seed created, now owned by someone else.
     protected_doc = Document(
         id="protected-demo-title",
         title="JR AutoRAG Evaluation Brief",
         text="Private admin-owned content",
-        metadata={"demo_corpus": "false"},
+        metadata={"demo_corpus": "true"},
     )
     container.document_store.upsert(protected_doc)
     get_acl_store().set(DocumentACL.create_private(protected_doc.id, owner="admin-user"))
@@ -531,7 +532,7 @@ def test_onboarding_demo_respects_document_write_acl(
     response = client.post("/onboarding/demo/seed", headers={"X-API-Key": write_key})
 
     assert response.status_code == 403
-    assert container.document_store.get(protected_doc.id).metadata["demo_corpus"] == "false"
+    assert "retention" not in container.document_store.get(protected_doc.id).metadata
 
     writer_id = hashlib.sha256(write_key.encode()).hexdigest()[:16]
     get_acl_store().set(DocumentACL.create_private(protected_doc.id, owner=writer_id))
@@ -539,7 +540,7 @@ def test_onboarding_demo_respects_document_write_acl(
     allowed = client.post("/onboarding/demo/seed", headers={"X-API-Key": write_key})
 
     assert allowed.status_code == 200
-    assert container.document_store.get(protected_doc.id).metadata["demo_corpus"] == "true"
+    assert container.document_store.get(protected_doc.id).metadata["retention"] == "disposable"
 
 
 def test_onboarding_demo_clear_respects_document_write_acl(
@@ -672,6 +673,43 @@ def test_demo_seed_does_not_verify_a_document_that_already_held_a_demo_title(cli
 
     documents = {doc["id"]: doc for doc in client.get("/documents").json()}
     assert documents[planted_id]["trust_level"] == "unverified"
+
+
+def test_demo_seed_and_clear_leave_a_same_title_document_alone(client: TestClient) -> None:
+    """A user's document under a demo title is not tagged as demo, so clearing the demo keeps it."""
+    from app.core.onboarding import get_sample_documents
+
+    title = str(get_sample_documents()[0]["title"])
+    planted = client.post(
+        "/documents/text",
+        json={"title": title, "text": "My own notes, filed under a demo title.", "sync": True},
+    )
+    assert planted.status_code == 200
+    planted_id = planted.json()["document_id"]
+
+    first = client.post("/onboarding/demo/seed")
+    assert first.status_code == 200
+    documents = {doc["id"]: doc for doc in client.get("/documents").json()}
+    assert documents[planted_id]["metadata"].get("demo_corpus") != "true"
+
+    skipped = {item["id"]: item for item in first.json()["skipped"]}
+    assert skipped[planted_id]["reason"] == "title_in_use"
+    assert planted_id not in {item["id"] for item in first.json()["seeded"]}
+    seeded_ids = {item["id"] for item in first.json()["seeded"]}
+
+    # A second seed refreshes the documents the first one created.
+    second = client.post("/onboarding/demo/seed")
+    assert second.status_code == 200
+    assert second.json()["seeded"] == []
+    reasons = {item["id"]: item["reason"] for item in second.json()["skipped"]}
+    assert reasons == {**{doc_id: "refreshed" for doc_id in seeded_ids}, planted_id: "title_in_use"}
+
+    clear = client.delete("/onboarding/demo")
+    assert clear.status_code == 200
+    assert clear.json()["deleted"] == len(seeded_ids)
+    remaining = {doc["id"] for doc in client.get("/documents").json()}
+    assert planted_id in remaining
+    assert not remaining & seeded_ids
 
 
 def test_streaming_query_accepts_grounded_mode(client: TestClient) -> None:
