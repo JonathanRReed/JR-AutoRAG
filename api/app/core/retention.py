@@ -29,6 +29,7 @@ import logging
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -75,6 +76,10 @@ class RetentionPlan:
     documents: list[OverdueDocument]
     trace_count: int
     oldest_trace: datetime | None
+    # What else the trace period removes.
+    trace_bundle: bool
+    query_cache_rows: int
+    training_log_files: int
     # None when the period is zero: nothing in that store is deleted.
     document_cutoff: float | None
     trace_cutoff: datetime | None
@@ -87,6 +92,9 @@ class RetentionPlan:
             "documents": [asdict(doc) for doc in self.documents],
             "trace_count": self.trace_count,
             "oldest_trace": self.oldest_trace.isoformat() if self.oldest_trace else None,
+            "trace_bundle": self.trace_bundle,
+            "query_cache_rows": self.query_cache_rows,
+            "training_log_files": self.training_log_files,
         }
 
 
@@ -102,6 +110,11 @@ def plan(container: Any, now: float | None = None) -> RetentionPlan:
         for doc_id, title, stored_at in container.document_store.stored_before(doc_cutoff)
     ]
     trace_count, oldest = (0, None) if trace_cutoff is None else container.telemetry.completed_before(trace_cutoff)
+    bundle, rows, files = False, 0, 0
+    if trace_cutoff is not None:
+        bundle = container.orchestrator.forget_trace_bundle_before(trace_cutoff, dry_run=True)
+        rows = get_disk_query_cache().count_created_before(trace_cutoff.timestamp())
+        files = len(get_decision_logger().files_before(trace_cutoff))
     return RetentionPlan(
         enforcement=policy.retention_enforcement,
         document_retention_days=doc_days,
@@ -109,6 +122,9 @@ def plan(container: Any, now: float | None = None) -> RetentionPlan:
         documents=documents,
         trace_count=trace_count,
         oldest_trace=oldest,
+        trace_bundle=bundle,
+        query_cache_rows=rows,
+        training_log_files=files,
         document_cutoff=doc_cutoff,
         trace_cutoff=trace_cutoff,
     )
@@ -127,13 +143,26 @@ def _audit_delete(details: dict[str, Any], user_id: str | None, ip_address: str 
     ))
 
 
+def _attempt_all(steps: list[Callable[[], Any]]) -> None:
+    """Run every step even if one fails, then raise the first failure."""
+    first: Exception | None = None
+    for step in steps:
+        try:
+            step()
+        except Exception as exc:
+            logger.exception("A retention cleanup step failed")
+            first = first or exc
+    if first is not None:
+        raise first
+
+
 def _purge_documents(container: Any, planned: RetentionPlan, result: dict[str, Any],
                      user_id: str | None, ip_address: str | None) -> None:
     """Runs under the index lock, which ``purge`` holds from before the plan was made."""
     if not planned.documents or planned.document_cutoff is None:
         return
     store = container.document_store
-    deleted = 0
+    deleted: list[str] = []
     try:
         for doc in planned.documents:
             details = {
@@ -145,28 +174,28 @@ def _purge_documents(container: Any, planned: RetentionPlan, result: dict[str, A
             # The DELETE checks the age again, so text written since the
             # plan is kept. The audit entry is written inside the same
             # transaction: if it cannot be written the row is not deleted.
-            if not store.delete_if_stored_before(
+            if store.delete_if_stored_before(
                 doc.id,
                 planned.document_cutoff,
                 before_commit=lambda details=details: _audit_delete(details, user_id, ip_address),
             ):
-                continue
-            deleted += 1
-            # The row is gone, so no later run will find this document:
-            # both cleanups are attempted even if the first one fails.
-            try:
-                get_acl_store().delete(doc.id)
-            finally:
-                container.ingest.remove_document_artifacts(doc.id)
+                deleted.append(doc.id)
     finally:
-        result["documents_deleted"] = deleted
+        result["documents_deleted"] = len(deleted)
         if deleted:
-            # What DELETE /documents/{id} does after the row is gone
-            # (_remove_document in routers/documents.py), once per batch.
-            container.retrieval_engine.build()
-            get_cache_manager().queries.invalidate_all()
-            get_disk_query_cache().clear()
-            container.memory.clear_all()
+            # What DELETE /documents/{id} does after the row is gone, once per
+            # batch. The rows are gone and no later run will find them, so
+            # every step is attempted. The ACLs go last: until the rebuild the
+            # index still holds the text, and a missing ACL reads as public
+            # under the default.
+            _attempt_all([
+                get_cache_manager().queries.invalidate_all,
+                get_disk_query_cache().clear,
+                container.memory.clear_all,
+                container.retrieval_engine.build,
+                *[lambda doc_id=doc_id: container.ingest.remove_document_artifacts(doc_id) for doc_id in deleted],
+                *[lambda doc_id=doc_id: get_acl_store().delete(doc_id) for doc_id in deleted],
+            ])
 
 
 def _purge_traces(container: Any, planned: RetentionPlan, result: dict[str, Any],
@@ -174,30 +203,27 @@ def _purge_traces(container: Any, planned: RetentionPlan, result: dict[str, Any]
     cutoff = planned.trace_cutoff
     if cutoff is None:
         return
-    cache, decisions = get_disk_query_cache(), get_decision_logger()
-    count, oldest = container.telemetry.completed_before(cutoff)
-    rows = cache.count_created_before(cutoff.timestamp())
-    files = len(decisions.files_before(cutoff))
-    bundle = container.orchestrator.forget_trace_bundle_before(cutoff, dry_run=True)
-    if not (count or rows or files or bundle):
+    if not (planned.trace_count or planned.query_cache_rows or planned.training_log_files or planned.trace_bundle):
         return
-    details = {
-        "kind": "traces",
-        "count": count,
-        "oldest": oldest.isoformat() if oldest else None,
-        "trace_bundle": bundle,
-        "query_cache_rows": rows,
-        "training_log_files": files,
-        "trace_retention_days": planned.trace_retention_days,
-    }
     # Written before anything is removed: if it cannot be written, nothing
     # is. It records what was about to be removed, and says so.
-    _audit_delete({**details, "stage": "before_delete"}, user_id, ip_address)
+    _audit_delete({
+        "kind": "traces",
+        "stage": "before_delete",
+        "count": planned.trace_count,
+        "oldest": planned.oldest_trace.isoformat() if planned.oldest_trace else None,
+        "trace_bundle": planned.trace_bundle,
+        "query_cache_rows": planned.query_cache_rows,
+        "training_log_files": planned.training_log_files,
+        "trace_retention_days": planned.trace_retention_days,
+    }, user_id, ip_address)
     try:
         result["traces_deleted"], _ = container.telemetry.remove_completed_before(cutoff)
         container.orchestrator.forget_trace_bundle_before(cutoff)
-        result["query_cache_rows_deleted"] = cache.delete_created_before(cutoff.timestamp())
-        result["training_log_files_deleted"] = decisions.delete_files_before(cutoff)
+        result["query_cache_rows_deleted"] = get_disk_query_cache().delete_created_before(cutoff.timestamp())
+        for path in get_decision_logger().files_before(cutoff):
+            path.unlink(missing_ok=True)
+            result["training_log_files_deleted"] += 1
     except Exception as exc:
         # A second entry, so the first is not read as a completed deletion.
         try:
@@ -237,6 +263,9 @@ def purge(container: Any, now: float | None = None, *, only_if_enforced: bool = 
             # cannot index a document after it is deleted here: the build
             # checks the document still exists under the same lock.
             with _INDEX_LOCK:
+                # Again after the wait for the index lock: shutdown may have begun.
+                if _stopping.is_set():
+                    return None
                 planned = plan(container, now)
                 if only_if_enforced and planned.enforcement != "enforce":
                     return None

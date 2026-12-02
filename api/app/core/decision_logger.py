@@ -333,13 +333,6 @@ class RAGDecisionLogger:
                 old.append(path)
         return old
 
-    def delete_files_before(self, cutoff: datetime) -> int:
-        """Delete log files flushed before ``cutoff``, for retention."""
-        old = self.files_before(cutoff)
-        for path in old:
-            path.unlink(missing_ok=True)
-        return len(old)
-
     def get_stats(self) -> dict[str, int]:
         """Get logging statistics."""
         return {

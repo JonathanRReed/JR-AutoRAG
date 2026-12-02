@@ -125,7 +125,11 @@ def list_documents(
     allowed_docs = [
         doc for doc in docs if enforcer.check_access(doc.id, user_id, "read")[0]
     ]
-    return [_document_out(doc, trust.get(doc.id)) for doc in allowed_docs]
+    # A document deleted since `docs` was read has lost its ACL too, and a
+    # missing ACL reads as public under the default. Only return what is
+    # still stored.
+    still_stored = {doc.id for doc in container.document_store.list()}
+    return [_document_out(doc, trust.get(doc.id)) for doc in allowed_docs if doc.id in still_stored]
 
 
 @router.get("/{document_id}/preview", response_model=DocumentPreviewResponse)
@@ -138,6 +142,10 @@ def get_document_preview(
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
     _ensure_document_read_access(document_id, request)
+    # Deleted since it was read: its ACL went with it, so the check above
+    # may have passed on "no ACL".
+    if container.document_store.get(document_id) is None:
+        raise HTTPException(status_code=404, detail="Document not found")
     payload = build_preview_from_document_metadata(doc.metadata, doc.text)
     return DocumentPreviewResponse(
         document_id=doc.id,

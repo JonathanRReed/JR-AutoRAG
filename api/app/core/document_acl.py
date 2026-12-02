@@ -186,7 +186,7 @@ class ACLStore:
                 logger.warning(f"Failed to load ACLs: {e}")
                 self._acls = {}
 
-    def _save(self) -> None:
+    def _save(self, acls: dict[str, DocumentACL]) -> None:
         """Save ACLs to disk.
 
         Written to a temporary file and renamed over the old one. A reader, or
@@ -199,7 +199,7 @@ class ACLStore:
         try:
             with os.fdopen(fd, "w") as f:
                 json.dump(
-                    {doc_id: acl.to_dict() for doc_id, acl in self._acls.items()},
+                    {doc_id: acl.to_dict() for doc_id, acl in acls.items()},
                     f,
                     indent=2,
                 )
@@ -232,13 +232,8 @@ class ACLStore:
 
     def _replace(self, acls: dict[str, DocumentACL]) -> None:
         """Save ``acls`` and only then use them: memory never holds an ACL the file does not."""
-        before = self._acls
+        self._save(acls)
         self._acls = acls
-        try:
-            self._save()
-        except BaseException:
-            self._acls = before
-            raise
 
     def list_by_owner(self, owner: str) -> list[DocumentACL]:
         """List all ACLs owned by a user."""

@@ -808,3 +808,93 @@ def test_the_purge_route_says_so_when_the_service_is_shutting_down(env) -> None:
 
     assert resp.status_code == 503
     assert container.document_store.get(old) is not None
+
+
+# --- review round 3 --------------------------------------------------------------
+
+
+def test_a_dry_run_names_everything_a_purge_would_remove(env) -> None:
+    client, container = env
+    old = (datetime.now(UTC) - timedelta(days=20)).isoformat()
+    container.orchestrator._last_trace_bundle = TraceBundle(
+        query="q", answer="a", corpus_version="v", config_hash="h", retrieval_mode_flags=0, created_at=old,
+    )
+    _policy(container, trace_retention_days=14)
+
+    plan = client.post("/retention/purge").json()["plan"]
+
+    assert plan["trace_count"] == 0
+    assert plan["trace_bundle"] is True
+    assert plan["query_cache_rows"] == 0
+    assert plan["training_log_files"] == 0
+
+
+def test_a_purged_documents_acl_outlives_the_index_rebuild(env, monkeypatch) -> None:
+    """Until the rebuild, the index still holds the text. Its ACL must still say private."""
+    from app.core.document_acl import DocumentACL
+
+    client, container = env
+    old = _ingest(client, "Old memo")
+    document_acl.get_acl_store().set(DocumentACL.create_private(old, owner="ann"))
+    _backdate(container.document_store, old, 40)
+    _policy(container, retention_enforcement="enforce")
+    acl_at_rebuild: list[bool] = []
+    real_build = container.retrieval_engine.build
+
+    def build(*args: Any, **kwargs: Any) -> None:
+        acl_at_rebuild.append(document_acl.get_acl_store().get(old) is not None)
+        real_build(*args, **kwargs)
+
+    monkeypatch.setattr(container.retrieval_engine, "build", build)
+    _retention().run_if_enforced(container)
+
+    assert acl_at_rebuild == [True]
+    assert document_acl.get_acl_store().get(old) is None
+
+
+def test_a_failed_rebuild_still_clears_cached_answers(env, monkeypatch) -> None:
+    client, container = env
+    old = _ingest(client, "Old memo")
+    _backdate(container.document_store, old, 40)
+    _policy(container, retention_enforcement="enforce")
+    cleared: list[str] = []
+    monkeypatch.setattr(container.memory, "clear_all", lambda: cleared.append("memory"))
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("index build failed")
+
+    monkeypatch.setattr(container.retrieval_engine, "build", fail)
+    with pytest.raises(RuntimeError):
+        _retention().purge(container)
+
+    assert cleared == ["memory"]
+
+
+def test_a_list_does_not_return_a_private_document_deleted_while_it_ran(env, monkeypatch) -> None:
+    """Row and ACL go together. A reader that already holds the row must not read "no ACL" as public."""
+    from app.core.document_acl import DocumentACL
+
+    client, container = env
+    private = _ingest(client, "Private memo")
+    document_acl.get_acl_store().set(DocumentACL.create_private(private, owner="ann"))
+    auth = APIKeyAuth(enabled=True)
+    read_key, _ = auth.generate_key("reader", scopes=["read"])
+    monkeypatch.setattr(auth_module, "_auth_instance", auth)
+    store = container.document_store
+    real_list = store.list
+    calls: list[int] = []
+
+    def list_then_delete() -> list[Document]:
+        docs = real_list()
+        if not calls:
+            # The delete lands after the request read the rows and before it checks access.
+            store.delete(private)
+            document_acl.get_acl_store().delete(private)
+        calls.append(1)
+        return docs
+
+    monkeypatch.setattr(store, "list", list_then_delete)
+    resp = client.get("/documents", headers={"X-API-Key": read_key})
+
+    assert resp.status_code == 200
+    assert private not in {doc["id"] for doc in resp.json()}

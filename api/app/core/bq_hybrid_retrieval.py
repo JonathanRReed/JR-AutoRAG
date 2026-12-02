@@ -146,10 +146,6 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             self._bq_ready = False
             return
         if not self._chunks or self._embeddings is None:
-            # Nothing to index: drop what the store still holds from the
-            # corpus as it was, such as the chunks of a deleted last document.
-            if self._bq_store is not None:
-                self._bq_store.clear()
             self._bq_ready = False
             return
 
@@ -323,6 +319,11 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
     def _reset_index_data(self) -> None:
         super()._reset_index_data()
         self._bq_ready = False
+        # The binary store holds chunk text too. It is refilled only when the
+        # mode is on and there is something to index, so a rebuild after the
+        # last document is deleted, or with the mode off, must empty it here.
+        if self._bq_store is not None:
+            self._bq_store.clear()
 
     async def query(
         self,
