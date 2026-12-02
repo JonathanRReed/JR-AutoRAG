@@ -108,6 +108,8 @@ type Server = {
   redactEnv?: boolean;
   // An API whose GET /config/policy does not report pii_redaction.
   policyWithoutRedactionState?: boolean;
+  // Reports redaction active with the saved setting off and no override, as a read that predates a save would.
+  redactActiveAnyway?: boolean;
 };
 type LiveStreamHandle = {
   push: (events: Array<Record<string, unknown>>) => void;
@@ -141,7 +143,7 @@ const redactionFor = (server: Server) => {
     : envEnabled
       ? "enabled by AUTORAG_PII_REDACT"
       : "not required by data_policy and AUTORAG_PII_REDACT is not set";
-  return { required, env_enabled: envEnabled, active: required || envEnabled, reason };
+  return { required, env_enabled: envEnabled, active: required || envEnabled || Boolean(server.redactActiveAnyway), reason };
 };
 
 const postureFor = (server: Server) =>
@@ -2491,7 +2493,79 @@ describe("PII redaction control", () => {
     const puts = serverA.configPuts ?? [];
     expect(puts.length).toBe(1);
     expect((puts[0]!.data_policy as Record<string, unknown>).pii_redaction_required).toBe(true);
-    // The control shows the saved setting again.
+    // The edit is still pending: an unrelated save neither sends it nor throws it away.
+    expect(redactionBox()!.checked).toBe(false);
+    expect(redactionRow()?.textContent).toContain("Off once saved");
+
+    await act(async () => { saveButton().click(); });
+    await settle();
+    const after = serverA.configPuts ?? [];
+    expect(after.length).toBe(2);
+    expect((after[1]!.data_policy as Record<string, unknown>).pii_redaction_required).toBe(false);
+  });
+
+  test("Reset drops an unsaved redaction change", async () => {
+    await open();
+    await act(async () => { redactionBox()!.click(); });
+    await settle();
+    expect(redactionBox()!.checked).toBe(false);
+
+    const reset = [...container.querySelectorAll("button")].find(
+      node => node.textContent?.trim() === "Reset",
+    ) as HTMLButtonElement;
+    await act(async () => { reset.click(); });
+    await settle();
     expect(redactionBox()!.checked).toBe(true);
+
+    await act(async () => { saveButton().click(); });
+    await settle();
+    const puts = serverA.configPuts ?? [];
+    expect(puts.length).toBe(1);
+    expect((puts[0]!.data_policy as Record<string, unknown>).pii_redaction_required).toBe(true);
+  });
+
+  test("an edit made before the server reported redaction forced on is not saved", async () => {
+    serverA.redactEnv = true;
+    const policy = deferred();
+    serverA.gates["/config/policy"] = policy.promise;
+    await open();
+    // The running state has not arrived, so the box is still editable.
+    await act(async () => { redactionBox()!.click(); });
+    await settle();
+    expect(redactionBox()!.checked).toBe(false);
+
+    await release(policy);
+    await settle();
+    expect(redactionBox()!.checked).toBe(true);
+    expect(redactionBox()!.disabled).toBe(true);
+
+    await act(async () => { saveButton().click(); });
+    await settle();
+    const puts = serverA.configPuts ?? [];
+    expect(puts.length).toBe(1);
+    expect((puts[0]!.data_policy as Record<string, unknown>).pii_redaction_required).toBe(true);
+  });
+
+  test("saving the redaction setting reads the security posture again", async () => {
+    await open();
+    await act(async () => { redactionBox()!.click(); });
+    await settle();
+    const before = log.filter(entry => entry.path === "/security/posture").length;
+
+    await act(async () => { saveButton().click(); });
+    await settle();
+
+    expect(log.filter(entry => entry.path === "/security/posture").length).toBeGreaterThan(before);
+  });
+
+  test("a saved Off that the server still reports as on is not called off", async () => {
+    // No pending edit here, so nothing is "once saved".
+    serverA.dataPolicy = { ...DEFAULT_DATA_POLICY, pii_redaction_required: false };
+    serverA.redactActiveAnyway = true;
+    await open();
+    expect(redactionBox()!.checked).toBe(false);
+    expect(container.querySelector("#piiRedactionState")?.textContent).toBe(
+      "The console could not read whether the server is redacting.",
+    );
   });
 });

@@ -47,17 +47,22 @@ function InlineHint({ label, detail }: { label: string; detail: string }) {
 }
 
 // What the checkbox shows is what will run: AUTORAG_PII_REDACT on the server
-// keeps redaction on whatever the saved setting says.
+// keeps redaction on whatever the saved setting says. `draft` is an unsaved
+// edit, or null. The line under it never states more than the console knows.
 function PiiRedactionSetting({
-  required,
+  saved,
+  draft,
   running,
   onChange,
 }: {
-  required: boolean;
+  saved: boolean;
+  draft: boolean | null;
   running: PIIRedactionState | null;
   onChange: (value: boolean) => void;
 }) {
   const forced = running?.env_enabled === true;
+  const required = draft ?? saved;
+  const unknown = "The console could not read whether the server is redacting.";
   let state: React.ReactNode = null;
   if (forced) {
     state = (
@@ -67,13 +72,14 @@ function PiiRedactionSetting({
     );
   } else if (!required && !running) {
     // Unknown is not off: the server may still be redacting.
-    state = "The console could not read whether the server is redacting.";
-  } else if (!required && running?.active) {
-    state = "Off once saved. Answers, sources and logs will then show personal data as written.";
-  } else if (!required) {
-    state = "Off. Answers, sources and logs show personal data as written.";
-  } else if (running && !running.active) {
-    state = "On once saved.";
+    state = unknown;
+  } else if (draft !== null && draft !== saved) {
+    state = draft
+      ? "On once saved."
+      : "Off once saved. Answers, sources and logs will then show personal data as written.";
+  } else if (!saved) {
+    // Saved off. Say "off" only when the server agrees.
+    state = running && !running.active ? "Off. Answers, sources and logs show personal data as written." : unknown;
   }
 
   return (
@@ -321,7 +327,8 @@ export function ProviderConfig({
 
             {config?.data_policy && (
               <PiiRedactionSetting
-                required={piiRequiredDraft ?? config.data_policy.pii_redaction_required}
+                saved={config.data_policy.pii_redaction_required}
+                draft={piiRequiredDraft}
                 running={piiRedaction}
                 onChange={updatePiiRedactionRequired}
               />

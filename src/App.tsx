@@ -1152,9 +1152,16 @@ export function App() {
       });
       if (!isCurrentScope(scope)) return;
       setConfig(updated);
-      // The control shows the saved setting again, whichever save this was.
-      setPiiRequiredDraft(null);
+      // What was read before the save no longer says what is running. Unknown
+      // until it is read again, and the posture depends on it too.
+      setPiiRedaction(null);
       void refreshPiiRedaction(scope);
+      void fetchJson<SecurityPostureResponse>(scope, "/security/posture").then(
+        posture => {
+          if (isCurrentScope(scope)) setSecurityPosture(posture);
+        },
+        () => {},
+      );
       setStatus(message);
       toast({ title: "Configuration saved", description: nextConfig.provider?.name || "Provider updated", variant: "success" });
     } catch (error) {
@@ -1183,11 +1190,16 @@ export function App() {
     if (!config) {
       return;
     }
+    // Not while the server forces redaction on: the box is locked then, and
+    // an edit made before that was known must not be saved from behind it.
+    const draft = piiRedaction?.env_enabled ? null : piiRequiredDraft;
     await persistConfig(
-      piiRequiredDraft !== null && config.data_policy
-        ? { ...config, data_policy: { ...config.data_policy, pii_redaction_required: piiRequiredDraft } }
+      draft !== null && config.data_policy
+        ? { ...config, data_policy: { ...config.data_policy, pii_redaction_required: draft } }
         : config,
     );
+    // Saved. Clear the edit that was sent, and keep a newer one made meanwhile.
+    setPiiRequiredDraft(current => (current === draft ? null : current));
   };
 
   const handleDiscoverModels = async () => {
@@ -1823,6 +1835,12 @@ export function App() {
     setPiiRequiredDraft(value);
   };
 
+  // Once the server says redaction is forced on, the box is locked. Drop an
+  // edit made before that was known.
+  useEffect(() => {
+    if (piiRedaction?.env_enabled) setPiiRequiredDraft(null);
+  }, [piiRedaction?.env_enabled]);
+
   const updateIngestOcrPolicy = (value: OCRPolicy) => {
     setConfig(cfg =>
       cfg
@@ -2295,7 +2313,10 @@ export function App() {
                       handleAddProfile={handleAddProfile}
                       newProfileName={newProfileName}
                       setNewProfileName={setNewProfileName}
-                      refreshAll={() => void refreshAll(currentScope())}
+                      refreshAll={() => {
+                        setPiiRequiredDraft(null);
+                        void refreshAll(currentScope());
+                      }}
                     />
                   </Suspense>
 
