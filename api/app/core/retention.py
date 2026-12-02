@@ -1,0 +1,253 @@
+"""Delete documents and traces older than the data policy's retention periods (#173).
+
+``plan`` says what is past the periods. ``purge`` deletes it, whatever the
+enforcement mode: the scheduled run calls it only when
+``data_policy.retention_enforcement`` is ``enforce``, and ``POST
+/retention/purge`` calls it when an operator asks. A period of zero days
+means no automatic deletion for that store.
+
+What is covered:
+- documents, by the time their text was stored (``text_stored_at``, server
+  owned), with their ACL, trust and scan rows, LangExtract artifact and index
+  entries; the query caches and conversation memory are cleared once per
+  batch, as ``DELETE /documents/{id}`` does;
+- traces, by completion time, with the last trace bundle held in memory,
+  disk query cache rows and training-log files of the same age.
+
+Not covered by age: conversation memory (it lives in memory and is cleared
+whenever a document is deleted), the audit log, evaluation reports, config
+snapshots and backups.
+
+Traces are kept in memory by each process and written whole, so with more
+than one worker process a purge in one is undone by the next write in another.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+import weakref
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from . import audit as _audit
+from .audit import AuditAction, AuditEntry
+from .cache import get_cache_manager
+from .decision_logger import get_decision_logger
+from .document_acl import get_acl_store
+from .ingest import _INDEX_LOCK
+from .persistence import get_disk_query_cache
+
+logger = logging.getLogger(__name__)
+
+DAY_SECONDS = 86400.0
+SCHEDULE_SECONDS = 3600
+
+COVERED = [
+    "documents: text, ACL, trust and scan rows, LangExtract artifact, index entries",
+    "query caches and conversation memory: cleared when any document is deleted",
+    "traces, the last trace bundle, disk query cache rows and training logs older than the trace period",
+]
+NOT_COVERED = ["conversation memory by age", "audit log", "evaluation reports", "config snapshots", "backups"]
+
+_purge_lock = threading.Lock()
+_state_lock = threading.Lock()
+_last_runs: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
+
+
+@dataclass(frozen=True)
+class OverdueDocument:
+    id: str
+    title: str
+    age_days: float
+
+
+@dataclass(frozen=True)
+class RetentionPlan:
+    enforcement: str
+    document_retention_days: int
+    trace_retention_days: int
+    documents: list[OverdueDocument]
+    trace_count: int
+    oldest_trace: datetime | None
+    # None when the period is zero: nothing in that store is deleted.
+    document_cutoff: float | None
+    trace_cutoff: datetime | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enforcement": self.enforcement,
+            "document_retention_days": self.document_retention_days,
+            "trace_retention_days": self.trace_retention_days,
+            "documents": [asdict(doc) for doc in self.documents],
+            "trace_count": self.trace_count,
+            "oldest_trace": self.oldest_trace.isoformat() if self.oldest_trace else None,
+        }
+
+
+def plan(container: Any, now: float | None = None) -> RetentionPlan:
+    """What is past the retention periods in the config as stored now."""
+    now = time.time() if now is None else now
+    policy = container.config_store.read().data_policy
+    doc_days, trace_days = policy.document_retention_days, policy.trace_retention_days
+    doc_cutoff = now - doc_days * DAY_SECONDS if doc_days > 0 else None
+    trace_cutoff = datetime.fromtimestamp(now - trace_days * DAY_SECONDS, UTC) if trace_days > 0 else None
+    documents = [] if doc_cutoff is None else [
+        OverdueDocument(id=doc_id, title=title, age_days=round((now - stored_at) / DAY_SECONDS, 2))
+        for doc_id, title, stored_at in container.document_store.stored_before(doc_cutoff)
+    ]
+    trace_count, oldest = (0, None) if trace_cutoff is None else container.telemetry.completed_before(trace_cutoff)
+    return RetentionPlan(
+        enforcement=policy.retention_enforcement,
+        document_retention_days=doc_days,
+        trace_retention_days=trace_days,
+        documents=documents,
+        trace_count=trace_count,
+        oldest_trace=oldest,
+        document_cutoff=doc_cutoff,
+        trace_cutoff=trace_cutoff,
+    )
+
+
+def _audit_delete(details: dict[str, Any], user_id: str | None, ip_address: str | None) -> None:
+    """Raises if the entry cannot be written, which stops the purge."""
+    _audit.get_audit_log().log(AuditEntry(
+        timestamp=datetime.now(UTC),
+        action=AuditAction.DELETE,
+        details={"source": "retention", **details},
+        user_id=user_id,
+        ip_address=ip_address,
+    ))
+
+
+def _purge_documents(container: Any, planned: RetentionPlan, result: dict[str, Any],
+                     user_id: str | None, ip_address: str | None) -> None:
+    if not planned.documents or planned.document_cutoff is None:
+        return
+    store = container.document_store
+    deleted = 0
+    # Held so an ingest build queued earlier cannot index a document after it
+    # is deleted here: the build checks the document still exists under it.
+    with _INDEX_LOCK:
+        try:
+            for doc in planned.documents:
+                # Checked again by the DELETE: text written since the plan is kept.
+                if not store.delete_if_stored_before(doc.id, planned.document_cutoff):
+                    continue
+                deleted += 1
+                get_acl_store().delete(doc.id)
+                container.ingest.remove_document_artifacts(doc.id)
+                _audit_delete({
+                    "document_id": doc.id,
+                    "title": doc.title,
+                    "age_days": doc.age_days,
+                    "document_retention_days": planned.document_retention_days,
+                }, user_id, ip_address)
+        finally:
+            result["documents_deleted"] = deleted
+            if deleted:
+                # What DELETE /documents/{id} does after the row is gone
+                # (_remove_document in routers/documents.py), once per batch.
+                container.retrieval_engine.build()
+                get_cache_manager().queries.invalidate_all()
+                get_disk_query_cache().clear()
+                container.memory.clear_all()
+
+
+def _purge_traces(container: Any, planned: RetentionPlan, result: dict[str, Any],
+                  user_id: str | None, ip_address: str | None) -> None:
+    cutoff = planned.trace_cutoff
+    if cutoff is None:
+        return
+    count, oldest = container.telemetry.remove_completed_before(cutoff)
+    container.orchestrator.forget_trace_bundle_before(cutoff)
+    rows = get_disk_query_cache().delete_created_before(cutoff.timestamp())
+    files = get_decision_logger().delete_files_before(cutoff)
+    result.update(traces_deleted=count, query_cache_rows_deleted=rows, training_log_files_deleted=files)
+    if count or rows or files:
+        _audit_delete({
+            "kind": "traces",
+            "count": count,
+            "oldest": oldest.isoformat() if oldest else None,
+            "query_cache_rows": rows,
+            "training_log_files": files,
+            "trace_retention_days": planned.trace_retention_days,
+        }, user_id, ip_address)
+
+
+def purge(container: Any, now: float | None = None, *, planned: RetentionPlan | None = None,
+          user_id: str | None = None, ip_address: str | None = None) -> dict[str, Any]:
+    """Delete what is past the retention periods. Raises, after recording the error, if a step fails."""
+    with _purge_lock:
+        planned = planned or plan(container, now)
+        result: dict[str, Any] = {
+            "documents_deleted": 0,
+            "traces_deleted": 0,
+            "query_cache_rows_deleted": 0,
+            "training_log_files_deleted": 0,
+        }
+        try:
+            _purge_documents(container, planned, result, user_id, ip_address)
+            _purge_traces(container, planned, result, user_id, ip_address)
+        except Exception as exc:
+            _record_run(container, result, f"{type(exc).__name__}: {exc}")
+            raise
+        _record_run(container, result, None)
+        return result
+
+
+def run_if_enforced(container: Any, now: float | None = None) -> dict[str, Any] | None:
+    """The scheduled run: purge only when the stored config says ``enforce``."""
+    if container.config_store.read().data_policy.retention_enforcement != "enforce":
+        return None
+    return purge(container, now)
+
+
+async def run_periodically(container: Any, interval_seconds: float = SCHEDULE_SECONDS) -> None:
+    """Run at start and then every interval, off the event loop, reading the config each time."""
+    while True:
+        try:
+            await asyncio.to_thread(run_if_enforced, container)
+        except Exception:
+            logger.exception("Retention run failed")
+        await asyncio.sleep(interval_seconds)
+
+
+def _record_run(container: Any, result: dict[str, Any], error: str | None) -> None:
+    with _state_lock:
+        _last_runs[container] = {**result, "completed_at": datetime.now(UTC).isoformat(), "error": error}
+
+
+def last_run(container: Any) -> dict[str, Any] | None:
+    with _state_lock:
+        run = _last_runs.get(container)
+        return dict(run) if run else None
+
+
+def status(container: Any, now: float | None = None) -> dict[str, Any]:
+    """The retention block of ``/config/policy`` and the input to the posture check."""
+    planned = plan(container, now)
+    run = last_run(container)
+    return {
+        "enforcement": planned.enforcement,
+        "document_retention_days": planned.document_retention_days,
+        "trace_retention_days": planned.trace_retention_days,
+        "schedule": "At startup and hourly, when enforcement is 'enforce'. Zero days means no automatic deletion.",
+        "overdue": {
+            "documents": len(planned.documents),
+            "traces": planned.trace_count,
+            "oldest_document_age_days": max((doc.age_days for doc in planned.documents), default=None),
+            "oldest_trace": planned.oldest_trace.isoformat() if planned.oldest_trace else None,
+        },
+        "last_run": run,
+        "last_error": run["error"] if run else None,
+        "covers": COVERED,
+        "not_covered": NOT_COVERED,
+    }
+
+
+__all__ = ["OverdueDocument", "RetentionPlan", "last_run", "plan", "purge", "run_if_enforced",
+           "run_periodically", "status"]

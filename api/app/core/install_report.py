@@ -14,6 +14,7 @@ from ..schemas.install import (
 )
 from ..schemas.security import SecurityPostureResponse
 from ..services import ServiceContainer
+from . import retention
 
 CLIENT_READINESS_SET = "client_readiness"
 CLIENT_READINESS_REQUIRED_TAGS = {
@@ -66,6 +67,12 @@ def _summarize_policy(policy: dict[str, Any]) -> dict[str, Any]:
             if key in data_policy
         },
         "pii_redaction": _safe_mapping(policy.get("pii_redaction")),
+        "retention": {
+            key: value
+            for key, value in _safe_mapping(policy.get("retention")).items()
+            if key in {"enforcement", "document_retention_days", "trace_retention_days", "overdue", "last_error"}
+        },
+        "recorded_only": _safe_mapping(policy.get("recorded_only")),
         "backend_count": len(backends),
         "fallback_count": len(fallbacks),
     }
@@ -234,7 +241,7 @@ def _build_actions(
             id="fix-security",
             title="Fix failed security checks",
             priority="high",
-            detail="Resolve failed auth, CORS, exposure, docs, headers, or rate-limit checks before client-network install.",
+            detail="Resolve failed auth, CORS, exposure, docs, headers, rate-limit or retention checks before client-network install.",
             endpoint="/security/posture",
         ))
     if readiness.level == "not_ready":
@@ -299,7 +306,10 @@ def build_install_report(
     """Build a single redacted report for client install evidence."""
     corpus = _collect_corpus(container)
     policy = _summarize_policy(
-        container.local_first.describe(pii_redaction=container.orchestrator.pii_redaction_state())
+        container.local_first.describe(
+            pii_redaction=container.orchestrator.pii_redaction_state(),
+            retention=retention.status(container),
+        )
     )
     evidence = _build_evidence(corpus, evaluations, artifacts)
     actions = _build_actions(readiness, security, corpus, evaluations)

@@ -8,6 +8,10 @@ from ..schemas.config import AppConfig, BackendConfig, BackendMode, DeploymentPr
 from .pii_detector import PIIRedactionState, pii_redaction_state
 
 
+# Data policy fields the software stores and reports but does not act on.
+RECORDED_ONLY_FIELDS = ("operator_review_required", "client_handoff_required", "report_export_mode")
+
+
 class LocalFirstPolicyError(ValueError):
     """Raised when a configuration or runtime selection violates local-first policy."""
 
@@ -73,12 +77,18 @@ class LocalFirstRegistry:
     def pii_redaction_state(self) -> PIIRedactionState:
         return pii_redaction_state(self._config.data_policy.pii_redaction_required)
 
-    def describe(self, pii_redaction: PIIRedactionState | None = None) -> dict[str, object]:
+    def describe(
+        self,
+        pii_redaction: PIIRedactionState | None = None,
+        retention: dict[str, object] | None = None,
+    ) -> dict[str, object]:
         """Describe the policy.
 
         Pass ``pii_redaction`` from the orchestrator so the report says what
         is running: this registry is refreshed before a config is applied, so
         after a failed update it can hold a config that never took effect.
+        Pass ``retention`` from ``retention.status()`` to report what is past
+        the retention periods.
         """
         data_policy = self._config.data_policy.model_dump(mode="json")
         pii_redaction = pii_redaction or self.pii_redaction_state()
@@ -96,6 +106,14 @@ class LocalFirstRegistry:
             "data_policy": data_policy,
             "guardrails": guardrails,
             "pii_redaction": pii_redaction.to_dict(),
+            "retention": retention,
+            "recorded_only": {
+                "fields": {key: data_policy[key] for key in RECORDED_ONLY_FIELDS},
+                "note": (
+                    "Recorded only. The operator carries these out; the software does not "
+                    "require a review or a handoff, and does not gate exports on them."
+                ),
+            },
             "backends": {
                 key: backend.model_dump()
                 for key, backend in self._backends.items()

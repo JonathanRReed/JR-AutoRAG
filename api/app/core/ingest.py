@@ -186,6 +186,10 @@ class IngestPipeline:
         def do_build() -> None:
             try:
                 with _INDEX_LOCK:
+                    # A retention purge deletes under this lock. A build queued
+                    # before it must not put the deleted document back.
+                    if self._store.get(doc.id) is None:
+                        return
                     if hasattr(self._retrieval, "index_documents"):
                         self._retrieval.index_documents([doc])
                     else:
