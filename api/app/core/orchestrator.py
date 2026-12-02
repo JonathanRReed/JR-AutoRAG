@@ -1578,8 +1578,6 @@ class Orchestrator:
             except Exception:
                 logger.info("pipeline_step trace_id=%s name=%s", trace_id, step.name)
 
-        cache_manager = get_cache_manager()
-
         # P0.1: Resolve query mode from parameter or config before cache lookup so
         # grounded and open-domain answers cannot share a full-answer cache entry.
         effective_query_mode = query_mode
@@ -1750,7 +1748,7 @@ class Orchestrator:
             record_step(self._make_step("gating", gating_start, gating_start_time, gating_details))
             # Generate direct answer without retrieval
             return await self._generate_direct_answer(
-                query, pipeline_start, pipeline_steps, cache_hash,
+                query, pipeline_start, pipeline_steps,
                 on_step, on_token, on_stage, record_step,
                 conversation_id=conversation_id,
                 memory_context=memory_context,
@@ -3427,15 +3425,7 @@ Some retrieved sources disagree.
             result["metrics"]["cache_write_skipped"] = "screening_changed"
             return result
 
-        # G3: Use versioned cache keys (in-memory)
         cacheable = {**result, "steps": [s for s in result["steps"] if s["name"] != "cache"]}
-        cache_manager.queries.set(
-            query,
-            cacheable,
-            config_hash=cache_hash,
-            corpus_version=corpus_version,
-            retrieval_mode=retrieval_mode_flags,
-        )
 
         # P0.3: Store to disk cache for persistence across sessions
         disk_cache = get_disk_query_cache()
@@ -3456,7 +3446,6 @@ Some retrieved sources disagree.
         query: str,
         pipeline_start: datetime,
         pipeline_steps: list[PipelineStep],
-        cache_hash: str,
         on_step: Callable[[PipelineStep], None] | None,
         on_token: Callable[[str], None] | None,
         on_stage: Callable[[str], None] | None,
@@ -3606,11 +3595,7 @@ Be helpful, accurate, and concise."""
             "steps": steps_out,
         }
 
-        result = redactor.result(result)
-        cache_manager = get_cache_manager()
-        cacheable = {**result, "steps": [s for s in result["steps"] if s["name"] != "cache"]}
-        cache_manager.queries.set(query, cacheable, cache_hash)
-        return result
+        return redactor.result(result)
 
     def _build_clarification_response(
         self,
