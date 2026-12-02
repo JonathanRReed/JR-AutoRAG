@@ -130,3 +130,32 @@ def test_a_failed_acl_write_leaves_the_stored_acls_readable(tmp_path: Path, monk
     monkeypatch.undo()
 
     assert ACLStore(path).get("doc-1") is not None
+
+
+@pytest.mark.parametrize("route", ["one", "all", "demo"])
+def test_a_failed_artifact_removal_does_not_leave_the_text_indexed(env, monkeypatch, route) -> None:
+    """The index is rebuilt before the artifact is removed, so a failure there cannot skip it.
+
+    Until the rebuild the index still holds the deleted text, and its ACL is gone.
+    """
+    client, container = env
+    if route == "demo":
+        assert client.post("/onboarding/demo/seed").status_code == 200
+    else:
+        _ingest_with_artifact(client, container, "Shelf memo")
+    doc_id = container.document_store.list()[0].id
+    rebuilt: list[int] = []
+    real_build = container.retrieval_engine.build
+    monkeypatch.setattr(container.retrieval_engine, "build", lambda *a, **k: (rebuilt.append(1), real_build(*a, **k))[1])
+
+    def fail(doc_id: str | None = None) -> None:
+        assert rebuilt, "the artifact was removed before the index was rebuilt"
+        raise OSError("artifact file is read-only")
+
+    monkeypatch.setattr(container.ingest, "remove_document_artifacts", fail)
+    path = {"one": f"/documents/{doc_id}", "all": "/documents", "demo": "/onboarding/demo"}[route]
+    with pytest.raises(OSError):
+        client.delete(path)
+
+    assert rebuilt == [1]
+    assert container.document_store.list() == []
