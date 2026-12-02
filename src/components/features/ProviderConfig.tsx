@@ -5,12 +5,22 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Settings2, Info } from "lucide-react";
-import type { AppConfig, DeploymentProfile, ProviderConfig as ProviderConfigType, SubsystemBackendConfig } from "@/types";
+import type {
+  AppConfig,
+  DeploymentProfile,
+  PIIRedactionState,
+  ProviderConfig as ProviderConfigType,
+  SubsystemBackendConfig,
+} from "@/types";
 
 interface ProviderConfigProps {
   config: AppConfig | null;
   setConfig: React.Dispatch<React.SetStateAction<AppConfig | null>>;
   updateDeploymentProfile: (value: DeploymentProfile) => void;
+  piiRedaction: PIIRedactionState | null;
+  // An unsaved change to the checkbox, or null. Sent only by Save Configuration here.
+  piiRequiredDraft: boolean | null;
+  updatePiiRedactionRequired: (value: boolean) => void;
   updateBackend: (subsystem: string, patch: Partial<SubsystemBackendConfig>) => void;
   selectedProfile: string;
   handleSelectProfile: (name: string) => void;
@@ -36,10 +46,78 @@ function InlineHint({ label, detail }: { label: string; detail: string }) {
   );
 }
 
+// What the checkbox shows is what will run: AUTORAG_PII_REDACT on the server
+// keeps redaction on whatever the saved setting says. `draft` is an unsaved
+// edit, or null. The line under it never states more than the console knows.
+function PiiRedactionSetting({
+  saved,
+  draft,
+  running,
+  onChange,
+}: {
+  saved: boolean;
+  draft: boolean | null;
+  running: PIIRedactionState | null;
+  onChange: (value: boolean) => void;
+}) {
+  const forced = running?.env_enabled === true;
+  const required = draft ?? saved;
+  const unknown = "The console could not read whether the server is redacting.";
+  let state: React.ReactNode = null;
+  if (forced) {
+    state = (
+      <>
+        On: <code className="font-mono">AUTORAG_PII_REDACT</code> is set on the server, and this setting cannot turn it off.
+      </>
+    );
+  } else if (!required && !running) {
+    // Unknown is not off: the server may still be redacting.
+    state = unknown;
+  } else if (draft !== null && draft !== saved) {
+    state = draft
+      ? "On once saved."
+      : "Off once saved. Answers, sources and logs will then show personal data as written.";
+  } else if (!saved) {
+    // Saved off. Say "off" only when the server agrees.
+    state = running && !running.active ? "Off. Answers, sources and logs show personal data as written." : unknown;
+  }
+
+  return (
+    <div
+      data-pii-redaction
+      className="flex items-start justify-between gap-4 rounded-lg border border-border/60 bg-muted/10 p-4"
+    >
+      <div className="space-y-1">
+        <Label htmlFor="piiRedactionRequired" className="text-sm font-medium text-foreground">
+          Redact personal data in results
+        </Label>
+        <p id="piiRedactionHelp" className="max-w-2xl text-xs text-muted-foreground">
+          Masks emails, phone, card and ID numbers, IP addresses and dates of birth in answers, sources, traces, caches, memory and logs, not in your stored documents.
+        </p>
+        <p id="piiRedactionState" aria-live="polite" className="text-xs font-medium text-foreground empty:hidden">
+          {state}
+        </p>
+      </div>
+      <input
+        id="piiRedactionRequired"
+        type="checkbox"
+        checked={forced || required}
+        disabled={forced}
+        onChange={event => onChange(event.target.checked)}
+        aria-describedby="piiRedactionHelp piiRedactionState"
+        className="mt-0.5 h-4 w-4 shrink-0 accent-primary disabled:cursor-not-allowed"
+      />
+    </div>
+  );
+}
+
 export function ProviderConfig({
   config,
   setConfig,
   updateDeploymentProfile,
+  piiRedaction,
+  piiRequiredDraft,
+  updatePiiRedactionRequired,
   updateBackend,
   selectedProfile,
   handleSelectProfile,
@@ -246,6 +324,15 @@ export function ProviderConfig({
                 className="max-w-md"
               />
             </form>
+
+            {config?.data_policy && (
+              <PiiRedactionSetting
+                saved={config.data_policy.pii_redaction_required}
+                draft={piiRequiredDraft}
+                running={piiRedaction}
+                onChange={updatePiiRedactionRequired}
+              />
+            )}
 
             <div className="space-y-3 rounded-lg border border-border/60 bg-muted/10 p-4">
               <div>
