@@ -1,0 +1,14 @@
+[providers.ollama]
+type = "openai_compat"
+base_url = "http://localhost:11434/v1"
+api_key_env = "OLLAMA_API_KEY"
+default_model = "auto"
+request_timeout = 180
+extra_body = { reasoning_effort = "none", max_tokens = 400 }
+
+[budget]
+max_runs = 1000
+max_cost_usd = 10.0
+max_duration_seconds = 3600
+default_provider = "ollama"
+default_target = "chat"

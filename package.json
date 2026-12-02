@@ -1,6 +1,6 @@
 {
   "name": "jr-autorag",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "packageManager": "bun@1.4.4",
   "description": "Local-first RAG workbench for document ingestion, grounded answers, citations, traces, evaluation, and secure client handoff",
   "license": "SEE LICENSE IN LICENSE",
