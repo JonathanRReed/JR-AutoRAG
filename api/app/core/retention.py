@@ -100,18 +100,26 @@ class RetentionPlan:
         }
 
 
-def plan(container: Any, now: float | None = None, *, for_status: bool = False) -> RetentionPlan:
+def plan(container: Any, now: float | None = None, *, for_status: bool = False,
+         policy: Any = None) -> RetentionPlan:
     """What is past the retention periods in the config as stored now.
 
     ``for_status`` leaves out the trace bundle, query cache and training log
     counts. Status is read on every policy, posture and install report
-    request, and must not depend on those stores opening.
+    request, and must not depend on those stores opening. ``policy`` is the
+    data policy to plan by, when the caller has already read it.
     """
     now = time.time() if now is None else now
-    policy = container.config_store.read().data_policy
+    policy = policy or container.config_store.read().data_policy
     doc_days, trace_days = policy.document_retention_days, policy.trace_retention_days
     doc_cutoff = now - doc_days * DAY_SECONDS if doc_days > 0 else None
-    trace_cutoff = datetime.fromtimestamp(now - trace_days * DAY_SECONDS, UTC) if trace_days > 0 else None
+    trace_cutoff = None
+    if trace_days > 0:
+        try:
+            trace_cutoff = datetime.fromtimestamp(now - trace_days * DAY_SECONDS, UTC)
+        except (OverflowError, OSError, ValueError):
+            # A period that reaches back before any date: nothing is that old.
+            trace_cutoff = None
     documents = [] if doc_cutoff is None else [
         OverdueDocument(id=doc_id, title=title, age_days=round((now - stored_at) / DAY_SECONDS, 2))
         for doc_id, title, stored_at in container.document_store.stored_before(doc_cutoff)
@@ -275,10 +283,11 @@ def purge(container: Any, now: float | None = None, *, only_if_enforced: bool = 
                     return None
                 # The mode first, and nothing else unless it says enforce: a
                 # scheduled run in report mode opens no store.
-                mode = container.config_store.read().data_policy.retention_enforcement
-                if only_if_enforced and mode != "enforce":
+                # One read: the mode and the periods come from the same policy.
+                policy = container.config_store.read().data_policy
+                if only_if_enforced and policy.retention_enforcement != "enforce":
                     return None
-                planned = plan(container, now)
+                planned = plan(container, now, policy=policy)
                 _purge_documents(container, planned, result, user_id, ip_address)
             _purge_traces(container, planned, result, user_id, ip_address)
         except Exception as exc:

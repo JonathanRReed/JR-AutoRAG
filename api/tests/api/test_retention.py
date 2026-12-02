@@ -958,3 +958,67 @@ def test_the_install_report_does_not_copy_the_text_of_a_retention_error(env, mon
     report = client.get("/install/report").text
     assert "/Users/someone" not in report
     assert client.get("/install/report").json()["policy"]["retention"]["last_run_failed"] is True
+
+
+# --- review round 5 --------------------------------------------------------------
+
+
+def test_a_run_uses_one_reading_of_the_policy(env) -> None:
+    """The mode it checks and the periods it deletes by come from the same read."""
+    client, container = env
+    old = _ingest(client, "Old memo")
+    _backdate(container.document_store, old, 40)
+    _policy(container, retention_enforcement="enforce")
+    real_read = container.config_store.read
+    reads: list[int] = []
+
+    def read_then_switch():
+        config = real_read()
+        if not reads:
+            # Switched back to report right after the run read "enforce".
+            raw = config.model_dump(mode="json")
+            raw["data_policy"]["retention_enforcement"] = "report"
+            container.config_store.write(AppConfig.model_validate(raw))
+        reads.append(1)
+        return config
+
+    container.config_store.read = read_then_switch
+    try:
+        result = _retention().run_if_enforced(container)
+    finally:
+        container.config_store.read = real_read
+
+    # It ran on the policy it read. It did not read a second, different one.
+    assert result is not None and result["plan"]["enforcement"] == "enforce"
+    assert len(reads) == 1
+
+
+def test_only_the_decision_loggers_own_files_are_removed(env) -> None:
+    from app.core.decision_logger import get_decision_logger
+
+    _, container = env
+    log_dir = get_decision_logger().log_dir
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stamp = (datetime.now(UTC) - timedelta(days=20)).strftime("%Y%m%d_%H%M%S")
+    own = log_dir / f"gate_decisions_{stamp}.jsonl"
+    other = log_dir / f"my_notes_{stamp}.jsonl"
+    own.write_text("{}\n")
+    other.write_text("{}\n")
+    _policy(container, retention_enforcement="enforce", trace_retention_days=14)
+
+    _retention().run_if_enforced(container)
+
+    assert not own.exists()
+    assert other.exists()
+
+
+def test_a_period_longer_than_time_itself_does_not_break_the_policy_endpoint(env) -> None:
+    client, container = env
+    _policy(container, document_retention_days=2147483647, trace_retention_days=2147483647)
+
+    resp = client.get("/config/policy")
+
+    assert resp.status_code == 200
+    assert resp.json()["retention"]["overdue"] == {
+        "documents": 0, "traces": 0, "oldest_document_age_days": None, "oldest_trace": None,
+    }
