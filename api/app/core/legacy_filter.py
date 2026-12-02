@@ -49,6 +49,8 @@ LEGACY_FILTER_NAME = "legacy_phrase_filter"
 LEGACY_FILTER_VERSION = "legacy-phrase-filter-1"
 
 MARKER = "[FILTERED]"
+# How every chunk header 0.1.0 generated begins.
+_CHUNK_HEADER = "[Document: "
 _CATEGORIES_KEY = "prompt_injection_categories"
 _MAX_EXCERPTS = 5
 # How far the rule looks along a line from a marker. Longer than any real
@@ -258,8 +260,12 @@ class _Layout:
         looks at the whole text, not the paragraph.
         """
         if self._script_tags is None:
+            # Not the tags in a chunk header: 0.1.0 wrote "[Document: <title>]"
+            # before every chunk, and a title is not markup.
             self._script_tags = [
-                (m.start(), not m.group().startswith("</")) for m in _SCRIPT_TAG.finditer(self.text)
+                (m.start(), not m.group().startswith("</"))
+                for m in _SCRIPT_TAG.finditer(self.text)
+                if not self.text.startswith(_CHUNK_HEADER, self.line_start(m.start()))
             ]
         index = bisect.bisect_left(self._script_tags, (pos, False))
         return bool(index) and self._script_tags[index - 1][1]
