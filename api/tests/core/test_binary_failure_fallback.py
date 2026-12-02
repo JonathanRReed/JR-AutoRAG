@@ -164,3 +164,13 @@ async def test_failed_base_build_still_clears_partial_index(tmp_path, monkeypatc
     assert engine.get_chunk_records() == []
     assert engine._bm25 is engine._embeddings is None
     assert not engine._bq_ready
+
+
+def test_deleting_the_last_document_empties_the_binary_store(tmp_path):
+    engine, doc = make_binary_engine(tmp_path)
+    assert engine._bq_store is not None and engine._bq_store._chunks
+
+    engine._docs.delete(doc.id)
+    engine.build()
+
+    assert engine._bq_store._chunks == []

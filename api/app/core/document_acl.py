@@ -215,23 +215,30 @@ class ACLStore:
     def set(self, acl: DocumentACL) -> None:
         """Set ACL for a document."""
         with self._write_lock:
-            self._acls[acl.document_id] = acl
-            self._save()
+            self._replace({**self._acls, acl.document_id: acl})
 
     def delete(self, document_id: str) -> bool:
         """Delete ACL for a document."""
         with self._write_lock:
             if document_id in self._acls:
-                del self._acls[document_id]
-                self._save()
+                self._replace({key: acl for key, acl in self._acls.items() if key != document_id})
                 return True
             return False
 
     def clear(self) -> None:
         """Delete all ACLs."""
         with self._write_lock:
-            self._acls = {}
+            self._replace({})
+
+    def _replace(self, acls: dict[str, DocumentACL]) -> None:
+        """Save ``acls`` and only then use them: memory never holds an ACL the file does not."""
+        before = self._acls
+        self._acls = acls
+        try:
             self._save()
+        except BaseException:
+            self._acls = before
+            raise
 
     def list_by_owner(self, owner: str) -> list[DocumentACL]:
         """List all ACLs owned by a user."""

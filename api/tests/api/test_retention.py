@@ -52,6 +52,9 @@ class FailingAuditLog:
         raise OSError("audit write failed")
 
 
+from app.core import retention as _retention_module  # noqa: E402
+
+
 def _retention():
     # Imported here so each test fails on its own while the module is missing.
     from app.core import retention
@@ -86,6 +89,8 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TestC
     _patch_world(tmp_path, monkeypatch)
     container = ServiceContainer(base_path=tmp_path / "data")
     app.dependency_overrides[get_container] = lambda: container
+    # A test that ran the service lifespan left the module stopped, as shutdown does.
+    _retention_module.resume()
     try:
         yield TestClient(app), container
     finally:
@@ -394,8 +399,11 @@ def test_shutdown_waits_for_a_purge_that_is_running(env) -> None:
     holder = threading.Thread(target=hold)
     holder.start()
     time.sleep(0.05)
-    retention.wait_until_idle()
-    returned = time.monotonic()
+    try:
+        retention.stop_and_wait()
+        returned = time.monotonic()
+    finally:
+        retention.resume()
     holder.join()
 
     assert released and returned >= released[0]
@@ -672,3 +680,131 @@ def test_trace_bundle_routes_are_audited_as_exports(env, tmp_path: Path) -> None
 
     kinds = [e["details"].get("kind") for e in _entries(tmp_path, AuditAction.EXPORT)]
     assert kinds == ["trace_bundle", "trace_bundle", "traces"]
+
+
+# --- review round 2 --------------------------------------------------------------
+
+
+def test_a_run_rereads_the_mode_after_waiting_for_an_index_build(env) -> None:
+    """The policy is read after both locks are held, not while waiting for the index lock."""
+    import threading
+
+    from app.core import ingest
+
+    client, container = env
+    old = _ingest(client, "Old memo")
+    _backdate(container.document_store, old, 40)
+    _policy(container, retention_enforcement="enforce")
+
+    ingest._INDEX_LOCK.acquire()
+    try:
+        waiting = threading.Thread(target=_retention().run_if_enforced, args=(container,))
+        waiting.start()
+        time.sleep(0.3)
+        _policy(container, retention_enforcement="report")
+    finally:
+        ingest._INDEX_LOCK.release()
+    waiting.join(timeout=30)
+
+    assert not waiting.is_alive()
+    assert container.document_store.get(old) is not None
+
+
+def test_a_purge_that_starts_after_shutdown_began_deletes_nothing(env) -> None:
+    client, container = env
+    old = _ingest(client, "Old memo")
+    _backdate(container.document_store, old, 40)
+    _policy(container, retention_enforcement="enforce")
+    retention = _retention()
+
+    retention.stop_and_wait()
+    try:
+        assert retention.run_if_enforced(container) is None
+        assert container.document_store.get(old) is not None
+    finally:
+        retention.resume()
+
+
+def test_a_failed_trace_removal_is_audited_as_a_failure(env, tmp_path: Path, monkeypatch) -> None:
+    from app.core import telemetry
+
+    _, container = env
+    _age_traces(container, days=20, count=2)
+    _policy(container, retention_enforcement="enforce", trace_retention_days=14)
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(telemetry.os, "replace", fail)
+    with pytest.raises(OSError):
+        _retention().purge(container)
+
+    entries = _retention_entries(tmp_path)
+    # The first entry says what was about to be removed; the second says it was not.
+    assert [entry["details"]["stage"] for entry in entries] == ["before_delete", "failed"]
+    assert entries[1]["success"] is False
+    assert len(container.telemetry.list()) == 2
+    assert (_retention().last_run(container) or {})["traces_deleted"] == 0
+
+
+def test_a_failed_acl_cleanup_still_removes_the_artifact(env, monkeypatch) -> None:
+    client, container = env
+    old = _ingest(client, "Old memo")
+    _backdate(container.document_store, old, 40)
+    _policy(container, retention_enforcement="enforce")
+    removed: list[str] = []
+    monkeypatch.setattr(container.ingest, "remove_document_artifacts", lambda doc_id=None: removed.append(doc_id))
+
+    def fail(doc_id: str) -> bool:
+        raise OSError("acl file is read-only")
+
+    monkeypatch.setattr(document_acl.get_acl_store(), "delete", fail)
+    with pytest.raises(OSError):
+        _retention().purge(container)
+
+    assert removed == [old]
+
+
+def test_the_posture_names_a_zero_period_when_the_other_store_is_overdue(env) -> None:
+    client, container = env
+    _policy(container, retention_enforcement="enforce", document_retention_days=0, trace_retention_days=14)
+    _age_traces(container, days=20, count=1)
+
+    check = _retention_check(client)
+
+    assert check["status"] == "warn"
+    assert "document_retention_days" in check["detail"]
+    assert "retention_enforcement=enforce" not in (check.get("remediation") or "")
+
+
+def test_a_failed_acl_write_does_not_leave_memory_ahead_of_the_file(tmp_path: Path, monkeypatch) -> None:
+    from app.core.document_acl import DocumentACL
+
+    store = ACLStore(tmp_path / "document_acls.json")
+    store.set(DocumentACL.create_private("doc-1", owner="ann"))
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(document_acl.json, "dump", fail)
+    with pytest.raises(OSError):
+        store.set(DocumentACL.create_private("doc-2", owner="bo"))
+    with pytest.raises(OSError):
+        store.delete("doc-1")
+
+    assert store.get("doc-2") is None
+    assert store.get("doc-1") is not None
+
+
+def test_the_purge_route_says_so_when_the_service_is_shutting_down(env) -> None:
+    client, container = env
+    old = _ingest(client, "Old memo")
+    _backdate(container.document_store, old, 40)
+    _retention().stop_and_wait()
+    try:
+        resp = client.post("/retention/purge", params={"dry_run": "false"})
+    finally:
+        _retention().resume()
+
+    assert resp.status_code == 503
+    assert container.document_store.get(old) is not None

@@ -54,6 +54,8 @@ COVERED = [
 NOT_COVERED = ["conversation memory by age", "audit log", "evaluation reports", "config snapshots", "backups"]
 
 _purge_lock = threading.Lock()
+# Set at shutdown. A purge that takes the lock after that returns without deleting.
+_stopping = threading.Event()
 _state_lock = threading.Lock()
 _last_runs: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
 
@@ -112,7 +114,8 @@ def plan(container: Any, now: float | None = None) -> RetentionPlan:
     )
 
 
-def _audit_delete(details: dict[str, Any], user_id: str | None, ip_address: str | None) -> None:
+def _audit_delete(details: dict[str, Any], user_id: str | None, ip_address: str | None,
+                  success: bool = True) -> None:
     """Raises if the entry cannot be written, which stops the purge."""
     _audit.get_audit_log().log(AuditEntry(
         timestamp=datetime.now(UTC),
@@ -120,47 +123,50 @@ def _audit_delete(details: dict[str, Any], user_id: str | None, ip_address: str 
         details={"source": "retention", **details},
         user_id=user_id,
         ip_address=ip_address,
+        success=success,
     ))
 
 
 def _purge_documents(container: Any, planned: RetentionPlan, result: dict[str, Any],
                      user_id: str | None, ip_address: str | None) -> None:
+    """Runs under the index lock, which ``purge`` holds from before the plan was made."""
     if not planned.documents or planned.document_cutoff is None:
         return
     store = container.document_store
     deleted = 0
-    # Held so an ingest build queued earlier cannot index a document after it
-    # is deleted here: the build checks the document still exists under it.
-    with _INDEX_LOCK:
-        try:
-            for doc in planned.documents:
-                details = {
-                    "document_id": doc.id,
-                    "title": doc.title,
-                    "age_days": doc.age_days,
-                    "document_retention_days": planned.document_retention_days,
-                }
-                # The DELETE checks the age again, so text written since the
-                # plan is kept. The audit entry is written inside the same
-                # transaction: if it cannot be written the row is not deleted.
-                if not store.delete_if_stored_before(
-                    doc.id,
-                    planned.document_cutoff,
-                    before_commit=lambda details=details: _audit_delete(details, user_id, ip_address),
-                ):
-                    continue
-                deleted += 1
+    try:
+        for doc in planned.documents:
+            details = {
+                "document_id": doc.id,
+                "title": doc.title,
+                "age_days": doc.age_days,
+                "document_retention_days": planned.document_retention_days,
+            }
+            # The DELETE checks the age again, so text written since the
+            # plan is kept. The audit entry is written inside the same
+            # transaction: if it cannot be written the row is not deleted.
+            if not store.delete_if_stored_before(
+                doc.id,
+                planned.document_cutoff,
+                before_commit=lambda details=details: _audit_delete(details, user_id, ip_address),
+            ):
+                continue
+            deleted += 1
+            # The row is gone, so no later run will find this document:
+            # both cleanups are attempted even if the first one fails.
+            try:
                 get_acl_store().delete(doc.id)
+            finally:
                 container.ingest.remove_document_artifacts(doc.id)
-        finally:
-            result["documents_deleted"] = deleted
-            if deleted:
-                # What DELETE /documents/{id} does after the row is gone
-                # (_remove_document in routers/documents.py), once per batch.
-                container.retrieval_engine.build()
-                get_cache_manager().queries.invalidate_all()
-                get_disk_query_cache().clear()
-                container.memory.clear_all()
+    finally:
+        result["documents_deleted"] = deleted
+        if deleted:
+            # What DELETE /documents/{id} does after the row is gone
+            # (_remove_document in routers/documents.py), once per batch.
+            container.retrieval_engine.build()
+            get_cache_manager().queries.invalidate_all()
+            get_disk_query_cache().clear()
+            container.memory.clear_all()
 
 
 def _purge_traces(container: Any, planned: RetentionPlan, result: dict[str, Any],
@@ -175,8 +181,7 @@ def _purge_traces(container: Any, planned: RetentionPlan, result: dict[str, Any]
     bundle = container.orchestrator.forget_trace_bundle_before(cutoff, dry_run=True)
     if not (count or rows or files or bundle):
         return
-    # Written before anything is removed: if it cannot be written, nothing is.
-    _audit_delete({
+    details = {
         "kind": "traces",
         "count": count,
         "oldest": oldest.isoformat() if oldest else None,
@@ -184,28 +189,42 @@ def _purge_traces(container: Any, planned: RetentionPlan, result: dict[str, Any]
         "query_cache_rows": rows,
         "training_log_files": files,
         "trace_retention_days": planned.trace_retention_days,
-    }, user_id, ip_address)
-    removed, _ = container.telemetry.remove_completed_before(cutoff)
-    container.orchestrator.forget_trace_bundle_before(cutoff)
-    result.update(
-        traces_deleted=removed,
-        query_cache_rows_deleted=cache.delete_created_before(cutoff.timestamp()),
-        training_log_files_deleted=decisions.delete_files_before(cutoff),
-    )
+    }
+    # Written before anything is removed: if it cannot be written, nothing
+    # is. It records what was about to be removed, and says so.
+    _audit_delete({**details, "stage": "before_delete"}, user_id, ip_address)
+    try:
+        result["traces_deleted"], _ = container.telemetry.remove_completed_before(cutoff)
+        container.orchestrator.forget_trace_bundle_before(cutoff)
+        result["query_cache_rows_deleted"] = cache.delete_created_before(cutoff.timestamp())
+        result["training_log_files_deleted"] = decisions.delete_files_before(cutoff)
+    except Exception as exc:
+        # A second entry, so the first is not read as a completed deletion.
+        try:
+            _audit_delete({
+                "kind": "traces",
+                "stage": "failed",
+                "error": type(exc).__name__,
+                "traces_deleted": result["traces_deleted"],
+                "query_cache_rows_deleted": result["query_cache_rows_deleted"],
+                "training_log_files_deleted": result["training_log_files_deleted"],
+            }, user_id, ip_address, success=False)
+        except Exception:
+            logger.exception("Could not audit a failed trace purge")
+        raise
 
 
 def purge(container: Any, now: float | None = None, *, only_if_enforced: bool = False,
           user_id: str | None = None, ip_address: str | None = None) -> dict[str, Any] | None:
     """Delete what is past the retention periods. Raises, after recording the error, if a step fails.
 
-    The policy is read after the lock is taken, so a run that waited for
-    another one acts on the config as it is now, not as it was when it was
-    asked. With ``only_if_enforced`` it returns None unless the mode is
-    ``enforce``.
+    The policy is read after both locks are held, so a run that waited for
+    another purge or for an index build acts on the config as it is now, not
+    as it was when it was asked. With ``only_if_enforced`` it returns None
+    unless the mode is ``enforce``. Returns None once shutdown has begun.
     """
     with _purge_lock:
-        planned = plan(container, now)
-        if only_if_enforced and planned.enforcement != "enforce":
+        if _stopping.is_set():
             return None
         result: dict[str, Any] = {
             "documents_deleted": 0,
@@ -214,7 +233,14 @@ def purge(container: Any, now: float | None = None, *, only_if_enforced: bool = 
             "training_log_files_deleted": 0,
         }
         try:
-            _purge_documents(container, planned, result, user_id, ip_address)
+            # Held from before the plan so an ingest build queued earlier
+            # cannot index a document after it is deleted here: the build
+            # checks the document still exists under the same lock.
+            with _INDEX_LOCK:
+                planned = plan(container, now)
+                if only_if_enforced and planned.enforcement != "enforce":
+                    return None
+                _purge_documents(container, planned, result, user_id, ip_address)
             _purge_traces(container, planned, result, user_id, ip_address)
         except Exception as exc:
             _record_run(container, result, f"{type(exc).__name__}: {exc}")
@@ -228,10 +254,21 @@ def run_if_enforced(container: Any, now: float | None = None) -> dict[str, Any] 
     return purge(container, now, only_if_enforced=True)
 
 
-def wait_until_idle() -> None:
-    """Return once no purge is running. Shutdown calls it before closing the stores."""
-    with _purge_lock:
-        pass
+def stop_and_wait(timeout: float = 30.0) -> None:
+    """Shutdown: no purge starts after this, and one that is running gets ``timeout`` seconds to finish.
+
+    A run already handed to its thread but not yet started sees the flag and
+    deletes nothing. The wait is bounded so a stalled index build cannot hold
+    shutdown open.
+    """
+    _stopping.set()
+    if _purge_lock.acquire(timeout=timeout):
+        _purge_lock.release()
+
+
+def resume() -> None:
+    """Startup: allow purges again in a process that was stopped before."""
+    _stopping.clear()
 
 
 async def run_periodically(container: Any, interval_seconds: float = SCHEDULE_SECONDS) -> None:
@@ -278,4 +315,4 @@ def status(container: Any, now: float | None = None) -> dict[str, Any]:
 
 
 __all__ = ["OverdueDocument", "RetentionPlan", "last_run", "plan", "purge", "run_if_enforced",
-           "run_periodically", "status", "wait_until_idle"]
+           "resume", "run_periodically", "status", "stop_and_wait"]

@@ -34,5 +34,7 @@ def purge_retention(
             status_code=500,
             detail=f"Retention purge stopped: {type(exc).__name__}. See /config/policy for what ran.",
         ) from exc
+    if result is None:
+        raise HTTPException(status_code=503, detail="The service is shutting down. Nothing was deleted.")
     # The plan the purge acted on, read after it took its turn.
     return {"dry_run": False, "plan": result.pop("plan"), "result": result}

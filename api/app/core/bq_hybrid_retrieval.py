@@ -146,6 +146,10 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             self._bq_ready = False
             return
         if not self._chunks or self._embeddings is None:
+            # Nothing to index: drop what the store still holds from the
+            # corpus as it was, such as the chunks of a deleted last document.
+            if self._bq_store is not None:
+                self._bq_store.clear()
             self._bq_ready = False
             return
 

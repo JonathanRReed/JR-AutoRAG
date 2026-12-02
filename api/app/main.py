@@ -87,6 +87,7 @@ async def lifespan(app: FastAPI):
 
     # Retention runs now and hourly. Each run reads the stored config and
     # deletes only when data_policy.retention_enforcement is "enforce".
+    retention.resume()
     retention_task = asyncio.create_task(retention.run_periodically(container))
 
     yield
@@ -94,9 +95,10 @@ async def lifespan(app: FastAPI):
     retention_task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await retention_task
-    # Cancelling stops new runs. A purge already in its thread keeps going,
-    # so wait for it before the stores it writes to are closed.
-    await asyncio.to_thread(retention.wait_until_idle)
+    # Cancelling stops the schedule. A purge already in its thread keeps
+    # going, so stop new ones and give that one time to finish before the
+    # stores it writes to are closed.
+    await asyncio.to_thread(retention.stop_and_wait)
 
     # Cleanup on shutdown
     logger.info("Shutting down Orchestrator...")

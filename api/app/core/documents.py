@@ -453,6 +453,9 @@ class DocumentStore:
         caller that writes its audit entry there never deletes without one.
         """
         with self._lock:
+            # As delete() does: pick up another process's changes before this
+            # one moves the mutation marker past them.
+            self._refresh_if_needed()
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 deleted = self._conn.execute(

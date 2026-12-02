@@ -107,8 +107,11 @@ def _retention_check(state: dict[str, Any], deployment_profile: str | None) -> S
         detail=(
             f"retention_enforcement is '{mode}' ({periods}). "
             f"Past the period: {overdue['documents']} document(s), {overdue['traces']} trace(s)."
+            + (f" Zero days turns off deletion for: {', '.join(zero)}." if zero else "")
         ),
         remediation=(
+            "Read last_error under retention in /config/policy, or delete with POST /retention/purge?dry_run=false."
+            if mode == "enforce" else
             "Set data_policy.retention_enforcement=enforce, or delete with POST /retention/purge?dry_run=false."
         ),
     )
