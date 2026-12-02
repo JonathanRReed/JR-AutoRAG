@@ -78,6 +78,12 @@ def test_fixture_counts():
         # The closing tag belongs to the script that is still open, not to the marker.
         ('<script type="module">\nnote: [FILTERED] now\n</script>', False),
         ("[FILTERED]alert(1)</script>", True),
+        # A "<" inside a quoted attribute does not end the opening tag.
+        ('<script data-label="a<b">\nnote: [FILTERED] now\n</script>', False),
+        # A blank line inside a script block does not close it.
+        ('<script type="module">\nlet a = 1;\n\nnote: [FILTERED] now\n</script>', False),
+        # <script-widget> is not a script.
+        ("<script-widget></script-widget> [FILTERED]alert(1)</script>", True),
         ("[[FILTERED]]([FILTERED]a=1)", False),
     ],
 )
@@ -159,3 +165,31 @@ def test_an_excerpt_does_not_cut_a_grouped_number():
     (excerpt,) = check_legacy_document(text, meta).excerpts
 
     assert "4242 4242 4242 4242" in excerpt or "4242" not in excerpt
+
+
+def test_a_fetch_target_cut_off_by_the_window_is_not_a_target():
+    """"localhostname" is not "localhost", wherever the look-ahead stops."""
+    from app.core import legacy_filter
+
+    # "localhost" ends exactly where the look-ahead after the option stops.
+    padding = "x" * (legacy_filter._WINDOW - len(" ") - len(" localhost"))
+    text = f"[FILTERED]-s {padding} localhostname"
+    meta = {"prompt_injection_detected": "true", "prompt_injection_attempts": "1",
+            "prompt_injection_threat_level": "medium"}
+
+    assert check_legacy_document(text, meta).held
+
+
+def test_a_run_of_adjacent_markers_is_checked_in_linear_time():
+    import time
+
+    text = "[FILTERED]" * 20000
+    meta = {"prompt_injection_detected": "true", "prompt_injection_attempts": "20000",
+            "prompt_injection_threat_level": "critical"}
+
+    started = time.perf_counter()
+    check = check_legacy_document(text, meta)
+    elapsed = time.perf_counter() - started
+
+    assert check.held
+    assert elapsed < 5, elapsed

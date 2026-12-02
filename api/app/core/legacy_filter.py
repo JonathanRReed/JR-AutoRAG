@@ -65,7 +65,9 @@ _CALL_ARGUMENT_START = re.compile(r"""[\w"'`\[{()*$~-]""")
 _GO_IMPORT_BLOCK = re.compile(
     r"""[ \t]*\n(?P<specs>(?:[ \t]*(?:[\w.]+[ \t]+)?"[^"\n]+"[ \t]*(?://[^\n]*)?\n|[ \t]*\n)+)[ \t]*\)"""
 )
-_URL_QUERY = re.compile(r"[\w.~%\[\]-]+=")
+# A query key is short. The bound also stops a run of adjacent markers, whose
+# characters are all key characters, from being scanned once per marker.
+_URL_QUERY = re.compile(r"[\w.~%\[\]-]{1,128}=")
 # Long options are listed: prose writes a dash as "--", as in "rules--send".
 _FETCH_LONG_OPTIONS = (
     "body-data", "cacert", "cert", "compressed", "connect-timeout", "continue", "data", "data-binary",
@@ -86,7 +88,9 @@ _FETCH_LINE_TARGET = re.compile(r"https?://|\$[A-Za-z_{]|\blocalhost\b|" + re.es
 _GROUP_BEFORE = re.compile(r"\d[\d().+-]*\s*$")
 _GROUP_AFTER = re.compile(r"\s*[\d(+][\d().+-]*")
 _PAREN_OR_MARKER = re.compile(r"[()]|" + re.escape(MARKER))
-_SCRIPT_TAG = re.compile(r"<script\b[^<>]*>|</script\s*>", re.IGNORECASE)
+# An opening <script ...> with attributes, quoted values and all, or a closing
+# tag. <script-widget> is neither.
+_SCRIPT_TAG = re.compile(r"""<script(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>|</script\s*>""", re.IGNORECASE)
 _TAG_LIKE = re.compile(r"</?[A-Za-z][^<>]*>")
 _SCRIPT_END = re.compile(r"</script\s*>", re.IGNORECASE)
 _OPEN_TAG_BEFORE = re.compile(r"<[A-Za-z][^<>]*\s$")
@@ -193,7 +197,7 @@ class _Layout:
         self._newlines = [m.start() for m in re.finditer("\n", text)]
         self._breaks = [m.start() for m in re.finditer("\n\n", text)]
         self._calls: dict[int, tuple[set[int], list[int]]] = {}
-        self._scripts: dict[int, list[tuple[int, bool]]] = {}
+        self._script_tags: list[tuple[int, bool]] | None = None
 
     def line_start(self, pos: int) -> int:
         index = bisect.bisect_left(self._newlines, pos)
@@ -246,20 +250,19 @@ class _Layout:
         return closed, [position for position, line_end in stack if line_end < 0]
 
     def in_open_script(self, pos: int) -> bool:
-        """A ``<script ...>`` earlier in the paragraph is still open at ``pos``.
+        """A ``<script ...>`` earlier in the text is still open at ``pos``.
 
         0.1.0 removed only the bare ``<script>``. One with attributes
         survives, and the ``</script>`` after the marker is then its closing
-        tag, not the marker's.
+        tag, not the marker's. A script block can hold blank lines, so this
+        looks at the whole text, not the paragraph.
         """
-        start, end = self.paragraph(pos)
-        if start not in self._scripts:
-            self._scripts[start] = [
-                (m.start(), not m.group().startswith("</")) for m in _SCRIPT_TAG.finditer(self.text, start, end)
+        if self._script_tags is None:
+            self._script_tags = [
+                (m.start(), not m.group().startswith("</")) for m in _SCRIPT_TAG.finditer(self.text)
             ]
-        tags = self._scripts[start]
-        index = bisect.bisect_left(tags, (pos, False))
-        return bool(index) and tags[index - 1][1]
+        index = bisect.bisect_left(self._script_tags, (pos, False))
+        return bool(index) and self._script_tags[index - 1][1]
 
 
 def _explain(layout: _Layout, pos: int) -> str | None:
@@ -330,8 +333,12 @@ def _is_fetch_command(layout: _Layout, end: int) -> bool:
         # An option alone is not enough: prose uses a hyphen as a dash, as in
         # "[FILTERED]-I repeat". It counts only when the command's target, a
         # URL, a variable or another marker, is further along the same line.
-        limit = min(layout.line_end(end), match.end() + _WINDOW)
-        return bool(_FETCH_LINE_TARGET.search(text, match.end(), limit))
+        line_end = layout.line_end(end)
+        limit = min(line_end, match.end() + _WINDOW)
+        # The search may read one character past the window, so that a word
+        # boundary is a real one, but the target must end inside it.
+        target = _FETCH_LINE_TARGET.search(text, match.end(), min(line_end, limit + 1))
+        return bool(target and target.end() <= limit)
     # curl "https://host/path?key=value": the URL became a marker of its own.
     quote = 1 if text[end:end + 1] in {'"', "'"} else 0
     target = end + quote
