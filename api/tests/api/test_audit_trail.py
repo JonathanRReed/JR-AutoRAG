@@ -301,6 +301,22 @@ def test_demo_seed_and_clear_write_ingest_and_delete_entries(env, tmp_path) -> N
     assert sorted(doc["id"] for doc in delete["details"]["documents"]) == seeded_ids
 
 
+def test_demo_seed_entry_names_a_same_title_document_it_left_alone(env, tmp_path) -> None:
+    from app.core.onboarding import get_sample_documents
+
+    client, _ = env
+    title = str(get_sample_documents()[0]["title"])
+    planted_id = _ingest(client, title=title, text="My own notes, filed under a demo title.")
+
+    seeded = client.post("/onboarding/demo/seed")
+    assert seeded.status_code == 200, seeded.text
+
+    entries = [e for e in _entries(tmp_path, AuditAction.INGEST) if e["details"].get("source") == "demo_seed"]
+    details = _only(entries)["details"]
+    assert [doc["id"] for doc in details["title_in_use"]] == [planted_id]
+    assert planted_id not in {doc["id"] for doc in details["seeded"] + details["refreshed"]}
+
+
 # --- queries ---------------------------------------------------------------------
 
 

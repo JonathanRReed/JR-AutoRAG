@@ -75,15 +75,6 @@ def build_pipeline(
     monkeypatch.setattr("app.core.orchestrator.get_cache_manager", lambda: cache)
     monkeypatch.setattr("app.core.orchestrator.get_disk_query_cache", lambda: disk_cache)
 
-    stored_in_memory_cache: list[dict] = []
-    original_set = cache.queries.set
-
-    def recording_set(query, result, *args, **kwargs):
-        stored_in_memory_cache.append(result)
-        return original_set(query, result, *args, **kwargs)
-
-    monkeypatch.setattr(cache.queries, "set", recording_set)
-
     store = DocumentStore(tmp_path / "documents.db")
     doc = store.add(title="Staff contact sheet", text=doc_text)
     engine = HybridRetrievalEngine(store, HybridConfig(
@@ -118,7 +109,6 @@ def build_pipeline(
         "orchestrator": orchestrator,
         "doc": doc,
         "disk_cache": disk_cache,
-        "memory_cache_writes": stored_in_memory_cache,
         "telemetry_path": telemetry_path,
         "memory": memory,
     }
@@ -129,7 +119,6 @@ def persisted_text(pipeline) -> dict[str, str]:
     return {
         "trace_file": pipeline["telemetry_path"].read_text(encoding="utf-8"),
         "disk_cache": "\n".join(row[0] if isinstance(row[0], str) else row[0].decode() for row in rows),
-        "memory_cache": json.dumps(pipeline["memory_cache_writes"], default=str),
         "conversation_memory": repr(pipeline["memory"]._conversations)
         + repr(pipeline["memory"]._episodic_memories),
         "trace_bundle": pipeline["orchestrator"].export_trace_json() or "",
@@ -197,7 +186,7 @@ async def test_default_policy_redacts_response_trace_cache_and_memory(tmp_path, 
     assert all(trace.metrics.get("pii_redacted") for trace in traces)
     for where, text in persisted_text(pipeline).items():
         assert_no_pii(text, where)
-    assert pipeline["memory_cache_writes"], "expected a query cache write"
+    assert pipeline["disk_cache"]._get_conn().execute("SELECT COUNT(*) FROM query_cache").fetchone()[0] == 1
 
 
 @pytest.mark.asyncio

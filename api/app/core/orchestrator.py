@@ -1578,8 +1578,6 @@ class Orchestrator:
             except Exception:
                 logger.info("pipeline_step trace_id=%s name=%s", trace_id, step.name)
 
-        cache_manager = get_cache_manager()
-
         # P0.1: Resolve query mode from parameter or config before cache lookup so
         # grounded and open-domain answers cannot share a full-answer cache entry.
         effective_query_mode = query_mode
@@ -1750,7 +1748,7 @@ class Orchestrator:
             record_step(self._make_step("gating", gating_start, gating_start_time, gating_details))
             # Generate direct answer without retrieval
             return await self._generate_direct_answer(
-                query, pipeline_start, pipeline_steps, cache_hash,
+                query, pipeline_start, pipeline_steps,
                 on_step, on_token, on_stage, record_step,
                 conversation_id=conversation_id,
                 memory_context=memory_context,
@@ -2470,7 +2468,6 @@ class Orchestrator:
                 corpus_chunk_count=len(getattr(self._retrieval, '_chunks', []) or []),
                 search_terms_tried=[s.query for s in plan.steps] if hasattr(plan, 'steps') else [query],
             )
-            no_evidence_response["trace_id"] = trace_id
             no_evidence_response["steps"] = [
                 step.__dict__ if hasattr(step, '__dict__') else step
                 for step in pipeline_steps
@@ -2495,6 +2492,20 @@ class Orchestrator:
             )
             record_step(no_evidence_step)
 
+            # Recorded like the other early returns, so the trace_id leads to a trace.
+            recorded_query = redactor.text(query)
+            # Monitoring reads duration_ms from every trace.
+            no_evidence_response["metrics"]["duration_ms"] = no_evidence_response["metrics"]["total_duration_ms"]
+            no_evidence_response["metrics"]["pii_redacted"] = redactor.redacted
+            no_evidence_response["metrics"]["conversation_id"] = conversation_id or ""
+            trace = self._telemetry.record(
+                prompt=recorded_query,
+                answer=no_evidence_response["answer"],
+                metrics=no_evidence_response["metrics"],
+                steps=pipeline_steps,
+                started_at=pipeline_start,
+            )
+            no_evidence_response["trace_id"] = trace.id
             return no_evidence_response
 
         # Abstention check: Should we refuse to answer due to insufficient evidence?
@@ -3431,15 +3442,7 @@ Some retrieved sources disagree.
             result["metrics"]["cache_write_skipped"] = "screening_changed"
             return result
 
-        # G3: Use versioned cache keys (in-memory)
         cacheable = {**result, "steps": [s for s in result["steps"] if s["name"] != "cache"]}
-        cache_manager.queries.set(
-            query,
-            cacheable,
-            config_hash=cache_hash,
-            corpus_version=corpus_version,
-            retrieval_mode=retrieval_mode_flags,
-        )
 
         # P0.3: Store to disk cache for persistence across sessions
         disk_cache = get_disk_query_cache()
@@ -3460,7 +3463,6 @@ Some retrieved sources disagree.
         query: str,
         pipeline_start: datetime,
         pipeline_steps: list[PipelineStep],
-        cache_hash: str,
         on_step: Callable[[PipelineStep], None] | None,
         on_token: Callable[[str], None] | None,
         on_stage: Callable[[str], None] | None,
@@ -3610,11 +3612,7 @@ Be helpful, accurate, and concise."""
             "steps": steps_out,
         }
 
-        result = redactor.result(result)
-        cache_manager = get_cache_manager()
-        cacheable = {**result, "steps": [s for s in result["steps"] if s["name"] != "cache"]}
-        cache_manager.queries.set(query, cacheable, cache_hash)
-        return result
+        return redactor.result(result)
 
     def _build_clarification_response(
         self,
