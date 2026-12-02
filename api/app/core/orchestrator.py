@@ -2468,7 +2468,6 @@ class Orchestrator:
                 corpus_chunk_count=len(getattr(self._retrieval, '_chunks', []) or []),
                 search_terms_tried=[s.query for s in plan.steps] if hasattr(plan, 'steps') else [query],
             )
-            no_evidence_response["trace_id"] = trace_id
             no_evidence_response["steps"] = [
                 step.__dict__ if hasattr(step, '__dict__') else step
                 for step in pipeline_steps
@@ -2493,6 +2492,17 @@ class Orchestrator:
             )
             record_step(no_evidence_step)
 
+            # Recorded like the other early returns, so the trace_id leads to a trace.
+            no_evidence_response["metrics"]["pii_redacted"] = redactor.redacted
+            no_evidence_response["metrics"]["conversation_id"] = conversation_id or ""
+            trace = self._telemetry.record(
+                prompt=redactor.text(query),
+                answer=no_evidence_response["answer"],
+                metrics=no_evidence_response["metrics"],
+                steps=pipeline_steps,
+                started_at=pipeline_start,
+            )
+            no_evidence_response["trace_id"] = trace.id
             return no_evidence_response
 
         # Abstention check: Should we refuse to answer due to insufficient evidence?

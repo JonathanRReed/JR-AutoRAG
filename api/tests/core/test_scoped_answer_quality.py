@@ -74,6 +74,24 @@ async def test_substring_only_answer_abstains_without_false_citation(tmp_path, m
 
 
 @pytest.mark.asyncio
+async def test_no_evidence_answer_returns_a_trace_id_that_was_recorded(tmp_path, monkeypatch):
+    pipeline, _ = answer_pipeline(tmp_path, monkeypatch, [("Maps", "Cartography describes maps.")])
+
+    result = await pipeline.answer("Where is art described? Reply to ann.lee@example.com", conversation_id="conv-7")
+
+    assert result["grounding"]["no_evidence_response"]["found_evidence"] is False
+    traces = {trace.id: trace for trace in pipeline._telemetry.list()}
+    assert result["trace_id"] in traces
+    trace = traces[result["trace_id"]]
+    assert trace.answer == result["answer"]
+    # Redaction is on by default; the recorded question is redacted like any other trace.
+    assert "ann.lee@example.com" not in trace.prompt
+    assert trace.metrics["pii_redacted"] is True
+    assert trace.metrics["conversation_id"] == "conv-7"
+    assert "no_evidence" in {step.name for step in trace.steps}
+
+
+@pytest.mark.asyncio
 async def test_answer_built_before_update_is_not_cached_under_new_corpus_version(tmp_path, monkeypatch):
     pipeline, docs = answer_pipeline(tmp_path, monkeypatch, [
         ("Approved launch", "Orion launch date is October 4."),
