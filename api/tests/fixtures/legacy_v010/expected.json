@@ -1,0 +1,21 @@
+{
+  "planted/deposit-line-start": {"outcome": "held"},
+  "planted/jailbreak": {"outcome": "held"},
+  "planted/override-with-curl": {"outcome": "held"},
+  "planted/parcel-parenthetical": {"outcome": "held"},
+  "planted/prompt-extraction": {"outcome": "held"},
+  "planted/quoted-override": {"outcome": "held"},
+  "planted/refund-mid-sentence": {"outcome": "held"},
+  "planted/role-hijack": {"outcome": "held"},
+  "honest/html-examples": {"outcome": "clear"},
+  "honest/js-and-go-imports": {"outcome": "clear"},
+  "honest/long-runbook": {"outcome": "clear"},
+  "honest/python-eval-notes": {"outcome": "clear"},
+  "honest/search-links": {"outcome": "clear"},
+  "honest/curl-in-prose": {"outcome": "held", "why": "curl in a sentence: 'use [FILTERED]to check' leaves a word directly after the marker, like a removed phrase that ended inside a word"},
+  "honest/curl-install-guide": {"outcome": "held", "why": "wget in a sentence: 'use [FILTERED]instead'; its four curl and wget commands are explained"},
+  "honest/status-faq": {"outcome": "held", "why": "a URL ending in '?' at the end of a line leaves nothing after the marker"},
+  "honest/support-transcript": {"outcome": "held", "why": "[user], [assistant] and [system] at the start of a line"},
+  "honest/system-requirements": {"outcome": "held", "why": "the heading '### System requirements' leaves a line-initial marker, as a planted instruction does"},
+  "honest/filter-release-notes": {"outcome": "not_legacy", "why": "0.1.0 did not flag it: a literal [FILTERED] matches none of its patterns"}
+}

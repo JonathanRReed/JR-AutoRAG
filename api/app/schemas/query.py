@@ -75,16 +75,24 @@ class ScreenedSourceOut(BaseModel):
     trust_level: Literal["verified", "unverified"]
     reason: str = Field(
         description=(
-            "Stable machine reason: 'assistant_directed_text', or 'unresolved_source' when the stored "
-            "document behind retrieved text could not be read."
+            "Stable machine reason: 'assistant_directed_text'; 'legacy_filtered_text' when version 0.1.0 "
+            "replaced phrases in the stored text with [FILTERED] and the markers left cannot be explained "
+            "as technical text; or 'unresolved_source' when the stored document behind retrieved text "
+            "could not be read."
         ),
     )
     detector: str = Field(
-        description="Comma-separated detectors that fired: 'assistant_directive' and/or 'prompt_guard:<category>'.",
+        description=(
+            "Comma-separated detectors that fired: 'assistant_directive', 'prompt_guard:<category>' "
+            "and/or 'legacy_phrase_filter'."
+        ),
     )
     matched_spans: list[str] = Field(
         default_factory=list,
-        description="Matched sentences, truncated. This is the only place matched text appears in a response.",
+        description=(
+            "Matched sentences, or for 'legacy_phrase_filter' the stored text around unexplained "
+            "[FILTERED] markers, truncated. This is the only place matched text appears in a response."
+        ),
     )
 
 
@@ -112,15 +120,17 @@ class QueryResponse(BaseModel):
         default_factory=list,
         description=(
             "Unverified documents withheld from every model input because they contain text "
-            "addressed to the assistant (policy 'withhold'), and documents withheld under any policy "
-            "because they could not be resolved (reason 'unresolved_source')."
+            "addressed to the assistant or are held by the rule for documents filtered by version 0.1.0 "
+            "(policy 'withhold'), and documents withheld under any policy because they could not be "
+            "resolved (reason 'unresolved_source')."
         ),
     )
     flagged_sources: list[ScreenedSourceOut] = Field(
         default_factory=list,
         description=(
-            "Documents with text addressed to the assistant that were kept in context: verified "
-            "documents, or any document under policy 'flag'."
+            "Documents with text addressed to the assistant, or held by the rule for documents filtered "
+            "by version 0.1.0, that were kept in context: verified documents, or any document under "
+            "policy 'flag'."
         ),
     )
 

@@ -10,6 +10,7 @@ export type SetDocumentTrust = (documentId: string, trustLevel: TrustLevel) => P
 
 const REASONS: Record<string, string> = {
     assistant_directed_text: "Contains text addressed to the assistant.",
+    legacy_filtered_text: "An earlier version removed phrases from this document that cannot be checked now.",
     unresolved_source: "Could not be matched to a stored document, so it could not be checked.",
 };
 
@@ -165,7 +166,7 @@ function MarkVerified({ source, onSetTrust }: { source: ScreenedSource; onSetTru
     );
 }
 
-/** Documents kept out of the answer because they contain text addressed to the assistant. */
+/** Documents kept out of the answer by source screening, each with its reason. */
 export function WithheldSourcesNotice({
     sources,
     onSetTrust,
@@ -209,16 +210,19 @@ export function WithheldSourcesNotice({
     );
 }
 
-/** Documents with text addressed to the assistant that were still used. Quieter than withheld. */
+/** Documents screening flagged that were still used. Quieter than withheld. */
 export function FlaggedSourcesNote({ sources }: { sources: ScreenedSource[] }) {
     if (sources.length === 0) return null;
     const count = sources.length;
+    const allDirected = sources.every(source => source.reason === "assistant_directed_text");
     return (
         <section aria-label="Flagged sources" data-testid="flagged-sources" className="rounded-lg border border-border/60 px-4 py-3 text-xs text-muted-foreground">
             <p className="flex items-start gap-2">
                 <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>
-                    {count} {plural(count, "source contains", "sources contain")} text addressed to the assistant and {plural(count, "was", "were")} still used.
+                    {allDirected
+                        ? `${count} ${plural(count, "source contains", "sources contain")} text addressed to the assistant and ${plural(count, "was", "were")} still used.`
+                        : `${count} flagged ${plural(count, "source was", "sources were")} still used.`}
                 </span>
             </p>
             <ul className="mt-2 space-y-2 pl-5">
@@ -228,6 +232,7 @@ export function FlaggedSourcesNote({ sources }: { sources: ScreenedSource[] }) {
                             <span className="min-w-0 break-words text-foreground/90">{source.title}</span>
                             <TrustLabel level={source.trust_level} />
                         </div>
+                        {!allDirected && <p>{describeScreeningReason(source.reason)}</p>}
                         <p>
                             {source.trust_level === "verified"
                                 ? "Kept because it is marked verified."

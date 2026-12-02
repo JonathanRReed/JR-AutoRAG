@@ -10,8 +10,10 @@ way.
 At query time every retrieved document is assessed once per request, by its
 exact stored id. An unverified document that contains text addressed to the
 assistant is withheld from every model input when the policy is
-``withhold``. With policy ``flag``, or when the document is verified, it is
-kept and reported as flagged. The decision is per document, so sibling chunks
+``withhold``. So is a document stored by version 0.1.0 whose filtered
+phrases cannot be explained as technical text (see ``legacy_filter``). With
+policy ``flag``, or when the document is verified, it is kept and reported as
+flagged. The decision is per document, so sibling chunks
 and derived summaries of a withheld document are dropped as well.
 
 Screening fails closed: evidence whose stored document cannot be resolved
@@ -36,6 +38,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .directive_detector import DETECTOR_NAME, DETECTOR_VERSION, DirectiveScan, detect_assistant_directives
 from .documents import LEGACY_AUTHORITY_METADATA_KEYS, TrustRecord, content_sha256
+from .legacy_filter import LEGACY_FILTER_NAME, LEGACY_FILTER_VERSION, LegacyFilterCheck, check_legacy_document
 
 if TYPE_CHECKING:
     from .documents import Document, DocumentStore
@@ -52,6 +55,10 @@ POLICY_FLAG = "flag"
 
 REASON_ASSISTANT_DIRECTED = "assistant_directed_text"
 REASON_UNRESOLVED_SOURCE = "unresolved_source"
+# Held only because version 0.1.0 removed phrases from it that cannot be told
+# apart from text addressed to the assistant. The evidence is the removal, not
+# text that is still there.
+REASON_LEGACY_FILTERED = "legacy_filtered_text"
 
 PROMPT_INJECTION_CATEGORIES_KEY = "prompt_injection_categories"
 LANGEXTRACT_SKIPPED_KEY = "langextract_skipped"
@@ -249,11 +256,20 @@ class ScreeningReport:
         return [a for a in self.withheld if a.unresolved]
 
     @property
+    def legacy_withheld(self) -> list[SourceAssessment]:
+        return [a for a in self.withheld if a.reason == REASON_LEGACY_FILTERED]
+
+    @property
     def anything_withheld(self) -> bool:
         return bool(self.withheld) or self.unidentified_chunks > 0
 
     def notice(self) -> str:
-        return withheld_notice(len(self.directed_withheld), len(self.unresolved) + (1 if self.unidentified_chunks else 0))
+        legacy = len(self.legacy_withheld)
+        return withheld_notice(
+            len(self.directed_withheld) - legacy,
+            len(self.unresolved) + (1 if self.unidentified_chunks else 0),
+            legacy=legacy,
+        )
 
     def step_details(self) -> dict[str, Any]:
         assessed = [a for a in self.assessments.values() if not a.unresolved]
@@ -303,7 +319,7 @@ def current_screening_report() -> ScreeningReport | None:
     return _CURRENT_REPORT.get()
 
 
-def withheld_notice(count: int, unresolved: int = 0) -> str:
+def withheld_notice(count: int, unresolved: int = 0, legacy: int = 0) -> str:
     """User-facing notice. It never contains document text."""
     parts = []
     if count == 1:
@@ -315,6 +331,16 @@ def withheld_notice(count: int, unresolved: int = 0) -> str:
         parts.append(
             f"Note: {count} retrieved sources were withheld because they contain text addressed to the "
             "assistant. See withheld sources."
+        )
+    if legacy == 1:
+        parts.append(
+            "Note: 1 retrieved source was withheld because an earlier version removed phrases from it "
+            "that cannot be checked now. See withheld sources."
+        )
+    elif legacy > 1:
+        parts.append(
+            f"Note: {legacy} retrieved sources were withheld because an earlier version removed phrases "
+            "from them that cannot be checked now. See withheld sources."
         )
     if unresolved:
         parts.append(
@@ -338,6 +364,7 @@ class SourceScreener:
         self._store = document_store
         self._policy_getter = policy_getter or (lambda: POLICY_WITHHOLD)
         self._scan_cache: dict[str, tuple[str, DirectiveScan]] = {}
+        self._legacy_cache: dict[str, tuple[str, LegacyFilterCheck]] = {}
         self._lock = Lock()
 
     def set_document_store(self, document_store: DocumentStore | None) -> None:
@@ -373,7 +400,11 @@ class SourceScreener:
         if noter is None:
             return self.screening_revision()
         try:
-            return int(noter(policy=self.policy(), detector_version=DETECTOR_VERSION))
+            return int(noter(
+                policy=self.policy(),
+                detector_version=DETECTOR_VERSION,
+                legacy_filter_version=LEGACY_FILTER_VERSION,
+            ))
         except Exception:
             logger.warning("Could not record the screening inputs", exc_info=True)
             return None
@@ -432,6 +463,22 @@ class SourceScreener:
         store_directive_scan(self._store, document.id, scan, document.text)
         return scan
 
+    def _legacy_check(self, document: Document) -> LegacyFilterCheck:
+        """The 0.1.0 phrase-filter check for this text and metadata. Computed, never stored."""
+        metadata = document.metadata or {}
+        key = json.dumps(
+            [content_sha256(document.text), {k: str(v) for k, v in metadata.items() if k.startswith("prompt_injection_")}],
+            sort_keys=True,
+        )
+        with self._lock:
+            cached = self._legacy_cache.get(document.id)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        check = check_legacy_document(document.text, metadata)
+        with self._lock:
+            self._legacy_cache[document.id] = (key, check)
+        return check
+
     def _unresolved_assessment(self, doc_id: str) -> SourceAssessment:
         return SourceAssessment(
             document_id=doc_id,
@@ -459,17 +506,23 @@ class SourceScreener:
             trust = effective_trust(document, self._trust_record(doc_id))
             scan = self._scan(document)
             guard_categories = _model_directed_categories(document)
+            legacy = self._legacy_check(document)
         except _Unresolved:
             assessment = self._unresolved_assessment(doc_id)
         except Exception:
             logger.warning("Source screening failed for %s", doc_id, exc_info=True)
             assessment = self._unresolved_assessment(doc_id)
         else:
-            directed = scan.detected or bool(guard_categories)
+            current = scan.detected or bool(guard_categories)
+            directed = current or legacy.held
             detectors: list[str] = []
             if scan.detected:
                 detectors.append(DETECTOR_NAME)
             detectors.extend(f"prompt_guard:{category}" for category in guard_categories)
+            spans = list(scan.spans) if scan.detected else []
+            if legacy.held:
+                detectors.append(LEGACY_FILTER_NAME)
+                spans.extend(legacy.excerpts)
             policy = report.policy if report is not None else self.policy()
             assessment = SourceAssessment(
                 document_id=document.id,
@@ -478,7 +531,8 @@ class SourceScreener:
                 assistant_directed=directed,
                 withheld=directed and trust == TRUST_UNVERIFIED and policy == POLICY_WITHHOLD,
                 detectors=detectors,
-                matched_spans=list(scan.spans) if scan.detected else [],
+                matched_spans=spans,
+                reason=REASON_ASSISTANT_DIRECTED if current or not legacy.held else REASON_LEGACY_FILTERED,
                 content_sha256=digest,
             )
         if report is not None:
@@ -559,6 +613,7 @@ __all__ = [
     "POLICY_WITHHOLD",
     "PROMPT_INJECTION_CATEGORIES_KEY",
     "REASON_ASSISTANT_DIRECTED",
+    "REASON_LEGACY_FILTERED",
     "REASON_UNRESOLVED_SOURCE",
     "SERVER_OWNED_METADATA_KEYS",
     "ScreeningReport",
