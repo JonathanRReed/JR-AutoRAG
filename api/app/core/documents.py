@@ -8,6 +8,7 @@ import json
 import sqlite3
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
@@ -107,6 +108,20 @@ class DocumentStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_documents_title_norm ON documents(title_normalized)"
         )
+        # When the stored text was written, for retention. Server-owned: the
+        # ``created_at`` in metadata is written by clients and never read for
+        # age. Rows stored before this column existed take ``updated_at``,
+        # which metadata-only writes also moved, so the backfill can only make
+        # a document look newer than it is. That errs toward keeping data.
+        columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(documents)")}
+        if "text_stored_at" not in columns:
+            try:
+                self._conn.execute("ALTER TABLE documents ADD COLUMN text_stored_at REAL")
+            except sqlite3.OperationalError as exc:
+                # Another process opening the same store added it first.
+                if "duplicate column" not in str(exc).lower():
+                    raise
+        self._conn.execute("UPDATE documents SET text_stored_at = updated_at WHERE text_stored_at IS NULL")
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS meta (
@@ -220,10 +235,10 @@ class DocumentStore:
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO documents
-                (id, title, title_normalized, text, metadata_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                (id, title, title_normalized, text, metadata_json, updated_at, text_stored_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (doc_id, title, normalized, text, metadata_json, updated_at),
+                (doc_id, title, normalized, text, metadata_json, updated_at, updated_at),
             )
         self._conn.commit()
         self._touch_mutation()
@@ -292,16 +307,18 @@ class DocumentStore:
         updated_at = time.time()
         self._conn.execute(
             """
-            INSERT INTO documents (id, title, title_normalized, text, metadata_json, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO documents (id, title, title_normalized, text, metadata_json, updated_at, text_stored_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 title=excluded.title,
                 title_normalized=excluded.title_normalized,
                 text=excluded.text,
                 metadata_json=excluded.metadata_json,
-                updated_at=excluded.updated_at
+                updated_at=excluded.updated_at,
+                text_stored_at=CASE WHEN documents.text = excluded.text
+                    THEN documents.text_stored_at ELSE excluded.text_stored_at END
             """,
-            (doc.id, doc.title, normalized, doc.text, metadata_json, updated_at),
+            (doc.id, doc.title, normalized, doc.text, metadata_json, updated_at, updated_at),
         )
         # A trust decision covers the text it was made for. When the text
         # changes the record is deleted in the same transaction, so restoring
@@ -417,6 +434,55 @@ class DocumentStore:
             del self._docs[doc_id]
             if normalized in self._title_index:
                 del self._title_index[normalized]
+
+    def stored_before(self, cutoff: float) -> list[tuple[str, str, float]]:
+        """Documents whose text was stored before ``cutoff``: (id, title, text_stored_at), oldest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, title, text_stored_at FROM documents WHERE text_stored_at < ? ORDER BY text_stored_at",
+                (cutoff,),
+            ).fetchall()
+        return [(row["id"], row["title"], float(row["text_stored_at"])) for row in rows]
+
+    def delete_if_stored_before(
+        self, doc_id: str, cutoff: float, before_commit: Callable[[], None] | None = None
+    ) -> bool:
+        """Delete a document only if its text is still older than ``cutoff``.
+
+        The condition is checked by the DELETE itself, so text written under
+        the same id since the caller looked is kept. Returns whether a row
+        was deleted; trust and scan rows go with it in the same transaction.
+
+        ``before_commit`` runs after the row is deleted and before the
+        transaction commits. If it raises, the deletion is rolled back, so a
+        caller that writes its audit entry there never deletes without one.
+        """
+        with self._lock:
+            # As delete() does: pick up another process's changes before this
+            # one moves the mutation marker past them.
+            self._refresh_if_needed()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                deleted = self._conn.execute(
+                    "DELETE FROM documents WHERE id = ? AND text_stored_at < ?", (doc_id, cutoff)
+                ).rowcount
+                if deleted:
+                    self._conn.execute("DELETE FROM document_trust WHERE doc_id = ?", (doc_id,))
+                    self._conn.execute("DELETE FROM document_scans WHERE doc_id = ?", (doc_id,))
+                    self._advance_screening_revision_in_transaction()
+                    if before_commit is not None:
+                        before_commit()
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            if not deleted:
+                return False
+            self._touch_mutation()
+            doc = self._docs.pop(doc_id, None)
+            if doc is not None and self._title_index.get(self._normalize_title(doc.title)) == doc_id:
+                del self._title_index[self._normalize_title(doc.title)]
+            return True
 
     def clear(self) -> None:
         with self._lock:

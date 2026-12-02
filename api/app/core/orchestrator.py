@@ -3793,6 +3793,28 @@ Be helpful, accurate, and concise."""
         """
         return self._last_trace_bundle
 
+    def forget_trace_bundle_before(self, cutoff: datetime, dry_run: bool = False) -> bool:
+        """Drop the last trace bundle if it was created before ``cutoff``, for retention.
+
+        With ``dry_run`` it only says whether it would.
+        """
+        bundle = self._last_trace_bundle
+        if bundle is None:
+            return False
+        try:
+            created = datetime.fromisoformat(bundle.created_at)
+        except ValueError:
+            created = None
+        if created is not None and created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        # A bundle whose time cannot be read is dropped: its age is unknown.
+        if created is None or created < cutoff:
+            # Only the bundle that was checked: a query may have published a new one.
+            if not dry_run and self._last_trace_bundle is bundle:
+                self._last_trace_bundle = None
+            return True
+        return False
+
     def export_trace_json(self) -> str | None:
         """Export last trace bundle as JSON string (E1).
 

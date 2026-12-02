@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from typing import Any
 from urllib.parse import urlparse
 
 from ..schemas.security import SecurityPostureCheck, SecurityPostureResponse, SecurityPostureSettings
@@ -55,7 +56,72 @@ def _pii_redaction_check(state: PIIRedactionState) -> SecurityPostureCheck:
     )
 
 
-def build_security_posture(pii_redaction: PIIRedactionState | None = None) -> SecurityPostureResponse:
+def _retention_check(state: dict[str, Any], deployment_profile: str | None) -> SecurityPostureCheck:
+    """``state`` is ``retention.status()``."""
+    mode = state["enforcement"]
+    periods = f"documents {state['document_retention_days']} days, traces {state['trace_retention_days']} days"
+    zero = [
+        name for name in ("document_retention_days", "trace_retention_days") if state[name] == 0
+    ]
+    if deployment_profile == "client_safe" and (mode != "enforce" or zero):
+        return SecurityPostureCheck(
+            id="retention",
+            status="fail",
+            message="Retention is not enforced for a client-safe install",
+            detail=(
+                f"retention_enforcement is '{mode}' ({periods})."
+                + (f" Zero days turns off deletion for: {', '.join(zero)}." if zero else "")
+                + f" Past the period: {state['overdue']['documents']} document(s), {state['overdue']['traces']} trace(s)."
+            ),
+            remediation=(
+                "Set data_policy.retention_enforcement=enforce and both retention periods above zero."
+            ),
+        )
+    overdue = state["overdue"]
+    if mode != "enforce":
+        message = "Retention periods are reported, not enforced"
+    elif state.get("last_error"):
+        message = "The last retention run failed"
+    elif overdue["documents"] or overdue["traces"]:
+        message = "Data is past the retention period and waits for the next run"
+    elif zero:
+        # Enforced for one store and switched off for the other is not "enforced".
+        return SecurityPostureCheck(
+            id="retention",
+            status="warn",
+            message="A retention period of zero turns deletion off",
+            detail=f"retention_enforcement is '{mode}' ({periods}). Nothing is deleted for: {', '.join(zero)}.",
+            remediation="Set the period above zero, or keep it at zero if that data should never expire.",
+        )
+    else:
+        return SecurityPostureCheck(
+            id="retention",
+            status="pass",
+            message="Retention is enforced",
+            detail=f"{periods}. Deleted at startup and hourly.",
+        )
+    return SecurityPostureCheck(
+        id="retention",
+        status="warn",
+        message=message,
+        detail=(
+            f"retention_enforcement is '{mode}' ({periods}). "
+            f"Past the period: {overdue['documents']} document(s), {overdue['traces']} trace(s)."
+            + (f" Zero days turns off deletion for: {', '.join(zero)}." if zero else "")
+        ),
+        remediation=(
+            "Read last_error under retention in /config/policy, or delete with POST /retention/purge?dry_run=false."
+            if mode == "enforce" else
+            "Set data_policy.retention_enforcement=enforce, or delete with POST /retention/purge?dry_run=false."
+        ),
+    )
+
+
+def build_security_posture(
+    pii_redaction: PIIRedactionState | None = None,
+    retention: dict[str, Any] | None = None,
+    deployment_profile: str | None = None,
+) -> SecurityPostureResponse:
     """Return a redacted operator-facing security posture report."""
     auth_enabled = _truthy("AUTORAG_AUTH_ENABLED")
     api_keys_configured = _api_keys_configured()
@@ -181,6 +247,9 @@ def build_security_posture(pii_redaction: PIIRedactionState | None = None) -> Se
 
     if pii_redaction is not None:
         checks.append(_pii_redaction_check(pii_redaction))
+
+    if retention is not None:
+        checks.append(_retention_check(retention, deployment_profile))
 
     recommendations = [
         check.remediation

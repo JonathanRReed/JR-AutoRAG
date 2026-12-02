@@ -1060,6 +1060,13 @@ class HybridRetrievalEngine:
         with self._index_lock:
             self._reset_index_data()
             self._indexed_source_hashes = self._source_hashes(docs)
+        # The saved files hold the text of the index being replaced, including
+        # documents deleted since. Remove them first: an empty corpus saves
+        # nothing, and a build without a graph or trees does not overwrite
+        # the old graph and tree files.
+        persistence = self._get_persistence()
+        if persistence:
+            persistence.delete_index("default")
         print(f"HybridRetrievalEngine: Building index for {len(docs)} documents...")
 
         def emit(stage: str, current: int, total: int) -> None:

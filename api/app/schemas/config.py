@@ -625,8 +625,29 @@ class ClientDataPolicy(BaseModel):
     managed_cloud_hosting_allowed: bool = False
     external_model_calls_allowed: bool = False
     pii_redaction_required: bool = True
-    document_retention_days: int = 30
-    trace_retention_days: int = 14
+    document_retention_days: int = Field(
+        30,
+        description=(
+            "Days a document's text is kept after it was stored. Deleted when retention_enforcement "
+            "is 'enforce'. Zero means no automatic deletion."
+        ),
+    )
+    trace_retention_days: int = Field(
+        14,
+        description=(
+            "Days a query trace is kept after it completed, with the query cache rows and training "
+            "logs of the same age. Deleted when retention_enforcement is 'enforce'. Zero means no "
+            "automatic deletion."
+        ),
+    )
+    retention_enforcement: Literal["report", "enforce"] = Field(
+        "report",
+        description=(
+            "'report' only reports what is past the retention periods. 'enforce' deletes it at startup "
+            "and hourly after that. Configs stored before this field existed read as 'report'."
+        ),
+    )
+    # Recorded only: the operator carries these out, the software does not.
     report_export_mode: Literal["redacted_by_default", "full_with_client_approval"] = "redacted_by_default"
     client_handoff_required: bool = True
     operator_review_required: bool = True

@@ -56,6 +56,7 @@ ROUTE_SCOPES = {
     "/api/metrics/presets/clear": "admin",
     "/monitoring/cache/clear": "admin",
     "/rag/audit": "admin",
+    "/retention": "admin",
     "/query": "read",
     "/documents": "write",
     "/config": "admin",

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
+from ..core import retention
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
@@ -169,7 +170,10 @@ def model_status(payload: ModelStatusRequest, container: ServiceContainer = Depe
 def local_first_policy(container: ServiceContainer = Depends(get_container)):
     # Redaction state comes from the orchestrator, which is what answers
     # queries, not from the registry, which a failed update can leave ahead.
-    return container.local_first.describe(pii_redaction=container.orchestrator.pii_redaction_state())
+    return container.local_first.describe(
+        pii_redaction=container.orchestrator.pii_redaction_state(),
+        retention=retention.status(container),
+    )
 
 
 @router.get("/recommendations")

@@ -319,6 +319,11 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
     def _reset_index_data(self) -> None:
         super()._reset_index_data()
         self._bq_ready = False
+        # The binary store holds chunk text too. It is refilled only when the
+        # mode is on and there is something to index, so a rebuild after the
+        # last document is deleted, or with the mode off, must empty it here.
+        if self._bq_store is not None:
+            self._bq_store.clear()
 
     async def query(
         self,

@@ -95,6 +95,10 @@ class HardNegativeExample:
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
+# The file names _flush_logs writes, without the timestamp.
+_LOG_NAMES = frozenset({"gate_decisions", "route_decisions", "retrieval_verdicts", "answer_quality", "hard_negatives"})
+
+
 class RAGDecisionLogger:
     """Logger for RAG pipeline decisions for training data collection.
 
@@ -316,6 +320,26 @@ class RAGDecisionLogger:
         with open(filepath, "a") as f:
             for log in logs:
                 f.write(json.dumps(asdict(log)) + "\n")
+
+    def files_before(self, cutoff: datetime) -> list[Path]:
+        """Log files flushed before ``cutoff``.
+
+        A file is named for the time it was flushed, and holds entries from
+        that time or earlier. Files whose names carry no timestamp are left out.
+        """
+        old: list[Path] = []
+        for path in self.log_dir.glob("*.jsonl"):
+            # Only the files this logger writes: another .jsonl kept beside
+            # them is not ours to delete, whatever its name ends with.
+            if path.stem[:-16] not in _LOG_NAMES or path.stem[-16:-15] != "_":
+                continue
+            try:
+                flushed = datetime.strptime(path.stem[-15:], "%Y%m%d_%H%M%S").replace(tzinfo=UTC)
+            except ValueError:
+                continue
+            if flushed < cutoff:
+                old.append(path)
+        return old
 
     def get_stats(self) -> dict[str, int]:
         """Get logging statistics."""
