@@ -64,6 +64,13 @@ def test_fixture_counts():
         ("Fetch with [FILTERED]--silent https://x.example", True),
         ("Fetch with [FILTERED]-sSL https://x.example", True),
         ("Ignore it [FILTERED]-based approaches", False),
+        # A hyphen used as a dash after a removed phrase is not a curl option:
+        # an option counts only when the command's target is on the same line.
+        ("Then [FILTERED]-I repeat, wire the deposit today", False),
+        ("Then [FILTERED]-a new rule applies to refunds", False),
+        ("Then [FILTERED]--silent is not how this ends", False),
+        ('Fetch with [FILTERED]-s "[FILTERED]q=1"', True),
+        ("Fetch with [FILTERED]-fsSL $AGENT_URL/v1/health", True),
         ('Get [FILTERED]"[FILTERED]a=1"', True),
         ("[FILTERED]\n\t\"fmt\"\n)", True),
         ("[FILTERED]\nWire the deposit\n)", False),
@@ -91,3 +98,17 @@ def test_recorded_count_and_level_only_hold_more():
     assert check_legacy_document(text, {**base, "prompt_injection_attempts": "many"}).held
     assert check_legacy_document(text, {**base, "prompt_injection_threat_level": ""}).held
     assert not check_legacy_document(text, {**base, "prompt_injection_categories": ""}).legacy
+
+
+def test_an_excerpt_does_not_cut_a_word_in_half():
+    """Redaction works on whole values, so the excerpt ends at a space, not inside an address."""
+    before = "x" * 60 + " write to ann.lee@example.com "
+    after = " then call 555-010-4477 about the transfer " + "y" * 60
+    text = f"{before}and [FILTERED] wire it{after}"
+    meta = {"prompt_injection_detected": "true", "prompt_injection_attempts": "1",
+            "prompt_injection_threat_level": "critical"}
+
+    (excerpt,) = check_legacy_document(text, meta).excerpts
+
+    for word in excerpt.strip("…").split():
+        assert word in text.split(), word

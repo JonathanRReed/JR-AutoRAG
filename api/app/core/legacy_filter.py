@@ -21,8 +21,9 @@ not withhold for leaves behind:
   several lines.
 - a URL with a query string. The pattern took everything up to the last
   ``?``, so ``key=`` follows the marker directly.
-- ``curl `` or ``wget ``. The pattern took the space after the command, so an
-  option, a URL, a ``$VAR`` or a quoted one of those follows with no space.
+- ``curl `` or ``wget ``. The pattern took the space after the command, so a
+  URL, a ``$VAR`` or a quoted one of those follows with no space, or an option
+  with the command's target further along the same line.
 - markup: ``<script>`` (its ``</script>`` follows), ``javascript:`` (inside an
   attribute value), ``onclick=`` or ``onerror=`` (inside a tag, with the
   attribute value following).
@@ -76,6 +77,7 @@ _FETCH_TARGET = re.compile(
     r"""|-(?=[A-Za-z]*[a-z])(?=[A-Za-z]*[A-Z])[A-Za-z]{2,5}-?(?=[\s"'=]|$)"""
     rf"""|--(?:{"|".join(re.escape(option) for option in _FETCH_LONG_OPTIONS)})(?=[\s"'=]|$)"""
 )
+_FETCH_LINE_TARGET = re.compile(r"https?://|\$[A-Za-z_{]|\blocalhost\b|" + re.escape("[FILTERED]"))
 _TAG_LIKE = re.compile(r"</?[A-Za-z][^<>]*>")
 _SCRIPT_END = re.compile(r"</script\s*>", re.IGNORECASE)
 _OPEN_TAG_BEFORE = re.compile(r"<[A-Za-z][^<>]*\s$")
@@ -254,8 +256,16 @@ def _is_markup(text: str, pos: int) -> bool:
 
 
 def _is_fetch_command(text: str, end: int) -> bool:
-    if _FETCH_TARGET.match(text, end):
-        return True
+    match = _FETCH_TARGET.match(text, end)
+    if match:
+        if not match.group().startswith("-"):
+            return True
+        # An option alone is not enough: prose uses a hyphen as a dash, as in
+        # "[FILTERED]-I repeat". It counts only when the command's target, a
+        # URL, a variable or another marker, is further along the same line.
+        line_end = text.find("\n", end)
+        line_end = len(text) if line_end < 0 else line_end
+        return bool(_FETCH_LINE_TARGET.search(text, match.end(), line_end))
     # curl "https://host/path?key=value": the URL became a marker of its own.
     quote = 1 if text[end:end + 1] in {'"', "'"} else 0
     target = end + quote
@@ -268,6 +278,12 @@ def _excerpt(text: str, pos: int) -> str:
     line_end = len(text) if line_end < 0 else line_end
     start = max(line_start, pos - _EXCERPT_CONTEXT)
     stop = min(line_end, pos + len(MARKER) + _EXCERPT_CONTEXT)
+    # End at a space, not inside a word: redaction recognises whole values,
+    # and half an address or number would pass it.
+    while start > line_start and not text[start - 1].isspace() and pos - start < 2 * _EXCERPT_CONTEXT:
+        start -= 1
+    while stop < line_end and not text[stop].isspace() and stop - pos < 2 * _EXCERPT_CONTEXT + len(MARKER):
+        stop += 1
     excerpt = " ".join(text[start:stop].split())
     return f"{'…' if start > line_start else ''}{excerpt}{'…' if stop < line_end else ''}"
 
