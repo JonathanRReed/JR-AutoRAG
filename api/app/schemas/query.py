@@ -36,6 +36,16 @@ def conversation_id_error(value: str | None) -> str | None:
     return None
 
 
+class HistoryTurn(BaseModel):
+    """One earlier chat turn. Fields other than these are ignored."""
+
+    role: str
+    content: str
+    # The screening_proof the server returned with this answer. An assistant
+    # turn is sent to a model only when it verifies (issue #200).
+    screening_proof: str | None = None
+
+
 class QueryRequest(BaseModel):
     question: str = Field(..., max_length=MAX_QUESTION_LENGTH, description="The question to answer")
     document_ids: list[str] | None = Field(
@@ -43,7 +53,7 @@ class QueryRequest(BaseModel):
         max_length=MAX_DOCUMENT_IDS,
         description="Optional document scope for retrieval.",
     )
-    history: list[dict[str, str]] | None = None
+    history: list[HistoryTurn] | None = None
     # Checked by the query routes with conversation_id_error().
     conversation_id: str | None = None
     query_mode: Literal["grounded", "open_domain"] | None = None
@@ -131,6 +141,22 @@ class QueryResponse(BaseModel):
             "Documents with text addressed to the assistant, or held by the rule for documents filtered "
             "by version 0.1.0, that were kept in context: verified documents, or any document under "
             "policy 'flag'."
+        ),
+    )
+    screening_proof: str | None = Field(
+        default=None,
+        description=(
+            "Proof that this server returned this exact answer under the current screening settings. "
+            "Send it back with the answer in history; an answer without a valid proof is not sent to a "
+            "model. Null when screening changed while the request ran."
+        ),
+    )
+    history_turns_withheld: list[int] = Field(
+        default_factory=list,
+        description=(
+            "Indexes into the request's history of the assistant turns not sent to a model, because "
+            "their proof was missing or was made under earlier screening settings. The user turns "
+            "that led to each were not sent either."
         ),
     )
 

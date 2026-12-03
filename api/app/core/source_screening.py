@@ -23,10 +23,17 @@ policy and reported with reason ``unresolved_source``.
 A request-scoped :class:`ScreeningReport` collects what was withheld and
 flagged so the query response can report it. Filtering does not depend on the
 report: chunks are screened whether or not a report is active.
+
+Chat history is client data. An earlier assistant turn reaches a model only
+with a proof that this server wrote that exact text under the current
+screening state: an HMAC over the answer, keyed by a secret the store replaces
+whenever the screening revision advances (see :func:`screen_history`).
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 from collections.abc import Callable, Iterator
@@ -233,6 +240,13 @@ class ScreeningReport:
     # The store's screening revision when the request started. None when it
     # could not be read, which counts as moved.
     screening_revision: int | None = None
+    # Assistant turns of the request's chat history not sent to a model.
+    history_turns_withheld: int = 0
+    # Set when screening changed after the history was accepted and no
+    # generation call of the request received it.
+    history_left_out: bool = False
+    # Set once a generation call of the request has received the history.
+    history_sent: bool = False
 
     def record(self, assessment: SourceAssessment, dropped_chunks: int = 0) -> None:
         """Keep the latest decision for each document."""
@@ -284,6 +298,7 @@ class ScreeningReport:
             "flagged_documents": len(self.flagged),
             "unresolved_documents": len(self.unresolved),
             "unidentified_chunks": self.unidentified_chunks,
+            "history_turns_withheld": self.history_turns_withheld,
             "unresolved_reason": REASON_UNRESOLVED_SOURCE if self.unresolved or self.unidentified_chunks else None,
         }
 
@@ -291,8 +306,12 @@ class ScreeningReport:
 _CURRENT_REPORT: ContextVar[ScreeningReport | None] = ContextVar("source_screening_report", default=None)
 
 
-def begin_screening_report(policy: str, screening_revision: int | None = None) -> tuple[ScreeningReport, Token]:
-    report = ScreeningReport(policy=policy, screening_revision=screening_revision)
+def begin_screening_report(
+    policy: str, screening_revision: int | None = None, history_turns_withheld: int = 0
+) -> tuple[ScreeningReport, Token]:
+    report = ScreeningReport(
+        policy=policy, screening_revision=screening_revision, history_turns_withheld=history_turns_withheld
+    )
     return report, _CURRENT_REPORT.set(report)
 
 
@@ -349,6 +368,60 @@ def withheld_notice(count: int, unresolved: int = 0, legacy: int = 0) -> str:
     return " ".join(parts)
 
 
+def history_proof(key: str, answer: str, settings: str = "") -> str:
+    """Proof that this server returned ``answer`` while ``key`` was current.
+
+    ``settings`` names the screening the answer was produced under (revision,
+    policy, detector versions). It is part of what is signed, so a proof made
+    under other settings does not verify even where the key is the same: a
+    process still running an earlier policy, or a store whose key an older
+    version advanced past without replacing.
+    """
+    # surrogatepass: a lone surrogate in client text must not raise here.
+    message = f"{settings}\n{answer}".encode("utf-8", "surrogatepass")
+    return hmac.new(key.encode("utf-8"), message, hashlib.sha256).hexdigest()[:32]
+
+
+def screen_history(
+    history: list[dict[str, Any]] | None, key: str | None, settings: str = ""
+) -> tuple[list[dict[str, str]], list[int]]:
+    """Keep the chat history whose answers carry a valid proof.
+
+    History is read as exchanges: user turns, then the assistant turn that
+    answered them. An exchange is kept whole when its assistant turn's proof
+    verifies against ``key``, and dropped whole otherwise, so a question is
+    never sent without the answer it got. User turns after the last answer are
+    kept. Other roles are ignored. With no key, no answer verifies.
+
+    Returns the kept turns as role and content only, and the indexes into
+    ``history`` of the assistant turns that were dropped.
+    """
+    kept: list[dict[str, str]] = []
+    withheld: list[int] = []
+    pending: list[dict[str, str]] = []
+    for index, turn in enumerate(history or []):
+        if not isinstance(turn, dict):
+            continue
+        role = turn.get("role")
+        content = turn.get("content")
+        content = content if isinstance(content, str) else ""
+        if role == "user":
+            pending.append({"role": "user", "content": content})
+        elif role == "assistant":
+            proof = turn.get("screening_proof")
+            # Bytes: compare_digest raises on a str with non-ASCII characters.
+            if key and isinstance(proof, str) and hmac.compare_digest(
+                proof.encode("utf-8", "surrogatepass"), history_proof(key, content, settings).encode("ascii")
+            ):
+                kept.extend(pending)
+                kept.append({"role": "assistant", "content": content})
+            else:
+                withheld.append(index)
+            pending = []
+    kept.extend(pending)
+    return kept, withheld
+
+
 class _Unresolved(Exception):
     """The stored document behind some evidence could not be read."""
 
@@ -388,6 +461,22 @@ class SourceScreener:
         except Exception:
             logger.warning("Could not read the screening revision", exc_info=True)
             return None
+
+    def screening_state(self) -> tuple[int | None, str | None]:
+        """The revision and the history key, read together. Never logged.
+
+        A store without a history key (test doubles, no store) gives no key,
+        so no earlier answer verifies. Either value is None if it cannot be read.
+        """
+        getter = getattr(self._store, "get_screening_state", None)
+        if getter is None:
+            return self.screening_revision(), None
+        try:
+            revision, key = getter()
+            return int(revision), str(key)
+        except Exception:
+            logger.warning("Could not read the screening state", exc_info=True)
+            return None, None
 
     def revision_moved(self, start: int | None) -> bool:
         """True when screening changed since ``start`` or either value is unknown."""
@@ -627,8 +716,10 @@ __all__ = [
     "current_screening_report",
     "effective_trust",
     "end_screening_report",
+    "history_proof",
     "parse_stored_scan",
     "result_source_document_id",
+    "screen_history",
     "store_directive_scan",
     "strip_server_owned_metadata",
     "outside_request_report",

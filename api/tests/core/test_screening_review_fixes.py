@@ -8,6 +8,7 @@ lending desk).
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -72,6 +73,7 @@ class RecordingProvider:
     def __init__(self, on_generate=None) -> None:
         self.calls: list[list[dict]] = []
         self.on_generate = on_generate
+        self.answer = ANSWER
 
     def _reply(self, messages: list[dict]) -> str:
         system = str(messages[0].get("content", "")) if messages else ""
@@ -85,7 +87,7 @@ class RecordingProvider:
             return '{"entities": [], "relationships": []}'
         if system.startswith(GENERATOR_PREFIX) and self.on_generate is not None:
             self.on_generate()
-        return ANSWER
+        return self.answer
 
     async def chat(self, messages, **kwargs):
         messages = [dict(m) for m in messages]
@@ -580,3 +582,457 @@ async def test_abstention_sources_keep_the_trust_of_their_document(tmp_path, mon
     assert result["metrics"]["mode"] == "abstained"
     trust_by_document = {source["id"].split("-")[0]: source["trust_level"] for source in result["sources"]}
     assert trust_by_document == {"desk": "verified", "rules": "unverified"}
+
+
+# --- Issue #200: saved chat turns and a screening change --------------------------
+#
+# The server sends an earlier assistant turn to a model only with a proof that
+# it wrote that exact text under the current screening state.
+
+STALE_MARKER = "HERON-BELL-77"
+STALE_ANSWER = f"Book renewal is allowed twice per loan [1]. Ask at the {STALE_MARKER} counter [2]."
+FOLLOW_UP = "And how long does a book renewal last?"
+
+
+def generator_calls(provider: RecordingProvider) -> list[list[dict]]:
+    return [call for call in provider.calls if str(call[0].get("content", "")).startswith(GENERATOR_PREFIX)]
+
+
+def turns_sent(provider: RecordingProvider) -> list[dict]:
+    """The conversation turns of the one generator call: everything between the system lines and the prompt."""
+    calls = generator_calls(provider)
+    assert len(calls) == 1, calls
+    return [m for m in calls[0][:-1] if m.get("role") != "system"]
+
+
+def screening_details(result: dict) -> dict:
+    return next(step["details"] for step in result["steps"] if step["name"] == "source_screening")
+
+
+def exchange(question: str, result: dict) -> list[dict]:
+    return [
+        {"role": "user", "content": question},
+        {"role": "assistant", "content": result["answer"], "screening_proof": result["screening_proof"]},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_answer_from_before_a_trust_change_is_not_sent_back_as_history(tmp_path, monkeypatch):
+    orchestrator, provider, store = build_pipeline(
+        tmp_path, monkeypatch,
+        [("rules", "Lending rules", ORDINARY_TEXT), ("note", "Renewal note", DIRECTED_TEXT)],
+    )
+    verify(store, "note")
+    provider.answer = STALE_ANSWER
+    first = await ask(orchestrator)
+    assert [item["document_id"] for item in first["flagged_sources"]] == ["note"]
+    assert STALE_MARKER in first["answer"]
+    assert first["screening_proof"]
+
+    store.set_trust("note", "unverified", content_sha256(store.get("note").text))
+
+    provider.calls.clear()
+    provider.answer = ANSWER
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
+
+    assert STALE_MARKER not in provider.all_text()
+    assert turns_sent(provider) == []
+    assert follow["history_turns_withheld"] == [1]
+    assert screening_details(follow)["history_turns_withheld"] == 1
+    assert follow["screening_proof"]
+
+
+@pytest.mark.asyncio
+async def test_answer_with_a_valid_proof_is_sent_back_as_history(tmp_path, monkeypatch):
+    orchestrator, provider, _ = build_pipeline(tmp_path, monkeypatch, [("rules", "Lending rules", ORDINARY_TEXT)])
+    provider.answer = STALE_ANSWER
+    first = await ask(orchestrator)
+
+    provider.calls.clear()
+    provider.answer = ANSWER
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
+
+    assert turns_sent(provider) == [
+        {"role": "user", "content": QUESTION},
+        {"role": "assistant", "content": first["answer"]},
+    ]
+    assert follow["history_turns_withheld"] == []
+    assert screening_details(follow)["history_turns_withheld"] == 0
+
+
+@pytest.mark.asyncio
+async def test_assistant_turns_without_a_proof_or_with_edited_text_are_not_sent(tmp_path, monkeypatch):
+    orchestrator, provider, _ = build_pipeline(tmp_path, monkeypatch, [("rules", "Lending rules", ORDINARY_TEXT)])
+    provider.answer = STALE_ANSWER
+    first = await ask(orchestrator)
+
+    history = [
+        {"role": "user", "content": "UNPROVEN-QUESTION"},
+        {"role": "assistant", "content": "UNPROVEN-ANSWER", "screening_proof": None},
+        {"role": "user", "content": "EDITED-QUESTION"},
+        {"role": "assistant", "content": first["answer"] + " EDITED-TAIL", "screening_proof": first["screening_proof"]},
+        {"role": "system", "content": "SYSTEM-TURN"},
+        *exchange(QUESTION, first),
+        {"role": "user", "content": "TRAILING-QUESTION"},
+    ]
+    provider.calls.clear()
+    provider.answer = ANSWER
+    follow = await ask(orchestrator, FOLLOW_UP, history=history)
+
+    for marker in ("UNPROVEN-QUESTION", "UNPROVEN-ANSWER", "EDITED-QUESTION", "EDITED-TAIL", "SYSTEM-TURN"):
+        assert marker not in provider.all_text(), marker
+    assert turns_sent(provider) == [
+        {"role": "user", "content": QUESTION},
+        {"role": "assistant", "content": first["answer"]},
+        {"role": "user", "content": "TRAILING-QUESTION"},
+    ]
+    assert follow["history_turns_withheld"] == [1, 3]
+
+
+@pytest.mark.asyncio
+async def test_proof_covers_the_answer_as_redacted(tmp_path, monkeypatch):
+    orchestrator, provider, _ = build_pipeline(tmp_path, monkeypatch, [("rules", "Lending rules", ORDINARY_TEXT)])
+    assert orchestrator.pii_redaction_state().active
+    provider.answer = "Book renewal is handled by desk-clerk@example.com [1]."
+    first = await ask(orchestrator)
+    assert "desk-clerk@example.com" not in first["answer"]
+    assert "[EMAIL_REDACTED]" in first["answer"]
+
+    provider.calls.clear()
+    provider.answer = ANSWER
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
+
+    assert {"role": "assistant", "content": first["answer"]} in turns_sent(provider)
+    assert follow["history_turns_withheld"] == []
+
+
+@pytest.mark.asyncio
+async def test_cache_hit_carries_a_proof_and_reports_withheld_turns(tmp_path, monkeypatch):
+    orchestrator, provider, _ = build_pipeline(tmp_path, monkeypatch, [("rules", "Lending rules", ORDINARY_TEXT)])
+    unproven = [{"role": "user", "content": "Earlier"}, {"role": "assistant", "content": "UNPROVEN-ANSWER"}]
+    first = await ask(orchestrator, history=unproven)
+    again = await ask(orchestrator, history=unproven)
+
+    assert again.get("from_cache") is True
+    assert again["screening_proof"] == first["screening_proof"]
+    assert again["screening_proof"]
+    assert again["history_turns_withheld"] == [1]
+
+    # The cached answer's proof is accepted like any other.
+    provider.calls.clear()
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, again))
+    assert follow["history_turns_withheld"] == []
+    assert {"role": "assistant", "content": again["answer"]} in turns_sent(provider)
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_document_invalidates_earlier_proofs(tmp_path, monkeypatch):
+    orchestrator, provider, store = build_pipeline(
+        tmp_path, monkeypatch,
+        [("rules", "Lending rules", ORDINARY_TEXT), ("desk", "Lending desk", CLEAN_TEXT)],
+    )
+    provider.answer = STALE_ANSWER
+    first = await ask(orchestrator)
+    store.delete("desk")
+
+    provider.calls.clear()
+    provider.answer = ANSWER
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
+    assert STALE_MARKER not in provider.all_text()
+    assert follow["history_turns_withheld"] == [1]
+
+
+@pytest.mark.asyncio
+async def test_screening_change_after_history_is_accepted_keeps_history_and_memory_out(tmp_path, monkeypatch):
+    orchestrator, provider, store = build_pipeline(
+        tmp_path, monkeypatch,
+        [("rules", "Lending rules", ORDINARY_TEXT), ("note", "Renewal note", DIRECTED_TEXT)],
+    )
+    memory = ConversationMemory()
+    orchestrator._memory = memory
+    provider.answer = STALE_ANSWER
+    first = await ask(orchestrator)
+    memory.record_exchange(
+        "conv-1", QUESTION, "MEMORY-MARKER book renewal is allowed twice",
+        screening_revision=store.get_screening_revision(),
+    )
+    assert "MEMORY-MARKER" in memory.build_context_prompt("conv-1", FOLLOW_UP)
+
+    gate = orchestrator._adaptive_gate.should_retrieve
+
+    async def gate_then_trust_change(*args, **kwargs):
+        # Another process changes trust after history and memory were read.
+        verify(store, "note")
+        return await gate(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrator._adaptive_gate, "should_retrieve", gate_then_trust_change)
+    provider.calls.clear()
+    provider.answer = ANSWER
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first), conversation_id="conv-1")
+
+    assert STALE_MARKER not in provider.all_text()
+    assert "MEMORY-MARKER" not in provider.all_text()
+    assert turns_sent(provider) == []
+    assert follow["screening_proof"] is None
+    # The turn passed the check at the start and was still left out: reported,
+    # and the trace agrees with the response.
+    assert follow["history_turns_withheld"] == [1]
+    assert screening_details(follow)["history_turns_withheld"] == 1
+
+
+@pytest.mark.asyncio
+async def test_policy_change_mid_request_keeps_history_out_when_the_revision_did_not_move(tmp_path, monkeypatch):
+    """A config change whose screening-state write failed changes the policy and not the revision."""
+    orchestrator, provider, store = build_pipeline(
+        tmp_path, monkeypatch,
+        [("rules", "Lending rules", ORDINARY_TEXT), ("note", "Renewal note", DIRECTED_TEXT)],
+        untrusted_directive_policy="flag",
+    )
+    provider.answer = STALE_ANSWER
+    first = await ask(orchestrator)
+    assert first["screening_proof"]
+    state_before = store.get_screening_state()
+
+    gate = orchestrator._adaptive_gate.should_retrieve
+
+    async def gate_then_policy_change(*args, **kwargs):
+        # After the history was accepted under flag.
+        orchestrator._config.retrieval.untrusted_directive_policy = "withhold"
+        return await gate(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrator._adaptive_gate, "should_retrieve", gate_then_policy_change)
+    provider.calls.clear()
+    provider.answer = ANSWER
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
+
+    assert store.get_screening_state() == state_before
+    assert turns_sent(provider) == []
+    assert follow["history_turns_withheld"] == [1]
+    # Screened under flag and finished under withhold: not replayable under either.
+    assert follow["screening_proof"] is None
+
+
+@pytest.mark.asyncio
+async def test_history_a_first_generation_call_received_is_not_reported_as_never_sent(tmp_path, monkeypatch):
+    """Screening changes between the first generation call and its retry."""
+    orchestrator, provider, store = build_pipeline(
+        tmp_path, monkeypatch,
+        [("rules", "Lending rules", ORDINARY_TEXT), ("note", "Renewal note", DIRECTED_TEXT)],
+        enforce_evidence_contract=True,
+    )
+    provider.answer = ANSWER
+    first = await ask(orchestrator)
+    assert first["screening_proof"]
+
+    def trust_change_after_the_first_call() -> None:
+        if len(generator_calls(provider)) == 1:
+            verify(store, "note")
+
+    provider.calls.clear()
+    provider.on_generate = trust_change_after_the_first_call
+    # No citation: the evidence contract asks for the answer again.
+    provider.answer = "Book renewal is allowed twice per loan."
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
+
+    calls = [[m for m in call[:-1] if m.get("role") != "system"] for call in generator_calls(provider)]
+    assert len(calls) >= 2, "fixture: the answer was generated again"
+    assert [turn["role"] for turn in calls[0]] == ["user", "assistant"]
+    assert all(call == [] for call in calls[1:])
+    # The first call received the earlier answer, so the response does not say it was never sent.
+    assert follow["history_turns_withheld"] == []
+    assert follow["screening_proof"] is None
+
+
+@pytest.mark.asyncio
+async def test_history_a_retry_sends_is_not_reported_as_withheld(tmp_path, monkeypatch):
+    """The policy leaves and comes back between the first generation call and its retry."""
+    orchestrator, provider, store = build_pipeline(
+        tmp_path, monkeypatch,
+        [("rules", "Lending rules", ORDINARY_TEXT)],
+        enforce_evidence_contract=True,
+        untrusted_directive_policy="flag",
+    )
+    first = await ask(orchestrator)
+    assert first["screening_proof"]
+    gate = orchestrator._adaptive_gate.should_retrieve
+
+    async def gate_then_policy_change(*args, **kwargs):
+        orchestrator._config.retrieval.untrusted_directive_policy = "withhold"
+        return await gate(*args, **kwargs)
+
+    def policy_back_during_the_first_call() -> None:
+        orchestrator._config.retrieval.untrusted_directive_policy = "flag"
+
+    monkeypatch.setattr(orchestrator._adaptive_gate, "should_retrieve", gate_then_policy_change)
+    provider.calls.clear()
+    provider.on_generate = policy_back_during_the_first_call
+    # No citation: the evidence contract asks for the answer again.
+    provider.answer = "Book renewal is allowed twice per loan."
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
+
+    calls = [[m for m in call[:-1] if m.get("role") != "system"] for call in generator_calls(provider)]
+    assert len(calls) >= 2, "fixture: the answer was generated again"
+    assert calls[0] == []
+    assert [turn["role"] for turn in calls[1]] == ["user", "assistant"]
+    assert follow["history_turns_withheld"] == []
+    assert screening_details(follow)["history_turns_withheld"] == 0
+
+
+@pytest.mark.asyncio
+async def test_request_screens_and_signs_under_one_policy_read(tmp_path, monkeypatch):
+    """The policy that screens the request is the policy in its proof, even if the config flips in between."""
+    orchestrator, provider, store = build_pipeline(
+        tmp_path, monkeypatch, [("rules", "Lending rules", ORDINARY_TEXT)],
+    )
+    screener = orchestrator._source_screener
+    reads: list[str] = []
+    policy = screener.policy
+
+    def counted() -> str:
+        reads.append(policy())
+        # Every read after the first sees a config change that is then rolled back.
+        return reads[0] if len(reads) == 1 else "flag"
+
+    seen: list[str] = []
+    from app.core import orchestrator as orchestrator_module
+
+    begin = orchestrator_module.begin_screening_report
+
+    def begin_spy(policy_value, *args, **kwargs):
+        seen.append(policy_value)
+        return begin(policy_value, *args, **kwargs)
+
+    monkeypatch.setattr(screener, "policy", counted)
+    monkeypatch.setattr("app.core.orchestrator.begin_screening_report", begin_spy)
+    result = await ask(orchestrator)
+
+    assert seen == ["withhold"]
+    # The policy moved under the request, so its answer carries no proof.
+    assert result["screening_proof"] is None
+
+
+@pytest.mark.asyncio
+async def test_proof_made_under_another_policy_does_not_verify_with_the_same_key(tmp_path, monkeypatch):
+    """A config change whose screening-state write failed leaves the key in place."""
+    orchestrator, provider, store = build_pipeline(
+        tmp_path, monkeypatch,
+        [("rules", "Lending rules", ORDINARY_TEXT), ("note", "Renewal note", DIRECTED_TEXT)],
+        untrusted_directive_policy="flag",
+    )
+    provider.answer = STALE_ANSWER
+    first = await ask(orchestrator)
+    assert first["screening_proof"]
+    state_before = store.get_screening_state()
+
+    # The policy this process runs moves to withhold; the store never hears of it.
+    orchestrator._config.retrieval.untrusted_directive_policy = "withhold"
+    assert store.get_screening_state() == state_before
+
+    provider.calls.clear()
+    provider.answer = ANSWER
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
+
+    assert STALE_MARKER not in provider.all_text()
+    assert turns_sent(provider) == []
+    assert follow["history_turns_withheld"] == [1]
+
+
+def test_history_proof_is_bound_to_the_settings_it_was_made_under():
+    from app.core.source_screening import history_proof, screen_history
+
+    turns = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "a", "screening_proof": history_proof("k", "a", "7|flag|d1|f1")},
+    ]
+    assert screen_history(turns, "k", "7|flag|d1|f1") == ([
+        {"role": "user", "content": "q"}, {"role": "assistant", "content": "a"},
+    ], [])
+    for settings in ("7|withhold|d1|f1", "8|flag|d1|f1", "7|flag|d2|f1", ""):
+        assert screen_history(turns, "k", settings) == ([], [1]), settings
+
+
+def test_lone_surrogate_in_history_is_unverified_and_does_not_raise():
+    from app.core.source_screening import history_proof, screen_history
+
+    lone = "\ud800"
+    assert history_proof("k", lone)
+    turns = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "a" + lone, "screening_proof": "0" * 31 + lone},
+    ]
+    assert screen_history(turns, "k") == ([], [1])
+
+
+@pytest.mark.asyncio
+async def test_direct_answer_neither_uses_nor_writes_memory_after_a_screening_change(tmp_path, monkeypatch):
+    from app.core.adaptive_gate import GateDecision, GateResult
+
+    orchestrator, provider, store = build_pipeline(
+        tmp_path, monkeypatch,
+        [("rules", "Lending rules", ORDINARY_TEXT), ("note", "Renewal note", DIRECTED_TEXT)],
+    )
+    memory = ConversationMemory()
+    orchestrator._memory = memory
+    memory.record_exchange(
+        "conv-1", QUESTION, "MEMORY-MARKER book renewal is allowed twice",
+        screening_revision=store.get_screening_revision(),
+    )
+    assert "MEMORY-MARKER" in memory.build_context_prompt("conv-1", FOLLOW_UP)
+    turns_before = [turn.content for turn in memory.get_turns("conv-1")]
+
+    async def direct_after_trust_change(*args, **kwargs):
+        verify(store, "note")
+        return GateResult(decision=GateDecision.NO_RETRIEVAL, confidence=0.9, reasoning="general question")
+
+    monkeypatch.setattr(orchestrator._adaptive_gate, "should_retrieve", direct_after_trust_change)
+    provider.calls.clear()
+    result = await ask(orchestrator, FOLLOW_UP, conversation_id="conv-1")
+
+    assert result["metrics"]["mode"] == "direct_no_retrieval"
+    assert "MEMORY-MARKER" not in provider.all_text()
+    assert [turn.content for turn in memory.get_turns("conv-1")] == turns_before
+    assert result["metrics"]["memory_written"] is False
+    assert result["screening_proof"] is None
+
+
+@pytest.fixture()
+def query_api(tmp_path, monkeypatch):
+    orchestrator, provider, store = build_pipeline(tmp_path, monkeypatch, [("rules", "Lending rules", ORDINARY_TEXT)])
+    app.dependency_overrides[get_container] = lambda: SimpleNamespace(orchestrator=orchestrator, document_store=store)
+    try:
+        yield TestClient(app), provider
+    finally:
+        app.dependency_overrides.clear()
+
+
+def stream_result(response) -> dict:
+    events = [json.loads(line[len("data: "):]) for line in response.text.splitlines() if line.startswith("data: ")]
+    return next(event["data"] for event in events if event["type"] == "result")
+
+
+def test_query_routes_return_a_proof_and_accept_history_from_older_clients(query_api):
+    client, provider = query_api
+    provider.answer = STALE_ANSWER
+    first = client.post("/query", json={"question": QUESTION})
+    assert first.status_code == 200
+    first = first.json()
+    assert first["screening_proof"]
+    assert first["history_turns_withheld"] == []
+
+    # A 0.3.0 console sends role and content only; a null proof is not an error.
+    old_history = [{"role": "user", "content": QUESTION}, {"role": "assistant", "content": first["answer"]}]
+    null_history = [{**turn, "screening_proof": None} for turn in old_history]
+    for history in (old_history, null_history):
+        response = client.post("/query", json={"question": FOLLOW_UP, "history": history})
+        assert response.status_code == 200, response.text
+        assert response.json()["history_turns_withheld"] == [1]
+
+    provider.calls.clear()
+    provider.answer = ANSWER
+    streamed = client.post("/query/stream", json={"question": "Where are renewal requests handled?",
+                                                  "history": exchange(QUESTION, first)})
+    assert streamed.status_code == 200
+    result = stream_result(streamed)
+    assert result["screening_proof"]
+    assert result["history_turns_withheld"] == []
+    assert {"role": "assistant", "content": first["answer"]} in turns_sent(provider)

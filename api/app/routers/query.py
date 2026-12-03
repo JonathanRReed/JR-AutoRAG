@@ -461,6 +461,13 @@ def _check_conversation_id(payload: QueryRequest) -> None:
         raise HTTPException(status_code=422, detail=error)
 
 
+def _history(payload: QueryRequest) -> list[dict] | None:
+    """The request's history as plain dicts, proofs included; the orchestrator decides what is sent."""
+    if payload.history is None:
+        return None
+    return [turn.model_dump() for turn in payload.history]
+
+
 @router.post("", response_model=QueryResponse)
 async def ask(
     payload: QueryRequest,
@@ -481,7 +488,7 @@ async def ask(
     result = await container.orchestrator.answer(
         payload.question,
         document_ids=document_ids,
-        history=payload.history,
+        history=_history(payload),
         conversation_id=memory_conversation_id,
         query_mode=QueryMode(payload.query_mode) if payload.query_mode else None,
         cache_scope=cache_scope,
@@ -536,7 +543,7 @@ async def ask_stream(
                 on_token=on_token,
                 on_stage=on_stage,
                 on_progress=on_progress,
-                history=payload.history,
+                history=_history(payload),
                 conversation_id=memory_conversation_id,
                 query_mode=(
                     QueryMode(payload.query_mode) if payload.query_mode else None
