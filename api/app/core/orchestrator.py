@@ -626,10 +626,16 @@ class Orchestrator:
         return self._source_screener.screening_revision()
 
     def _screening_changed_during_request(self) -> bool:
-        """True when the screening revision moved since this request started."""
+        """True when the screening revision or the policy moved since this request started.
+
+        The policy is compared as well as the revision: a config change whose
+        screening-state write failed changes the policy and not the revision.
+        """
         report = current_screening_report()
         start = report.screening_revision if report is not None else None
-        return self._source_screener.revision_moved(start)
+        if self._source_screener.revision_moved(start):
+            return True
+        return report is not None and self._source_screener.policy() != report.policy
 
     def _artifact_is_current(self, doc_id: str) -> bool:
         """True only when a derived artifact provably came from the text now stored.
@@ -1302,11 +1308,12 @@ class Orchestrator:
         # that proves which earlier answers were written under it. Only the
         # exchanges whose answer verifies go any further.
         screening_revision, history_key = self._source_screener.screening_state()
+        # The policy is read once. The request screens under this value and
+        # its answer is signed with it, so the two cannot disagree.
+        screening_policy = self._source_screener.policy()
         # Signed with the answer: a proof made under another policy or
         # detector does not verify here, whatever the key.
-        proof_settings = (
-            f"{screening_revision}|{self._source_screener.policy()}|{DETECTOR_VERSION}|{LEGACY_FILTER_VERSION}"
-        )
+        proof_settings = f"{screening_revision}|{screening_policy}|{DETECTOR_VERSION}|{LEGACY_FILTER_VERSION}"
         answer_indexes = [
             index for index, turn in enumerate(history or [])
             if isinstance(turn, dict) and turn.get("role") == "assistant"
@@ -1328,6 +1335,7 @@ class Orchestrator:
                 cache_scope=cache_scope,
                 redactor=redactor,
                 screening_revision=screening_revision,
+                screening_policy=screening_policy,
                 history_turns_withheld=len(history_withheld),
                 history_note=history_note,
             )
@@ -1344,7 +1352,7 @@ class Orchestrator:
             # generation call sent none of it.
             history_withheld = answer_indexes
         return self._stamp_history_screening(
-            result, screening_revision, history_key, history_withheld, proof_settings
+            result, screening_revision, history_key, history_withheld, proof_settings, screening_policy
         )
 
     def _stamp_history_screening(
@@ -1354,12 +1362,14 @@ class Orchestrator:
         history_key: str | None,
         history_withheld: list[int],
         proof_settings: str = "",
+        screening_policy: str | None = None,
     ) -> dict:
         """Add the history fields on the way out, so a cache hit carries them too.
 
         The proof covers the answer exactly as returned, after redaction. There
-        is none when the screening revision moved during the request or the
-        state could not be read: that answer is not sent back as history.
+        is none when the screening revision or the policy moved during the
+        request, or the state could not be read: that answer is not sent back
+        as history.
         """
         if not isinstance(result, dict):
             return result
@@ -1369,6 +1379,7 @@ class Orchestrator:
             history_key is not None
             and isinstance(answer_text, str)
             and not self._source_screener.revision_moved(screening_revision)
+            and (screening_policy is None or self._source_screener.policy() == screening_policy)
         )
         result["screening_proof"] = history_proof(history_key, answer_text, proof_settings) if proven else None
         return result
@@ -1389,6 +1400,7 @@ class Orchestrator:
         *,
         redactor: _RequestRedactor,
         screening_revision: int | None,
+        screening_policy: str | None = None,
         history_turns_withheld: int = 0,
         history_note: dict[str, bool] | None = None,
     ) -> dict:
@@ -1398,7 +1410,7 @@ class Orchestrator:
         report collects what was withheld and flagged for the response.
         """
         report, token = begin_screening_report(
-            self._source_screener.policy(), screening_revision, history_turns_withheld
+            screening_policy or self._source_screener.policy(), screening_revision, history_turns_withheld
         )
         try:
             result = await self._answer(
@@ -2883,11 +2895,18 @@ For each question:
                             # History and memory were accepted under the screening
                             # the request started with. If it moved since, send neither.
                             screening_moved = self._screening_changed_during_request()
-                            if screening_moved and history:
-                                # Reported, so a client can mark these turns.
-                                request_report = current_screening_report()
-                                if request_report is not None:
+                            request_report = current_screening_report()
+                            if history and request_report is not None:
+                                if not screening_moved:
+                                    request_report.history_sent = True
+                                elif not request_report.history_sent and not request_report.history_left_out:
+                                    # No model call of this request received these
+                                    # turns. Reported, in the response and in the
+                                    # trace, so a client can mark them.
                                     request_report.history_left_out = True
+                                    request_report.history_turns_withheld += sum(
+                                        1 for turn in history if turn.get("role") == "assistant"
+                                    )
                             if memory_context and not screening_moved:
                                 messages.append({"role": "system", "content": memory_context})
                             # Inject history if available (Phase 12)

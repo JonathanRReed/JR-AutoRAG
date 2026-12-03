@@ -242,9 +242,11 @@ class ScreeningReport:
     screening_revision: int | None = None
     # Assistant turns of the request's chat history not sent to a model.
     history_turns_withheld: int = 0
-    # Set when screening changed after the history was accepted and the
-    # generation call left all of it out.
+    # Set when screening changed after the history was accepted and no
+    # generation call of the request received it.
     history_left_out: bool = False
+    # Set once a generation call of the request has received the history.
+    history_sent: bool = False
 
     def record(self, assessment: SourceAssessment, dropped_chunks: int = 0) -> None:
         """Keep the latest decision for each document."""

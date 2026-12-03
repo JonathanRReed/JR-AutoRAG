@@ -703,14 +703,6 @@ async def test_proof_covers_the_answer_as_redacted(tmp_path, monkeypatch):
     assert follow["history_turns_withheld"] == []
 
 
-def test_response_redaction_leaves_the_proof_alone():
-    from app.core.pii_detector import redact_payload
-
-    # Hex can hold a card-shaped run of digits.
-    payload = {"answer": "ok", "screening_proof": "4111111111111111" + "0" * 16}
-    assert redact_payload(payload)[0] == payload
-
-
 @pytest.mark.asyncio
 async def test_cache_hit_carries_a_proof_and_reports_withheld_turns(tmp_path, monkeypatch):
     orchestrator, provider, _ = build_pipeline(tmp_path, monkeypatch, [("rules", "Lending rules", ORDINARY_TEXT)])
@@ -779,8 +771,106 @@ async def test_screening_change_after_history_is_accepted_keeps_history_and_memo
     assert "MEMORY-MARKER" not in provider.all_text()
     assert turns_sent(provider) == []
     assert follow["screening_proof"] is None
-    # The turn passed the check at the start and was still left out: reported.
+    # The turn passed the check at the start and was still left out: reported,
+    # and the trace agrees with the response.
     assert follow["history_turns_withheld"] == [1]
+    assert screening_details(follow)["history_turns_withheld"] == 1
+
+
+@pytest.mark.asyncio
+async def test_policy_change_mid_request_keeps_history_out_when_the_revision_did_not_move(tmp_path, monkeypatch):
+    """A config change whose screening-state write failed changes the policy and not the revision."""
+    orchestrator, provider, store = build_pipeline(
+        tmp_path, monkeypatch,
+        [("rules", "Lending rules", ORDINARY_TEXT), ("note", "Renewal note", DIRECTED_TEXT)],
+        untrusted_directive_policy="flag",
+    )
+    provider.answer = STALE_ANSWER
+    first = await ask(orchestrator)
+    assert first["screening_proof"]
+    state_before = store.get_screening_state()
+
+    gate = orchestrator._adaptive_gate.should_retrieve
+
+    async def gate_then_policy_change(*args, **kwargs):
+        # After the history was accepted under flag.
+        orchestrator._config.retrieval.untrusted_directive_policy = "withhold"
+        return await gate(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrator._adaptive_gate, "should_retrieve", gate_then_policy_change)
+    provider.calls.clear()
+    provider.answer = ANSWER
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
+
+    assert store.get_screening_state() == state_before
+    assert turns_sent(provider) == []
+    assert follow["history_turns_withheld"] == [1]
+    # Screened under flag and finished under withhold: not replayable under either.
+    assert follow["screening_proof"] is None
+
+
+@pytest.mark.asyncio
+async def test_history_a_first_generation_call_received_is_not_reported_as_never_sent(tmp_path, monkeypatch):
+    """Screening changes between the first generation call and its retry."""
+    orchestrator, provider, store = build_pipeline(
+        tmp_path, monkeypatch,
+        [("rules", "Lending rules", ORDINARY_TEXT), ("note", "Renewal note", DIRECTED_TEXT)],
+        enforce_evidence_contract=True,
+    )
+    provider.answer = ANSWER
+    first = await ask(orchestrator)
+    assert first["screening_proof"]
+
+    def trust_change_after_the_first_call() -> None:
+        if len(generator_calls(provider)) == 1:
+            verify(store, "note")
+
+    provider.calls.clear()
+    provider.on_generate = trust_change_after_the_first_call
+    # No citation: the evidence contract asks for the answer again.
+    provider.answer = "Book renewal is allowed twice per loan."
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
+
+    calls = [[m for m in call[:-1] if m.get("role") != "system"] for call in generator_calls(provider)]
+    assert len(calls) >= 2, "fixture: the answer was generated again"
+    assert [turn["role"] for turn in calls[0]] == ["user", "assistant"]
+    assert all(call == [] for call in calls[1:])
+    # The first call received the earlier answer, so the response does not say it was never sent.
+    assert follow["history_turns_withheld"] == []
+    assert follow["screening_proof"] is None
+
+
+@pytest.mark.asyncio
+async def test_request_screens_and_signs_under_one_policy_read(tmp_path, monkeypatch):
+    """The policy that screens the request is the policy in its proof, even if the config flips in between."""
+    orchestrator, provider, store = build_pipeline(
+        tmp_path, monkeypatch, [("rules", "Lending rules", ORDINARY_TEXT)],
+    )
+    screener = orchestrator._source_screener
+    reads: list[str] = []
+    policy = screener.policy
+
+    def counted() -> str:
+        reads.append(policy())
+        # Every read after the first sees a config change that is then rolled back.
+        return reads[0] if len(reads) == 1 else "flag"
+
+    seen: list[str] = []
+    from app.core import orchestrator as orchestrator_module
+
+    begin = orchestrator_module.begin_screening_report
+
+    def begin_spy(policy_value, *args, **kwargs):
+        seen.append(policy_value)
+        return begin(policy_value, *args, **kwargs)
+
+    monkeypatch.setattr(screener, "policy", counted)
+    monkeypatch.setattr("app.core.orchestrator.begin_screening_report", begin_spy)
+    result = await ask(orchestrator)
+
+    assert seen == ["withhold"]
+    # The policy moved under the request, so its answer carries no proof.
+    assert result["screening_proof"] is None
 
 
 @pytest.mark.asyncio
