@@ -136,6 +136,48 @@ def _artifact_files(container: ServiceContainer) -> list[str]:
     return sorted(path.name for path in directory.glob("*.json"))
 
 
+@pytest.mark.parametrize("route", ROUTES)
+def test_derived_text_is_forgotten_before_any_other_cleanup_runs(env, monkeypatch, route) -> None:
+    """A build that began before the delete must be stopped before slow cleanup starts.
+
+    The ACL removal (the cache clearing, for the retention purge) is the first
+    cleanup step after the row is gone. By the time it runs, the builder's
+    generation has moved and nothing derived is held or on disk.
+    """
+    client, container = env
+    _setup(client, container, route)
+    orchestrator = container.orchestrator
+    builder = orchestrator._artifact_builder
+    generation_before = builder.generation
+    seen: list[dict] = []
+
+    def spy(original):
+        def run(*args, **kwargs):
+            seen.append({
+                "generation_moved": builder.generation > generation_before,
+                "graph": orchestrator._graph_rag,
+                "trees": dict(orchestrator._document_trees),
+                "chunks": list(orchestrator._chunk_records),
+                "builder_graph": builder.get_graph(),
+                "files": [n for n in _artifact_files(container) if n.startswith(("graph_", "hierarchy_"))],
+            })
+            return original(*args, **kwargs)
+        return run
+
+    if route == "retention":
+        monkeypatch.setattr(container.memory, "clear_all", spy(container.memory.clear_all))
+    else:
+        store = document_acl._acl_store
+        monkeypatch.setattr(store, "delete", spy(store.delete))
+        monkeypatch.setattr(store, "clear", spy(store.clear))
+    _delete(client, container, route)
+
+    assert seen, "fixture: the first cleanup step ran"
+    assert seen[0] == {
+        "generation_moved": True, "graph": None, "trees": {}, "chunks": [], "builder_graph": None, "files": [],
+    }
+
+
 def _setup(client: TestClient, container: ServiceContainer, route: str) -> str:
     """Store the document to delete and one to keep, derive text from both, and return the marker."""
     _ingest(client, "Kept memo", f"{KEPT_MARKER} The kept memo covers the reading room hours.")

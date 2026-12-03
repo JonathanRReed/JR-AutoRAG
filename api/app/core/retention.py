@@ -195,6 +195,14 @@ def _purge_documents(container: Any, planned: RetentionPlan, result: dict[str, A
                 before_commit=lambda details=details: _audit_delete(details, user_id, ip_address),
             ):
                 deleted.append(doc.id)
+                # At once, before the next row and the cleanup below: a graph
+                # or tree build that began before this delete starts no
+                # further model call and publishes nothing. A failure is
+                # raised by the forget step below.
+                try:
+                    container.orchestrator.forget_derived_artifacts()
+                except Exception:
+                    logger.exception("Could not forget derived artifacts right after a retention delete")
     finally:
         result["documents_deleted"] = len(deleted)
         if deleted:

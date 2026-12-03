@@ -10,7 +10,7 @@ from ..core.document_acl import get_acl_enforcer, get_acl_store, resolve_acl_def
 from ..core.documents import content_sha256
 from ..core.onboarding import create_onboarding_flow, get_example_queries, get_sample_documents
 from . import audit_trail
-from .documents import _forget_conversations, _rebuild_index_after_delete
+from .documents import _forget_conversations, _forget_derived_at_once, _rebuild_index_after_delete
 from ..services import ServiceContainer, get_container
 
 router = APIRouter(prefix="/onboarding", tags=["onboarding"])
@@ -178,6 +178,7 @@ def clear_demo_corpus(
             # Noted once the row is gone: if its ACL cannot be removed, or a
             # later document fails, what was deleted is still cleaned up.
             removed.append(doc)
+            _forget_derived_at_once(container)
             get_acl_store().delete(doc.id)
     finally:
         deleted = len(removed)

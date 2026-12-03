@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 
 from ..core.audit import AuditAction
@@ -29,6 +31,8 @@ from ..schemas.documents import (
 from ..services import ServiceContainer, get_container
 from . import audit_trail
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/documents", tags=["documents"])
 
 
@@ -50,6 +54,20 @@ def _create_acl_for_new_document(document_id: str, request: Request) -> None:
         enforcer.create_acl_for_document(document_id, owner=owner_id, public=public)
 
 
+def _forget_derived_at_once(container: ServiceContainer) -> None:
+    """The first thing after a row is deleted, with no other cleanup in front of it.
+
+    A graph or tree build that began before the delete holds the deleted
+    text. From here it starts no further model call and publishes nothing,
+    however long the ACL removal and the index rebuild then take. A failure
+    is logged and not raised: the rebuild step forgets again and reports it.
+    """
+    try:
+        container.orchestrator.forget_derived_artifacts()
+    except Exception:
+        logger.exception("Could not forget derived artifacts right after a delete")
+
+
 def _rebuild_index_after_delete(container: ServiceContainer) -> None:
     """Forget what was built from documents, rebuild the index, then take the rebuilt copies.
 
@@ -68,6 +86,7 @@ def _rebuild_index_after_delete(container: ServiceContainer) -> None:
 def _remove_document(document_id: str, container: ServiceContainer) -> None:
     """Delete a document, its ACL, its index entries, derived graph and trees, cached answers and stored turns."""
     container.document_store.delete(document_id)
+    _forget_derived_at_once(container)
     try:
         try:
             get_acl_store().delete(document_id)
@@ -307,6 +326,7 @@ def delete_all_documents(
 
     count = len(container.document_store.list())
     container.document_store.clear()
+    _forget_derived_at_once(container)
     try:
         try:
             get_acl_store().clear()
