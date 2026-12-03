@@ -4,7 +4,7 @@
 
 ### Uploading a Markdown file keeps its text and removes only the markup
 
-([#220](https://github.com/JonathanRReed/JR-AutoRAG/issues/220), fixed in [#PR](https://github.com/JonathanRReed/JR-AutoRAG/pull/PR))
+([#220](https://github.com/JonathanRReed/JR-AutoRAG/issues/220), fixed in [#222](https://github.com/JonathanRReed/JR-AutoRAG/pull/222))
 
 A `.md` upload used to lose every `#`, `*`, backtick and `>` in the file, and every `- ` too, wherever they were. So "C#" was stored as "C", "5 * 3" as "5  3", "3 - 5 percent" as "3 5 percent", and `print(a*b)` in a code block as `print(ab)`. Now only the markup goes, and the same characters stay where they are part of the text. Pasted text and `.txt` files were never affected.
 
