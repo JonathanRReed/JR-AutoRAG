@@ -85,7 +85,7 @@ export function PresetSelector({ value, onChange, disabled, compact }: PresetSel
                             className={`
                                 relative flex flex-col items-center gap-1 p-3 rounded-lg border transition-all
                                 ${isActive
-                                    ? "border-primary bg-primary/10 shadow-md"
+                                    ? "border-primary bg-primary/10! shadow-md"
                                     : "border-border hover:border-primary/50 hover:bg-muted/50"
                                 }
                                 ${disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"}
