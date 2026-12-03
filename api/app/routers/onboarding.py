@@ -171,26 +171,31 @@ def clear_demo_corpus(
     for doc in demo_docs:
         _ensure_document_write_access(doc.id, request)
 
-    deleted = 0
-    for doc in demo_docs:
-        container.document_store.delete(doc.id)
-        get_acl_store().delete(doc.id)
-        deleted += 1
-    if deleted:
-        try:
-            _rebuild_index_after_delete(container)
-            _forget_conversations(container)
-        finally:
-            # After the rebuild and always attempted, as in the other delete
-            # routes. Every document's artifact is tried even if one fails.
-            failed: Exception | None = None
-            for doc in demo_docs:
-                try:
-                    container.ingest.remove_document_artifacts(doc.id)
-                except Exception as exc:
-                    failed = failed or exc
-            if failed is not None:
-                raise failed
+    removed: list = []
+    try:
+        for doc in demo_docs:
+            container.document_store.delete(doc.id)
+            # Noted once the row is gone: if its ACL cannot be removed, or a
+            # later document fails, what was deleted is still cleaned up.
+            removed.append(doc)
+            get_acl_store().delete(doc.id)
+    finally:
+        deleted = len(removed)
+        if deleted:
+            try:
+                _rebuild_index_after_delete(container)
+                _forget_conversations(container)
+            finally:
+                # After the rebuild and always attempted, as in the other delete
+                # routes. Every document's artifact is tried even if one fails.
+                failed: Exception | None = None
+                for doc in removed:
+                    try:
+                        container.ingest.remove_document_artifacts(doc.id)
+                    except Exception as exc:
+                        failed = failed or exc
+                if failed is not None:
+                    raise failed
     audit_trail.record(request, AuditAction.DELETE, {
         "source": "demo_clear",
         "documents": [{"id": doc.id, "title": doc.title} for doc in demo_docs],

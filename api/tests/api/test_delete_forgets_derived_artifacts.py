@@ -203,6 +203,8 @@ def test_trees_for_the_documents_that_remain_are_still_served(env, route) -> Non
 
     _, raptor = _served(client)
     assert KEPT_MARKER in json.dumps(raptor)
+    # The status the console reads agrees: the trees the rebuild brought back are ready.
+    assert container.orchestrator._artifact_builder.progress.raptor.status == ArtifactStatus.READY
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -225,6 +227,27 @@ def test_a_failed_index_rebuild_still_forgets_the_derived_text(env, monkeypatch,
     assert orchestrator._graph_rag is None
     assert orchestrator._document_trees == {}
     assert orchestrator._chunk_records == []
+
+
+@pytest.mark.parametrize("route", ["one", "all", "demo"])
+def test_a_failed_acl_removal_still_forgets_the_derived_text(env, monkeypatch, route) -> None:
+    """The row is deleted before its ACL. If the ACL cannot be removed, the cleanup still runs."""
+    client, container = env
+    marker = _setup(client, container, route)
+
+    def fail(*args, **kwargs) -> None:
+        raise OSError("acl file is read-only")
+
+    monkeypatch.setattr(document_acl._acl_store, "delete", fail)
+    monkeypatch.setattr(document_acl._acl_store, "clear", fail)
+    with pytest.raises(OSError):
+        _delete(client, container, route)
+
+    graph, raptor = _served(client)
+    assert marker not in json.dumps(graph)
+    assert marker not in json.dumps(raptor)
+    assert [name for name in _artifact_files(container) if name.startswith(("graph_", "hierarchy_"))] == []
+    assert marker not in json.dumps([str(chunk) for _, chunk in container.retrieval_engine.get_chunk_records()])
 
 
 def test_text_replaced_by_a_new_ingest_is_not_served(env) -> None:

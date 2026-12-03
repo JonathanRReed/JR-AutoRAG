@@ -216,6 +216,26 @@ async def test_a_tree_build_that_fails_after_a_reset_does_not_report_failed(tmp_
     assert builder.progress.raptor.error is None
 
 
+@pytest.mark.asyncio
+async def test_a_retry_does_not_send_the_chunk_again_after_a_delete():
+    """Extraction retries a reply it cannot parse. A delete in between ends the retries."""
+    calls: list[list[dict]] = []
+    current = {"value": True}
+
+    class Provider:
+        async def chat(self, messages, **kwargs):
+            calls.append(messages)
+            current["value"] = False  # the delete lands while this call is out
+            return "not json"
+
+    entities, relationships = await GraphRAG().extract_knowledge_from_chunk(
+        f"{MARKER} text", "doc-0", Provider(), should_continue=lambda: current["value"],
+    )
+
+    assert len(calls) == 1
+    assert entities == [] and relationships == []
+
+
 def _graph(chunk_documents: dict[str, str], mentions: list[str]) -> GraphRAG:
     graph = GraphRAG()
     graph.chunk_documents = dict(chunk_documents)

@@ -68,9 +68,12 @@ def _rebuild_index_after_delete(container: ServiceContainer) -> None:
 def _remove_document(document_id: str, container: ServiceContainer) -> None:
     """Delete a document, its ACL, its index entries, derived graph and trees, cached answers and stored turns."""
     container.document_store.delete(document_id)
-    get_acl_store().delete(document_id)
     try:
-        _rebuild_index_after_delete(container)
+        try:
+            get_acl_store().delete(document_id)
+        finally:
+            # The row is gone whether or not its ACL could be removed.
+            _rebuild_index_after_delete(container)
         _invalidate_query_caches_after_document_mutation()
         _forget_conversations(container)
     finally:
@@ -304,9 +307,12 @@ def delete_all_documents(
 
     count = len(container.document_store.list())
     container.document_store.clear()
-    get_acl_store().clear()
     try:
-        _rebuild_index_after_delete(container)
+        try:
+            get_acl_store().clear()
+        finally:
+            # The rows are gone whether or not the ACLs could be removed.
+            _rebuild_index_after_delete(container)
         _invalidate_query_caches_after_document_mutation()
         _forget_conversations(container)
     finally:

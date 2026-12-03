@@ -176,8 +176,13 @@ STRICT FORMATTING RULES:
         chunk_text: str,
         chunk_id: str,
         provider: LLMProvider,
+        should_continue: Callable[[], bool] | None = None,
     ) -> tuple[list[Entity], list[Relationship]]:
-        """Extract both entities and relationships in a single pass with retries."""
+        """Extract both entities and relationships in a single pass with retries.
+
+        ``should_continue`` is checked before every attempt, so a retry does
+        not send the chunk again once it returns False.
+        """
         import asyncio
         import re
 
@@ -191,6 +196,8 @@ STRICT FORMATTING RULES:
 
         # Retry loop for reliability with local models
         for attempt in range(3):
+            if should_continue is not None and not should_continue():
+                return [], []
             try:
                 response = await provider.chat([
                     {
@@ -335,7 +342,7 @@ STRICT FORMATTING RULES:
                     return
                 # Optimized: Extract both in one call
                 chunk_entities, chunk_relationships = await self.extract_knowledge_from_chunk(
-                    chunk_text, chunk_id, provider
+                    chunk_text, chunk_id, provider, should_continue=should_continue,
                 )
 
             all_entities.extend(chunk_entities)

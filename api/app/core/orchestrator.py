@@ -576,7 +576,12 @@ class Orchestrator:
             self._graph_ready = False
             self._graph_scope_document_ids = None
 
-        # Sync artifact status with builder for UI (G4)
+        self._sync_artifact_status()
+        # Web search disabled for offline-only operation
+        # self._web_search = get_web_search()
+
+    def _sync_artifact_status(self) -> None:
+        """Tell the artifact builder what the retriever's trees and graph are, for the UI (G4)."""
         if self._hierarchy_ready:
             self._artifact_builder.set_status("raptor", ArtifactStatus.READY)
             self._artifact_builder.set_items("raptor", sum(len(t.nodes) for t in self._document_trees.values()))
@@ -587,8 +592,6 @@ class Orchestrator:
                 self._artifact_builder.set_items("graph_rag", len(self._graph_rag.entities))
         elif getattr(self._retrieval, "_graph_failed", False):
             self._artifact_builder.set_status("graph_rag", ArtifactStatus.FAILED)
-        # Web search disabled for offline-only operation
-        # self._web_search = get_web_search()
 
     def _take_derived_from_retriever(self, *, replace_graph: bool) -> None:
         """Take the trees, chunk records, digests and graph the retriever holds now.
@@ -644,6 +647,9 @@ class Orchestrator:
         """
         with self._derived_lock:
             self._take_derived_from_retriever(replace_graph=True)
+            # The forget set both statuses to not_built; what the rebuild
+            # brought back is ready again.
+            self._sync_artifact_status()
 
     def set_planner(self, planner: Planner) -> None:
         self._planner = planner
