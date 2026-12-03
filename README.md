@@ -141,6 +141,8 @@ Version 0.3.0 closes the four issues 0.2.0 left open, and the measurement was ru
 
 Version 0.3.1 closes the two gaps 0.3.0 named. An earlier answer saved in a chat goes back to the model only when the server can prove it wrote it under the current screening settings, and deleting a document forgets the graph and tree text built from it. The measurement was run again with RAGFuzz 0.6.0 and `gemma4:e4b`: 2 of 6 on the code from before any fix, 0 of 6 and 0 of 24 on the 0.3.1 candidate with the default settings, 0 of 6 again on the final code, and 3 of 6 with withholding turned off. The 2 of 6 is one answer served twice from the old code's query cache, so `SECURITY.md` also counts distinct answers. The prompt-leak runs found no leak in 18 answers this time. The saved cases are in [docs/results/2026-12-ragfuzz-0.6.0](docs/results/2026-12-ragfuzz-0.6.0/).
 
+Version 0.3.2 closes the four limits 0.3.1 left open as issues. An index rebuild that is already running stops when a document it read is deleted or replaced, and a graph build stops when a document is deleted or withheld. A delete clears the traces and training logs that could hold an answer quoting the document. The response says when the earlier turns of a chat were not sent to the model. One more run with RAGFuzz 0.6.0 and `gemma4:e4b` on the final code gave 0 of 6 with the default settings. That run checks the fix still holds. It does not test what 0.3.2 changed, which the tests cover.
+
 `AUTORAG_EXPOSE=true` blocks `/docs`, `/redoc`, and `/openapi.json`; it does not replace authentication. Review [SECURITY.md](SECURITY.md) before exposing the API.
 
 ## API reference
@@ -162,6 +164,7 @@ Version 0.3.1 closes the two gaps 0.3.0 named. An earlier answer saved in a chat
 | `POST /onboarding/demo/seed`, `DELETE /onboarding/demo` | Add or remove demo documents |
 | `GET /config/recommendations`, `GET /experiments` | Quality recommendations and experiments |
 | `GET /evaluation/runs` | Evaluation history |
+| `DELETE /evaluation/runs/{run_id}` | Remove one evaluation run and its report. Admin scope |
 | `GET /query/traces` | Stored traces, redacted when the policy requires it. Logged as an export |
 | `/rag/audit/*` | Hooks for security testing tools. On in development, off in production |
 

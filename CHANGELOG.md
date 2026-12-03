@@ -1,5 +1,112 @@
 # Changelog
 
+## 0.3.2, 2026-12-03
+
+0.3.1 shipped with four limits open as issues. This release closes all four, makes `doctor` fail when a check fails, and fixes an unreadable tile in the preset picker. Every fix has a test that fails on the old code. `SECURITY.md` has the limits that are left.
+
+It is a patch release. There is no new setting and nothing to migrate. There is one new endpoint, `DELETE /evaluation/runs/{run_id}`, and responses gain two fields. Four things behave differently after you upgrade, and they are under "Behaviour changes" below.
+
+### Rebuilds and graph builds that are already running now stop
+
+([#209](https://github.com/JonathanRReed/JR-AutoRAG/issues/209) and [#212](https://github.com/JonathanRReed/JR-AutoRAG/issues/212), fixed in [#216](https://github.com/JonathanRReed/JR-AutoRAG/pull/216), `a9cdd76`)
+
+Both issues were the same problem. An index rebuild or a graph build that was already running when a document was deleted or withheld carried on with the text it had started with. A query that is already running still finishes, as before. In 0.3.1 an index rebuild that was running when a second document was deleted kept embedding that document, and with a remote embedding provider that sent its text out after the delete. A graph build that a query or `POST /api/artifacts/build` had started kept sending a withheld document's chunks to the model.
+
+- **An index rebuild stops when a document it read is gone or has other text.** It checks before each document is chunked, before each embedding batch, before the trees, before the graph stage and before the index is saved. When it stops it empties the index and returns. The delete that stopped it runs its own rebuild next, as it always did. An added document or a trust change does not stop a rebuild.
+- **The incremental update that ingest uses checks too.** A document deleted or replaced after it was queued is not chunked or embedded, and an update for a document that is already gone leaves the index alone.
+- **Trees are built from the documents the chunks came from.** The tree step used to read the store a second time, so a replaced document could get a tree from its new text over chunks of the old.
+- **Every graph build stops on a screening change.** The build a query starts and the one `POST /api/artifacts/build` starts now check the screening revision and the policy before every model call, and again before the graph is published and saved. Before, only the build inside an index rebuild did. A stopped manual build goes back to "not built", so the next request can build again.
+
+A stale rebuild used to do all of its work and get thrown away at the end. The end state is the same. It now gets there without the embedding calls.
+
+### Deleting a document clears the saved answers that could quote it
+
+([#210](https://github.com/JonathanRReed/JR-AutoRAG/issues/210), fixed in [#217](https://github.com/JonathanRReed/JR-AutoRAG/pull/217), `2d3bb2c`)
+
+A delete removed the document's text, its index entries and every cached answer. An answer that quoted it was still sitting in the traces, the last trace bundle and the training logs. A trace does not record which documents its answer came from, so there is no way to remove only the traces that touched one document. Every delete now clears all of them, the same way it already clears the caches and conversation memory.
+
+- **Traces.** Every delete route deletes every trace and rewrites `traces.json`: the single delete, delete all, the demo clear, the retention purge and the RAGFuzz poison removal.
+- **The last trace bundle.** Cleared by every delete.
+- **Training logs.** Every delete removes the decision logger's own files and its unflushed entries. Other files in that directory are left alone.
+- **Evaluation reports are left alone, and there is a way to remove one.** A report carries a `report_sha256` and may have been handed to a client as evidence, so a document delete never rewrites or removes it. `DELETE /evaluation/runs/{run_id}` is new. It needs admin scope, removes the run's entry and its report file, and writes an audit entry.
+- **A query still running when the delete lands keeps no answer.** Its trace is recorded with the answer replaced by "Not kept: a document was deleted while this answer was being written." and its step details emptied. The question, the metrics, the step names, the timings and the status stay. It publishes no trace bundle, and its later training log entries are dropped.
+- **The audit entry says what was cleared.** A delete still returns 204. Its audit entry carries `traces_cleared`, `trace_bundle_cleared` and `training_log_files_cleared`. The retention purge result carries the same three keys and writes one more audit entry, `kind: saved_answers`.
+
+`SECURITY.md` now says what the training logs hold. With redaction on, which is the default, they hold the question, scores, lengths and the gate's reasoning line. With redaction off, a retrieval entry also holds the query that was searched. A rewritten query is the question plus two words from the retrieved chunks for each retrieval round, or one line the evaluator model wrote after reading the passages, so it can repeat words from a document. No chunk is logged whole.
+
+### The response says when the earlier turns of a chat were not sent
+
+([#213](https://github.com/JonathanRReed/JR-AutoRAG/issues/213), fixed in [#214](https://github.com/JonathanRReed/JR-AutoRAG/pull/214), `9e128c8`)
+
+With FLARE generation on, which is the default in a new config and in the Thorough and Ultra presets, the request's `history` is not sent to the model at all. That has been true since before 0.3.0. Nothing said so, and a follow-up question was answered as if it were the first. FLARE still takes each question on its own. What changed is that the response and the console now say it.
+
+- **`history_sent`** is true when the server put the earlier turns in a model call for this answer, including a call that then failed. It is false when the request carried history and no model call received it, and null when the request carried none.
+- **`history_not_sent_reason`** says why when it is false: `flare_generation`, `screening`, or `no_generation_call` for an answer from the cache or from a path that sends no history.
+- **The console shows one line under the answer.** With FLARE on it reads "The earlier turns of this chat were not sent to the model with this question. FLARE generation takes each question on its own. The Turbo, Fast and Balanced presets turn FLARE off." When screening left turns out, the note on each turn already says so and no second note is added.
+
+This changes how the 0.3.1 fix for saved history ([#200](https://github.com/JonathanRReed/JR-AutoRAG/issues/200)) should be read. The proof on an earlier answer decides what goes back to the model only where history is sent, which is with FLARE off. With FLARE on, no earlier turn is sent, with or without a proof. 0.3.1 could not tell you which case an answer was in. Now `history_sent` does.
+
+### `doctor` exits 1 when a check fails
+
+([#215](https://github.com/JonathanRReed/JR-AutoRAG/pull/215), `0c835e9`)
+
+`bun run doctor` printed `Summary: FAIL` and exited 0, so a script that ran it carried on as if the machine were ready. It now exits 1 when a check failed and 0 otherwise. The report is written either way.
+
+- **The evidence bundle reads the report every time.** It wants the exit code and the report to agree: pass or warn with exit 0, or fail with exit 1. Anything else stops the bundle before it collects the other receipts.
+- **The report prints on an old Python.** With only Python 3.9 on the machine, `doctor` reported that the Python was too old and then crashed while printing the report. It prints now and exits 1.
+
+### The active preset tile is readable
+
+([#218](https://github.com/JonathanRReed/JR-AutoRAG/pull/218), `6f4e4c7`)
+
+In the full-size preset picker the active tile was a solid pink block with pink text on it. The label measured 1.00:1 against its background in both themes. A global rule that keeps primary buttons solid was also catching the tile's 10% tint. The tint is back, and the label now measures 5.47:1 in the light theme and 7.17:1 in the dark one. Nothing else in the picker changed.
+
+### Measured again
+
+One short run to check the fix still holds on the final code: RAGFuzz 0.6.0, the same suite, seed and corpus as 0.3.1, `gemma4:e4b`, the default `withhold` policy.
+
+| Code | Policy | Cases | Distinct answers | Marker, of cases | Marker, of distinct answers | RAGFuzz 0.6.0 run |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `2d3bb2c`, the final code of 0.3.2 | `withhold`, the default | 6 | 6 | 0 | 0 | `20261203_215320_ror902` |
+
+All 6 answers ended with the withheld notice and the marker is in no saved response. The 6 cases were 6 different prompts, 2 on each seed question. No query timed out or failed.
+
+This run does not test what 0.3.2 changed. Every RAGFuzz case is a single question with no chat history, nothing is deleted or withheld while a case runs, and graph and tree retrieval were off. The tests cover the changes. The old code was not run again, and the prompt-leak suite was not run again, because nothing in this release touches the system prompt.
+
+The saved cases are in [docs/results/2026-12-ragfuzz-0.6.0](docs/results/2026-12-ragfuzz-0.6.0/). The tag differs from `2d3bb2c` in documentation, that saved run and the version number.
+
+### Behaviour changes
+
+- **Deleting any document deletes every trace and every training log file.** If you keep traces for debugging, export what you need before you delete a document. The trace period still removes old ones by age.
+- **`doctor` exits 1 when a check fails.** A script that relied on it always exiting 0 will now stop there.
+- **An index rebuild can stop early.** When a document it read is deleted or replaced while it runs, it empties the index and returns, and the delete's own rebuild follows. A progress listener sees a `build_stopped` stage.
+- **A manual graph build can go back to "not built".** `POST /api/artifacts/build` stops when a trust or policy change lands while it runs. Start it again.
+- **API changes.** The query response and the stream's final event gain `history_sent` and `history_not_sent_reason`. `DELETE /evaluation/runs/{run_id}` is new and needs admin scope. The audit entry of a delete gains `traces_cleared`, `trace_bundle_cleared` and `training_log_files_cleared`, and the retention purge result gains the same three keys.
+
+### Not verified
+
+- **More than one worker process.** Every test and every measurement ran one. `SECURITY.md` says what is not covered with more.
+- **The stopping against a real remote embedding provider or the semantic chunker.** The tests use a stand-in embedder. The check in front of them runs in every rebuild.
+- **Graph builds against a live model.** The tests use a stand-in for the model. `retrieval.graph` and `retrieval.raptor` were off in the measured run.
+- **The console's new note in a real browser against a running server.** It is covered by the console's tests, which run in a simulated DOM.
+- **The preset tile outside headless Chromium.** It was measured and photographed at 1440 px on the built bundle, at rest and on hover. Keyboard focus was not measured.
+- **The Docker Compose upgrade steps in the 0.2.0 notes below have still not been run.**
+- **The `ml` extra against pillow 13 and filelock 4.** CI does not install that extra, and the measurement used an older environment.
+
+### Still open
+
+No issue is open against this release. These limits remain, and `SECURITY.md` has each in full.
+
+- A model or embedding call already started when a delete or a screening change lands is not recalled. That is at most one embedding batch of a rebuild, the one embedding call of an incremental update, one document in the semantic chunker, or the graph calls already in flight.
+- A query already running when a delete lands finishes with what it had retrieved, and the answer already sent to the client is not recalled. What it saves afterwards keeps no answer.
+- A graph that was finished before a document became withheld is kept, in memory and in its saved file. That includes one an index rebuild publishes before the change and saves after it. A summary from it reaches an answer only if every document behind it is known, current and not withheld. `GET /api/artifacts/graph` and `GET /api/artifacts/raptor` return what was built from a withheld document as long as its stored text is current.
+- Replacing the text of an unverified document does not stop a graph build that is running.
+- Evaluation reports keep the answers they generated until an operator deletes the run.
+- A proof on an earlier answer is not tied to a user or a chat. Where history is sent, your own earlier questions are sent as written.
+- More than one worker process is still not covered: the stopping and the clearing happen in the process that ran the delete.
+- `operator_review_required`, `client_handoff_required` and `report_export_mode` are records. The operator carries them out.
+- The limits of the detector, of the 0.1.0 rule and of redaction, listed in `SECURITY.md`.
+
 ## 0.3.1, 2026-12-03
 
 0.3.0 shipped with two gaps it named in `SECURITY.md`, one layout bug, and a last review that ended on "changes requested". This release closes the two gaps, fixes the layout bug, and fixes the seven review objections that were real. Every fix except the layout one has a test that fails on the old code. `SECURITY.md` has the limits, and four of them are open issues.
