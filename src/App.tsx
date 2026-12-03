@@ -1341,11 +1341,12 @@ export function App() {
       if (lastItem && lastItem.role === "user" && lastItem.content === currentQuestion) {
         historyToSend = historyToSend.slice(0, -1);
       }
-      const historyPayload = historyToSend.map(turn => ({
-        role: turn.role,
-        content: turn.content,
-        screening_proof: turn.screening_proof ?? null,
-      }));
+      // The proof is left off a turn that has none: a 0.3.0 API refuses a null there.
+      const historyPayload = historyToSend.map(turn => (
+        turn.screening_proof
+          ? { role: turn.role, content: turn.content, screening_proof: turn.screening_proof }
+          : { role: turn.role, content: turn.content }
+      ));
 
       const payload = useFilter
         ? { question: currentQuestion, document_ids: selectedDocumentIds, history: historyPayload, conversation_id: localSessionId, query_mode: queryMode }

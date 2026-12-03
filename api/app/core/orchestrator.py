@@ -1302,7 +1302,17 @@ class Orchestrator:
         # that proves which earlier answers were written under it. Only the
         # exchanges whose answer verifies go any further.
         screening_revision, history_key = self._source_screener.screening_state()
-        history, history_withheld = screen_history(history, history_key)
+        # Signed with the answer: a proof made under another policy or
+        # detector does not verify here, whatever the key.
+        proof_settings = (
+            f"{screening_revision}|{self._source_screener.policy()}|{DETECTOR_VERSION}|{LEGACY_FILTER_VERSION}"
+        )
+        answer_indexes = [
+            index for index, turn in enumerate(history or [])
+            if isinstance(turn, dict) and turn.get("role") == "assistant"
+        ]
+        history, history_withheld = screen_history(history, history_key, proof_settings)
+        history_note: dict[str, bool] = {}
         try:
             result = await self._answer_screened(
                 query,
@@ -1319,6 +1329,7 @@ class Orchestrator:
                 redactor=redactor,
                 screening_revision=screening_revision,
                 history_turns_withheld=len(history_withheld),
+                history_note=history_note,
             )
         except Exception as exc:
             # The message can quote the question or a document, and callers
@@ -1328,7 +1339,13 @@ class Orchestrator:
             raise
         redactor.end_token_stream()
         result = redactor.result(result)
-        return self._stamp_history_screening(result, screening_revision, history_key, history_withheld)
+        if history_note.get("left_out"):
+            # Screening changed after the history was accepted, and the
+            # generation call sent none of it.
+            history_withheld = answer_indexes
+        return self._stamp_history_screening(
+            result, screening_revision, history_key, history_withheld, proof_settings
+        )
 
     def _stamp_history_screening(
         self,
@@ -1336,6 +1353,7 @@ class Orchestrator:
         screening_revision: int | None,
         history_key: str | None,
         history_withheld: list[int],
+        proof_settings: str = "",
     ) -> dict:
         """Add the history fields on the way out, so a cache hit carries them too.
 
@@ -1352,7 +1370,7 @@ class Orchestrator:
             and isinstance(answer_text, str)
             and not self._source_screener.revision_moved(screening_revision)
         )
-        result["screening_proof"] = history_proof(history_key, answer_text) if proven else None
+        result["screening_proof"] = history_proof(history_key, answer_text, proof_settings) if proven else None
         return result
 
     async def _answer_screened(
@@ -1372,6 +1390,7 @@ class Orchestrator:
         redactor: _RequestRedactor,
         screening_revision: int | None,
         history_turns_withheld: int = 0,
+        history_note: dict[str, bool] | None = None,
     ) -> dict:
         """Run one request with source screening active for the whole request.
 
@@ -1398,6 +1417,8 @@ class Orchestrator:
             )
         finally:
             end_screening_report(token)
+        if history_note is not None and report.history_left_out:
+            history_note["left_out"] = True
         self._register_screened_sources(redactor, report)
         return self._attach_screening(result, report)
 
@@ -2862,6 +2883,11 @@ For each question:
                             # History and memory were accepted under the screening
                             # the request started with. If it moved since, send neither.
                             screening_moved = self._screening_changed_during_request()
+                            if screening_moved and history:
+                                # Reported, so a client can mark these turns.
+                                request_report = current_screening_report()
+                                if request_report is not None:
+                                    request_report.history_left_out = True
                             if memory_context and not screening_moved:
                                 messages.append({"role": "system", "content": memory_context})
                             # Inject history if available (Phase 12)

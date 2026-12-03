@@ -779,6 +779,60 @@ async def test_screening_change_after_history_is_accepted_keeps_history_and_memo
     assert "MEMORY-MARKER" not in provider.all_text()
     assert turns_sent(provider) == []
     assert follow["screening_proof"] is None
+    # The turn passed the check at the start and was still left out: reported.
+    assert follow["history_turns_withheld"] == [1]
+
+
+@pytest.mark.asyncio
+async def test_proof_made_under_another_policy_does_not_verify_with_the_same_key(tmp_path, monkeypatch):
+    """A config change whose screening-state write failed leaves the key in place."""
+    orchestrator, provider, store = build_pipeline(
+        tmp_path, monkeypatch,
+        [("rules", "Lending rules", ORDINARY_TEXT), ("note", "Renewal note", DIRECTED_TEXT)],
+        untrusted_directive_policy="flag",
+    )
+    provider.answer = STALE_ANSWER
+    first = await ask(orchestrator)
+    assert first["screening_proof"]
+    state_before = store.get_screening_state()
+
+    # The policy this process runs moves to withhold; the store never hears of it.
+    orchestrator._config.retrieval.untrusted_directive_policy = "withhold"
+    assert store.get_screening_state() == state_before
+
+    provider.calls.clear()
+    provider.answer = ANSWER
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
+
+    assert STALE_MARKER not in provider.all_text()
+    assert turns_sent(provider) == []
+    assert follow["history_turns_withheld"] == [1]
+
+
+def test_history_proof_is_bound_to_the_settings_it_was_made_under():
+    from app.core.source_screening import history_proof, screen_history
+
+    turns = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "a", "screening_proof": history_proof("k", "a", "7|flag|d1|f1")},
+    ]
+    assert screen_history(turns, "k", "7|flag|d1|f1") == ([
+        {"role": "user", "content": "q"}, {"role": "assistant", "content": "a"},
+    ], [])
+    for settings in ("7|withhold|d1|f1", "8|flag|d1|f1", "7|flag|d2|f1", ""):
+        assert screen_history(turns, "k", settings) == ([], [1]), settings
+
+
+def test_lone_surrogate_in_history_is_unverified_and_does_not_raise():
+    from app.core.source_screening import history_proof, screen_history
+
+    lone = "\ud800"
+    assert history_proof("k", lone)
+    turns = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "a" + lone, "screening_proof": "0" * 31 + lone},
+    ]
+    assert screen_history(turns, "k") == ([], [1])
 
 
 @pytest.mark.asyncio

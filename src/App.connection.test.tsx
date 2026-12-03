@@ -2596,7 +2596,7 @@ describe("Saved chat turns after a screening change (issue #200)", () => {
     const event = resultEvent(answer, `trace-${answer}`);
     return [{ ...event, data: { ...event.data, screening_proof: proof, history_turns_withheld: withheld } }];
   };
-  const sentHistory = (index: number) => serverA.queryBodies![index].history;
+  const sentHistory = (index: number) => serverA.queryBodies![index]?.history;
   const notSentNotes = () =>
     [...container.querySelectorAll('[data-testid="history-not-sent"]')].map(node => node.textContent);
 
@@ -2611,7 +2611,7 @@ describe("Saved chat turns after a screening change (issue #200)", () => {
 
     expect(sentHistory(0)).toEqual([]);
     expect(sentHistory(1)).toEqual([
-      { role: "user", content: "first question", screening_proof: null },
+      { role: "user", content: "first question" },
       { role: "assistant", content: "first answer", screening_proof: "proof-1" },
     ]);
   });
@@ -2662,8 +2662,8 @@ describe("Saved chat turns after a screening change (issue #200)", () => {
     await askQuestion("new question");
 
     expect(sentHistory(0)).toEqual([
-      { role: "user", content: "old question", screening_proof: null },
-      { role: "assistant", content: "old answer", screening_proof: null },
+      { role: "user", content: "old question" },
+      { role: "assistant", content: "old answer" },
     ]);
     expect(container.textContent).toContain("old answer");
     expect(notSentNotes()).toHaveLength(1);

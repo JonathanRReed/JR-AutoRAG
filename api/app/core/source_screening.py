@@ -242,6 +242,9 @@ class ScreeningReport:
     screening_revision: int | None = None
     # Assistant turns of the request's chat history not sent to a model.
     history_turns_withheld: int = 0
+    # Set when screening changed after the history was accepted and the
+    # generation call left all of it out.
+    history_left_out: bool = False
 
     def record(self, assessment: SourceAssessment, dropped_chunks: int = 0) -> None:
         """Keep the latest decision for each document."""
@@ -363,12 +366,23 @@ def withheld_notice(count: int, unresolved: int = 0, legacy: int = 0) -> str:
     return " ".join(parts)
 
 
-def history_proof(key: str, answer: str) -> str:
-    """Proof that this server returned ``answer`` while ``key`` was current."""
-    return hmac.new(key.encode("utf-8"), answer.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+def history_proof(key: str, answer: str, settings: str = "") -> str:
+    """Proof that this server returned ``answer`` while ``key`` was current.
+
+    ``settings`` names the screening the answer was produced under (revision,
+    policy, detector versions). It is part of what is signed, so a proof made
+    under other settings does not verify even where the key is the same: a
+    process still running an earlier policy, or a store whose key an older
+    version advanced past without replacing.
+    """
+    # surrogatepass: a lone surrogate in client text must not raise here.
+    message = f"{settings}\n{answer}".encode("utf-8", "surrogatepass")
+    return hmac.new(key.encode("utf-8"), message, hashlib.sha256).hexdigest()[:32]
 
 
-def screen_history(history: list[dict[str, Any]] | None, key: str | None) -> tuple[list[dict[str, str]], list[int]]:
+def screen_history(
+    history: list[dict[str, Any]] | None, key: str | None, settings: str = ""
+) -> tuple[list[dict[str, str]], list[int]]:
     """Keep the chat history whose answers carry a valid proof.
 
     History is read as exchanges: user turns, then the assistant turn that
@@ -395,7 +409,7 @@ def screen_history(history: list[dict[str, Any]] | None, key: str | None) -> tup
             proof = turn.get("screening_proof")
             # Bytes: compare_digest raises on a str with non-ASCII characters.
             if key and isinstance(proof, str) and hmac.compare_digest(
-                proof.encode("utf-8"), history_proof(key, content).encode("ascii")
+                proof.encode("utf-8", "surrogatepass"), history_proof(key, content, settings).encode("ascii")
             ):
                 kept.extend(pending)
                 kept.append({"role": "assistant", "content": content})
