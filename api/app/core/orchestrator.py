@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -444,6 +445,12 @@ class Orchestrator:
         # trees and graph were taken from the retriever. Derived artifacts
         # for a document whose text has changed since are not used.
         self._artifact_source_digests: dict[str, str] = {}
+        # A delete (in a worker thread) clears the state above and moves the
+        # generation. A graph or tree build started inside a request keeps
+        # its result only if the generation has not moved since it read the
+        # chunk records.
+        self._derived_lock = threading.Lock()
+        self._derived_generation = 0
 
     def _untrusted_directive_policy(self) -> str:
         retrieval_config = getattr(self._config, "retrieval", None)
@@ -558,25 +565,7 @@ class Orchestrator:
         if hasattr(self._retrieval, "_chunks") and not self._retrieval._chunks or not hasattr(self._retrieval, "_chunks"):
             self._retrieval.build()
 
-        if hasattr(self._retrieval, "get_document_trees"):
-            try:
-                self._document_trees = self._retrieval.get_document_trees()
-                self._hierarchy_ready = bool(self._document_trees)
-            except Exception:
-                self._document_trees = {}
-                self._hierarchy_ready = False
-        if hasattr(self._retrieval, "get_chunk_records"):
-            try:
-                self._chunk_records = self._retrieval.get_chunk_records()
-            except Exception:
-                self._chunk_records = []
-        self._artifact_source_digests = dict(getattr(self._retrieval, "_indexed_source_hashes", None) or {})
-
-        # Synchronize GraphRAG if available in retriever
-        if hasattr(self._retrieval, "_graph_rag") and self._retrieval._graph_rag:
-            self._graph_rag = self._retrieval._graph_rag
-            self._graph_ready = self._retrieval._graph_ready
-            self._graph_scope_document_ids = None
+        self._take_derived_from_retriever(replace_graph=False)
 
         # Update compressor with config settings
         self._compressor = ContextCompressor(
@@ -600,6 +589,61 @@ class Orchestrator:
             self._artifact_builder.set_status("graph_rag", ArtifactStatus.FAILED)
         # Web search disabled for offline-only operation
         # self._web_search = get_web_search()
+
+    def _take_derived_from_retriever(self, *, replace_graph: bool) -> None:
+        """Take the trees, chunk records, digests and graph the retriever holds now.
+
+        With ``replace_graph`` the graph is whatever the retriever holds, or
+        None; without it an existing graph is kept when the retriever has none.
+        """
+        if hasattr(self._retrieval, "get_document_trees"):
+            try:
+                self._document_trees = self._retrieval.get_document_trees()
+                self._hierarchy_ready = bool(self._document_trees)
+            except Exception:
+                self._document_trees = {}
+                self._hierarchy_ready = False
+        if hasattr(self._retrieval, "get_chunk_records"):
+            try:
+                self._chunk_records = self._retrieval.get_chunk_records()
+            except Exception:
+                self._chunk_records = []
+        self._artifact_source_digests = dict(getattr(self._retrieval, "_indexed_source_hashes", None) or {})
+
+        # Synchronize GraphRAG if available in retriever
+        retriever_graph = getattr(self._retrieval, "_graph_rag", None)
+        if retriever_graph or replace_graph:
+            self._graph_rag = retriever_graph or None
+            self._graph_ready = bool(retriever_graph) and bool(getattr(self._retrieval, "_graph_ready", False))
+            self._graph_scope_document_ids = None
+
+    def forget_derived_artifacts(self) -> None:
+        """Drop every graph, tree and chunk record built from documents.
+
+        Every delete route calls this once the rows are gone and before the
+        index is rebuilt, so a failed rebuild still leaves nothing behind. A
+        build already running finds the generation moved and keeps nothing.
+        """
+        with self._derived_lock:
+            self._derived_generation += 1
+            # New objects, not clear(): a request may be iterating the old ones.
+            self._graph_rag = None
+            self._graph_ready = False
+            self._graph_scope_document_ids = None
+            self._document_trees = {}
+            self._hierarchy_ready = False
+            self._chunk_records = []
+            self._artifact_source_digests = {}
+            self._artifact_builder.reset()
+
+    def take_derived_artifacts_after_rebuild(self) -> None:
+        """After a delete's index rebuild succeeded, take what the retriever rebuilt.
+
+        The graph is replaced unconditionally: one the retriever no longer
+        holds was built from the corpus before the delete.
+        """
+        with self._derived_lock:
+            self._take_derived_from_retriever(replace_graph=True)
 
     def set_planner(self, planner: Planner) -> None:
         self._planner = planner
@@ -719,11 +763,14 @@ class Orchestrator:
         """Check that the loaded GraphRAG context was built for this request scope."""
         return self._graph_scope_document_ids == self._normalize_graph_scope(document_ids)
 
-    def _graph_entity_in_scope(self, entity: Any, allowed_document_ids: set[str]) -> bool:
+    def _graph_entity_in_scope(
+        self, entity: Any, allowed_document_ids: set[str], graph: GraphRAG | None = None,
+    ) -> bool:
         """Return whether an entity has at least one mention in an allowed document."""
-        if self._graph_rag is None:
+        graph = graph if graph is not None else self._graph_rag
+        if graph is None:
             return False
-        chunk_documents = getattr(self._graph_rag, "chunk_documents", {})
+        chunk_documents = getattr(graph, "chunk_documents", {})
         return any(chunk_documents.get(chunk_id) in allowed_document_ids for chunk_id in getattr(entity, "mentions", []))
 
     async def _retrieve_with_graph(
@@ -738,7 +785,10 @@ class Orchestrator:
         """
         from .gatherer import EvidenceChunk
 
-        if not self._graph_rag or not self._graph_rag.graph:
+        # One reference for the whole call: a delete may clear the attribute
+        # from another thread while this runs.
+        graph = self._graph_rag
+        if not graph or not graph.graph:
             return []
         if not self._graph_scope_matches(document_ids):
             return []
@@ -747,22 +797,22 @@ class Orchestrator:
         allowed_document_ids = set(document_ids) if document_ids else None
 
         # Find relevant entities via query
-        relevant_entities = self._graph_rag.query_entities(query, top_k=5)
+        relevant_entities = graph.query_entities(query, top_k=5)
         relevant_entity_names: set[str] = set()
         for entity in relevant_entities:
-            if allowed_document_ids and not self._graph_entity_in_scope(entity, allowed_document_ids):
+            if allowed_document_ids and not self._graph_entity_in_scope(entity, allowed_document_ids, graph):
                 continue
-            relevant_entity_names.add(self._graph_rag._normalize_name(entity.name))
+            relevant_entity_names.add(graph._normalize_name(entity.name))
 
         if not relevant_entity_names:
             return []
 
         # Match communities to the query first, then screen only their sources.
-        for community in self._graph_rag.communities:
+        for community in graph.communities:
             community_entity_names = set(community.entities)
             if not (relevant_entity_names & community_entity_names and community.summary):
                 continue
-            sources = self._community_source_documents(community)
+            sources = self._community_source_documents(community, graph)
             if not sources:
                 # Missing provenance: the summary cannot be screened, so it is not used.
                 continue
@@ -777,14 +827,14 @@ class Orchestrator:
         # A summary is used only when every contributing document passes.
         return self._screen_derived(chunks)[:5]  # Limit community chunks
 
-    def _community_source_documents(self, community: Any) -> tuple[str, ...]:
+    def _community_source_documents(self, community: Any, graph: GraphRAG | None = None) -> tuple[str, ...]:
         """Every document that contributed to a community, or () if any is unknown.
 
         Contributors are the chunks that mention the community's entities and
         the chunks behind relationships between them. Chunk ids are mapped
         through the graph's recorded chunk-to-document table only.
         """
-        graph = self._graph_rag
+        graph = graph if graph is not None else self._graph_rag
         if graph is None:
             return ()
         chunk_documents = getattr(graph, "chunk_documents", {}) or {}
@@ -826,6 +876,13 @@ class Orchestrator:
             return
         if self._provider is None or not self._chunk_records:
             return
+        # Read before the chunk records: a delete after this point discards
+        # the result and stops the build before its next model call.
+        generation = self._derived_generation
+
+        def should_continue() -> bool:
+            return self._derived_generation == generation
+
         try:
             graph_builder = GraphRAG()
             evidence_chunks: list[EvidenceChunk] = []
@@ -857,26 +914,36 @@ class Orchestrator:
                     doc_id=doc_id,
                 ))
             if not evidence_chunks:
-                self._graph_rag = None
-                self._graph_ready = False
-                self._graph_scope_document_ids = target_scope
+                with self._derived_lock:
+                    if should_continue():
+                        self._graph_rag = None
+                        self._graph_ready = False
+                        self._graph_scope_document_ids = target_scope
                 return
 
             await graph_builder.build_from_chunks(
                 evidence_chunks,
                 self._provider,
-                on_progress=on_progress
+                on_progress=on_progress,
+                should_continue=should_continue,
             )
+            if not should_continue():
+                return
             graph_builder.detect_communities()
             await graph_builder.summarize_communities(
                 self._provider,
-                on_progress=on_progress
+                on_progress=on_progress,
+                should_continue=should_continue,
             )
-            self._graph_rag = graph_builder
-            self._graph_ready = True
-            self._graph_scope_document_ids = target_scope
+            with self._derived_lock:
+                if should_continue():
+                    self._graph_rag = graph_builder
+                    self._graph_ready = True
+                    self._graph_scope_document_ids = target_scope
         except Exception:
-            self._graph_ready = False
+            with self._derived_lock:
+                if should_continue():
+                    self._graph_ready = False
 
     async def _ensure_hierarchy_context(
         self,
@@ -888,8 +955,11 @@ class Orchestrator:
             return
         if not self._chunk_records:
             return
+        # Read before the chunk records; a delete after this discards the trees.
+        generation = self._derived_generation
         doc_texts: dict[str, list[str]] = {}
-        for doc_id, chunk in self._chunk_records:
+        # Records from text replaced since the snapshot are left out.
+        for doc_id, chunk in self._current_chunk_records():
             text = getattr(chunk, "text", None) or getattr(chunk, "snippet", "")
             if not text:
                 continue
@@ -916,10 +986,14 @@ class Orchestrator:
                     on_progress("building_hierarchy", idx + 1, total_docs)
 
             if trees:
-                self._document_trees = trees
-                self._hierarchy_ready = True
+                with self._derived_lock:
+                    if self._derived_generation == generation:
+                        self._document_trees = trees
+                        self._hierarchy_ready = True
         except Exception:
-            self._hierarchy_ready = False
+            with self._derived_lock:
+                if self._derived_generation == generation:
+                    self._hierarchy_ready = False
 
     def _multi_resolution_expand(
         self,
@@ -3831,6 +3905,9 @@ Be helpful, accurate, and concise."""
             return {"status": "error", "message": "No documents ingested yet"}
 
         try:
+            # Read before the chunks are taken. A delete after this point,
+            # even before the build task starts, discards the build.
+            generation = self._artifact_builder.generation
             provider = self._provider or self._providers.get_default_provider()
             corpus_version = ""
             if hasattr(self._retrieval, "get_corpus_version"):
@@ -3852,7 +3929,8 @@ Be helpful, accurate, and concise."""
                 evidence_chunks,
                 provider,
                 corpus_version=corpus_version or "manual_trigger",
-                force_rebuild=force
+                force_rebuild=force,
+                generation=generation,
             ))
 
             return {
@@ -3883,40 +3961,99 @@ Be helpful, accurate, and concise."""
             payload["corpus_version"] = self._retrieval.get_corpus_version()
         return payload
 
-    def get_graph_data(self) -> dict[str, Any]:
-        """Get detailed GraphRAG data for visualization."""
-        if not self._graph_rag:
-            # Try to load from builder
-            self._graph_rag = self._artifact_builder.get_graph()
+    def _graph_documents_are_current(self, graph: Any) -> bool:
+        """True only when every document the graph was written from is stored with the same text.
 
-        if not self._graph_rag:
-            return {"entities": [], "relationships": [], "communities": []}
+        Missing provenance means False: an entity with no mention, a mention or
+        relationship chunk not in the graph's chunk table, or a community
+        naming an entity the graph does not hold.
+        """
+        entities = getattr(graph, "entities", {}) or {}
+        relationships = getattr(graph, "relationships", []) or []
+        communities = getattr(graph, "communities", []) or []
+        if not (entities or relationships or communities):
+            return True
+        chunk_documents = getattr(graph, "chunk_documents", {}) or {}
+        if not chunk_documents:
+            return False
+        chunk_ids: list[str] = []
+        for entity in entities.values():
+            mentions = getattr(entity, "mentions", []) or []
+            if not mentions:
+                return False
+            chunk_ids.extend(mentions)
+        for relationship in relationships:
+            ids = getattr(relationship, "chunk_ids", []) or []
+            if not ids:
+                return False
+            chunk_ids.extend(ids)
+        for community in communities:
+            if any(name not in entities for name in getattr(community, "entities", []) or []):
+                return False
+        if not chunk_ids:
+            return False
+        document_ids: set[str] = set()
+        for chunk_id in chunk_ids:
+            doc_id = chunk_documents.get(chunk_id)
+            if not doc_id:
+                return False
+            document_ids.add(str(doc_id))
+        return all(self._artifact_is_current(doc_id) for doc_id in document_ids)
+
+    def get_graph_data(self) -> dict[str, Any]:
+        """Get detailed GraphRAG data for visualization.
+
+        Served only when every document behind the graph is still stored with
+        the text it was built from; otherwise the empty shape with ``stale``.
+        """
+        empty: dict[str, Any] = {"entities": [], "relationships": [], "communities": []}
+        graph = self._graph_rag
+        from_builder = graph is None
+        if from_builder:
+            # The builder's graph is checked the same way and not adopted:
+            # a read does not change what queries use.
+            graph = self._artifact_builder.get_graph()
+        if not graph:
+            return empty
+        if not self._graph_documents_are_current(graph):
+            if not from_builder:
+                with self._derived_lock:
+                    if self._graph_rag is graph:
+                        self._graph_rag = None
+                        self._graph_ready = False
+                        self._graph_scope_document_ids = None
+            return {**empty, "stale": True}
 
         return {
             "entities": [
                 {"name": e.name, "type": e.type.value if hasattr(e.type, 'value') else str(e.type), "description": e.description}
-                for e in self._graph_rag.entities.values()
+                for e in graph.entities.values()
             ],
             "relationships": [
                 {"source": r.source, "target": r.target, "description": r.description}
-                for r in self._graph_rag.relationships
+                for r in graph.relationships
             ],
             "communities": [
                 {"id": c.id, "entities": c.entities, "summary": c.summary}
-                for c in self._graph_rag.communities
+                for c in graph.communities
             ]
         }
 
     def get_raptor_data(self) -> dict[str, Any]:
-        """Get RAPTOR tree data for visualization."""
-        if not self._document_trees:
-            self._document_trees = self._artifact_builder.get_trees()
+        """Get RAPTOR tree data for visualization.
 
-        if not self._document_trees:
+        Only trees whose document is still stored with the text they were
+        built from are returned.
+        """
+        # The builder's trees are a fallback for this read only, not adopted.
+        trees = self._document_trees or self._artifact_builder.get_trees()
+        trees = {doc_id: tree for doc_id, tree in trees.items() if self._artifact_is_current(doc_id)}
+
+        if not trees:
             return {"trees": {}}
 
         result = {}
-        for doc_id, tree in self._document_trees.items():
+        for doc_id, tree in trees.items():
             nodes_data = []
             for node_id, node in tree.nodes.items():
                 nodes_data.append({

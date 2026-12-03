@@ -299,11 +299,14 @@ STRICT FORMATTING RULES:
         chunks: list[EvidenceChunk],
         provider: LLMProvider,
         on_progress: Callable[[str, int, int, str | None], None] | None = None,
+        should_continue: Callable[[], bool] | None = None,
     ) -> None:
         """Build knowledge graph from document chunks.
 
         This is the main entry point for graph construction.
         Extracts entities and relationships from all chunks.
+        ``should_continue`` is checked before each chunk is sent to the
+        model; once it returns False no further chunk is sent.
         """
         import asyncio
 
@@ -328,6 +331,8 @@ STRICT FORMATTING RULES:
                 return
 
             async with semaphore:
+                if should_continue is not None and not should_continue():
+                    return
                 # Optimized: Extract both in one call
                 chunk_entities, chunk_relationships = await self.extract_knowledge_from_chunk(
                     chunk_text, chunk_id, provider
@@ -433,8 +438,12 @@ STRICT FORMATTING RULES:
         self,
         provider: LLMProvider,
         on_progress: Callable[[str, int, int, str | None], None] | None = None,
+        should_continue: Callable[[], bool] | None = None,
     ) -> dict[int, str]:
-        """Generate summaries for each community."""
+        """Generate summaries for each community.
+
+        ``should_continue`` is checked before each summary is requested.
+        """
         import asyncio
         summaries = {}
 
@@ -490,6 +499,8 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
 
             try:
                 async with semaphore:
+                    if should_continue is not None and not should_continue():
+                        return
                     response = await provider.chat([
                         {"role": "system", "content": "You are a knowledge graph summarizer."},
                         {"role": "user", "content": prompt},

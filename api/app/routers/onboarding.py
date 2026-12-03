@@ -10,7 +10,7 @@ from ..core.document_acl import get_acl_enforcer, get_acl_store, resolve_acl_def
 from ..core.documents import content_sha256
 from ..core.onboarding import create_onboarding_flow, get_example_queries, get_sample_documents
 from . import audit_trail
-from .documents import _forget_conversations
+from .documents import _forget_conversations, _rebuild_index_after_delete
 from ..services import ServiceContainer, get_container
 
 router = APIRouter(prefix="/onboarding", tags=["onboarding"])
@@ -178,7 +178,7 @@ def clear_demo_corpus(
         deleted += 1
     if deleted:
         try:
-            container.retrieval_engine.build()
+            _rebuild_index_after_delete(container)
             _forget_conversations(container)
         finally:
             # After the rebuild and always attempted, as in the other delete

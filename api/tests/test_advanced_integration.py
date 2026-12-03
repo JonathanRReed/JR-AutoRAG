@@ -10,6 +10,8 @@ Tests for:
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 from types import SimpleNamespace
 
@@ -236,6 +238,8 @@ class TestGraphRAGIntegration:
         orchestrator._graph_rag = None
         orchestrator._graph_ready = False
         orchestrator._graph_scope_document_ids = None
+        orchestrator._derived_lock = threading.Lock()
+        orchestrator._derived_generation = 0
 
         await orchestrator._ensure_graph_context(document_ids=["allowed"])
 

@@ -50,12 +50,27 @@ def _create_acl_for_new_document(document_id: str, request: Request) -> None:
         enforcer.create_acl_for_document(document_id, owner=owner_id, public=public)
 
 
+def _rebuild_index_after_delete(container: ServiceContainer) -> None:
+    """Forget what was built from documents, rebuild the index, then take the rebuilt copies.
+
+    The forgetting comes first so that a failed rebuild still leaves no graph,
+    tree or chunk record of the deleted text. The rebuild is attempted even
+    if removing an old graph file failed.
+    """
+    orchestrator = container.orchestrator
+    try:
+        orchestrator.forget_derived_artifacts()
+    finally:
+        container.retrieval_engine.build()
+        orchestrator.take_derived_artifacts_after_rebuild()
+
+
 def _remove_document(document_id: str, container: ServiceContainer) -> None:
-    """Delete a document, its ACL, its index entries, cached answers and stored turns."""
+    """Delete a document, its ACL, its index entries, derived graph and trees, cached answers and stored turns."""
     container.document_store.delete(document_id)
     get_acl_store().delete(document_id)
     try:
-        container.retrieval_engine.build()
+        _rebuild_index_after_delete(container)
         _invalidate_query_caches_after_document_mutation()
         _forget_conversations(container)
     finally:
@@ -291,7 +306,7 @@ def delete_all_documents(
     container.document_store.clear()
     get_acl_store().clear()
     try:
-        container.retrieval_engine.build()
+        _rebuild_index_after_delete(container)
         _invalidate_query_caches_after_document_mutation()
         _forget_conversations(container)
     finally:
