@@ -50,7 +50,7 @@ import { ConfidenceIndicator } from "./ConfidenceIndicator";
 import { QueryModeToggle } from "./QueryModeToggle";
 import { FlaggedSourcesNote, RedactionNote, TrustLabel, WithheldSourcesNotice, type SetDocumentTrust } from "./SourceScreening";
 import { formatSourceScore } from "@/lib/utils";
-import type { DocumentOut, PipelineStep, ProviderConfig, QueryResponse, ChatSession, PresetLevel, QueryMode, TrustLevel } from "@/types";
+import type { DocumentOut, PipelineStep, ProviderConfig, QueryResponse, ChatSession, ChatTurn, PresetLevel, QueryMode, TrustLevel } from "@/types";
 
 interface ProgressData {
     stage: string;
@@ -75,7 +75,7 @@ interface ChatInterfaceProps {
     apiKey?: string;
     activeStage?: string | null;
     progress?: ProgressData | null;
-    history?: { role: string; content: string }[];
+    history?: ChatTurn[];
     onNewChat?: () => void;
     onCancel?: () => void;
     savedSessions?: ChatSession[];
@@ -185,11 +185,13 @@ const MessageContent = ({ content, onCitationClick }: { content: string; onCitat
 const HistoryItem = ({
     role,
     content,
+    notSent,
     onCitationClick,
     onRegenerate,
 }: {
     role: string;
     content: string;
+    notSent?: boolean;
     onCitationClick?: (id: string) => void;
     onRegenerate?: () => void;
 }) => {
@@ -252,6 +254,11 @@ const HistoryItem = ({
                             </div>
                         )}
                     </div>
+                    {isAssistant && notSent && (
+                        <p className="px-1 text-xs text-muted-foreground" data-testid="history-not-sent">
+                            Not sent to the model: it could not be verified under the current screening settings.
+                        </p>
+                    )}
                 </div>
             </div>
         </div>
@@ -1524,6 +1531,7 @@ export function ChatInterface({
                                     key={idx}
                                     role={turn.role}
                                     content={turn.content}
+                                    notSent={turn.not_sent}
                                     onCitationClick={handleCitationClick}
                                     onRegenerate={turn.role === "assistant" && idx === history.length - 1 && !isQuerying ? () => {
                                         // Find the last user message to use as the question
