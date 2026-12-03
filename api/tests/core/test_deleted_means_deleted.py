@@ -79,3 +79,38 @@ def test_delete_index_removes_graph_and_tree_files(tmp_path: Path) -> None:
     index.delete_index("default")
 
     assert sorted(path.name for path in persistence_dir.iterdir()) == []
+
+
+def test_a_failed_mutation_marker_after_a_delete_still_drops_the_document(tmp_path: Path, monkeypatch) -> None:
+    import sqlite3
+
+    store = DocumentStore(tmp_path / "documents.db")
+    doc = store.add(title="Memo", text=f"{MARKER} shelving rules.")
+
+    def fail() -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "_touch_mutation", fail)
+    # The row is gone once the delete commits; the caller goes on to clean up after it.
+    store.delete(doc.id)
+
+    assert store.get(doc.id) is None
+    assert store.get_by_title("Memo") is None
+
+
+def test_a_failed_mutation_marker_after_deleting_everything_still_drops_the_documents(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    import sqlite3
+
+    store = DocumentStore(tmp_path / "documents.db")
+    store.add(title="Memo", text=f"{MARKER} shelving rules.")
+
+    def fail() -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "_touch_mutation", fail)
+    store.clear()
+
+    assert store.list() == []
+    assert store.get_by_title("Memo") is None

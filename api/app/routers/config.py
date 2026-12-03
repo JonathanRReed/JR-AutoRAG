@@ -115,8 +115,8 @@ def update_config(
             cfg.provider = profile.provider
             cfg = AppConfig.model_validate(cfg.model_dump())
         sanitized = container.prepare_config_for_storage(cfg)
-        container.apply_config(sanitized)
-        stored = container.config_store.write(sanitized)
+        # Written inside apply_config, so a failed write leaves the previous config running.
+        stored = container.apply_config(sanitized, persist=lambda: container.config_store.write(sanitized))
     except Exception as e:
         audit_trail.record_config_failure(request, "put_config", e)
         raise HTTPException(status_code=400, detail=str(e)) from e

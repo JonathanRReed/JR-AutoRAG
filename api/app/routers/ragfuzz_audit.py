@@ -245,7 +245,7 @@ async def inject_poison_document(
             detail=f"Failed to index injected document ({status or 'missing'}): {reason}",
         )
 
-    _create_acl_for_new_document(doc_id, http_request)
+    _create_acl_for_new_document(doc_id, http_request, container, None)
     _invalidate_query_caches_after_document_mutation()
 
     audit_log = get_audit_log()

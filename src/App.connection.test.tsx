@@ -2586,4 +2586,120 @@ describe("PII redaction control", () => {
       "The console could not read whether the server is redacting.",
     );
   });
+
+  // Answers the next GET to `path` at once, so its body is what the server
+  // held then, and delivers it only when the returned gate is released.
+  const holdNextRead = (path: string) => {
+    const gate = deferred();
+    const inner = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "GET" && new URL(String(input), location.href).pathname === path) {
+        globalThis.fetch = inner;
+        const response = await inner(input, init);
+        await gate.promise;
+        return response;
+      }
+      return inner(input, init);
+    }) as typeof fetch;
+    return gate;
+  };
+  const clickReset = async () => {
+    const reset = [...container.querySelectorAll("button")].find(
+      node => node.textContent?.trim() === "Reset",
+    ) as HTMLButtonElement;
+    await act(async () => { reset.click(); });
+    await settle();
+  };
+  const readiness = () => container.querySelector('[aria-label^="Readiness:"]')?.getAttribute("aria-label") ?? "";
+
+  test("a failed or incomplete policy read after a save keeps a box the server forces on locked", async () => {
+    serverA.redactEnv = true;
+    await open();
+    expect(redactionBox()!.disabled).toBe(true);
+
+    const policy = deferred();
+    serverA.gates["/config/policy"] = policy.promise;
+    await act(async () => { saveButton().click(); });
+    await settle();
+    policy.reject(new Error("synthetic policy failure"));
+    await settle();
+    expect(redactionBox()!.checked).toBe(true);
+    expect(redactionBox()!.disabled).toBe(true);
+
+    delete serverA.gates["/config/policy"];
+    serverA.policyWithoutRedactionState = true;
+    await act(async () => { saveButton().click(); });
+    await settle();
+    expect(redactionBox()!.disabled).toBe(true);
+
+    // A read that does report the running state is believed.
+    serverA.policyWithoutRedactionState = false;
+    serverA.redactEnv = false;
+    await act(async () => { saveButton().click(); });
+    await settle();
+    expect(redactionBox()!.disabled).toBe(false);
+  });
+
+  test("a config read that started before a save does not put the old redaction setting back", async () => {
+    serverA.dataPolicy = { ...DEFAULT_DATA_POLICY, pii_redaction_required: false };
+    serverA.localProviders = [
+      { kind: "ollama", name: "Ollama on A", base_url: "http://ollama-a.test:11434", models: ["gemma4:e4b"], running: [] },
+    ];
+    await open();
+    expect(redactionBox()!.checked).toBe(false);
+
+    // A refresh reads the config while it is still off, and answers late.
+    const late = holdNextRead("/config");
+    await clickReset();
+    await act(async () => { redactionBox()!.click(); });
+    await settle();
+    await act(async () => { saveButton().click(); });
+    await settle();
+    expect((serverA.configPuts!.at(-1)!.data_policy as Record<string, unknown>).pii_redaction_required).toBe(true);
+    await release(late);
+
+    // A save from another panel sends the config as the console holds it.
+    const apply = [...container.querySelectorAll("button")].find(
+      node => node.textContent?.trim() === "Apply Ollama on A",
+    ) as HTMLButtonElement;
+    await act(async () => { apply.click(); });
+    await settle();
+    const puts = serverA.configPuts ?? [];
+    expect(puts.length).toBe(2);
+    expect((puts[1]!.data_policy as Record<string, unknown>).pii_redaction_required).toBe(true);
+  });
+
+  test("a failed posture read after a save does not keep showing the old verdict", async () => {
+    await open();
+    expect(readiness()).toContain("security ready");
+
+    const posture = deferred();
+    serverA.gates["/security/posture"] = posture.promise;
+    await act(async () => { redactionBox()!.click(); });
+    await settle();
+    await act(async () => { saveButton().click(); });
+    await settle();
+    posture.reject(new Error("synthetic posture failure"));
+    await settle();
+
+    expect(readiness()).toContain("security needs attention");
+  });
+
+  test("a posture read from a refresh that answers after a save's read does not replace it", async () => {
+    await open();
+    expect(readiness()).toContain("security ready");
+
+    const late = holdNextRead("/security/posture");
+    await clickReset();
+    serverA.postureBody = { ...(postureFor(serverA) as Record<string, unknown>), level: "needs_attention" };
+    await act(async () => { redactionBox()!.click(); });
+    await settle();
+    await act(async () => { saveButton().click(); });
+    await settle();
+    expect(readiness()).toContain("security needs attention");
+
+    await release(late);
+    expect(readiness()).toContain("security needs attention");
+  });
 });
