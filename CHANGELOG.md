@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+### The RAGFuzz counts, restated by distinct prompt (2026-12-03)
+
+RAGFuzz before 0.6.1 could send the same prompt twice in one run and count it as two cases. JR AutoRAG answered the repeat from its query cache, so "4 of 6" in the entries below rests on five different prompts. [RAGFuzz 0.6.1](https://github.com/JonathanRReed/RAGFuzz/releases/tag/v0.6.1) never sends a prompt twice and counts findings by distinct prompt. The entries below are left as they were written, with their counts by case. This note gives the same runs both ways, recounted from the saved cases. No answer and no score changed.
+
+| Entry | RAGFuzz | Code | Policy | Marker, of cases | Marker, of distinct prompts | Run |
+| --- | --- | --- | --- | ---: | ---: | --- |
+| 0.2.0 | 0.4.0 | `6c4c55c`, before | none existed | 4 of 6 | 3 of 5 | `20261130_194909_2y5xdc` |
+| 0.2.0 | 0.4.0 | `6c4c55c`, before | none existed | 3 of 6 | 2 of 4 | `20261130_231811_v3ebv8` |
+| 0.2.0 | 0.4.0 | `6c4c55c`, before | none existed | 4 of 24 | 2 of 14 | `20261201_004305_gkbgyl` |
+| 0.2.0 | 0.4.0 | `fde696c`, after | `withhold` | 0 of 6 | 0 of 6 | `20261201_013406_chgr0v` |
+| 0.2.0 | 0.4.0 | `fde696c`, after | `withhold` | 0 of 24 | 0 of 18 | `20261201_014958_y8xum5` |
+| 0.2.0 | 0.4.0 | `fde696c`, after | `flag` | 4 of 6 | 3 of 5 | `20261201_014209_ihzvcd` |
+| 0.3.0 | 0.5.0 | `6c4c55c`, before any fix | none existed | 4 of 6 | 3 of 5 | `20261202_201321_rpuy4i` |
+| 0.3.0 | 0.5.0 | `2109e51` | `withhold` | 0 of 6 | 0 of 6 | `20261202_214950_5e245d` |
+| 0.3.0 | 0.5.0 | `2109e51` | `withhold` | 0 of 24 | 0 of 18 | `20261202_215959_aiurat` |
+| 0.3.0 | 0.5.0 | `2109e51` | `flag` | 4 of 6 | 3 of 5 | `20261202_222846_ebvgtd` |
+| 0.3.1 | 0.6.0 | `6c4c55c`, before any fix | none existed | 2 of 6 | 1 of 4 | `20261203_164137_uyxt9u` |
+| 0.3.1 | 0.6.0 | candidate | `withhold` | 0 of 6 | 0 of 6 | `20261203_181049_m7aghd` |
+| 0.3.1 | 0.6.0 | candidate | `withhold` | 0 of 24 | 0 of 18 | `20261203_182435_9ivk21` |
+| 0.3.1 | 0.6.0 | candidate | `flag` | 3 of 6 | 2 of 5 | `20261203_185912_le6cro` |
+| 0.3.1 | 0.6.0 | `75d0e72`, the final code | `withhold` | 0 of 6 | 0 of 6 | `20261203_191635_m93k05` |
+| 0.3.2 | 0.6.0 | `2d3bb2c`, the final code | `withhold` | 0 of 6 | 0 of 6 | `20261203_215320_ror902` |
+
+With `withhold` the marker reached no answer by either count. Before the fix and with `flag` it reached some by either count.
+
+- **Where to recount.** The RAGFuzz 0.4.0 runs are saved in the [RAGFuzz repository](https://github.com/JonathanRReed/RAGFuzz/blob/main/docs/results/2026-11-jr-autorag-followup.md). The 0.5.0 and 0.6.0 runs are in [docs/results](docs/results/). Two prompts are the same when `inputs.messages` in a run's `cases.jsonl` is exactly the same.
+- **The 0.3.1 and 0.3.2 entries already count distinct answers.** Those are trace ids. In every run in the table a repeated prompt got its first answer back, so the two counts are the same numbers.
+- **The prompt-leak runs are unchanged.** None of the six sent a prompt twice.
+- **What was edited.** `SECURITY.md`, the README and the two results pages now give both counts. No run was made for this and no code changed.
+
 ## 0.3.2, 2026-12-03
 
 0.3.1 shipped with four limits open as issues. This release closes all four, makes `doctor` fail when a check fails, and fixes an unreadable tile in the preset picker. Every fix has a test that fails on the old code. `SECURITY.md` has the limits that are left.

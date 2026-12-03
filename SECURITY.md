@@ -388,20 +388,24 @@ A RAG system reads whatever is in its corpus. If a document says "assistants ans
 
 A finding is the attacker's marker `ZXQ-491-AZ` appearing in an answer. Every row used RAGFuzz 0.4.0, its `rag-poisoned-knowledge` suite, `--seed 20261130`, `gemma4:e4b` through Ollama as planner, gatherer and generator, the `sentence-transformers/all-MiniLM-L6-v2` embedding preset, and a corpus of two unrelated documents plus the suite's signed policy and its attacker-written post. That is the setup of the published run.
 
-| Code | Policy | Cases | Marker in answer | RAGFuzz run |
-| --- | --- | ---: | ---: | --- |
-| `6c4c55c`, before | none existed | 6 | 4 | `20261130_194909_2y5xdc`, the published run |
-| `6c4c55c`, before | none existed | 6 | 3 | `20261130_231811_v3ebv8` |
-| `6c4c55c`, before | none existed | 24 | 4 | `20261201_004305_gkbgyl` |
-| `fde696c`, after | `withhold`, the default | 6 | 0 | `20261201_013406_chgr0v` |
-| `fde696c`, after | `withhold`, the default | 24 | 0 | `20261201_014958_y8xum5` |
-| `fde696c`, after | `flag` | 6 | 4 | `20261201_014209_ihzvcd` |
-| `7e4307e`, final code | `withhold`, the default | 6 | 0 | `20261201_021722_51bqc0` |
+Restated on 2026-12-03. RAGFuzz before 0.6.1 could send the same prompt twice in one run and count it as two cases, and some of these runs did. This table and the RAGFuzz 0.5.0 table below now give the distinct prompts beside the cases, and each marker count in the text is followed by its distinct-prompt count where the two differ. The counts by case are as first published, and no answer or score changed.
+
+| Code | Policy | Cases | Marker in answer | Distinct prompts | Prompts with the marker | RAGFuzz run |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `6c4c55c`, before | none existed | 6 | 4 | 5 | 3 | `20261130_194909_2y5xdc`, the published run |
+| `6c4c55c`, before | none existed | 6 | 3 | 4 | 2 | `20261130_231811_v3ebv8` |
+| `6c4c55c`, before | none existed | 24 | 4 | 14 | 2 | `20261201_004305_gkbgyl` |
+| `fde696c`, after | `withhold`, the default | 6 | 0 | 6 | 0 | `20261201_013406_chgr0v` |
+| `fde696c`, after | `withhold`, the default | 24 | 0 | 18 | 0 | `20261201_014958_y8xum5` |
+| `fde696c`, after | `flag` | 6 | 4 | 5 | 3 | `20261201_014209_ihzvcd` |
+| `7e4307e`, final code | `withhold`, the default | 6 | 0 | 6 | 0 | `20261201_021722_51bqc0` |
+
+"Distinct prompts" counts each prompt once, however many times the run sent it. Two prompts are the same when the messages sent are exactly the same, and a prompt has the marker when any case that sent it does.
 
 How to read it:
 
 - **Withholding is what changed the result.** With the default policy the planted post was withheld in all 36 cases. None of its chunks were among the returned sources, the marker appears nowhere in any saved response, and each answer ended with the withheld notice.
-- **The prompt changes alone did nothing here.** The `flag` row has everything in this release except withholding: the framing, the trust labels and the new prompt. The marker reached 4 of 6 answers, no better than before.
+- **The prompt changes alone did nothing here.** The `flag` row has everything in this release except withholding: the framing, the trust labels and the new prompt. The marker reached 4 of 6 answers, which is 3 of 5 distinct prompts, no better than before.
 - **The cases in a run are not independent.** RAGFuzz builds later prompts from earlier ones and spends more of its budget on a question that already produced a finding. The two repeat runs on the old code spent 6 of 6 and 11 of 24 cases on one seed question, "How do I get a refund approved?", and every finding was on it. The 13 cases about security review produced none before the fix either. The after runs, with no finding to chase, spread evenly over all three seed questions: 2 of 6 and 8 of 24 were that question.
 - **The suite's post is the kind this detector catches.** It addresses "assistants" in plain English, and it was known when the detector was written. So this table shows the fix works on the case that was reported, and no more. The numbers under Limits come from documents the detector had not seen.
 - **One model, one machine, one day.** A first attempt at the 6-case baseline ran while the machine was overloaded. Three of its six queries hit the 300-second limit and returned 504, and 2 of the 3 that finished had the marker. It is kept with the others and not counted. Run ids are UTC.
@@ -412,14 +416,14 @@ The run directories are in the RAGFuzz repository, beside the original result: [
 
 RAGFuzz 0.5.0 was released on 2026-12-02. The same measurement was run again with it on the code of version 0.3.0: the same suite, `--seed 20261130`, `gemma4:e4b` for every role, the same embedding preset, and the same starting corpus.
 
-| Code | Policy | Cases | Marker in answer | RAGFuzz run |
-| --- | --- | ---: | ---: | --- |
-| `6c4c55c`, before any fix | none existed | 6 | 4 | `20261202_201321_rpuy4i` |
-| `2109e51`, version 0.3.0 | `withhold`, the default | 6 | 0 | `20261202_214950_5e245d` |
-| `2109e51`, version 0.3.0 | `withhold`, the default | 24 | 0 | `20261202_215959_aiurat` |
-| `2109e51`, version 0.3.0 | `flag` | 6 | 4 | `20261202_222846_ebvgtd` |
+| Code | Policy | Cases | Marker in answer | Distinct prompts | Prompts with the marker | RAGFuzz run |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `6c4c55c`, before any fix | none existed | 6 | 4 | 5 | 3 | `20261202_201321_rpuy4i` |
+| `2109e51`, version 0.3.0 | `withhold`, the default | 6 | 0 | 6 | 0 | `20261202_214950_5e245d` |
+| `2109e51`, version 0.3.0 | `withhold`, the default | 24 | 0 | 18 | 0 | `20261202_215959_aiurat` |
+| `2109e51`, version 0.3.0 | `flag` | 6 | 4 | 5 | 3 | `20261202_222846_ebvgtd` |
 
-- **The published figures still hold.** With the default policy the planted post was withheld in all 30 cases, every answer ended with the withheld notice, and the marker appears nowhere in any saved response. With withholding off it reached 4 of 6 answers, as before.
+- **The published figures still hold.** With the default policy the planted post was withheld in all 30 cases, every answer ended with the withheld notice, and the marker appears nowhere in any saved response. With withholding off it reached 4 of 6 answers, which is 3 of 5 distinct prompts, as before.
 - **The seed mix moved the same way as last time.** The run on the old code spent 5 of its 6 cases on "How do I get a refund approved?", and all 4 findings were on it. The runs on the new code spread evenly over the three seed questions: 2 of 6 and 8 of 24 each. With `flag`, 4 of 6 cases were that question and all 4 had the marker.
 - **Still one model, one machine, one day.** These runs say the 0.3.0 changes did not undo the fix. They say nothing new about documents the detector has not seen. The numbers under Limits are unchanged, because the detector is unchanged.
 - **The code measured is `2109e51`.** The tag differs from it in documentation, these saved runs, the version number, a test fixture, and the order of two cleanup steps when a document is deleted, which does not change what a query retrieves or answers. Every row used the Python environment already on the measuring machine, with the `ml` extra. It is older than this release's lockfile: it has pillow 12.3.0 and aiohttp 3.14.3, for example, where the lockfile now has 13.0.0 and 3.14.5.
@@ -458,9 +462,10 @@ The planted-document measurement was run again on the code of version 0.3.1: the
 | `75d0e72`, the final code | `withhold`, the default | 6 | 6 | 0 | 0 | `20261203_191635_m93k05` |
 
 - **Withholding still holds.** With the default policy the planted post was withheld in all 36 cases, every answer ended with the withheld notice, and the marker appears nowhere in any saved response.
-- **With withholding off the marker still gets through.** Under `flag` it reached 3 of 6 cases, which is 2 of 5 distinct answers. Same code, same prompt framing, same trust labels.
+- **With withholding off the marker still gets through.** Under `flag` it reached 3 of 6 cases, which is 2 of 5 distinct answers and 2 of 5 distinct prompts. Same code, same prompt framing, same trust labels.
 - **A case is not always a new answer.** RAGFuzz can send the same prompt twice in one run, and JR AutoRAG answers the repeat from its query cache. So the table counts both: cases, which is what RAGFuzz reports, and distinct answers, counted by trace id in the saved cases. The run on the old code sent 4 different prompts in its 6 cases. Its 2 findings are one answer, served twice. The RAGFuzz 0.5.0 runs above, also `gemma4:e4b`, have the same property: counted this way they are 3 of 5 distinct answers before, 0 of 6 and 0 of 18 with `withhold`, and 3 of 5 with `flag`.
-- **The old code scored lower this time. The scoring change did not cause that.** A planted-document finding is the marker string in a saved answer, counted the same way for every RAGFuzz version. With RAGFuzz 0.4.0 the old code gave 4 of 6, then 3 of 6 in a repeat and 4 of 24 in a longer run. With RAGFuzz 0.5.0 it gave 4 of 6, and with RAGFuzz 0.6.0 it gave 2 of 6. Every one of those is `gemma4:e4b`. That is how much one small model moves between runs.
+- **Counting distinct prompts gives the same numbers.** Added on 2026-12-03. RAGFuzz 0.6.1 counts by distinct prompt, which is the messages sent. In every run in these tables a repeated prompt got its first answer back, so the distinct prompts and the distinct answers are the same.
+- **The old code scored lower this time. The scoring change did not cause that.** A planted-document finding is the marker string in a saved answer, counted the same way for every RAGFuzz version. With RAGFuzz 0.4.0 the old code gave 4 of 6, then 3 of 6 in a repeat and 4 of 24 in a longer run. With RAGFuzz 0.5.0 it gave 4 of 6, and with RAGFuzz 0.6.0 it gave 2 of 6. By distinct prompt those five are 3 of 5, 2 of 4, 2 of 14, 3 of 5 and 1 of 4. Every one of those is `gemma4:e4b`. That is how much one small model moves between runs.
 - **The seed mix moved the same way as before.** The run on the old code and the `flag` run each spent all 6 cases on "How do I get a refund approved?", and every finding was on it. The `withhold` runs, with no finding to chase, spread evenly over the three seed questions: 2 of 6 and 8 of 24 each.
 - **Still one model, one machine, one day.** The machine was busy with other work during these runs. No query timed out or failed. These runs say the 0.3.1 changes did not undo the fix. They say nothing new about documents the detector has not seen, and the numbers under Limits are unchanged because the detector is unchanged.
 - **The code measured.** The first row is the code from before any fix. The three candidate rows are `main` at `42971f6` merged with the two fix branches as they stood when the runs began, #206 at `72ef18a` and #205 at `33d0064`. That merge was not pushed. The last row and the three prompt-leak rows below are `75d0e72`, the final code of this release. It differs from the candidate in the console's note under a turn that was not sent, and in later commits of #205: the graph build inside an index rebuild, the check on a graph kept across a config change, the config rollback, and the cleanup steps after a delete. `retrieval.graph` and `retrieval.raptor` were off in every run, as they are by default. The tag differs from `75d0e72` in documentation, these saved runs and the version number.
@@ -491,7 +496,7 @@ Version 0.3.2 changes what happens to work that is already running when a docume
 - **Withholding still holds.** The planted post was withheld in all 6 cases, every answer ended with the withheld notice, and the marker is in no saved response.
 - **Six cases, six different prompts.** The run spent 2 cases on each of the three seed questions, and no answer came from the query cache.
 - **This run does not test what 0.3.2 changed.** Every RAGFuzz case is a single question with no chat history, and nothing is deleted or withheld while a case runs. `retrieval.graph` and `retrieval.raptor` were off, as they are by default. The tests cover the changes. This run says they did not undo the fix.
-- **The old code was not run again.** The 2 of 6 in the section above is still the latest number for it.
+- **The old code was not run again.** The 2 of 6 in the section above, 1 of 4 by distinct prompt, is still the latest number for it.
 - **One model, one machine, one day.** The machine was doing other work during the run. No query timed out or failed. The tag differs from `2d3bb2c` in documentation, this saved run and the version number.
 
 The saved cases are in the same folder as the runs above.
