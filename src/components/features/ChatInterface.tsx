@@ -256,7 +256,7 @@ const HistoryItem = ({
                     </div>
                     {isAssistant && notSent && (
                         <p className="px-1 text-xs text-muted-foreground" data-testid="history-not-sent">
-                            Not sent to the model: screening changed after this answer.
+                            Not sent to the model: it could not be verified under the current screening settings.
                         </p>
                     )}
                 </div>

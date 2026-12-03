@@ -501,7 +501,7 @@ export type QueryResponse = {
     flagged_sources?: ScreenedSource[];
     // Sent back with this answer in history. Null when screening changed during the request.
     screening_proof?: string | null;
-    // Indexes into the request's history of the answers the server did not send to the model.
+    // Indexes into the request's history of the answers the server could not verify and did not send.
     history_turns_withheld?: number[];
     trace_bundle_available?: boolean;
     needs_clarification?: boolean;

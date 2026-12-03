@@ -1476,7 +1476,14 @@ export function App() {
             receivedResult = true;
             const notSent = new Set<number>(Array.isArray(event.data.history_turns_withheld) ? event.data.history_turns_withheld : []);
             const updatedHistory: ChatTurn[] = [
-              ...initialHistory.map((turn, index) => (notSent.has(index) ? { ...turn, not_sent: true } : turn)),
+              // What the server says about this request decides the mark: a turn
+              // it sent this time is no longer marked.
+              ...initialHistory.map((turn, index) => {
+                if (notSent.has(index)) return { ...turn, not_sent: true };
+                if (!turn.not_sent) return turn;
+                const { not_sent: _cleared, ...sent } = turn;
+                return sent;
+              }),
               { role: "assistant", content: event.data.answer, screening_proof: event.data.screening_proof ?? null }
             ];
 

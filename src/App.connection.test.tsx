@@ -2760,10 +2760,17 @@ describe("Saved chat turns after a screening change (issue #200)", () => {
     await askQuestion("second question");
 
     expect(container.textContent).toContain("first answer");
-    expect(notSentNotes()).toEqual(["Not sent to the model: screening changed after this answer."]);
+    expect(notSentNotes()).toEqual(["Not sent to the model: it could not be verified under the current screening settings."]);
     const saved = JSON.parse(localStorage.getItem("chatHistory") ?? "[]");
     expect(saved[1]).toEqual({ role: "assistant", content: "first answer", screening_proof: "proof-1", not_sent: true });
     expect(saved[3]).toEqual({ role: "assistant", content: "second answer", screening_proof: "proof-2" });
+
+    // A later request that the server does send it with clears the mark.
+    serverA.streamEvents = answered("third answer", "proof-3", []);
+    await askQuestion("third question");
+    expect(notSentNotes()).toEqual([]);
+    const later = JSON.parse(localStorage.getItem("chatHistory") ?? "[]");
+    expect(later[1]).toEqual({ role: "assistant", content: "first answer", screening_proof: "proof-1" });
   });
 
   test("a chat saved by 0.3.0 sends its answers without a proof and marks them", async () => {
