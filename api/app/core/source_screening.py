@@ -486,6 +486,14 @@ class SourceScreener:
         current = self.screening_revision()
         return start is None or current is None or current != start
 
+    def screening_moved(self, start_revision: int | None, start_policy: str) -> bool:
+        """True when the revision or the policy moved since both were read.
+
+        The policy is compared as well: a config change whose revision write
+        failed changes the policy and not the revision.
+        """
+        return self.revision_moved(start_revision) or self.policy() != start_policy
+
     def note_screening_inputs(self) -> int | None:
         """Advance the revision if the policy or detector version changed since last recorded."""
         noter = getattr(self._store, "note_screening_inputs", None)

@@ -1061,11 +1061,27 @@ class HybridRetrievalEngine:
         # of this snapshot's text to a model and keeps no graph.
         graph_screener = self._graph_source_screener()
         snapshot_revision = graph_screener.screening_revision()
+        snapshot_policy = graph_screener.policy()
 
         def snapshot_is_current() -> bool:
-            return not graph_screener.revision_moved(snapshot_revision)
+            return not graph_screener.screening_moved(snapshot_revision, snapshot_policy)
 
         docs = [Document(doc.id, doc.title, doc.text, dict(doc.metadata)) for doc in self._docs.list()]
+
+        def snapshot_stopped() -> bool:
+            """Stop when a document this build read is gone or has other text (#209).
+
+            An added document or a trust change does not stop it. The delete
+            or replace that stopped it runs its own rebuild.
+            """
+            if len(self._still_stored(docs)) == len(docs):
+                return False
+            with self._index_lock:
+                self._reset_index_data()
+            print("HybridRetrievalEngine: a document was deleted or replaced during the build; the build stopped")
+            emit("build_stopped", 0, len(docs))
+            return True
+
         with self._index_lock:
             self._reset_index_data()
             self._indexed_source_hashes = self._source_hashes(docs)
@@ -1105,6 +1121,9 @@ class HybridRetrievalEngine:
 
         for idx, doc in enumerate(docs):
             emit("chunking_documents", idx, len(docs))
+            # The semantic chunker sends the text to the embedder.
+            if snapshot_stopped():
+                return
             if not doc.text.strip():
                 print(f"HybridRetrievalEngine: Skipping empty document: {doc.title}")
                 continue
@@ -1133,6 +1152,8 @@ class HybridRetrievalEngine:
                 total_chunks = len(corpus_texts)
 
                 for i in range(0, total_chunks, batch_size):
+                    if snapshot_stopped():
+                        return
                     batch = corpus_texts[i : i + batch_size]
                     batch_embeddings = self._embedder.encode(
                         batch,
@@ -1177,10 +1198,14 @@ class HybridRetrievalEngine:
             self._config.raptor
             or self._config.chunking_strategy != ChunkingStrategy.FIXED
         ):
-            self._rebuild_trees_parallel(on_progress=on_progress)
+            if snapshot_stopped():
+                return
+            self._rebuild_trees_parallel(on_progress=on_progress, docs=docs)
 
         # Build GraphRAG if enabled (restricted to max chunks for build time)
         if self._config.graph:
+            if snapshot_stopped():
+                return
             emit("building_knowledge_graph", 0, 1)
             try:
                 # Use a background loop for async GraphRAG building if we're in a sync context
@@ -1288,6 +1313,8 @@ class HybridRetrievalEngine:
 
         # Auto-save if persistence enabled
         if self._persist_path and self._chunks:
+            if snapshot_stopped():
+                return
             emit("saving_index", 0, 1)
             self.save_index()
             emit("saving_index", 1, 1)
@@ -1303,6 +1330,12 @@ class HybridRetrievalEngine:
         if not docs:
             return
         docs = [Document(doc.id, doc.title, doc.text, dict(doc.metadata)) for doc in docs]
+        # A document deleted or replaced since it was handed in is not
+        # stamped, chunked or embedded (#209). If the index still holds its old
+        # chunks, the mutation boundary sees the mismatch and discards it.
+        docs = self._still_stored(docs)
+        if not docs:
+            return
 
         doc_ids = {doc.id for doc in docs if doc.id}
         with self._index_lock:
@@ -1360,6 +1393,12 @@ class HybridRetrievalEngine:
         for doc in docs:
             if not doc.text.strip():
                 continue
+            # A semantic chunker sends the text to the embedder. A document
+            # deleted or replaced while an earlier one was chunked is skipped,
+            # and its stamped hash makes the mutation boundary discard this index.
+            stored = self._docs.get(doc.id)
+            if stored is None or stored.text != doc.text:
+                continue
             chunks = chunker.chunk(doc.text)
             for chunk in chunks:
                 new_chunks.append((doc.id, chunk))
@@ -1381,7 +1420,19 @@ class HybridRetrievalEngine:
             replace_dense = self._embeddings is None or len(self._embeddings) != len(self._chunks)
             dense_texts = ([chunk.text for _, chunk in self._chunks] + new_texts
                            if replace_dense else new_texts)
+            dense_sources = {doc_id for doc_id, _ in self._chunks} if replace_dense else set()
+            dense_sources.update(doc.id for doc in docs)
+            expected_hashes = {doc_id: self._indexed_source_hashes.get(doc_id) for doc_id in dense_sources}
         if self._embedder:
+            # Every document whose text would be sent must still be stored
+            # with the text this index holds for it.
+            stored = [doc for doc in self._docs.list() if doc.id in dense_sources]
+            if self._source_hashes(stored) != expected_hashes:
+                with self._index_lock:
+                    self._reset_index_data()
+                print("HybridRetrievalEngine: a document was deleted or replaced before embedding; "
+                      "the update stopped")
+                return
             try:
                 batch_embeddings = self._embedder.encode(
                     dense_texts,
@@ -1485,6 +1536,11 @@ class HybridRetrievalEngine:
                 if self._index_persistence is None:
                     self._index_persistence = IndexPersistence(self._persist_path)
         return self._index_persistence
+
+    def _still_stored(self, docs: list[Document]) -> list[Document]:
+        """The documents in ``docs`` that are still stored with the same text."""
+        stored = {doc.id: doc.text for doc in self._docs.list()}
+        return [doc for doc in docs if stored.get(doc.id) == doc.text]
 
     def _source_hashes(self, docs: list[Document]) -> dict[str, str]:
         return {doc.id: self.compute_content_hash(doc.text) for doc in docs}
@@ -1766,10 +1822,17 @@ class HybridRetrievalEngine:
         return True
 
     def _rebuild_trees_parallel(
-        self, on_progress: Callable[[str, int, int, str | None], None] | None = None
+        self,
+        on_progress: Callable[[str, int, int, str | None], None] | None = None,
+        docs: list[Document] | None = None,
     ) -> None:
-        """Rebuild document trees in parallel."""
-        docs = self._docs.list()
+        """Rebuild document trees in parallel.
+
+        A build passes the documents its chunks came from, so new text is
+        never paired with old chunks.
+        """
+        if docs is None:
+            docs = self._docs.list()
         if not docs or not self._chunks:
             return
 

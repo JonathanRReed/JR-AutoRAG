@@ -87,6 +87,7 @@ def build_orchestrator(tmp_path, monkeypatch, **retrieval_overrides) -> Orchestr
                                 ProviderFactory(), TelemetryStore(tmp_path / "traces.json"))
     # Never the shared builder: a reset removes the files in its directory.
     orchestrator._artifact_builder = ArtifactBuilder(persist_path=tmp_path / "artifacts")
+    orchestrator._artifact_builder.set_source_screener(orchestrator._source_screener)
     orchestrator.rebuild(config)
     return orchestrator
 
@@ -412,3 +413,265 @@ def test_an_index_time_graph_build_overtaken_by_a_delete_sends_no_more_text_and_
     assert engine._graph_ready is True
     assert "desk-6" not in set(engine._graph_rag.chunk_documents.values())
     assert not any("desk 6" in call for call in provider.calls)
+
+
+# An index rebuild stops when a document it read is deleted or replaced (#209).
+
+ALPHA = "\n\n".join(f"Alpha shelf note {n} covers renewals." for n in range(70))  # more chunks than one batch
+BRAVO_MARK = "BRAVO-SNAPSHOT-7781"
+BRAVO = "\n\n".join(f"{BRAVO_MARK} bravo note {n}." for n in range(3))
+CHARLIE = "Charlie desk opens at nine."
+
+
+class RecordingEmbedder:
+    """Records every batch it is sent; runs ``on_first`` during the first one."""
+
+    def __init__(self, on_first=None) -> None:
+        self.calls: list[list[str]] = []
+        self.on_first = on_first
+
+    def encode(self, texts, **kwargs):
+        import numpy as np
+
+        self.calls.append(list(texts))
+        if len(self.calls) == 1 and self.on_first:
+            self.on_first()
+        return np.ones((len(texts), 8), dtype=np.float32)
+
+
+def _rebuild_engine(tmp_path, embedder: RecordingEmbedder, **config) -> tuple[DocumentStore, HybridRetrievalEngine]:
+    store = DocumentStore(tmp_path / "documents.db")
+    for doc_id, text in (("alpha", ALPHA), ("bravo", BRAVO), ("charlie", CHARLIE)):
+        store.upsert(Document(id=doc_id, title=doc_id.title(), text=text, metadata={}))
+    settings = dict(
+        embedding_model="", use_reranking=False, recency_weight=0.0, raptor=True,
+        chunking_strategy=ChunkingStrategy.FIXED, chunk_size=12, chunk_overlap=0,
+    )
+    settings.update(config)
+    engine = HybridRetrievalEngine(store, HybridConfig(**settings), persist_path=None)
+    engine._cache_manager = CacheManager()
+    engine._embedder = embedder
+    return store, engine
+
+
+def test_rebuild_stops_embedding_after_snapshot_document_deleted(tmp_path):
+    embedder = RecordingEmbedder()
+    store, engine = _rebuild_engine(tmp_path, embedder)
+    embedder.on_first = lambda: store.delete("bravo")
+
+    engine.build()
+
+    assert embedder.calls, "fixture: the build embedded"
+    assert BRAVO_MARK not in " ".join(embedder.calls[0]), "fixture: bravo is in a later batch"
+    assert not any(BRAVO_MARK in text for call in embedder.calls[1:] for text in call)
+    assert engine.get_chunk_records() == []
+    assert engine.get_document_trees() == {}
+
+    engine.build()
+
+    assert {doc_id for doc_id, _ in engine.get_chunk_records()} == {"alpha", "charlie"}
+    assert set(engine.get_document_trees()) == {"alpha", "charlie"}
+    assert not any(BRAVO_MARK in text for call in embedder.calls for text in call)
+
+
+def test_a_stopped_rebuild_leaves_nothing_in_the_binary_store(tmp_path):
+    from app.core.bq_hybrid_retrieval import BQHybridRetrievalEngine
+    from app.core.bq_retrieval import BQRetrievalConfig, RetrievalModeV2
+
+    embedder = RecordingEmbedder()
+    store, _ = _rebuild_engine(tmp_path, embedder)
+    engine = BQHybridRetrievalEngine(store, HybridConfig(
+        embedding_model="", use_reranking=False, chunking_strategy=ChunkingStrategy.FIXED, chunk_size=12,
+    ), BQRetrievalConfig(default_mode=RetrievalModeV2.BINARY, fallback_enabled=False),
+        persist_path=str(tmp_path / "indexes"))
+    engine._cache_manager = CacheManager()
+    engine._embedder = embedder
+    engine.build()
+    assert engine._bq_ready and engine._bq_store.count() > 0, "fixture: the binary store was filled"
+    embedder.calls.clear()
+    embedder.on_first = lambda: store.delete("bravo")
+
+    engine.build()
+
+    assert not any(BRAVO_MARK in text for call in embedder.calls[1:] for text in call)
+    assert engine.get_chunk_records() == []
+    assert not engine._bq_ready
+    assert engine._bq_store is None or engine._bq_store.count() == 0
+
+
+def test_rebuild_stops_embedding_after_snapshot_document_replaced(tmp_path):
+    embedder = RecordingEmbedder()
+    store, engine = _rebuild_engine(tmp_path, embedder)
+    revision = store.get_screening_revision()
+
+    def replace() -> None:
+        store.upsert(Document(id="bravo", title="Bravo", text="Bravo was rewritten.", metadata={}))
+        assert store.get_screening_revision() == revision, "fixture: an unverified replace moves no revision"
+
+    embedder.on_first = replace
+
+    engine.build()
+
+    assert not any(BRAVO_MARK in text for call in embedder.calls[1:] for text in call)
+    assert engine.get_chunk_records() == []
+    assert engine.get_document_trees() == {}
+
+    engine.build()
+
+    texts = [chunk.text for doc_id, chunk in engine.get_chunk_records() if doc_id == "bravo"]
+    assert texts == ["Bravo was rewritten."]
+    assert BRAVO_MARK not in str(engine.get_document_trees()["bravo"].to_dict())
+
+
+@pytest.mark.parametrize("change", ["trust", "added"])
+def test_rebuild_completes_through_trust_change_or_added_document(tmp_path, change):
+    from app.core.documents import content_sha256
+
+    embedder = RecordingEmbedder()
+    store, engine = _rebuild_engine(tmp_path, embedder)
+    revision = store.get_screening_revision()
+
+    def change_store() -> None:
+        if change == "trust":
+            store.set_trust("charlie", "verified", content_sha256(CHARLIE))
+            assert store.get_screening_revision() != revision
+        else:
+            store.add(title="Delta", text="Delta arrived later.")
+
+    embedder.on_first = change_store
+
+    engine.build()
+
+    # Every batch ran: 70 + 3 + 1 chunks in batches of 64.
+    assert len(embedder.calls) == 2
+    assert BRAVO_MARK in " ".join(embedder.calls[1])
+    if change == "trust":
+        assert {doc_id for doc_id, _ in engine.get_chunk_records()} == {"alpha", "bravo", "charlie"}
+
+
+def test_index_documents_skips_document_deleted_before_it_ran(tmp_path):
+    embedder = RecordingEmbedder()
+    store, engine = _rebuild_engine(tmp_path, embedder)
+    engine.build()
+    embedder.calls.clear()
+    late = Document(id="late", title="Late", text=f"{MARKER} late arrival.", metadata={})
+    store.upsert(late)
+    store.delete("late")
+
+    engine.index_documents([late])
+
+    assert not any(MARKER in text for call in embedder.calls for text in call)
+    # The index it found is still current, so it is kept.
+    assert {doc_id for doc_id, _ in engine.get_chunk_records()} == {"alpha", "bravo", "charlie"}
+
+
+def test_index_documents_skips_a_document_deleted_while_an_earlier_one_is_chunked(tmp_path, monkeypatch):
+    """A semantic chunker embeds as it chunks, so the check comes before each document."""
+    import app.core.hybrid_retrieval as hybrid
+
+    embedder = RecordingEmbedder()
+    store, engine = _rebuild_engine(tmp_path, embedder)
+    engine.build()
+    embedder.calls.clear()
+    first = Document(id="first", title="First", text="First arrival.", metadata={})
+    second = Document(id="second", title="Second", text=f"{MARKER} second arrival.", metadata={})
+    store.upsert(first)
+    store.upsert(second)
+    chunked: list[str] = []
+    real_get_chunker = hybrid.get_chunker
+
+    def chunker_that_deletes(**kwargs):
+        chunker = real_get_chunker(**kwargs)
+        real_chunk = chunker.chunk
+
+        def chunk(text):
+            if not chunked:
+                store.delete("second")
+            chunked.append(text)
+            return real_chunk(text)
+
+        chunker.chunk = chunk
+        return chunker
+
+    monkeypatch.setattr(hybrid, "get_chunker", chunker_that_deletes)
+
+    engine.index_documents([first, second])
+
+    assert chunked == [first.text]
+    assert not any(MARKER in text for call in embedder.calls for text in call)
+
+
+def test_index_documents_recovery_does_not_reembed_a_replaced_document(tmp_path):
+    """The recovery path re-embeds every indexed chunk; a replaced document stops it."""
+    embedder = RecordingEmbedder()
+    store, engine = _rebuild_engine(tmp_path, embedder)
+    engine.build()
+    embedder.calls.clear()
+    engine._embeddings = None  # a prior embedding failure
+    # Replaced after the index was built, before this run re-embeds it.
+    store.upsert(Document(id="bravo", title="Bravo", text="Bravo was rewritten.", metadata={}))
+    late = Document(id="late", title="Late", text="Late arrival.", metadata={})
+    store.upsert(late)
+
+    engine.index_documents([late])
+
+    assert not any(BRAVO_MARK in text for call in embedder.calls for text in call)
+
+
+# Every graph build stops when screening changes (#212).
+
+
+async def _withhold_on_first_call(orchestrator: Orchestrator, provider: GatedProvider, change: str) -> None:
+    from app.core.documents import content_sha256
+
+    await asyncio.wait_for(provider.started.wait(), 5)
+    store = orchestrator._retrieval._docs
+    if change == "trust":
+        store.set_trust("desk-0", "verified", content_sha256(store.get("desk-0").text))
+    else:
+        orchestrator._config.retrieval.untrusted_directive_policy = "flag"
+
+
+@pytest.mark.parametrize("change", ["trust", "policy"])
+@pytest.mark.asyncio
+async def test_graph_build_stops_when_screening_moves_in_request(tmp_path, monkeypatch, change):
+    orchestrator = build_orchestrator(tmp_path, monkeypatch, graph=True)
+    provider = GatedProvider()
+    orchestrator._provider = provider
+
+    build = asyncio.create_task(orchestrator._ensure_graph_context(force=True))
+    await _withhold_on_first_call(orchestrator, provider, change)
+    calls_at_change = len(provider.calls)
+    provider.gate.set()
+    await build
+
+    assert len(provider.calls) == calls_at_change
+    assert orchestrator._graph_rag is None
+    assert orchestrator._graph_ready is False
+
+
+@pytest.mark.parametrize("change", ["trust", "policy"])
+@pytest.mark.asyncio
+async def test_graph_build_stops_when_screening_moves_in_artifact_build(tmp_path, monkeypatch, change):
+    orchestrator = build_orchestrator(tmp_path, monkeypatch)
+    provider = GatedProvider()
+    orchestrator._provider = provider
+
+    assert orchestrator.trigger_artifact_build(force=True)["status"] == "triggered"
+    await _withhold_on_first_call(orchestrator, provider, change)
+    calls_at_change = len(provider.calls)
+    provider.gate.set()
+    await _settle()
+
+    assert len(provider.calls) == calls_at_change
+    builder = orchestrator._artifact_builder
+    assert builder.get_graph() is None and builder._graph is None
+    assert list(builder._persist_path.glob("graph_*.json")) == []
+    assert builder.progress.graph_rag.status == ArtifactStatus.NOT_BUILT
+
+    # Nothing is stuck: the next build runs and publishes.
+    provider.calls.clear()
+    assert orchestrator.trigger_artifact_build(force=True)["status"] == "triggered"
+    await _settle()
+    assert provider.calls
+    assert builder.progress.graph_rag.status == ArtifactStatus.READY
