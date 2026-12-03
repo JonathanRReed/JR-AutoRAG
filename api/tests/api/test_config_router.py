@@ -35,10 +35,11 @@ class RecordingContainer:
         self.events.append("prepare")
         return cfg
 
-    def apply_config(self, _cfg: AppConfig) -> None:
+    def apply_config(self, _cfg: AppConfig, persist=None) -> AppConfig | None:
         self.events.append("apply")
         if self.fail_apply:
             raise ProviderError("Ollama Cloud requires an API key")
+        return persist() if persist is not None else None
 
 
 class RecordingAuditLog:
@@ -121,3 +122,27 @@ async def test_model_discovery_uses_active_deployment_policy(monkeypatch: pytest
         provider,
         deployment_profile=DeploymentProfile.LOCAL_ONLY,
     )
+
+
+def test_a_failed_config_write_puts_the_running_config_back(tmp_path, monkeypatch) -> None:
+    from app.services import ServiceContainer
+
+    container = ServiceContainer(base_path=tmp_path)
+    before = container.config_store.read()
+    assert before.data_policy.pii_redaction_required is True
+    revision = container.document_store.get_screening_revision()
+    update = before.model_copy(deep=True)
+    update.data_policy.pii_redaction_required = False
+    update.retrieval.untrusted_directive_policy = "flag"
+
+    def refuse(cfg: AppConfig) -> AppConfig:
+        raise OSError("config file is read-only")
+
+    monkeypatch.setattr(container.config_store, "write", refuse)
+    with pytest.raises(HTTPException) as exc_info:
+        update_config(update, request=None, container=container)
+
+    assert exc_info.value.status_code == 400
+    assert container.orchestrator._config.data_policy.pii_redaction_required is True
+    assert container.orchestrator.screening_policy() == "withhold"
+    assert container.document_store.get_screening_revision() == revision

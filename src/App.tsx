@@ -400,6 +400,11 @@ export function App() {
   // another panel cannot turn redaction off as a side effect.
   const [piiRequiredDraft, setPiiRequiredDraft] = useState<boolean | null>(null);
   const latestPolicyRead = useRef(0);
+  // Advanced on each successful config save. A GET /config that started before
+  // the latest one holds an older config, and the next save would send it back.
+  const configWrites = useRef(0);
+  // Only the latest posture read applies, from a refresh or after a save.
+  const latestPostureRead = useRef(0);
   const [question, setQuestion] = useState("");
   const [queryResult, setQueryResult] = useState<QueryResponse | null>(null);
   // The connection that produced queryResult. null when it is unknown (a restored session).
@@ -765,10 +770,12 @@ export function App() {
     try {
       const policy = await fetchJson<{ pii_redaction?: PIIRedactionState }>(scope, "/config/policy", { signal });
       if (!isCurrent()) return;
-      setPiiRedaction(policy.pii_redaction ?? null);
+      // A lock the server puts on the control stays until a read that
+      // reports the running state says otherwise.
+      setPiiRedaction(previous => policy.pii_redaction ?? (previous?.env_enabled ? previous : null));
     } catch {
       if (!isCurrent()) return;
-      setPiiRedaction(null);
+      setPiiRedaction(previous => (previous?.env_enabled ? previous : null));
     }
   };
 
@@ -817,11 +824,14 @@ export function App() {
       applied += 1;
     };
 
+    const configWritesAtRead = configWrites.current;
+    const postureRead = ++latestPostureRead.current;
     await Promise.all([
       apply<DocumentOut[]>("/documents", "documents", value => {
         setDocuments(value);
       }),
       apply<AppConfig>("/config", "config", value => {
+        if (configWrites.current !== configWritesAtRead) return;
         setConfig(value);
         setSelectedProfile(value.profile);
         setNewProfileName(value.profile);
@@ -833,7 +843,7 @@ export function App() {
         setCacheStats(value);
       }),
       apply<SecurityPostureResponse>("/security/posture", "security posture", value => {
-        setSecurityPosture(value);
+        if (postureRead === latestPostureRead.current) setSecurityPosture(value);
       }),
     ]);
 
@@ -1152,6 +1162,9 @@ export function App() {
         body: JSON.stringify({ ...nextConfig, profile: selectedProfile }),
       });
       if (!isCurrentScope(scope)) return;
+      // After the scope check: a save that lands on a connection the user has
+      // left must not discard the config read of the connection they are on.
+      configWrites.current += 1;
       setConfig(updated);
       // What was read before the save no longer says what is running. Unknown
       // until it is read again, and the posture depends on it too.
@@ -1159,9 +1172,11 @@ export function App() {
       // puts on the control stays until a fresh read says otherwise.
       setPiiRedaction(previous => (previous?.env_enabled ? previous : null));
       void refreshPiiRedaction(scope);
+      const postureRead = ++latestPostureRead.current;
+      setSecurityPosture(null);
       void fetchJson<SecurityPostureResponse>(scope, "/security/posture").then(
         posture => {
-          if (isCurrentScope(scope)) setSecurityPosture(posture);
+          if (isCurrentScope(scope) && postureRead === latestPostureRead.current) setSecurityPosture(posture);
         },
         () => {},
       );
@@ -2274,7 +2289,7 @@ export function App() {
                   <p className="text-sm text-muted-foreground">Manage LLM providers and retrieval settings.</p>
                 </div>
 
-                <div className="grid gap-6">
+                <div className="grid grid-cols-1 gap-6">
                   <Suspense fallback={<LoadingSpinner message="Loading onboarding..." />}>
                     <OnboardingFlow
                       onboarding={onboarding}
