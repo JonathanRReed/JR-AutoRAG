@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import sqlite3
 import time
 import uuid
@@ -15,6 +16,8 @@ from threading import RLock
 from typing import Any
 
 from .paths import data_path
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -430,7 +433,11 @@ class DocumentStore:
             self._conn.execute("DELETE FROM document_scans WHERE doc_id = ?", (doc_id,))
             self._advance_screening_revision_in_transaction()
             self._conn.commit()
-            self._touch_mutation()
+            # The delete has committed: drop it here too, so the caller cleans up after it.
+            try:
+                self._touch_mutation()
+            except Exception:
+                logger.exception("Document %s deleted; the mutation marker was not updated", doc_id)
             del self._docs[doc_id]
             if normalized in self._title_index:
                 del self._title_index[normalized]
@@ -478,7 +485,11 @@ class DocumentStore:
                 raise
             if not deleted:
                 return False
-            self._touch_mutation()
+            # The delete has committed: report it, so the caller cleans up after it.
+            try:
+                self._touch_mutation()
+            except Exception:
+                logger.exception("Document %s deleted; the mutation marker was not updated", doc_id)
             doc = self._docs.pop(doc_id, None)
             if doc is not None and self._title_index.get(self._normalize_title(doc.title)) == doc_id:
                 del self._title_index[self._normalize_title(doc.title)]

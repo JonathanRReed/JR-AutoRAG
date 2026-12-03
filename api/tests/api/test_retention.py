@@ -1031,6 +1031,28 @@ def test_a_document_period_too_large_for_a_float_does_not_break_status_reads(env
     assert client.get("/config/policy").json()["retention"]["overdue"]["documents"] == 0
 
 
+def test_a_failed_mutation_marker_after_the_delete_still_cleans_up(env, monkeypatch) -> None:
+    client, container = env
+    old = _ingest(client, "Old memo")
+    _backdate(container.document_store, old, 40)
+    _policy(container, retention_enforcement="enforce")
+    removed: list[str] = []
+    monkeypatch.setattr(container.ingest, "remove_document_artifacts", lambda doc_id=None: removed.append(doc_id))
+    acl_deleted: list[str] = []
+    monkeypatch.setattr(document_acl.get_acl_store(), "delete", lambda doc_id: acl_deleted.append(doc_id) or True)
+
+    def fail() -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(container.document_store, "_touch_mutation", fail)
+    result = _retention().purge(container)
+
+    assert result["documents_deleted"] == 1
+    assert removed == [old]
+    assert acl_deleted == [old]
+    assert container.document_store.get(old) is None
+
+
 def test_two_processes_adding_the_age_column_at_once_do_not_fail(tmp_path: Path) -> None:
     """The second one finds the column already there and carries on."""
     import sqlite3
