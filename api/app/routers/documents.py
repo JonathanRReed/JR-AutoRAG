@@ -43,7 +43,9 @@ def _invalidate_query_caches_after_document_mutation() -> None:
     get_disk_query_cache().clear()
 
 
-def _create_acl_for_new_document(document_id: str, request: Request) -> None:
+def _create_acl_for_new_document(
+    document_id: str, request: Request, container: ServiceContainer, existing: Document | None
+) -> None:
     """Give a newly ingested document its default ACL unless it already has one."""
     auth_enabled = get_auth().require_auth()
     user_id = getattr(request.state, "user_id", None)
@@ -52,7 +54,14 @@ def _create_acl_for_new_document(document_id: str, request: Request) -> None:
     if enforcer.store.get(document_id) is None:
         owner_id = user_id or "anonymous"
         public = new_doc_public if (auth_enabled and user_id) else True
-        enforcer.create_acl_for_document(document_id, owner=owner_id, public=public)
+        try:
+            enforcer.create_acl_for_document(document_id, owner=owner_id, public=public)
+        except Exception:
+            # A row with no ACL reads as public under the default. Take back a
+            # document this request added; one it replaced stays as it was.
+            if existing is None or existing.id != document_id:
+                _remove_document(document_id, container)
+            raise
 
 
 def _forget_derived_at_once(container: ServiceContainer) -> None:
@@ -307,7 +316,7 @@ def ingest_text(
             langextract_profile_override=payload.langextract_profile_override,
             langextract_prompt_override=payload.langextract_prompt_override,
         )
-        _create_acl_for_new_document(result.document_id, request)
+        _create_acl_for_new_document(result.document_id, request, container, existing)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     _record_ingest(request, result, existing, source="text")
@@ -397,7 +406,7 @@ async def ingest_file(
             langextract_profile_override=langextract_profile_override,
             langextract_prompt_override=langextract_prompt_override,
         )
-        _create_acl_for_new_document(result.document_id, request)
+        _create_acl_for_new_document(result.document_id, request, container, existing)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     _record_ingest(request, result, existing, source="upload")

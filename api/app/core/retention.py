@@ -112,7 +112,13 @@ def plan(container: Any, now: float | None = None, *, for_status: bool = False,
     now = time.time() if now is None else now
     policy = policy or container.config_store.read().data_policy
     doc_days, trace_days = policy.document_retention_days, policy.trace_retention_days
-    doc_cutoff = now - doc_days * DAY_SECONDS if doc_days > 0 else None
+    doc_cutoff = None
+    if doc_days > 0:
+        try:
+            doc_cutoff = now - doc_days * DAY_SECONDS
+        except OverflowError:
+            # A period too long for a float: nothing is that old.
+            doc_cutoff = None
     trace_cutoff = None
     if trace_days > 0:
         try:

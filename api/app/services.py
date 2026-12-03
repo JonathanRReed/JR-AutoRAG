@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
@@ -284,7 +285,7 @@ class ServiceContainer:
             # means a refused provider fails before anything is changed.
             registry.ensure_runtime_allowed("llm")
 
-    def apply_config(self, cfg: AppConfig) -> None:
+    def apply_config(self, cfg: AppConfig, persist: Callable[[], AppConfig] | None = None) -> AppConfig | None:
         """Apply ``cfg`` to the running service, all or nothing.
 
         Everything the new config needs (provider, retrieval and binary
@@ -295,6 +296,10 @@ class ServiceContainer:
         shared registry, which /config/policy, the posture report and the
         install report read, moves to the new config only after every other
         step has succeeded.
+
+        ``persist`` stores the config. It runs as the last step that can be
+        undone, so a failed write puts the running config back too. Returns
+        what it returns.
         """
         self._enforce_runtime_policy(cfg)
         retrieval_config = _build_retrieval_config(cfg)
@@ -320,6 +325,7 @@ class ServiceContainer:
             if bq_settings is not None:
                 bq_config, bq_enabled = bq_settings
                 self.retrieval_engine.set_bq_config(bq_config, enabled=bq_enabled, rebuild=True)
+            stored = persist() if persist is not None else None
         except BaseException:
             self._restore_config_snapshot(snapshot)
             raise
@@ -327,6 +333,7 @@ class ServiceContainer:
         # cannot be undone, so they wait until every step has succeeded.
         self.orchestrator.apply_screening_inputs(previous_screening_policy)
         self.local_first.refresh(cfg)
+        return stored
 
     def _config_snapshot(self) -> dict:
         engine = self.retrieval_engine

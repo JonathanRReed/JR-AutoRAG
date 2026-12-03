@@ -73,7 +73,7 @@ export function PresetSelector({ value, onChange, disabled, compact }: PresetSel
                 <Info className="h-4 w-4" />
                 <span>Speed to accuracy</span>
             </div>
-            <div className="grid grid-cols-5 gap-2">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
                 {presets.map((preset) => {
                     const Icon = PRESET_ICONS[preset.level];
                     const isActive = value === preset.level;

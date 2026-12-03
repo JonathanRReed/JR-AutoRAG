@@ -775,7 +775,7 @@ export function ProviderCarousel({
             <ChevronLeft className="h-4 w-4" />
           </Button>
           
-          <div className="flex gap-1" role="tablist" aria-label="AI providers">
+          <div className="flex gap-1 max-sm:flex-wrap max-sm:justify-center" role="tablist" aria-label="AI providers">
             {tabs.map((tab) => (
               <button
                 key={tab.id}
@@ -821,7 +821,7 @@ export function ProviderCarousel({
       {/* RAGFuzz Integration - Simple Status */}
       <Card>
         <CardContent className="py-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
               <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary/10">
                 <Shield className="h-4 w-4 text-primary" />
