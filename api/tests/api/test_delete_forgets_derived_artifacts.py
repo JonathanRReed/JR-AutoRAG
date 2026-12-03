@@ -136,6 +136,39 @@ def _artifact_files(container: ServiceContainer) -> list[str]:
     return sorted(path.name for path in directory.glob("*.json"))
 
 
+@pytest.mark.parametrize("route", ["one", "all", "demo"])
+def test_a_graph_file_that_cannot_be_removed_does_not_stop_the_rest_of_the_cleanup(env, monkeypatch, route) -> None:
+    """The row is gone, so cached answers and stored turns that quote it must go too."""
+    client, container = env
+    _setup(client, container, route)
+    builder = container.orchestrator._artifact_builder
+    reset = builder.reset
+    done: list[str] = []
+
+    def reset_then_fail() -> None:
+        reset()
+        raise OSError("graph file is read-only")
+
+    def note(name, original):
+        def run(*args, **kwargs):
+            done.append(name)
+            return original(*args, **kwargs)
+        return run
+
+    monkeypatch.setattr(builder, "reset", reset_then_fail)
+    monkeypatch.setattr(container.memory, "clear_all", note("turns", container.memory.clear_all))
+    disk_cache = persistence.get_disk_query_cache()
+    monkeypatch.setattr(disk_cache, "clear", note("cache", disk_cache.clear))
+    monkeypatch.setattr(
+        container.ingest, "remove_document_artifacts", note("files", container.ingest.remove_document_artifacts),
+    )
+    with pytest.raises(OSError):
+        _delete(client, container, route)
+
+    assert {"turns", "cache", "files"} <= set(done)
+    assert done.index("turns") < done.index("files")
+
+
 @pytest.mark.parametrize("route", ROUTES)
 def test_derived_text_is_forgotten_before_any_other_cleanup_runs(env, monkeypatch, route) -> None:
     """A build that began before the delete must be stopped before slow cleanup starts.

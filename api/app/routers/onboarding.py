@@ -10,7 +10,7 @@ from ..core.document_acl import get_acl_enforcer, get_acl_store, resolve_acl_def
 from ..core.documents import content_sha256
 from ..core.onboarding import create_onboarding_flow, get_example_queries, get_sample_documents
 from . import audit_trail
-from .documents import _forget_conversations, _forget_derived_at_once, _rebuild_index_after_delete
+from .documents import _clean_up_after_delete, _forget_derived_at_once
 from ..services import ServiceContainer, get_container
 
 router = APIRouter(prefix="/onboarding", tags=["onboarding"])
@@ -183,20 +183,14 @@ def clear_demo_corpus(
     finally:
         deleted = len(removed)
         if deleted:
-            try:
-                _rebuild_index_after_delete(container)
-                _forget_conversations(container)
-            finally:
-                # After the rebuild and always attempted, as in the other delete
-                # routes. Every document's artifact is tried even if one fails.
-                failed: Exception | None = None
-                for doc in removed:
-                    try:
-                        container.ingest.remove_document_artifacts(doc.id)
-                    except Exception as exc:
-                        failed = failed or exc
-                if failed is not None:
-                    raise failed
+            # As in the other delete routes. The ACLs were removed in the loop.
+            _clean_up_after_delete(
+                container,
+                remove_acls=None,
+                remove_artifacts=[
+                    lambda doc_id=doc.id: container.ingest.remove_document_artifacts(doc_id) for doc in removed
+                ],
+            )
     audit_trail.record(request, AuditAction.DELETE, {
         "source": "demo_clear",
         "documents": [{"id": doc.id, "title": doc.title} for doc in demo_docs],

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 
@@ -83,23 +84,46 @@ def _rebuild_index_after_delete(container: ServiceContainer) -> None:
         orchestrator.take_derived_artifacts_after_rebuild()
 
 
+def _clean_up_after_delete(
+    container: ServiceContainer,
+    remove_acls: Callable[[], None] | None,
+    remove_artifacts: list[Callable[[], None]],
+) -> None:
+    """Everything a delete owes once its rows are gone.
+
+    The rows are gone and nothing comes back for them later, so every step is
+    attempted even if an earlier one failed. The first failure is raised at
+    the end.
+    """
+    steps: list[Callable[[], None]] = [
+        *([remove_acls] if remove_acls is not None else []),
+        lambda: _rebuild_index_after_delete(container),
+        _invalidate_query_caches_after_document_mutation,
+        lambda: _forget_conversations(container),
+        # Last: by now the index, the caches and the stored turns no longer
+        # hold the text, even if removing a file fails.
+        *remove_artifacts,
+    ]
+    first: Exception | None = None
+    for step in steps:
+        try:
+            step()
+        except Exception as exc:
+            logger.exception("A cleanup step after a delete failed")
+            first = first or exc
+    if first is not None:
+        raise first
+
+
 def _remove_document(document_id: str, container: ServiceContainer) -> None:
     """Delete a document, its ACL, its index entries, derived graph and trees, cached answers and stored turns."""
     container.document_store.delete(document_id)
     _forget_derived_at_once(container)
-    try:
-        try:
-            get_acl_store().delete(document_id)
-        finally:
-            # The row is gone whether or not its ACL could be removed.
-            _rebuild_index_after_delete(container)
-        _invalidate_query_caches_after_document_mutation()
-        _forget_conversations(container)
-    finally:
-        # Last, so that if removing the file fails the index, the caches and
-        # the stored turns no longer hold the document's text. And always
-        # attempted: the row is gone, so nothing comes back for it later.
-        container.ingest.remove_document_artifacts(document_id)
+    _clean_up_after_delete(
+        container,
+        remove_acls=lambda: get_acl_store().delete(document_id),
+        remove_artifacts=[lambda: container.ingest.remove_document_artifacts(document_id)],
+    )
 
 
 def _forget_conversations(container: ServiceContainer) -> None:
@@ -327,16 +351,11 @@ def delete_all_documents(
     count = len(container.document_store.list())
     container.document_store.clear()
     _forget_derived_at_once(container)
-    try:
-        try:
-            get_acl_store().clear()
-        finally:
-            # The rows are gone whether or not the ACLs could be removed.
-            _rebuild_index_after_delete(container)
-        _invalidate_query_caches_after_document_mutation()
-        _forget_conversations(container)
-    finally:
-        container.ingest.remove_document_artifacts()
+    _clean_up_after_delete(
+        container,
+        remove_acls=lambda: get_acl_store().clear(),
+        remove_artifacts=[lambda: container.ingest.remove_document_artifacts()],
+    )
     audit_trail.record(request, AuditAction.DELETE, {"all_documents": True, "count": count})
 
 
