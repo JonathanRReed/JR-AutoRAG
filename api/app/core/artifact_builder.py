@@ -216,6 +216,7 @@ class ArtifactBuilder:
         corpus_version: str,
         force_rebuild: bool = False,
         generation: int | None = None,
+        screening: tuple[int | None, str] | None = None,
     ) -> None:
         """Trigger background builds for all artifacts.
 
@@ -226,6 +227,8 @@ class ArtifactBuilder:
             force_rebuild: If True, rebuild even if already built
             generation: ``self.generation`` as read before ``chunks`` were
                 taken. A reset since then discards the build.
+            screening: the screening revision and policy as read before
+                ``chunks`` were taken. If either moves, the graph build stops.
         """
         if generation is None:
             generation = self._generation
@@ -242,7 +245,7 @@ class ArtifactBuilder:
 
         # Start new build
         self._build_task = asyncio.create_task(
-            self._run_builds(chunks, provider, corpus_version, generation)
+            self._run_builds(chunks, provider, corpus_version, generation, screening)
         )
 
     async def _run_builds(
@@ -251,10 +254,11 @@ class ArtifactBuilder:
         provider: LLMProvider | None,
         corpus_version: str,
         generation: int | None = None,
+        screening: tuple[int | None, str] | None = None,
     ) -> None:
         """Run both builds in parallel."""
         await asyncio.gather(
-            self._build_graph_async(chunks, provider, corpus_version, generation),
+            self._build_graph_async(chunks, provider, corpus_version, generation, screening),
             self._build_hierarchy_async(chunks, provider, corpus_version, generation),
             return_exceptions=True,  # Don't fail both if one fails
         )
@@ -268,10 +272,14 @@ class ArtifactBuilder:
         provider: LLMProvider | None,
         corpus_version: str,
         generation: int | None = None,
+        screening: tuple[int | None, str] | None = None,
     ) -> None:
         """Build GraphRAG artifact in background."""
         if generation is None:
             generation = self._generation
+        screener = self._source_screener
+        if screening is None and screener is not None:
+            screening = (screener.screening_revision(), screener.policy())
         with self._lock:
             if not self._is_current(generation):
                 return
@@ -310,9 +318,12 @@ class ArtifactBuilder:
 
         # Checked before every model call. The progress callback cannot stop
         # the build: it runs after a call, and the chunks still queued behind
-        # the semaphore would make their calls anyway.
+        # the semaphore would make their calls anyway. A delete moves the
+        # generation; a trust or policy change moves the screening.
         def should_continue() -> bool:
-            return self._is_current(generation)
+            if not self._is_current(generation):
+                return False
+            return screener is None or screening is None or not screener.screening_moved(*screening)
 
         try:
             if provider is None:
@@ -347,7 +358,7 @@ class ArtifactBuilder:
             # Check, persist and publish in one step, so a reset either sees
             # the file and removes it or the build sees the reset and stops.
             with self._lock:
-                if not self._is_current(generation):
+                if not should_continue():
                     raise _Superseded
                 graph_path.write_text(graph_data)
                 self._graph = graph
@@ -357,6 +368,13 @@ class ArtifactBuilder:
                 self._progress.graph_rag.item_count = len(graph.entities)
 
         except _Superseded:
+            with self._lock:
+                # Stopped by a screening change: no graph, and the status a
+                # delete would leave, so the next request builds again.
+                if not self._is_current(generation):
+                    return
+                self._progress.graph_rag = ArtifactState()
+            self._notify_progress()
             return
         except Exception as e:
             with self._lock:

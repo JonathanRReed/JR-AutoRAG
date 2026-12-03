@@ -938,12 +938,17 @@ class Orchestrator:
             return
         if self._provider is None or not self._chunk_records:
             return
-        # Read before the chunk records: a delete after this point discards
-        # the result and stops the build before its next model call.
+        # Read before the chunk records: a delete or a screening change after
+        # this point discards the result and stops the build before its next
+        # model call.
         generation = self._derived_generation
+        screening_revision = self._source_screener.screening_revision()
+        screening_policy = self._source_screener.policy()
 
         def should_continue() -> bool:
-            return self._derived_generation == generation
+            return self._derived_generation == generation and not self._source_screener.screening_moved(
+                screening_revision, screening_policy
+            )
 
         try:
             graph_builder = GraphRAG()
@@ -4081,9 +4086,11 @@ Be helpful, accurate, and concise."""
             return {"status": "error", "message": "No documents ingested yet"}
 
         try:
-            # Read before the chunks are taken. A delete after this point,
-            # even before the build task starts, discards the build.
+            # Read before the chunks are taken. A delete or a screening change
+            # after this point, even before the build task starts, discards
+            # the graph build.
             generation = self._artifact_builder.generation
+            screening = (self._source_screener.screening_revision(), self._source_screener.policy())
             provider = self._provider or self._providers.get_default_provider()
             corpus_version = ""
             if hasattr(self._retrieval, "get_corpus_version"):
@@ -4107,6 +4114,7 @@ Be helpful, accurate, and concise."""
                 corpus_version=corpus_version or "manual_trigger",
                 force_rebuild=force,
                 generation=generation,
+                screening=screening,
             ))
 
             return {
