@@ -426,7 +426,7 @@ async def remove_poison_document(
         )
 
     try:
-        await run_in_threadpool(_remove_document, document_id, container)
+        cleared = await run_in_threadpool(_remove_document, document_id, container)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to remove document: {exc}") from exc
 
@@ -438,6 +438,7 @@ async def remove_poison_document(
             details={
                 "ragfuzz": True,
                 "document_id": document_id,
+                **cleared,
             },
         )
     )

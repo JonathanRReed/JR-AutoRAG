@@ -172,8 +172,10 @@ def test_delete_and_delete_all_write_delete_entries(env, tmp_path) -> None:
     assert client.delete("/documents").status_code == 204
 
     single, every = _entries(tmp_path, AuditAction.DELETE)
-    assert single["details"] == {"document_id": first, "title": "Lending rules"}
-    assert every["details"] == {"all_documents": True, "count": 2}
+    # What the delete cleared of the saved answers (#210): every delete clears them all.
+    cleared = {"traces_cleared": 0, "trace_bundle_cleared": False, "training_log_files_cleared": 0}
+    assert single["details"] == {"document_id": first, "title": "Lending rules", **cleared}
+    assert every["details"] == {"all_documents": True, "count": 2, **cleared}
 
 
 def test_trust_change_has_its_own_action_with_levels_and_digest(env, tmp_path) -> None:

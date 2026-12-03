@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.cache import get_cache_manager
+from ..core.decision_logger import get_decision_logger
 from ..core.document_acl import get_acl_enforcer, get_acl_store, resolve_acl_defaults
 from ..core.document_parser import build_preview_from_document_metadata
 from ..core.documents import (
@@ -99,20 +101,26 @@ def _clean_up_after_delete(
     container: ServiceContainer,
     remove_acls: Callable[[], None] | None,
     remove_artifacts: list[Callable[[], None]],
-) -> None:
+) -> dict[str, Any]:
     """Everything a delete owes once its rows are gone.
 
     The rows are gone and nothing comes back for them later, so every step is
     attempted even if an earlier one failed. The first failure is raised at
-    the end.
+    the end. Returns what was cleared of the saved answers, for the audit entry.
     """
-    steps: list[Callable[[], None]] = [
+    cleared: dict[str, Any] = {}
+    steps: list[Callable[[], Any]] = [
         *([remove_acls] if remove_acls is not None else []),
         lambda: _rebuild_index_after_delete(container),
         # Two steps: a failure clearing one cache must not skip the other.
         lambda: get_cache_manager().queries.invalidate_all(),
         lambda: get_disk_query_cache().clear(),
         lambda: _forget_conversations(container),
+        # Finished answers saved elsewhere. A trace records no source document
+        # ids, so like the caches every delete clears all of them (#210).
+        lambda: cleared.update(traces_cleared=container.telemetry.clear()),
+        lambda: cleared.update(trace_bundle_cleared=container.orchestrator.forget_trace_bundle()),
+        lambda: cleared.update(training_log_files_cleared=get_decision_logger().clear()),
         # Last: by now the index, the caches and the stored turns no longer
         # hold the text, even if removing a file fails.
         *remove_artifacts,
@@ -126,13 +134,15 @@ def _clean_up_after_delete(
             first = first or exc
     if first is not None:
         raise first
+    return cleared
 
 
-def _remove_document(document_id: str, container: ServiceContainer) -> None:
-    """Delete a document, its ACL, its index entries, derived graph and trees, cached answers and stored turns."""
+def _remove_document(document_id: str, container: ServiceContainer) -> dict[str, Any]:
+    """Delete a document, its ACL, its index entries, derived graph and trees, cached answers, stored turns,
+    traces and training logs. Returns what was cleared of the saved answers."""
     container.document_store.delete(document_id)
     _forget_derived_at_once(container)
-    _clean_up_after_delete(
+    return _clean_up_after_delete(
         container,
         remove_acls=lambda: get_acl_store().delete(document_id),
         remove_artifacts=[lambda: container.ingest.remove_document_artifacts(document_id)],
@@ -347,8 +357,8 @@ def delete_document(
         if not allowed:
             raise HTTPException(status_code=403, detail="Insufficient permissions to delete this document")
 
-    _remove_document(document_id, container)
-    audit_trail.record(request, AuditAction.DELETE, {"document_id": document_id, "title": doc.title})
+    cleared = _remove_document(document_id, container)
+    audit_trail.record(request, AuditAction.DELETE, {"document_id": document_id, "title": doc.title, **cleared})
 
 
 @router.delete("", status_code=204)
@@ -364,12 +374,12 @@ def delete_all_documents(
     count = len(container.document_store.list())
     container.document_store.clear()
     _forget_derived_at_once(container)
-    _clean_up_after_delete(
+    cleared = _clean_up_after_delete(
         container,
         remove_acls=lambda: get_acl_store().clear(),
         remove_artifacts=[lambda: container.ingest.remove_document_artifacts()],
     )
-    audit_trail.record(request, AuditAction.DELETE, {"all_documents": True, "count": count})
+    audit_trail.record(request, AuditAction.DELETE, {"all_documents": True, "count": count, **cleared})
 
 
 @router.post("/upload", response_model=IngestResponse)

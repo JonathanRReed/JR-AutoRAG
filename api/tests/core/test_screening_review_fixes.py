@@ -352,9 +352,13 @@ def delete_api(tmp_path, monkeypatch):
         orchestrator=SimpleNamespace(
             forget_derived_artifacts=lambda: None, derived_generation=0,
             take_derived_artifacts_after_rebuild=lambda generation=None: None,
+            forget_trace_bundle=lambda: False,
         ),
+        telemetry=SimpleNamespace(clear=lambda: 0),
     )
     monkeypatch.setattr(documents_router, "_invalidate_query_caches_after_document_mutation", lambda: None)
+    # Not the real logger: a delete clears every training log file it owns.
+    monkeypatch.setattr(documents_router, "get_decision_logger", lambda: SimpleNamespace(clear=lambda: 0))
     monkeypatch.setattr(
         documents_router, "get_acl_store", lambda: SimpleNamespace(delete=lambda doc_id: None, clear=lambda: None)
     )

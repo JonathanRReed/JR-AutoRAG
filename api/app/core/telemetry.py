@@ -41,6 +41,9 @@ class Trace:
 
 PUBLIC_PROVIDER_ERROR_MESSAGE = "Provider request failed; check server logs for details."
 
+# Recorded in place of the answer of a request that a document delete overtook.
+ANSWER_NOT_KEPT = "Not kept: a document was deleted while this answer was being written."
+
 
 def sanitize_step_details(step_name: str, details: dict[str, Any] | None) -> dict[str, Any]:
     """Return step details safe to persist or expose through public APIs.
@@ -238,6 +241,37 @@ class TelemetryStore:
                     self._traces = before
                     raise
         return count, oldest
+
+    def clear(self) -> int:
+        """Delete every trace and rewrite the file. Returns how many there were."""
+        with self._lock:
+            before = self._traces
+            if not before:
+                return 0
+            self._traces = []
+            try:
+                self._persist()
+            except BaseException:
+                # The file still holds them, so memory must too.
+                self._traces = before
+                raise
+            return len(before)
+
+    def drop_answer(self, trace_id: str) -> bool:
+        """Replace one trace's answer with ``ANSWER_NOT_KEPT`` and empty its step details.
+
+        The step names, timings and status stay. Returns False if no trace has
+        that id, for instance because a delete has already cleared it.
+        """
+        with self._lock:
+            trace = next((t for t in self._traces if t.id == trace_id), None)
+            if trace is None:
+                return False
+            trace.answer = ANSWER_NOT_KEPT
+            for step in trace.steps:
+                step.details = {}
+            self._persist()
+            return True
 
     def export_metrics(self) -> dict:
         """Export aggregated metrics for dashboard."""

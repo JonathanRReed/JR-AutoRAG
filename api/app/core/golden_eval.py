@@ -280,25 +280,50 @@ class EvalRunStore:
             return EvalRunResult.from_dict(self._runs[run_id])
         return None
 
-    def get_report(self, run_id: str) -> dict[str, Any] | None:
-        """Load the durable report artifact for a run."""
-        data = self._runs.get(run_id)
-        if data is None:
-            return None
-
+    def _report_file(self, run_id: str, data: dict[str, Any]) -> Path | None:
+        """The run's report file, or None if its recorded path is not inside the report directory."""
         report_path = Path(data.get("report_path") or self._report_dir / f"{run_id}.json")
         try:
             resolved_report = report_path.resolve()
             resolved_report.relative_to(self._report_dir.resolve())
         except (OSError, ValueError):
             return None
+        return resolved_report
 
-        if not resolved_report.exists():
+    def get_report(self, run_id: str) -> dict[str, Any] | None:
+        """Load the durable report artifact for a run."""
+        data = self._runs.get(run_id)
+        if data is None:
+            return None
+
+        resolved_report = self._report_file(run_id, data)
+        if resolved_report is None or not resolved_report.exists():
             return None
         try:
             return json.loads(resolved_report.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             return None
+
+    def delete_run(self, run_id: str) -> bool:
+        """Remove a run's entry and its report file. Returns False for an unknown run.
+
+        The file is resolved from the store's own record and deleted only
+        inside the report directory. It goes first: if the entry cannot be
+        saved afterwards, deleting the run again finishes the job.
+        """
+        data = self._runs.get(run_id)
+        if data is None:
+            return False
+        report = self._report_file(run_id, data)
+        if report is not None:
+            report.unlink(missing_ok=True)
+        del self._runs[run_id]
+        try:
+            self._save()
+        except BaseException:
+            self._runs[run_id] = data
+            raise
+        return True
 
     def list_runs(self, limit: int = 50, *, include_sensitive: bool = False) -> list[dict[str, Any]]:
         """List recent runs, omitting operator-only audit metadata by default."""

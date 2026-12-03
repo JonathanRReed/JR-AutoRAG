@@ -603,7 +603,8 @@ def test_the_purge_route_deletes_in_report_mode_when_asked(env, tmp_path: Path) 
     assert resp.status_code == 200, resp.text
     assert resp.json()["result"]["documents_deleted"] == 1
     assert container.document_store.get(old) is None
-    assert len(_retention_entries(tmp_path)) == 1
+    # One for the document, one for the saved answers its delete cleared (#210).
+    assert [e["details"].get("kind") for e in _retention_entries(tmp_path)] == [None, "saved_answers"]
 
 
 def test_config_policy_reports_the_mode_and_what_is_overdue(env) -> None:

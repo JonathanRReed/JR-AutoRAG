@@ -15,6 +15,7 @@ This data can be used to fine-tune:
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -99,6 +100,20 @@ class HardNegativeExample:
 _LOG_NAMES = frozenset({"gate_decisions", "route_decisions", "retrieval_verdicts", "answer_quality", "hard_negatives"})
 
 
+def _flushed_at(path: Path) -> datetime | None:
+    """When this logger flushed ``path``, or None if it is not a file this logger writes.
+
+    Only the files this logger writes: another .jsonl kept beside them is not
+    ours to delete, whatever its name ends with.
+    """
+    if path.stem[:-16] not in _LOG_NAMES or path.stem[-16:-15] != "_":
+        return None
+    try:
+        return datetime.strptime(path.stem[-15:], "%Y%m%d_%H%M%S").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
 class RAGDecisionLogger:
     """Logger for RAG pipeline decisions for training data collection.
 
@@ -129,6 +144,10 @@ class RAGDecisionLogger:
 
         # Auto-flush threshold
         self._flush_threshold = 100
+        # Held by ``clear`` and by a request's writer around each entry, so an
+        # entry is either cleared by a delete or written after it under the
+        # request's own check.
+        self._lock = threading.RLock()
 
     def log_gate_decision(
         self,
@@ -329,17 +348,38 @@ class RAGDecisionLogger:
         """
         old: list[Path] = []
         for path in self.log_dir.glob("*.jsonl"):
-            # Only the files this logger writes: another .jsonl kept beside
-            # them is not ours to delete, whatever its name ends with.
-            if path.stem[:-16] not in _LOG_NAMES or path.stem[-16:-15] != "_":
-                continue
-            try:
-                flushed = datetime.strptime(path.stem[-15:], "%Y%m%d_%H%M%S").replace(tzinfo=UTC)
-            except ValueError:
-                continue
-            if flushed < cutoff:
+            flushed = _flushed_at(path)
+            if flushed is not None and flushed < cutoff:
                 old.append(path)
         return old
+
+    def clear(self) -> int:
+        """Drop the unflushed entries and delete every log file this logger wrote.
+
+        Every file is attempted; the first failure is raised at the end.
+        Returns how many files were deleted.
+        """
+        with self._lock:
+            self._gate_logs = []
+            self._route_logs = []
+            self._verdict_logs = []
+            self._quality_logs = []
+            self._hard_negatives = []
+            removed = 0
+            first: OSError | None = None
+            for path in self.log_dir.glob("*.jsonl"):
+                if _flushed_at(path) is None:
+                    continue
+                try:
+                    path.unlink()
+                    removed += 1
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    first = first or exc
+            if first is not None:
+                raise first
+            return removed
 
     def get_stats(self) -> dict[str, int]:
         """Get logging statistics."""

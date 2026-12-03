@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ..core.audit import AuditAction
+from ..core.auth import get_auth
 from ..core.golden_eval import (
     EvalRunStore,
     GoldenSetEvaluator,
@@ -265,6 +266,21 @@ async def get_eval_run_report(run_id: str, request: Request):
         raise HTTPException(status_code=404, detail=f"Evaluation report '{run_id}' not found")
     audit_trail.record(request, AuditAction.EXPORT, {"kind": "evaluation_report", "run_id": run_id})
     return report
+
+
+@router.delete("/runs/{run_id}", status_code=204)
+async def delete_eval_run(run_id: str, request: Request) -> None:
+    """Delete an evaluation run's entry and its report file. Admin scope.
+
+    Reports are never removed or rewritten by a document delete: one may have
+    been handed to a client as evidence, with its ``report_sha256``. This is
+    the operator's control for removing one.
+    """
+    if get_auth().require_auth() and "admin" not in getattr(request.state, "scopes", []):
+        raise HTTPException(status_code=403, detail="Admin scope required to delete an evaluation run")
+    if not get_eval_run_store().delete_run(run_id):
+        raise HTTPException(status_code=404, detail=f"Evaluation run '{run_id}' not found")
+    audit_trail.record(request, AuditAction.DELETE, {"kind": "evaluation_run", "run_id": run_id})
 
 
 @router.get("/runs/{run_id}/compare/{other_run_id}", response_model=RunComparisonResult)
