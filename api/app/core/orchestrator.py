@@ -91,7 +91,9 @@ from .source_screening import (
     chunk_source_document_ids,
     current_screening_report,
     end_screening_report,
+    history_proof,
     outside_request_report,
+    screen_history,
 )
 
 # Web search disabled for offline-only operation
@@ -1274,7 +1276,7 @@ class Orchestrator:
         on_token: Callable[[str], None] | None = None,
         on_stage: Callable[[str], None] | None = None,
         on_progress: Callable[[dict], None] | None = None,
-        history: list[dict[str, str]] | None = None,
+        history: list[dict[str, Any]] | None = None,
         conversation_id: str | None = None,
         trace_id: str | None = None,
         query_mode: QueryMode | None = None,  # P0.1: Grounded vs Open Domain
@@ -1296,6 +1298,11 @@ class Orchestrator:
         # The question and history are registered in full, before anything
         # trims or splits them.
         redactor.register(query, *[turn.get("content") for turn in history or [] if isinstance(turn, dict)])
+        # Read once, together: the revision this request runs under and the key
+        # that proves which earlier answers were written under it. Only the
+        # exchanges whose answer verifies go any further.
+        screening_revision, history_key = self._source_screener.screening_state()
+        history, history_withheld = screen_history(history, history_key)
         try:
             result = await self._answer_screened(
                 query,
@@ -1310,6 +1317,8 @@ class Orchestrator:
                 query_mode=query_mode,
                 cache_scope=cache_scope,
                 redactor=redactor,
+                screening_revision=screening_revision,
+                history_turns_withheld=len(history_withheld),
             )
         except Exception as exc:
             # The message can quote the question or a document, and callers
@@ -1318,7 +1327,33 @@ class Orchestrator:
             redactor.exception(exc)
             raise
         redactor.end_token_stream()
-        return redactor.result(result)
+        result = redactor.result(result)
+        return self._stamp_history_screening(result, screening_revision, history_key, history_withheld)
+
+    def _stamp_history_screening(
+        self,
+        result: dict,
+        screening_revision: int | None,
+        history_key: str | None,
+        history_withheld: list[int],
+    ) -> dict:
+        """Add the history fields on the way out, so a cache hit carries them too.
+
+        The proof covers the answer exactly as returned, after redaction. There
+        is none when the screening revision moved during the request or the
+        state could not be read: that answer is not sent back as history.
+        """
+        if not isinstance(result, dict):
+            return result
+        result["history_turns_withheld"] = list(history_withheld)
+        answer_text = result.get("answer")
+        proven = (
+            history_key is not None
+            and isinstance(answer_text, str)
+            and not self._source_screener.revision_moved(screening_revision)
+        )
+        result["screening_proof"] = history_proof(history_key, answer_text) if proven else None
+        return result
 
     async def _answer_screened(
         self,
@@ -1335,6 +1370,8 @@ class Orchestrator:
         cache_scope: str | None = None,
         *,
         redactor: _RequestRedactor,
+        screening_revision: int | None,
+        history_turns_withheld: int = 0,
     ) -> dict:
         """Run one request with source screening active for the whole request.
 
@@ -1342,7 +1379,7 @@ class Orchestrator:
         report collects what was withheld and flagged for the response.
         """
         report, token = begin_screening_report(
-            self._source_screener.policy(), self._source_screener.screening_revision()
+            self._source_screener.policy(), screening_revision, history_turns_withheld
         )
         try:
             result = await self._answer(
@@ -2822,10 +2859,13 @@ For each question:
                             messages = [
                                 {"role": "system", "content": system_prompt},
                             ]
-                            if memory_context:
+                            # History and memory were accepted under the screening
+                            # the request started with. If it moved since, send neither.
+                            screening_moved = self._screening_changed_during_request()
+                            if memory_context and not screening_moved:
                                 messages.append({"role": "system", "content": memory_context})
                             # Inject history if available (Phase 12)
-                            if history:
+                            if history and not screening_moved:
                                 for turn in history:
                                     role = turn.get("role", "user")
                                     content = turn.get("content", "")
@@ -3521,7 +3561,8 @@ Be helpful, accurate, and concise."""
             messages = [
                 {"role": "system", "content": system_prompt},
             ]
-            if memory_context:
+            # Memory was read under the screening the request started with.
+            if memory_context and not self._screening_changed_during_request():
                 messages.append({"role": "system", "content": memory_context})
             messages.append({"role": "user", "content": query})
 
@@ -3561,7 +3602,7 @@ Be helpful, accurate, and concise."""
         recorded_query = redactor.text(query)
         pii_redacted = redactor.redacted
         memory_result = None
-        if conversation_id and self._memory is not None:
+        if conversation_id and self._memory is not None and not self._screening_changed_during_request():
             memory_result = self._memory.record_exchange(
                 conversation_id=conversation_id,
                 screening_revision=self._request_screening_revision(),
@@ -3569,6 +3610,11 @@ Be helpful, accurate, and concise."""
                 answer=answer,
                 metadata={"chunks_used": [], "sources_count": 0, "query_type": "direct"},
             )
+            if self._screening_changed_during_request():
+                # As in _answer: the change cleared memory first, so clear
+                # what this request just added.
+                self._forget_after_screening_change()
+                memory_result = None
         trace = self._telemetry.record(
             prompt=recorded_query,
             answer=answer,

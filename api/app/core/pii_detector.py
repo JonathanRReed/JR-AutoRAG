@@ -543,6 +543,8 @@ _IDENTIFIER_KEYS = frozenset({
     "started_at",
     "completed_at",
     "request_id",
+    # An HMAC in hex: a run of its digits can look like a card number.
+    "screening_proof",
 })
 
 

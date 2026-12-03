@@ -499,6 +499,10 @@ export type QueryResponse = {
     };
     withheld_sources?: ScreenedSource[];
     flagged_sources?: ScreenedSource[];
+    // Sent back with this answer in history. Null when screening changed during the request.
+    screening_proof?: string | null;
+    // Indexes into the request's history of the answers the server did not send to the model.
+    history_turns_withheld?: number[];
     trace_bundle_available?: boolean;
     needs_clarification?: boolean;
     // 3.0: New grounding and cache fields
@@ -561,10 +565,20 @@ export type RAGFuzzStatus = {
     version: string;
 };
 
+// One saved chat turn. An answer keeps the screening_proof it came with; the
+// server sends it to the model again only if the proof still verifies.
+// not_sent marks an answer the server reported it did not send.
+export type ChatTurn = {
+    role: string;
+    content: string;
+    screening_proof?: string | null;
+    not_sent?: boolean;
+};
+
 export type ChatSession = {
     id: string;
     title: string;
-    history: { role: string; content: string }[];
+    history: ChatTurn[];
     queryResult: QueryResponse | null;
     createdAt: string;
 };

@@ -83,6 +83,8 @@ type Server = {
   streamGate?: Promise<unknown>;
   streamIgnoreAbort?: boolean;
   streamEvents?: Array<Record<string, unknown>>;
+  // Bodies of POST /query/stream, recorded when set.
+  queryBodies?: Array<Record<string, unknown>>;
   // Pushable SSE body for cancel / ownership races. When set, /query/stream
   // returns this live stream instead of a one-shot events payload.
   liveStream?: boolean;
@@ -382,6 +384,7 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return json(server.cancelStatus ?? 200, { ok: true });
   }
   if (url.pathname === "/query/stream") {
+    server.queryBodies?.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
     if (server.liveStream) {
       const encoder = new TextEncoder();
       let streamController!: ReadableStreamDefaultController<Uint8Array>;
@@ -2585,5 +2588,84 @@ describe("PII redaction control", () => {
     expect(container.querySelector("#piiRedactionState")?.textContent).toBe(
       "The console could not read whether the server is redacting.",
     );
+  });
+});
+
+describe("Saved chat turns after a screening change (issue #200)", () => {
+  const answered = (answer: string, proof: string | null, withheld: number[] = []) => {
+    const event = resultEvent(answer, `trace-${answer}`);
+    return [{ ...event, data: { ...event.data, screening_proof: proof, history_turns_withheld: withheld } }];
+  };
+  const sentHistory = (index: number) => serverA.queryBodies![index].history;
+  const notSentNotes = () =>
+    [...container.querySelectorAll('[data-testid="history-not-sent"]')].map(node => node.textContent);
+
+  test("each answer goes back with its proof, and the question is not also sent as history", async () => {
+    storeSessionKey(GOOD_KEY);
+    await mount();
+    serverA.queryBodies = [];
+    serverA.streamEvents = answered("first answer", "proof-1");
+    await askQuestion("first question");
+    serverA.streamEvents = answered("second answer", "proof-2");
+    await askQuestion("second question");
+
+    expect(sentHistory(0)).toEqual([]);
+    expect(sentHistory(1)).toEqual([
+      { role: "user", content: "first question", screening_proof: null },
+      { role: "assistant", content: "first answer", screening_proof: "proof-1" },
+    ]);
+  });
+
+  test("regenerating does not send the question as history either", async () => {
+    storeSessionKey(GOOD_KEY);
+    await mount();
+    serverA.queryBodies = [];
+    serverA.streamEvents = answered("first answer", "proof-1");
+    await askQuestion("first question");
+    const regenerate = container.querySelector('button[aria-label="Regenerate response"]') as HTMLButtonElement;
+    await act(async () => {
+      regenerate.click();
+    });
+    await settle();
+
+    expect(serverA.queryBodies.map(body => body.question)).toEqual(["first question", "first question"]);
+    expect(sentHistory(1)).toEqual([]);
+  });
+
+  test("an answer the server did not send stays visible and is marked", async () => {
+    storeSessionKey(GOOD_KEY);
+    await mount();
+    serverA.queryBodies = [];
+    serverA.streamEvents = answered("first answer", "proof-1");
+    await askQuestion("first question");
+    expect(notSentNotes()).toEqual([]);
+
+    serverA.streamEvents = answered("second answer", "proof-2", [1]);
+    await askQuestion("second question");
+
+    expect(container.textContent).toContain("first answer");
+    expect(notSentNotes()).toEqual(["Not sent to the model: screening changed after this answer."]);
+    const saved = JSON.parse(localStorage.getItem("chatHistory") ?? "[]");
+    expect(saved[1]).toEqual({ role: "assistant", content: "first answer", screening_proof: "proof-1", not_sent: true });
+    expect(saved[3]).toEqual({ role: "assistant", content: "second answer", screening_proof: "proof-2" });
+  });
+
+  test("a chat saved by 0.3.0 sends its answers without a proof and marks them", async () => {
+    localStorage.setItem("chatHistory", JSON.stringify([
+      { role: "user", content: "old question" },
+      { role: "assistant", content: "old answer" },
+    ]));
+    storeSessionKey(GOOD_KEY);
+    await mount();
+    serverA.queryBodies = [];
+    serverA.streamEvents = answered("new answer", "proof-new", [1]);
+    await askQuestion("new question");
+
+    expect(sentHistory(0)).toEqual([
+      { role: "user", content: "old question", screening_proof: null },
+      { role: "assistant", content: "old answer", screening_proof: null },
+    ]);
+    expect(container.textContent).toContain("old answer");
+    expect(notSentNotes()).toHaveLength(1);
   });
 });

@@ -58,6 +58,7 @@ import type {
   SecurityPostureResponse,
   TraceOut,
   ChatSession,
+  ChatTurn,
   PresetLevel,
   QueryMode,
   SubsystemBackendConfig,
@@ -403,7 +404,7 @@ export function App() {
   const [queryResult, setQueryResult] = useState<QueryResponse | null>(null);
   // The connection that produced queryResult. null when it is unknown (a restored session).
   const [queryResultScope, setQueryResultScope] = useState<ConnectionScope | null>(null);
-  const [chatHistory, setChatHistory] = useState<{ role: string; content: string }[]>(() => {
+  const [chatHistory, setChatHistory] = useState<ChatTurn[]>(() => {
     return readStoredJson("chatHistory", []);
   });
   const [savedSessions, setSavedSessions] = useState<ChatSession[]>(() => {
@@ -1289,7 +1290,7 @@ export function App() {
 
     // NEW: Session persistence logic
     let localSessionId = currentSessionId;
-    let initialHistory = chatHistory;
+    let initialHistory: ChatTurn[] = chatHistory;
 
     if (isRegenerate) {
       // Remove last assistant message if it exists
@@ -1330,16 +1331,25 @@ export function App() {
       // Use currentQuestion instead of state 'question'
       const useFilter = selectedDocumentIds.length > 0 && selectedDocumentIds.length < documents.length;
 
-      // Filter chat history to exclude the last assistant message if we are regenerating
+      // Earlier turns only: the server adds the question itself, so a trailing
+      // copy of it here would reach the model twice. Each answer goes back with
+      // its proof; the server sends an answer to the model only if it verifies.
+      // historyToSend is a prefix of initialHistory, so the indexes the server
+      // reports in history_turns_withheld are indexes into initialHistory too.
       let historyToSend = initialHistory;
       const lastItem = historyToSend.length > 0 ? historyToSend[historyToSend.length - 1] : null;
-      if (isRegenerate && lastItem && lastItem.role === "assistant") {
+      if (lastItem && lastItem.role === "user" && lastItem.content === currentQuestion) {
         historyToSend = historyToSend.slice(0, -1);
       }
+      const historyPayload = historyToSend.map(turn => ({
+        role: turn.role,
+        content: turn.content,
+        screening_proof: turn.screening_proof ?? null,
+      }));
 
       const payload = useFilter
-        ? { question: currentQuestion, document_ids: selectedDocumentIds, history: historyToSend, conversation_id: localSessionId, query_mode: queryMode }
-        : { question: currentQuestion, history: historyToSend, conversation_id: localSessionId, query_mode: queryMode };
+        ? { question: currentQuestion, document_ids: selectedDocumentIds, history: historyPayload, conversation_id: localSessionId, query_mode: queryMode }
+        : { question: currentQuestion, history: historyPayload, conversation_id: localSessionId, query_mode: queryMode };
       const response = await scopedFetch(queryScope, "/query/stream", {
         method: "POST",
         headers: JSON_HEADERS,
@@ -1448,9 +1458,10 @@ export function App() {
 
           if (event.type === "result") {
             receivedResult = true;
-            const updatedHistory = [
-              ...initialHistory,
-              { role: "assistant", content: event.data.answer }
+            const notSent = new Set<number>(Array.isArray(event.data.history_turns_withheld) ? event.data.history_turns_withheld : []);
+            const updatedHistory: ChatTurn[] = [
+              ...initialHistory.map((turn, index) => (notSent.has(index) ? { ...turn, not_sent: true } : turn)),
+              { role: "assistant", content: event.data.answer, screening_proof: event.data.screening_proof ?? null }
             ];
 
             if (mayApplyQueryUi() && localSessionId === currentSessionIdRef.current) {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import secrets
 import sqlite3
 import time
 import uuid
@@ -572,12 +573,41 @@ class DocumentStore:
             ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
             """
         )
+        # The key that signs answers for chat history changes with the
+        # revision, so no answer signed under the earlier screening verifies.
+        self._conn.execute(
+            "INSERT OR REPLACE INTO screening_state (key, value) VALUES ('history_key', ?)",
+            (secrets.token_hex(32),),
+        )
 
     def get_screening_revision(self) -> int:
         """The current screening revision, read from the database (not a cache)."""
         with self._lock:
             row = self._conn.execute("SELECT value FROM screening_state WHERE key = 'revision'").fetchone()
         return 0 if row is None else int(row["value"])
+
+    def get_screening_state(self) -> tuple[int, str]:
+        """The screening revision and the history key, from one read.
+
+        The key never leaves the server. A store that has none yet (new, or
+        written by an earlier version) gets one here; INSERT OR IGNORE means
+        two processes doing this at once end up with the same key.
+        """
+        query = "SELECT key, value FROM screening_state WHERE key IN ('revision', 'history_key')"
+        with self._lock:
+            values = {row["key"]: row["value"] for row in self._conn.execute(query)}
+            if "history_key" not in values:
+                try:
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO screening_state (key, value) VALUES ('history_key', ?)",
+                        (secrets.token_hex(32),),
+                    )
+                    self._conn.commit()
+                except Exception:
+                    self._conn.rollback()
+                    raise
+                values = {row["key"]: row["value"] for row in self._conn.execute(query)}
+        return int(values.get("revision", 0)), values["history_key"]
 
     def note_screening_inputs(self, **inputs: str) -> int:
         """Record the policy and detector version screening runs under.
