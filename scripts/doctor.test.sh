@@ -8,13 +8,36 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# doctor writes its report whatever it finds, and exits 1 when a check failed.
+# This machine may have a failed check, so each run records the exit code and
+# the two are compared: 1 with a "fail" summary, 0 with any other.
+DOCTOR_EXIT=0
+run_doctor() {
+  local out="$1"
+  shift
+  DOCTOR_EXIT=0
+  bash "${ROOT_DIR}/scripts/doctor.sh" "$@" > "${out}" || DOCTOR_EXIT=$?
+}
+exit_matches_report() {
+  python3 - "$1" "${DOCTOR_EXIT}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    status = json.load(handle)["summary"]["status"]
+expected = 1 if status == "fail" else 0
+assert int(sys.argv[2]) == expected, f"summary {status!r} but exit code {sys.argv[2]}"
+PY
+}
+
 json_file="${TMP_DIR}/doctor.json"
-JR_DOCTOR_SKIP_PROVIDERS=1 bash "${ROOT_DIR}/scripts/doctor.sh" --json > "${json_file}"
+JR_DOCTOR_SKIP_PROVIDERS=1 run_doctor "${json_file}" --json
 if [[ ! -s "${json_file}" ]]; then
   printf 'doctor JSON output was empty\n' >&2
   JR_DOCTOR_SKIP_PROVIDERS=1 bash "${ROOT_DIR}/scripts/doctor.sh" --json >&2 || true
   exit 1
 fi
+exit_matches_report "${json_file}"
 
 python3 - "${json_file}" <<'PY'
 import json
@@ -44,7 +67,7 @@ for item in checks.values():
     assert item["message"]
 PY
 
-human_output="$(JR_DOCTOR_SKIP_PROVIDERS=1 bash "${ROOT_DIR}/scripts/doctor.sh")"
+human_output="$(JR_DOCTOR_SKIP_PROVIDERS=1 bash "${ROOT_DIR}/scripts/doctor.sh" || true)"
 [[ "${human_output}" == *"JR AutoRAG Doctor"* ]]
 [[ "${human_output}" == *"Summary:"* ]]
 
@@ -52,7 +75,8 @@ lifecyle_json_file="${TMP_DIR}/doctor-lifecycle.json"
 JR_DOCTOR_SKIP_PROVIDERS=1 \
   npm_config_user_agent="bun/1.4.0 npm/? node/v26.0.0 darwin arm64" \
   npm_command="run-script" \
-  bash "${ROOT_DIR}/scripts/doctor.sh" --json > "${lifecyle_json_file}"
+  run_doctor "${lifecyle_json_file}" --json
+exit_matches_report "${lifecyle_json_file}"
 python3 - "${lifecyle_json_file}" <<'PY'
 import json
 import sys
@@ -68,7 +92,12 @@ exposed_json_file="${TMP_DIR}/doctor-exposed.json"
 JR_DOCTOR_SKIP_PROVIDERS=1 \
   AUTORAG_EXPOSE=true \
   AUTORAG_AUTH_ENABLED=false \
-  bash "${ROOT_DIR}/scripts/doctor.sh" --json > "${exposed_json_file}"
+  run_doctor "${exposed_json_file}" --json
+# Exposed without authentication is a failed check on every machine.
+if [[ "${DOCTOR_EXIT}" -ne 1 ]]; then
+  printf 'doctor exited %s with a failed check; expected 1\n' "${DOCTOR_EXIT}" >&2
+  exit 1
+fi
 python3 - "${exposed_json_file}" <<'PY'
 import json
 import sys

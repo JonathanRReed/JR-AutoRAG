@@ -15,7 +15,7 @@ for arg in "$@"; do
   case "${arg}" in
     --json) JSON_MODE=1 ;;
     -h|--help)
-      printf 'Usage: bash scripts/doctor.sh [--json]\n'
+      printf 'Usage: bash scripts/doctor.sh [--json]\nExits 1 when a check fails, 0 otherwise.\n'
       exit 0
       ;;
     *)
@@ -290,7 +290,8 @@ elif any(item["status"] == "warn" for item in checks):
 
 payload = {
     "product": "JR AutoRAG",
-    "generated_at": dt.datetime.now(dt.UTC).isoformat(),
+    # timezone.utc, not dt.UTC: this must also run on the old Python it reports.
+    "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
     "summary": {
         "status": status,
         "passed": sum(1 for item in checks if item["status"] == "pass"),
@@ -311,6 +312,9 @@ else:
     for item in checks:
         detail = f" [{item['detail']}]" if item.get("detail") else ""
         print(f"- {item['status'].upper():4} {item['id']}: {item['message']}{detail}")
+
+# The report is always written. The exit code says whether a check failed.
+sys.exit(1 if status == "fail" else 0)
 PY
 }
 

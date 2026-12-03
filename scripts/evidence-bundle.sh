@@ -102,10 +102,33 @@ if [[ ! -s "${RESEARCH_DOC}" ]]; then
 fi
 cp "${RESEARCH_DOC}" "${research_file}"
 
+# doctor exits 1 when a check failed and still writes its report. The report
+# is judged with the rest of the bundle below. A doctor that did not write a
+# report at all stops here.
+doctor_exit=0
 (
   cd "${ROOT_DIR}"
   bash -c "${DOCTOR_CMD}"
-) > "${doctor_file}"
+) > "${doctor_file}" || doctor_exit=$?
+if [[ "${doctor_exit}" -ne 0 ]]; then
+  if ! python3 - "${doctor_file}" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        report = json.load(handle)
+except (OSError, ValueError):
+    raise SystemExit(1)
+summary = report.get("summary") if isinstance(report, dict) else None
+if not isinstance(summary, dict) or summary.get("status") != "fail":
+    raise SystemExit(1)
+PY
+  then
+    printf 'doctor exited %s without a report of failed checks\n' "${doctor_exit}" >&2
+    exit 1
+  fi
+fi
 
 run_receipt() {
   local label="$1"
