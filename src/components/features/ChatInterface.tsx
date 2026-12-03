@@ -50,7 +50,7 @@ import { ConfidenceIndicator } from "./ConfidenceIndicator";
 import { QueryModeToggle } from "./QueryModeToggle";
 import { FlaggedSourcesNote, RedactionNote, TrustLabel, WithheldSourcesNotice, type SetDocumentTrust } from "./SourceScreening";
 import { formatSourceScore } from "@/lib/utils";
-import type { DocumentOut, PipelineStep, ProviderConfig, QueryResponse, ChatSession, ChatTurn, PresetLevel, QueryMode, TrustLevel } from "@/types";
+import type { DocumentOut, PipelineStep, ProviderConfig, QueryResponse, ChatSession, ChatTurn, HistoryNotSentReason, PresetLevel, QueryMode, TrustLevel } from "@/types";
 
 interface ProgressData {
     stage: string;
@@ -186,12 +186,14 @@ const HistoryItem = ({
     role,
     content,
     notSent,
+    historyNotSent,
     onCitationClick,
     onRegenerate,
 }: {
     role: string;
     content: string;
     notSent?: boolean;
+    historyNotSent?: HistoryNotSentReason;
     onCitationClick?: (id: string) => void;
     onRegenerate?: () => void;
 }) => {
@@ -257,6 +259,14 @@ const HistoryItem = ({
                     {isAssistant && notSent && (
                         <p className="px-1 text-xs text-muted-foreground" data-testid="history-not-sent">
                             Not sent to the model: it could not be verified under the current screening settings.
+                        </p>
+                    )}
+                    {/* Screening is already marked on each turn it left out. */}
+                    {isAssistant && historyNotSent && historyNotSent !== "screening" && (
+                        <p className="px-1 text-xs text-muted-foreground" data-testid="history-not-used">
+                            {historyNotSent === "flare_generation"
+                                ? "The earlier turns of this chat were not sent to the model with this question. FLARE generation takes each question on its own. The Turbo, Fast and Balanced presets turn FLARE off."
+                                : "The earlier turns of this chat were not sent to the model with this question."}
                         </p>
                     )}
                 </div>
@@ -1532,6 +1542,7 @@ export function ChatInterface({
                                     role={turn.role}
                                     content={turn.content}
                                     notSent={turn.not_sent}
+                                    historyNotSent={turn.history_not_sent}
                                     onCitationClick={handleCitationClick}
                                     onRegenerate={turn.role === "assistant" && idx === history.length - 1 && !isQuerying ? () => {
                                         // Find the last user message to use as the question

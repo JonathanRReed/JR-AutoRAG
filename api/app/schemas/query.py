@@ -159,6 +159,24 @@ class QueryResponse(BaseModel):
             "that led to each were not sent either."
         ),
     )
+    history_sent: bool | None = Field(
+        default=None,
+        description=(
+            "True when the server put the request's earlier turns in a model call for this answer, "
+            "including a call that then failed. "
+            "False when the request carried history and no model call received it. Null when the "
+            "request carried no history."
+        ),
+    )
+    history_not_sent_reason: Literal["flare_generation", "screening", "no_generation_call"] | None = Field(
+        default=None,
+        description=(
+            "Why the earlier turns were not sent, when history_sent is false: 'flare_generation' (FLARE "
+            "generation takes each question on its own), 'screening' (no earlier answer passed its proof, "
+            "or screening changed while the request ran), 'no_generation_call' (the answer came from the "
+            "cache, or from a path that sends no history to a model). Null otherwise."
+        ),
+    )
 
 
 class TraceStepOut(BaseModel):

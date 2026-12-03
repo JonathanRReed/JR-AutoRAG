@@ -1037,3 +1037,85 @@ def test_query_routes_return_a_proof_and_accept_history_from_older_clients(query
     assert result["screening_proof"]
     assert result["history_turns_withheld"] == []
     assert {"role": "assistant", "content": first["answer"]} in turns_sent(provider)
+
+
+# --- Issue #213: the response says when the earlier turns were not sent -------------
+
+
+@pytest.mark.asyncio
+async def test_flare_generation_does_not_send_history_and_says_so(tmp_path, monkeypatch):
+    orchestrator, provider, _ = build_pipeline(tmp_path, monkeypatch, [("rules", "Lending rules", ORDINARY_TEXT)])
+    provider.answer = STALE_ANSWER
+    first = await ask(orchestrator)
+    assert first["screening_proof"]
+
+    orchestrator._config.retrieval.flare_generation = True
+    provider.calls.clear()
+    provider.answer = ANSWER
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
+
+    assert generator_calls(provider), "fixture: a generation call ran"
+    # No model call received the earlier question or answer.
+    assert STALE_MARKER not in provider.all_text()
+    assert QUESTION not in provider.all_text()
+    assert follow["history_turns_withheld"] == []
+    assert follow["history_sent"] is False
+    assert follow["history_not_sent_reason"] == "flare_generation"
+
+
+@pytest.mark.asyncio
+async def test_plain_generation_reports_history_sent(tmp_path, monkeypatch):
+    orchestrator, provider, _ = build_pipeline(tmp_path, monkeypatch, [("rules", "Lending rules", ORDINARY_TEXT)])
+    first = await ask(orchestrator)
+    assert first["history_sent"] is None
+    assert first["history_not_sent_reason"] is None
+
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
+
+    assert follow["history_sent"] is True
+    assert follow["history_not_sent_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_history_that_fails_its_proof_is_reported_as_not_sent_by_screening(tmp_path, monkeypatch):
+    orchestrator, provider, _ = build_pipeline(tmp_path, monkeypatch, [("rules", "Lending rules", ORDINARY_TEXT)])
+    unproven = [{"role": "user", "content": "Earlier"}, {"role": "assistant", "content": "UNPROVEN-ANSWER"}]
+
+    follow = await ask(orchestrator, FOLLOW_UP, history=unproven)
+
+    assert follow["history_turns_withheld"] == [1]
+    assert follow["history_sent"] is False
+    assert follow["history_not_sent_reason"] == "screening"
+
+
+@pytest.mark.asyncio
+async def test_cache_hit_with_history_reports_history_not_sent(tmp_path, monkeypatch):
+    orchestrator, provider, _ = build_pipeline(tmp_path, monkeypatch, [("rules", "Lending rules", ORDINARY_TEXT)])
+    first = await ask(orchestrator)
+    history = exchange(QUESTION, first)
+    filled = await ask(orchestrator, FOLLOW_UP, history=history)
+    assert filled["history_sent"] is True
+
+    again = await ask(orchestrator, FOLLOW_UP, history=history)
+
+    assert again.get("from_cache") is True
+    assert again["history_sent"] is False
+    assert again["history_not_sent_reason"] == "no_generation_call"
+
+
+def test_query_routes_return_whether_history_was_sent(query_api):
+    client, provider = query_api
+    first = client.post("/query", json={"question": QUESTION}).json()
+    assert first["history_sent"] is None
+    assert first["history_not_sent_reason"] is None
+
+    response = client.post("/query", json={"question": FOLLOW_UP, "history": exchange(QUESTION, first)})
+    assert response.status_code == 200, response.text
+    assert response.json()["history_sent"] is True
+
+    streamed = client.post("/query/stream", json={"question": "Where are renewal requests handled?",
+                                                  "history": exchange(QUESTION, first)})
+    assert streamed.status_code == 200
+    result = stream_result(streamed)
+    assert result["history_sent"] is True
+    assert result["history_not_sent_reason"] is None

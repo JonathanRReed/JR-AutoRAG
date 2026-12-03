@@ -503,6 +503,10 @@ export type QueryResponse = {
     screening_proof?: string | null;
     // Indexes into the request's history of the answers the server could not verify and did not send.
     history_turns_withheld?: number[];
+    // False when the request carried earlier turns and no model call received them. Null without history.
+    history_sent?: boolean | null;
+    // Why, when history_sent is false.
+    history_not_sent_reason?: HistoryNotSentReason | null;
     trace_bundle_available?: boolean;
     needs_clarification?: boolean;
     // 3.0: New grounding and cache fields
@@ -568,12 +572,16 @@ export type RAGFuzzStatus = {
 // One saved chat turn. An answer keeps the screening_proof it came with; the
 // server sends it to the model again only if the proof still verifies.
 // not_sent marks an answer the server reported it did not send.
+// history_not_sent marks an answer given without the earlier turns, with the reason.
 export type ChatTurn = {
     role: string;
     content: string;
     screening_proof?: string | null;
     not_sent?: boolean;
+    history_not_sent?: HistoryNotSentReason;
 };
+
+export type HistoryNotSentReason = "flare_generation" | "screening" | "no_generation_call";
 
 export type ChatSession = {
     id: string;
