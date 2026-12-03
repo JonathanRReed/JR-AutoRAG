@@ -105,15 +105,24 @@ Summary:"""
         self.config = config or EnrichmentConfig()
         self._cache: dict[str, str] = {}  # Content hash -> summary
 
-    def extract_document_title(self, document_text: str, filename: str = "") -> str:
+    def extract_document_title(
+        self,
+        document_text: str,
+        filename: str = "",
+        hash_headings: bool = True,
+    ) -> str:
         """Extract document title from text or filename.
 
         Tries to find a title from:
         1. First heading in markdown/text
         2. Filename without extension
+
+        ``hash_headings`` is False for the text of a Markdown upload. Its
+        heading markers were removed when it was extracted, so a line that
+        still starts with "# " is a comment inside a code block.
         """
         # Try to find markdown heading
-        heading_match = re.search(r'^#\s+(.+?)$', document_text, re.MULTILINE)
+        heading_match = re.search(r'^#\s+(.+?)$', document_text, re.MULTILINE) if hash_headings else None
         if heading_match:
             return heading_match.group(1).strip()
 
@@ -130,17 +139,25 @@ Summary:"""
 
         return "Untitled Document"
 
-    def extract_section_header(self, chunk_text: str, document_text: str, chunk_start: int) -> str:
+    def extract_section_header(
+        self,
+        chunk_text: str,
+        document_text: str,
+        chunk_start: int,
+        hash_headings: bool = True,
+    ) -> str:
         """Find the section header for a chunk.
 
         Looks backwards from chunk position to find the nearest heading.
+        ``hash_headings`` is False for the text of a Markdown upload, as in
+        ``extract_document_title``.
         """
         # Get text before chunk
         preceding_text = document_text[:chunk_start]
 
         # Find all headings (markdown or all-caps lines)
-        headings = list(re.finditer(r'^#+\s+(.+?)$|^([A-Z][A-Z\s]{5,})$',
-                                     preceding_text, re.MULTILINE))
+        pattern = r'^#+\s+(.+?)$|^([A-Z][A-Z\s]{5,})$' if hash_headings else r'^()([A-Z][A-Z\s]{5,})$'
+        headings = list(re.finditer(pattern, preceding_text, re.MULTILINE))
 
         if headings:
             last_heading = headings[-1]
@@ -258,6 +275,7 @@ Summary:"""
         document_title: str = "",
         document_summary: str = "",
         provider: LLMProvider | None = None,
+        hash_headings: bool = True,
     ) -> EnrichedChunk:
         """Enrich a single chunk with contextual information.
 
@@ -275,7 +293,7 @@ Summary:"""
         """
         # Extract section header
         section_header = self.extract_section_header(
-            chunk.text, document_text, chunk.start_char
+            chunk.text, document_text, chunk.start_char, hash_headings=hash_headings
         )
 
         # Generate chunk summary
@@ -326,6 +344,7 @@ Summary:"""
         filename: str = "",
         document_summary: str = "",
         provider: LLMProvider | None = None,
+        hash_headings: bool = True,
     ) -> list[EnrichedChunk]:
         """Enrich all chunks with contextual information.
 
@@ -340,7 +359,7 @@ Summary:"""
             List of EnrichedChunks
         """
         # Extract document title
-        document_title = self.extract_document_title(document_text, filename)
+        document_title = self.extract_document_title(document_text, filename, hash_headings=hash_headings)
 
         max_concurrent = max(1, self.config.max_concurrent_enrichments)
         enriched: list[EnrichedChunk] = []
@@ -356,6 +375,7 @@ Summary:"""
                     document_title=document_title,
                     document_summary=document_summary,
                     provider=provider,
+                    hash_headings=hash_headings,
                 )
                 for i, chunk in enumerate(batch)
             ]
@@ -373,6 +393,7 @@ Summary:"""
         document_text: str,
         filename: str = "",
         document_summary: str = "",
+        hash_headings: bool = True,
     ) -> list[EnrichedChunk]:
         """Synchronous enrichment using heuristic summaries (no LLM).
 
@@ -381,12 +402,12 @@ Summary:"""
         chunk summary to each chunk. When an LLM provider is available,
         enrich_chunks() can be called separately for LLM-quality summaries.
         """
-        document_title = self.extract_document_title(document_text, filename)
+        document_title = self.extract_document_title(document_text, filename, hash_headings=hash_headings)
         enriched: list[EnrichedChunk] = []
 
         for i, chunk in enumerate(chunks):
             section_header = self.extract_section_header(
-                chunk.text, document_text, chunk.start_char
+                chunk.text, document_text, chunk.start_char, hash_headings=hash_headings
             )
             chunk_summary = ""
             if self.config.add_chunk_summary:

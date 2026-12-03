@@ -43,11 +43,12 @@ from .archive_safety import validate_docx_archive
 from .audit import AuditAction, AuditEntry, get_audit_log
 from .chunking import Chunk
 from .contextual_enrichment import ContextualEnricher, EnrichmentConfig
-from .directive_detector import combine_scans, detect_assistant_directives
+from .directive_detector import combine_scans
 from .documents import DocumentStore
 from .document_parser import DocumentParserRouter, parser_result_from_text, parser_result_to_metadata
 from .langextract_enricher import LangExtractEnricher
 from .local_first import LocalFirstRegistry
+from .markdown_text import is_markdown_upload, strip_markdown, without_markup_characters
 from .ocr import OCRRouter
 from .prompt_guard import ThreatLevel, sanitize_at_ingest
 from .retrieval import RetrievalEngine
@@ -56,6 +57,7 @@ from .source_screening import (
     MODEL_DIRECTED_GUARD_CATEGORIES,
     PROMPT_INJECTION_CATEGORIES_KEY,
     REASON_ASSISTANT_DIRECTED,
+    scan_document_text,
     store_directive_scan,
     strip_server_owned_metadata,
 )
@@ -128,18 +130,35 @@ class IngestPipeline:
             source=f"document:{title}",
             wrap_delimiters=False,
         )
-        if injection_attempts:
+        guard_runs = [injection_attempts]
+        # A Markdown upload keeps any marker the extractor is not sure about,
+        # and a kept marker can split a phrase the checks look for. So for a
+        # Markdown upload both checks also read the text with every markup
+        # character removed, which is what was stored before. The phrase guard
+        # is run on it the same way it was then, and what it finds is recorded
+        # with what it found in the stored text.
+        markdown_upload = is_markdown_upload(meta)
+        if markdown_upload:
+            _, markup_free_attempts = sanitize_at_ingest(
+                without_markup_characters(text),
+                source=f"document:{title}",
+                wrap_delimiters=False,
+            )
+            guard_runs.append(markup_free_attempts)
+        all_attempts = [attempt for run in guard_runs for attempt in run]
+        if all_attempts:
             threat_order = [ThreatLevel.NONE, ThreatLevel.LOW, ThreatLevel.MEDIUM, ThreatLevel.HIGH, ThreatLevel.CRITICAL]
-            highest_threat = max(injection_attempts, key=lambda attempt: threat_order.index(attempt.threat_level)).threat_level
+            highest_threat = max(all_attempts, key=lambda attempt: threat_order.index(attempt.threat_level)).threat_level
             meta["prompt_injection_detected"] = "true"
-            meta["prompt_injection_attempts"] = str(len(injection_attempts))
+            # The two runs mostly find the same phrases, so they are not added up.
+            meta["prompt_injection_attempts"] = str(max(len(run) for run in guard_runs))
             meta["prompt_injection_threat_level"] = highest_threat.value
-            guard_categories = {attempt.pattern_matched for attempt in injection_attempts}
+            guard_categories = {attempt.pattern_matched for attempt in all_attempts}
             meta[PROMPT_INJECTION_CATEGORIES_KEY] = ",".join(sorted(guard_categories))
         # Scan the text as submitted, before phrase filtering, for text
         # addressed to the assistant. The result is stored server-side and
         # bound to the stored text.
-        directive_scan = detect_assistant_directives(text, title=title)
+        directive_scan = scan_document_text(text, title, markdown_upload)
         # New content has no operator decision yet, so flagged text is not
         # sent to the LangExtract model.
         assistant_directed = directive_scan.detected or bool(guard_categories & MODEL_DIRECTED_GUARD_CATEGORIES)
@@ -175,7 +194,7 @@ class IngestPipeline:
         # heading taken from the filename, LangExtract sections), so the text
         # as stored is scanned too. The stored result is the union: phrase
         # filtering can remove what the first scan found.
-        directive_scan = combine_scans(directive_scan, detect_assistant_directives(combined, title=title))
+        directive_scan = combine_scans(directive_scan, scan_document_text(combined, title, markdown_upload))
         doc = self._store.add(title=title, text=combined, metadata=meta, on_duplicate=on_duplicate)
         store_directive_scan(self._store, doc.id, directive_scan, combined)
 
@@ -249,9 +268,14 @@ class IngestPipeline:
                 ):
                     text = parser_result.text
                     preview_result = parser_result
+                    if is_markdown_upload(meta):
+                        # The stored text is the parser's from here on, not the
+                        # Markdown extractor's, so its "#" lines are headings.
+                        meta["extraction_method"] = f"{parser_result.provider}_text"
                 else:
                     preview_result = parser_result_from_text(
                         text=text,
+                        hash_headings=not is_markdown_upload(extraction_metadata),
                         provider=parser_result.provider,
                         engine=extraction_metadata.get("extraction_engine", parser_result.engine),
                         confidence=max(extraction_confidence, parser_result.confidence),
@@ -264,6 +288,7 @@ class IngestPipeline:
                 meta["parser_warning"] = str(exc)
                 preview_result = parser_result_from_text(
                     text=text,
+                    hash_headings=not is_markdown_upload(extraction_metadata),
                     provider="native",
                     engine=extraction_metadata.get("extraction_engine", "stored-text"),
                     confidence=max(extraction_confidence, 0.0),
@@ -561,6 +586,9 @@ class IngestPipeline:
                 chunks=chunk_objs,
                 document_text=document_text,
                 filename=metadata.get("filename", doc_title) if metadata else doc_title,
+                # A Markdown upload has lost its heading markers, so a "# " line
+                # left in it is a comment inside a code block, not a heading.
+                hash_headings=not is_markdown_upload(metadata),
             )
             return [e.enriched_text for e in enriched]
         except Exception:
@@ -739,12 +767,7 @@ class IngestPipeline:
         )
 
     def _extract_markdown(self, content: bytes) -> str:
-        text = content.decode("utf-8", errors="ignore")
-        # lightweight removal of common markdown tokens
-        replacements = ["#", "*", "`", ">", "- ", "* "]
-        for token in replacements:
-            text = text.replace(token, "")
-        return text
+        return strip_markdown(content.decode("utf-8", errors="ignore"))
 
     def _extract_pdf_text(self, content: bytes) -> str:
         if not PdfReader:
