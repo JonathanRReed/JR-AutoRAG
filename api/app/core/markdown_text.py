@@ -19,6 +19,7 @@ text is harmless. Text taken out of a code block is the bug this replaced.
 
 from __future__ import annotations
 
+import io
 import re
 from bisect import bisect_right
 from collections.abc import Mapping
@@ -28,8 +29,6 @@ MARKDOWN_EXTRACTION_METHOD = "markdown_decode"
 
 _FENCE_OPEN = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
 _HEADING = re.compile(r"^#{1,6}(?=[ \t]|$)")
-_STAR_BREAK = re.compile(r"(?:\*[ \t]*){3,}")
-_DASH_BREAK = re.compile(r"(?:-[ \t]*){3,}")
 _ORDERED_ITEM = re.compile(r"^\d{1,9}[.)](?:[ \t]|$)")
 _PLUS_ITEM = re.compile(r"^\+(?:[ \t]|$)")
 _HTML_BLOCK = re.compile(r"^<(?:!|/?[A-Za-z][A-Za-z0-9-]*(?:[ \t/>]|$))")
@@ -40,6 +39,12 @@ _INLINE_TOKEN = re.compile(
 )
 # Deeper nesting than this is left as written, so one long line stays linear.
 _MAX_LINE_MARKERS = 16
+# The inline pass holds a few small objects for each star and backtick it
+# reads. It reads at most this many characters at a time, so a hostile file
+# cannot make it hold them for the whole file. A paragraph longer than this
+# is read in parts, and a single line longer than this keeps its stars and
+# backticks.
+_MAX_INLINE_CHARS = 256 * 1024
 # Emphasis opens before a word and closes after one. A star next to anything
 # else, as in "(*)", "*.py" or "SELECT *, COUNT(*)", is text.
 _OPENS_BEFORE = frozenset("_\"'([{<$`~\\")
@@ -71,10 +76,16 @@ def without_markup_characters(text: str) -> str:
 def strip_markdown(text: str) -> str:
     """Return ``text`` with its Markdown markup removed and everything else kept."""
     extractor = _Extractor()
-    for line in text.split("\n"):
-        extractor.feed(line)
+    start = 0
+    while True:
+        end = text.find("\n", start)
+        if end == -1:
+            extractor.feed(text[start:])
+            break
+        extractor.feed(text[start:end])
+        start = end + 1
     extractor.flush()
-    return "\n".join(extractor.out)
+    return extractor.out.getvalue()
 
 
 @dataclass
@@ -87,9 +98,13 @@ class _Fence:
 
 class _Extractor:
     def __init__(self) -> None:
-        self.out: list[str] = []
-        # Lines of the paragraph being read: (index in out, kept prefix, text, "\r" or "").
-        self.paragraph: list[tuple[int, str, str, str]] = []
+        # The output is written as it is read, so memory does not grow with
+        # the number of lines.
+        self.out = io.StringIO()
+        self.wrote_line = False
+        # Lines of the paragraph being read: (kept prefix, text, "\r" or "").
+        self.paragraph: list[tuple[str, str, str]] = []
+        self.paragraph_chars = 0
         self.paragraph_depth = 0
         self.fence: _Fence | None = None
         self.in_math = False
@@ -106,7 +121,7 @@ class _Extractor:
 
         if not body.strip():
             self.flush()
-            self.out.append(line)
+            self._write(line)
             self.previous = _BLANK
             self.in_html = False
             return
@@ -173,27 +188,36 @@ class _Extractor:
         # but not from one list item or quote into the next.
         if bullet or (depth and depth != self.paragraph_depth):
             self.flush()
+        if self.paragraph and self.paragraph_chars + len(rest) >= _MAX_INLINE_CHARS:
+            self.flush()
         self.paragraph_depth = depth or self.paragraph_depth
-        self.paragraph.append((len(self.out), kept, rest, cr))
-        self.out.append("")
+        self.paragraph.append((kept, rest, cr))
+        self.paragraph_chars += len(rest) + 1
         self.previous = _PARAGRAPH
 
     def flush(self) -> None:
         """Run the inline pass over the paragraph read so far and write its lines."""
         if not self.paragraph:
             return
-        texts = [text for _, _, text, _ in self.paragraph]
+        texts = [text for _, text, _ in self.paragraph]
         stripped = _strip_inline("\n".join(texts)).split("\n")
         if len(stripped) != len(texts):  # the inline pass never removes a newline
             stripped = texts
-        for (index, kept, _, cr), text in zip(self.paragraph, stripped):
-            self.out[index] = kept + text + cr
+        for (kept, _, cr), text in zip(self.paragraph, stripped):
+            self._write(kept + text + cr)
         self.paragraph = []
+        self.paragraph_chars = 0
         self.paragraph_depth = 0
+
+    def _write(self, line: str) -> None:
+        if self.wrote_line:
+            self.out.write("\n")
+        self.out.write(line)
+        self.wrote_line = True
 
     def _literal(self, text: str, kind: int) -> None:
         self.flush()
-        self.out.append(text)
+        self._write(text)
         self.previous = kind
 
     def _feed_fenced(self, body: str, cr: str) -> bool:
@@ -214,7 +238,7 @@ class _Extractor:
                 rest = rest.replace("`", "")
             self.fence = None
         self.flush()
-        self.out.append(kept + rest + cr)
+        self._write(kept + rest + cr)
         self.previous = _OTHER
         return True
 
@@ -238,10 +262,10 @@ class _Extractor:
             near = _indent_width(lead) <= (base + 3 if i == 0 else 3)
             in_list = bullet or self.list_indent is not None
 
-            if (near or in_list) and _STAR_BREAK.fullmatch(rest):
+            if (near or in_list) and _is_break(rest, "*"):
                 kept.append(lead + rest.replace("*", ""))
                 return "".join(kept), None, depth, bullet
-            if (near or in_list) and _DASH_BREAK.fullmatch(rest):
+            if (near or in_list) and _is_break(rest, "-"):
                 kept.append(lead + rest)
                 return "".join(kept), None, depth, bullet
 
@@ -260,6 +284,11 @@ class _Extractor:
                 continue
             break
         return "".join(kept), body[i:], depth, bullet
+
+
+def _is_break(rest: str, char: str) -> bool:
+    """True for a thematic break: three or more of ``char`` and nothing else but spaces."""
+    return rest.startswith(char) and not rest.strip(char + " \t") and rest.count(char) >= 3
 
 
 def _indent_width(text: str) -> int:
@@ -370,7 +399,7 @@ def _strip_inline(text: str) -> str:
 
     ``text`` is one paragraph and may hold several lines.
     """
-    if "*" not in text and "`" not in text:
+    if ("*" not in text and "`" not in text) or len(text) > _MAX_INLINE_CHARS:
         return text
     pieces: list[str] = []
     runs: list[_StarRun] = []

@@ -12,11 +12,13 @@ import importlib.util
 import json
 import random
 import time
+import tracemalloc
 from collections import Counter
 from pathlib import Path
 
 import pytest
 
+from app.core import markdown_text
 from app.core.directive_detector import detect_assistant_directives
 from app.core.documents import DocumentStore
 from app.core.ingest import IngestPipeline
@@ -556,3 +558,48 @@ def test_long_line_extracts_quickly(unit: str) -> None:
     strip_markdown(text)
     strip_markdown(text.replace("# ", "", 1))
     assert time.perf_counter() - started < 10.0
+
+
+# --- memory ---------------------------------------------------------------------
+#
+# The inline pass keeps a few objects for each star and backtick it reads. It
+# reads a bounded number of characters at a time, so a hostile upload cannot
+# make it hold them for a whole file.
+
+
+def test_a_line_longer_than_the_bound_keeps_its_stars_and_backticks() -> None:
+    line = "a *b* `c` " * (markdown_text._MAX_INLINE_CHARS // 10 + 1)
+    assert strip_markdown(line) == line
+    assert strip_markdown("# " + line) == " " + line
+    assert strip_markdown("- " + line + "\n\n*short* line") == line + "\n\nshort line"
+
+
+def test_a_paragraph_longer_than_the_bound_is_read_in_parts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(markdown_text, "_MAX_INLINE_CHARS", 64)
+    source = "the *pump* and the `valve`\n" * 40
+    assert strip_markdown(source) == "the pump and the valve\n" * 40
+
+
+def test_one_long_line_does_not_use_memory_in_proportion_to_its_markup() -> None:
+    line = "a *b* `c` " * (2 * 1024 * 1024 // 10)
+    tracemalloc.start()
+    try:
+        strip_markdown(line)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    # About twice the input. It was about 75 times before the bound.
+    assert peak < 8 * len(line)
+
+
+def test_many_short_lines_do_not_use_memory_in_proportion_to_the_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(markdown_text, "_MAX_INLINE_CHARS", 4096)
+    source = "*a* `b`\n" * (128 * 1024 // 8)
+    tracemalloc.start()
+    try:
+        strip_markdown(source)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    # The output and one bounded paragraph. It was about 110 times the input before.
+    assert peak < 8 * len(source)
