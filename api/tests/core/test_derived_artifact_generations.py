@@ -294,3 +294,47 @@ def test_a_builder_graph_is_served_after_the_check_and_not_adopted_by_a_read(tmp
     builder._graph = _graph({"lending-0": "removed"}, ["lending-0"])
     data = orchestrator.get_graph_data()
     assert MARKER not in str(data) and data["stale"] is True
+
+
+def test_an_index_time_graph_build_overtaken_by_a_delete_sends_no_more_text_and_keeps_no_graph(
+    tmp_path, monkeypatch,
+) -> None:
+    """A second delete commits while the first delete's index rebuild is building the graph."""
+    store = DocumentStore(tmp_path / "documents.db")
+    for doc_id, title, text in DOCS:
+        store.upsert(Document(id=doc_id, title=title, text=text, metadata={}))
+
+    class DeletingProvider:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def chat(self, messages, **kwargs):
+            self.calls.append("\n".join(str(m.get("content", "")) for m in messages))
+            if len(self.calls) == 1:
+                # Another request deletes a document that is in this build's snapshot.
+                store.delete("desk-6")
+            if "knowledge graph extractor" in str(messages[0].get("content", "")):
+                return EXTRACTION
+            return "The lending desk handles book renewals."
+
+    provider = DeletingProvider()
+    monkeypatch.setattr(ProviderFactory, "get_default_provider", lambda self: provider)
+    engine = HybridRetrievalEngine(store, HybridConfig(
+        embedding_model="", use_reranking=False, recency_weight=0.0, graph=True,
+        chunking_strategy=ChunkingStrategy.FIXED, chunk_size=12, chunk_overlap=0,
+    ), persist_path=None)
+    engine._cache_manager = CacheManager()
+
+    engine.build()
+
+    assert len(provider.calls) == 1
+    assert "desk 6" not in provider.calls[0]
+    assert engine._graph_rag is None
+    assert engine._graph_ready is False
+
+    # The rebuild that the second delete runs builds the graph from what is left.
+    engine.build()
+
+    assert engine._graph_ready is True
+    assert "desk-6" not in set(engine._graph_rag.chunk_documents.values())
+    assert not any("desk 6" in call for call in provider.calls)
