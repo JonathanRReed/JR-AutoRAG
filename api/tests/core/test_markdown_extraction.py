@@ -594,12 +594,14 @@ def test_one_long_line_does_not_use_memory_in_proportion_to_its_markup() -> None
 
 def test_many_short_lines_do_not_use_memory_in_proportion_to_the_file(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(markdown_text, "_MAX_INLINE_CHARS", 4096)
-    source = "*a* `b`\n" * (128 * 1024 // 8)
+    source = "*a* `b`\n" * (512 * 1024 // 8)
     tracemalloc.start()
     try:
         strip_markdown(source)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
-    # The output and one bounded paragraph. It was about 110 times the input before.
-    assert peak < 8 * len(source)
+    # The output, one bounded paragraph, and the pieces StringIO holds before it
+    # joins them, which is under 4 MiB on Python 3.11 and less on later versions.
+    # It was about 110 times the input before, so about 56 MiB here.
+    assert peak < 16 * 1024 * 1024
