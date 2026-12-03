@@ -232,13 +232,19 @@ if run_bundle "printf '%s\n' '${failed_doctor_json}'; exit 1" "${TMP_DIR}/eviden
 fi
 grep -q "doctor reported failed checks" "${TMP_DIR}/failed.stderr"
 
-# A doctor that exits non-zero without a report of failed checks did not run
-# properly. Both a report that says "warn" and output that is not a report stop the bundle.
-for broken_doctor in "printf '%s\n' '${doctor_json}'; exit 1" "printf 'Traceback\n'; exit 1"; do
+# A doctor whose exit code and report do not agree did not run properly, and
+# the bundle stops before it collects anything else: a report that says "warn"
+# with exit 1, output that is not a report, a report with no summary and exit
+# 0, and a failed report with an exit code other than 1.
+for broken_doctor in \
+  "printf '%s\n' '${doctor_json}'; exit 1" \
+  "printf 'Traceback\n'; exit 1" \
+  "printf '%s\n' '{}'" \
+  "printf '%s\n' '${failed_doctor_json}'; exit 2"; do
   if run_bundle "${broken_doctor}" "${TMP_DIR}/evidence-broken" \
     > "${TMP_DIR}/broken.stdout" 2> "${TMP_DIR}/broken.stderr"; then
     printf 'the bundle was written although doctor did not run properly\n' >&2
     exit 1
   fi
-  grep -q "without a report of failed checks" "${TMP_DIR}/broken.stderr"
+  grep -q "its report does not say the same" "${TMP_DIR}/broken.stderr"
 done
