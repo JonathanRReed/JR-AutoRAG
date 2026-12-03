@@ -6,16 +6,16 @@
 
 It is a patch release. There is no new setting and nothing to migrate. There is one new endpoint, `DELETE /evaluation/runs/{run_id}`, and responses gain two fields. Four things behave differently after you upgrade, and they are under "Behaviour changes" below.
 
-### Work already running stops when a document is deleted or withheld
+### Rebuilds and graph builds that are already running now stop
 
 ([#209](https://github.com/JonathanRReed/JR-AutoRAG/issues/209) and [#212](https://github.com/JonathanRReed/JR-AutoRAG/issues/212), fixed in [#216](https://github.com/JonathanRReed/JR-AutoRAG/pull/216), `a9cdd76`)
 
-Both issues were the same problem. Work that was already running when a document was deleted or withheld carried on with the text it had started with. In 0.3.1 an index rebuild that was running when a second document was deleted kept embedding that document, and with a remote embedding provider that sent its text out after the delete. A graph build that a query or `POST /api/artifacts/build` had started kept sending a withheld document's chunks to the model.
+Both issues were the same problem. An index rebuild or a graph build that was already running when a document was deleted or withheld carried on with the text it had started with. A query that is already running still finishes, as before. In 0.3.1 an index rebuild that was running when a second document was deleted kept embedding that document, and with a remote embedding provider that sent its text out after the delete. A graph build that a query or `POST /api/artifacts/build` had started kept sending a withheld document's chunks to the model.
 
 - **An index rebuild stops when a document it read is gone or has other text.** It checks before each document is chunked, before each embedding batch, before the trees, before the graph stage and before the index is saved. When it stops it empties the index and returns. The delete that stopped it runs its own rebuild next, as it always did. An added document or a trust change does not stop a rebuild.
 - **The incremental update that ingest uses checks too.** A document deleted or replaced after it was queued is not chunked or embedded, and an update for a document that is already gone leaves the index alone.
 - **Trees are built from the documents the chunks came from.** The tree step used to read the store a second time, so a replaced document could get a tree from its new text over chunks of the old.
-- **Every graph build stops on a screening change.** The build a query starts and the one `POST /api/artifacts/build` starts now check the screening revision and the policy before every model call, and again before the graph is published or saved. Before, only the build inside an index rebuild did. A stopped manual build goes back to "not built", so the next request can build again.
+- **Every graph build stops on a screening change.** The build a query starts and the one `POST /api/artifacts/build` starts now check the screening revision and the policy before every model call, and again before the graph is published and saved. Before, only the build inside an index rebuild did. A stopped manual build goes back to "not built", so the next request can build again.
 
 A stale rebuild used to do all of its work and get thrown away at the end. The end state is the same. It now gets there without the embedding calls.
 
@@ -32,7 +32,7 @@ A delete removed the document's text, its index entries and every cached answer.
 - **A query still running when the delete lands keeps no answer.** Its trace is recorded with the answer replaced by "Not kept: a document was deleted while this answer was being written." and its step details emptied. The question, the metrics, the step names, the timings and the status stay. It publishes no trace bundle, and its later training log entries are dropped.
 - **The audit entry says what was cleared.** A delete still returns 204. Its audit entry carries `traces_cleared`, `trace_bundle_cleared` and `training_log_files_cleared`. The retention purge result carries the same three keys and writes one more audit entry, `kind: saved_answers`.
 
-`SECURITY.md` used to say the training logs quote a document. They don't. They hold the question, scores, lengths and the gate's reasoning line. With redaction off, the retrieval query in them can carry up to two words taken from a retrieved chunk.
+`SECURITY.md` now says what the training logs hold. With redaction on, which is the default, they hold the question, scores, lengths and the gate's reasoning line. With redaction off, a retrieval entry also holds the query that was searched. A rewritten query is the question plus two words from the retrieved chunks for each retrieval round, or one line the evaluator model wrote after reading the passages, so it can repeat words from a document. No chunk is logged whole.
 
 ### The response says when the earlier turns of a chat were not sent
 
@@ -97,9 +97,9 @@ The saved cases are in [docs/results/2026-12-ragfuzz-0.6.0](docs/results/2026-12
 
 No issue is open against this release. These limits remain, and `SECURITY.md` has each in full.
 
-- A model or embedding call already started when a delete or a screening change lands is not recalled. That is at most one embedding batch, one document in the semantic chunker, or the graph calls already in flight.
+- A model or embedding call already started when a delete or a screening change lands is not recalled. That is at most one embedding batch of a rebuild, the one embedding call of an incremental update, one document in the semantic chunker, or the graph calls already in flight.
 - A query already running when a delete lands finishes with what it had retrieved, and the answer already sent to the client is not recalled. What it saves afterwards keeps no answer.
-- A graph that was finished before a document became withheld is kept, in memory and in its saved file. That includes one an index rebuild saves just as the change lands. A summary from it reaches an answer only if every document behind it is known, current and not withheld.
+- A graph that was finished before a document became withheld is kept, in memory and in its saved file. That includes one an index rebuild publishes before the change and saves after it. A summary from it reaches an answer only if every document behind it is known, current and not withheld. `GET /api/artifacts/graph` and `GET /api/artifacts/raptor` return what was built from a withheld document as long as its stored text is current.
 - Replacing the text of an unverified document does not stop a graph build that is running.
 - Evaluation reports keep the answers they generated until an operator deletes the run.
 - A proof on an earlier answer is not tied to a user or a chat. Where history is sent, your own earlier questions are sent as written.
