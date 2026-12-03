@@ -1020,6 +1020,17 @@ def test_a_period_longer_than_time_itself_does_not_break_the_policy_endpoint(env
     }
 
 
+def test_a_document_period_too_large_for_a_float_does_not_break_status_reads(env) -> None:
+    client, container = env
+    _ingest(client, "Memo")
+    _policy(container, document_retention_days=10 ** 310)
+
+    for route in ("/config/policy", "/security/posture"):
+        resp = client.get(route)
+        assert resp.status_code == 200, (route, resp.text)
+    assert client.get("/config/policy").json()["retention"]["overdue"]["documents"] == 0
+
+
 def test_two_processes_adding_the_age_column_at_once_do_not_fail(tmp_path: Path) -> None:
     """The second one finds the column already there and carries on."""
     import sqlite3
