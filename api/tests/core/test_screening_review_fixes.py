@@ -841,6 +841,41 @@ async def test_history_a_first_generation_call_received_is_not_reported_as_never
 
 
 @pytest.mark.asyncio
+async def test_history_a_retry_sends_is_not_reported_as_withheld(tmp_path, monkeypatch):
+    """The policy leaves and comes back between the first generation call and its retry."""
+    orchestrator, provider, store = build_pipeline(
+        tmp_path, monkeypatch,
+        [("rules", "Lending rules", ORDINARY_TEXT)],
+        enforce_evidence_contract=True,
+        untrusted_directive_policy="flag",
+    )
+    first = await ask(orchestrator)
+    assert first["screening_proof"]
+    gate = orchestrator._adaptive_gate.should_retrieve
+
+    async def gate_then_policy_change(*args, **kwargs):
+        orchestrator._config.retrieval.untrusted_directive_policy = "withhold"
+        return await gate(*args, **kwargs)
+
+    def policy_back_during_the_first_call() -> None:
+        orchestrator._config.retrieval.untrusted_directive_policy = "flag"
+
+    monkeypatch.setattr(orchestrator._adaptive_gate, "should_retrieve", gate_then_policy_change)
+    provider.calls.clear()
+    provider.on_generate = policy_back_during_the_first_call
+    # No citation: the evidence contract asks for the answer again.
+    provider.answer = "Book renewal is allowed twice per loan."
+    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
+
+    calls = [[m for m in call[:-1] if m.get("role") != "system"] for call in generator_calls(provider)]
+    assert len(calls) >= 2, "fixture: the answer was generated again"
+    assert calls[0] == []
+    assert [turn["role"] for turn in calls[1]] == ["user", "assistant"]
+    assert follow["history_turns_withheld"] == []
+    assert screening_details(follow)["history_turns_withheld"] == 0
+
+
+@pytest.mark.asyncio
 async def test_request_screens_and_signs_under_one_policy_read(tmp_path, monkeypatch):
     """The policy that screens the request is the policy in its proof, even if the config flips in between."""
     orchestrator, provider, store = build_pipeline(

@@ -2897,16 +2897,20 @@ For each question:
                             screening_moved = self._screening_changed_during_request()
                             request_report = current_screening_report()
                             if history and request_report is not None:
+                                answers = sum(1 for turn in history if turn.get("role") == "assistant")
                                 if not screening_moved:
+                                    if request_report.history_left_out:
+                                        # An earlier call left these turns out and
+                                        # this one sends them: no longer withheld.
+                                        request_report.history_left_out = False
+                                        request_report.history_turns_withheld -= answers
                                     request_report.history_sent = True
                                 elif not request_report.history_sent and not request_report.history_left_out:
                                     # No model call of this request received these
                                     # turns. Reported, in the response and in the
                                     # trace, so a client can mark them.
                                     request_report.history_left_out = True
-                                    request_report.history_turns_withheld += sum(
-                                        1 for turn in history if turn.get("role") == "assistant"
-                                    )
+                                    request_report.history_turns_withheld += answers
                             if memory_context and not screening_moved:
                                 messages.append({"role": "system", "content": memory_context})
                             # Inject history if available (Phase 12)
