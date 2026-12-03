@@ -502,7 +502,11 @@ class DocumentStore:
             self._conn.execute("DELETE FROM document_scans")
             self._advance_screening_revision_in_transaction()
             self._conn.commit()
-            self._touch_mutation()
+            # As in delete(): the rows are gone, so the caller must get to clean up after them.
+            try:
+                self._touch_mutation()
+            except Exception:
+                logger.exception("All documents deleted; the mutation marker was not updated")
             self._docs = {}
             self._title_index = {}
             if self._legacy_json_path and self._legacy_json_path.exists():

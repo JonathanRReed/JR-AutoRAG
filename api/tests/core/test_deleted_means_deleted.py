@@ -96,3 +96,21 @@ def test_a_failed_mutation_marker_after_a_delete_still_drops_the_document(tmp_pa
 
     assert store.get(doc.id) is None
     assert store.get_by_title("Memo") is None
+
+
+def test_a_failed_mutation_marker_after_deleting_everything_still_drops_the_documents(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    import sqlite3
+
+    store = DocumentStore(tmp_path / "documents.db")
+    store.add(title="Memo", text=f"{MARKER} shelving rules.")
+
+    def fail() -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "_touch_mutation", fail)
+    store.clear()
+
+    assert store.list() == []
+    assert store.get_by_title("Memo") is None

@@ -1160,8 +1160,10 @@ export function App() {
         headers: JSON_HEADERS,
         body: JSON.stringify({ ...nextConfig, profile: selectedProfile }),
       });
-      configWrites.current += 1;
       if (!isCurrentScope(scope)) return;
+      // After the scope check: a save that lands on a connection the user has
+      // left must not discard the config read of the connection they are on.
+      configWrites.current += 1;
       setConfig(updated);
       // What was read before the save no longer says what is running. Unknown
       // until it is read again, and the posture depends on it too.
