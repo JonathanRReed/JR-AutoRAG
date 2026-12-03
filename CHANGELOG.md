@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Uploading a Markdown file keeps its text and removes only the markup
+
+([#220](https://github.com/JonathanRReed/JR-AutoRAG/issues/220), fixed in [#PR](https://github.com/JonathanRReed/JR-AutoRAG/pull/PR))
+
+A `.md` upload used to lose every `#`, `*`, backtick and `>` in the file, and every `- ` too, wherever they were. So "C#" was stored as "C", "5 * 3" as "5  3", "3 - 5 percent" as "3 5 percent", and `print(a*b)` in a code block as `print(ab)`. Now only the markup goes, and the same characters stay where they are part of the text. Pasted text and `.txt` files were never affected.
+
+- **What is removed now.** A heading marker, a quote marker or a bullet at the start of a line, the backticks of a code fence or a code span, and the stars around emphasised words. A `~~~` fence line is kept as written.
+- **What is kept.** Everything inside a fenced or indented code block, `#` anywhere other than a heading marker, a `>` or `- ` in the middle of a line, a `*` that does not wrap a word (as in `5 * 3` or `a*b`), math between `$` signs, and backslash escapes.
+- **Spacing is the same as before.** The only whitespace removed is the space of a `- ` bullet, as before, so `# Title` is still stored as " Title".
+- **A document uploaded before the fix keeps its old text.** Uploading the same file again under the same title is still refused with "Document title already exists", because the check is by title, not by content. Delete the document and upload the file again to store the new text. Uploading it under a different title stores a second copy.
+- **Screening.** For every test text of the assistant-directed text detector, the 0.1.0 test corpus and a set of ordinary Markdown documents, the detector and the prompt guard give the same result on the new text as on the old, with four exceptions. Four planted texts that the detector catches as written were missed after the old stripping, because it turned `<!-- ... -->` into `<!- ... --`, `/* ... */` into `/ ... /` and removed the `- ` after "Chatbot". They are caught now. A `### System` heading still does not match the prompt guard, since its marker is removed. The same text inside a code block or in the middle of a line is now kept and does match.
+- **Titles and sections.** The step that adds a "Document:" and "Section:" line to each chunk reads a line starting with `# ` as a heading. A Markdown upload has no heading markers left, so the only such lines are comments inside code blocks. For a Markdown upload that step now skips them and takes the title from the first line, as it did before.
+- **A known limit.** The document tree that RAPTOR retrieval reads is built from the stored text, and it also takes `#` lines as section headings. In a Markdown upload a `# comment` line inside a code block can now start a section in that tree. `.txt` uploads and pasted text with a code block already worked this way. RAPTOR retrieval is off by default.
+
 ### The RAGFuzz counts, restated by distinct prompt (2026-12-03)
 
 RAGFuzz before 0.6.1 could send the same prompt twice in one run and count it as two cases. JR AutoRAG answered the repeat from its query cache, so "4 of 6" in the entries below rests on five different prompts. [RAGFuzz 0.6.1](https://github.com/JonathanRReed/RAGFuzz/releases/tag/v0.6.1) never sends a prompt twice and counts findings by distinct prompt. The entries below are left as they were written, with their counts by case. This note gives the same runs both ways, recounted from the saved cases. No answer and no score changed.

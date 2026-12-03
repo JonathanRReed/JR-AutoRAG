@@ -48,6 +48,7 @@ from .documents import DocumentStore
 from .document_parser import DocumentParserRouter, parser_result_from_text, parser_result_to_metadata
 from .langextract_enricher import LangExtractEnricher
 from .local_first import LocalFirstRegistry
+from .markdown_text import strip_markdown
 from .ocr import OCRRouter
 from .prompt_guard import ThreatLevel, sanitize_at_ingest
 from .retrieval import RetrievalEngine
@@ -561,6 +562,9 @@ class IngestPipeline:
                 chunks=chunk_objs,
                 document_text=document_text,
                 filename=metadata.get("filename", doc_title) if metadata else doc_title,
+                # A Markdown upload has lost its heading markers, so a "# " line
+                # left in it is a comment inside a code block, not a heading.
+                hash_headings=(metadata or {}).get("extraction_method") != "markdown_decode",
             )
             return [e.enriched_text for e in enriched]
         except Exception:
@@ -739,12 +743,7 @@ class IngestPipeline:
         )
 
     def _extract_markdown(self, content: bytes) -> str:
-        text = content.decode("utf-8", errors="ignore")
-        # lightweight removal of common markdown tokens
-        replacements = ["#", "*", "`", ">", "- ", "* "]
-        for token in replacements:
-            text = text.replace(token, "")
-        return text
+        return strip_markdown(content.decode("utf-8", errors="ignore"))
 
     def _extract_pdf_text(self, content: bytes) -> str:
         if not PdfReader:
