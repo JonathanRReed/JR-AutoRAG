@@ -162,7 +162,8 @@ class QueryResponse(BaseModel):
     history_sent: bool | None = Field(
         default=None,
         description=(
-            "True when a model call that produced this answer received the request's earlier turns. "
+            "True when the server put the request's earlier turns in a model call for this answer, "
+            "including a call that then failed. "
             "False when the request carried history and no model call received it. Null when the "
             "request carried no history."
         ),

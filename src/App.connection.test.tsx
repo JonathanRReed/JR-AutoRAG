@@ -2823,8 +2823,8 @@ describe("An answer given without the earlier turns says so (issue #213)", () =>
     await askQuestion("second question");
 
     expect(notUsedNotes()).toEqual([
-      "Answered without the earlier turns of this chat. FLARE generation takes each question on its own. "
-        + "The Turbo, Fast and Balanced presets send the conversation.",
+      "The earlier turns of this chat were not sent to the model with this question. "
+        + "FLARE generation takes each question on its own. The Turbo, Fast and Balanced presets turn FLARE off.",
     ]);
   });
 
@@ -2836,7 +2836,7 @@ describe("An answer given without the earlier turns says so (issue #213)", () =>
     serverA.streamEvents = answered("second answer", false, "no_generation_call");
     await askQuestion("second question");
 
-    expect(notUsedNotes()).toEqual(["Answered without the earlier turns of this chat."]);
+    expect(notUsedNotes()).toEqual(["The earlier turns of this chat were not sent to the model with this question."]);
   });
 
   test("screening: only the per-turn note shows", async () => {
