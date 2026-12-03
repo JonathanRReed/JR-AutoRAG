@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -190,16 +191,25 @@ class TelemetryStore:
         metrics: dict[str, Any] | None = None,
         steps: builtins.list[PipelineStep] | None = None,
         started_at: datetime | None = None,
+        drop_answer: Callable[[], bool] | None = None,
     ) -> Trace:
+        """Record a trace.
+
+        ``drop_answer`` is asked under the lock that ``clear`` takes. When it
+        says yes, the trace is written with ``ANSWER_NOT_KEPT`` in place of
+        the answer and with empty step details; the step names, timings and
+        status stay. The answer is never written and then taken back.
+        """
         with self._lock:
             now = datetime.now(UTC)
+            dropped = drop_answer is not None and drop_answer()
             safe_steps = [
                 PipelineStep(
                     name=step.name,
                     started_at=step.started_at,
                     completed_at=step.completed_at,
                     duration_ms=step.duration_ms,
-                    details=sanitize_step_details(step.name, step.details),
+                    details={} if dropped else sanitize_step_details(step.name, step.details),
                     status=step.status,
                 )
                 for step in (steps or [])
@@ -209,7 +219,7 @@ class TelemetryStore:
                 started_at=started_at or now,
                 completed_at=now,
                 prompt=prompt,
-                answer=answer,
+                answer=ANSWER_NOT_KEPT if dropped else answer,
                 metrics=metrics or {},
                 steps=safe_steps,
             )
@@ -256,22 +266,6 @@ class TelemetryStore:
                 self._traces = before
                 raise
             return len(before)
-
-    def drop_answer(self, trace_id: str) -> bool:
-        """Replace one trace's answer with ``ANSWER_NOT_KEPT`` and empty its step details.
-
-        The step names, timings and status stay. Returns False if no trace has
-        that id, for instance because a delete has already cleared it.
-        """
-        with self._lock:
-            trace = next((t for t in self._traces if t.id == trace_id), None)
-            if trace is None:
-                return False
-            trace.answer = ANSWER_NOT_KEPT
-            for step in trace.steps:
-                step.details = {}
-            self._persist()
-            return True
 
     def export_metrics(self) -> dict:
         """Export aggregated metrics for dashboard."""

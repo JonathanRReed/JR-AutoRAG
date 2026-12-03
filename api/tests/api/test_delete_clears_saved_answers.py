@@ -326,25 +326,32 @@ def test_query_finishing_after_delete_keeps_no_answer(env) -> None:
     assert not result.get("trace_bundle_available")
 
 
-def test_a_delete_landing_while_the_trace_is_written_still_keeps_no_answer(env, monkeypatch) -> None:
-    """The generation is checked again after the trace is recorded."""
+def test_a_delete_landing_just_before_the_trace_is_written_never_writes_the_answer(env, monkeypatch) -> None:
+    """The check and the write are one step under the store's lock: nothing is written and then taken back."""
     client, container = env
     _setup(client, container, "one")
     orchestrator = container.orchestrator
-    record = container.telemetry.record
+    telemetry = container.telemetry
+    record, persist = telemetry.record, telemetry._persist
+    written: list[str] = []
 
-    def record_then_delete(*args, **kwargs):
-        trace = record(*args, **kwargs)
+    def delete_then_record(*args, **kwargs):
         orchestrator.forget_derived_artifacts()
-        return trace
+        telemetry.clear()
+        return record(*args, **kwargs)
 
-    monkeypatch.setattr(container.telemetry, "record", record_then_delete)
+    def persist_and_keep():
+        persist()
+        written.append(telemetry._path.read_text())
+
+    monkeypatch.setattr(telemetry, "record", delete_then_record)
+    monkeypatch.setattr(telemetry, "_persist", persist_and_keep)
     _ask(container, lambda: None)
 
-    trace = container.telemetry.list()[0]
+    trace = telemetry.list()[0]
     assert trace.answer == NOT_KEPT
     assert all(step.details == {} for step in trace.steps)
-    assert GONE_MARKER not in container.telemetry._path.read_text()
+    assert written and not any(GONE_MARKER in text for text in written)
     assert orchestrator.get_trace_bundle() is None
 
 
@@ -444,6 +451,8 @@ def test_a_report_path_outside_the_report_directory_is_never_deleted(env, tmp_pa
 
     assert outside.exists()
     assert "run-1" not in json.loads(store._path.read_text())
+    # The data directory moved: the run's file in the report directory of today goes.
+    assert not (_report_dir() / "run-1.json").exists()
 
 
 def test_deleting_a_document_leaves_evaluation_runs_and_reports_as_they_were(env) -> None:

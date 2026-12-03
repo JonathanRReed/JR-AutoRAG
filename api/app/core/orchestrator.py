@@ -103,7 +103,6 @@ from .source_screening import (
 # from .web_search import WebSearch, get_web_search
 from .smart_planner import compute_marginal_gain
 from .telemetry import (
-    ANSWER_NOT_KEPT,
     PUBLIC_PROVIDER_ERROR_MESSAGE,
     PipelineStep,
     Trace,
@@ -778,22 +777,13 @@ class Orchestrator:
         """Record this request's trace, without its answer if a delete landed during the request.
 
         A trace records no source document ids, so an answer finished after a
-        delete may quote the deleted text. It is recorded with
-        ``ANSWER_NOT_KEPT`` and empty step details; names, timings and status
-        stay. The check is made again after recording, for a delete that lands
-        in between. The client's own response is not changed.
+        delete may quote the deleted text. The store asks under the lock its
+        ``clear`` takes, and a delete moves the generation before it clears.
+        So the trace is either written before the clear, which removes it, or
+        written after the move without its answer. The client's own response
+        is not changed.
         """
-        dropped = self._deleted_during_request()
-        if dropped:
-            fields["answer"] = ANSWER_NOT_KEPT
-            steps = [dataclasses.replace(step, details={}) for step in steps]
-        trace = self._telemetry.record(steps=steps, **fields)
-        if not dropped and self._deleted_during_request():
-            try:
-                self._telemetry.drop_answer(trace.id)
-            except Exception:
-                logger.exception("Could not drop the answer of a trace a delete overtook")
-        return trace
+        return self._telemetry.record(steps=steps, drop_answer=self._deleted_during_request, **fields)
 
     def _artifact_is_current(self, doc_id: str) -> bool:
         """True only when a derived artifact provably came from the text now stored.

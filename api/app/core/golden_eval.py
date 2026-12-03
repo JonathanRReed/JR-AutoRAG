@@ -314,9 +314,12 @@ class EvalRunStore:
         data = self._runs.get(run_id)
         if data is None:
             return False
-        report = self._report_file(run_id, data)
-        if report is not None:
-            report.unlink(missing_ok=True)
+        # The recorded path, and the run's file in the report directory of
+        # today: after the data directory moved, the recorded path names the
+        # old one and the file sits in the new one.
+        for report in {self._report_file(run_id, data), self._report_file(run_id, {})}:
+            if report is not None:
+                report.unlink(missing_ok=True)
         del self._runs[run_id]
         try:
             self._save()
