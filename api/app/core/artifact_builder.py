@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -29,6 +30,10 @@ if TYPE_CHECKING:
     from .hierarchy import DocumentTree
     from .providers import LLMProvider
     from .source_screening import SourceScreener
+
+
+class _Superseded(Exception):
+    """A reset happened after this build took its input; its result is discarded."""
 
 
 class ArtifactStatus(str, Enum):
@@ -133,9 +138,19 @@ class ArtifactBuilder:
         self._trees: dict[str, DocumentTree] = {}
         # Screens chunks before graph extraction sends them to a model.
         self._source_screener: SourceScreener | None = None
+        # reset() runs in a delete's worker thread while builds run on the
+        # event loop. A build publishes only if the generation it took its
+        # input under is still current, checked and published under the lock.
+        self._lock = threading.Lock()
+        self._generation = 0
 
     def set_source_screener(self, source_screener: SourceScreener | None) -> None:
         self._source_screener = source_screener
+
+    @property
+    def generation(self) -> int:
+        """Moves on every reset. Read it before taking a build's input."""
+        return self._generation
 
     @property
     def progress(self) -> BuildProgress:
@@ -200,6 +215,7 @@ class ArtifactBuilder:
         provider: LLMProvider | None,
         corpus_version: str,
         force_rebuild: bool = False,
+        generation: int | None = None,
     ) -> None:
         """Trigger background builds for all artifacts.
 
@@ -208,7 +224,11 @@ class ArtifactBuilder:
             provider: LLM provider for extraction
             corpus_version: Current corpus version for tracking
             force_rebuild: If True, rebuild even if already built
+            generation: ``self.generation`` as read before ``chunks`` were
+                taken. A reset since then discards the build.
         """
+        if generation is None:
+            generation = self._generation
         # Check if we need to rebuild
         if not force_rebuild and (self.is_graph_ready() and
             self._progress.graph_rag.corpus_version == corpus_version):
@@ -222,7 +242,7 @@ class ArtifactBuilder:
 
         # Start new build
         self._build_task = asyncio.create_task(
-            self._run_builds(chunks, provider, corpus_version)
+            self._run_builds(chunks, provider, corpus_version, generation)
         )
 
     async def _run_builds(
@@ -230,26 +250,36 @@ class ArtifactBuilder:
         chunks: list[EvidenceChunk],
         provider: LLMProvider | None,
         corpus_version: str,
+        generation: int | None = None,
     ) -> None:
         """Run both builds in parallel."""
         await asyncio.gather(
-            self._build_graph_async(chunks, provider, corpus_version),
-            self._build_hierarchy_async(chunks, provider, corpus_version),
+            self._build_graph_async(chunks, provider, corpus_version, generation),
+            self._build_hierarchy_async(chunks, provider, corpus_version, generation),
             return_exceptions=True,  # Don't fail both if one fails
         )
+
+    def _is_current(self, generation: int) -> bool:
+        return generation == self._generation
 
     async def _build_graph_async(
         self,
         chunks: list[EvidenceChunk],
         provider: LLMProvider | None,
         corpus_version: str,
+        generation: int | None = None,
     ) -> None:
         """Build GraphRAG artifact in background."""
-        self._progress.graph_rag.status = ArtifactStatus.BUILDING
-        self._progress.graph_rag.started_at = time.time()
-        self._progress.graph_rag.corpus_version = corpus_version
-        self._progress.graph_rag.progress = 0.0
-        self._progress.graph_rag.error = None
+        if generation is None:
+            generation = self._generation
+        with self._lock:
+            if not self._is_current(generation):
+                return
+            self._progress.graph_rag.status = ArtifactStatus.BUILDING
+            self._progress.graph_rag.started_at = time.time()
+            self._progress.graph_rag.corpus_version = corpus_version
+            self._progress.graph_rag.progress = 0.0
+            self._progress.graph_rag.error = None
         self._notify_progress()
 
         # Progress callback to bridge GraphRAG callbacks to our percentage
@@ -271,8 +301,18 @@ class ArtifactBuilder:
 
             ratio = cur / total
             pct = base_progress + (ratio * scale * 100.0)
-            self._progress.graph_rag.progress = min(99.9, pct)
+            with self._lock:
+                # A superseded build no longer reports progress.
+                if not self._is_current(generation):
+                    return
+                self._progress.graph_rag.progress = min(99.9, pct)
             self._notify_progress()
+
+        # Checked before every model call. The progress callback cannot stop
+        # the build: it runs after a call, and the chunks still queued behind
+        # the semaphore would make their calls anyway.
+        def should_continue() -> bool:
+            return self._is_current(generation)
 
         try:
             if provider is None:
@@ -289,30 +329,43 @@ class ArtifactBuilder:
                     chunks = self._source_screener.screen_chunks(list(chunks))
 
             # Build from chunks (async method)
-            await graph.build_from_chunks(chunks, provider, on_progress=on_graph_progress)
+            await graph.build_from_chunks(
+                chunks, provider, on_progress=on_graph_progress, should_continue=should_continue,
+            )
+            if not should_continue():
+                raise _Superseded
 
             # Detect communities and summarize
             graph.detect_communities()
             # Summarize communities (async method)
-            await graph.summarize_communities(provider, on_progress=on_graph_progress)
+            await graph.summarize_communities(
+                provider, on_progress=on_graph_progress, should_continue=should_continue,
+            )
 
-            # Persist to disk
             graph_path = self._persist_path / f"graph_{corpus_version}.json"
-            graph_data = graph.to_dict()
-            graph_path.write_text(json.dumps(graph_data, indent=2))
+            graph_data = json.dumps(graph.to_dict(), indent=2)
+            # Check, persist and publish in one step, so a reset either sees
+            # the file and removes it or the build sees the reset and stops.
+            with self._lock:
+                if not self._is_current(generation):
+                    raise _Superseded
+                graph_path.write_text(graph_data)
+                self._graph = graph
+                self._progress.graph_rag.status = ArtifactStatus.READY
+                self._progress.graph_rag.completed_at = time.time()
+                self._progress.graph_rag.progress = 100.0
+                self._progress.graph_rag.item_count = len(graph.entities)
 
-            # Store in memory
-            self._graph = graph
-
-            self._progress.graph_rag.status = ArtifactStatus.READY
-            self._progress.graph_rag.completed_at = time.time()
-            self._progress.graph_rag.progress = 100.0
-            self._progress.graph_rag.item_count = len(graph.entities)
-
+        except _Superseded:
+            return
         except Exception as e:
-            self._progress.graph_rag.status = ArtifactStatus.FAILED
-            self._progress.graph_rag.error = str(e)
-            self._progress.graph_rag.completed_at = time.time()
+            with self._lock:
+                # A superseded build leaves the status the reset set.
+                if not self._is_current(generation):
+                    return
+                self._progress.graph_rag.status = ArtifactStatus.FAILED
+                self._progress.graph_rag.error = str(e)
+                self._progress.graph_rag.completed_at = time.time()
 
         self._notify_progress()
 
@@ -321,13 +374,19 @@ class ArtifactBuilder:
         chunks: list[EvidenceChunk],
         provider: LLMProvider | None,
         corpus_version: str,
+        generation: int | None = None,
     ) -> None:
         """Build RAPTOR hierarchy in background."""
-        self._progress.raptor.status = ArtifactStatus.BUILDING
-        self._progress.raptor.started_at = time.time()
-        self._progress.raptor.corpus_version = corpus_version
-        self._progress.raptor.error = None
-        self._progress.raptor.progress = 0.0
+        if generation is None:
+            generation = self._generation
+        with self._lock:
+            if not self._is_current(generation):
+                return
+            self._progress.raptor.status = ArtifactStatus.BUILDING
+            self._progress.raptor.started_at = time.time()
+            self._progress.raptor.corpus_version = corpus_version
+            self._progress.raptor.error = None
+            self._progress.raptor.progress = 0.0
         self._notify_progress()
 
         try:
@@ -349,6 +408,8 @@ class ArtifactBuilder:
             for completed, (doc_id, doc_chunk_list) in enumerate(
                 doc_chunks.items(), start=1
             ):
+                if not self._is_current(generation):
+                    raise _Superseded
                 # Combine chunk texts for hierarchy building
                 text = "\n\n".join(
                     getattr(c, 'snippet', str(c)) for c in doc_chunk_list
@@ -358,32 +419,40 @@ class ArtifactBuilder:
                 )
                 trees[doc_id] = tree
                 if total_docs:
-                    self._progress.raptor.progress = min(99.9, (completed / total_docs) * 100.0)
+                    with self._lock:
+                        if not self._is_current(generation):
+                            raise _Superseded
+                        self._progress.raptor.progress = min(99.9, (completed / total_docs) * 100.0)
                     self._notify_progress()
 
-            # Persist to disk
             hierarchy_path = self._persist_path / f"hierarchy_{corpus_version}.json"
             # Serialize trees (simplified - actual impl may vary)
             tree_data = {
                 doc_id: {"doc_id": doc_id, "node_count": len(getattr(tree, 'nodes', {}))}
                 for doc_id, tree in trees.items()
             }
-            hierarchy_path.write_text(json.dumps(tree_data, indent=2))
+            # Check, persist and publish in one step, as for the graph.
+            with self._lock:
+                if not self._is_current(generation):
+                    raise _Superseded
+                hierarchy_path.write_text(json.dumps(tree_data, indent=2))
+                self._trees = trees
+                self._progress.raptor.status = ArtifactStatus.READY
+                self._progress.raptor.completed_at = time.time()
+                self._progress.raptor.progress = 100.0
+                self._progress.raptor.item_count = sum(
+                    len(getattr(t, 'nodes', {})) for t in trees.values()
+                )
 
-            # Store in memory
-            self._trees = trees
-
-            self._progress.raptor.status = ArtifactStatus.READY
-            self._progress.raptor.completed_at = time.time()
-            self._progress.raptor.progress = 100.0
-            self._progress.raptor.item_count = sum(
-                len(getattr(t, 'nodes', {})) for t in trees.values()
-            )
-
+        except _Superseded:
+            return
         except Exception as e:
-            self._progress.raptor.status = ArtifactStatus.FAILED
-            self._progress.raptor.error = str(e)
-            self._progress.raptor.completed_at = time.time()
+            with self._lock:
+                if not self._is_current(generation):
+                    return
+                self._progress.raptor.status = ArtifactStatus.FAILED
+                self._progress.raptor.error = str(e)
+                self._progress.raptor.completed_at = time.time()
 
         self._notify_progress()
 
@@ -426,12 +495,30 @@ class ArtifactBuilder:
         return loaded_any
 
     def reset(self) -> None:
-        """Reset all artifact state."""
-        self._progress = BuildProgress()
-        self._graph = None
-        self._trees = {}
-        if self._build_task and not self._build_task.done():
-            self._build_task.cancel()
+        """Forget every built artifact, in memory and on disk.
+
+        Called when documents are deleted, from a worker thread. A build that
+        is running is not cancelled from here (its task belongs to the event
+        loop); the generation moves, so it publishes nothing and stops before
+        its next model call.
+        """
+        failed: OSError | None = None
+        with self._lock:
+            self._generation += 1
+            self._progress = BuildProgress()
+            self._graph = None
+            self._trees = {}
+            # Files from every corpus version: each was written from text that
+            # may since have been deleted.
+            for pattern in ("graph_*.json", "hierarchy_*.json"):
+                for path in self._persist_path.glob(pattern):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        failed = failed or exc
+        self._notify_progress()
+        if failed is not None:
+            raise failed
 
 
 # Global builder instance

@@ -349,6 +349,10 @@ def delete_api(tmp_path, monkeypatch):
     container = SimpleNamespace(
         document_store=store, memory=memory, retrieval_engine=SimpleNamespace(build=lambda: None),
         ingest=SimpleNamespace(remove_document_artifacts=lambda doc_id=None: None),
+        orchestrator=SimpleNamespace(
+            forget_derived_artifacts=lambda: None, derived_generation=0,
+            take_derived_artifacts_after_rebuild=lambda generation=None: None,
+        ),
     )
     monkeypatch.setattr(documents_router, "_invalidate_query_caches_after_document_mutation", lambda: None)
     monkeypatch.setattr(

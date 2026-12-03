@@ -201,6 +201,14 @@ def _purge_documents(container: Any, planned: RetentionPlan, result: dict[str, A
                 before_commit=lambda details=details: _audit_delete(details, user_id, ip_address),
             ):
                 deleted.append(doc.id)
+                # At once, before the next row and the cleanup below: a graph
+                # or tree build that began before this delete starts no
+                # further model call and publishes nothing. A failure is
+                # raised by the forget step below.
+                try:
+                    container.orchestrator.forget_derived_artifacts()
+                except Exception:
+                    logger.exception("Could not forget derived artifacts right after a retention delete")
     finally:
         result["documents_deleted"] = len(deleted)
         if deleted:
@@ -209,11 +217,21 @@ def _purge_documents(container: Any, planned: RetentionPlan, result: dict[str, A
             # every step is attempted. The ACLs go last: until the rebuild the
             # index still holds the text, and a missing ACL reads as public
             # under the default.
+            def rebuild() -> None:
+                # One step: after a failed rebuild there is nothing to take,
+                # and the forgotten graph and trees stay forgotten.
+                generation = container.orchestrator.derived_generation
+                container.retrieval_engine.build()
+                container.orchestrator.take_derived_artifacts_after_rebuild(generation)
+
             _attempt_all([
                 lambda: get_cache_manager().queries.invalidate_all(),
                 lambda: get_disk_query_cache().clear(),
                 lambda: container.memory.clear_all(),
-                lambda: container.retrieval_engine.build(),
+                # Before the rebuild, so a failed rebuild leaves no graph or
+                # tree text from the deleted documents.
+                lambda: container.orchestrator.forget_derived_artifacts(),
+                rebuild,
                 *[lambda doc_id=doc_id: container.ingest.remove_document_artifacts(doc_id) for doc_id in deleted],
                 *[lambda doc_id=doc_id: get_acl_store().delete(doc_id) for doc_id in deleted],
             ])

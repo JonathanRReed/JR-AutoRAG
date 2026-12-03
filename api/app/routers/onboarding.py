@@ -10,7 +10,7 @@ from ..core.document_acl import get_acl_enforcer, get_acl_store, resolve_acl_def
 from ..core.documents import content_sha256
 from ..core.onboarding import create_onboarding_flow, get_example_queries, get_sample_documents
 from . import audit_trail
-from .documents import _forget_conversations
+from .documents import _clean_up_after_delete, _forget_derived_at_once
 from ..services import ServiceContainer, get_container
 
 router = APIRouter(prefix="/onboarding", tags=["onboarding"])
@@ -171,26 +171,37 @@ def clear_demo_corpus(
     for doc in demo_docs:
         _ensure_document_write_access(doc.id, request)
 
-    deleted = 0
-    for doc in demo_docs:
-        container.document_store.delete(doc.id)
-        get_acl_store().delete(doc.id)
-        deleted += 1
-    if deleted:
-        try:
-            container.retrieval_engine.build()
-            _forget_conversations(container)
-        finally:
-            # After the rebuild and always attempted, as in the other delete
-            # routes. Every document's artifact is tried even if one fails.
-            failed: Exception | None = None
-            for doc in demo_docs:
-                try:
-                    container.ingest.remove_document_artifacts(doc.id)
-                except Exception as exc:
-                    failed = failed or exc
-            if failed is not None:
-                raise failed
+    removed: list = []
+    try:
+        for doc in demo_docs:
+            container.document_store.delete(doc.id)
+            # Noted once the row is gone: if a later document fails, what was
+            # deleted is still cleaned up.
+            removed.append(doc)
+            _forget_derived_at_once(container)
+    finally:
+        deleted = len(removed)
+        if deleted:
+            # As in the other delete routes: every step is attempted, an ACL
+            # that cannot be removed does not stop the next one, and the
+            # first failure is raised at the end.
+            def remove_acls() -> None:
+                first: Exception | None = None
+                for doc in removed:
+                    try:
+                        get_acl_store().delete(doc.id)
+                    except Exception as exc:
+                        first = first or exc
+                if first is not None:
+                    raise first
+
+            _clean_up_after_delete(
+                container,
+                remove_acls=remove_acls,
+                remove_artifacts=[
+                    lambda doc_id=doc.id: container.ingest.remove_document_artifacts(doc_id) for doc in removed
+                ],
+            )
     audit_trail.record(request, AuditAction.DELETE, {
         "source": "demo_clear",
         "documents": [{"id": doc.id, "title": doc.title} for doc in demo_docs],

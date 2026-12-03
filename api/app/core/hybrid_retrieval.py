@@ -1056,6 +1056,15 @@ class HybridRetrievalEngine:
                         current: Current item being processed (0-indexed)
                         total: Total items to process
         """
+        # Read before the documents are. A delete or a screening change after
+        # this point moves it, and the graph build below then sends no more
+        # of this snapshot's text to a model and keeps no graph.
+        graph_screener = self._graph_source_screener()
+        snapshot_revision = graph_screener.screening_revision()
+
+        def snapshot_is_current() -> bool:
+            return not graph_screener.revision_moved(snapshot_revision)
+
         docs = [Document(doc.id, doc.title, doc.text, dict(doc.metadata)) for doc in self._docs.list()]
         with self._index_lock:
             self._reset_index_data()
@@ -1185,7 +1194,9 @@ class HybridRetrievalEngine:
                 provider = factory.get_default_provider()  # Simplified for build phase
 
                 if provider:
-                    self._graph_rag = GraphRAG()
+                    # Built aside and published only if the snapshot is still
+                    # current when the build ends.
+                    graph = GraphRAG()
                     max_graph_chunks = 100  # Safety limit for build phase
                     evidence = [
                         EvidenceChunk(
@@ -1197,13 +1208,22 @@ class HybridRetrievalEngine:
                     from .source_screening import outside_request_report
 
                     with outside_request_report():
-                        evidence = self._graph_source_screener().screen_chunks(evidence)[:max_graph_chunks]
+                        evidence = graph_screener.screen_chunks(evidence)[:max_graph_chunks]
 
                     async def build_g():
-                        await self._graph_rag.build_from_chunks(evidence, provider)
-                        self._graph_rag.detect_communities()
-                        await self._graph_rag.summarize_communities(provider)
-                        self._graph_ready = True
+                        # Checked before every model call: a document deleted
+                        # while this build runs is in its snapshot.
+                        await graph.build_from_chunks(evidence, provider, should_continue=snapshot_is_current)
+                        if not snapshot_is_current():
+                            return
+                        graph.detect_communities()
+                        await graph.summarize_communities(provider, should_continue=snapshot_is_current)
+                        if snapshot_is_current():
+                            self._graph_rag = graph
+                            self._graph_ready = True
+                        else:
+                            print("HybridRetrievalEngine: documents or screening changed during the graph build; "
+                                  "the graph was not kept")
 
                     try:
                         try:
