@@ -175,18 +175,29 @@ def clear_demo_corpus(
     try:
         for doc in demo_docs:
             container.document_store.delete(doc.id)
-            # Noted once the row is gone: if its ACL cannot be removed, or a
-            # later document fails, what was deleted is still cleaned up.
+            # Noted once the row is gone: if a later document fails, what was
+            # deleted is still cleaned up.
             removed.append(doc)
             _forget_derived_at_once(container)
-            get_acl_store().delete(doc.id)
     finally:
         deleted = len(removed)
         if deleted:
-            # As in the other delete routes. The ACLs were removed in the loop.
+            # As in the other delete routes: every step is attempted, an ACL
+            # that cannot be removed does not stop the next one, and the
+            # first failure is raised at the end.
+            def remove_acls() -> None:
+                first: Exception | None = None
+                for doc in removed:
+                    try:
+                        get_acl_store().delete(doc.id)
+                    except Exception as exc:
+                        first = first or exc
+                if first is not None:
+                    raise first
+
             _clean_up_after_delete(
                 container,
-                remove_acls=None,
+                remove_acls=remove_acls,
                 remove_artifacts=[
                     lambda doc_id=doc.id: container.ingest.remove_document_artifacts(doc_id) for doc in removed
                 ],

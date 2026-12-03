@@ -599,8 +599,15 @@ class Orchestrator:
         """Take the trees, chunk records, digests and graph the retriever holds now.
 
         With ``replace_graph`` the graph is whatever the retriever holds, or
-        None; without it an existing graph is kept when the retriever has none.
+        None; without it an existing graph is kept when the retriever has none,
+        provided every document behind it still has the text it was built from.
         """
+        retriever_graph = getattr(self._retrieval, "_graph_rag", None)
+        kept_graph = None if (retriever_graph or replace_graph) else getattr(self, "_graph_rag", None)
+        # Checked now, against the digests the kept graph was built under. Once
+        # they are replaced below, a document whose text changed since would
+        # look current.
+        kept_graph_is_current = kept_graph is None or self._graph_documents_are_current(kept_graph)
         if hasattr(self._retrieval, "get_document_trees"):
             try:
                 self._document_trees = self._retrieval.get_document_trees()
@@ -616,10 +623,13 @@ class Orchestrator:
         self._artifact_source_digests = dict(getattr(self._retrieval, "_indexed_source_hashes", None) or {})
 
         # Synchronize GraphRAG if available in retriever
-        retriever_graph = getattr(self._retrieval, "_graph_rag", None)
         if retriever_graph or replace_graph:
             self._graph_rag = retriever_graph or None
             self._graph_ready = bool(retriever_graph) and bool(getattr(self._retrieval, "_graph_ready", False))
+            self._graph_scope_document_ids = None
+        elif not kept_graph_is_current:
+            self._graph_rag = None
+            self._graph_ready = False
             self._graph_scope_document_ids = None
 
     def forget_derived_artifacts(self) -> None:

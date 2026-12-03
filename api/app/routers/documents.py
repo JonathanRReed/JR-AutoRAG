@@ -107,7 +107,9 @@ def _clean_up_after_delete(
     steps: list[Callable[[], None]] = [
         *([remove_acls] if remove_acls is not None else []),
         lambda: _rebuild_index_after_delete(container),
-        _invalidate_query_caches_after_document_mutation,
+        # Two steps: a failure clearing one cache must not skip the other.
+        lambda: get_cache_manager().queries.invalidate_all(),
+        lambda: get_disk_query_cache().clear(),
         lambda: _forget_conversations(container),
         # Last: by now the index, the caches and the stored turns no longer
         # hold the text, even if removing a file fails.

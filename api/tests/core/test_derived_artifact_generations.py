@@ -277,6 +277,33 @@ def test_the_graph_endpoint_serves_a_graph_whose_documents_are_current(tmp_path,
     assert "stale" not in data
 
 
+@pytest.mark.parametrize("text_replaced", [False, True])
+def test_a_graph_kept_across_a_config_change_is_dropped_if_its_document_changed(
+    tmp_path, monkeypatch, text_replaced,
+):
+    """A config change refreshes the recorded digests. A graph kept across it is checked first."""
+    orchestrator = build_orchestrator(tmp_path, monkeypatch, graph=True)
+    orchestrator._graph_rag = _graph({"lending-0": "lending"}, ["lending-0"])
+    orchestrator._graph_ready = True
+    engine = orchestrator._retrieval
+    if text_replaced:
+        engine._docs.upsert(Document(id="lending", title="Lending rules", text="Renewals are closed.", metadata={}))
+        engine.build()
+        assert orchestrator.get_graph_data().get("stale") is True
+        orchestrator._graph_rag = _graph({"lending-0": "lending"}, ["lending-0"])
+        orchestrator._graph_ready = True
+
+    # A change that does not rebuild the index.
+    orchestrator.rebuild(orchestrator._config)
+
+    data = orchestrator.get_graph_data()
+    if text_replaced:
+        assert orchestrator._graph_rag is None
+        assert MARKER not in str(data)
+    else:
+        assert MARKER in str(data) and "stale" not in data
+
+
 def test_a_builder_graph_is_served_after_the_check_and_not_adopted_by_a_read(tmp_path, monkeypatch):
     orchestrator = build_orchestrator(tmp_path, monkeypatch)
     builder = orchestrator._artifact_builder
