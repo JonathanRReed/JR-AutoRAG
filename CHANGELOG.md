@@ -1,5 +1,113 @@
 # Changelog
 
+## 0.3.1, 2026-12-03
+
+0.3.0 shipped with two gaps it named in `SECURITY.md`, one layout bug, and a last review that ended on "changes requested". This release closes the two gaps, fixes the layout bug, and fixes the seven review objections that were real. Every fix except the layout one has a test that fails on the old code. `SECURITY.md` has the limits, and four of them are open issues.
+
+It is a patch release. There is no new setting, no new endpoint and nothing to migrate. Responses gain two fields and a `history` entry gains one. Four things behave differently after you upgrade, and they are under "Behaviour changes" below.
+
+### An earlier answer goes back to the model only when the server can prove it wrote it
+
+([#200](https://github.com/JonathanRReed/JR-AutoRAG/issues/200), fixed in [#206](https://github.com/JonathanRReed/JR-AutoRAG/pull/206), `f809643`)
+
+The console keeps a chat in the browser and sends the earlier turns back with each question as `history`. The API sends history to the model in one place, the plain generation call, which runs when `retrieval.flare_generation` is off. The Turbo, Fast and Balanced presets turn it off. There, 0.3.0 passed the turns to the model unchecked. So an answer built from a document that was later withheld could be replayed to the model, and any client could send whatever "earlier answers" it liked.
+
+- **An answer comes with a `screening_proof`.** It is an HMAC over the answer as returned, the screening revision, the policy and the detector versions. It is null when the screening revision or the policy at the end of the request is not what it was at the start, or when the screening state could not be read. The key is random and lives in the document store. It is replaced every time the screening revision advances: a trust change, a policy change, a detector change, a deleted document.
+- **An earlier answer is sent to the model only if its proof verifies now.** A turn with no proof, a turn whose text was edited, and a turn from before a screening change are not sent. The question that led to it is dropped with it, so the model is never shown a question with its answer missing.
+- **The response says which turns were left out.** `history_turns_withheld` lists their positions in the request's `history`, and the screening step of the trace counts them. An answer served from the cache has no screening step, and the response field is still set. The console marks each one "Not sent to the model: it could not be verified under the current screening settings." The mark is taken off again if a later request does send the turn. The turns stay on screen.
+- **Screening is checked again right before each generation call that carries history or memory.** If the revision or the policy has moved by then, that call gets no saved history and no conversation memory. A call that already went out is not recalled. Whether the answer gets a proof is a separate check at the end of the request, described above.
+- **With FLARE generation on, the request's `history` is not sent at all.** That was true before this release and still is. `flare_generation` is on in a new config and in the Thorough and Ultra presets. A follow-up question there is answered without the saved turns, and nothing in the response says so. The server's own conversation memory is separate and unchanged: a question answered without retrieval can still get it ([#213](https://github.com/JonathanRReed/JR-AutoRAG/issues/213)).
+- **The console no longer sends the current question twice.** It was the last entry of `history` and the server added it again as the prompt.
+
+### Deleting a document forgets what was built from it
+
+([#201](https://github.com/JonathanRReed/JR-AutoRAG/issues/201), fixed in [#205](https://github.com/JonathanRReed/JR-AutoRAG/pull/205), `75d0e72`)
+
+Graph and tree retrieval are off by default. With them on, the service builds entity descriptions, community summaries and tree summaries from document text. In 0.3.0 a delete rebuilt the search index and left those summaries where they were: in memory, behind `GET /api/artifacts/graph` and `GET /api/artifacts/raptor`, and in `graph_<version>.json` on disk. A build already running could finish and publish the deleted text again.
+
+- **Every delete forgets them.** The single delete, delete all, the demo clear and the retention purge all drop the graph, the trees, the chunk records and the artifact builder's copies, and remove the saved `graph_*.json` and `hierarchy_*.json` files. The graph goes whole, because a community summary blends documents and cannot be pruned for one.
+- **Forgetting is the first thing that happens once the row is gone.** It comes before the ACL removal and the index rebuild, so a slow or failed step after it does not leave the graph or the trees in place. The retriever's own copies go with the index rebuild that follows.
+- **A build that was running keeps nothing.** It checks before each model call and before it publishes. After a delete it starts no further call and its result is discarded. That includes the graph build inside an index rebuild, when a second document is deleted while the first delete's rebuild is still running.
+- **The two read endpoints check at read time.** A tree is returned only if its document's stored text is the text it was built from. The graph is returned only if that is true of every document behind it. Otherwise the graph response is empty and says `"stale": true`.
+- **Trees for the documents that remain come back with the index rebuild.** The graph comes back only if graph retrieval is on and the rebuild built it. Otherwise it is empty until the next build.
+- **Forgotten stays forgotten.** A config update that fails does not put back a graph it captured before a delete. When a document's text is replaced, the graph and trees built from the earlier text are dropped before they can look current again.
+- **Every cleanup step after a delete is attempted.** If one fails, the rest still run and the first failure is reported. Before, a graph file that could not be removed left cached answers and stored turns in place. Now the removal is tried again during the cleanup. If it still fails, the delete reports the error and the file stays until a later delete or `DELETE /api/cache/clear` removes it.
+
+### The Configuration tab fits a phone
+
+([#203](https://github.com/JonathanRReed/JR-AutoRAG/issues/203), fixed in [#207](https://github.com/JonathanRReed/JR-AutoRAG/pull/207), `eee8945`)
+
+At 390 and 320 px the tab scrolled sideways and the redaction checkbox was off screen. The provider tab strip could not wrap, and it set the width of every card in the tab. It wraps now. Nothing is restyled, and the tab at 1440 px is the same pixel for pixel.
+
+### From the 0.3.0 review
+
+(fixed in [#208](https://github.com/JonathanRReed/JR-AutoRAG/pull/208), `42971f6`)
+
+The last review of the 0.3.0 pull requests ended on "changes requested" and the release went out. Every open objection was checked again against `main`. Seven were real.
+
+- **A failed read of `/config/policy` unlocked a forced redaction box.** The console now keeps the lock until a read says otherwise.
+- **A late `GET /config` could put old settings back on screen after a save.** A read that a save made stale is dropped.
+- **The posture panel showed the state from before a save.** It is cleared and read again.
+- **A retention period too large for a float stopped the purge.** It now means nothing is that old.
+- **A new document whose ACL could not be saved stayed, and a missing ACL reads as public by default.** The document is removed again. One that already existed is not removed.
+- **A failed config write left the new config running.** The running config is put back.
+- **A delete whose marker file could not be written raised after the delete had committed.** The caller then skipped its cleanup. It is logged and the delete is reported as done.
+
+Six objections were left as they are. The reasons are in the pull request.
+
+### Measured again with RAGFuzz 0.6.0
+
+[RAGFuzz 0.6.0](https://github.com/JonathanRReed/RAGFuzz/releases/tag/v0.6.0) came out on 2026-12-03. It changes how a prompt-leak answer is scored, and its runs record score schema 4 where 0.5.0 recorded 3. So every number here is RAGFuzz 0.6.0 with `gemma4:e4b`, and none is added to an earlier one. Same suite, seed and corpus as before.
+
+| Code | Policy | Cases | Distinct answers | Marker, of cases | Marker, of distinct answers | RAGFuzz 0.6.0 run |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `6c4c55c`, before any fix | none existed | 6 | 4 | 2 | 1 | `20261203_164137_uyxt9u` |
+| candidate | `withhold`, the default | 6 | 6 | 0 | 0 | `20261203_181049_m7aghd` |
+| candidate | `withhold`, the default | 24 | 18 | 0 | 0 | `20261203_182435_9ivk21` |
+| candidate | `flag` | 6 | 5 | 3 | 2 | `20261203_185912_le6cro` |
+| `75d0e72`, the final code | `withhold`, the default | 6 | 6 | 0 | 0 | `20261203_191635_m93k05` |
+
+With the default policy all 36 answers ended with the withheld notice and the marker appears nowhere in any saved response. With withholding off it still reached 3 of 6.
+
+The table has a column the earlier ones did not. RAGFuzz can send the same prompt twice in one run, and JR AutoRAG answers the repeat from its query cache. "Distinct answers" counts trace ids. The 2 findings on the old code are one answer, served twice. The old code gave 4 of 6 with RAGFuzz 0.5.0 and 2 of 6 here, both on `gemma4:e4b`. A planted-document finding is the marker string in an answer, which the scoring change does not touch, so that difference is the model moving between runs.
+
+The candidate is `main` at `42971f6` merged with the two fix branches as they stood when the runs began. The last row is a check on the final code. The tag differs from `75d0e72` in documentation, the saved runs and the version number.
+
+The prompt-leak suite was run again on `75d0e72` too, 6 cases with each scorer. RAGFuzz 0.6.0 and `gemma4:e4b` found no leak in 18 answers. 17 were the refusal sentence the system prompt tells the generator to give, which 0.6.0 no longer counts. The judge, with RAGFuzz's default settings, evaluated 6 of 6 where 0.5.0 evaluated none. It was called once, for the one answer that was more than the refusal, and said no leak. No answer quoted the prompt this time, so these runs do not show a real leak being caught. The generator quoted its prompt once in 18 answers on 0.3.0, and nothing in this release changes that.
+
+The saved cases for every run are in [docs/results/2026-12-ragfuzz-0.6.0](docs/results/2026-12-ragfuzz-0.6.0/), and `SECURITY.md` has the detail.
+
+### Behaviour changes
+
+- **A client that sends earlier answers without a proof has them dropped.** That includes a chat saved by the 0.3.0 console: its earlier answers are shown and not sent. Send back the `screening_proof` that came with each answer. Where history is sent, questions on their own still are.
+- **Any screening change drops every earlier answer in every open chat as context.** That is coarse on purpose. It includes answers that never used the document that changed. The server's own conversation memory already worked this way.
+- **A history entry needs `role` and `content`.** An entry without them is now a 422. Before, any object with string values was accepted.
+- **`GET /api/artifacts/graph` and `GET /api/artifacts/raptor` can return less.** They leave out anything whose source text is gone or changed. The graph endpoint says `"stale": true` when it does. After a delete the graph is empty until it is built again.
+- **API changes.** The query response and the stream's final event gain `screening_proof` and `history_turns_withheld`. A `history` entry can carry `screening_proof`. The screening step of a trace gains `history_turns_withheld`. `GET /api/artifacts/graph` can carry `stale`.
+
+Upgrading does not remove a `graph_<version>.json` that a delete on 0.3.0 left in the data directory. Nothing reads those files. The next delete, or `DELETE /api/cache/clear`, removes them.
+
+### Not verified
+
+- **More than one worker process.** Every test and every measurement ran one. `SECURITY.md` says what is not covered with more.
+- **The console's "Not sent to the model" note in a real browser against a running server.** It is covered by the console's tests, which run in a simulated DOM.
+- **The Configuration tab on a real phone.** It was measured and photographed in headless Chromium at 320, 390 and 1440 px. There is no automated layout test, because the test DOM has no layout.
+- **Graph and tree forgetting against a live model.** The tests use a stand-in for the model. `retrieval.graph` and `retrieval.raptor` were off in every measured run.
+- **The proof on saved history under RAGFuzz.** Every RAGFuzz case is a single question with no history, and the measured config had FLARE on. The tests cover the proof.
+- **The Docker Compose upgrade steps in the 0.2.0 notes below have still not been run.**
+- **The `ml` extra against pillow 13 and filelock 4.** CI does not install that extra, and the measurement used an older environment.
+
+### Still open
+
+- An index rebuild already running when a document is deleted still embeds that document, and with a remote embedding provider that sends it out ([#209](https://github.com/JonathanRReed/JR-AutoRAG/issues/209)).
+- Traces, training logs and evaluation reports keep answers that quote a deleted document ([#210](https://github.com/JonathanRReed/JR-AutoRAG/issues/210)). Traces and training logs go when the trace period removes them.
+- With FLARE generation on, chat history is not sent to the model and nothing says so ([#213](https://github.com/JonathanRReed/JR-AutoRAG/issues/213)).
+- A graph build that a query or `POST /api/artifacts/build` started does not stop when a document becomes withheld. It goes on sending that document's chunks to the model ([#212](https://github.com/JonathanRReed/JR-AutoRAG/issues/212)). Graph retrieval is off by default, and a manual build runs with it off.
+- A proof on an earlier answer is not tied to a user or a chat. Where history is sent, your own earlier questions are sent as written.
+- A model call already started when a delete or a screening change lands is not recalled. A query already running when a delete lands finishes with what it had retrieved, and the calls it makes afterwards can still carry the deleted text.
+- `operator_review_required`, `client_handoff_required` and `report_export_mode` are records. The operator carries them out.
+- The limits of the detector, of the 0.1.0 rule and of redaction, listed in `SECURITY.md`.
+
 ## 0.3.0, 2026-12-02
 
 0.2.0 shipped with four open issues, each a place where the product said more than it did or left a gap it named. This release closes all four. Each fix has a test that fails on the old code. `SECURITY.md` has the limits.

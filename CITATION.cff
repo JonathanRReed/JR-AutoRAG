@@ -7,7 +7,7 @@ authors:
     given-names: "Jonathan R."
 repository-code: "https://github.com/JonathanRReed/JR-AutoRAG"
 url: "https://jonathanrreed.com/projects/jr-autorag/"
-version: 0.3.0
+version: 0.3.1
 license: FSL-1.1-MIT
 abstract: >-
   JR AutoRAG is a local-first workbench for document ingestion, hybrid

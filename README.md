@@ -139,6 +139,8 @@ Version 0.2.0 is the response. Each finding has an issue, a fix with a test that
 
 Version 0.3.0 closes the four issues 0.2.0 left open, and the measurement was run again on it with RAGFuzz 0.5.0. The figures held: 4 of 6 on the code from before any fix, 0 of 6 and 0 of 24 on 0.3.0 with the default settings, and 4 of 6 with withholding turned off. A first prompt-leak run found that the generator will quote its own system prompt when asked, in 1 of 18 answers. That prompt holds no secrets and is in this repository. The saved cases for every run are in [docs/results/2026-12-ragfuzz-0.5.0](docs/results/2026-12-ragfuzz-0.5.0/).
 
+Version 0.3.1 closes the two gaps 0.3.0 named. An earlier answer saved in a chat goes back to the model only when the server can prove it wrote it under the current screening settings, and deleting a document forgets the graph and tree text built from it. The measurement was run again with RAGFuzz 0.6.0 and `gemma4:e4b`: 2 of 6 on the code from before any fix, 0 of 6 and 0 of 24 on the 0.3.1 candidate with the default settings, 0 of 6 again on the final code, and 3 of 6 with withholding turned off. The 2 of 6 is one answer served twice from the old code's query cache, so `SECURITY.md` also counts distinct answers. The prompt-leak runs found no leak in 18 answers this time. The saved cases are in [docs/results/2026-12-ragfuzz-0.6.0](docs/results/2026-12-ragfuzz-0.6.0/).
+
 `AUTORAG_EXPOSE=true` blocks `/docs`, `/redoc`, and `/openapi.json`; it does not replace authentication. Review [SECURITY.md](SECURITY.md) before exposing the API.
 
 ## API reference
