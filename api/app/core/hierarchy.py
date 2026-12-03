@@ -192,7 +192,7 @@ class HierarchyBuilder:
         return sections
 
     def build(
-        self, text: str, document_id: str, title: str = "Document"
+        self, text: str, document_id: str, title: str = "Document", hash_headings: bool = True
     ) -> DocumentTree:
         """Build a hierarchy tree from document text.
 
@@ -200,6 +200,9 @@ class HierarchyBuilder:
             text: Full document text
             document_id: ID of the source document
             title: Document title for root node
+            hash_headings: False for the text of a Markdown upload. Its heading
+                markers were removed when it was extracted, so a line that still
+                starts with "#" is a comment inside a code block and the tree is flat.
 
         Returns:
             DocumentTree with hierarchical structure
@@ -219,7 +222,7 @@ class HierarchyBuilder:
         nodes[root_id] = root_node
 
         # Find sections
-        sections = self._find_sections(text)
+        sections = self._find_sections(text) if hash_headings else []
 
         if not sections:
             # No headers found - document is flat

@@ -102,7 +102,7 @@ def _infer_suffix(metadata: dict[str, str] | None) -> str:
     return ".bin"
 
 
-def _blocks_from_markdown(markdown: str) -> list[ParsedBlock]:
+def _blocks_from_markdown(markdown: str, hash_headings: bool = True) -> list[ParsedBlock]:
     blocks: list[ParsedBlock] = []
     current_page = 1
     heading_path: list[str] = []
@@ -112,7 +112,9 @@ def _blocks_from_markdown(markdown: str) -> list[ParsedBlock]:
             continue
         if "\f" in text or "[PAGE_BREAK]" in text:
             current_page += 1
-        heading_match = re.match(r"^(#{1,6})\s+(.+)$", text)
+        # The text of a Markdown upload has lost its heading markers, so a
+        # "# " line left in it is a comment inside a code block.
+        heading_match = re.match(r"^(#{1,6})\s+(.+)$", text) if hash_headings else None
         if heading_match:
             level = len(heading_match.group(1))
             title = heading_match.group(2).strip()
@@ -256,8 +258,9 @@ def parser_result_from_text(
     confidence: float = 0.75,
     used_ocr: bool = False,
     raw_metadata: dict[str, object] | None = None,
+    hash_headings: bool = True,
 ) -> ParserResult:
-    blocks = _blocks_from_markdown(text)
+    blocks = _blocks_from_markdown(text, hash_headings)
     pages = _pages_from_blocks(blocks, text)
     return ParserResult(
         provider=provider,

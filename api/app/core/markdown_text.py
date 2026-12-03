@@ -8,81 +8,258 @@ and a "# comment" inside a code block all come through as written.
 
 The function only deletes characters. Each one it deletes is a "#", "*",
 backtick or ">", or the "- " of a bullet, which are the characters the old
-version deleted everywhere. Whitespace is never removed, so "# Title" becomes
-" Title" as it did before. A "~~~" fence line is kept as written for the same
-reason, though the code inside it is still left alone.
+version deleted everywhere. No other whitespace is removed, so "# Title"
+becomes " Title" as it did before. A "~~~" fence line is kept as written for
+the same reason, though the code inside it is still left alone.
 
-It works one line at a time and does not try to be a full CommonMark parser.
-When it is not sure a character is markup, it keeps it.
+It reads the file one line at a time and is not a full CommonMark parser.
+When it is not sure a character is markup, it keeps it. Markup left in the
+text is harmless. Text taken out of a code block is the bug this replaced.
 """
 
 from __future__ import annotations
 
 import re
-import string
-import unicodedata
 from bisect import bisect_right
+from collections.abc import Mapping
+from dataclasses import dataclass
 
-_ASCII_PUNCTUATION = frozenset(string.punctuation)
+MARKDOWN_EXTRACTION_METHOD = "markdown_decode"
+
 _FENCE_OPEN = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
 _HEADING = re.compile(r"^#{1,6}(?=[ \t]|$)")
 _STAR_BREAK = re.compile(r"(?:\*[ \t]*){3,}")
 _DASH_BREAK = re.compile(r"(?:-[ \t]*){3,}")
-_ORDERED_ITEM = re.compile(r"^[ \t]*\d{1,9}[.)](?:[ \t]|$)")
-_PLUS_ITEM = re.compile(r"^[ \t]*\+(?:[ \t]|$)")
+_ORDERED_ITEM = re.compile(r"^\d{1,9}[.)](?:[ \t]|$)")
+_PLUS_ITEM = re.compile(r"^\+(?:[ \t]|$)")
+_HTML_BLOCK = re.compile(r"^<(?:!|/?[A-Za-z][A-Za-z0-9-]*(?:[ \t/>]|$))")
+# What the inline pass stops at: a backslash escape, a backtick run, a star
+# run, a "$", an HTML tag or autolink, and a link destination.
+_INLINE_TOKEN = re.compile(
+    r"\\[!-/:-@\[-`{-~]|`+|\*+|\$|<[A-Za-z/!?][^<>\n]*>|\]\([^()\s]*\)"
+)
 # Deeper nesting than this is left as written, so one long line stays linear.
 _MAX_LINE_MARKERS = 16
+# Emphasis opens before a word and closes after one. A star next to anything
+# else, as in "(*)", "*.py" or "SELECT *, COUNT(*)", is text.
+_OPENS_BEFORE = frozenset("_\"'([{<$`~\\")
+_CLOSES_AFTER = frozenset("_\"')]}>$`~.!?:;,%")
+
+_BLANK, _PARAGRAPH, _CODE, _OTHER = range(4)
+
+
+def is_markdown_upload(metadata: Mapping[str, object] | None) -> bool:
+    """True for a document whose text came from ``strip_markdown``."""
+    return bool(metadata) and metadata.get("extraction_method") == MARKDOWN_EXTRACTION_METHOD
+
+
+def without_markup_characters(text: str) -> str:
+    """Remove every "#", "*", backtick, ">" and "- ", wherever they are.
+
+    This is what a Markdown upload was stored as before ``strip_markdown``.
+    It damages the text, so nothing stores it now. Screening reads it beside
+    the stored text of a Markdown upload, so a marker kept in the text cannot
+    hide a phrase that the old text would have shown. For any input,
+    ``without_markup_characters(strip_markdown(x))`` equals
+    ``without_markup_characters(x)``.
+    """
+    for token in ("#", "*", "`", ">", "- ", "* "):
+        text = text.replace(token, "")
+    return text
 
 
 def strip_markdown(text: str) -> str:
     """Return ``text`` with its Markdown markup removed and everything else kept."""
-    out: list[str] = []
-    fence: tuple[str, int, int] | None = None  # (fence char, length, quote depth)
-    in_math_block = False
-    in_indented_code = False
-    in_list = False
-    prev_blank = True
-
+    extractor = _Extractor()
     for line in text.split("\n"):
+        extractor.feed(line)
+    extractor.flush()
+    return "\n".join(extractor.out)
+
+
+@dataclass
+class _Fence:
+    char: str
+    length: int
+    quote_depth: int
+    list_indent: int
+
+
+class _Extractor:
+    def __init__(self) -> None:
+        self.out: list[str] = []
+        # Lines of the paragraph being read: (index in out, kept prefix, text, "\r" or "").
+        self.paragraph: list[tuple[int, str, str, str]] = []
+        self.paragraph_depth = 0
+        self.fence: _Fence | None = None
+        self.in_math = False
+        self.in_html = False
+        # Column where the text of the current list item starts, or None outside a list.
+        self.list_indent: int | None = None
+        self.previous = _BLANK
+
+    def feed(self, line: str) -> None:
         body, cr = (line[:-1], "\r") if line.endswith("\r") else (line, "")
 
-        if fence is not None:
-            prefix, rest = _strip_quote_markers(body, fence[2])
-            if _closes_fence(rest, fence):
-                rest = rest.replace("`", "")
-                fence = None
-            out.append(prefix + rest + cr)
-            continue
+        if self.fence is not None and self._feed_fenced(body, cr):
+            return
 
         if not body.strip():
-            prev_blank = True
-            out.append(line)
-            continue
+            self.flush()
+            self.out.append(line)
+            self.previous = _BLANK
+            self.in_html = False
+            return
 
         indent = _indent_width(body)
-        if in_math_block or body.strip() == "$$":
-            if body.strip() == "$$":
-                in_math_block = not in_math_block
-            out.append(line)
-            prev_blank = False
-            continue
+        if self.list_indent is not None and indent < self.list_indent and self.previous != _PARAGRAPH:
+            # Not indented far enough to belong to the list item.
+            self.list_indent = indent or None
+        base = self.list_indent or 0
 
-        if indent >= 4 and not in_list and (prev_blank or in_indented_code):
-            in_indented_code = True
-            prev_blank = False
-            out.append(line)
-            continue
-        in_indented_code = False
+        # Indented code. It cannot interrupt a paragraph.
+        if indent >= base + 4 and self.previous != _PARAGRAPH:
+            self._literal(body + cr, _CODE)
+            return
 
-        if prev_blank and indent == 0:
-            in_list = False
-        stripped, fence, is_list_item = _strip_line(body, in_list)
-        if is_list_item or _ORDERED_ITEM.match(body) or _PLUS_ITEM.match(body):
-            in_list = True
-        out.append(stripped + cr)
-        prev_blank = False
+        kept, rest, depth, bullet = self._strip_line_markers(body, base)
+        if rest is None:  # a thematic break
+            self._literal(kept + cr, _OTHER)
+            return
+        if depth and not bullet and _indent_width(rest) >= 5 and self.previous != _PARAGRAPH:
+            self._literal(kept + rest + cr, _CODE)
+            return
 
-    return "\n".join(out)
+        if self.in_math or rest.strip() == "$$":
+            if rest.strip() == "$$":
+                self.in_math = not self.in_math
+            self._literal(kept + rest + cr, _OTHER)
+            return
+
+        if self.in_html or (not bullet and _HTML_BLOCK.match(rest.lstrip(" \t"))):
+            self.in_html = True
+            self._literal(kept + rest + cr, _OTHER)
+            return
+
+        match = _FENCE_OPEN.match(rest)
+        if match and not (match.group(2)[0] == "`" and "`" in match.group(3)):
+            marker = match.group(2)
+            fence_column = _indent_width(body[: len(body) - len(rest)] + match.group(1))
+            if self.list_indent is not None and not bullet and fence_column < self.list_indent:
+                self.list_indent = None
+            if _indent_width(match.group(1)) <= 3 or self.list_indent is not None:
+                self.fence = _Fence(marker[0], len(marker), depth, self.list_indent or 0)
+                opened = rest.replace("`", "") if marker[0] == "`" else rest
+                self._literal(kept + opened + cr, _OTHER)
+                return
+
+        lead_len = len(rest) - len(rest.lstrip(" \t"))
+        heading = _HEADING.match(rest[lead_len:]) if _indent_width(rest[:lead_len]) <= 3 else None
+        if heading:
+            content = rest[lead_len + heading.end() :]
+            self._literal(
+                kept + rest[:lead_len] + _strip_inline(_drop_closing_hashes(content)) + cr,
+                _OTHER,
+            )
+            return
+
+        if not bullet:
+            item = _ORDERED_ITEM.match(rest[lead_len:]) or _PLUS_ITEM.match(rest[lead_len:])
+            if item and (_indent_width(rest[:lead_len]) <= 3 or self.list_indent is not None):
+                bullet = True
+                self.list_indent = _indent_width(body[: len(body) - len(rest) + lead_len + item.end()])
+
+        # Emphasis and code spans can run over the lines of one paragraph,
+        # but not from one list item or quote into the next.
+        if bullet or (depth and depth != self.paragraph_depth):
+            self.flush()
+        self.paragraph_depth = depth or self.paragraph_depth
+        self.paragraph.append((len(self.out), kept, rest, cr))
+        self.out.append("")
+        self.previous = _PARAGRAPH
+
+    def flush(self) -> None:
+        """Run the inline pass over the paragraph read so far and write its lines."""
+        if not self.paragraph:
+            return
+        texts = [text for _, _, text, _ in self.paragraph]
+        stripped = _strip_inline("\n".join(texts)).split("\n")
+        if len(stripped) != len(texts):  # the inline pass never removes a newline
+            stripped = texts
+        for (index, kept, _, cr), text in zip(self.paragraph, stripped):
+            self.out[index] = kept + text + cr
+        self.paragraph = []
+        self.paragraph_depth = 0
+
+    def _literal(self, text: str, kind: int) -> None:
+        self.flush()
+        self.out.append(text)
+        self.previous = kind
+
+    def _feed_fenced(self, body: str, cr: str) -> bool:
+        """Handle a line while a fence is open. False means the fence ended before it."""
+        fence = self.fence
+        assert fence is not None
+        kept, rest, depth = _strip_quote_markers(body, fence.quote_depth, fence.list_indent + 3)
+        if depth < fence.quote_depth:
+            # The quote the fence was in has ended, and the fence with it.
+            self.fence = None
+            return False
+        if fence.list_indent and not depth and rest.strip() and _indent_width(rest) < fence.list_indent:
+            # So has the list item it was in.
+            self.fence = None
+            return False
+        if _closes_fence(rest, fence):
+            if fence.char == "`":
+                rest = rest.replace("`", "")
+            self.fence = None
+        self.flush()
+        self.out.append(kept + rest + cr)
+        self.previous = _OTHER
+        return True
+
+    def _strip_line_markers(self, body: str, base: int) -> tuple[str, str | None, int, bool]:
+        """Remove quote markers and bullets from the start of a line.
+
+        Returns the kept prefix, the rest of the line, the quote depth and
+        whether the line is a bullet item. The rest is None for a thematic
+        break, which is returned whole in the prefix.
+        """
+        kept: list[str] = []
+        i = 0
+        depth = 0
+        bullet = False
+        for _ in range(_MAX_LINE_MARKERS):
+            j = i
+            while j < len(body) and body[j] in " \t":
+                j += 1
+            lead = body[i:j]
+            rest = body[j:]
+            near = _indent_width(lead) <= (base + 3 if i == 0 else 3)
+            in_list = bullet or self.list_indent is not None
+
+            if (near or in_list) and _STAR_BREAK.fullmatch(rest):
+                kept.append(lead + rest.replace("*", ""))
+                return "".join(kept), None, depth, bullet
+            if (near or in_list) and _DASH_BREAK.fullmatch(rest):
+                kept.append(lead + rest)
+                return "".join(kept), None, depth, bullet
+
+            if rest.startswith(">") and (near or in_list):
+                kept.append(lead)
+                i = j + 1
+                depth += 1
+                continue
+            is_dash = rest.startswith("- ")
+            is_star = rest[:1] == "*" and (len(rest) == 1 or rest[1] in " \t")
+            if (is_dash or is_star) and (near or in_list):
+                kept.append(lead)
+                i = j + (2 if is_dash else 1)
+                bullet = True
+                self.list_indent = _indent_width(body[:j]) + 2
+                continue
+            break
+        return "".join(kept), body[i:], depth, bullet
 
 
 def _indent_width(text: str) -> int:
@@ -97,91 +274,31 @@ def _indent_width(text: str) -> int:
     return width
 
 
-def _strip_quote_markers(body: str, depth: int) -> tuple[str, str]:
-    """Drop up to ``depth`` leading quote markers; return (kept prefix, rest)."""
-    kept: list[str] = []
-    i = 0
-    for _ in range(depth):
-        j = i
-        while j < len(body) and body[j] in " \t":
-            j += 1
-        if j >= len(body) or body[j] != ">" or _indent_width(body[i:j]) > 3:
-            break
-        kept.append(body[i:j])
-        i = j + 1
-    return "".join(kept), body[i:]
-
-
-def _closes_fence(rest: str, fence: tuple[str, int, int]) -> bool:
-    char, length, _ = fence
-    candidate = rest.strip(" \t")
-    return len(candidate) >= length and candidate == char * len(candidate)
-
-
-def _strip_line(body: str, in_list: bool) -> tuple[str, tuple[str, int, int] | None, bool]:
-    """Remove line-start markers, then inline markup.
-
-    Returns the new line, the fence it opens (if any) and whether it was a
-    bullet item.
-    """
+def _strip_quote_markers(body: str, limit: int, first_indent: int = 3) -> tuple[str, str, int]:
+    """Drop up to ``limit`` leading quote markers; return (kept prefix, rest, markers dropped)."""
     kept: list[str] = []
     i = 0
     depth = 0
-    is_list_item = False
-    for _ in range(_MAX_LINE_MARKERS):
+    for _ in range(limit):
         j = i
         while j < len(body) and body[j] in " \t":
             j += 1
-        lead = body[i:j]
-        rest = body[j:]
-        near = _indent_width(lead) <= 3
+        allowed = first_indent if depth == 0 else 3
+        if j >= len(body) or body[j] != ">" or _indent_width(body[i:j]) > allowed:
+            break
+        kept.append(body[i:j])
+        i = j + 1
+        depth += 1
+    return "".join(kept), body[i:], depth
 
-        if _STAR_BREAK.fullmatch(rest):
-            kept.append(lead + rest.replace("*", ""))
-            return "".join(kept), None, is_list_item
-        if _DASH_BREAK.fullmatch(rest):
-            kept.append(lead + rest)
-            return "".join(kept), None, is_list_item
 
-        if rest.startswith(">") and (near or in_list or is_list_item):
-            kept.append(lead)
-            i = j + 1
-            depth += 1
-            continue
-        if rest.startswith("- "):
-            kept.append(lead)
-            i = j + 2
-            is_list_item = True
-            continue
-        if rest[:1] == "*" and (len(rest) == 1 or rest[1] in " \t"):
-            kept.append(lead)
-            i = j + 1
-            is_list_item = True
-            continue
-        break
-
-    rest = body[i:]
-    match = _FENCE_OPEN.match(rest)
-    if (
-        match
-        and (_indent_width(match.group(1)) <= 3 or in_list)
-        and not (match.group(2)[0] == "`" and "`" in match.group(3))
-    ):
-        marker = match.group(2)
-        line = rest.replace("`", "") if marker[0] == "`" else rest
-        kept.append(line)
-        return "".join(kept), (marker[0], len(marker), depth), is_list_item
-
-    lead_len = len(rest) - len(rest.lstrip(" \t"))
-    heading = _HEADING.match(rest[lead_len:]) if _indent_width(rest[:lead_len]) <= 3 else None
-    if heading:
-        kept.append(rest[:lead_len])
-        content = rest[lead_len + heading.end():]
-        kept.append(_strip_inline(_drop_closing_hashes(content)))
-        return "".join(kept), None, is_list_item
-
-    kept.append(_strip_inline(rest))
-    return "".join(kept), None, is_list_item
+def _closes_fence(rest: str, fence: _Fence) -> bool:
+    candidate = rest.strip(" \t")
+    return (
+        _indent_width(rest) <= fence.list_indent + 3
+        and len(candidate) >= fence.length
+        and candidate == fence.char * len(candidate)
+    )
 
 
 def _drop_closing_hashes(content: str) -> str:
@@ -195,10 +312,6 @@ def _drop_closing_hashes(content: str) -> str:
     if start == 0:
         return content[end:]
     return content[:start] + content[end:]
-
-
-def _is_punctuation(char: str) -> bool:
-    return unicodedata.category(char)[0] in "PS"
 
 
 def _run_length(text: str, start: int, char: str) -> int:
@@ -243,80 +356,97 @@ def _find_math_end(text: str, start: int, closers: list[int]) -> int:
     return closers[k] + 1 if k < len(closers) else -1
 
 
+@dataclass
+class _StarRun:
+    piece: int  # index of this run in the list of pieces
+    length: int
+    left: int  # stars not yet used as emphasis
+    can_open: bool
+    can_close: bool
+
+
 def _strip_inline(text: str) -> str:
-    """Drop code-span backticks and emphasis stars; keep everything else."""
+    """Drop code-span backticks and emphasis stars; keep everything else.
+
+    ``text`` is one paragraph and may hold several lines.
+    """
+    if "*" not in text and "`" not in text:
+        return text
     pieces: list[str] = []
-    runs: list[list[int]] = []  # [first piece index, length, can_open, can_close, open left, close left]
+    runs: list[_StarRun] = []
     backtick_runs = _backtick_runs(text) if "`" in text else {}
     math_closers = _math_closers(text) if "$" in text else []
     i = 0
     n = len(text)
     while i < n:
-        char = text[i]
-        if char == "\\" and i + 1 < n and text[i + 1] in _ASCII_PUNCTUATION:
-            pieces.append(text[i : i + 2])
-            i += 2
-            continue
+        token = _INLINE_TOKEN.search(text, i)
+        if token is None:
+            pieces.append(text[i:])
+            break
+        start = token.start()
+        if start > i:
+            pieces.append(text[i:start])
+        char = text[start]
         if char == "`":
-            length = _run_length(text, i, "`")
+            length = token.end() - start
             starts = backtick_runs.get(length, [])
-            k = bisect_right(starts, i)
-            end = starts[k] if k < len(starts) else -1
-            if end == -1:
-                pieces.append(text[i : i + length])
-                i += length
+            k = bisect_right(starts, start)
+            if k < len(starts):
+                pieces.append(text[start + length : starts[k]])
+                i = starts[k] + length
             else:
-                pieces.append(text[i + length : end])
-                i = end + length
-            continue
-        if char == "$":
-            end = _find_math_end(text, i, math_closers)
-            if end == -1:
-                pieces.append(char)
-                i += 1
-            else:
-                pieces.append(text[i:end])
-                i = end
-            continue
-        if char == "*":
-            length = _run_length(text, i, "*")
-            before = text[i - 1] if i > 0 else " "
-            after = text[i + length] if i + length < n else " "
-            can_open = not after.isspace() and (before.isspace() or _is_punctuation(before))
-            can_close = not before.isspace() and (after.isspace() or _is_punctuation(after))
-            runs.append([len(pieces), length, can_open, can_close, length, length])
-            pieces.extend("*" * length)
-            i += length
-            continue
-        pieces.append(char)
-        i += 1
+                pieces.append(token.group())
+                i = token.end()
+        elif char == "$":
+            end = _find_math_end(text, start, math_closers)
+            pieces.append(text[start:end] if end != -1 else char)
+            i = end if end != -1 else start + 1
+        elif char == "*":
+            length = token.end() - start
+            before = text[start - 1] if start > 0 else " "
+            after = text[token.end()] if token.end() < n else " "
+            runs.append(
+                _StarRun(
+                    piece=len(pieces),
+                    length=length,
+                    left=length,
+                    can_open=not before.isalnum() and before != "\\" and (after.isalnum() or after in _OPENS_BEFORE),
+                    can_close=not after.isalnum() and (before.isalnum() or before in _CLOSES_AFTER),
+                )
+            )
+            pieces.append(token.group())
+            i = token.end()
+        else:  # an escape, an HTML tag or a link destination, kept as written
+            pieces.append(token.group())
+            i = token.end()
 
     _match_emphasis(pieces, runs)
     return "".join(pieces)
 
 
-def _match_emphasis(pieces: list[str], runs: list[list[int]]) -> None:
-    """Blank out star delimiters that open and close emphasis around a word."""
-    alnum_before = [0]
-    for piece in pieces:
-        alnum_before.append(alnum_before[-1] + any(ch.isalnum() for ch in piece))
-    openers: list[list[int]] = []
+def _match_emphasis(pieces: list[str], runs: list[_StarRun]) -> None:
+    """Remove the star runs that open and close emphasis around a word."""
+    if not runs:
+        return
+    # words_before[k] counts the pieces before k that hold a letter or digit.
+    star_pieces = {run.piece for run in runs}
+    words_before = [0]
+    for index, piece in enumerate(pieces):
+        has_word = index not in star_pieces and any(char.isalnum() for char in piece)
+        words_before.append(words_before[-1] + has_word)
+
+    openers: list[_StarRun] = []
     for run in runs:
-        first, length, can_open, can_close = run[0], run[1], run[2], run[3]
-        while can_close and run[5] > 0 and openers:
+        while run.can_close and run.left > 0 and openers:
             opener = openers[-1]
-            inner_start = opener[0] + opener[4]
-            inner_end = first + (length - run[5])
-            if alnum_before[inner_end] == alnum_before[inner_start]:
-                break
-            used = min(opener[4], run[5])
-            for k in range(inner_start - used, inner_start):
-                pieces[k] = ""
-            for k in range(inner_end, inner_end + used):
-                pieces[k] = ""
-            opener[4] -= used
-            run[5] -= used
-            if opener[4] == 0:
+            if words_before[run.piece] == words_before[opener.piece + 1]:
+                break  # nothing to emphasise between the two runs
+            used = min(opener.left, run.left)
+            opener.left -= used
+            run.left -= used
+            if opener.left == 0:
                 openers.pop()
-        if can_open and run[5] == length:
+        if run.can_open and run.left == run.length:
             openers.append(run)
+    for run in runs:
+        pieces[run.piece] = "*" * run.left

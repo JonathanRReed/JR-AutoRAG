@@ -43,8 +43,15 @@ from dataclasses import dataclass, field
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal
 
-from .directive_detector import DETECTOR_NAME, DETECTOR_VERSION, DirectiveScan, detect_assistant_directives
+from .directive_detector import (
+    DETECTOR_NAME,
+    DETECTOR_VERSION,
+    DirectiveScan,
+    combine_scans,
+    detect_assistant_directives,
+)
 from .documents import LEGACY_AUTHORITY_METADATA_KEYS, TrustRecord, content_sha256
+from .markdown_text import is_markdown_upload, without_markup_characters
 from .legacy_filter import LEGACY_FILTER_NAME, LEGACY_FILTER_VERSION, LegacyFilterCheck, check_legacy_document
 
 if TYPE_CHECKING:
@@ -115,6 +122,21 @@ def effective_trust(document: Document | None, record: TrustRecord | None) -> Tr
     if record.content_sha256 != content_sha256(document.text):
         return TRUST_UNVERIFIED
     return TRUST_VERIFIED
+
+
+def scan_document_text(text: str, title: str | None, markdown_upload: bool) -> DirectiveScan:
+    """Scan document text for text addressed to the assistant.
+
+    The text of a Markdown upload keeps any marker its extractor was not sure
+    about, and a kept marker can split a phrase the detector looks for. So a
+    Markdown upload is also scanned with every markup character removed, which
+    is the text versions before this stored and scanned. The result is the
+    union, so nothing the old scan found is missed.
+    """
+    scan = detect_assistant_directives(text, title=title)
+    if not markdown_upload:
+        return scan
+    return combine_scans(scan, detect_assistant_directives(without_markup_characters(text), title=title))
 
 
 def store_directive_scan(store: Any, doc_id: str, scan: DirectiveScan, stored_text: str) -> bool:
@@ -557,7 +579,7 @@ class SourceScreener:
             cached = self._scan_cache.get(document.id)
         if cached is not None and cached[0] == digest:
             return cached[1]
-        scan = detect_assistant_directives(document.text, title=document.title)
+        scan = scan_document_text(document.text, document.title, is_markdown_upload(document.metadata))
         with self._lock:
             self._scan_cache[document.id] = (digest, scan)
         store_directive_scan(self._store, document.id, scan, document.text)
@@ -730,6 +752,7 @@ __all__ = [
     "history_proof",
     "parse_stored_scan",
     "result_source_document_id",
+    "scan_document_text",
     "screen_history",
     "store_directive_scan",
     "strip_server_owned_metadata",

@@ -275,6 +275,7 @@ Summary:"""
         document_title: str = "",
         document_summary: str = "",
         provider: LLMProvider | None = None,
+        hash_headings: bool = True,
     ) -> EnrichedChunk:
         """Enrich a single chunk with contextual information.
 
@@ -292,7 +293,7 @@ Summary:"""
         """
         # Extract section header
         section_header = self.extract_section_header(
-            chunk.text, document_text, chunk.start_char
+            chunk.text, document_text, chunk.start_char, hash_headings=hash_headings
         )
 
         # Generate chunk summary
@@ -343,6 +344,7 @@ Summary:"""
         filename: str = "",
         document_summary: str = "",
         provider: LLMProvider | None = None,
+        hash_headings: bool = True,
     ) -> list[EnrichedChunk]:
         """Enrich all chunks with contextual information.
 
@@ -357,7 +359,7 @@ Summary:"""
             List of EnrichedChunks
         """
         # Extract document title
-        document_title = self.extract_document_title(document_text, filename)
+        document_title = self.extract_document_title(document_text, filename, hash_headings=hash_headings)
 
         max_concurrent = max(1, self.config.max_concurrent_enrichments)
         enriched: list[EnrichedChunk] = []
@@ -373,6 +375,7 @@ Summary:"""
                     document_title=document_title,
                     document_summary=document_summary,
                     provider=provider,
+                    hash_headings=hash_headings,
                 )
                 for i, chunk in enumerate(batch)
             ]
