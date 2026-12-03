@@ -1484,7 +1484,14 @@ export function App() {
                 const { not_sent: _cleared, ...sent } = turn;
                 return sent;
               }),
-              { role: "assistant", content: event.data.answer, screening_proof: event.data.screening_proof ?? null }
+              {
+                role: "assistant",
+                content: event.data.answer,
+                screening_proof: event.data.screening_proof ?? null,
+                ...(event.data.history_sent === false
+                  ? { history_not_sent: event.data.history_not_sent_reason ?? "no_generation_call" }
+                  : {}),
+              }
             ];
 
             if (mayApplyQueryUi() && localSessionId === currentSessionIdRef.current) {

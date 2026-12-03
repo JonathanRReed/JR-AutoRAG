@@ -2792,3 +2792,75 @@ describe("Saved chat turns after a screening change (issue #200)", () => {
     expect(notSentNotes()).toHaveLength(1);
   });
 });
+
+describe("An answer given without the earlier turns says so (issue #213)", () => {
+  const answered = (answer: string, sent: boolean | null, reason: string | null = null, withheld: number[] = []) => {
+    const event = resultEvent(answer, `trace-${answer}`);
+    return [{
+      ...event,
+      data: {
+        ...event.data,
+        screening_proof: `proof-${answer}`,
+        history_turns_withheld: withheld,
+        history_sent: sent,
+        history_not_sent_reason: reason,
+      },
+    }];
+  };
+  const notUsedNotes = () =>
+    [...container.querySelectorAll('[data-testid="history-not-used"]')].map(node => node.textContent);
+  const notSentNotes = () =>
+    [...container.querySelectorAll('[data-testid="history-not-sent"]')].map(node => node.textContent);
+
+  test("FLARE generation: the answer says the earlier turns were not sent", async () => {
+    storeSessionKey(GOOD_KEY);
+    await mount();
+    serverA.streamEvents = answered("first answer", null);
+    await askQuestion("first question");
+    expect(notUsedNotes()).toEqual([]);
+
+    serverA.streamEvents = answered("second answer", false, "flare_generation");
+    await askQuestion("second question");
+
+    expect(notUsedNotes()).toEqual([
+      "Answered without the earlier turns of this chat. FLARE generation takes each question on its own. "
+        + "The Turbo, Fast and Balanced presets send the conversation.",
+    ]);
+  });
+
+  test("no generation call: the answer says the earlier turns were not sent", async () => {
+    storeSessionKey(GOOD_KEY);
+    await mount();
+    serverA.streamEvents = answered("first answer", null);
+    await askQuestion("first question");
+    serverA.streamEvents = answered("second answer", false, "no_generation_call");
+    await askQuestion("second question");
+
+    expect(notUsedNotes()).toEqual(["Answered without the earlier turns of this chat."]);
+  });
+
+  test("screening: only the per-turn note shows", async () => {
+    storeSessionKey(GOOD_KEY);
+    await mount();
+    serverA.streamEvents = answered("first answer", null);
+    await askQuestion("first question");
+    serverA.streamEvents = answered("second answer", false, "screening", [1]);
+    await askQuestion("second question");
+
+    expect(notUsedNotes()).toEqual([]);
+    expect(notSentNotes()).toHaveLength(1);
+  });
+
+  test("no note when the earlier turns were sent or there were none", async () => {
+    storeSessionKey(GOOD_KEY);
+    await mount();
+    serverA.streamEvents = answered("first answer", null);
+    await askQuestion("first question");
+    serverA.streamEvents = answered("second answer", true);
+    await askQuestion("second question");
+
+    expect(notUsedNotes()).toEqual([]);
+    const saved = JSON.parse(localStorage.getItem("chatHistory") ?? "[]");
+    expect(saved[3]).toEqual({ role: "assistant", content: "second answer", screening_proof: "proof-second answer" });
+  });
+});

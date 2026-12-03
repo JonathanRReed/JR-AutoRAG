@@ -1446,6 +1446,7 @@ class Orchestrator:
             index for index, turn in enumerate(history or [])
             if isinstance(turn, dict) and turn.get("role") == "assistant"
         ]
+        history_carried = bool(history)
         history, history_withheld = screen_history(history, history_key, proof_settings)
         history_note: dict[str, bool] = {}
         try:
@@ -1479,8 +1480,21 @@ class Orchestrator:
             # Screening changed after the history was accepted, and the
             # generation call sent none of it.
             history_withheld = answer_indexes
+        history_sent: bool | None = None
+        history_not_sent_reason: str | None = None
+        if history_carried:
+            history_sent = bool(history_note.get("sent"))
+            if not history_sent:
+                if not history or history_note.get("left_out"):
+                    history_not_sent_reason = "screening"
+                elif history_note.get("flare"):
+                    history_not_sent_reason = "flare_generation"
+                else:
+                    # A cache hit, or a path that sends no history to a model.
+                    history_not_sent_reason = "no_generation_call"
         return self._stamp_history_screening(
-            result, screening_revision, history_key, history_withheld, proof_settings, screening_policy
+            result, screening_revision, history_key, history_withheld, proof_settings, screening_policy,
+            history_sent=history_sent, history_not_sent_reason=history_not_sent_reason,
         )
 
     def _stamp_history_screening(
@@ -1491,6 +1505,9 @@ class Orchestrator:
         history_withheld: list[int],
         proof_settings: str = "",
         screening_policy: str | None = None,
+        *,
+        history_sent: bool | None = None,
+        history_not_sent_reason: str | None = None,
     ) -> dict:
         """Add the history fields on the way out, so a cache hit carries them too.
 
@@ -1502,6 +1519,8 @@ class Orchestrator:
         if not isinstance(result, dict):
             return result
         result["history_turns_withheld"] = list(history_withheld)
+        result["history_sent"] = history_sent
+        result["history_not_sent_reason"] = history_not_sent_reason
         answer_text = result.get("answer")
         proven = (
             history_key is not None
@@ -1557,8 +1576,11 @@ class Orchestrator:
             )
         finally:
             end_screening_report(token)
-        if history_note is not None and report.history_left_out:
-            history_note["left_out"] = True
+        if history_note is not None:
+            if report.history_left_out:
+                history_note["left_out"] = True
+            history_note["sent"] = report.history_sent
+            history_note["flare"] = report.history_skipped_by_flare
         self._register_screened_sources(redactor, report)
         return self._attach_screening(result, report)
 
@@ -2973,6 +2995,11 @@ For each question:
                 )
 
                 try:
+                    if enable_flare and retriever_for_flare is not None and history:
+                        # Neither FLARE path takes the history; the response says so.
+                        flare_report = current_screening_report()
+                        if flare_report is not None:
+                            flare_report.history_skipped_by_flare = True
                     if allow_flare and enable_flare and retriever_for_flare is not None:
                         flare_kwargs = {
                             "query": query,
