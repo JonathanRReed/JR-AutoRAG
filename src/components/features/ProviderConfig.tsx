@@ -187,7 +187,7 @@ export function ProviderConfig({
         </div>
       </CardHeader>
       <CardContent className="pt-6 space-y-6">
-        <div className="grid gap-6 lg:grid-cols-[240px_1fr]">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-[240px_1fr]">
           {/* Profiles Sidebar */}
           <div className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
             <div className="space-y-2">
@@ -380,7 +380,7 @@ export function ProviderConfig({
               </div>
             </div>
 
-            <div className="flex items-center gap-3 pt-2">
+            <div className="flex flex-wrap items-center gap-3 pt-2">
               <Button
                 onClick={handleSaveConfig}
                 disabled={isSavingConfig}

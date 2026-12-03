@@ -114,8 +114,8 @@ export function OnboardingFlow({
     <Card className="overflow-hidden">
       <CardHeader>
         <CardTitle>Install Onboarding</CardTitle>
-        <CardDescription>Connect services, ingest client knowledge, then prove answer quality with evidence.</CardDescription>
-        <CardAction>
+        <CardDescription className="col-start-1">Connect services, ingest client knowledge, then prove answer quality with evidence.</CardDescription>
+        <CardAction className="@max-sm/card-header:col-start-1 @max-sm/card-header:row-span-1 @max-sm/card-header:row-start-3 @max-sm/card-header:justify-self-start">
           <ToggleGroup aria-label="Onboarding mode">
             <ToggleGroupItem pressed={activeMode === "guided"} onClick={() => onModeChange("guided")}>
               Guided

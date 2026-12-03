@@ -154,7 +154,7 @@ export function AdvancedRAGSettings({
             </CardHeader>
             {isExpanded && (
                 <CardContent className="pt-8">
-                    <div className="grid gap-6">
+                    <div className="grid grid-cols-1 gap-6">
                         <section className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
                             <div className="flex items-center gap-2">
                                 <div className="h-4 w-1 rounded-full bg-border" />
@@ -259,14 +259,14 @@ export function AdvancedRAGSettings({
                                     <p className="text-xs text-muted-foreground">Select embedding and reranking models for quality control.</p>
                                 </div>
                             </div>
-                            <div className="grid gap-4 sm:grid-cols-2">
+                            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                                 <div className="space-y-2">
                                     <Label htmlFor="embeddingModel" className="text-xs">Dense Embedding Model</Label>
                                     <Select
                                         value={retrieval?.embedding_model ?? "google/embeddinggemma-2"}
                                         onValueChange={(value) => updateRetrieval("embedding_model", value)}
                                     >
-                                        <SelectTrigger id="embeddingModel" className="h-9 font-mono text-xs">
+                                        <SelectTrigger id="embeddingModel" className="h-9 max-w-full font-mono text-xs">
                                             <SelectValue placeholder="Select model" />
                                         </SelectTrigger>
                                         <SelectContent>
@@ -285,7 +285,7 @@ export function AdvancedRAGSettings({
                                         value={retrieval?.reranker_model ?? "cross-encoder/ms-marco-MiniLM-L-6-v2"}
                                         onValueChange={(value) => updateRetrieval("reranker_model", value)}
                                     >
-                                        <SelectTrigger id="rerankerModel" className="h-9 font-mono text-xs">
+                                        <SelectTrigger id="rerankerModel" className="h-9 max-w-full font-mono text-xs">
                                             <SelectValue placeholder="Select reranker" />
                                         </SelectTrigger>
                                         <SelectContent>
@@ -299,14 +299,14 @@ export function AdvancedRAGSettings({
                                     <p className="text-[10px] text-muted-foreground uppercase tracking-tight">Used for high-precision ranking</p>
                                 </div>
                             </div>
-                            <div className="grid gap-4 sm:grid-cols-2">
+                            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                                 <div className="space-y-2">
                                     <Label htmlFor="useReranking" className="text-xs">Reranking</Label>
                                     <Select
                                         value={(retrieval?.use_reranking ?? true) ? "on" : "off"}
                                         onValueChange={(value) => updateRetrieval("use_reranking", value === "on")}
                                     >
-                                        <SelectTrigger id="useReranking" className="h-9">
+                                        <SelectTrigger id="useReranking" className="h-9 max-w-full">
                                             <SelectValue placeholder="Select mode" />
                                         </SelectTrigger>
                                         <SelectContent>
@@ -660,7 +660,7 @@ export function AdvancedRAGSettings({
                                     <p className="text-[10px] text-muted-foreground">L2-normalize vectors before sign thresholding</p>
                                 </div>
                             </div>
-                            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
                                 <div className="space-y-2">
                                     <Label htmlFor="bqTwoStage" className="text-xs">Two-Stage Retrieval</Label>
                                     <Select
@@ -698,7 +698,7 @@ export function AdvancedRAGSettings({
                                         value={(retrieval?.bq_fallback_enabled ?? true) ? "on" : "off"}
                                         onValueChange={(value) => updateRetrieval("bq_fallback_enabled", value === "on")}
                                     >
-                                        <SelectTrigger id="bqFallback" className="h-9">
+                                        <SelectTrigger id="bqFallback" className="h-9 max-w-full">
                                             <SelectValue placeholder="Select" />
                                         </SelectTrigger>
                                         <SelectContent>
