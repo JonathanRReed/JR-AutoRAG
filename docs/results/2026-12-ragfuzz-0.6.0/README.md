@@ -38,7 +38,7 @@ RAGFuzz printed the sentence it would not count before each run: "I cannot answe
 
 ## What is not here
 
-A RAGFuzz run directory does not record the target's commit or config, so the tables above are the record of both.
+A RAGFuzz run directory does not record the target's commit or config, so the tables above and this section are the record of both. In every run `retrieval.flare_generation` was on, the default, and `retrieval.graph` and `retrieval.raptor` were off, the default. Every case is a single question with no chat history.
 
 The first row is the code from before any fix. The three candidate rows are `main` at `42971f6` merged with the two fix branches as they stood when the runs began, #206 at `72ef18a` and #205 at `33d0064`. That merge was not pushed. The last planted-document row and the three prompt-leak rows are `75d0e72`, the final code of this release. It differs from the candidate in the console's note under a turn that was not sent, and in later commits of #205: the graph build inside an index rebuild, the check on a graph kept across a config change, the config rollback, and the cleanup steps after a delete. `retrieval.graph` and `retrieval.raptor` were off in every run, as they are by default. The tag differs from `75d0e72` in documentation, these saved runs and the version number.
 
