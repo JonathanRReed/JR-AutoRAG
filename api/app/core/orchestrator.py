@@ -546,13 +546,32 @@ class Orchestrator:
         }
         planner = getattr(self, "_planner", None)
         state["__planner__"] = (planner, planner_config_state(planner))
+        state["__derived_generation__"] = getattr(self, "_derived_generation", None)
         return state
+
+    # What a delete forgets. A snapshot of these from before a delete is not put back.
+    _DERIVED_STATE_ATTRS = frozenset({
+        "_document_trees",
+        "_hierarchy_ready",
+        "_chunk_records",
+        "_graph_rag",
+        "_graph_ready",
+        "_graph_scope_document_ids",
+        "_artifact_source_digests",
+    })
 
     def restore_config_state(self, state: dict[str, Any]) -> None:
         state = dict(state)
         planner, planner_state = state.pop("__planner__", (None, {}))
-        for name, value in state.items():
-            setattr(self, name, value)
+        generation = state.pop("__derived_generation__", None)
+        with self._derived_lock:
+            # A delete since the snapshot forgot the graph, trees and chunk
+            # records in it. They stay forgotten.
+            deleted_since = generation != getattr(self, "_derived_generation", None)
+            for name, value in state.items():
+                if deleted_since and name in self._DERIVED_STATE_ATTRS:
+                    continue
+                setattr(self, name, value)
         restore_planner_config_state(planner, planner_state)
 
     def _apply_rebuild(self, config: AppConfig, provider: Any) -> None:
@@ -608,6 +627,7 @@ class Orchestrator:
         # they are replaced below, a document whose text changed since would
         # look current.
         kept_graph_is_current = kept_graph is None or self._graph_documents_are_current(kept_graph)
+        recorded = dict(getattr(self, "_artifact_source_digests", None) or {})
         if hasattr(self._retrieval, "get_document_trees"):
             try:
                 self._document_trees = self._retrieval.get_document_trees()
@@ -621,6 +641,14 @@ class Orchestrator:
             except Exception:
                 self._chunk_records = []
         self._artifact_source_digests = dict(getattr(self._retrieval, "_indexed_source_hashes", None) or {})
+        if any(self._artifact_source_digests.get(doc_id) != digest for doc_id, digest in recorded.items()):
+            # A document recorded before is gone or has other text now. What
+            # the builder holds, or is building, came from the earlier text
+            # and would look current under the new digests.
+            try:
+                self._artifact_builder.reset()
+            except OSError:
+                logger.exception("Could not remove a saved graph or tree file built from replaced text")
 
         # Synchronize GraphRAG if available in retriever
         if retriever_graph or replace_graph:
@@ -631,6 +659,11 @@ class Orchestrator:
             self._graph_rag = None
             self._graph_ready = False
             self._graph_scope_document_ids = None
+
+    @property
+    def derived_generation(self) -> int:
+        """Moves every time a delete forgets. Read it after the forget and pass it to the take."""
+        return self._derived_generation
 
     def forget_derived_artifacts(self) -> None:
         """Drop every graph, tree and chunk record built from documents.
@@ -651,13 +684,18 @@ class Orchestrator:
             self._artifact_source_digests = {}
             self._artifact_builder.reset()
 
-    def take_derived_artifacts_after_rebuild(self) -> None:
+    def take_derived_artifacts_after_rebuild(self, generation: int | None = None) -> None:
         """After a delete's index rebuild succeeded, take what the retriever rebuilt.
 
         The graph is replaced unconditionally: one the retriever no longer
-        holds was built from the corpus before the delete.
+        holds was built from the corpus before the delete. ``generation`` is
+        the value read after this delete's forget. If another delete has
+        forgotten since, nothing is taken: this rebuild may hold that
+        delete's document, and that delete's own rebuild takes next.
         """
         with self._derived_lock:
+            if generation is not None and generation != self._derived_generation:
+                return
             self._take_derived_from_retriever(replace_graph=True)
             # The forget set both statuses to not_built; what the rebuild
             # brought back is ready again.

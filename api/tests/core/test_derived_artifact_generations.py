@@ -285,6 +285,12 @@ def test_a_graph_kept_across_a_config_change_is_dropped_if_its_document_changed(
     orchestrator = build_orchestrator(tmp_path, monkeypatch, graph=True)
     orchestrator._graph_rag = _graph({"lending-0": "lending"}, ["lending-0"])
     orchestrator._graph_ready = True
+    # The background builder holds a graph and a tree from the same text.
+    builder = orchestrator._artifact_builder
+    builder._graph = _graph({"lending-0": "lending"}, ["lending-0"])
+    builder.set_status("graph_rag", ArtifactStatus.READY, "v1")
+    builder._trees = {"lending": orchestrator._hierarchy_builder.build(MARKER, document_id="lending")}
+    builder.set_status("raptor", ArtifactStatus.READY, "v1")
     engine = orchestrator._retrieval
     if text_replaced:
         engine._docs.upsert(Document(id="lending", title="Lending rules", text="Renewals are closed.", metadata={}))
@@ -300,8 +306,49 @@ def test_a_graph_kept_across_a_config_change_is_dropped_if_its_document_changed(
     if text_replaced:
         assert orchestrator._graph_rag is None
         assert MARKER not in str(data)
+        assert builder.get_graph() is None and builder.get_trees() == {}
+        assert MARKER not in str(orchestrator.get_raptor_data())
     else:
         assert MARKER in str(data) and "stale" not in data
+        assert builder.get_graph() is not None and set(builder.get_trees()) == {"lending"}
+
+
+def test_a_take_overtaken_by_another_delete_takes_nothing(tmp_path, monkeypatch):
+    """Delete 1 rebuilt, delete 2 forgot, and only then does delete 1 reach its take."""
+    orchestrator = build_orchestrator(tmp_path, monkeypatch)
+    orchestrator.forget_derived_artifacts()
+    first_delete = orchestrator.derived_generation
+    orchestrator.forget_derived_artifacts()
+
+    # The retriever still holds every document, as delete 1's rebuild left it.
+    orchestrator.take_derived_artifacts_after_rebuild(first_delete)
+    assert orchestrator._chunk_records == [] and orchestrator._artifact_source_digests == {}
+
+    orchestrator.take_derived_artifacts_after_rebuild(orchestrator.derived_generation)
+    assert orchestrator._chunk_records and orchestrator._artifact_source_digests
+
+
+def test_a_config_rollback_does_not_put_back_what_a_delete_forgot(tmp_path, monkeypatch):
+    orchestrator = build_orchestrator(tmp_path, monkeypatch, graph=True)
+    orchestrator._graph_rag = _graph({"lending-0": "lending"}, ["lending-0"])
+    orchestrator._graph_ready = True
+    config = orchestrator._config
+    state = orchestrator.config_state()
+
+    orchestrator.forget_derived_artifacts()
+    orchestrator.restore_config_state(state)
+
+    assert orchestrator._graph_rag is None and orchestrator._graph_ready is False
+    assert orchestrator._chunk_records == [] and orchestrator._document_trees == {}
+    # The config itself is put back.
+    assert orchestrator._config is config
+
+    # With no delete in between, a rollback restores everything.
+    orchestrator._graph_rag = _graph({"lending-0": "lending"}, ["lending-0"])
+    state = orchestrator.config_state()
+    orchestrator._graph_rag = None
+    orchestrator.restore_config_state(state)
+    assert orchestrator._graph_rag is not None
 
 
 def test_a_builder_graph_is_served_after_the_check_and_not_adopted_by_a_read(tmp_path, monkeypatch):

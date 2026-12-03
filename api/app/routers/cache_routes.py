@@ -28,11 +28,13 @@ async def clear_cache(
     cache_manager.embeddings.clear()
     cache_manager.queries.invalidate_all()
 
-    # Reset artifact builder state (G4)
-    get_artifact_builder().reset()
-
-    # Clear retrieval engine cache (both in-memory and optionally disk)
-    container.retrieval_engine.clear_cache(include_disk=include_disk)
+    try:
+        # Reset artifact builder state (G4)
+        get_artifact_builder().reset()
+    finally:
+        # Clear retrieval engine cache (both in-memory and optionally disk),
+        # also when a saved graph file could not be removed.
+        container.retrieval_engine.clear_cache(include_disk=include_disk)
 
     return {
         "status": "cleared",

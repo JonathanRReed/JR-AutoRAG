@@ -220,8 +220,9 @@ def _purge_documents(container: Any, planned: RetentionPlan, result: dict[str, A
             def rebuild() -> None:
                 # One step: after a failed rebuild there is nothing to take,
                 # and the forgotten graph and trees stay forgotten.
+                generation = container.orchestrator.derived_generation
                 container.retrieval_engine.build()
-                container.orchestrator.take_derived_artifacts_after_rebuild()
+                container.orchestrator.take_derived_artifacts_after_rebuild(generation)
 
             _attempt_all([
                 lambda: get_cache_manager().queries.invalidate_all(),
