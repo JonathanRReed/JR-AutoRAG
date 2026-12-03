@@ -122,6 +122,8 @@ def _resolve_required_scope(path: str, method: str) -> str | None:
         return "admin"
     if path.startswith("/evaluation/runs/") and path.endswith("/report"):
         return "admin"
+    if path.startswith("/evaluation/runs/") and method == "DELETE":
+        return "admin"
     if path.startswith("/evaluation"):
         return "read" if method in read_methods else "eval"
     if path.startswith("/onboarding"):

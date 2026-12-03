@@ -9,8 +9,9 @@ means no automatic deletion for that store.
 What is covered:
 - documents, by the time their text was stored (``text_stored_at``, server
   owned), with their ACL, trust and scan rows, LangExtract artifact and index
-  entries; the query caches and conversation memory are cleared once per
-  batch, as ``DELETE /documents/{id}`` does;
+  entries; the query caches, conversation memory, every trace, the last trace
+  bundle and the training logs are cleared once per batch, as ``DELETE
+  /documents/{id}`` does;
 - traces, by completion time, with the last trace bundle held in memory,
   disk query cache rows and training-log files of the same age.
 
@@ -49,7 +50,8 @@ SCHEDULE_SECONDS = 3600
 
 COVERED = [
     "documents: text, ACL, trust and scan rows, LangExtract artifact, index entries",
-    "query caches and conversation memory: cleared when any document is deleted",
+    "query caches, conversation memory, traces, the last trace bundle and training logs: "
+    "cleared when any document is deleted",
     "traces, the last trace bundle, disk query cache rows and training logs older than the trace period",
 ]
 NOT_COVERED = ["conversation memory by age", "audit log", "evaluation reports", "config snapshots", "backups"]
@@ -224,17 +226,35 @@ def _purge_documents(container: Any, planned: RetentionPlan, result: dict[str, A
                 container.retrieval_engine.build()
                 container.orchestrator.take_derived_artifacts_after_rebuild(generation)
 
-            _attempt_all([
-                lambda: get_cache_manager().queries.invalidate_all(),
-                lambda: get_disk_query_cache().clear(),
-                lambda: container.memory.clear_all(),
-                # Before the rebuild, so a failed rebuild leaves no graph or
-                # tree text from the deleted documents.
-                lambda: container.orchestrator.forget_derived_artifacts(),
-                rebuild,
-                *[lambda doc_id=doc_id: container.ingest.remove_document_artifacts(doc_id) for doc_id in deleted],
-                *[lambda doc_id=doc_id: get_acl_store().delete(doc_id) for doc_id in deleted],
-            ])
+            cleared: dict[str, Any] = {}
+            try:
+                _attempt_all([
+                    lambda: get_cache_manager().queries.invalidate_all(),
+                    lambda: get_disk_query_cache().clear(),
+                    lambda: container.memory.clear_all(),
+                    # Before the rebuild, so a failed rebuild leaves no graph or
+                    # tree text from the deleted documents.
+                    lambda: container.orchestrator.forget_derived_artifacts(),
+                    # Finished answers saved elsewhere. A trace records no
+                    # source document ids, so every one is cleared (#210).
+                    lambda: cleared.update(traces_cleared=container.telemetry.clear()),
+                    lambda: cleared.update(trace_bundle_cleared=container.orchestrator.forget_trace_bundle()),
+                    lambda: cleared.update(training_log_files_cleared=get_decision_logger().clear()),
+                    rebuild,
+                    *[lambda doc_id=doc_id: container.ingest.remove_document_artifacts(doc_id) for doc_id in deleted],
+                    *[lambda doc_id=doc_id: get_acl_store().delete(doc_id) for doc_id in deleted],
+                ])
+            except Exception as exc:
+                result.update(cleared)
+                try:
+                    _audit_delete({"kind": "saved_answers", "stage": "failed", "error": type(exc).__name__,
+                                   **cleared}, user_id, ip_address, success=False)
+                except Exception:
+                    logger.exception("Could not audit a failed retention cleanup")
+                raise
+            result.update(cleared)
+            _audit_delete({"kind": "saved_answers", "documents_deleted": len(deleted), **cleared},
+                          user_id, ip_address)
 
 
 def _purge_traces(container: Any, planned: RetentionPlan, result: dict[str, Any],
@@ -296,6 +316,10 @@ def purge(container: Any, now: float | None = None, *, only_if_enforced: bool = 
             "traces_deleted": 0,
             "query_cache_rows_deleted": 0,
             "training_log_files_deleted": 0,
+            # Cleared because a document was deleted, whatever their age.
+            "traces_cleared": 0,
+            "trace_bundle_cleared": False,
+            "training_log_files_cleared": 0,
         }
         try:
             # Held from before the plan so an ingest build queued earlier

@@ -11,6 +11,7 @@ This module implements a SOTA Auto-RAG pipeline with:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -20,6 +21,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -103,6 +105,7 @@ from .smart_planner import compute_marginal_gain
 from .telemetry import (
     PUBLIC_PROVIDER_ERROR_MESSAGE,
     PipelineStep,
+    Trace,
     TelemetryStore,
     pipeline_step_to_public_dict,
 )
@@ -112,6 +115,10 @@ from .trace_export import TraceBundle, create_trace_bundle
 from .uncertainty_monitor import UncertaintyMonitor
 
 logger = logging.getLogger("autorag.pipeline")
+
+# The delete generation (``Orchestrator.derived_generation``) a request started
+# under. When a delete moves it, what the request saves afterwards keeps no answer.
+_REQUEST_DELETE_GENERATION: ContextVar[int | None] = ContextVar("request_delete_generation", default=None)
 
 
 def _pipeline_step_log_record(trace_id: str, step: PipelineStep) -> dict[str, Any]:
@@ -351,6 +358,32 @@ class _RedactingWriter:
 
         def call(*args: Any, **kwargs: Any) -> Any:
             return attr(*self._redactor.payload(list(args)), **self._redactor.payload(kwargs))
+
+        return call
+
+
+class _UnlessDeletedWriter:
+    """Passes a training-log entry through only while no delete has landed since the request began.
+
+    The check and the write hold the logger's lock, which a delete's clear also
+    takes after it moves the generation. An entry is either written before the
+    clear, which removes it, or dropped.
+    """
+
+    def __init__(self, target: Any, deleted: Callable[[], bool]) -> None:
+        self._target = target
+        self._deleted = deleted
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._target, name)
+        if not callable(attr):
+            return attr
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            with getattr(self._target, "_lock", None) or contextlib.nullcontext():
+                if self._deleted():
+                    return None
+                return attr(*args, **kwargs)
 
         return call
 
@@ -734,6 +767,23 @@ class Orchestrator:
         if self._source_screener.revision_moved(start):
             return True
         return report is not None and self._source_screener.policy() != report.policy
+
+    def _deleted_during_request(self) -> bool:
+        """True when a document delete has landed since this request started."""
+        start = _REQUEST_DELETE_GENERATION.get()
+        return start is not None and start != self._derived_generation
+
+    def _record_trace(self, *, steps: list[PipelineStep], **fields: Any) -> Trace:
+        """Record this request's trace, without its answer if a delete landed during the request.
+
+        A trace records no source document ids, so an answer finished after a
+        delete may quote the deleted text. The store asks under the lock its
+        ``clear`` takes, and a delete moves the generation before it clears.
+        So the trace is either written before the clear, which removes it, or
+        written after the move without its answer. The client's own response
+        is not changed.
+        """
+        return self._telemetry.record(steps=steps, drop_answer=self._deleted_during_request, **fields)
 
     def _artifact_is_current(self, doc_id: str) -> bool:
         """True only when a derived artifact provably came from the text now stored.
@@ -1454,6 +1504,7 @@ class Orchestrator:
         history_carried = bool(history)
         history, history_withheld = screen_history(history, history_key, proof_settings)
         history_note: dict[str, bool] = {}
+        delete_generation = _REQUEST_DELETE_GENERATION.set(self._derived_generation)
         try:
             result = await self._answer_screened(
                 query,
@@ -1479,6 +1530,8 @@ class Orchestrator:
             redactor.end_token_stream(discard=True)
             redactor.exception(exc)
             raise
+        finally:
+            _REQUEST_DELETE_GENERATION.reset(delete_generation)
         redactor.end_token_stream()
         result = redactor.result(result)
         if history_note.get("left_out"):
@@ -1685,7 +1738,7 @@ class Orchestrator:
             "pii_redacted": redactor.redacted,
             "conversation_id": conversation_id or "",
         }
-        trace = self._telemetry.record(
+        trace = self._record_trace(
             prompt=recorded_query,
             answer=answer,
             metrics=metrics,
@@ -1721,7 +1774,7 @@ class Orchestrator:
         if trace_id is None:
             trace_id = uuid.uuid4().hex[:16]
         # Training logs are flushed to disk; every value they get is redacted.
-        decision_log = redactor.writer(self._decision_logger)
+        decision_log = redactor.writer(_UnlessDeletedWriter(self._decision_logger, self._deleted_during_request))
 
         # Immediate cleanup check
         if trace_id in self._cancelled_traces:
@@ -2725,7 +2778,7 @@ class Orchestrator:
             no_evidence_response["metrics"]["duration_ms"] = no_evidence_response["metrics"]["total_duration_ms"]
             no_evidence_response["metrics"]["pii_redacted"] = redactor.redacted
             no_evidence_response["metrics"]["conversation_id"] = conversation_id or ""
-            trace = self._telemetry.record(
+            trace = self._record_trace(
                 prompt=recorded_query,
                 answer=no_evidence_response["answer"],
                 metrics=no_evidence_response["metrics"],
@@ -3573,7 +3626,7 @@ Some retrieved sources disagree.
                 self._forget_after_screening_change()
                 memory_result = None
 
-        trace = self._telemetry.record(
+        trace = self._record_trace(
             prompt=recorded_query,
             answer=answer,
             metrics={
@@ -3665,7 +3718,7 @@ Some retrieved sources disagree.
         if hasattr(self._retrieval, 'get_retrieval_mode_flags'):
             retrieval_mode_flags = self._retrieval.get_retrieval_mode_flags()
 
-        self._last_trace_bundle = create_trace_bundle(
+        bundle = create_trace_bundle(
             query=recorded_query,
             answer=answer,
             steps=steps_out,
@@ -3679,7 +3732,18 @@ Some retrieved sources disagree.
             citation_check=redactor.payload(citation_details),
             total_duration_ms=total_duration_ms,
         )
-        result["trace_bundle_available"] = True
+        # Not published if a delete landed during the request: it may quote the
+        # deleted text. Checked again after, for a delete that clears the
+        # bundle in between.
+        published = False
+        if not self._deleted_during_request():
+            self._last_trace_bundle = bundle
+            published = True
+            if self._deleted_during_request():
+                published = False
+                if self._last_trace_bundle is bundle:
+                    self._last_trace_bundle = None
+        result["trace_bundle_available"] = published
         result = redactor.result(result)
 
         # A result generated from an earlier index must not be stored under
@@ -3824,7 +3888,7 @@ Be helpful, accurate, and concise."""
                 # what this request just added.
                 self._forget_after_screening_change()
                 memory_result = None
-        trace = self._telemetry.record(
+        trace = self._record_trace(
             prompt=recorded_query,
             answer=answer,
             metrics={
@@ -3891,7 +3955,7 @@ Be helpful, accurate, and concise."""
         answer = f"I need a bit more information to answer your question effectively.\n\n**Clarification needed:** {clarification}"
         recorded_query = redactor.text(query)
 
-        trace = self._telemetry.record(
+        trace = self._record_trace(
             prompt=recorded_query,
             answer=answer,
             metrics={
@@ -3962,7 +4026,7 @@ Be helpful, accurate, and concise."""
         recorded_query = redactor.text(query)
         pii_redacted = redactor.redacted
 
-        trace = self._telemetry.record(
+        trace = self._record_trace(
             prompt=recorded_query,
             answer=answer,
             metrics={
@@ -4047,6 +4111,11 @@ Be helpful, accurate, and concise."""
             TraceBundle if available from last query, None otherwise
         """
         return self._last_trace_bundle
+
+    def forget_trace_bundle(self) -> bool:
+        """Drop the last trace bundle, for a document delete. Returns whether there was one."""
+        bundle, self._last_trace_bundle = self._last_trace_bundle, None
+        return bundle is not None
 
     def forget_trace_bundle_before(self, cutoff: datetime, dry_run: bool = False) -> bool:
         """Drop the last trace bundle if it was created before ``cutoff``, for retention.

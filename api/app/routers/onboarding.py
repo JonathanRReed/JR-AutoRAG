@@ -172,6 +172,7 @@ def clear_demo_corpus(
         _ensure_document_write_access(doc.id, request)
 
     removed: list = []
+    cleared: dict = {}
     try:
         for doc in demo_docs:
             container.document_store.delete(doc.id)
@@ -195,7 +196,7 @@ def clear_demo_corpus(
                 if first is not None:
                     raise first
 
-            _clean_up_after_delete(
+            cleared = _clean_up_after_delete(
                 container,
                 remove_acls=remove_acls,
                 remove_artifacts=[
@@ -206,5 +207,6 @@ def clear_demo_corpus(
         "source": "demo_clear",
         "documents": [{"id": doc.id, "title": doc.title} for doc in demo_docs],
         "count": deleted,
+        **cleared,
     })
     return {"deleted": deleted, "document_count": len(container.document_store.list())}
