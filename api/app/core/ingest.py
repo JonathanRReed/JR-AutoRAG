@@ -50,7 +50,7 @@ from .langextract_enricher import LangExtractEnricher
 from .local_first import LocalFirstRegistry
 from .markdown_text import is_markdown_upload, strip_markdown, without_markup_characters
 from .ocr import OCRRouter
-from .prompt_guard import ThreatLevel, get_prompt_guard, sanitize_at_ingest
+from .prompt_guard import ThreatLevel, sanitize_at_ingest
 from .retrieval import RetrievalEngine
 from .source_screening import (
     LANGEXTRACT_SKIPPED_KEY,
@@ -130,21 +130,31 @@ class IngestPipeline:
             source=f"document:{title}",
             wrap_delimiters=False,
         )
-        if injection_attempts:
-            threat_order = [ThreatLevel.NONE, ThreatLevel.LOW, ThreatLevel.MEDIUM, ThreatLevel.HIGH, ThreatLevel.CRITICAL]
-            highest_threat = max(injection_attempts, key=lambda attempt: threat_order.index(attempt.threat_level)).threat_level
-            meta["prompt_injection_detected"] = "true"
-            meta["prompt_injection_attempts"] = str(len(injection_attempts))
-            meta["prompt_injection_threat_level"] = highest_threat.value
-            guard_categories = {attempt.pattern_matched for attempt in injection_attempts}
-            meta[PROMPT_INJECTION_CATEGORIES_KEY] = ",".join(sorted(guard_categories))
+        guard_runs = [injection_attempts]
         # A Markdown upload keeps any marker the extractor is not sure about,
         # and a kept marker can split a phrase the checks look for. So for a
         # Markdown upload both checks also read the text with every markup
-        # character removed, which is what was stored before.
+        # character removed, which is what was stored before. The phrase guard
+        # is run on it the same way it was then, and what it finds is recorded
+        # with what it found in the stored text.
         markdown_upload = is_markdown_upload(meta)
         if markdown_upload:
-            self._add_guard_categories(meta, guard_categories, without_markup_characters(text))
+            _, markup_free_attempts = sanitize_at_ingest(
+                without_markup_characters(text),
+                source=f"document:{title}",
+                wrap_delimiters=False,
+            )
+            guard_runs.append(markup_free_attempts)
+        all_attempts = [attempt for run in guard_runs for attempt in run]
+        if all_attempts:
+            threat_order = [ThreatLevel.NONE, ThreatLevel.LOW, ThreatLevel.MEDIUM, ThreatLevel.HIGH, ThreatLevel.CRITICAL]
+            highest_threat = max(all_attempts, key=lambda attempt: threat_order.index(attempt.threat_level)).threat_level
+            meta["prompt_injection_detected"] = "true"
+            # The two runs mostly find the same phrases, so they are not added up.
+            meta["prompt_injection_attempts"] = str(max(len(run) for run in guard_runs))
+            meta["prompt_injection_threat_level"] = highest_threat.value
+            guard_categories = {attempt.pattern_matched for attempt in all_attempts}
+            meta[PROMPT_INJECTION_CATEGORIES_KEY] = ",".join(sorted(guard_categories))
         # Scan the text as submitted, before phrase filtering, for text
         # addressed to the assistant. The result is stored server-side and
         # bound to the stored text.
@@ -228,22 +238,6 @@ class IngestPipeline:
             content_hash=content_hash,
         )
 
-    @staticmethod
-    def _add_guard_categories(meta: dict[str, str], categories: set[str], plain_text: str) -> None:
-        """Record phrase-guard categories found only in the markup-free text."""
-        detections = [d for d in get_prompt_guard().detect(plain_text) if d[2] not in categories]
-        if not detections:
-            return
-        if meta.get("prompt_injection_detected") != "true":
-            threat_order = [ThreatLevel.NONE, ThreatLevel.LOW, ThreatLevel.MEDIUM, ThreatLevel.HIGH, ThreatLevel.CRITICAL]
-            meta["prompt_injection_detected"] = "true"
-            meta["prompt_injection_attempts"] = str(len(detections))
-            meta["prompt_injection_threat_level"] = max(
-                (level for _, level, _ in detections), key=threat_order.index
-            ).value
-        categories.update(name for _, _, name in detections)
-        meta[PROMPT_INJECTION_CATEGORIES_KEY] = ",".join(sorted(categories))
-
     def ingest_file(
         self,
         title: str,
@@ -274,6 +268,10 @@ class IngestPipeline:
                 ):
                     text = parser_result.text
                     preview_result = parser_result
+                    if is_markdown_upload(meta):
+                        # The stored text is the parser's from here on, not the
+                        # Markdown extractor's, so its "#" lines are headings.
+                        meta["extraction_method"] = f"{parser_result.provider}_text"
                 else:
                     preview_result = parser_result_from_text(
                         text=text,

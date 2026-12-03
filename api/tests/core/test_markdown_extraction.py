@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import random
+import re
 import time
 import tracemalloc
 from collections import Counter
@@ -18,7 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from app.core import markdown_text
+from app.core import markdown_text, prompt_guard
+from app.core.document_parser import parser_result_from_text
 from app.core.directive_detector import detect_assistant_directives
 from app.core.documents import DocumentStore
 from app.core.ingest import IngestPipeline
@@ -202,6 +204,34 @@ def test_markup_and_content(source: str, expected: str) -> None:
     assert strip_markdown(source) == expected
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # A link address with brackets in it is kept whole.
+        ("See [spec](https://example.invalid/a(b)*draft*).", "See [spec](https://example.invalid/a(b)*draft*)."),
+        ("[w](https://example.org/wiki/A_(b)) and *c*", "[w](https://example.org/wiki/A_(b)) and c"),
+        # A fence that opens on the line of an ordered item.
+        ("1. ```\n   # comment\n   ```", "1. \n   # comment\n   "),
+        ("10. ~~~\n    a*b*c\n    ~~~\nafter *x*", "10. ~~~\n    a*b*c\n    ~~~\nafter x"),
+        # Indented code after a blank line of a quote.
+        ("> Example\n>\n>     *literal*", " Example\n\n     *literal*"),
+        # "<pre>" and an HTML comment run to their end, blank lines included.
+        ("<pre>\n# comment\n\n# keep\n</pre>", "<pre>\n# comment\n\n# keep\n</pre>"),
+        ("<!-- note\n\n- *kept*\n-->\n\n*gone*", "<!-- note\n\n- *kept*\n-->\n\ngone"),
+        ("<!-- one line -->\n\n# Title", "<!-- one line -->\n\n Title"),
+        # A list marker inside a math block in a quote.
+        ("> $$\n> - c\n> $$", " $$\n - c\n $$"),
+        # An indented fence line inside a quoted fence does not close it.
+        ("- > ```\n  >     ```\n  > *literal*\n  > ```", " \n       ```\n   *literal*\n   "),
+        # Old Mac line endings are line endings.
+        ("```\r    ```\rprint(`x`)\r```\r", "\r    ```\rprint(`x`)\r\r"),
+        ("# Title\r*bold* text\r- item\r", " Title\rbold text\ritem\r"),
+    ],
+)
+def test_content_found_in_the_last_review_is_kept(source: str, expected: str) -> None:
+    assert strip_markdown(source) == expected
+
+
 def test_fenced_code_is_kept_byte_for_byte() -> None:
     code = "# heading?\n> quote?\n- item?\n**bold?** `tick` a*b*c\n"
     assert strip_markdown(f"```python\n{code}```\n") == f"python\n{code}\n"
@@ -245,7 +275,7 @@ def test_crlf_line_endings_are_kept() -> None:
 
 _PIECES = [
     "#", "##", "### ", "*", "**", "***", "`", "``", "```", "~~~", ">", "> ", "- ", "* ", "-", "+ ",
-    "$", "$$", "\\", "_", " ", "  ", "    ", "\t", "\n", "\n\n", "\r\n", "a", "b", "C", "5", "x",
+    "$", "$$", "\\", "_", " ", "  ", "    ", "\t", "\n", "\n\n", "\r\n", "\r", "<pre>", "</pre>", "a", "b", "C", "5", "x",
     "word", "(", ")", ".", "!", "[", "]", "<!--", "-->", "1. ", "|", "é",
 ]
 
@@ -262,6 +292,9 @@ _SAMPLES = (
     + [path.read_text() for path in CORPUS_FILES]
     + _random_documents(3000)
 )
+
+
+_LINE_END = re.compile(r"\r\n|\n|\r")
 
 
 def _deleted_characters(source: str, result: str) -> Counter[str]:
@@ -283,10 +316,15 @@ def test_only_markup_characters_are_deleted(index: int) -> None:
         assert set(deleted) <= set("#*`>- "), (source, result, deleted)
         # A space is removed only as part of a "- " bullet.
         assert deleted[" "] <= deleted["-"], (source, result, deleted)
-        # Lines stay lines, and a dash is only removed from the markers at the
-        # start of its line, never from the text after them.
-        source_lines, result_lines = source.split("\n"), result.split("\n")
+        # Lines stay lines and every line ending is kept as written. "\n",
+        # "\r\n" and a lone "\r" are read the same way, so the result is the
+        # result for the same lines ending in "\n", with the endings put back.
+        source_lines, endings = _LINE_END.split(source), _LINE_END.findall(source)
+        result_lines = strip_markdown("\n".join(source_lines)).split("\n")
         assert len(source_lines) == len(result_lines), (source, result)
+        assert result == "".join(line + end for line, end in zip(result_lines, endings + [""])), (source, result)
+        # A dash is only removed from the markers at the start of its line,
+        # never from the text after them.
         for before, after in zip(source_lines, result_lines):
             markers = len(before) - len(before.lstrip(" \t>-*"))
             gone = _deleted_characters(before, after)
@@ -528,6 +566,47 @@ def test_markdown_upload_records_guard_categories_from_the_markup_free_text(tmp_
     assert "instruction_override" in doc.metadata["prompt_injection_categories"].split(",")
 
 
+def test_the_phrase_guard_reads_the_markup_free_text_the_way_it_read_the_old_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The guard replaces what one rule matches before the next rule runs, so a
+    later rule can match only after an earlier one. The old text went through
+    that, and the markup-free text goes through the same call."""
+    guard = prompt_guard.PromptGuard(
+        patterns=[
+            ("green", prompt_guard.ThreatLevel.MEDIUM, "data_exfil"),
+            ("red", prompt_guard.ThreatLevel.MEDIUM, "data_exfil"),
+            (r"\[FILTERED\]blue", prompt_guard.ThreatLevel.CRITICAL, "instruction_override"),
+        ],
+        log_attempts=False,
+    )
+    monkeypatch.setattr(prompt_guard, "get_prompt_guard", lambda: guard)
+    _, old_attempts = sanitize_at_ingest(old_replace("green and re#dblue"), wrap_delimiters=False)
+    _, doc = _upload(tmp_path, b"green and re#dblue")
+    assert "re#dblue" in doc.text
+    assert set(doc.metadata["prompt_injection_categories"].split(",")) == {a.pattern_matched for a in old_attempts}
+    assert doc.metadata["prompt_injection_threat_level"] == "critical"
+    assert doc.metadata["prompt_injection_attempts"] == str(len(old_attempts))
+
+
+def test_text_a_parser_put_in_place_of_the_extracted_text_keeps_its_headings(tmp_path: Path) -> None:
+    store = DocumentStore(tmp_path / "documents.db")
+    pipeline = IngestPipeline(store, _NoIndex(), data_dir=tmp_path)
+    parsed = parser_result_from_text("Intro\n\n# Real Title\n\nBody.", provider="docling", engine="stub", confidence=1.0)
+    pipeline._parser_router.parse = lambda content, metadata: parsed
+    result = pipeline.ingest_file(
+        title="Notes",
+        content=b"Intro\n\n# Real Title\n\nBody.",
+        metadata={"filename": "notes.md", "content_type": "text/markdown"},
+        sync=True,
+    )
+    doc = store.get(result.document_id)
+    assert doc is not None
+    assert doc.metadata["extraction_method"] == "docling_text"
+    assert "# Real Title" in doc.text
+    assert "Document: Real Title" in doc.text
+
+
 def test_prompt_guard_filters_system_markup_kept_in_a_code_block(tmp_path: Path) -> None:
     """A "### System" heading is stored without its marker. In a code block it is kept,
     and the phrase guard then replaces it, as it does for pasted text."""
@@ -574,10 +653,30 @@ def test_a_line_longer_than_the_bound_keeps_its_stars_and_backticks() -> None:
     assert strip_markdown("- " + line + "\n\n*short* line") == line + "\n\nshort line"
 
 
-def test_a_paragraph_longer_than_the_bound_is_read_in_parts(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_paragraph_longer_than_the_bound_keeps_its_stars_and_backticks(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(markdown_text, "_MAX_INLINE_CHARS", 64)
-    source = "the *pump* and the `valve`\n" * 40
-    assert strip_markdown(source) == "the pump and the valve\n" * 40
+    long_paragraph = "the *pump* and the `valve`\n" * 40
+    assert strip_markdown(long_paragraph + "\nthe *next* one") == long_paragraph + "\nthe next one"
+    # Line markers still go. Only the stars and backticks are left alone.
+    quoted = "> the *pump* and the `valve`\n" * 40
+    assert strip_markdown(quoted) == " the *pump* and the `valve`\n" * 40
+
+
+def test_a_code_span_is_not_cut_where_a_long_paragraph_is(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Cutting the paragraph before the code span would leave "*literal*"
+    # looking like emphasis.
+    monkeypatch.setattr(markdown_text, "_MAX_INLINE_CHARS", 64)
+    source = "a " * 30 + "\nUse `x\nthe *literal*` here."
+    assert strip_markdown(source) == source
+
+
+def test_line_prefixes_count_toward_the_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(markdown_text, "_MAX_INLINE_CHARS", 64)
+    extractor = markdown_text._Extractor()
+    extractor.feed("- intro", "\n")
+    for _ in range(8):
+        extractor.feed(" " * 40 + "> x", "\n")
+        assert sum(len(kept) + len(text) for kept, text, _ in extractor.paragraph) <= 64
 
 
 def test_one_long_line_does_not_use_memory_in_proportion_to_its_markup() -> None:
@@ -602,6 +701,6 @@ def test_many_short_lines_do_not_use_memory_in_proportion_to_the_file(monkeypatc
     finally:
         tracemalloc.stop()
     # The output, one bounded paragraph, and the pieces StringIO holds before it
-    # joins them, which is under 4 MiB on Python 3.11 and less on later versions.
+    # joins them, which is about 5 MiB on Python 3.11 and less on later versions.
     # It was about 110 times the input before, so about 56 MiB here.
     assert peak < 16 * 1024 * 1024

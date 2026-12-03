@@ -32,18 +32,21 @@ _HEADING = re.compile(r"^#{1,6}(?=[ \t]|$)")
 _ORDERED_ITEM = re.compile(r"^\d{1,9}[.)](?:[ \t]|$)")
 _PLUS_ITEM = re.compile(r"^\+(?:[ \t]|$)")
 _HTML_BLOCK = re.compile(r"^<(?:!|/?[A-Za-z][A-Za-z0-9-]*(?:[ \t/>]|$))")
+# An HTML block that runs to its closing tag, blank lines included.
+_RAW_HTML_OPEN = re.compile(r"<(pre|script|style|textarea)(?:[ \t>]|$)")
+_LINE_END = re.compile(r"\r\n|\n|\r")
 # What the inline pass stops at: a backslash escape, a backtick run, a star
-# run, a "$", an HTML tag or autolink, and a link destination.
+# run, a "$", an HTML tag or autolink, and a link destination, which may hold
+# one pair of brackets as in "](https://example.org/a_(b))".
 _INLINE_TOKEN = re.compile(
-    r"\\[!-/:-@\[-`{-~]|`+|\*+|\$|<[A-Za-z/!?][^<>\n]*>|\]\([^()\s]*\)"
+    r"\\[!-/:-@\[-`{-~]|`+|\*+|\$|<[A-Za-z/!?][^<>\n]*>|\]\((?:[^()\s]|\([^()\s]*\))*\)"
 )
 # Deeper nesting than this is left as written, so one long line stays linear.
 _MAX_LINE_MARKERS = 16
 # The inline pass holds a few small objects for each star and backtick it
 # reads. It reads at most this many characters at a time, so a hostile file
-# cannot make it hold them for the whole file. A paragraph longer than this
-# is read in parts, and a single line longer than this keeps its stars and
-# backticks.
+# cannot make it hold them for the whole file. A paragraph or a line longer
+# than this keeps its stars and backticks.
 _MAX_INLINE_CHARS = 256 * 1024
 # Emphasis opens before a word and closes after one. A star next to anything
 # else, as in "(*)", "*.py" or "SELECT *, COUNT(*)", is text.
@@ -77,13 +80,10 @@ def strip_markdown(text: str) -> str:
     """Return ``text`` with its Markdown markup removed and everything else kept."""
     extractor = _Extractor()
     start = 0
-    while True:
-        end = text.find("\n", start)
-        if end == -1:
-            extractor.feed(text[start:])
-            break
-        extractor.feed(text[start:end])
-        start = end + 1
+    for ending in _LINE_END.finditer(text):
+        extractor.feed(text[start : ending.start()], ending.group())
+        start = ending.end()
+    extractor.feed(text[start:], "")
     extractor.flush()
     return extractor.out.getvalue()
 
@@ -101,30 +101,49 @@ class _Extractor:
         # The output is written as it is read, so memory does not grow with
         # the number of lines.
         self.out = io.StringIO()
-        self.wrote_line = False
-        # Lines of the paragraph being read: (kept prefix, text, "\r" or "").
+        # Lines of the paragraph being read: (kept prefix, text, line ending).
         self.paragraph: list[tuple[str, str, str]] = []
         self.paragraph_chars = 0
         self.paragraph_depth = 0
+        # True while the rest of a paragraph too long for the inline pass is read.
+        self.overflow = False
         self.fence: _Fence | None = None
         self.in_math = False
+        self.math_depth = 0
         self.in_html = False
+        # The text that ends a "<pre>" block or an HTML comment, while one is open.
+        self.html_end: str | None = None
         # Column where the text of the current list item starts, or None outside a list.
         self.list_indent: int | None = None
         self.previous = _BLANK
 
-    def feed(self, line: str) -> None:
-        body, cr = (line[:-1], "\r") if line.endswith("\r") else (line, "")
-
+    def feed(self, body: str, cr: str) -> None:
+        """Read one line. ``cr`` is its line ending, kept as written."""
         if self.fence is not None and self._feed_fenced(body, cr):
+            return
+
+        if self.html_end is not None:
+            if self.html_end in body.lower():
+                self.html_end = None
+            self._literal(body + cr, _OTHER)
             return
 
         if not body.strip():
             self.flush()
-            self._write(line)
+            self.out.write(body + cr)
             self.previous = _BLANK
             self.in_html = False
             return
+
+        if self.in_math:
+            kept, rest, depth = _strip_quote_markers(body, self.math_depth)
+            if depth == self.math_depth:
+                if rest.strip() == "$$":
+                    self.in_math = False
+                self._literal(kept + rest + cr, _OTHER)
+                return
+            # The quote the math was in has ended, and the math with it.
+            self.in_math = False
 
         indent = _indent_width(body)
         if self.list_indent is not None and indent < self.list_indent and self.previous != _PARAGRAPH:
@@ -141,34 +160,54 @@ class _Extractor:
         if rest is None:  # a thematic break
             self._literal(kept + cr, _OTHER)
             return
+        if depth and not bullet and not rest.strip():
+            # A quote marker with nothing after it is a blank line of the quote.
+            self.flush()
+            self.out.write(kept + rest + cr)
+            self.previous = _BLANK
+            self.in_html = False
+            return
         if depth and not bullet and _indent_width(rest) >= 5 and self.previous != _PARAGRAPH:
             self._literal(kept + rest + cr, _CODE)
             return
 
-        if self.in_math or rest.strip() == "$$":
-            if rest.strip() == "$$":
-                self.in_math = not self.in_math
+        if rest.strip() == "$$":
+            self.in_math = True
+            self.math_depth = depth
             self._literal(kept + rest + cr, _OTHER)
             return
 
         if self.in_html or (not bullet and _HTML_BLOCK.match(rest.lstrip(" \t"))):
-            self.in_html = True
+            raw, self.html_end = _raw_html_end(rest)
+            self.in_html = not raw
             self._literal(kept + rest + cr, _OTHER)
             return
 
-        match = _FENCE_OPEN.match(rest)
+        lead_len = len(rest) - len(rest.lstrip(" \t"))
+        # A fence can open on the line of an ordered item, as in "1. ```".
+        item_end = 0
+        if not bullet:
+            item = _ORDERED_ITEM.match(rest[lead_len:]) or _PLUS_ITEM.match(rest[lead_len:])
+            if item and (_indent_width(rest[:lead_len]) <= 3 or self.list_indent is not None):
+                item_end = lead_len + item.end()
+        match = _FENCE_OPEN.match(rest[item_end:])
         if match and not (match.group(2)[0] == "`" and "`" in match.group(3)):
             marker = match.group(2)
+            code = rest[item_end:].replace("`", "") if marker[0] == "`" else rest[item_end:]
+            if item_end:
+                start = len(body) - len(rest)
+                self.list_indent = _indent_width(body[: start + item_end])
+                self.fence = _Fence(marker[0], len(marker), depth, _width(body[start : start + item_end]))
+                self._literal(kept + rest[:item_end] + code + cr, _OTHER)
+                return
             fence_column = _indent_width(body[: len(body) - len(rest)] + match.group(1))
             if self.list_indent is not None and not bullet and fence_column < self.list_indent:
                 self.list_indent = None
             if _indent_width(match.group(1)) <= 3 or self.list_indent is not None:
                 self.fence = _Fence(marker[0], len(marker), depth, self.list_indent or 0)
-                opened = rest.replace("`", "") if marker[0] == "`" else rest
-                self._literal(kept + opened + cr, _OTHER)
+                self._literal(kept + code + cr, _OTHER)
                 return
 
-        lead_len = len(rest) - len(rest.lstrip(" \t"))
         heading = _HEADING.match(rest[lead_len:]) if _indent_width(rest[:lead_len]) <= 3 else None
         if heading:
             content = rest[lead_len + heading.end() :]
@@ -178,46 +217,48 @@ class _Extractor:
             )
             return
 
-        if not bullet:
-            item = _ORDERED_ITEM.match(rest[lead_len:]) or _PLUS_ITEM.match(rest[lead_len:])
-            if item and (_indent_width(rest[:lead_len]) <= 3 or self.list_indent is not None):
-                bullet = True
-                self.list_indent = _indent_width(body[: len(body) - len(rest) + lead_len + item.end()])
+        if item_end:
+            bullet = True
+            self.list_indent = _indent_width(body[: len(body) - len(rest) + item_end])
 
         # Emphasis and code spans can run over the lines of one paragraph,
         # but not from one list item or quote into the next.
         if bullet or (depth and depth != self.paragraph_depth):
             self.flush()
-        if self.paragraph and self.paragraph_chars + len(rest) >= _MAX_INLINE_CHARS:
-            self.flush()
+        size = len(kept) + len(rest) + len(cr)
+        if self.overflow or (self.paragraph and self.paragraph_chars + size > _MAX_INLINE_CHARS):
+            # The paragraph is too long to read in one piece, and a code span
+            # or emphasis could cross any place it was cut. So all of it is
+            # written as it is, with only its line markers removed.
+            paragraph_depth = self.paragraph_depth
+            self.flush(as_written=True)
+            self.paragraph_depth = depth or paragraph_depth
+            self.out.write(kept + rest + cr)
+            self.previous = _PARAGRAPH
+            return
         self.paragraph_depth = depth or self.paragraph_depth
         self.paragraph.append((kept, rest, cr))
-        self.paragraph_chars += len(rest) + 1
+        self.paragraph_chars += size
         self.previous = _PARAGRAPH
 
-    def flush(self) -> None:
-        """Run the inline pass over the paragraph read so far and write its lines."""
-        if not self.paragraph:
-            return
-        texts = [text for _, text, _ in self.paragraph]
-        stripped = _strip_inline("\n".join(texts)).split("\n")
-        if len(stripped) != len(texts):  # the inline pass never removes a newline
-            stripped = texts
-        for (kept, _, cr), text in zip(self.paragraph, stripped):
-            self._write(kept + text + cr)
-        self.paragraph = []
+    def flush(self, as_written: bool = False) -> None:
+        """Write the paragraph read so far. The inline pass runs over it unless ``as_written``."""
+        self.overflow = as_written
+        paragraph, self.paragraph = self.paragraph, []
         self.paragraph_chars = 0
         self.paragraph_depth = 0
-
-    def _write(self, line: str) -> None:
-        if self.wrote_line:
-            self.out.write("\n")
-        self.out.write(line)
-        self.wrote_line = True
+        if not paragraph:
+            return
+        texts = [text for _, text, _ in paragraph]
+        stripped = texts if as_written else _strip_inline("\n".join(texts)).split("\n")
+        if len(stripped) != len(texts):  # the inline pass never removes a newline
+            stripped = texts
+        for (kept, _, cr), text in zip(paragraph, stripped):
+            self.out.write(kept + text + cr)
 
     def _literal(self, text: str, kind: int) -> None:
         self.flush()
-        self._write(text)
+        self.out.write(text)
         self.previous = kind
 
     def _feed_fenced(self, body: str, cr: str) -> bool:
@@ -237,9 +278,7 @@ class _Extractor:
             if fence.char == "`":
                 rest = rest.replace("`", "")
             self.fence = None
-        self.flush()
-        self._write(kept + rest + cr)
-        self.previous = _OTHER
+        self._literal(kept + rest + cr, _OTHER)
         return True
 
     def _strip_line_markers(self, body: str, base: int) -> tuple[str, str | None, int, bool]:
@@ -291,6 +330,27 @@ def _is_break(rest: str, char: str) -> bool:
     return rest.startswith(char) and not rest.strip(char + " \t") and rest.count(char) >= 3
 
 
+def _raw_html_end(rest: str) -> tuple[bool, str | None]:
+    """Whether ``rest`` opens an HTML block that runs to a closing tag, and the tag if it is still open."""
+    opened = rest.lstrip(" \t").lower()
+    if opened.startswith("<!--"):
+        end, after = "-->", 4
+    else:
+        tag = _RAW_HTML_OPEN.match(opened)
+        if tag is None:
+            return False, None
+        end, after = "</" + tag.group(1) + ">", tag.end()
+    return True, None if end in opened[after:] else end
+
+
+def _width(text: str) -> int:
+    """Number of columns ``text`` takes, with tabs every four."""
+    width = 0
+    for char in text:
+        width += 4 - width % 4 if char == "\t" else 1
+    return width
+
+
 def _indent_width(text: str) -> int:
     width = 0
     for char in text:
@@ -323,8 +383,11 @@ def _strip_quote_markers(body: str, limit: int, first_indent: int = 3) -> tuple[
 
 def _closes_fence(rest: str, fence: _Fence) -> bool:
     candidate = rest.strip(" \t")
+    # After a quote marker the indent is counted from the marker, and one
+    # space of it belongs to the marker.
+    limit = 4 if fence.quote_depth else fence.list_indent + 3
     return (
-        _indent_width(rest) <= fence.list_indent + 3
+        _indent_width(rest) <= limit
         and len(candidate) >= fence.length
         and candidate == fence.char * len(candidate)
     )
