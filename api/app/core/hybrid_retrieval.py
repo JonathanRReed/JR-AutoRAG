@@ -1330,6 +1330,12 @@ class HybridRetrievalEngine:
         if not docs:
             return
         docs = [Document(doc.id, doc.title, doc.text, dict(doc.metadata)) for doc in docs]
+        # A document deleted or replaced since it was handed in is not
+        # stamped, chunked or embedded (#209). If the index still holds its old
+        # chunks, the mutation boundary sees the mismatch and discards it.
+        docs = self._still_stored(docs)
+        if not docs:
+            return
 
         doc_ids = {doc.id for doc in docs if doc.id}
         with self._index_lock:
@@ -1373,13 +1379,6 @@ class HybridRetrievalEngine:
                         self._doc_content_hashes.pop(doc_id, None)
                     self._chunk_heading_tokens = {}
 
-        # A document deleted or replaced since it was handed in is not
-        # chunked or embedded (#209). Its entry in the source hashes no longer
-        # matches the store, so the mutation boundary discards this index.
-        docs = self._still_stored(docs)
-        if not docs:
-            return
-
         self._init_models()
         chunker = get_chunker(
             strategy=self._config.chunking_strategy,
@@ -1393,6 +1392,12 @@ class HybridRetrievalEngine:
 
         for doc in docs:
             if not doc.text.strip():
+                continue
+            # A semantic chunker sends the text to the embedder. A document
+            # deleted or replaced while an earlier one was chunked is skipped,
+            # and its stamped hash makes the mutation boundary discard this index.
+            stored = self._docs.get(doc.id)
+            if stored is None or stored.text != doc.text:
                 continue
             chunks = chunker.chunk(doc.text)
             for chunk in chunks:

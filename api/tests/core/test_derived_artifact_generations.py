@@ -561,6 +561,44 @@ def test_index_documents_skips_document_deleted_before_it_ran(tmp_path):
     engine.index_documents([late])
 
     assert not any(MARKER in text for call in embedder.calls for text in call)
+    # The index it found is still current, so it is kept.
+    assert {doc_id for doc_id, _ in engine.get_chunk_records()} == {"alpha", "bravo", "charlie"}
+
+
+def test_index_documents_skips_a_document_deleted_while_an_earlier_one_is_chunked(tmp_path, monkeypatch):
+    """A semantic chunker embeds as it chunks, so the check comes before each document."""
+    import app.core.hybrid_retrieval as hybrid
+
+    embedder = RecordingEmbedder()
+    store, engine = _rebuild_engine(tmp_path, embedder)
+    engine.build()
+    embedder.calls.clear()
+    first = Document(id="first", title="First", text="First arrival.", metadata={})
+    second = Document(id="second", title="Second", text=f"{MARKER} second arrival.", metadata={})
+    store.upsert(first)
+    store.upsert(second)
+    chunked: list[str] = []
+    real_get_chunker = hybrid.get_chunker
+
+    def chunker_that_deletes(**kwargs):
+        chunker = real_get_chunker(**kwargs)
+        real_chunk = chunker.chunk
+
+        def chunk(text):
+            if not chunked:
+                store.delete("second")
+            chunked.append(text)
+            return real_chunk(text)
+
+        chunker.chunk = chunk
+        return chunker
+
+    monkeypatch.setattr(hybrid, "get_chunker", chunker_that_deletes)
+
+    engine.index_documents([first, second])
+
+    assert chunked == [first.text]
+    assert not any(MARKER in text for call in embedder.calls for text in call)
 
 
 def test_index_documents_recovery_does_not_reembed_a_replaced_document(tmp_path):
