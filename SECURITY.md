@@ -254,6 +254,16 @@ server {
 }
 ```
 
+#### Check the key exchange
+
+Hybrid post-quantum key exchange (X25519MLKEM768) comes from the proxy's TLS library, not from JR AutoRAG. nginx with OpenSSL 3.5 or later and Caddy built with Go 1.24 or later offer it by default. Confirm what a client actually negotiates from another machine:
+
+```bash
+openssl s_client -connect api.yourdomain.com:443 -groups X25519MLKEM768:X25519 </dev/null 2>/dev/null | grep -E "Negotiated TLS1.3 group|Server Temp Key"
+```
+
+`X25519MLKEM768` means hybrid. `X25519` means classical. Run this from the client network, not from behind another TLS-intercepting proxy. If Cloudflare sits in front, check the origin connection separately: the browser-to-Cloudflare leg says nothing about Cloudflare-to-origin.
+
 #### Caddy Configuration (Simpler)
 
 ```caddyfile
