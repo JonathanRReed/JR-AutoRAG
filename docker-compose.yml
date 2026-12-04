@@ -2,8 +2,11 @@ version: '3.9'
 services:
   api:
     build: ./api
+    # Loopback only: the API carries documents and API keys over plain HTTP.
+    # Reach it from another machine through a host-side TLS reverse proxy or
+    # `tailscale serve`; the machine's Tailscale IP on this port will not answer.
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       JR_DATA_DIR: /data
       AUTORAG_EXPOSE: "true"
@@ -16,7 +19,7 @@ services:
       context: .
       dockerfile: Dockerfile.web
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       - api
     environment:

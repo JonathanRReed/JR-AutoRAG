@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -53,6 +54,15 @@ def test_compose_requires_api_keys_for_published_api() -> None:
     assert 'AUTORAG_EXPOSE: "true"' in compose
     assert 'AUTORAG_AUTH_ENABLED: "true"' in compose
     assert "AUTORAG_API_KEYS: ${AUTORAG_API_KEYS:?" in compose
+
+
+def test_compose_publishes_ports_on_loopback_only() -> None:
+    compose = (REPO_ROOT / "docker-compose.yml").read_text()
+    published = re.findall(r'^\s*-\s*"?([\w.:]+:\d+)"?\s*$', compose, flags=re.MULTILINE)
+
+    assert published, "expected published ports in docker-compose.yml"
+    for port in published:
+        assert port.startswith("127.0.0.1:"), f"{port} is published beyond loopback"
 
 
 @pytest.mark.asyncio
