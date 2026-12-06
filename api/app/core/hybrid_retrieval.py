@@ -2428,6 +2428,7 @@ class HybridRetrievalEngine:
         if literal_hits:
             self._last_cache["literal_hits"] = literal_hits
 
+        # Handle fallback cases
         if not dense_results and not sparse_results and not literal_results:
             return []
 
