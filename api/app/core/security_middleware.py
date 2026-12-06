@@ -22,6 +22,10 @@ from .audit import get_audit_log
 from .auth import get_auth
 from .rate_limiter import get_rate_limiter
 
+# =============================================================================
+# Configuration
+# =============================================================================
+
 DEFAULT_ALLOWED_ORIGINS = [
     "http://localhost:3000",
     "http://localhost:3001",
@@ -151,6 +155,7 @@ async def verify_api_key(
     auth = get_auth()
     path = request.url.path
 
+    # Default user context to None for downstream consumers
     request.state.user_id = None
     request.state.scopes = []
 
