@@ -43,25 +43,20 @@ class AbstentionResult:
 @dataclass
 class AbstentionConfig:
     """Configuration for abstention rules."""
-    # Enable/disable abstention entirely
     enabled: bool = True
 
     # Coverage thresholds (relaxed to avoid false positives)
     min_coverage_ratio: float = 0.15  # Was 0.3 - too aggressive
     min_plan_coverage_ratio: float = 0.2  # Was 0.4 - too aggressive
 
-    # Chunk quality thresholds
     min_chunks_required: int = 1
     min_avg_chunk_score: float = 0.1  # Was 0.3 - scores can be low but still relevant
 
-    # Retrieval verdict settings
     abstain_on_incorrect: bool = True
     abstain_on_low_coverage: bool = False  # Was True - too aggressive
 
-    # Confidence thresholds
     min_verdict_confidence: float = 0.6  # Was 0.4 - require higher confidence to abstain
 
-    # Response templates
     insufficient_evidence_response: str = (
         "I cannot provide a reliable answer to this question because the "
         "available documents do not contain sufficient relevant information. "
@@ -131,7 +126,6 @@ class AbstentionRules:
             "verdict_confidence": round(verdict_confidence, 3),
         }
 
-        # Check 1: No chunks at all
         if len(chunks) < self.config.min_chunks_required:
             return AbstentionResult(
                 should_abstain=True,
@@ -141,7 +135,6 @@ class AbstentionRules:
                 suggested_response=self.config.no_documents_response,
             )
 
-        # Check 2: Very low average chunk scores
         avg_score = sum(c.score for c in chunks) / len(chunks) if chunks else 0
         details["avg_chunk_score"] = round(avg_score, 3)
 
@@ -154,7 +147,6 @@ class AbstentionRules:
                 suggested_response=self.config.insufficient_evidence_response,
             )
 
-        # Check 3: Coverage too low
         if coverage_ratio < self.config.min_coverage_ratio:
             details["coverage_gap"] = round(
                 self.config.min_coverage_ratio - coverage_ratio, 3
@@ -167,7 +159,6 @@ class AbstentionRules:
                 suggested_response=self.config.insufficient_evidence_response,
             )
 
-        # Check 4: Plan coverage too low
         if plan_coverage_ratio < self.config.min_plan_coverage_ratio:
             details["plan_coverage_gap"] = round(
                 self.config.min_plan_coverage_ratio - plan_coverage_ratio, 3
@@ -180,7 +171,6 @@ class AbstentionRules:
                 suggested_response=self.config.insufficient_evidence_response,
             )
 
-        # Check 5: Retrieval verdict is INCORRECT with high confidence
         if retrieval_verdict:
             from .retrieval_evaluator import RetrievalVerdict
 
@@ -211,7 +201,6 @@ class AbstentionRules:
                     suggested_response=self.config.insufficient_evidence_response,
                 )
 
-        # All checks passed - do not abstain
         return AbstentionResult(
             should_abstain=False,
             confidence=0.0,
@@ -249,7 +238,6 @@ class AbstentionRules:
         return response
 
 
-# Singleton for easy access
 _abstention_rules: AbstentionRules | None = None
 
 

@@ -135,14 +135,12 @@ class RAGDecisionLogger:
         self.log_dir = Path(log_dir) if log_dir is not None else data_path("rag_training_logs")
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
-        # In-memory buffers
         self._gate_logs: list[GateDecisionLog] = []
         self._route_logs: list[RouteDecisionLog] = []
         self._verdict_logs: list[RetrievalVerdictLog] = []
         self._quality_logs: list[AnswerQualityLog] = []
         self._hard_negatives: list[HardNegativeExample] = []
 
-        # Auto-flush threshold
         self._flush_threshold = 100
         # Held by ``clear`` and by a request's writer around each entry, so an
         # entry is either cleared by a delete or written after it under the
@@ -285,13 +283,11 @@ class RAGDecisionLogger:
                 return log.request_id == request_id
             return log.query == query
 
-        # Update gate logs
         for log in self._gate_logs[-10:]:  # Check recent logs
             if owns(log):
                 log.outcome_quality = outcome_quality
                 break
 
-        # Update route logs
         for log in self._route_logs[-10:]:
             if owns(log):
                 log.outcome_quality = outcome_quality
@@ -392,7 +388,6 @@ class RAGDecisionLogger:
         }
 
 
-# Global logger instance
 _decision_logger: RAGDecisionLogger | None = None
 
 

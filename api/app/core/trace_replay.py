@@ -23,15 +23,11 @@ if TYPE_CHECKING:
     from .orchestrator import Orchestrator
 
 
-# =============================================================================
-# Delta Types
-# =============================================================================
-
 @dataclass
 class RetrievalDelta:
     """Differences in retrieval results between two runs."""
-    added_docs: list[str]  # Doc IDs in new but not old
-    removed_docs: list[str]  # Doc IDs in old but not new
+    added_docs: list[str]
+    removed_docs: list[str]
     score_changes: dict[str, tuple[float, float]]  # doc_id -> (old_score, new_score)
     position_changes: dict[str, tuple[int, int]]  # doc_id -> (old_pos, new_pos)
 
@@ -150,10 +146,6 @@ class OutputDelta:
         )
 
 
-# =============================================================================
-# Trace Diff
-# =============================================================================
-
 @dataclass
 class TraceDiff:
     """Complete diff between two trace bundles."""
@@ -236,23 +228,19 @@ class TraceDiffer:
         Returns:
             TraceDiff with detailed comparison
         """
-        # Extract IDs
         trace_a_id = trace_a.get("trace_id", "unknown")
         trace_b_id = trace_b.get("trace_id", "unknown")
 
-        # Compare configs
         config_a = trace_a.get("config_snapshot", {})
         config_b = trace_b.get("config_snapshot", {})
         config_identical = (
             config_a.get("snapshot_id") == config_b.get("snapshot_id")
         )
 
-        # Compare corpus
         corpus_a = config_a.get("corpus_hash", "")
         corpus_b = config_b.get("corpus_hash", "")
         corpus_identical = corpus_a == corpus_b
 
-        # Compute deltas
         retrieval = self._diff_retrieval(
             trace_a.get("retrieval", {}),
             trace_b.get("retrieval", {}),
@@ -306,7 +294,6 @@ class TraceDiffer:
         added = list(ids_b - ids_a)
         removed = list(ids_a - ids_b)
 
-        # Score changes for common docs
         score_changes = {}
         for doc_id in ids_a & ids_b:
             score_a = docs_a[doc_id].get("score", 0)
@@ -314,7 +301,6 @@ class TraceDiffer:
             if abs(score_a - score_b) > 0.001:
                 score_changes[doc_id] = (score_a, score_b)
 
-        # Position changes
         order_a = list(docs_a.keys())
         order_b = list(docs_b.keys())
         position_changes = {}
@@ -440,10 +426,6 @@ class TraceDiffer:
         )
 
 
-# =============================================================================
-# Trace Replayer
-# =============================================================================
-
 @dataclass
 class ReplayResult:
     """Result of replaying a trace."""
@@ -534,7 +516,6 @@ class TraceReplayer:
         saved_provider = getattr(self._orchestrator, "_provider", None)
 
         try:
-            # Extract original query and configuration
             query = trace_bundle.get("query", "")
             config_snapshot = trace_bundle.get("config_snapshot")
 
@@ -552,17 +533,14 @@ class TraceReplayer:
 
             config_snapshot_applied, config_snapshot_error = self._apply_config_snapshot(config_snapshot)
 
-            # Run the query
             result = await self._orchestrator.answer(
                 query=query,
                 trace_id=f"replay_{original_trace_id}",
             )
 
-            # Get the new trace
             new_trace = result.get("trace_bundle", {})
             replay_trace_id = new_trace.get("trace_id", "unknown")
 
-            # Compare if requested
             diff = None
             if compare and new_trace:
                 diff = self._differ.diff(trace_bundle, new_trace)
@@ -605,10 +583,6 @@ class TraceReplayer:
         """Compare two traces without replaying."""
         return self._differ.diff(trace_a, trace_b)
 
-
-# =============================================================================
-# Singleton differ
-# =============================================================================
 
 _trace_differ: TraceDiffer | None = None
 

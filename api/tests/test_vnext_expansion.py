@@ -12,7 +12,6 @@ from unittest.mock import Mock
 import pytest
 
 
-# Mock EvidenceChunk for testing
 @dataclass
 class MockChunk:
     """Mock evidence chunk for testing."""

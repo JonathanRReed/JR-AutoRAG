@@ -514,8 +514,6 @@ class DocumentStore:
                 with contextlib.suppress(Exception):
                     self._legacy_json_path.unlink()
 
-    # -- server-owned state -------------------------------------------------
-
     def _current_text(self, doc_id: str) -> str | None:
         row = self._conn.execute("SELECT text FROM documents WHERE id = ?", (doc_id,)).fetchone()
         return None if row is None else str(row["text"])

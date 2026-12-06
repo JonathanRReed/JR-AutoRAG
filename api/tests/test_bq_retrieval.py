@@ -185,7 +185,6 @@ class TestBQRetrievalService:
         service = BQRetrievalService()
         stats = service.get_index_stats()
 
-        # No stores initialized, should return empty dict
         assert isinstance(stats, dict)
 
     def test_index_documents_from_docs_path(self, tmp_path, monkeypatch):
@@ -247,7 +246,6 @@ class TestBQRetrievalServiceWithMockEngine:
         engine._reranker = None
         engine._chunks = []
 
-        # Mock retrieve method
         mock_result = MagicMock()
         mock_result.chunk_id = "c1"
         mock_result.chunk_text = "Test chunk"

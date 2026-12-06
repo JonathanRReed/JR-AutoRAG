@@ -27,10 +27,6 @@ if TYPE_CHECKING:
     from .orchestrator import Orchestrator
 
 
-# ============================================================================
-# Data Models
-# ============================================================================
-
 @dataclass
 class GoldenTestCase:
     """A single test case with expected results."""
@@ -163,10 +159,6 @@ class EvalRunResult:
         )
 
 
-# ============================================================================
-# Golden Set Store
-# ============================================================================
-
 class GoldenSetStore:
     """Persistent storage for golden test sets."""
 
@@ -227,10 +219,6 @@ class GoldenSetStore:
             return True
         return False
 
-
-# ============================================================================
-# Eval Run Store
-# ============================================================================
 
 class EvalRunStore:
     """Persistent storage for evaluation runs."""
@@ -372,10 +360,6 @@ class EvalRunStore:
         return safe
 
 
-# ============================================================================
-# Metrics Calculation
-# ============================================================================
-
 def compute_recall_at_k(
     retrieved_ids: list[str],
     expected_ids: list[str],
@@ -408,13 +392,11 @@ def compute_ndcg(
     if not expected_ids:
         return 1.0
 
-    # DCG: sum of relevance / log2(rank+1)
     dcg = 0.0
     for rank, rid in enumerate(retrieved_ids, 1):
         if rid in expected_ids:
             dcg += 1.0 / math.log2(rank + 1)
 
-    # Ideal DCG: all relevant in top positions
     idcg = sum(1.0 / math.log2(i + 2) for i in range(len(expected_ids)))
 
     return dcg / idcg if idcg > 0 else 0.0
@@ -493,10 +475,6 @@ def _canonical_sha256(value: Any) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-# ============================================================================
-# Golden Set Evaluator
-# ============================================================================
-
 class GoldenSetEvaluator:
     """Runs batch evaluations against golden test sets."""
 
@@ -534,17 +512,14 @@ class GoldenSetEvaluator:
             nonlocal completed_count
             case_start = time.perf_counter()
 
-            # Run the query
             response = await orchestrator.answer(case.question)
 
             case_duration = (time.perf_counter() - case_start) * 1000
 
-            # Extract retrieved source IDs
             retrieved_ids = [
                 s.get("id", "") for s in response.get("sources", [])
             ]
 
-            # Compute retrieval metrics
             retrieval_metrics = RetrievalMetrics(
                 recall_at_k=compute_recall_at_k(retrieved_ids, case.expected_source_ids),
                 mrr=compute_mrr(retrieved_ids, case.expected_source_ids),
@@ -555,7 +530,6 @@ class GoldenSetEvaluator:
                 ),
             )
 
-            # Compute answer metrics
             answer_metrics = AnswerMetrics(
                 completeness=compute_completeness(
                     response.get("answer", ""),
@@ -595,7 +569,6 @@ class GoldenSetEvaluator:
                 await asyncio.gather(*(process_case(case) for case in batch))
             )
 
-        # Aggregate metrics
         n = len(individual_results)
         agg_retrieval = RetrievalMetrics(
             recall_at_k=sum(r.retrieval_metrics.recall_at_k for r in individual_results) / n,
@@ -630,7 +603,6 @@ class GoldenSetEvaluator:
             audit=audit,
         )
 
-        # Persist the run
         self.run_store.save_run(result)
 
         return result

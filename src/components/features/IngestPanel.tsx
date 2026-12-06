@@ -227,7 +227,6 @@ export function IngestPanel({
                 </div>
             </CardHeader>
             <CardContent className="space-y-6 pt-6">
-                {/* Premium setup checklist */}
 
 
                 <div className="flex items-center justify-between rounded-lg border border-border/60 bg-muted/40 px-4 py-3">
@@ -307,7 +306,6 @@ export function IngestPanel({
                     </div>
                 </div>
 
-                {/* Upload Zone */}
                 <div
                     className={`group flex flex-col items-center justify-center rounded-lg border border-dashed p-8 transition-colors ${isDragOver
                         ? "border-primary/60 bg-primary/10"
@@ -355,7 +353,6 @@ export function IngestPanel({
                     </div>
                 </div>
 
-                {/* Upload Progress Queue */}
                 {uploadQueue.length > 0 && (
                     <div className="rounded-lg border border-border/60 bg-muted/20 p-4">
                         <h4 className="mb-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -392,7 +389,6 @@ export function IngestPanel({
                     </div>
                 )}
 
-                {/* Text Ingest */}
                 <div className="space-y-4 rounded-lg border border-border/60 p-4 bg-muted/10">
                     <h4 className="text-sm font-semibold text-foreground">Quick Text Ingest</h4>
                     <div className="grid gap-4 sm:grid-cols-2">
@@ -429,7 +425,6 @@ export function IngestPanel({
                     </div>
                 </div>
 
-                {/* Premium setup checklist */}
                 {documents.length === 0 && (
                     <div className="flex flex-col gap-3 rounded-lg border border-border/70 bg-muted/10 p-4">
                         <div className="flex items-center gap-2">

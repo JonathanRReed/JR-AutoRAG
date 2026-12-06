@@ -33,7 +33,6 @@ from . import audit_trail
 
 router = APIRouter(prefix="/evaluation", tags=["evaluation"])
 
-# Initialize stores (singleton pattern via module-level)
 _golden_store: GoldenSetStore | None = None
 _eval_run_store: EvalRunStore | None = None
 _evaluator: GoldenSetEvaluator | None = None
@@ -62,10 +61,6 @@ def get_evaluator() -> GoldenSetEvaluator:
         )
     return _evaluator
 
-
-# ============================================================================
-# Original Evaluation Endpoint (preserved)
-# ============================================================================
 
 @router.post("", response_model=EvaluationRun)
 async def run_evaluation(
@@ -106,7 +101,6 @@ async def run_evaluation(
             average_tokens=0.0,
         )
 
-    # Run all queries in parallel
     tasks = [container.orchestrator.answer(q) for q in payload.questions]
     responses = await asyncio.gather(*tasks)
 
@@ -125,10 +119,6 @@ async def run_evaluation(
         average_tokens=avg_tokens,
     )
 
-
-# ============================================================================
-# Golden Set Management Endpoints
-# ============================================================================
 
 @router.post("/golden-sets", response_model=GoldenSetInfo)
 async def create_golden_set(payload: GoldenSetCreateRequest):
@@ -198,10 +188,6 @@ async def delete_golden_set(set_name: str):
     return {"deleted": set_name}
 
 
-# ============================================================================
-# Batch Evaluation Endpoints
-# ============================================================================
-
 @router.post("/batch/{set_name}", response_model=EvalRunResultSchema)
 async def run_batch_evaluation(
     set_name: str,
@@ -222,7 +208,6 @@ async def run_batch_evaluation(
     audit_trail.record(request, AuditAction.EVAL_RUN, {
         "kind": "batch", "golden_set": set_name, "run_id": result.run_id,
     }, duration_ms=result.duration_ms)
-    # Convert to schema
     return EvalRunResultSchema(
         run_id=result.run_id,
         golden_set_name=result.golden_set_name,

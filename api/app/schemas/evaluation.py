@@ -21,10 +21,6 @@ class EvaluationRun(BaseModel):
     average_tokens: float
 
 
-# ============================================================================
-# Golden Set Evaluation Schemas
-# ============================================================================
-
 class GoldenTestCaseSchema(BaseModel):
     """A single test case with expected results."""
     question: str

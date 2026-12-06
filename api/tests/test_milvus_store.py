@@ -113,10 +113,8 @@ class TestMilvusSearchResult:
             distance=100.0,
         )
 
-        # Distance 0 -> score 1.0
         assert result1.score == 1.0
 
-        # Distance 100 -> score ~0.0099
         assert result2.score < result1.score
         assert result2.score == pytest.approx(1.0 / 101.0)
 
@@ -207,7 +205,6 @@ class TestBinaryVectorStoreSearch:
         store.connect()
         store.create_collection()
 
-        # Insert chunks with embeddings
         chunks = [
             MilvusChunk(
                 doc_id="doc1",
@@ -236,12 +233,10 @@ class TestBinaryVectorStoreSearch:
         assert len(ids) == 3
         store.build_index()
 
-        # Search with query similar to first chunk
         query = [1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0]
         results = store.search(query, top_k=2)
 
         assert len(results) == 2
-        # First result should be exact match (distance 0)
         assert results[0].chunk_id == "doc1-0"
         assert results[0].distance == 0.0
         assert results[0].score == 1.0
@@ -271,7 +266,6 @@ class TestBinaryVectorStoreSearch:
         store.insert(chunks)
         store.build_index()
 
-        # Search with filter
         results = store.search([1.0] * 8, top_k=5, filter_expr='doc_id == "doc2"')
 
         assert len(results) == 1
@@ -427,7 +421,6 @@ class TestMilvusStorePersistence:
         store1.disconnect()
         assert persist_file.exists()
 
-        # Load store from persisted JSON file
         store2 = MilvusVectorStore(config=config, embedding_dim=8)
         store2.connect()
         assert store2.count() == 2

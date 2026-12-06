@@ -110,16 +110,13 @@ class FLAREGenerator:
         Combines the uncertain statement with the original query
         to find relevant context.
         """
-        # Remove uncertainty markers
         clean = sentence
         for p in self._uncertainty_re:
             clean = p.sub('', clean)
 
-        # Extract key terms (nouns, verbs likely)
         key_terms = re.findall(r'\b[A-Za-z]{4,}\b', clean)
 
         if key_terms:
-            # Combine with original query
             combined = f"{original_query} {' '.join(key_terms[:5])}"
             return combined
 
@@ -157,7 +154,6 @@ class FLAREGenerator:
         # Clear any prior cancellation request from a previous generation.
         self._cancelled.clear()
 
-        # System prompt for RAG generation
         system_prompt = system_prompt or """You are a FLARE-Enhanced RAG Assistant with active retrieval capabilities.
 
 ## YOUR ROLE
@@ -186,7 +182,6 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
             "Continue with the next sentence. Include citations. Signal uncertainty with hedging words if needed."
         )
 
-        # Generate initial response
         messages = [
             {"role": "system", "content": system_prompt},
             {
@@ -208,7 +203,6 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                 total_chunks_used=0,
             )
 
-        # Split into sentences for confidence checking
         sentences = self._split_sentences(full_response)
 
         final_answer_parts = []
@@ -224,17 +218,14 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                 confidence_signal=signal,
             )
 
-            # Check if retrieval needed
             if (
                 self._monitor.should_trigger(signal) and
                 retrieval_count < self.config.max_retrievals and
                 len(sentence) >= self.config.min_sentence_length
             ):
 
-                # Generate retrieval query from uncertain sentence
                 retrieval_query = self._extract_retrieval_query(sentence, query)
 
-                # Retrieve additional context
                 try:
                     results = await retriever.query(
                         retrieval_query,
@@ -261,7 +252,6 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                                 for j, r in enumerate(results)
                             ])
 
-                        # Regenerate this sentence with enhanced context
                         regen_messages = [
                             {"role": "system", "content": system_prompt},
                             {"role": "user", "content": (
@@ -275,7 +265,6 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
 
                         try:
                             regenerated = await provider.chat(regen_messages)
-                            # Take just the first sentence
                             regen_sentences = self._split_sentences(regenerated)
                             if regen_sentences:
                                 sentence = regen_sentences[0]
@@ -286,7 +275,6 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                         except Exception:
                             pass  # Keep original sentence
 
-                        # Update context for future sentences
                         current_context = f"{current_context}\n\n{new_context}"
 
                 except Exception:
@@ -338,7 +326,6 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
             context_formatter=context_formatter,
         )
 
-        # Stream the result if callback provided
         if on_token:
             for char in result.answer:
                 on_token(char)

@@ -83,7 +83,6 @@ function TraceCard({ trace, formatNumber }: { trace: TraceOut; formatNumber: (va
 
     return (
         <div className="glass-card rounded-lg p-4 transition-all hover:shadow-lg">
-            {/* Header row */}
             <div className="flex items-start justify-between gap-4">
                 <div className="flex-1 min-w-0">
                     <p className="font-medium text-foreground truncate">{trace.prompt}</p>
@@ -110,14 +109,12 @@ function TraceCard({ trace, formatNumber }: { trace: TraceOut; formatNumber: (va
                 </button>
             </div>
 
-            {/* Mini timeline */}
             {trace.steps && trace.steps.length > 0 && (
                 <div className="mt-3">
                     <MiniTimeline steps={trace.steps} />
                 </div>
             )}
 
-            {/* Quick Metrics */}
             <div className="mt-3 flex flex-wrap items-center gap-3">
                 <div className="flex items-center gap-2">
                     <GaugeRing value={coverage * 100} size={32} strokeWidth={3} showValue={false} />
@@ -146,7 +143,6 @@ function TraceCard({ trace, formatNumber }: { trace: TraceOut; formatNumber: (va
                 </span>
             </div>
 
-            {/* Expanded Details */}
             {expanded && (
                 <div className="mt-4 space-y-4 border-t border-border/60 pt-4 fade-in">
                     <div>
@@ -184,7 +180,6 @@ function TraceCard({ trace, formatNumber }: { trace: TraceOut; formatNumber: (va
                                                 {step.duration_ms < 1 ? "<1ms" : `${step.duration_ms.toFixed(0)}ms`}
                                             </span>
                                         </div>
-                                        {/* Step details - why this route */}
                                         {step.details && Object.keys(step.details).length > 0 && (
                                             <div className="mt-2 pt-2 border-t border-border/40">
                                                 <div className="flex flex-wrap gap-2">
@@ -219,9 +214,8 @@ export function TraceLog({
     const [filterStatus, setFilterStatus] = useState<"all" | "high" | "medium" | "low">("all");
 
     const filteredTraces = useMemo(() => {
-        let result = [...traces].reverse(); // newest first
+        let result = [...traces].reverse();
 
-        // Search filter
         if (searchQuery.trim()) {
             const q = searchQuery.toLowerCase();
             result = result.filter(t =>
@@ -230,7 +224,6 @@ export function TraceLog({
             );
         }
 
-        // Quality filter
         if (filterStatus !== "all") {
             result = result.filter(t => {
                 const coverage = typeof t.metrics.coverage === "number" ? t.metrics.coverage : 0;
@@ -262,7 +255,6 @@ export function TraceLog({
                 </div>
             </CardHeader>
             <CardContent className="space-y-6 p-6">
-                {/* Evaluation Section */}
                 <div className="glass-card rounded-lg p-4">
                     <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                         <div>
@@ -297,7 +289,6 @@ export function TraceLog({
                     )}
                 </div>
 
-                {/* Search & Filters */}
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
                     <div className="relative flex-1">
                         <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -328,7 +319,6 @@ export function TraceLog({
                     </div>
                 </div>
 
-                {/* Traces Section */}
                 <div className="space-y-3">
                     <div className="flex items-center justify-between">
                         <h4 className="font-semibold text-foreground">

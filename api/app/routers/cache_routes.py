@@ -24,7 +24,6 @@ async def clear_cache(
     """
     cache_manager = get_cache_manager()
 
-    # Clear in-memory caches
     cache_manager.embeddings.clear()
     cache_manager.queries.invalidate_all()
 
@@ -75,7 +74,6 @@ async def rebuild_index(container: ServiceContainer = Depends(get_container)):
     Returns:
         Status and new index statistics.
     """
-    # Clear and rebuild
     container.retrieval_engine.clear_cache(include_disk=True)
     container.retrieval_engine.build()
 

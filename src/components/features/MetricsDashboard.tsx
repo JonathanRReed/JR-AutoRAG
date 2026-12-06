@@ -32,7 +32,6 @@ const getMetricNumber = (value: number | string | undefined) =>
     typeof value === "number" && Number.isFinite(value) ? value : 0;
 
 export function MetricsDashboard({ traces, cacheStats, onClearCache, isClearingCache }: MetricsDashboardProps) {
-    // Calculate aggregate metrics
     const totalQueries = traces.length;
     const avgLatency = totalQueries > 0
         ? traces.reduce((sum, t) => sum + getMetricNumber(t.metrics.duration_ms as number | string), 0) / totalQueries
@@ -41,7 +40,6 @@ export function MetricsDashboard({ traces, cacheStats, onClearCache, isClearingC
         ? traces.reduce((sum, t) => sum + getMetricNumber(t.metrics.coverage as number | string), 0) / totalQueries
         : 0;
 
-    // Cache hit rate
     const embeddingHits = cacheStats?.embeddings?.hits || 0;
     const embeddingMisses = cacheStats?.embeddings?.misses || 0;
     const embeddingTotal = embeddingHits + embeddingMisses;
@@ -52,7 +50,6 @@ export function MetricsDashboard({ traces, cacheStats, onClearCache, isClearingC
     const queryTotal = queryHits + queryMisses;
     const queryHitRate = queryTotal > 0 ? (queryHits / queryTotal) * 100 : 0;
 
-    // Recent queries for latency sparkline
     const recentQueries = traces.slice(-10);
     const latencySparkline = useMemo(() =>
         recentQueries.map(t => getMetricNumber(t.metrics.duration_ms as number | string)),
@@ -63,7 +60,6 @@ export function MetricsDashboard({ traces, cacheStats, onClearCache, isClearingC
         [recentQueries]
     );
 
-    // Recent 5 for detail view
     const displayQueries = traces.slice(-5).reverse();
 
     return (
@@ -92,7 +88,6 @@ export function MetricsDashboard({ traces, cacheStats, onClearCache, isClearingC
                 </div>
             </CardHeader>
             <CardContent className="space-y-6 p-6">
-                {/* Quick Stats Grid with Premium Cards */}
                 <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4 stagger-in">
                     <StatCard
                         title="Total Queries"
@@ -124,7 +119,6 @@ export function MetricsDashboard({ traces, cacheStats, onClearCache, isClearingC
                     />
                 </div>
 
-                {/* Recent Query Performance with Duration Bars */}
                 {displayQueries.length > 0 && (
                     <div className="space-y-3">
                         <div className="flex items-center justify-between">
@@ -149,7 +143,6 @@ export function MetricsDashboard({ traces, cacheStats, onClearCache, isClearingC
                     </div>
                 )}
 
-                {/* Cache Details with Enhanced Visuals */}
                 {cacheStats && (
                     <div className="space-y-4">
                         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -204,7 +197,6 @@ export function MetricsDashboard({ traces, cacheStats, onClearCache, isClearingC
                     </div>
                 )}
 
-                {/* Empty State */}
                 {totalQueries === 0 && (
                     <div className="flex flex-col items-center justify-center glass-card rounded-lg p-12 text-center fade-in">
                         <div className="flex h-14 w-14 items-center justify-center rounded-full bg-muted/50">

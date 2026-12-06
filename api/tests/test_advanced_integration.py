@@ -33,10 +33,6 @@ def _plain_store(tmp_path):
     return store
 
 
-# ============================================================================
-# Test Fixtures
-# ============================================================================
-
 @pytest.fixture
 def sample_chunks():
     """Create sample evidence chunks for testing."""
@@ -81,10 +77,6 @@ def conflicting_chunks():
     ]
 
 
-# ============================================================================
-# FLARE Integration Tests
-# ============================================================================
-
 class TestFLAREIntegration:
     """Tests for FLARE active retrieval triggering."""
 
@@ -93,15 +85,12 @@ class TestFLAREIntegration:
         config = FLAREConfig(confidence_threshold=0.5)
         generator = FLAREGenerator(config=config)
 
-        # Confident text
         confident = "The revenue was $10.5 billion in Q3 2025."
         confident_signal = generator._estimate_confidence(confident)
 
-        # Uncertain text
         uncertain = "I'm not sure, but perhaps the revenue might have been around $10 billion."
         uncertain_signal = generator._estimate_confidence(uncertain)
 
-        # Confident should score higher than uncertain (compare aggregate values)
         assert confident_signal.aggregate > uncertain_signal.aggregate, \
             f"Confident ({confident_signal.aggregate}) should > Uncertain ({uncertain_signal.aggregate})"
 
@@ -127,15 +116,12 @@ class TestFLAREIntegration:
 
         query = generator._extract_retrieval_query(uncertain_sentence, original)
 
-        # Should combine both
         assert len(query) > 0
-        # Should not be empty
 
     def test_max_retrievals_respected(self):
         """Test that FLARE respects max_retrievals limit."""
         config = FLAREConfig(max_retrievals=2)
 
-        # Simulate 3 low-confidence steps
         steps = [
             FLAREStep(text="Maybe fact 1.", confidence=0.2, triggered_retrieval=True),
             FLAREStep(text="Perhaps fact 2.", confidence=0.2, triggered_retrieval=True),
@@ -146,10 +132,6 @@ class TestFLAREIntegration:
         assert triggered_count <= config.max_retrievals
 
 
-# ============================================================================
-# GraphRAG Integration Tests
-# ============================================================================
-
 class TestGraphRAGIntegration:
     """Tests for GraphRAG entity extraction and graph queries."""
 
@@ -157,7 +139,6 @@ class TestGraphRAGIntegration:
         """Test entity name normalization for consistent matching."""
         graph = GraphRAG()
 
-        # Different cases should normalize to same value
         name1 = graph._normalize_name("John Smith")
         name2 = graph._normalize_name("JOHN SMITH")
         name3 = graph._normalize_name("john smith")
@@ -170,13 +151,10 @@ class TestGraphRAGIntegration:
         entity2 = Entity(name="Apple", type=EntityType.ORGANIZATION)
         entity3 = Entity(name="Google", type=EntityType.ORGANIZATION)
 
-        # Same name and type should be equal
         assert entity1 == entity2
 
-        # Different names should not be equal
         assert entity1 != entity3
 
-        # Should be usable in sets
         entity_set = {entity1, entity2, entity3}
         assert len(entity_set) == 2  # entity1 and entity2 are duplicates
 
@@ -184,12 +162,10 @@ class TestGraphRAGIntegration:
         """Test entity matching against simple queries."""
         graph = GraphRAG()
 
-        # Add some entities manually
         graph.entities["apple"] = Entity(name="Apple", type=EntityType.ORGANIZATION)
         graph.entities["microsoft"] = Entity(name="Microsoft", type=EntityType.ORGANIZATION)
         graph.entities["ai"] = Entity(name="AI", type=EntityType.CONCEPT)
 
-        # Query should match entities
         matches = graph.query_entities("Apple and Microsoft are competing in AI", top_k=3)
 
         assert len(matches) > 0
@@ -306,19 +282,13 @@ class TestGraphRAGIntegration:
             Relationship(source="A", target="B", relation="related_to")
         )
 
-        # Serialize
         data = graph.to_dict()
 
-        # Deserialize
         restored = GraphRAG.from_dict(data)
 
         assert "test" in restored.entities
         assert len(restored.relationships) == 1
 
-
-# ============================================================================
-# Hallucination Firewall Tests
-# ============================================================================
 
 class TestHallucinationFirewallIntegration:
     """Tests for hallucination detection edge cases."""
@@ -327,33 +297,28 @@ class TestHallucinationFirewallIntegration:
         """Test citation detection patterns."""
         firewall = HallucinationFirewall()
 
-        # Various citation formats
         assert firewall._has_citation("Revenue was $10B [1].")
         assert firewall._has_citation("As stated (Source: Report).")
         assert firewall._has_citation("According to ChunkID:123.")
 
-        # No citation
         assert not firewall._has_citation("Revenue was $10B.")
 
     def test_meta_sentence_filtering(self):
         """Test that metadata sentences are not counted as claims."""
         firewall = HallucinationFirewall()
 
-        # Meta sentences
         assert firewall._is_meta_sentence("## Summary")
         assert firewall._is_meta_sentence("**Note:**")
         assert firewall._is_meta_sentence("Sources:")
         assert firewall._is_meta_sentence("N/A")
-        assert firewall._is_meta_sentence("Hi")  # Too short
+        assert firewall._is_meta_sentence("Hi")
 
-        # Real claims
         assert not firewall._is_meta_sentence("The company grew by 25% in Q3.")
 
     def test_term_overlap_scoring(self, sample_chunks):
         """Test term overlap calculation."""
         firewall = HallucinationFirewall()
 
-        # High overlap answer (uses terms from chunks)
         high_overlap = (
             "Revenue increased by 25% to reach $10.5 billion. "
             "The company expanded into European markets including London."
@@ -366,12 +331,10 @@ class TestHallucinationFirewallIntegration:
         """Test strict mode adds warning markers."""
         firewall = HallucinationFirewall(strict_mode=True, min_overlap=0.9)
 
-        # Answer with fabricated claim
         answer = "Revenue was $10B [1]. Also, aliens visited the CEO."
 
         result = firewall.verify(answer, sample_chunks, "What happened?")
 
-        # Strict mode should mark unverified claims
         if result.flagged_claims:
             assert "[UNVERIFIED]" in result.cleaned_answer
 
@@ -388,7 +351,6 @@ class TestHallucinationFirewallIntegration:
         """Test pass rate is calculated correctly."""
         firewall = HallucinationFirewall()
 
-        # Answer where all claims should be supported
         answer = "Revenue increased. The company expanded to Europe."
 
         result = firewall.verify(answer, sample_chunks, "What happened?")
@@ -396,10 +358,6 @@ class TestHallucinationFirewallIntegration:
         assert 0.0 <= result.pass_rate <= 1.0
         assert result.verified_claims + len(result.flagged_claims) == result.total_claims
 
-
-# ============================================================================
-# Cache Invalidation Tests
-# ============================================================================
 
 class TestCacheInvalidation:
     """Tests for cache key generation and invalidation."""
@@ -452,7 +410,7 @@ class TestCacheInvalidation:
         cache.set("c", "value_c")
 
         assert cache.get("a") == "value_a"
-        assert cache.get("b") is None  # Evicted
+        assert cache.get("b") is None
         assert cache.get("c") == "value_c"
 
     def test_cache_manager_stats(self):
@@ -462,14 +420,12 @@ class TestCacheInvalidation:
             query_cache_size=50,
         )
 
-        # Add some entries
         manager.embeddings.set("text1", [0.1, 0.2])
         manager.embeddings.set("text2", [0.3, 0.4])
         manager.queries.set("query1", {"answer": "test"})
 
-        # Get some hits and misses
-        manager.embeddings.get("text1")  # Hit
-        manager.embeddings.get("nonexistent")  # Miss
+        manager.embeddings.get("text1")
+        manager.embeddings.get("nonexistent")
 
         stats = manager.stats()
 
@@ -477,10 +433,6 @@ class TestCacheInvalidation:
         assert "queries" in stats
         assert stats["embeddings"]["hits"] >= 1
 
-
-# ============================================================================
-# Embedding Model Preset Tests
-# ============================================================================
 
 class TestEmbeddingModelPresets:
     """Tests for new embedding model preset system."""
@@ -519,13 +471,8 @@ class TestEmbeddingModelPresets:
 
         config = HybridConfig()
 
-        # Should use default
         assert config.embedding_model == "google/embeddinggemma-2"
 
-
-# ============================================================================
-# Run Tests
-# ============================================================================
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

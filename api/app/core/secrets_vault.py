@@ -22,14 +22,12 @@ from typing import Any
 
 from .paths import bind_to_data_dir, is_stale, migrate_legacy_file
 
-# Try to import keyring for OS-level secret storage
 try:
     import keyring
     KEYRING_AVAILABLE = True
 except ImportError:
     KEYRING_AVAILABLE = False
 
-# Try to import cryptography for encrypted vault
 try:
     from cryptography.fernet import Fernet
     from cryptography.hazmat.primitives import hashes
@@ -38,10 +36,6 @@ try:
 except ImportError:
     CRYPTO_AVAILABLE = False
 
-
-# =============================================================================
-# Configuration
-# =============================================================================
 
 SERVICE_NAME = "jr-autorag"
 VAULT_FILENAME = "secrets.vault"
@@ -64,10 +58,6 @@ class SecretMetadata:
             "source": self.source,
         }
 
-
-# =============================================================================
-# Keychain Backend
-# =============================================================================
 
 class KeychainBackend:
     """OS keychain backend for secret storage."""
@@ -99,7 +89,6 @@ class KeychainBackend:
     def available(self) -> bool:
         """Check if keychain is available."""
         try:
-            # Try a simple operation to verify keychain works
             test_key = "__autorag_keychain_test__"
             keyring.set_password(self.service_name, test_key, "test")
             keyring.delete_password(self.service_name, test_key)
@@ -107,10 +96,6 @@ class KeychainBackend:
         except Exception:
             return False
 
-
-# =============================================================================
-# Encrypted Vault Backend
-# =============================================================================
 
 class EncryptedVaultBackend:
     """Encrypted local file vault for secret storage."""
@@ -134,34 +119,27 @@ class EncryptedVaultBackend:
         self._data: dict[str, str] = {}
         self._metadata: dict[str, SecretMetadata] = {}
 
-        # Initialize encryption
         self._init_encryption(encryption_key)
         self._load()
 
     def _init_encryption(self, key: str | None = None) -> None:
         """Initialize Fernet encryption with key."""
         if key:
-            # Use provided key
             key_bytes = key.encode()
         elif os.environ.get(VAULT_KEY_ENV):
-            # Use key from environment
             key_bytes = os.environ[VAULT_KEY_ENV].encode()
         else:
-            # Generate and store a key (first run)
             key_path = self.vault_path.parent / ".vault_key"
             if key_path.exists():
                 key_bytes = key_path.read_bytes()
             else:
                 key_bytes = Fernet.generate_key()
                 key_path.parent.mkdir(parents=True, exist_ok=True)
-                # Set restrictive permissions
                 key_path.write_bytes(key_bytes)
                 with contextlib.suppress(OSError):
                     os.chmod(key_path, 0o600)
 
-        # Derive a proper Fernet key if needed
         if len(key_bytes) != 44:  # Fernet keys are 44 bytes base64
-            # Use PBKDF2 to derive a proper key
             salt = b"jr-autorag-vault-v1"  # Static salt is OK here
             kdf = PBKDF2HMAC(
                 algorithm=hashes.SHA256(),
@@ -266,7 +244,6 @@ class EncryptedVaultBackend:
         self.vault_path.parent.mkdir(parents=True, exist_ok=True)
         self.vault_path.write_bytes(encrypted)
 
-        # Set restrictive permissions
         with contextlib.suppress(OSError):
             os.chmod(self.vault_path, 0o600)
 
@@ -309,10 +286,6 @@ class EncryptedVaultBackend:
         return self._metadata.get(key)
 
 
-# =============================================================================
-# Unified Secrets Vault
-# =============================================================================
-
 class SecretsVault:
     """Unified secrets vault with fallback between backends.
 
@@ -327,7 +300,6 @@ class SecretsVault:
         key = vault.get("OPENAI_API_KEY")
     """
 
-    # Standard secret keys used by the application
     KNOWN_SECRETS = {
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
@@ -353,7 +325,6 @@ class SecretsVault:
         self._keychain: KeychainBackend | None = None
         self._vault: EncryptedVaultBackend | None = None
 
-        # Try to initialize keychain backend
         if prefer_keychain and KEYRING_AVAILABLE:
             try:
                 backend = KeychainBackend()
@@ -362,7 +333,6 @@ class SecretsVault:
             except Exception:
                 pass
 
-        # Initialize encrypted vault as fallback
         if CRYPTO_AVAILABLE:
             try:
                 self._vault = EncryptedVaultBackend(vault_path=vault_path)
@@ -381,18 +351,15 @@ class SecretsVault:
 
         Priority: env var > keychain > vault
         """
-        # Check environment first (highest priority)
         env_value = os.environ.get(key)
         if env_value:
             return env_value
 
-        # Try keychain
         if self._keychain:
             value = self._keychain.get(key)
             if value:
                 return value
 
-        # Try vault
         if self._vault:
             value = self._vault.get(key)
             if value:
@@ -428,11 +395,9 @@ class SecretsVault:
         """List all stored secret keys."""
         keys = set()
 
-        # From vault
         if self._vault:
             keys.update(self._vault.list_keys())
 
-        # From environment (known keys only)
         for key in self.KNOWN_SECRETS:
             if os.environ.get(key):
                 keys.add(key)
@@ -460,13 +425,11 @@ class SecretsVault:
         migrated = 0
 
         for key in self.KNOWN_SECRETS:
-            # Check various config locations
             value = config.get(key) or config.get(key.lower())
             if value and not self.get(key):
                 self.set(key, value)
                 migrated += 1
 
-        # Check nested provider config
         providers = config.get("providers", {})
         for provider, settings in providers.items():
             if isinstance(settings, dict):
@@ -488,10 +451,6 @@ class SecretsVault:
             "backend": "keychain" if self._keychain else ("vault" if self._vault else "env_only"),
         }
 
-
-# =============================================================================
-# Singleton
-# =============================================================================
 
 _vault_instance: SecretsVault | None = None
 

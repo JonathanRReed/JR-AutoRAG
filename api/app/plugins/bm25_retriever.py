@@ -74,7 +74,6 @@ class BM25RetrieverPlugin(RetrieverPlugin):
         self._chunks = chunks
         self._tokenized = [self._tokenize(c.text) for c in chunks]
 
-        # Compute document frequencies
         self._doc_freqs = {}
         for tokens in self._tokenized:
             seen = set()
@@ -83,7 +82,6 @@ class BM25RetrieverPlugin(RetrieverPlugin):
                     self._doc_freqs[token] = self._doc_freqs.get(token, 0) + 1
                     seen.add(token)
 
-        # Compute average document length
         if self._tokenized:
             self._avg_len = sum(len(t) for t in self._tokenized) / len(self._tokenized)
         else:
@@ -110,7 +108,6 @@ class BM25RetrieverPlugin(RetrieverPlugin):
             doc_len = len(doc_tokens)
             score = 0.0
 
-            # Count term frequencies in document
             tf = {}
             for token in doc_tokens:
                 tf[token] = tf.get(token, 0) + 1
@@ -119,13 +116,11 @@ class BM25RetrieverPlugin(RetrieverPlugin):
                 if token not in self._doc_freqs:
                     continue
 
-                # IDF component
                 df = self._doc_freqs[token]
                 idf = (n - df + 0.5) / (df + 0.5)
                 if idf > 0:
                     idf = (idf + 1.0)  # Log isn't needed, this is valid BM25 variant
 
-                # TF component with length normalization
                 freq = tf.get(token, 0)
                 if freq > 0 and self._avg_len > 0:
                     tf_norm = (freq * (self.k1 + 1)) / (
@@ -136,10 +131,8 @@ class BM25RetrieverPlugin(RetrieverPlugin):
             if score > 0:
                 scores.append((idx, score))
 
-        # Sort by score descending
         scores.sort(key=lambda x: x[1], reverse=True)
 
-        # Return top k
         results = []
         for idx, score in scores[:k]:
             chunk = self._chunks[idx]
@@ -157,10 +150,6 @@ class BM25RetrieverPlugin(RetrieverPlugin):
         """BM25 doesn't need embeddings."""
         return False
 
-
-# =============================================================================
-# Factory Function (required for auto-discovery)
-# =============================================================================
 
 def create_plugin() -> Plugin:
     """Factory function for auto-discovery."""

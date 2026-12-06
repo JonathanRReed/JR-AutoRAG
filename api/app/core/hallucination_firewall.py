@@ -102,13 +102,11 @@ class HallucinationFirewall:
         Returns:
             FirewallResult with verification details
         """
-        # Build combined source text for overlap checking
         chunk_texts = [c.snippet.lower() for c in chunks]
         all_source_terms = set()
         for text in chunk_texts:
             all_source_terms.update(self._tokenize(text))
 
-        # Split answer into sentences
         sentences = re.split(r'(?<=[.!?])\s+', answer)
 
         flagged: list[str] = []
@@ -119,20 +117,16 @@ class HallucinationFirewall:
         for sentence in sentences:
             sentence = sentence.strip()
 
-            # Skip meta sentences
             if self._is_meta_sentence(sentence):
                 continue
 
             claim_count += 1
 
-            # Check if sentence has explicit citation
             has_citation = self._has_citation(sentence)
 
-            # Calculate term overlap with sources
             sentence_terms = self._tokenize(sentence)
             overlap = len(sentence_terms & all_source_terms) / len(sentence_terms) if sentence_terms else 0.0
 
-            # Determine if supported
             is_supported = has_citation or overlap >= self.min_overlap
 
             detail = {
@@ -148,11 +142,9 @@ class HallucinationFirewall:
             else:
                 flagged.append(sentence)
 
-        # In strict mode, clean the answer
         cleaned = answer
         if self.strict_mode and flagged:
             for claim in flagged:
-                # Add warning markers
                 cleaned = cleaned.replace(
                     claim,
                     f"[UNVERIFIED] {claim}"

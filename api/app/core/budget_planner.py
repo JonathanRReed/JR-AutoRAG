@@ -164,12 +164,10 @@ class BudgetPlanner:
         """
         c = constraints or self.presets[budget_class]
 
-        # Calculate base latency
         base_latency = self._estimate_base_latency()
         remaining_budget = c.max_latency_ms - base_latency
 
         if remaining_budget < 0:
-            # Budget too tight, use absolute minimum
             return BudgetPlan(
                 suggested_k=3,
                 max_iterations=1,
@@ -181,10 +179,8 @@ class BudgetPlanner:
                 budget_class=budget_class,
             )
 
-        # Calculate per-document cost
         per_doc_cost = self._estimate_per_doc_latency(c.use_rerank, c.use_colbert)
 
-        # Reserve budget for optional features
         feature_budget = 0
         if c.use_graph:
             feature_budget += self.LATENCY_ESTIMATES["graph_query"]
@@ -198,7 +194,6 @@ class BudgetPlanner:
         max_k = int(remaining_for_retrieval / per_doc_cost / 2)
         suggested_k = max(3, min(20, max_k))
 
-        # Adjust iterations based on budget
         iteration_cost = (
             self.LATENCY_ESTIMATES["dense_search"] +
             self.LATENCY_ESTIMATES["sparse_search"] +
@@ -206,22 +201,17 @@ class BudgetPlanner:
         )
         max_iterations = max(1, min(c.max_retrieval_calls, int(remaining_for_retrieval / iteration_cost)))
 
-        # Scale by query complexity
         if query_complexity > 0.7:
-            # Complex query: more docs, more iterations
             suggested_k = min(suggested_k + 5, 25)
             max_iterations = min(max_iterations + 1, c.max_retrieval_calls)
         elif query_complexity < 0.3:
-            # Simple query: fewer docs, single pass
             suggested_k = max(suggested_k - 2, 3)
             max_iterations = 1
 
-        # Determine which features to enable based on remaining budget
         actual_raptor = c.use_raptor and remaining_for_retrieval > 300
         actual_graph = c.use_graph and remaining_for_retrieval > 500
         actual_colbert = c.use_colbert and remaining_for_retrieval > 1000
 
-        # Estimate final latency
         estimated = (
             base_latency +
             (per_doc_cost * suggested_k * max_iterations) +
@@ -253,24 +243,21 @@ class BudgetPlanner:
 
         score = 0.5  # Base score
 
-        # Query length factor
         words = query.split()
         if len(words) > 20:
             score += 0.2
         elif len(words) < 5:
             score -= 0.2
 
-        # Complexity indicators
         if any(w in query.lower() for w in ['compare', 'versus', 'vs', 'difference', 'similarities']):
             score += 0.2
         if any(w in query.lower() for w in ['how', 'why', 'explain', 'describe']):
             score += 0.1
-        if re.search(r'\d+', query):  # Contains numbers
+        if re.search(r'\d+', query):
             score += 0.05
         if query.count('?') > 1:  # Multiple questions
             score += 0.15
 
-        # Simplicity indicators
         if query.lower().startswith(('what is', 'define', 'who is')):
             score -= 0.1
         if len(words) < 3:

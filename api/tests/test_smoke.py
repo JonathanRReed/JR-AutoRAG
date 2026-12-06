@@ -40,6 +40,5 @@ def test_onboarding_flow_creation():
     assert len(flow.steps) > 0
     assert flow.progress_percent == 0.0
 
-    # Complete a step
     flow.complete_step(flow.steps[0].id)
     assert flow.progress_percent > 0.0

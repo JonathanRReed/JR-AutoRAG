@@ -52,14 +52,12 @@ class EvidenceContract:
     - Generate targeted retrieval queries for gaps
     """
 
-    # Patterns for identifying factual claims
     CLAIM_PATTERNS = [
         r'([A-Z][^.!?]*(?:is|are|was|were|has|have|will|can|should)[^.!?]+[.!?])',
-        r'([A-Z][^.!?]*\d+[^.!?]+[.!?])',  # Claims with numbers
+        r'([A-Z][^.!?]*\d+[^.!?]+[.!?])',
         r'([A-Z][^.!?]*(?:always|never|typically|often|usually)[^.!?]+[.!?])',
     ]
 
-    # Stopwords to filter from overlap calculation
     STOPWORDS = {
         'the', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
         'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would', 'could',
@@ -101,13 +99,10 @@ class EvidenceContract:
 
         for sentence in sentences:
             sentence = sentence.strip()
-            # Skip short sentences
             if len(sentence.split()) < 3:
                 continue
-            # Skip citations/references sections
             if sentence.lower().startswith(('sources:', 'references:', '##')):
                 continue
-            # Check for claim patterns
             for pattern in self._patterns:
                 if pattern.search(sentence):
                     claims.append(sentence)
@@ -211,7 +206,6 @@ class EvidenceContract:
         supported_claims = total_claims - len(unsupported)
         coverage = supported_claims / max(total_claims, 1)
 
-        # Generate suggested retrievals for unsupported claims
         suggestions = self._generate_retrieval_suggestions(unsupported)
 
         return EvidenceContractResult(
@@ -230,18 +224,14 @@ class EvidenceContract:
         suggestions = []
 
         for claim in unsupported_claims[:3]:  # Limit to 3 suggestions
-            # Extract key terms (nouns, proper nouns, numbers)
             key_terms = []
 
-            # Get capitalized words (likely proper nouns)
             proper_nouns = re.findall(r'\b[A-Z][a-z]+\b', claim)
             key_terms.extend(proper_nouns[:2])
 
-            # Get longer words (likely meaningful terms)
             words = [w for w in claim.split() if len(w) > 5 and w.lower() not in self.STOPWORDS]
             key_terms.extend(words[:3])
 
-            # Get numbers/dates
             numbers = re.findall(r'\b\d+[\d,\.]*\b', claim)
             key_terms.extend(numbers[:1])
 

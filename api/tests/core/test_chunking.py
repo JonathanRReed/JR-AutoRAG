@@ -19,7 +19,6 @@ def test_get_chunker_fixed():
     chunker = get_chunker(strategy=ChunkingStrategy.FIXED)
     assert isinstance(chunker, FixedChunker)
 
-    # Test with string literal
     chunker_str = get_chunker(strategy="fixed", target_size=500, overlap=100)
     assert isinstance(chunker_str, FixedChunker)
     assert chunker_str._target_size == 500
@@ -32,7 +31,6 @@ def test_get_chunker_recursive():
     assert chunker._target_size == 600
     assert chunker._overlap == 20
 
-    # Test with string literal
     chunker_str = get_chunker(strategy="recursive")
     assert isinstance(chunker_str, RecursiveChunker)
 
@@ -44,7 +42,6 @@ def test_get_chunker_semantic():
     # overlap_sentences = max(1, overlap // 50) -> 100 // 50 = 2
     assert chunker._overlap_sentences == 2
 
-    # Test with string literal and custom semantic params
     chunker_str = get_chunker(strategy="semantic", min_size=50, similarity_threshold=0.8)
     assert isinstance(chunker_str, SemanticChunker)
     assert chunker_str._min_size == 50

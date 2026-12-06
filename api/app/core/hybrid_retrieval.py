@@ -258,7 +258,6 @@ class AutoHybridWeights:
         if not tokens:
             return base_dense, base_sparse
 
-        # Start from base weights
         dense_adj = 0.0
         sparse_adj = 0.0
 
@@ -286,11 +285,9 @@ class AutoHybridWeights:
         if len(text) > 80 or text.count(" ") > 8:
             dense_adj += 0.05
 
-        # Apply adjustments, clamped to [0.1, 0.9]
         dense = max(0.1, min(0.9, base_dense + dense_adj - sparse_adj))
         sparse = max(0.1, min(0.9, base_sparse + sparse_adj - dense_adj))
 
-        # Normalize to sum to 1.0
         total = dense + sparse
         if total > 0:
             dense /= total
@@ -310,7 +307,6 @@ class HybridConfig:
     )
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
-    # Retrieval parameters
     dense_weight: float = 0.6
     sparse_weight: float = 0.4
     use_reranking: bool = True
@@ -326,12 +322,10 @@ class HybridConfig:
     # search, then rescore top-k with full-dim vectors. 0 = disabled.
     matryoshka_dim: int = 0
 
-    # Chunking
     chunking_strategy: ChunkingStrategy = ChunkingStrategy.SEMANTIC
     chunk_size: int = 400
     chunk_overlap: int = 50
 
-    # Feature toggles
     raptor: bool = False
     graph: bool = False
     use_colbert: bool = False
@@ -373,26 +367,22 @@ class HybridRetrievalEngine:
             persist_path = data_path("indexes")
         self._persist_path = str(persist_path) if persist_path is not None else None
 
-        # Models (lazy loaded)
         self._embedder: SentenceTransformer | None = None
         self._reranker: CrossEncoder | None = None
         self._embedder_failed = False
         self._reranker_failed = False
 
-        # Index data
         self._chunks: list[tuple[str, Chunk]] = []  # (doc_id, chunk)
         self._embeddings: np.ndarray | None = None
         self._bm25 = None
         self._tokenized_corpus: list[list[str]] = []
         self._last_cache: dict[str, Any] = {}
         self._cache_manager = get_cache_manager()
-        # Precision modes
         self._colbert_tokenizer = None
         self._colbert_model = None
         self._colbert_failed = False
         self._colbert_device = "cpu"
         self._last_colbert_stats: dict[str, Any] = {"applied": False}
-        # Metadata-aware scoring
         self._doc_title_tokens: dict[str, set[str]] = {}
         self._doc_chunk_indices: dict[str, list[int]] = {}
         self._chunk_heading_tokens: dict[int, set[str]] = {}
@@ -422,7 +412,6 @@ class HybridRetrievalEngine:
         self._graph_ready: bool = False
         self._graph_failed: bool = False
 
-        # Load models
         self._init_models()
 
     def _init_models(self) -> None:
@@ -668,7 +657,6 @@ class HybridRetrievalEngine:
         self._chunk_heading_tokens = {}
         if not self._trees:
             return
-        # Map (doc_id, chunk_index) -> global index in self._chunks
         chunk_index_map: dict[tuple[str, int], int] = {}
         for idx, (doc_id, chunk) in enumerate(self._chunks):
             chunk_index_map[(doc_id, chunk.index)] = idx
@@ -700,8 +688,6 @@ class HybridRetrievalEngine:
     ) -> dict[str, float]:
         """Normalize per-query routing params and merge with defaults."""
         params = dict(routing_params or {})
-        # If no explicit weight overrides are provided, compute per-query
-        # weights using the feature-based AutoHybridWeights heuristic.
         has_explicit_weights = "dense_weight" in params or "sparse_weight" in params
         if not has_explicit_weights:
             dense_w, sparse_w = AutoHybridWeights.compute_weights(
@@ -883,12 +869,10 @@ class HybridRetrievalEngine:
         def max_sim_to_selected(idx: int) -> float:
             if not selected:
                 return 0.0
-            # Try embedding similarity first
             for sel_idx, _ in selected:
                 emb_sim = embedding_sim(idx, sel_idx)
                 if emb_sim >= 0:
                     return max(emb_sim, max_sim_to_selected_emb(idx, selected))
-            # Fall back to token Jaccard
             candidate_tokens = tokens_for(idx)
             if not candidate_tokens:
                 return 0.0
@@ -1019,7 +1003,6 @@ class HybridRetrievalEngine:
         Returns:
             True if cache was cleared successfully.
         """
-        # Delete persisted indexes if requested
         if include_disk:
             persistence = self._get_persistence()
             if persistence:
@@ -1029,7 +1012,6 @@ class HybridRetrievalEngine:
                 except Exception as e:
                     print(f"HybridRetrievalEngine: Failed to clear disk cache: {e}")
 
-        # Clear in-memory indexes
         with self._index_lock:
             self._reset_index_data()
 
@@ -1108,7 +1090,6 @@ class HybridRetrievalEngine:
             self._bm25 = None
             return
 
-        # Get chunker
         chunker = get_chunker(
             strategy=self._config.chunking_strategy,
             embedder=self._embedder,
@@ -1116,7 +1097,6 @@ class HybridRetrievalEngine:
             overlap=self._config.chunk_overlap,
         )
 
-        # Build chunks from all documents
         self._chunks = []
         corpus_texts: list[str] = []
 
@@ -1181,7 +1161,6 @@ class HybridRetrievalEngine:
         # Tokenize corpus for sparse retrieval (BM25 or fallback overlap scoring)
         self._tokenized_corpus = [self._tokenize(text) for text in corpus_texts]
 
-        # Build BM25 index if available
         BM25Class = _get_bm25()
         if BM25Class:
             try:
@@ -1194,7 +1173,6 @@ class HybridRetrievalEngine:
 
         emit("building_sparse_index", 1, 1)
 
-        # Build hierarchy in parallel if enabled
         if (
             self._config.raptor
             or self._config.chunking_strategy != ChunkingStrategy.FIXED
@@ -1288,7 +1266,6 @@ class HybridRetrievalEngine:
 
         emit("building_keyword_graph", 0, 1)
 
-        # Build simple keyword graph for context expansion
         if self._tokenized_corpus:
             self._graph = {}
             for i, tokens in enumerate(self._tokenized_corpus):
@@ -1302,7 +1279,6 @@ class HybridRetrievalEngine:
         emit("building_keyword_graph", 1, 1)
         emit("building_metadata_cache", 0, 1)
 
-        # Metadata-aware scoring caches
         self._doc_timestamps = {}
         for doc in docs:
             ts = self._extract_doc_timestamp(doc.metadata or {})
@@ -1312,7 +1288,6 @@ class HybridRetrievalEngine:
 
         emit("building_metadata_cache", 1, 1)
 
-        # Auto-save if persistence enabled
         if self._persist_path and self._chunks:
             if snapshot_stopped():
                 return
@@ -1457,7 +1432,6 @@ class HybridRetrievalEngine:
             with self._index_lock:
                 self._embeddings = None
 
-        # Sparse index update
         new_tokenized = [self._tokenize(text) for text in new_texts]
         with self._index_lock:
             start_index = len(self._tokenized_corpus)
@@ -1475,7 +1449,6 @@ class HybridRetrievalEngine:
         with self._index_lock:
             self._bm25 = bm25
 
-        # Update keyword graph for context expansion
         with self._index_lock:
             if self._tokenized_corpus:
                 if not self._graph:
@@ -1486,7 +1459,6 @@ class HybridRetrievalEngine:
                         if len(token) > 4:
                             self._graph.setdefault(token, set()).add(idx)
 
-        # Update hierarchical trees if enabled
         if (
             self._config.raptor
             or self._config.chunking_strategy != ChunkingStrategy.FIXED
@@ -1503,14 +1475,12 @@ class HybridRetrievalEngine:
                 with self._index_lock:
                     self._trees[doc.id] = tree
 
-        # Mark GraphRAG as stale if enabled
         if self._config.graph:
             with self._index_lock:
                 self._graph_ready = False
                 self._graph_rag = None
                 self._graph_failed = False
 
-        # Update metadata caches
         for doc in docs:
             ts = self._extract_doc_timestamp(doc.metadata or {})
             if ts:
@@ -1557,7 +1527,6 @@ class HybridRetrievalEngine:
         corpus_str = json.dumps(sources, separators=(",", ":"))
         corpus_version = hashlib.sha256(corpus_str.encode()).hexdigest()[:16]
 
-        # Config hash from retrieval config
         config_dict = {
             "embedding_model": embedding_fingerprint(self._config.embedding_model),
             "chunk_size": self._config.chunk_size,
@@ -1621,7 +1590,6 @@ class HybridRetrievalEngine:
             model_name=self._config.embedding_model,
         )
 
-        # 1. Save dense index
         try:
             persistence.save_dense_index(
                 index_name=index_name,
@@ -1634,7 +1602,6 @@ class HybridRetrievalEngine:
             print(f"HybridRetrievalEngine: Failed to save dense index: {e}")
             return False
 
-        # 2. Save sparse index
         if bm25 and tokenized_corpus:
             try:
                 persistence.save_sparse_index(
@@ -1647,7 +1614,6 @@ class HybridRetrievalEngine:
             except Exception as e:
                 print(f"HybridRetrievalEngine: Failed to save sparse index: {e}")
 
-        # 3. Save GraphRAG index
         if graph_data:
             try:
                 persistence.save_graph(
@@ -1659,7 +1625,6 @@ class HybridRetrievalEngine:
             except Exception as e:
                 print(f"HybridRetrievalEngine: Failed to save graph: {e}")
 
-        # 4. Save RAPTOR trees
         if trees:
             try:
                 persistence.save_trees(
@@ -1695,12 +1660,10 @@ class HybridRetrievalEngine:
         source_hashes = self._source_hashes(docs)
         corpus_version, config_hash = self._compute_versions(source_hashes)
 
-        # Check if saved index is valid
         if not persistence.is_valid(index_name, corpus_version, config_hash):
             print("HybridRetrievalEngine: Saved index invalid or stale, will rebuild")
             return False
 
-        # 1. Load dense index
         try:
             embeddings, chunks, metadata = persistence.load_dense_index(index_name)
             if embeddings is None or chunks is None:
@@ -1725,7 +1688,6 @@ class HybridRetrievalEngine:
             print(f"HybridRetrievalEngine: Failed to load dense index: {e}")
             return False
 
-        # 2. Load sparse index
         try:
             bm25, tokenized, _ = persistence.load_sparse_index(index_name)
             if bm25 and tokenized:
@@ -1759,7 +1721,6 @@ class HybridRetrievalEngine:
                         self._bm25 = BM25Class(self._tokenized_corpus)
         except Exception as e:
             print(f"HybridRetrievalEngine: Failed to load sparse index: {e}")
-            # Rebuild BM25 if load fails but chunks exist
             if self._chunks:
                 with self._index_lock:
                     self._tokenized_corpus = [
@@ -1769,7 +1730,6 @@ class HybridRetrievalEngine:
                     if BM25Class:
                         self._bm25 = BM25Class(self._tokenized_corpus)
 
-        # 3. Load GraphRAG data
         if self._config.graph:
             try:
                 graph_data, _ = persistence.load_graph(index_name)
@@ -1783,7 +1743,6 @@ class HybridRetrievalEngine:
             except Exception as e:
                 print(f"HybridRetrievalEngine: Failed to load graph: {e}")
 
-        # 4. Load RAPTOR trees
         if (
             self._config.raptor
             or self._config.chunking_strategy != ChunkingStrategy.FIXED
@@ -1802,7 +1761,6 @@ class HybridRetrievalEngine:
                         f"HybridRetrievalEngine: Loaded {len(self._trees)} document trees"
                     )
                 else:
-                    # Rebuild trees in parallel if missing but config says we need them
                     self._rebuild_trees_parallel()
             except Exception as e:
                 print(f"HybridRetrievalEngine: Failed to load trees: {e}")
@@ -1852,7 +1810,6 @@ class HybridRetrievalEngine:
             return doc.id, tree
 
         with concurrent.futures.ThreadPoolExecutor() as executor:
-            # Enumerate to track progress
             results = list(executor.map(process_doc, enumerate(docs)))
             with self._index_lock:
                 for doc_id, tree in results:
@@ -2174,7 +2131,6 @@ class HybridRetrievalEngine:
                     scores[idx] = 0.0
                 scores[idx] += weight / (k + rank + 1)
 
-        # Sort by RRF score
         sorted_results = sorted(scores.items(), key=lambda x: x[1], reverse=True)
         return sorted_results
 
@@ -2186,7 +2142,6 @@ class HybridRetrievalEngine:
         if self._reranker is None or not candidates:
             return candidates[:top_k]
 
-        # Prepare query-document pairs
         pairs = []
         pair_indices = []
         with self._index_lock:
@@ -2200,11 +2155,9 @@ class HybridRetrievalEngine:
         if not pairs:
             return candidates[:top_k]
 
-        # Get cross-encoder scores
         try:
             scores = self._reranker.predict(pairs)
 
-            # Combine with indices
             reranked = [
                 (pair_indices[i], float(scores[i])) for i in range(len(scores))
             ]
@@ -2255,7 +2208,6 @@ class HybridRetrievalEngine:
             return candidates[:top_k]
         scored.sort(key=lambda x: x[1], reverse=True)
 
-        # Merge ColBERT ordering with original candidate scores
         seen = set()
         refined: list[tuple[int, float]] = []
         for idx, score in scored:
@@ -2332,7 +2284,6 @@ class HybridRetrievalEngine:
         """Compute ColBERT-style MaxSim similarity."""
         if query_embed.shape[0] == 0 or passage_embed.shape[0] == 0:
             return -1.0
-        # Query tokens attend over passage tokens
         scores = torch.matmul(query_embed, passage_embed.T)
         max_scores, _ = torch.max(scores, dim=1)
         return float(max_scores.mean().item())
@@ -2413,7 +2364,6 @@ class HybridRetrievalEngine:
         if not self._chunks or not text.strip():
             return []
 
-        # Reset cache info for this query
         self._last_cache = {}
         # Inject query text for per-query weight computation
         params_with_query = dict(routing_params or {})
@@ -2478,11 +2428,9 @@ class HybridRetrievalEngine:
         if literal_hits:
             self._last_cache["literal_hits"] = literal_hits
 
-        # Handle fallback cases
         if not dense_results and not sparse_results and not literal_results:
             return []
 
-        # Combine with RRF
         emit("Fusing results...", 0.5)
         result_lists = [
             lst for lst in (dense_results, sparse_results, literal_results) if lst
@@ -2536,7 +2484,6 @@ class HybridRetrievalEngine:
             overrides["diversity"],
         )
 
-        # Build result objects
         id_to_doc = {doc.id: doc for doc in self._docs.list()}
         results: list[RetrievalResult] = []
 
@@ -2547,7 +2494,6 @@ class HybridRetrievalEngine:
             # Hierarchy/Graph Expansion (Phase 4/6)
             expanded_indices = {idx for idx, _ in final_results}
 
-            # 1. Graph expansion: Find related chunks via shared keywords
             if self._config.graph and allowed_ids is None:
                 query_tokens = self._tokenize(text)
                 for token in query_tokens:
@@ -2579,7 +2525,6 @@ class HybridRetrievalEngine:
                         self._last_cache["source_changed"] = "retrieval_aborted"
                         return []
 
-                    # 2. Hierarchy expansion (RAPTOR): Get parent summary
                     extra_context = []
                     if self._config.raptor and doc_id in self._trees:
                         from .hierarchy import HierarchicalRetriever
@@ -2590,7 +2535,6 @@ class HybridRetrievalEngine:
                     # Create a transient document for the chunk
                     chunk_text = chunk.text
                     if extra_context:
-                        # Prepend hierarchical context to chunk text
                         context_str = "\n".join(extra_context)
                         chunk_text = f"[Hierarchy Context]\n{context_str}\n\n[Chunk Content]\n{chunk.text}"
 
@@ -2765,7 +2709,6 @@ class RetrievalEngine(HybridRetrievalEngine):
         super().__init__(documents, config)
 
 
-# Keep original RetrievalResult available
 __all__ = [
     "RetrievalResult",
     "HybridRetrievalEngine",

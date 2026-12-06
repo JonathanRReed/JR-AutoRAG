@@ -127,7 +127,6 @@ def build_no_evidence_answer(
         corpus_stats=corpus_stats,
     )
 
-    # Customize message based on corpus state
     if corpus_doc_count == 0:
         no_evidence.message = "Your corpus is empty. Please upload documents before querying."
         no_evidence.suggested_actions = [

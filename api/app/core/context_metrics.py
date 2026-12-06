@@ -170,7 +170,6 @@ def compute_context_metrics(
         ContextMetrics with utilization data
     """
     if token_counter is None:
-        # Default: estimate tokens as words * 1.3
         def token_counter(c):
             return int(len(getattr(c, 'snippet', str(c)).split()) * 1.3)
 
@@ -204,18 +203,15 @@ def compute_grounding_info(
     """
     import re
 
-    # Count unique documents
     doc_ids = set()
     for c in chunks:
         doc_id = getattr(c, 'doc_id', None) or getattr(c, 'title', str(id(c)))
         doc_ids.add(doc_id)
 
-    # Count citations in answer
     if citations_in_answer == 0:
         citation_matches = re.findall(r'\[(\d+)\]', answer)
         citations_in_answer = len(set(citation_matches))
 
-    # Determine if grounded
     is_grounded = len(chunks) > 0 and citations_in_answer > 0
 
     return GroundingInfo(

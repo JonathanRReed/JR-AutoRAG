@@ -43,10 +43,6 @@ def resolve_acl_defaults(auth_enabled: bool) -> tuple[bool, bool]:
     return default_public, new_doc_public
 
 
-# =============================================================================
-# ACL Types
-# =============================================================================
-
 @dataclass
 class DocumentACL:
     """Access control list for a document."""
@@ -158,10 +154,6 @@ class DocumentACL:
         )
 
 
-# =============================================================================
-# ACL Store
-# =============================================================================
-
 class ACLStore:
     """Persistent storage for document ACLs."""
 
@@ -247,10 +239,6 @@ class ACLStore:
         ]
 
 
-# =============================================================================
-# ACL Enforcer
-# =============================================================================
-
 class ACLEnforcer:
     """Enforce document access controls at query time.
 
@@ -327,7 +315,6 @@ class ACLEnforcer:
         if not user_id:
             if self.default_public:
                 return chunks
-            # Allow only explicitly public docs when default is private.
             accessible = []
             for chunk in chunks:
                 doc_id = self._get_document_id(chunk)
@@ -342,10 +329,8 @@ class ACLEnforcer:
         denied_count = 0
 
         for chunk in chunks:
-            # Extract document ID from chunk
             doc_id = self._get_document_id(chunk)
             if doc_id is None:
-                # No document ID - use default behavior
                 if self.default_public:
                     accessible.append(chunk)
                 continue
@@ -363,7 +348,6 @@ class ACLEnforcer:
 
     def _get_document_id(self, chunk: EvidenceChunk) -> str | None:
         """Extract document ID from a chunk."""
-        # Try various attributes
         if hasattr(chunk, 'document_id'):
             return chunk.document_id
         if hasattr(chunk, 'doc_id'):
@@ -396,10 +380,6 @@ class ACLEnforcer:
         self.store.set(acl)
         return acl
 
-
-# =============================================================================
-# Singleton
-# =============================================================================
 
 _acl_store: ACLStore | None = None
 _acl_enforcer: ACLEnforcer | None = None

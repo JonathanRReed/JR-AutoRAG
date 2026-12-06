@@ -580,7 +580,6 @@ export function App() {
   const buildUrl = (path: string) => buildApiUrl(baseUrl, path);
   const fetchJson = scopedFetchJson;
 
-  // Heartbeat for connection status
   useEffect(() => {
     const controller = new AbortController();
     const check = async () => {
@@ -1285,9 +1284,8 @@ export function App() {
   };
 
   const handleAsk = async (overrideQuestion?: string, isRegenerate = false) => {
-    if (isQuerying) return; // Prevent double trigger
+    if (isQuerying) return;
 
-    // 1. Determine the question to ask
     const currentQuestion = overrideQuestion || question;
     if (!currentQuestion.trim()) return;
     const queryId = ++queryIdSeq.current;
@@ -1308,14 +1306,12 @@ export function App() {
     let initialHistory: ChatTurn[] = chatHistory;
 
     if (isRegenerate) {
-      // Remove last assistant message if it exists
       initialHistory = chatHistory.slice(0, chatHistory[chatHistory.length - 1]?.role === "assistant" ? -1 : undefined);
       setChatHistory(initialHistory);
     } else {
-      // Persist new user question immediately
       initialHistory = [...chatHistory, { role: "user", content: currentQuestion }];
       setChatHistory(initialHistory);
-      setQuestion(""); // Clear input immediately
+      setQuestion("");
     }
 
     if (!localSessionId) {
@@ -1332,7 +1328,6 @@ export function App() {
       };
       setSavedSessions(prev => [newSession, ...prev]);
     } else {
-      // Update existing session in sidebar immediately with user message
       setSavedSessions(prev => prev.map(s => s.id === localSessionId ? { ...s, history: initialHistory } : s));
     }
 
@@ -1534,7 +1529,6 @@ export function App() {
       console.error("Query execution error:", error);
       setStatus(`Query failed: ${toMessage(error)}`);
 
-      // Attempt to save partial result if available
       setQueryResult((currentPartial) => {
         if (mayApplyQueryUi() && currentPartial?.answer && localSessionId === currentSessionIdRef.current) {
           const partialAnswer = currentPartial.answer + "\n\n*[Generation interrupted due to error]*";
@@ -1999,7 +1993,6 @@ export function App() {
                 const nextTab = tabs[nextIndex];
                 if (nextTab) {
                   setActiveTab(nextTab.id);
-                  // Focus the newly selected tab button
                   requestAnimationFrame(() => {
                     const btn = document.querySelector<HTMLButtonElement>(`[data-tab-id="${nextTab.id}"]`);
                     btn?.focus();
@@ -2296,7 +2289,6 @@ export function App() {
             </div>
 
             <div id="tabpanel-config" role="tabpanel" aria-labelledby="tab-config" tabIndex={0} className={`h-full ${activeTab !== "config" ? "hidden" : ""}`}>
-              {/* Configuration Panel */}
               <div className="space-y-6 max-w-[1600px] mx-auto">
                 <div>
                   <h2 className="text-lg font-semibold tracking-tight">System Configuration</h2>
@@ -2319,7 +2311,6 @@ export function App() {
                     />
                   </Suspense>
 
-                  {/* Provider Carousel - Ollama, LM Studio, OpenRouter */}
                   <Suspense fallback={<LoadingSpinner message="Loading providers..." />}>
                     <ProviderCarousel
                       key={currentScope().generation}
@@ -2340,7 +2331,6 @@ export function App() {
                     />
                   </Suspense>
 
-                  {/* Advanced Provider Configuration */}
                   <Suspense fallback={<LoadingSpinner message="Loading configuration..." />}>
                     <ProviderConfig
                       config={config}
@@ -2366,7 +2356,6 @@ export function App() {
                     />
                   </Suspense>
 
-                  {/* Advanced Engineering Presets */}
                   <div className="bg-card rounded-lg border border-border/60 p-6 shadow-sm">
                     <div className="flex items-center gap-2 mb-2">
                       <Settings className="h-5 w-5 text-primary" />
@@ -2396,7 +2385,6 @@ export function App() {
                     </Suspense>
                   </div>
 
-                  {/* Retrieval Settings */}
                   <Suspense fallback={<LoadingSpinner message="Loading RAG settings..." />}>
                     <AdvancedRAGSettings
                       retrieval={config?.retrieval}
@@ -2419,7 +2407,6 @@ export function App() {
                     />
                   </Suspense>
 
-                  {/* Cache Controls */}
                   <div className="bg-card rounded-lg border border-border/60 p-6 shadow-sm">
                     <div className="flex items-center justify-between mb-4">
                       <div className="flex items-center gap-2">
@@ -2455,7 +2442,6 @@ export function App() {
             </div>
 
             <div id="tabpanel-documents" role="tabpanel" aria-labelledby="tab-documents" tabIndex={0} className={`h-full ${activeTab !== "documents" ? "hidden" : ""}`}>
-              {/* Documents Panel */}
               <div className="space-y-6 max-w-[1600px] mx-auto flex flex-col">
                 <div>
                   <h2 className="text-lg font-semibold tracking-tight">Knowledge Base</h2>
@@ -2567,7 +2553,6 @@ export function App() {
             </div>
 
             <div id="tabpanel-query" role="tabpanel" aria-labelledby="tab-query" tabIndex={0} className={`h-full ${activeTab !== "query" ? "hidden" : ""}`}>
-              {/* Query Interface */}
               <Suspense fallback={<LoadingSpinner message="Loading chat interface..." />}>
                 <ChatInterface
                   question={question}
@@ -2628,7 +2613,6 @@ export function App() {
             </div>
 
             <div id="tabpanel-metrics" role="tabpanel" aria-labelledby="tab-metrics" tabIndex={0} className={`h-full ${activeTab !== "metrics" ? "hidden" : ""}`}>
-              {/* Metrics & Traces */}
               <div className="space-y-6 max-w-5xl mx-auto">
                 <Suspense fallback={<LoadingSpinner message="Loading status panel..." />}>
                   <EnterpriseStatusPanel key={currentScope().generation} baseUrl={baseUrl} apiKey={apiKey} />

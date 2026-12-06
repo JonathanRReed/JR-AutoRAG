@@ -138,7 +138,6 @@ export function EnterpriseStatusPanel({ baseUrl, apiKey = "" }: EnterpriseStatus
                 setArtifactStatus({ graph_rag: graph, raptor });
                 setCorpusVersion(data.corpus_version || graph.corpus_version || raptor.corpus_version || "n/a");
 
-                // Start polling if building
                 if (graph.status === "building" || raptor.status === "building") {
                     if (!isPolling) setIsPolling(true);
                 } else if (isPolling) {
@@ -231,7 +230,6 @@ export function EnterpriseStatusPanel({ baseUrl, apiKey = "" }: EnterpriseStatus
                     throw new Error(data.message || "Build failed to start");
                 }
                 setIsPolling(true);
-                // Immediate fetch to update status
                 fetchStatus();
             } else {
                 const errorData = await operation.json<{detail?: string}>(res).catch(() => ({ detail: undefined }));
@@ -289,7 +287,6 @@ export function EnterpriseStatusPanel({ baseUrl, apiKey = "" }: EnterpriseStatus
             </CardHeader>
             <CardContent className="pt-6 space-y-6">
                 <div className="grid gap-4 md:grid-cols-3">
-                    {/* Artifact Build Status */}
                     <div className="group relative overflow-hidden rounded-xl border border-border/50 bg-gradient-to-br from-card/50 to-muted/20 p-5 transition-all hover:bg-muted/30 hover:border-border/80">
                         <div className="flex items-center justify-between mb-4">
                             <div className="flex items-center gap-2">
@@ -368,7 +365,6 @@ export function EnterpriseStatusPanel({ baseUrl, apiKey = "" }: EnterpriseStatus
                         )}
                     </div>
 
-                    {/* Citation Verification */}
                     <div className="group relative overflow-hidden rounded-xl border border-border/50 bg-gradient-to-br from-card/50 to-muted/20 p-5 transition-all hover:bg-muted/30 hover:border-border/80">
                         <div className="flex items-center justify-between mb-4">
                             <div className="flex items-center gap-2">
@@ -393,7 +389,6 @@ export function EnterpriseStatusPanel({ baseUrl, apiKey = "" }: EnterpriseStatus
                         </p>
                     </div>
 
-                    {/* Trace Export */}
                     <div className="group relative overflow-hidden rounded-xl border border-border/50 bg-gradient-to-br from-card/50 to-muted/20 p-5 transition-all hover:bg-muted/30 hover:border-border/80">
                         <div className="flex items-center justify-between mb-4">
                             <div className="flex items-center gap-2">
@@ -438,7 +433,6 @@ export function EnterpriseStatusPanel({ baseUrl, apiKey = "" }: EnterpriseStatus
                     </div>
                 </div>
 
-                {/* Guarantee Banner */}
                 <div className="relative overflow-hidden rounded-xl border border-primary/20 bg-primary/5 p-4 flex items-start gap-4">
                     <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
                         <Shield className="h-4 w-4" />

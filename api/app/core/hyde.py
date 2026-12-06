@@ -21,7 +21,6 @@ if TYPE_CHECKING:
 class HyDEConfig:
     """Configuration for HyDE generation."""
 
-    # Number of hypothetical documents to generate
     num_hypotheticals: int = 1
 
     # Maximum tokens for each hypothetical document
@@ -30,7 +29,6 @@ class HyDEConfig:
     # Temperature for generation (lower = more focused)
     temperature: float = 0.7
 
-    # Whether to combine query with hypothetical for final embedding
     combine_with_query: bool = True
 
     # Document types for different query categories
@@ -48,16 +46,13 @@ class HyDEConfig:
 class HyDEResult:
     """Result of HyDE generation."""
 
-    # The query that was processed
     original_query: str
 
-    # Generated hypothetical documents
     hypotheticals: list[str]
 
     # Final embedding text (may combine query + hypotheticals)
     embedding_text: str
 
-    # Query type detected
     query_type: str | None = None
 
 
@@ -89,7 +84,6 @@ class HyDEGenerator:
         Returns:
             HyDEResult with hypothetical documents and embedding text
         """
-        # Select appropriate template
         template_key = query_type or "default"
         if template_key not in self.config.document_templates:
             template_key = "default"
@@ -122,23 +116,19 @@ class HyDEGenerator:
                     temperature=self.config.temperature,
                 )
 
-                # Clean up the response
                 hypothetical = hypothetical.strip()
                 if hypothetical:
                     hypotheticals.append(hypothetical)
 
             except Exception:
-                # If generation fails, continue with what we have
                 continue
 
-        # Build final embedding text
         if self.config.combine_with_query and hypotheticals:
             # Combine query with hypothetical for better matching
             embedding_text = f"{query}\n\n{hypotheticals[0]}"
         elif hypotheticals:
             embedding_text = hypotheticals[0]
         else:
-            # Fallback to original query if no hypotheticals generated
             embedding_text = query
 
         return HyDEResult(
@@ -176,7 +166,6 @@ class HyDEGenerator:
             return asyncio.run(self.generate(query, provider, query_type))
 
 
-# Singleton for reuse
 _hyde_generator: HyDEGenerator | None = None
 
 

@@ -108,7 +108,6 @@ class LearnedRouter:
     - Signal patterns (comparison, procedural, factual, etc.)
     """
 
-    # Question word categories
     WH_WORDS = {
         'what': 'factual',
         'who': 'entity',
@@ -119,7 +118,6 @@ class LearnedRouter:
         'which': 'selection',
     }
 
-    # Signal patterns
     COMPARISON_PATTERNS = [
         r'\bvs\.?\b', r'\bversus\b', r'\bcompare\b', r'\bdifference\b',
         r'\bbetter\b', r'\bworse\b', r'\bor\b.*\bor\b', r'\badvantages?\b',
@@ -210,7 +208,6 @@ class LearnedRouter:
         """Extract comprehensive feature vector from query."""
         words = query.lower().split()
 
-        # Find WH word
         wh_word_type = None
         has_wh = False
         for word in words[:3]:  # Check first 3 words
@@ -223,10 +220,8 @@ class LearnedRouter:
         # Count entities (capitalized words not at sentence start)
         entity_count = len(re.findall(r'(?<!^)(?<!\. )[A-Z][a-z]+', query))
 
-        # Count numbers
         numeric_count = len(re.findall(r'\b\d+[\d,\.]*\b', query))
 
-        # Detect signals
         comparison = count_matches(self._comparison_re, query) > 0
         procedural = count_matches(self._procedural_re, query) > 0
         factual = count_matches(self._factual_re, query) > 0
@@ -236,7 +231,6 @@ class LearnedRouter:
         list_signal = count_matches(self._list_re, query) > 0
         negation = bool(re.search(r'\b(not|no|never|without|except)\b', query, re.I))
 
-        # Compute complexity score
         complexity = 0.0
         complexity += min(len(words) / 20, 1.0) * 0.3  # Length factor
         complexity += (1 if comparison else 0) * 0.2
@@ -273,10 +267,8 @@ class LearnedRouter:
         """
         features = self.extract_features(query)
 
-        # Decision logic based on features
         decision, confidence, reasoning = self._make_decision(features, query)
 
-        # Determine parameters based on decision
         suggested_k, use_rerank, max_iterations = self._get_parameters(decision, features)
 
         return LearnedRouteResult(
@@ -297,17 +289,14 @@ class LearnedRouter:
         """Make routing decision based on features."""
         query_lower = query.lower().strip()
 
-        # NO_RETRIEVAL: Simple greetings or meta-questions
         if features.word_count < 5 and not features.has_wh_word:
             greetings = ['hello', 'hi', 'hey', 'thanks', 'bye', 'help']
             if any(query_lower.startswith(g) for g in greetings):
                 return RouteDecision.NO_RETRIEVAL, 0.9, "Simple greeting detected"
 
-        # CLARIFY: Ambiguous or incomplete queries
         if features.ambiguity_signal or (features.word_count < 4 and not features.has_wh_word):
             return RouteDecision.CLARIFY, 0.7, "Query appears ambiguous or incomplete"
 
-        # ITERATIVE: Complex comparative or multi-aspect queries
         if features.comparison_signal:
             return RouteDecision.ITERATIVE, 0.85, "Comparison query requires multiple retrievals"
 
@@ -317,20 +306,16 @@ class LearnedRouter:
         if features.list_signal and features.word_count > 10:
             return RouteDecision.ITERATIVE, 0.7, "List query with complexity"
 
-        # GRAPH: Entity-focused or relationship queries
         if features.entity_count >= 2 and ('relationship' in query_lower or 'between' in query_lower):
             return RouteDecision.GRAPH, 0.8, "Entity relationship query"
 
-        # RAPTOR: Hierarchical or overview queries
         hierarchical_words = ['overview', 'summary', 'section', 'chapter', 'outline']
         if any(w in query_lower for w in hierarchical_words):
             return RouteDecision.RAPTOR, 0.75, "Hierarchical/overview query"
 
-        # HYBRID_HEAVY: Queries needing precision
         if features.entity_count > 0 and features.factual_signal:
             return RouteDecision.HYBRID_HEAVY, 0.7, "Factual entity query needs precision"
 
-        # SINGLE: Default for straightforward queries
         return RouteDecision.SINGLE, 0.6, "Standard single-pass retrieval"
 
     def _get_parameters(
@@ -339,7 +324,6 @@ class LearnedRouter:
         features: RouterFeatures,
     ) -> tuple[int, bool, int]:
         """Get retrieval parameters based on decision."""
-        # Base parameters
         if decision == RouteDecision.NO_RETRIEVAL:
             return 0, False, 0
 
@@ -359,7 +343,6 @@ class LearnedRouter:
         if decision == RouteDecision.HYBRID_HEAVY:
             return 10, True, 1
 
-        # SINGLE
         k = 5 if features.word_count < 10 else 7
         use_rerank = features.entity_count > 0
         return k, use_rerank, 1
@@ -375,7 +358,6 @@ class LearnedRouter:
         """
         self._history.append(outcome)
 
-        # Auto-save periodically
         if len(self._history) % 100 == 0:
             self._save_history()
 

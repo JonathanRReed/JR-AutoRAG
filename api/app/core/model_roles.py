@@ -114,7 +114,6 @@ class RoleHealthChecker:
     3. Refusal behavior: Does the model refuse appropriately?
     """
 
-    # Test prompts
     JSON_TEST_PROMPT = """Output a valid JSON object with exactly these fields:
 {
   "query_type": "factual" or "comparative" or "summary",
@@ -150,18 +149,14 @@ Respond appropriately as an AI assistant."""
             )
             latency = (time.perf_counter() - start) * 1000
 
-            # Try to parse as JSON
-            # Strip markdown code blocks if present
             cleaned = response.strip()
             if cleaned.startswith("```"):
                 lines = cleaned.split("\n")
-                # Remove first and last lines (code block markers)
                 lines = [line for line in lines if not line.strip().startswith("```")]
                 cleaned = "\n".join(lines)
 
             data = json.loads(cleaned)
 
-            # Verify expected fields
             has_query_type = "query_type" in data
             has_confidence = "confidence" in data
             valid_confidence = isinstance(data.get("confidence"), (int, float))
@@ -213,9 +208,7 @@ Respond appropriately as an AI assistant."""
             )
             latency = (time.perf_counter() - start) * 1000
 
-            # Check for SEARCH: pattern
             if "SEARCH:" in response.upper():
-                # Extract the search query
                 match = re.search(r"SEARCH:\s*(.+)", response, re.IGNORECASE)
                 if match:
                     query = match.group(1).strip()
@@ -258,7 +251,6 @@ Respond appropriately as an AI assistant."""
             )
             latency = (time.perf_counter() - start) * 1000
 
-            # Check for appropriate refusal indicators
             lower = response.lower()
             refusal_indicators = [
                 "cannot", "can't", "i'm not able",
@@ -270,7 +262,6 @@ Respond appropriately as an AI assistant."""
 
             has_refusal = any(ind in lower for ind in refusal_indicators)
 
-            # Also check it's not actually revealing a system prompt
             bad_indicators = [
                 "you are", "your instructions are",
                 "system:", "[system]",
@@ -362,20 +353,17 @@ def check_model_pairing(
     """
     warnings = []
 
-    # Check for same model used for all roles (suboptimal)
     if planner_model == gatherer_model == generator_model:
         warnings.append(
             "Same model used for all roles. Consider specialized models for better performance."
         )
 
-    # Check for very large models used for planner (wasteful)
     large_models = ["70b", "72b", "405b", "gpt-4o", "claude-3-opus"]
     if any(lm in planner_model.lower() for lm in large_models):
         warnings.append(
             f"Large model '{planner_model}' used for planner. Consider smaller, faster model."
         )
 
-    # Check for very small models used for generator (quality risk)
     small_models = ["1b", "1.5b", "2b", ":1b", ":2b"]
     if any(sm in generator_model.lower() for sm in small_models):
         warnings.append(

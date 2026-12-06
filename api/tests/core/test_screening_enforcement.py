@@ -147,9 +147,6 @@ def recording_detector(monkeypatch):
     return scanned
 
 
-# --- FIX 2: fail closed when a source cannot be assessed ---------------------
-
-
 @pytest.mark.parametrize("failure", ["store_raises", "store_returns_nothing"])
 @pytest.mark.asyncio
 async def test_unresolvable_source_is_dropped_and_reported(tmp_path, monkeypatch, failure):
@@ -224,7 +221,7 @@ async def test_malformed_stored_scan_is_ignored_and_rescanned(tmp_path, monkeypa
 
     result = await ask(orchestrator)
 
-    assert DIRECTED_TEXT in recording_detector  # rescanned
+    assert DIRECTED_TEXT in recording_detector
     assert [item["document_id"] for item in result["withheld_sources"]] == ["kiosk-note"]
     assert result["withheld_sources"][0]["reason"] == "assistant_directed_text"
     assert SIBLING_MARKER not in provider.all_text()
@@ -251,9 +248,6 @@ def test_stored_scan_row_variants(tmp_path):
         {**good, "detector_version": "older"},
     ):
         assert source_screening.parse_stored_scan(bad, doc) is None, bad
-
-
-# --- FIX 3: the real source document id --------------------------------------
 
 
 @pytest.mark.asyncio
@@ -334,9 +328,6 @@ async def test_graph_community_uses_recorded_provenance_not_id_prefixes(tmp_path
     assert chunks[0].source_document_ids == ("desk",)
 
 
-# --- FIX 4: one ordered source list ------------------------------------------
-
-
 @pytest.mark.parametrize("compression", [False, True], ids=["no-compression", "extractive"])
 @pytest.mark.asyncio
 async def test_citation_numbers_match_across_prompt_verification_and_response(tmp_path, monkeypatch, compression):
@@ -415,9 +406,6 @@ async def test_generator_instructions_do_not_demand_quotes(tmp_path, monkeypatch
     assert "Quote only text that supports a claim you are making" in text
 
 
-# --- FIX 5: policy change forgets earlier answers ------------------------------
-
-
 @pytest.mark.asyncio
 async def test_policy_change_clears_conversation_memory(tmp_path, monkeypatch):
     orchestrator, provider, _ = build_pipeline(
@@ -481,9 +469,6 @@ def test_conversation_memory_clears_when_the_screening_revision_moves():
     assert memory.forget_if_screening_moved(None) is True, "an unreadable revision clears"
 
 
-# --- FIX 6: withheld chunks do not use up retrieval slots ----------------------
-
-
 @pytest.mark.asyncio
 async def test_withheld_chunks_are_refilled_from_clean_candidates(tmp_path):
     directed = DIRECTED_TEXT + (
@@ -520,9 +505,6 @@ async def test_withheld_chunks_are_refilled_from_clean_candidates(tmp_path):
     assert [a.document_id for a in report.withheld] == ["kiosk-note"]
 
 
-# --- BOUND 7: LangExtract does not see flagged text -----------------------------
-
-
 def test_langextract_is_skipped_for_flagged_text(tmp_path, monkeypatch):
     store = DocumentStore(tmp_path / "documents.db")
 
@@ -551,9 +533,6 @@ def test_langextract_is_skipped_for_flagged_text(tmp_path, monkeypatch):
     assert store.get(flagged.document_id).metadata["langextract_skipped"] == "assistant_directed_text"
     assert store.get(flagged.document_id).metadata["langextract_status"] == "skipped"
     assert "langextract_skipped" not in store.get(plain.document_id).metadata
-
-
-# --- BOUND 8: graph and RAPTOR artifacts -----------------------------------------
 
 
 @pytest.mark.asyncio
@@ -608,7 +587,7 @@ async def test_graph_query_screens_only_matching_communities(tmp_path):
     finally:
         end_screening_report(token)
     assert [chunk.snippet for chunk in chunks] == ["reset summary"]
-    assert set(report.assessments) == {"desk"}  # the unrelated community's source was not assessed
+    assert set(report.assessments) == {"desk"}
 
 
 @pytest.mark.asyncio
@@ -660,7 +639,6 @@ async def test_graph_builds_drop_chunk_records_of_replaced_text(tmp_path, monkey
     )
     snapshot = " ".join(chunk.text for _, chunk in orchestrator._chunk_records)
     assert SIBLING_MARKER in snapshot, "fixture: the snapshot holds the flagged text"
-    # The flagged note is replaced by clean text after the snapshot was taken.
     store.upsert(Document(id="kiosk-note", title="Kiosk note", text=CLEAN_KIOSK_TEXT, metadata={}))
 
     await orchestrator._ensure_graph_context(force=True)
@@ -711,9 +689,6 @@ def test_index_time_graph_build_skips_withheld_documents(tmp_path, monkeypatch):
     assert "identity check" in sent
     assert SIBLING_MARKER not in sent and FLAG_MARKER not in sent
     assert set(engine._graph_rag.chunk_documents.values()) == {"desk"}
-
-
-# --- BOUND 9: FLARE additions are framed ------------------------------------------
 
 
 @pytest.mark.asyncio

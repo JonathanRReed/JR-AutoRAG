@@ -47,9 +47,9 @@ class InvocationMetrics:
     should_have_retrieved: bool
     did_retrieve: bool
     correct_invocation: bool
-    retrieval_helped: bool  # Did retrieval improve answer?
-    unnecessary_retrieval: bool  # Retrieved when not needed?
-    missed_retrieval: bool  # Didn't retrieve when needed?
+    retrieval_helped: bool
+    unnecessary_retrieval: bool
+    missed_retrieval: bool
 
     def to_dict(self) -> dict[str, bool]:
         return {
@@ -72,7 +72,6 @@ class RAGASEvaluator:
     4. Assessing context quality
     """
 
-    # Stopwords for overlap calculations
     STOPWORDS = {
         'the', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
         'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would', 'could',
@@ -112,15 +111,13 @@ class RAGASEvaluator:
         sentences = self._extract_sentences(answer)
         claims = []
 
-        # Filter to likely factual claims
         claim_patterns = [
             r'\b(is|are|was|were|has|have|will|can)\b',
-            r'\d+',  # Contains numbers
+            r'\d+',
             r'\b(because|therefore|thus|since)\b',
         ]
 
         for sentence in sentences:
-            # Skip meta sentences
             if sentence.lower().startswith(('note:', 'sources:', '##', '[', 'references')):
                 continue
             if any(re.search(p, sentence, re.I) for p in claim_patterns):
@@ -142,7 +139,6 @@ class RAGASEvaluator:
         if not claims:
             return 1.0, {"claims": 0, "supported": 0}
 
-        # Build context text
         context_text = " ".join(c.snippet.lower() for c in chunks)
         context_terms = self._tokenize(context_text)
 
@@ -154,10 +150,8 @@ class RAGASEvaluator:
             if not claim_terms:
                 continue
 
-            # Check overlap with context
             overlap = len(claim_terms & context_terms) / len(claim_terms)
 
-            # Check for citation markers
             has_citation = bool(re.search(r'\[\d+\]|\(Doc:|ChunkID:', claim))
 
             is_supported = overlap > 0.4 or has_citation
@@ -190,10 +184,8 @@ class RAGASEvaluator:
         if not query_terms:
             return 1.0, {"query_terms": 0}
 
-        # Calculate term coverage
         query_coverage = len(query_terms & answer_terms) / len(query_terms)
 
-        # Check if answer addresses question type
         wh_patterns = {
             'what': r'\b(is|are|refers to|means|definition)\b',
             'how': r'\b(by|through|using|steps?|process)\b',
@@ -212,7 +204,6 @@ class RAGASEvaluator:
         if question_type and question_type in wh_patterns:
             type_addressed = 1.0 if re.search(wh_patterns[question_type], answer, re.I) else 0.5
 
-        # Combined score
         score = 0.6 * query_coverage + 0.4 * type_addressed
 
         return score, {
@@ -240,7 +231,6 @@ class RAGASEvaluator:
         if not query_terms:
             return 1.0, {"chunks": len(chunks)}
 
-        # Score each chunk's relevance
         chunk_scores = []
         for chunk in chunks:
             chunk_terms = self._tokenize(chunk.snippet)
@@ -251,7 +241,6 @@ class RAGASEvaluator:
                 "term_overlap": round(overlap, 3),
             })
 
-        # Weight by position (earlier chunks matter more)
         weighted_sum = 0.0
         weight_total = 0.0
         for i, cs in enumerate(chunk_scores):
@@ -283,11 +272,9 @@ class RAGASEvaluator:
         context_text = " ".join(c.snippet.lower() for c in chunks)
         context_terms = self._tokenize(context_text)
 
-        # Terms in answer that came from context
         covered = len(answer_terms & context_terms)
         recall = covered / len(answer_terms)
 
-        # Penalty for answer content not in context (potential hallucination)
         uncovered_terms = answer_terms - context_terms
 
         return recall, {
@@ -312,13 +299,11 @@ class RAGASEvaluator:
         Returns:
             RAGASMetrics with all scores
         """
-        # Evaluate each metric
         faithfulness, faith_details = self.evaluate_faithfulness(answer, chunks)
         relevance, rel_details = self.evaluate_answer_relevance(query, answer)
         precision, prec_details = self.evaluate_context_precision(query, chunks)
         recall, recall_details = self.evaluate_context_recall(query, answer, chunks)
 
-        # Weighted overall score
         overall = (
             self.weights["faithfulness"] * faithfulness +
             self.weights["relevance"] * relevance +
@@ -348,7 +333,6 @@ class InvocationEvaluator:
     detecting both unnecessary retrieval and missed retrieval cases.
     """
 
-    # Queries that typically don't need retrieval
     NO_RETRIEVAL_PATTERNS = [
         r'^(hi|hello|hey|thanks?|bye|goodbye)\b',
         r'^what can you (do|help)',
@@ -361,15 +345,13 @@ class InvocationEvaluator:
 
     def _should_have_retrieved(self, query: str, answer: str) -> bool:
         """Determine if query required retrieval."""
-        # Check if it's a simple query
         for pattern in self._patterns:
             if pattern.search(query):
                 return False
 
-        # Check if answer suggests retrieval was needed
         needs_retrieval_signals = [
             r'\b(according to|based on|the document|source)\b',
-            r'\[\d+\]',  # Citations
+            r'\[\d+\]',
             r'\b(states|mentions|describes|explains)\b',
         ]
 
@@ -377,7 +359,6 @@ class InvocationEvaluator:
             if re.search(pattern, answer, re.I):
                 return True
 
-        # If answer is substantive, likely needed retrieval
         return len(answer.split()) > 30
 
     def evaluate(
@@ -404,13 +385,10 @@ class InvocationEvaluator:
 
         correct = (should_retrieve == did_retrieve)
 
-        # Retrieval helped if quality is good and we did retrieve
         retrieval_helped = did_retrieve and answer_quality > 0.6 and chunks_used > 0
 
-        # Unnecessary if we didn't need to but did
         unnecessary = did_retrieve and not should_retrieve
 
-        # Missed if we should have but didn't
         missed = should_retrieve and not did_retrieve
 
         return InvocationMetrics(

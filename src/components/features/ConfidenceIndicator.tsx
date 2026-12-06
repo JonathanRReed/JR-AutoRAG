@@ -4,7 +4,6 @@ import { AlertTriangle, Shield, ShieldAlert, ShieldCheck, ShieldQuestion, Shield
 interface ConfidenceIndicatorProps {
     /** Confidence score from 0 to 1 */
     confidence: number;
-    /** Optional breakdown of confidence factors */
     factors?: {
         retrieval?: number;
         generation?: number;
@@ -22,11 +21,8 @@ interface ConfidenceIndicatorProps {
     uncapped?: number;
     /** Why the score was set, present when no model produced the answer */
     reason?: string;
-    /** Whether the system abstained from answering */
     abstained?: boolean;
-    /** Reason for abstention */
     abstentionReason?: string;
-    /** Compact mode for inline display */
     compact?: boolean;
 }
 
@@ -142,7 +138,6 @@ export function ConfidenceIndicator({
 
     return (
         <div className={`rounded-xl border border-border/40 p-4 bg-background/50 backdrop-blur-sm shadow-sm transition-all hover:border-border/60 ${config.color.replace('text-', 'border-').replace('500', '200')}/20`}>
-            {/* Header */}
             <div className="flex items-center justify-between gap-3 mb-3">
                 <div className="flex items-center gap-2">
                     <div className={`p-1.5 rounded-lg ${config.bgColor}`}>
@@ -157,7 +152,6 @@ export function ConfidenceIndicator({
                 </span>
             </div>
 
-            {/* What lowered the score */}
             {(capLine || reason) && (
                 <div className="-mt-1 mb-3 space-y-1 text-xs text-muted-foreground" data-testid="confidence-caps">
                     {capLine && <p>{capLine}</p>}
@@ -165,7 +159,6 @@ export function ConfidenceIndicator({
                 </div>
             )}
 
-            {/* Abstention Banner */}
             {abstained && abstentionReason && (
                 <div className="flex items-start gap-2 p-3 mb-4 rounded-lg bg-primary/5 border border-primary/20">
                     <AlertTriangle className="h-4 w-4 text-primary mt-0.5 flex-shrink-0" />
@@ -175,7 +168,6 @@ export function ConfidenceIndicator({
                 </div>
             )}
 
-            {/* Confidence Bar (only shown when not abstained) */}
             {!abstained && (
                 <div className="h-1.5 bg-muted/40 rounded-full overflow-hidden mb-4">
                     <div
@@ -185,7 +177,6 @@ export function ConfidenceIndicator({
                 </div>
             )}
 
-            {/* Quality Checks */}
             <div className="flex flex-wrap gap-2 mb-4">
                 {typeof hallucinationPass === "boolean" && (
                     <div
@@ -219,7 +210,6 @@ export function ConfidenceIndicator({
                 )}
             </div>
 
-            {/* Factor Breakdown */}
             {factors && Object.keys(factors).length > 0 && (
                 <div className="space-y-2 pt-3 border-t border-border/40">
                     <div className="flex items-center gap-1.5 text-[10px] font-medium text-muted-foreground uppercase tracking-wider">
