@@ -140,10 +140,8 @@ class SemanticChunker:
         ):
             return []
 
-        # Embed all sentences
         embeddings = self._embedder.encode(sentences, convert_to_numpy=True)
 
-        # Compute cosine similarities between adjacent sentences
         boundaries: list[int] = []
         for i in range(1, len(embeddings)):
             sim = np.dot(embeddings[i-1], embeddings[i]) / (

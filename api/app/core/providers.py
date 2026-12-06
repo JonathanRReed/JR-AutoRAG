@@ -509,14 +509,12 @@ class ProviderFactory:
         base_url = str(cfg.base_url).lower()
         resolved_key = resolve_provider_api_key(cfg.name, str(cfg.base_url), cfg.api_key, self.api_key)
 
-        # Check for Ollama Cloud (ollama.com URL or explicit "ollama cloud" name)
         if "ollama.com" in base_url or "ollama_cloud" in name or "ollama cloud" in name:
             return OllamaCloudProvider(
                 api_key=resolved_key,
                 default_model=cfg.planner_model or cfg.generator_model,
                 base_url=str(cfg.base_url),
             )
-        # Local Ollama
         if "ollama" in name:
             return OllamaProvider(str(cfg.base_url), cfg.planner_model or cfg.generator_model, resolved_key)
         if "lm" in name or "studio" in name:
@@ -537,7 +535,6 @@ class ProviderFactory:
         """
         import httpx
 
-        # Try Ollama first
         ollama_url = os.environ.get("JR_OLLAMA_URL", "http://localhost:11434")
         try:
             with httpx.Client(timeout=2.0) as client:
@@ -551,7 +548,6 @@ class ProviderFactory:
         except (httpx.HTTPError, httpx.RequestError):
             pass
 
-        # Try LM Studio
         lmstudio_url = os.environ.get("JR_LMSTUDIO_URL", "http://localhost:1234")
         try:
             with httpx.Client(timeout=2.0) as client:
@@ -626,7 +622,6 @@ async def discover_models(
                 resp.raise_for_status()
                 data = resp.json()
                 return [item.get("id", "") for item in data.get("data", []) if item.get("id")]
-            # Fallback for OpenAI-compatible clouds
             resp = await client.get(_models_url(base))
             resp.raise_for_status()
             data = resp.json()

@@ -66,7 +66,6 @@ class APIKeyAuth:
                 raise AuthError("Invalid API key")
     """
 
-    # Environment variable for enabling auth
     ENV_AUTH_ENABLED = "AUTORAG_AUTH_ENABLED"
     # Environment variable for admin key (comma-separated for multiple)
     ENV_API_KEYS = "AUTORAG_API_KEYS"
@@ -169,7 +168,7 @@ class APIKeyAuth:
             True if key is valid and has required scope
         """
         if not self._enabled:
-            return True  # Auth disabled, allow all
+            return True
 
         key_hash = self._hash_key(key)
         api_key = self._keys.get(key_hash)
@@ -183,7 +182,6 @@ class APIKeyAuth:
         if not self._scope_allows(api_key.scopes, required_scope):
             return False
 
-        # Update last used
         api_key.last_used = datetime.now(UTC)
 
         return True
@@ -226,7 +224,6 @@ class APIKeyAuth:
         ]
 
 
-# Singleton instance
 _auth_instance: APIKeyAuth | None = None
 
 

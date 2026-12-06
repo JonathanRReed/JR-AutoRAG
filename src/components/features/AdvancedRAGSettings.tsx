@@ -185,7 +185,6 @@ export function AdvancedRAGSettings({
                             </div>
                         </section>
 
-                        {/* Chunking Strategy */}
                         <section className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
                             <div className="flex items-center gap-2">
                                 <div className="h-4 w-1 rounded-full bg-border" />
@@ -250,7 +249,6 @@ export function AdvancedRAGSettings({
                             </div>
                         </section>
 
-                        {/* Embedding & Reranking */}
                         <section className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
                             <div className="flex items-center gap-2">
                                 <div className="h-4 w-1 rounded-full bg-border" />
@@ -399,7 +397,6 @@ export function AdvancedRAGSettings({
                             </div>
                         </section>
 
-                        {/* Retrieval Parameters */}
                         <section className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
                             <div className="flex items-center gap-2">
                                 <div className="h-4 w-1 rounded-full bg-border" />
@@ -538,7 +535,6 @@ export function AdvancedRAGSettings({
                             </div>
                         </section>
 
-                        {/* Feature Toggles */}
                         <section className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
                             <div className="flex items-center gap-2">
                                 <div className="h-4 w-1 rounded-full bg-border" />
@@ -599,7 +595,6 @@ export function AdvancedRAGSettings({
                             </div>
                         </section>
 
-                        {/* Binary Quantization (v2) */}
                         <section className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
                             <div className="flex items-center gap-2">
                                 <div className="h-4 w-1 rounded-full bg-primary" />
@@ -833,7 +828,6 @@ export function AdvancedRAGSettings({
                             </div>
                         </section>
 
-                        {/* LangExtract Enrichment */}
                         <section className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
                             <div className="flex items-center gap-2">
                                 <div className="h-4 w-1 rounded-full bg-primary" />

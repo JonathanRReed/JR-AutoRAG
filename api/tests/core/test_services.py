@@ -71,7 +71,6 @@ def test_prepare_config_for_storage_handles_no_secret() -> None:
 
         mock_vault = MagicMock()
         mock_get_vault.return_value = mock_vault
-        # simulate the key is not in the vault either
         mock_vault.get.return_value = None
 
         result = container.prepare_config_for_storage(new_cfg)

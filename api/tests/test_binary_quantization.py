@@ -60,7 +60,6 @@ class TestValidateDimension:
 
 class TestFloat32ToBinary:
     def test_basic_conversion(self):
-        # Simple case: 8 values, half positive, half negative
         vector = [1.0, -1.0, 0.5, -0.5, 0.0, -0.1, 0.1, -0.01]
         result = float32_to_binary(vector)
 
@@ -110,7 +109,6 @@ class TestFloat32ToBinary:
         vector = [10.0, -10.0, 5.0, -5.0, 0.0, -1.0, 1.0, -0.5]
         result = float32_to_binary(vector, config)
 
-        # After normalization, signs should be preserved
         assert len(result) == 1
 
 
@@ -129,7 +127,6 @@ class TestBinaryToBits:
         binary = float32_to_binary(original)
         bits = binary_to_bits(binary, 768)
 
-        # Verify bits match sign of original
         expected_bits = (original >= 0).astype(np.uint8)
         np.testing.assert_array_equal(bits, expected_bits)
 

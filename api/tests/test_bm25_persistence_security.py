@@ -23,7 +23,6 @@ def test_bm25_save_and_load_json(tmp_path):
         model_name="bm25",
     )
 
-    # Save sparse index
     saved_path = persistence.save_sparse_index(
         index_name=index_name,
         bm25=bm25,
@@ -59,7 +58,6 @@ def test_bm25_save_and_load_json(tmp_path):
     assert loaded_tokenized == corpus
     assert loaded_meta.corpus_version == "v1"
 
-    # Check that reconstructed BM25 produces identical scores
     scores_orig = bm25.get_scores(["hello"])
     scores_loaded = loaded_bm25.get_scores(["hello"])
     assert list(scores_orig) == list(scores_loaded)
@@ -69,7 +67,6 @@ def test_delete_index_cleans_json_and_pkl_files(tmp_path):
     persistence = IndexPersistence(base_path=tmp_path)
     index_name = "test_delete"
 
-    # Create dummy json and pkl files
     json_bm25 = tmp_path / f"{index_name}_bm25.json"
     json_tokenized = tmp_path / f"{index_name}_tokenized.json"
     legacy_pkl_bm25 = tmp_path / f"{index_name}_bm25.pkl"
@@ -96,7 +93,6 @@ def test_legacy_pickle_fallback_rebuilds_without_unpickling(tmp_path):
     persistence = IndexPersistence(base_path=tmp_path)
     index_name = "test_legacy"
 
-    # Save legacy pickle file
     legacy_pkl_bm25 = tmp_path / f"{index_name}_bm25.pkl"
     legacy_pkl_bm25.write_text("malicious pickle data")
 
@@ -107,7 +103,6 @@ def test_legacy_pickle_fallback_rebuilds_without_unpickling(tmp_path):
         assert tokenized is None
         assert mock_pickle_load.call_count == 0
 
-    # Test HybridRetrievalEngine rebuild behavior when loading index
     mock_doc_store = MagicMock()
     mock_doc_store.list.return_value = [
         Document("doc1", "Python", "Python search index", {}),
@@ -139,7 +134,6 @@ def test_legacy_pickle_fallback_rebuilds_without_unpickling(tmp_path):
             engine.load_index(index_name)
             assert mock_pickle_load.call_count == 0
 
-    # Ensure BM25 retriever was rebuilt and works
     assert engine._bm25 is not None
     scores = engine._bm25.get_scores(["python"])
     assert len(scores) == 2

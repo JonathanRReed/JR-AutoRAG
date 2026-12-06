@@ -232,18 +232,15 @@ class ArtifactBuilder:
         """
         if generation is None:
             generation = self._generation
-        # Check if we need to rebuild
         if not force_rebuild and (self.is_graph_ready() and
             self._progress.graph_rag.corpus_version == corpus_version):
-            return  # Already built for this corpus version
+            return
 
-        # Cancel any existing build
         if self._build_task and not self._build_task.done():
             self._build_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._build_task
 
-        # Start new build
         self._build_task = asyncio.create_task(
             self._run_builds(chunks, provider, corpus_version, generation, screening)
         )
@@ -310,7 +307,6 @@ class ArtifactBuilder:
             ratio = cur / total
             pct = base_progress + (ratio * scale * 100.0)
             with self._lock:
-                # A superseded build no longer reports progress.
                 if not self._is_current(generation):
                     return
                 self._progress.graph_rag.progress = min(99.9, pct)
@@ -339,16 +335,13 @@ class ArtifactBuilder:
                 with outside_request_report():
                     chunks = self._source_screener.screen_chunks(list(chunks))
 
-            # Build from chunks (async method)
             await graph.build_from_chunks(
                 chunks, provider, on_progress=on_graph_progress, should_continue=should_continue,
             )
             if not should_continue():
                 raise _Superseded
 
-            # Detect communities and summarize
             graph.detect_communities()
-            # Summarize communities (async method)
             await graph.summarize_communities(
                 provider, on_progress=on_graph_progress, should_continue=should_continue,
             )
@@ -412,7 +405,6 @@ class ArtifactBuilder:
 
             builder = HierarchyBuilder()
 
-            # Group chunks by document
             doc_chunks: dict[str, list] = {}
             for chunk in chunks:
                 doc_id = getattr(chunk, 'doc_id', 'default')
@@ -420,7 +412,6 @@ class ArtifactBuilder:
                     doc_chunks[doc_id] = []
                 doc_chunks[doc_id].append(chunk)
 
-            # Build tree for each document
             trees: dict[str, Any] = {}
             total_docs = len(doc_chunks)
             for completed, (doc_id, doc_chunk_list) in enumerate(
@@ -428,7 +419,6 @@ class ArtifactBuilder:
             ):
                 if not self._is_current(generation):
                     raise _Superseded
-                # Combine chunk texts for hierarchy building
                 text = "\n\n".join(
                     getattr(c, 'snippet', str(c)) for c in doc_chunk_list
                 )
@@ -539,7 +529,6 @@ class ArtifactBuilder:
             raise failed
 
 
-# Global builder instance
 _builder: ArtifactBuilder | None = None
 
 

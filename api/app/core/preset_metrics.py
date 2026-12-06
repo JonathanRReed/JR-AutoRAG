@@ -110,7 +110,6 @@ class PresetMetricsTracker:
         self._runs: dict[str, deque[RunMetrics]] = {}
         self._lock = Lock()
 
-        # Load persisted data if available
         if self._data_path and self._data_path.exists():
             self._load()
 
@@ -122,7 +121,6 @@ class PresetMetricsTracker:
 
             self._runs[metrics.preset].append(metrics)
 
-            # Persist if path configured
             if self._data_path:
                 self._save()
 
@@ -134,7 +132,6 @@ class PresetMetricsTracker:
         """Record metrics from a query result dict."""
         metrics_data = result.get("metrics", {})
 
-        # Extract relevant metrics
         duration = metrics_data.get("duration_ms") or metrics_data.get("total_duration_ms", 0)
         tokens = metrics_data.get("tokens", 0)
         chunks = len(result.get("chunks", []))
@@ -158,12 +155,11 @@ class PresetMetricsTracker:
             # Filter out cache hits for latency estimation
             non_cached = [r for r in runs if not r.cache_hit]
             if len(non_cached) < 2:
-                non_cached = list(runs)  # Fall back to all runs
+                non_cached = list(runs)
 
             latencies = sorted(r.total_duration_ms for r in non_cached)
             tokens = [r.tokens_used for r in runs]
 
-            # Calculate percentiles
             n = len(latencies)
             p50_idx = n // 2
             p90_idx = int(n * 0.9)
@@ -235,7 +231,6 @@ class PresetMetricsTracker:
                 self._save()
 
 
-# Global instance
 _tracker: PresetMetricsTracker | None = None
 
 

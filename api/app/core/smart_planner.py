@@ -195,7 +195,6 @@ class RetrievalPlan:
     query_type: QueryType = QueryType.FACTUAL
     decomposed: bool = False
     expanded_terms: list[str] = field(default_factory=list)
-    # Iterative retrieval settings
     iterative: bool = False
     max_iterations: int = 1
     stop_threshold: float = 0.05  # Stop when marginal gain < this
@@ -261,7 +260,6 @@ class SmartPlanner:
     Falls back to heuristic-based planning when no LLM is available.
     """
 
-    # Heuristic patterns for query classification
     COMPARATIVE_PATTERNS = [
         r'\bvs\.?\b', r'\bversus\b', r'\bcompare\b', r'\bdifference\b',
         r'\bbetter\b', r'\bworse\b', r'\bor\b.*\bor\b'
@@ -292,7 +290,6 @@ class SmartPlanner:
         r'\ball\b.*\b(information|details)\b', r'\bcomprehensive\b'
     ]
 
-    # Routing strategies per query type
     ROUTING_STRATEGIES: dict[str, dict] = {
         QueryType.FACTUAL: {
             "dense_k": 5,
@@ -425,10 +422,9 @@ class SmartPlanner:
 
     def _decompose_query_heuristic(self, query: str, query_type: QueryType) -> list[str]:
         """Decompose query into sub-queries using heuristics."""
-        sub_queries = [query]  # Always include original
+        sub_queries = [query]
 
         if query_type == QueryType.COMPARATIVE:
-            # Try to extract items being compared
             parts = re.split(r'\bvs\.?\b|\bversus\b|\bor\b', query, flags=re.IGNORECASE)
             if len(parts) >= 2:
                 for part in parts:
@@ -437,18 +433,15 @@ class SmartPlanner:
                         sub_queries.append(f"What is {part}?")
 
         elif query_type == QueryType.ANALYTICAL:
-            # Add related factual query
             sub_queries.append(query.replace("why", "what").replace("Why", "What"))
 
         elif query_type == QueryType.PROCEDURAL:
-            # Add overview query
             sub_queries.append(query.replace("how to", "what is").replace("How to", "What is"))
 
         return sub_queries[:3]  # Limit to 3 sub-queries
 
     def _expand_query_heuristic(self, query: str) -> list[str]:
         """Extract key terms for query expansion."""
-        # Remove common words and extract likely important terms
         stop_words = {
             'the', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been',
             'what', 'how', 'why', 'when', 'where', 'who', 'which',
@@ -467,14 +460,12 @@ class SmartPlanner:
         """Estimate query complexity (0-1)."""
         score = 0.0
 
-        # Length factor
         word_count = len(query.split())
         if word_count > 20:
             score += 0.3
         elif word_count > 10:
             score += 0.15
 
-        # Query type factor
         type_complexity = {
             QueryType.FACTUAL: 0.0,
             QueryType.CONVERSATIONAL: 0.1,
@@ -485,7 +476,6 @@ class SmartPlanner:
         }
         score += type_complexity.get(query_type, 0.2)
 
-        # Special indicators
         if '?' in query and query.count('?') > 1:
             score += 0.2  # Multiple questions
         if re.search(r'\b(all|every|each)\b', query.lower()):
@@ -507,10 +497,6 @@ class SmartPlanner:
         if corpus_size == 0:
             return base_k
 
-        # Scaling factors based on corpus size
-        # Small corpus (<100): use base or less
-        # Medium corpus (100-1000): use base
-        # Large corpus (>1000): scale up
         if corpus_size < 50:
             scale = 0.6
         elif corpus_size < 100:
@@ -524,11 +510,9 @@ class SmartPlanner:
         else:
             scale = 1.6
 
-        # Exploratory/Summary queries scale more aggressively
         if query_type in (QueryType.EXPLORATORY, QueryType.SUMMARY):
             scale *= 1.2
 
-        # Factual queries should stay tight
         if query_type == QueryType.FACTUAL:
             scale *= 0.8
 
@@ -547,27 +531,22 @@ class SmartPlanner:
         """
         defaults = self._config.retrieval
 
-        # Get strategy for this query type (or fall back to FACTUAL)
         strategy = self.ROUTING_STRATEGIES.get(
             query_type,
             self.ROUTING_STRATEGIES[QueryType.FACTUAL]
         )
 
-        # Base parameters from strategy
         base_dense_k = strategy.get("dense_k", defaults.dense_k)
         base_sparse_k = strategy.get("sparse_k", defaults.sparse_k)
         base_rerank_pool = strategy.get("rerank_pool", defaults.rerank_pool)
 
-        # Apply dynamic k based on corpus size
         dense_k = self._compute_dynamic_k(base_dense_k, corpus_size, query_type)
         sparse_k = self._compute_dynamic_k(base_sparse_k, corpus_size, query_type)
         rerank_pool = self._compute_dynamic_k(base_rerank_pool, corpus_size, query_type)
 
-        # Compression setting
         compression_map = {"tight": True, "moderate": True, "light": True, "none": False}
         compression = compression_map.get(strategy.get("compression", "moderate"), defaults.compression)
 
-        # Build params dict including strategy extras
         params = {
             'dense_k': dense_k,
             'sparse_k': sparse_k,
@@ -585,7 +564,6 @@ class SmartPlanner:
             'recency_half_life_days': defaults.recency_half_life_days,
         }
 
-        # Adjust for high complexity
         if complexity > 0.7:
             params['dense_k'] = min(40, int(params['dense_k'] * 1.3))
             params['rerank_pool'] = min(50, int(params['rerank_pool'] * 1.3))
@@ -716,7 +694,6 @@ Be concise, deterministic, and follow the format exactly.""",
 
     async def plan_async(self, query: str) -> RetrievalPlan:
         """Create a retrieval plan using LLM if available (async)."""
-        # Try LLM analysis first
         analysis = await self.analyze_query_llm(query)
         if not analysis:
             analysis = self.analyze_query(query)
@@ -742,7 +719,6 @@ Be concise, deterministic, and follow the format exactly.""",
             )
             steps.append(step)
 
-        # Determine iterative settings
         iterative = params.get('iterative', False)
         max_iterations = params.get('max_hops', 1) if iterative else 1
 

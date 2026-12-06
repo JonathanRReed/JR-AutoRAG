@@ -13,7 +13,6 @@ def factory():
 @respx.mock
 def test_get_default_provider_ollama_available(factory, monkeypatch):
     """Test when Ollama is available, it should return OllamaProvider."""
-    # Ensure default environment variables are used
     monkeypatch.delenv("JR_OLLAMA_URL", raising=False)
     monkeypatch.delenv("JR_LMSTUDIO_URL", raising=False)
 
@@ -34,12 +33,10 @@ def test_get_default_provider_lmstudio_available(factory, monkeypatch):
     monkeypatch.delenv("JR_OLLAMA_URL", raising=False)
     monkeypatch.delenv("JR_LMSTUDIO_URL", raising=False)
 
-    # Mock Ollama to fail
     respx.get("http://localhost:11434/api/tags").mock(
         side_effect=httpx.ConnectError("Connection refused")
     )
 
-    # Mock LM Studio to succeed
     respx.get("http://localhost:1234/v1/models").mock(
         return_value=httpx.Response(200, json={"data": [{"id": "lmstudio-model-v1"}]})
     )
@@ -75,11 +72,9 @@ def test_get_default_provider_no_models(factory, monkeypatch):
     monkeypatch.delenv("JR_OLLAMA_URL", raising=False)
     monkeypatch.delenv("JR_LMSTUDIO_URL", raising=False)
 
-    # Ollama has no models
     respx.get("http://localhost:11434/api/tags").mock(
         return_value=httpx.Response(200, json={"models": []})
     )
-    # LM Studio has no models
     respx.get("http://localhost:1234/v1/models").mock(
         return_value=httpx.Response(200, json={"data": []})
     )
@@ -98,11 +93,9 @@ def test_get_default_provider_custom_urls(factory, monkeypatch):
     monkeypatch.setenv("JR_OLLAMA_URL", custom_ollama)
     monkeypatch.setenv("JR_LMSTUDIO_URL", custom_lmstudio)
 
-    # Mock Ollama to fail
     respx.get(f"{custom_ollama}/api/tags").mock(
         side_effect=httpx.ConnectError("Connection refused")
     )
-    # Mock LM Studio to succeed
     respx.get(f"{custom_lmstudio}/v1/models").mock(
         return_value=httpx.Response(200, json={"data": [{"id": "custom-model"}]})
     )

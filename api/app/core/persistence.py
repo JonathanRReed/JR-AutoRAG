@@ -39,11 +39,6 @@ if TYPE_CHECKING:
     from rank_bm25 import BM25Okapi
 
 
-# ============================================================================
-# Disk-Backed Embedding Cache
-# ============================================================================
-
-
 class DiskCacheBase:
     """Base class for disk-backed SQLite caches."""
 
@@ -135,7 +130,6 @@ class DiskEmbeddingCache(DiskCacheBase):
         if row is None:
             return None
 
-        # Check TTL
         created_at = row[1]
         if not finite_number(created_at):
             return None
@@ -168,12 +162,10 @@ class DiskEmbeddingCache(DiskCacheBase):
         key, text_hash = self._make_key(text, model)
         conn = self._get_conn()
 
-        # Enforce max entries
         cursor = conn.execute("SELECT COUNT(*) FROM embeddings")
         count = cursor.fetchone()[0]
 
         if count >= self._config.max_entries:
-            # Remove oldest 10%
             to_remove = int(self._config.max_entries * 0.1)
             conn.execute(
                 """
@@ -186,7 +178,6 @@ class DiskEmbeddingCache(DiskCacheBase):
                 (to_remove,),
             )
 
-        # Serialize and store
         conn.execute(
             """
             INSERT OR REPLACE INTO embeddings
@@ -285,11 +276,6 @@ class DiskEmbeddingCache(DiskCacheBase):
             self._conn = None
 
 
-# ============================================================================
-# Disk-Backed Query Cache (P0.3)
-# ============================================================================
-
-
 @dataclass
 class CacheEvent:
     """Record of a cache operation for tracing."""
@@ -384,7 +370,6 @@ class DiskQueryCache(DiskCacheBase):
 
     def _normalize_query(self, query: str) -> str:
         """Normalize query for cache key generation."""
-        # Lowercase, strip, collapse whitespace
         normalized = " ".join(query.lower().strip().split())
         return normalized
 
@@ -457,7 +442,6 @@ class DiskQueryCache(DiskCacheBase):
             )
             return None
 
-        # Check TTL
         if time.time() - created_at > self._config.ttl_hours * 3600:
             conn.execute("DELETE FROM query_cache WHERE key = ?", (key,))
             conn.commit()
@@ -538,12 +522,10 @@ class DiskQueryCache(DiskCacheBase):
         model_str = json.dumps(model_ids or {}, sort_keys=True)
         conn = self._get_conn()
 
-        # Enforce max entries
         cursor = conn.execute("SELECT COUNT(*) FROM query_cache")
         count = cursor.fetchone()[0]
 
         if count >= self._config.max_entries:
-            # Remove oldest 10%
             to_remove = int(self._config.max_entries * 0.1)
             conn.execute(
                 """
@@ -636,7 +618,6 @@ class DiskQueryCache(DiskCacheBase):
             self._conn = None
 
 
-# Global instances
 _disk_embedding_cache: DiskEmbeddingCache | None = None
 _disk_query_cache: DiskQueryCache | None = None
 
@@ -659,11 +640,6 @@ def get_disk_query_cache() -> DiskQueryCache:
             _disk_query_cache.close()
         _disk_query_cache = bind_to_data_dir(DiskQueryCache())
     return _disk_query_cache
-
-
-# ============================================================================
-# Index Persistence
-# ============================================================================
 
 
 @dataclass

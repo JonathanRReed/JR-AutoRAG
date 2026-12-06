@@ -129,28 +129,21 @@ class RetrievedChunk:
 class BQRetrievalConfig:
     """Configuration for BQ retrieval service."""
 
-    # Mode selection
     default_mode: RetrievalModeV2 = RetrievalModeV2.BINARY
 
-    # Search parameters
     top_k: int = 5
 
-    # Two-stage retrieval (binary search + rerank)
     two_stage_enabled: bool = False
     stage1_candidates: int = 50  # Binary search returns top N
 
-    # Fallback settings
     fallback_enabled: bool = True
     fallback_distance_threshold: float = 500.0  # Hamming distance threshold
     fallback_min_results: int = 1
 
-    # Milvus settings
     milvus_config: MilvusConfig = field(default_factory=MilvusConfig)
 
-    # Binary quantization settings
     bq_config: BQConfig = field(default_factory=BQConfig)
 
-    # Embedding settings
     embedding_dim: int = 768
     embedding_model: str = "BAAI/bge-base-en-v1.5"
 
@@ -194,11 +187,9 @@ class BQRetrievalService:
         self._float32_engine = float32_engine
         self._embed_fn = embed_fn
 
-        # Milvus store (lazy initialized)
         self._milvus_store: MilvusVectorStore | None = None
         self._milvus_initialized = False
 
-        # Reranker (from float32 engine if available)
         self._reranker = None
         if float32_engine and hasattr(float32_engine, '_reranker'):
             self._reranker = float32_engine._reranker
@@ -342,18 +333,15 @@ class BQRetrievalService:
         total_start = time.perf_counter()
         timings = RetrievalTimings()
 
-        # Resolve parameters
         k = k or self._config.top_k
         if mode is None:
             mode = self._config.default_mode
         elif isinstance(mode, str):
             mode = RetrievalModeV2.from_string(mode)
 
-        # Embed query
         embedding, embed_time = self._embed_query(query)
         timings.t_embed_query_ms = embed_time
 
-        # Route to appropriate retrieval mode
         if mode == RetrievalModeV2.BINARY:
             chunks, debug = self._retrieve_binary(
                 query, embedding, k, filters, timings
@@ -383,17 +371,14 @@ class BQRetrievalService:
         # Quantization happens inside search, but we measure it separately
         timings.t_quantize_query_ms = (time.perf_counter() - quant_start) * 1000
 
-        # Determine search count (two-stage or direct)
         search_k = k
         if self._config.two_stage_enabled:
             search_k = self._config.stage1_candidates
 
-        # Search Milvus
         search_start = time.perf_counter()
         try:
             store = self._ensure_milvus()
 
-            # Build filter expression
             filter_expr = None
             if filters:
                 filter_parts = []
@@ -409,7 +394,6 @@ class BQRetrievalService:
             timings.t_milvus_search_ms = (time.perf_counter() - search_start) * 1000
 
         except Exception as e:
-            # Fallback to float32 if Milvus fails
             if self._config.fallback_enabled and self._float32_engine:
                 return self._fallback_to_float32(
                     query, embedding, k, filters, timings,
@@ -417,7 +401,6 @@ class BQRetrievalService:
                 )
             raise
 
-        # Check if fallback needed (empty results or high distances)
         if self._config.fallback_enabled:
             if len(results) < self._config.fallback_min_results:
                 return self._fallback_to_float32(
@@ -431,7 +414,6 @@ class BQRetrievalService:
                     reason=f"High distance: {results[0].distance}"
                 )
 
-        # Two-stage reranking if enabled
         if self._config.two_stage_enabled and self._reranker and len(results) > k:
             rerank_start = time.perf_counter()
             results = self._rerank_results(query, results, k)
@@ -439,12 +421,10 @@ class BQRetrievalService:
         else:
             results = results[:k]
 
-        # Build context
         context_start = time.perf_counter()
         chunks = self._build_chunks(results)
         timings.t_context_build_ms = (time.perf_counter() - context_start) * 1000
 
-        # Build debug info
         debug = RetrievalDebug(
             mode="binary",
             top_k=k,
@@ -474,12 +454,10 @@ class BQRetrievalService:
 
         search_start = time.perf_counter()
 
-        # Use existing engine's retrieve method
         results = self._float32_engine.retrieve(query, k=k)
 
         timings.t_milvus_search_ms = (time.perf_counter() - search_start) * 1000
 
-        # Convert to RetrievedChunk format
         context_start = time.perf_counter()
         chunks = []
         for result in results:
@@ -520,7 +498,6 @@ class BQRetrievalService:
         """Fallback to float32 retrieval."""
 
         if not self._float32_engine:
-            # Return empty results if no fallback available
             debug = RetrievalDebug(
                 mode="binary",
                 top_k=k,
@@ -550,13 +527,11 @@ class BQRetrievalService:
         if not self._reranker:
             return results[:k]
 
-        # Prepare pairs for reranking
         pairs = [(query, r.text) for r in results]
 
         try:
             scores = self._reranker.predict(pairs)
 
-            # Sort by reranker score (descending)
             scored_results = list(zip(results, scores, strict=False))
             scored_results.sort(key=lambda x: x[1], reverse=True)
 
@@ -631,7 +606,6 @@ class BQRetrievalService:
             }
 
         else:
-            # Use existing float32 engine
             if self._float32_engine:
                 self._float32_engine.build()
                 elapsed = (time.perf_counter() - start) * 1000
@@ -645,7 +619,6 @@ class BQRetrievalService:
         """Get statistics about the current index."""
         stats = {}
 
-        # Binary index stats
         if self._milvus_store and self._milvus_initialized:
             milvus_stats = self._milvus_store.get_stats()
             stats["binary"] = {
@@ -657,7 +630,6 @@ class BQRetrievalService:
                 "collection": milvus_stats.collection_name,
             }
 
-        # Float32 index stats
         if self._float32_engine:
             stats["float32"] = {
                 "chunks": len(self._float32_engine._chunks) if hasattr(self._float32_engine, '_chunks') else 0,

@@ -96,7 +96,6 @@ interface ChatInterfaceProps {
 }
 
 const MessageContent = ({ content, onCitationClick }: { content: string; onCitationClick?: (id: string) => void }) => {
-    // Component to render text with clickable citations
     const TextWithCitations = ({ text }: { text: string }) => {
         const parts = text.split(/(\[\d+\])/g);
         return (
@@ -123,7 +122,6 @@ const MessageContent = ({ content, onCitationClick }: { content: string; onCitat
         );
     };
 
-    // Helper to process children for citations
     const processNode = (node: any): any => {
         if (typeof node === 'string') {
             return <TextWithCitations text={node} />;
@@ -1074,7 +1072,6 @@ export function ChatInterface({
     const [showHistory, setShowHistory] = useState(() => (typeof window === "undefined" ? true : window.innerWidth >= 1024));
     const [showSources, setShowSources] = useState(() => (typeof window === "undefined" ? true : window.innerWidth >= 1280));
 
-    // Persist sources panel when query results are available
     useEffect(() => {
         const wideEnoughForSources = typeof window === "undefined" || window.innerWidth >= 1280;
         if (queryResult && !showSources && wideEnoughForSources) {
@@ -1098,7 +1095,6 @@ export function ChatInterface({
         return () => media.removeEventListener("change", syncPanels);
     }, []);
 
-    // Keyboard shortcuts
     useEffect(() => {
         const handleKeyDown = (e: KeyboardEvent) => {
             if ((e.metaKey || e.ctrlKey) && e.key === "k") {
@@ -1248,13 +1244,11 @@ export function ChatInterface({
 
     return (
         <div className="flex flex-col h-full gap-4 p-6 overflow-hidden">
-            {/* Main Content Area - Full height grid */}
             <div
                 className="flex-1 min-h-0 grid transition-[grid-template-columns] duration-300 ease-in-out gap-0 overflow-hidden rounded-xl border border-border/40 bg-background shadow-sm"
                 style={{ gridTemplateColumns: gridTemplate }}
             >
 
-                {/* Left Column: History/Threads */}
                 <div className={`flex flex-col border-r border-border/40 bg-muted/20 h-full overflow-hidden transition-all duration-300 ${!showHistory && "opacity-0 invisible w-0 border-none"}`}>
                     <div className="p-4 border-b border-border/40 flex items-center justify-between">
                         <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-2">
@@ -1346,9 +1340,7 @@ export function ChatInterface({
                     </div>
                 </div>
 
-                {/* Center Column: Chat & Input */}
                 <div className="flex flex-col h-full relative min-w-0 overflow-hidden bg-background/50">
-                    {/* Toggle header */}
                     <div className="absolute top-4 left-4 z-10 transition-opacity duration-300">
                         {!showHistory && (
                             <Button variant="ghost" size="icon" onClick={() => setShowHistory(true)} aria-label="Show chat history sidebar" className="h-8 w-8 text-muted-foreground hover:text-foreground">
@@ -1361,13 +1353,10 @@ export function ChatInterface({
                             </Button>
                         )}
                     </div>
-                    {/* Scrollable Chat Area */}
                     <div className="flex-1 overflow-y-auto px-4 py-6 scroll-smooth">
                         <div className="max-w-3xl mx-auto flex flex-col gap-6">
 
-                            {/* Internal Header Content / Setup Widgets */}
                             <div className="flex flex-col gap-4 mb-4">
-                                {/* Premium setup checklist */}
                                 {(missingDocs || missingProvider) && (
                                     <div className="flex flex-col gap-3 rounded-lg border border-border/70 bg-muted/10 p-4">
                                         <div className="flex items-center justify-between gap-3">
@@ -1429,7 +1418,6 @@ export function ChatInterface({
                                     </div>
                                 </div>
 
-                                {/* Query Scope */}
                                 <div className="rounded-lg border border-border/60 bg-muted/10 p-4">
                                     <div className="flex items-center justify-between gap-4">
                                         <div>
@@ -1474,7 +1462,6 @@ export function ChatInterface({
 
                             </div>
 
-                            {/* Welcome / Empty State */}
                             {!hasAnswer && history.length === 0 && !isQuerying && (
                                 <div className="mx-auto flex w-full max-w-3xl flex-col justify-center min-h-[45vh] space-y-8 py-8">
 
@@ -1535,7 +1522,6 @@ export function ChatInterface({
                                 </div>
                             )}
 
-                            {/* Chat History */}
                             {history.map((turn, idx) => (
                                 <HistoryItem
                                     key={idx}
@@ -1545,7 +1531,6 @@ export function ChatInterface({
                                     historyNotSent={turn.history_not_sent}
                                     onCitationClick={handleCitationClick}
                                     onRegenerate={turn.role === "assistant" && idx === history.length - 1 && !isQuerying ? () => {
-                                        // Find the last user message to use as the question
                                         const lastUserMessage = [...history].reverse().find(m => m.role === "user");
                                         if (lastUserMessage) {
                                             handleAsk(lastUserMessage.content, true);
@@ -1592,7 +1577,6 @@ export function ChatInterface({
                                 </Alert>
                             )}
 
-                            {/* Progress Indicator - Enhanced with typing dots and detailed step info */}
                             {isQuerying && (
                                 <div className="flex items-start gap-3 mt-4">
                                     <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 border border-primary/20 text-primary">
@@ -1600,7 +1584,6 @@ export function ChatInterface({
                                     </div>
                                     <div className="flex flex-col gap-2 flex-1">
                                         <div className="flex items-center gap-2 px-4 py-3 rounded-2xl rounded-tl-none bg-card border border-border/40">
-                                            {/* Typing dots animation */}
                                             <div className="flex gap-1">
                                                 <span className="w-2 h-2 bg-primary rounded-full animate-bounce" style={{ animationDelay: '0ms' }} />
                                                 <span className="w-2 h-2 bg-primary rounded-full animate-bounce" style={{ animationDelay: '150ms' }} />
@@ -1610,7 +1593,6 @@ export function ChatInterface({
                                                 {progress?.message || "Thinking..."}
                                             </span>
                                         </div>
-                                        {/* Detailed step info panel */}
                                         {progress && (
                                             <div className="px-4 py-2 rounded-lg bg-muted/30 border border-border/20 text-xs space-y-1">
                                                 <div className="flex items-center gap-2">
@@ -1635,7 +1617,6 @@ export function ChatInterface({
                                 </div>
                             )}
 
-                            {/* Scroll Anchor */}
                             <div ref={scrollRef} className="h-4 w-full" />
                         </div>
                     </div>
@@ -1648,7 +1629,6 @@ export function ChatInterface({
                                     aria-label="Ask a grounded question"
                                     value={question}
                                     onChange={e => setQuestion(e.target.value)}
-                                    // Submit on Enter
                                     onKeyDown={e => {
                                         if (e.key === "Enter" && !e.shiftKey) {
                                             e.preventDefault();
@@ -1682,7 +1662,6 @@ export function ChatInterface({
                                     </Button>
                                 </div>
                             </div>
-                            {/* Quick Suggestion Chips - Show when no active query and input is empty */}
                             {!isQuerying && !question.trim() && history.length === 0 && documents.length > 0 && (
                                 <div className="flex flex-wrap gap-2 mt-3">
                                     <span className="text-[10px] text-muted-foreground/70 w-full mb-1">Try asking:</span>
@@ -1706,7 +1685,6 @@ export function ChatInterface({
                     </div>
                 </div>
 
-                {/* Right Column: Sources/Pipeline */}
                 <div className={`flex flex-col border-l border-border/40 bg-muted/10 h-full overflow-hidden transition-all duration-300 ${!showSources && "opacity-0 invisible w-0 border-none"}`}>
                     <div className="p-4 border-b border-border/40 flex items-center justify-between bg-muted/20">
                         <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-2">
@@ -1727,7 +1705,6 @@ export function ChatInterface({
                             progress={progress}
                         />
 
-                        {/* Pipeline Status Widget - Hide when complete */}
                         {isQuerying && (
                             <div className="rounded-lg border border-border/60 bg-background p-3 mb-4 shadow-sm animate-in slide-in-from-top duration-300">
                                 <div className="flex items-center justify-between text-xs mb-3">
@@ -1768,7 +1745,6 @@ export function ChatInterface({
                             </div>
                         )}
 
-                        {/* Sources List */}
                         {showSourcesSkeleton ? (
                             <div className="space-y-4">
                                 <SkeletonBlock className="h-24 w-full" />
@@ -1797,7 +1773,6 @@ export function ChatInterface({
                             />
                         )}
 
-                        {/* Full Document Detail View */}
                         {selectedDoc && (
                             <SourceDetailPanel
                                 doc={selectedDoc}
@@ -1805,7 +1780,6 @@ export function ChatInterface({
                             />
                         )}
 
-                        {/* Confidence Indicator - Show after query completes */}
                         {!isQuerying && queryResult?.confidence && (
                             <div className="mt-4">
                                 <ConfidenceIndicator
@@ -1822,7 +1796,6 @@ export function ChatInterface({
                     </div>
                 </div>
 
-                {/* Right Panel Toggle (Absolute if closed) */}
                 {!showSources && (
                     <div className="absolute top-4 right-4 z-10 hidden xl:block">
                         <Button variant="ghost" size="icon" onClick={() => setShowSources(true)} aria-label="Show sources panel" className="h-8 w-8 text-muted-foreground hover:text-foreground bg-background/50 backdrop-blur border border-border/20">

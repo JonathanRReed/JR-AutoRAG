@@ -33,7 +33,6 @@ from .artifact_builder import ArtifactStatus, get_artifact_builder
 from .budget_planner import BudgetClass, BudgetPlanner
 from .cache import RetrievalMode, get_cache_manager
 
-# vNext Expansion: G1-G4 Guarantees
 from .citation_verifier import CitationVerifier
 from .compression import ContextCompressor
 from .directive_detector import DETECTOR_VERSION
@@ -50,13 +49,11 @@ from .evidence_framing import (
     render_evidence_block,
 )
 
-# SOTA enhancements
 from .flare import FLAREConfig, FLAREGenerator
 from .gatherer import EvidenceChunk, Gatherer, aggregate_evidence
 from .graph_rag import GraphRAG
 from .hallucination_firewall import HallucinationFirewall
 
-# Advanced retrieval modes
 from .hierarchy import DocumentTree, HierarchicalRetriever, HierarchyBuilder
 from .hyde import get_hyde_generator
 from .learned_router import LearnedRouter, RouteDecision, RoutingOutcome
@@ -75,16 +72,13 @@ from .planner import Planner, PlanStep
 from .prompt_guard import CITATION_POLICY_PROMPT
 from .providers import LLMProvider, ProviderError, ProviderFactory
 
-# 3.0 Enhancements
 from .query_mode import QueryMode, build_no_evidence_answer
 from .ragas_eval import InvocationEvaluator, RAGASEvaluator
 from .reflection import SelfReflector
 from .retrieval import HybridRetrievalEngine, RetrievalEngine
 
-# New agentic components
 from .retrieval_evaluator import RetrievalEvaluator, RetrievalVerdict
 
-# Self-RAG critic for v2.0
 from .self_rag import get_self_rag_critic
 from .source_screening import (
     POLICY_WITHHOLD,
@@ -111,7 +105,6 @@ from .telemetry import (
 )
 from .trace_export import TraceBundle, create_trace_bundle
 
-# Confidence monitoring
 from .uncertainty_monitor import UncertaintyMonitor
 
 logger = logging.getLogger("autorag.pipeline")
@@ -421,11 +414,9 @@ class Orchestrator:
         self._compressor = ContextCompressor()
         self._reflector = SelfReflector()
         self._config: AppConfig | None = None
-        # New agentic components
         self._retrieval_evaluator = RetrievalEvaluator()
         self._adaptive_gate = AdaptiveGate()
         self._uncertainty_monitor = UncertaintyMonitor()
-        # SOTA enhancements
         self._flare_generator = FLAREGenerator(
             FLAREConfig(
                 confidence_threshold=0.3,
@@ -437,7 +428,6 @@ class Orchestrator:
         self._active_tasks = {} # type: dict[str, asyncio.Task]
         self._cancelled_traces = set() # type: set[str]
         self._evidence_contract = EvidenceContract(min_coverage=0.7)
-        # Advanced retrieval modes
         self._hierarchy_builder = HierarchyBuilder()
         self._document_trees: dict[str, DocumentTree] = {}
         self._graph_rag: GraphRAG | None = None
@@ -448,21 +438,17 @@ class Orchestrator:
         self._conflict_detector = ConflictDetector()
         self._budget_planner = BudgetPlanner()
         self._decision_logger = get_decision_logger()
-        # Quality evaluation
         self._ragas_evaluator = RAGASEvaluator()
         self._invocation_evaluator = InvocationEvaluator()
         self._chunk_records: list[tuple[str, Any]] = []
         # Web search disabled for offline-only operation
         self._web_search = None
-        # vNext Expansion: G1/G4 Guarantees
         self._citation_verifier = CitationVerifier(max_repair_attempts=2)
         self._artifact_builder = get_artifact_builder()
         self._hallucination_firewall = HallucinationFirewall(strict_mode=False, min_overlap=0.25, min_pass_rate=0.4)
         self._last_trace_bundle: TraceBundle | None = None
         self._hyde_generator = get_hyde_generator()
-        # Abstention rules for insufficient evidence scenarios
         self._abstention_rules = get_abstention_rules()
-        # Self-RAG critic for LLM-based reflection (v2.0)
         self._self_rag_critic = get_self_rag_critic()
         # Source screening: per-document trust and assistant-directed text.
         self._source_screener = SourceScreener(
@@ -621,7 +607,6 @@ class Orchestrator:
 
         self._take_derived_from_retriever(replace_graph=False)
 
-        # Update compressor with config settings
         self._compressor = ContextCompressor(
             max_tokens=config.retrieval.max_context_tokens,
         )
@@ -683,7 +668,6 @@ class Orchestrator:
             except OSError:
                 logger.exception("Could not remove a saved graph or tree file built from replaced text")
 
-        # Synchronize GraphRAG if available in retriever
         if retriever_graph or replace_graph:
             self._graph_rag = retriever_graph or None
             self._graph_ready = bool(retriever_graph) and bool(getattr(self._retrieval, "_graph_ready", False))
@@ -840,7 +824,6 @@ class Orchestrator:
             if document_ids and doc_id not in document_ids:
                 continue
 
-            # Get overview from root/high-level nodes
             root = tree.get_node(tree.root_id)
             if root and root.summary:
                 enhanced_chunks.append(EvidenceChunk(
@@ -851,7 +834,6 @@ class Orchestrator:
                     doc_id=doc_id,
                 ))
 
-            # Add mid-level summaries for context
             for child_id in root.children[:2] if root else []:
                 child = tree.get_node(child_id)
                 if child and child.summary:
@@ -908,7 +890,6 @@ class Orchestrator:
         chunks = []
         allowed_document_ids = set(document_ids) if document_ids else None
 
-        # Find relevant entities via query
         relevant_entities = graph.query_entities(query, top_k=5)
         relevant_entity_names: set[str] = set()
         for entity in relevant_entities:
@@ -1429,7 +1410,6 @@ class Orchestrator:
             return value
         return redact_payload(value)[0]
 
-    # Human-readable stage messages for progress updates
     STAGE_MESSAGES = {
         "cache": "Checking query cache...",
         "planning": "Planning retrieval strategy...",
@@ -1776,7 +1756,6 @@ class Orchestrator:
         # Training logs are flushed to disk; every value they get is redacted.
         decision_log = redactor.writer(_UnlessDeletedWriter(self._decision_logger, self._deleted_during_request))
 
-        # Immediate cleanup check
         if trace_id in self._cancelled_traces:
             self._cancelled_traces.remove(trace_id) # Reset for next use
             raise asyncio.CancelledError(f"Trace {trace_id} was cancelled before starting")
@@ -1796,7 +1775,6 @@ class Orchestrator:
             # redacted when the follow-up answer repeats the date alone.
             redactor.register(memory_context)
 
-        # Progress tracking
         query_start_time = time.perf_counter()
         current_stage = None
         stage_start_time = query_start_time
@@ -1813,7 +1791,6 @@ class Orchestrator:
             if on_progress is None:
                 return
 
-            # Update stage timer if stage changed
             now = time.perf_counter()
             if stage != current_stage:
                 current_stage = stage
@@ -1839,7 +1816,6 @@ class Orchestrator:
             elif items_done is not None and items_total is not None and items_total > 0:
                 progress_data["progress"] = round(items_done / items_total, 2)
                 progress_data["detail"] = detail or f"Processing {items_done} of {items_total}"
-                # Estimate remaining time
                 if items_done > 0:
                     time_per_item = stage_elapsed_ms / items_done
                     remaining_items = items_total - items_done
@@ -1877,7 +1853,6 @@ class Orchestrator:
         # memory keys, including across process restarts.
         disk_cache_scope = f"{query_cache_scope}:{cache_hash}"
 
-        # G3: Get corpus version and retrieval mode for versioned cache keys
         cache_corpus_version = ""
         cache_retrieval_mode = RetrievalMode.STANDARD
         if hasattr(self._retrieval, 'get_corpus_version'):
@@ -1885,13 +1860,10 @@ class Orchestrator:
         if hasattr(self._retrieval, 'get_retrieval_mode_flags'):
             cache_retrieval_mode = self._retrieval.get_retrieval_mode_flags()
 
-        # P0.3: Get current preset ID for cache key
         current_preset_id = getattr(self._config.retrieval, "_preset_level", "balanced") if self._config else "balanced"
         if not current_preset_id or current_preset_id == "balanced":
-            # Try to infer from config
             current_preset_id = "balanced"
 
-        # P0.3: Get model IDs for cache key
         provider_config = self._config.provider if self._config else None
         model_ids = {
             "planner": getattr(provider_config, "planner_model", "") or "",
@@ -1905,7 +1877,6 @@ class Orchestrator:
             on_stage("cache")
         emit_progress("cache", detail="Checking index freshness")
 
-        # P0.3: Use disk-backed query cache with versioned keys
         disk_cache = get_disk_query_cache()
         cached_result = disk_cache.get(
             query=query,
@@ -1937,7 +1908,6 @@ class Orchestrator:
                 cache_step_details,
             )
             record_step(cache_step)
-            # Return cached result with updated trace
             cached_result["steps"] = [pipeline_step_to_public_dict(s) for s in pipeline_steps]
             cached_result["from_cache"] = True
             # Entries written before confidence caps existed still carry the raw
@@ -1974,7 +1944,7 @@ class Orchestrator:
         emit_progress("planning", detail="Breaking down your question")
         plan_start_time = datetime.now(UTC)
         plan_start = time.perf_counter()
-        stage_start_time = plan_start  # Reset stage timer
+        stage_start_time = plan_start
         planner_mode = "heuristic"
         try:
             if hasattr(self._planner, "plan_async"):
@@ -1986,7 +1956,6 @@ class Orchestrator:
             plan = self._planner.plan(query)
             planner_mode = "heuristic"
 
-        # Get query type if using SmartPlanner
         query_type = getattr(plan, 'query_type', 'factual')
         decomposed = getattr(plan, 'decomposed', False)
 
@@ -2023,10 +1992,8 @@ class Orchestrator:
             "reasoning": gate_result.reasoning,
         }
 
-        # Handle no-retrieval case (LLM can answer directly)
         if gate_result.decision == GateDecision.NO_RETRIEVAL:
             record_step(self._make_step("gating", gating_start, gating_start_time, gating_details))
-            # Generate direct answer without retrieval
             return await self._generate_direct_answer(
                 query, pipeline_start, pipeline_steps,
                 on_step, on_token, on_stage, record_step,
@@ -2036,11 +2003,9 @@ class Orchestrator:
                 redactor=redactor,
             )
 
-        # Handle clarification case
         if gate_result.decision == GateDecision.CLARIFY_FIRST:
             gating_details["clarification"] = gate_result.clarification_question
             record_step(self._make_step("gating", gating_start, gating_start_time, gating_details))
-            # Return clarification request
             return self._build_clarification_response(
                 query, gate_result.clarification_question, pipeline_start, pipeline_steps,
                 conversation_id=conversation_id,
@@ -2048,7 +2013,6 @@ class Orchestrator:
                 redactor=redactor,
             )
 
-        # Update max iterations based on gating decision
         max_iterations = getattr(plan, "max_iterations", 1)
         if gate_result.decision == GateDecision.ITERATIVE_RETRIEVAL:
             max_iterations = max(max_iterations, gate_result.suggested_iterations)
@@ -2056,7 +2020,6 @@ class Orchestrator:
         gating_details["max_iterations"] = max_iterations
         record_step(self._make_step("gating", gating_start, gating_start_time, gating_details))
 
-        # Log gating decision for training data collection
         decision_log.log_gate_decision(
             query=query,
             request_id=trace_id,
@@ -2065,7 +2028,6 @@ class Orchestrator:
             reasoning=gate_result.reasoning,
         )
 
-        # Step 1.6: Learned Router for advanced retrieval strategy
         if on_stage:
             on_stage("routing")
         emit_progress("routing", detail="Choosing optimal search strategy")
@@ -2077,14 +2039,12 @@ class Orchestrator:
 
         learned_route = self._learned_router.route(query)
 
-        # Budget-aware planning
         query_complexity = self._budget_planner.estimate_query_complexity(query)
         budget_plan = self._budget_planner.plan(
             budget_class=BudgetClass.STANDARD,
             query_complexity=query_complexity,
         )
 
-        # Determine if RAPTOR or Graph modes should be used
         cfg_retrieval = getattr(self._config, "retrieval", None)
         cfg_use_raptor = bool(getattr(cfg_retrieval, "raptor", False))
         cfg_use_graph = bool(getattr(cfg_retrieval, "graph", False))
@@ -2124,7 +2084,6 @@ class Orchestrator:
             routing_details["use_colbert"] = budget_plan.use_colbert
         record_step(self._make_step("routing", routing_start, routing_start_time, routing_details))
 
-        # Log routing decision
         decision_log.log_route_decision(
             query=query,
             request_id=trace_id,
@@ -2135,21 +2094,17 @@ class Orchestrator:
             max_iterations=learned_route.max_iterations,
         )
 
-        # Adjust max_iterations with learned routing guidance
         max_iterations = max(max_iterations, learned_route.max_iterations)
-        # Override max_iterations from budget plan if tighter
         max_iterations = min(max_iterations, budget_plan.max_iterations)
         # PERFORMANCE FIX: Removed hard cap of 2 iterations.
         # We now use active time-based aborts in the loop to safely prevent long delays.
 
-        # Adjust retrieval k per learned router suggestion
         for step in getattr(plan, "steps", []):
             if hasattr(step, "dense_k"):
                 step.dense_k = max(step.dense_k, learned_route.suggested_k or step.dense_k)
             if hasattr(step, "sparse_k"):
                 step.sparse_k = max(step.sparse_k, learned_route.suggested_k or step.sparse_k)
 
-        # Context building (can be slow)
         if base_use_raptor and not self._hierarchy_ready:
             await self._ensure_hierarchy_context(
                 force=False,
@@ -2203,7 +2158,6 @@ class Orchestrator:
                     status=status,
                 ))
 
-        # Enable high precision mode if budget allows
         emit_progress("routing", detail="Configuring retrieval engine...")
         if isinstance(self._retrieval, HybridRetrievalEngine):
             self._retrieval.set_precision_mode(budget_plan.use_colbert)
@@ -2211,7 +2165,6 @@ class Orchestrator:
             # (rerank_enabled was decided with the routing step above).
             self._retrieval.set_rerank_mode(rerank_enabled)
 
-        # Step 2: Iterative Gatherer with CRAG evaluation
         if on_stage:
             on_stage("gatherer")
         emit_progress(
@@ -2240,7 +2193,6 @@ class Orchestrator:
         embedding_cache_hits = 0
         embedding_cache_misses = 0
 
-        # HyDE query enhancement if enabled
         cfg_use_hyde = bool(getattr(cfg_retrieval, "use_hyde", False))
         hyde_enhanced_query = query
         hyde_details: dict[str, Any] = {"enabled": cfg_use_hyde}
@@ -2259,7 +2211,6 @@ class Orchestrator:
             except Exception as e:
                 hyde_details["error"] = str(e)
 
-        # Iterative retrieval loop
         iteration = 0
         accumulated_chunks = []
         current_query = hyde_enhanced_query if cfg_use_hyde else query
@@ -2290,7 +2241,6 @@ class Orchestrator:
                 "sub_queries": [],
             }
 
-            # Emit per-iteration progress
             emit_progress(
                 "retrieval_iteration" if iteration > 0 else "gatherer",
                 detail=f"Search iteration {iteration + 1} of {max_iterations}",
@@ -2299,7 +2249,6 @@ class Orchestrator:
             )
             stage_start_time = iteration_start
 
-            # Execute retrieval for all plan steps in parallel
             total_steps = len(plan.steps)
 
             async def run_retrieval_step(
@@ -2339,7 +2288,6 @@ class Orchestrator:
                 duration_ms = round((time.perf_counter() - sub_start) * 1000, 2)
                 return idx, step_query, step_evidence, duration_ms
 
-            # Run all steps in parallel for this iteration
             tasks = [asyncio.create_task(run_retrieval_step(i, s)) for i, s in enumerate(plan.steps)]
             try:
                 step_results = await asyncio.gather(*tasks)
@@ -2350,7 +2298,6 @@ class Orchestrator:
                         t.cancel()
                 raise e
 
-            # Aggregate results from parallel tasks
             for _step_idx, step_query, step_evidence, duration_ms in step_results:
                 iteration_chunks.extend(step_evidence.chunks)
 
@@ -2381,7 +2328,6 @@ class Orchestrator:
             # relevant sentences, which can cut a value off from its context.
             redactor.register_chunks(iteration_chunks)
 
-            # CRAG: Evaluate retrieval quality
             eval_result = await self._retrieval_evaluator.evaluate(
                 current_query, iteration_chunks, self._provider
             )
@@ -2394,7 +2340,6 @@ class Orchestrator:
             if relevance_stats.get("trimmed_chunks"):
                 iteration_details["relevance_filter"] = relevance_stats
 
-            # Also check coverage for more granular assessment
             coverage_verdict, coverage_ratio, missing_aspects = self._retrieval_evaluator.evaluate_coverage(
                 current_query, iteration_chunks
             )
@@ -2417,23 +2362,19 @@ class Orchestrator:
             if not coverage_sufficient:
                 iteration_details["coverage_gap"] = round(max(0.0, target_coverage - coverage_ratio), 3)
 
-            # Handle INCORRECT verdict - widen search or try slot-fill
             if eval_result.verdict == RetrievalVerdict.INCORRECT:
                 iteration_details["corrective_action"] = "widen_search"
                 widen_factor = policy_config["incorrect_widen_factor"]
-                # Increase k by configured factor for next iteration
                 for step in plan.steps:
                     step.dense_k = int(step.dense_k * widen_factor)
                     step.sparse_k = int(getattr(step, 'sparse_k', step.dense_k) * widen_factor)
                 iteration_details["new_dense_k"] = plan.steps[0].dense_k if plan.steps else 0
-                # Activate advanced modes after incorrect verdict
                 if not use_raptor and self._document_trees:
                     use_raptor = True
                     iteration_details["policy_enable_raptor"] = True
                 if not use_graph and self._graph_rag is not None:
                     use_graph = True
                     iteration_details["policy_enable_graph"] = True
-                # Opportunistically pull RAPTOR/Graph context immediately
                 if self._document_trees and iteration_details.get("raptor_chunks_added") is None:
                     try:
                         raptor_chunks = await self._retrieve_with_raptor(
@@ -2464,7 +2405,6 @@ class Orchestrator:
                     if web_results:
                         iteration_details["web_fallback"] = True
                         iteration_details["web_results"] = len(web_results)
-                        # Convert web results to chunk-like format
                         for wr in web_results:
                             from .gatherer import EvidenceChunk
                             web_chunk = EvidenceChunk(
@@ -2476,7 +2416,6 @@ class Orchestrator:
                             iteration_chunks.append(web_chunk)
                     iteration_details["web_duration_ms"] = round((time.perf_counter() - web_start) * 1000, 2)
 
-            # Handle LOW_COVERAGE verdict - generate slot-fill queries
             if coverage_verdict == RetrievalVerdict.LOW_COVERAGE:
                 slot_fill_queries = self._retrieval_evaluator.generate_slot_fill_queries(
                     current_query, iteration_chunks, self._provider
@@ -2484,7 +2423,6 @@ class Orchestrator:
                 iteration_details["corrective_action"] = "slot_fill"
                 redactor.words(iteration_details, "slot_fill_queries", slot_fill_queries)
 
-                # Execute slot-fill queries for targeted retrieval
                 for sq in slot_fill_queries[: policy_config["max_slot_fill_queries"]]:
                     sub_evidence = await self._gatherer.gather(
                         sq,
@@ -2495,7 +2433,6 @@ class Orchestrator:
                     iteration_chunks.extend(sub_evidence.chunks)
                     iteration_details["slot_fill_chunks_added"] = iteration_details.get("slot_fill_chunks_added", 0) + len(sub_evidence.chunks)
 
-            # Handle AMBIGUOUS verdict with knowledge strip extraction
             if eval_result.verdict == RetrievalVerdict.AMBIGUOUS:
                 knowledge_strips = self._retrieval_evaluator.extract_knowledge_strips(
                     iteration_chunks, current_query
@@ -2517,7 +2454,6 @@ class Orchestrator:
                         iteration_details.setdefault("clarification_chunks_added", 0)
                         iteration_details["clarification_chunks_added"] += len(clar_evidence.chunks)
 
-                # Try decomposing the query for targeted retrieval
                 if hasattr(self._planner, 'decompose_query'):
                     try:
                         sub_queries = await self._planner.decompose_query(current_query)
@@ -2533,7 +2469,6 @@ class Orchestrator:
                     except Exception:
                         pass  # Planner may not support decomposition
 
-            # RAPTOR: Add hierarchical overview chunks if enabled on first hop
             if use_raptor and self._document_trees and iteration == 0:
                 try:
                     raptor_chunks = await self._retrieve_with_raptor(
@@ -2547,7 +2482,6 @@ class Orchestrator:
                 except Exception as e:
                     print(f"RAPTOR initial retrieval failed: {redactor.error(e)}")
 
-            # GraphRAG: Add community summaries if enabled on first hop
             if use_graph and self._graph_rag is not None and iteration == 0:
                 try:
                     if on_stage:
@@ -2577,12 +2511,10 @@ class Orchestrator:
                 coverage_ratio=coverage_ratio,
                 missing_aspects=None if redactor.active else missing_aspects[:5],
             )
-            # Chunks added by corrective retrieval above.
             redactor.register_chunks(iteration_chunks)
 
             # Preserve the previous batch explicitly, including empty iterations.
             previous_count = len(accumulated_chunks)
-            # Add to accumulated chunks
             for chunk in iteration_chunks:
                 accumulated_chunks.append(chunk)
 
@@ -2590,7 +2522,6 @@ class Orchestrator:
             iteration_details["duration_ms"] = round((time.perf_counter() - iteration_start) * 1000, 2)
             gatherer_details["iterations"].append(iteration_details)
 
-            # Check stopping criteria
             if iteration > 0 and len(accumulated_chunks) > 0:
                 # Compute marginal gain
                 # Gatherer retains the original body for novelty. Source-ID
@@ -2613,12 +2544,10 @@ class Orchestrator:
                     iteration_details["stopped_reason"] = f"marginal_gain ({marginal_gain:.3f}) < threshold ({stop_threshold})"
                     break
 
-            # Check if verdict suggests we should stop or refine
             if eval_result.verdict == RetrievalVerdict.CORRECT and coverage_sufficient:
                 iteration_details["stopped_reason"] = "verdict_correct"
                 break
 
-            # Refine query for next iteration if needed
             if eval_result.suggested_query and iteration < max_iterations - 1:
                 current_query = eval_result.suggested_query
                 if redactor.active:
@@ -2653,7 +2582,6 @@ class Orchestrator:
             )
             record_step(graph_step)
 
-        # Step 3: Retrieval (aggregation + dedupe)
         if on_stage:
             on_stage("retrieval")
         retrieval_start_time = datetime.now(UTC)
@@ -2695,7 +2623,6 @@ class Orchestrator:
                 redactor=redactor,
             )
 
-        # Multi-resolution expansion (parent/child context)
         extra_context: list = []
         if getattr(self._config.retrieval, "multi_resolution", False):
             extra_context = self._multi_resolution_expand(chunks, document_ids)
@@ -2739,8 +2666,6 @@ class Orchestrator:
         record_step(self._make_step("retrieval", retrieval_start, retrieval_start_time, retrieval_details))
         retrieval_backend = retrieval_details.get("retrieval_backend", "float32")
 
-        # P0.1: Grounded mode no-evidence check
-        # If grounded mode is active and no chunks found, return structured response
         if effective_query_mode == QueryMode.GROUNDED and not chunks:
             no_evidence_response = build_no_evidence_answer(
                 query=query,
@@ -2756,7 +2681,6 @@ class Orchestrator:
                 (datetime.now(UTC) - pipeline_start).total_seconds() * 1000, 2
             )
 
-            # Record the no-evidence step
             no_evidence_step = PipelineStep(
                 name="no_evidence",
                 started_at=datetime.now(UTC),
@@ -2788,7 +2712,6 @@ class Orchestrator:
             no_evidence_response["trace_id"] = trace.id
             return no_evidence_response
 
-        # Abstention check: Should we refuse to answer due to insufficient evidence?
         cfg_abstain = getattr(cfg_retrieval, "abstain_when_unverified", False)
         if cfg_abstain:
             abstention_result = self._abstention_rules.check(
@@ -2801,7 +2724,6 @@ class Orchestrator:
             )
 
             if abstention_result.should_abstain:
-                # Record abstention step
                 abstention_step = PipelineStep(
                     name="abstention",
                     started_at=datetime.now(UTC),
@@ -2969,7 +2891,6 @@ class Orchestrator:
             if on_stage:
                 on_stage(step_name)
             start_flare_numbering(citation_payload)
-            # Emit progress for generation
             emit_progress(
                 step_name,
                 detail=f"Creating response with {len(citation_payload)} sources",
@@ -3086,7 +3007,6 @@ For each question:
                         gen_details["flare_steps"] = len(flare_result.steps)
                     else:
                         if enable_flare and retriever_for_flare is not None:
-                            # Monitor streamed generation for uncertainty dips and trigger FLARE on demand
                             answer = await self._run_uncertainty_monitored_generation(
                                 provider=provider,
                                 system_prompt=system_prompt,
@@ -3168,7 +3088,6 @@ For each question:
         # Step 3: Context Compression (new!)
         context, citations, chunks = run_compression_step("compression", chunks)
 
-        # Step 3.5: Conflict Detection
         if on_stage:
             on_stage("conflict_detection")
         conflict_start_time = datetime.now(UTC)
@@ -3182,7 +3101,6 @@ For each question:
             "resolution_strategy": conflict_result.resolution_strategy,
         }
 
-        # Build conflict handling instruction for generation if conflicts found
         conflict_instruction = ""
         if conflict_result.has_conflicts:
             conflict_details["conflicts_summary"] = [
@@ -3220,7 +3138,6 @@ Some retrieved sources disagree.
             status=thinking_status,
         ))
 
-        # Step 4: Generation (with optional FLARE mid-generation retrieval)
         answer, gen_details, citations, chunks = await run_generation_step(
             "generation",
             context,
@@ -3287,7 +3204,6 @@ Some retrieved sources disagree.
         # ):
         #     ... (retry logic disabled for performance)
 
-        # Step 4.6: Evidence-first contract enforcement
         contract_result = None
         contract_checks = 0
         contract_retries = 0
@@ -3368,7 +3284,6 @@ Some retrieved sources disagree.
                 )
                 # The retry replaced the answer, so its firewall result is the one that counts.
                 firewall_passed = retry_firewall_details.get("meets_threshold", True)
-                # Loop continues for another contract check
                 if contract_retries >= max_evidence_contract_retries:
                     break
             contract_passed = contract_result.pass_threshold if contract_result else None
@@ -3383,7 +3298,6 @@ Some retrieved sources disagree.
         citation_result = self._citation_verifier.verify(answer, chunks)
         citation_details = citation_result.to_trace_dict()
 
-        # If citations are invalid and we have a provider, attempt repair
         if not citation_result.all_valid and self._provider is not None:
             try:
                 citation_result = await asyncio.wait_for(
@@ -3413,7 +3327,6 @@ Some retrieved sources disagree.
         reflection_start_time = datetime.now(UTC)
         reflection_start = time.perf_counter()
 
-        # Phase 1: Heuristic reflection
         reflection_result = self._reflector.reflect(
             answer=answer,
             query=query,
@@ -3428,7 +3341,6 @@ Some retrieved sources disagree.
             "should_retry": reflection_result.should_retry,
         }
 
-        # Phase 2: Self-RAG LLM-based critic (v2.0 enhancement)
         cfg_self_rag = getattr(cfg_retrieval, "self_rag_critic", False) if cfg_retrieval else False
         critic_result = None
         if cfg_self_rag and self._provider is not None:
@@ -3446,7 +3358,6 @@ Some retrieved sources disagree.
                     "should_regenerate": critic_result.should_regenerate,
                     "critique": redactor.clip(critic_result.critique or "", 200),
                 }
-                # Override retry decision if critic strongly recommends regeneration
                 if critic_result.should_regenerate and critic_result.utility <= 2:
                     reflection_result.should_retry = True
             except Exception as e:
@@ -3478,14 +3389,12 @@ Some retrieved sources disagree.
             should_retry=reflection_result.should_retry if reflection_result else False,
         )
 
-        # Update final training outcome
         decision_log.update_outcome(
             query=query,
             outcome_quality=ragas_metrics.overall_score,
             request_id=trace_id,
         )
 
-        # Feed telemetry back into learned router for continual training signal
         if learned_route and hasattr(self._learned_router, "record_outcome"):
             try:
                 current_duration_ms = sum(s.duration_ms for s in pipeline_steps)
@@ -3665,7 +3574,6 @@ Some retrieved sources disagree.
             started_at=pipeline_start,
         )
 
-        # Build step summaries for response
         steps_out = [pipeline_step_to_public_dict(s) for s in pipeline_steps]
 
         result = {
@@ -4018,7 +3926,6 @@ Be helpful, accurate, and concise."""
 
         total_duration_ms = sum(s.duration_ms for s in pipeline_steps)
 
-        # Use the formatted abstention response
         answer = self._abstention_rules.format_abstention_response(
             abstention_result, query, include_details=False
         )
@@ -4100,10 +4007,6 @@ Be helpful, accurate, and concise."""
             ),
         }
 
-    # =========================================================================
-    # vNext Expansion: Export Methods
-    # =========================================================================
-
     def get_trace_bundle(self) -> TraceBundle | None:
         """Get the last trace bundle for export (E1 requirement).
 
@@ -4164,7 +4067,6 @@ Be helpful, accurate, and concise."""
             corpus_version = ""
             if hasattr(self._retrieval, "get_corpus_version"):
                 corpus_version = self._retrieval.get_corpus_version()
-            # Create evidence chunks from records
             evidence_chunks = []
             # Records from text replaced since the snapshot are left out.
             for doc_id, chunk in self._current_chunk_records():

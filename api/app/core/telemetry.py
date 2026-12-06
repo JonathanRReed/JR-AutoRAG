@@ -164,7 +164,6 @@ class TelemetryStore:
             data = asdict(trace)
             data["started_at"] = trace.started_at.isoformat()
             data["completed_at"] = trace.completed_at.isoformat()
-            # Serialize steps with ISO timestamps
             data["steps"] = []
             for step in trace.steps:
                 step_data = asdict(step)
@@ -301,7 +300,6 @@ class TelemetryStore:
         """Calculate queries per hour over last 24h."""
         if len(self._traces) < 2:
             return 0.0
-        # Sort traces by time just in case
         sorted_traces = sorted(self._traces, key=lambda t: t.started_at)
         first = sorted_traces[0].started_at
         last = sorted_traces[-1].started_at
@@ -408,12 +406,10 @@ class TelemetryStore:
 
             flare_count = 0
             for trace in self._traces:
-                # Check if any FLARE step triggered retrieval
                 for step in trace.steps:
                     if step.name == "flare" and step.details.get("retrievals_triggered", 0) > 0:
                         flare_count += 1
                         break
-                    # Also check metrics
                     if trace.metrics.get("flare_retrievals", 0) > 0:
                         flare_count += 1
                         break

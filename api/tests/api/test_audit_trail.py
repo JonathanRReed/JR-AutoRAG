@@ -136,9 +136,6 @@ def _only(entries: list[dict[str, Any]]) -> dict[str, Any]:
     return entries[0]
 
 
-# --- documents -------------------------------------------------------------------
-
-
 def test_ingest_text_and_upload_write_ingest_entries(env, tmp_path) -> None:
     client, _ = env
     doc_id = _ingest(client)
@@ -214,9 +211,6 @@ def test_state_change_is_not_reported_when_the_audit_write_fails(env, monkeypatc
     ]
 
 
-# --- config ----------------------------------------------------------------------
-
-
 def test_config_change_names_sections_and_policy_values_but_no_secret(env, tmp_path) -> None:
     client, _ = env
     config = client.get("/config").json()
@@ -281,9 +275,6 @@ def test_preset_writes_a_config_change(env, tmp_path) -> None:
     assert "retrieval" in entry["details"]["changed_sections"]
 
 
-# --- demo corpus -----------------------------------------------------------------
-
-
 def test_demo_seed_and_clear_write_ingest_and_delete_entries(env, tmp_path) -> None:
     client, _ = env
     seeded = client.post("/onboarding/demo/seed")
@@ -317,9 +308,6 @@ def test_demo_seed_entry_names_a_same_title_document_it_left_alone(env, tmp_path
     details = _only(entries)["details"]
     assert [doc["id"] for doc in details["title_in_use"]] == [planted_id]
     assert planted_id not in {doc["id"] for doc in details["seeded"] + details["refreshed"]}
-
-
-# --- queries ---------------------------------------------------------------------
 
 
 @pytest.fixture()
@@ -394,9 +382,6 @@ def test_query_answer_is_returned_when_the_audit_write_fails(answering, monkeypa
     assert "ANSWER-MARKER-4402" in resp.json()["answer"]
     assert [entry.action for entry in failing.entries] == [AuditAction.QUERY]
     assert "Audit write failed for query trace" in caplog.text
-
-
-# --- evaluation and exports --------------------------------------------------------
 
 
 def test_evaluation_runs_and_report_export_write_entries_with_ids_only(answering, tmp_path) -> None:

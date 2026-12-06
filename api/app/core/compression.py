@@ -123,7 +123,6 @@ class ContextCompressor:
             chunk_chars = len(chunk.snippet)
 
             if current_chars + chunk_chars > max_chars:
-                # Truncate this chunk
                 remaining = max_chars - current_chars
                 if remaining > 100:  # Only add if meaningful
                     truncated = redact(chunk.snippet)[:remaining] + "..."
@@ -167,10 +166,8 @@ class ContextCompressor:
         redact = redact or _unchanged
         max_tokens = max_tokens or self.max_tokens
 
-        # Extract query terms for scoring
         query_terms = set(re.findall(r'\b[a-z]{3,}\b', query.lower()))
 
-        # Score and collect all sentences with their sources
         scored_passages: list[CitedPassage] = []
 
         for chunk in chunks:
@@ -192,7 +189,6 @@ class ContextCompressor:
         # retrieval calls must not override sentence relevance.
         scored_passages.sort(key=lambda p: (not p.verified, -p.relevance_score))
 
-        # Build compressed context respecting token limit
         max_chars = max_tokens * self.CHARS_PER_TOKEN
         selected: list[CitedPassage] = []
         current_chars = 0
@@ -207,14 +203,12 @@ class ContextCompressor:
             used_chunk_ids.add(passage.chunk_id)
             current_chars += passage_chars
 
-        # Group by source for coherent output
         by_source: dict[str, list[str]] = {}
         for passage in selected:
             if passage.chunk_id not in by_source:
                 by_source[passage.chunk_id] = []
             by_source[passage.chunk_id].append(passage.text)
 
-        # Build output with citations
         texts = []
         citations = []
         passages = []
@@ -227,7 +221,6 @@ class ContextCompressor:
         ))
         for i, chunk_id in enumerate(ordered_sources, 1):
             sentences = by_source[chunk_id]
-            # Find original chunk info
             chunk_title = next(
                 (p.chunk_title for p in selected if p.chunk_id == chunk_id),
                 "Unknown"
@@ -329,7 +322,6 @@ class ContextCompressor:
             body = f"{safe_snippet[:200]}..." if len(chunk.snippet) > 200 else chunk.snippet
             passages.append(_passage(i, chunk, chunk.id, chunk.title, body))
 
-            # Extract a key quote (first sentence or first 100 chars)
             key_quote = safe_snippet.split('.')[0][:100] if '.' in safe_snippet else safe_snippet[:100]
 
             citations.append({
@@ -339,8 +331,8 @@ class ContextCompressor:
                 "key_quote": key_quote,
                 "citation_number": i,
                 "score": chunk.score,
-                "document_title": chunk.title,  # Alias for clarity
-                "chunk_id": chunk.id,  # Alias for clarity
+                "document_title": chunk.title,
+                "chunk_id": chunk.id,
             })
 
         return passages, citations

@@ -31,11 +31,11 @@ class ExtractedImage:
     image_id: str
     source_path: str | None
     image_type: ImageType
-    position: int  # Position in document
+    position: int
     alt_text: str
     caption: str
-    ocr_text: str  # Text extracted via OCR
-    description: str  # AI-generated description
+    ocr_text: str
+    description: str
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_text_representation(self) -> str:
@@ -57,13 +57,11 @@ class ExtractedImage:
 class ImageExtractor:
     """Extracts image references from documents."""
 
-    # Markdown image pattern
     MD_IMAGE_PATTERN = re.compile(
         r'!\[([^\]]*)\]\(([^)]+)\)',
         re.MULTILINE
     )
 
-    # HTML image pattern
     HTML_IMAGE_PATTERN = re.compile(
         r'<img[^>]+src=["\']([^"\']+)["\'][^>]*(?:alt=["\']([^"\']*)["\'])?[^>]*>',
         re.IGNORECASE
@@ -102,7 +100,6 @@ class ImageExtractor:
         images = []
         images.extend(self.extract_markdown_images(text))
         images.extend(self.extract_html_images(text))
-        # Sort by position
         images.sort(key=lambda x: x[2])
         return images
 
@@ -121,7 +118,6 @@ class OCRProcessor:
         """Check if tesseract is available."""
         try:
             import pytesseract
-            # Quick check
             pytesseract.get_tesseract_version()
             self._tesseract_available = True
         except Exception:
@@ -150,7 +146,6 @@ class OCRProcessor:
 class ImageTypeClassifier:
     """Classifies images into types based on heuristics."""
 
-    # File extension hints
     EXTENSION_HINTS = {
         '.png': ImageType.SCREENSHOT,
         '.jpg': ImageType.PHOTO,
@@ -159,7 +154,6 @@ class ImageTypeClassifier:
         '.svg': ImageType.DIAGRAM,
     }
 
-    # Filename pattern hints
     FILENAME_PATTERNS = {
         r'diagram|flowchart|chart|graph': ImageType.DIAGRAM,
         r'screenshot|screen|capture': ImageType.SCREENSHOT,
@@ -171,12 +165,10 @@ class ImageTypeClassifier:
         """Classify image type based on available information."""
         combined = f"{src} {alt_text}".lower()
 
-        # Check filename patterns
         for pattern, img_type in self.FILENAME_PATTERNS.items():
             if re.search(pattern, combined):
                 return img_type
 
-        # Check extension
         path = Path(src)
         ext = path.suffix.lower()
         if ext in self.EXTENSION_HINTS:
@@ -212,17 +204,14 @@ class MultimodalProcessor:
         for i, (alt_text, src, position) in enumerate(self.image_extractor.extract_all(text)):
             image_id = f"img_{i}"
 
-            # Resolve path if base provided
             image_path = None
             if base_path and not src.startswith(('http://', 'https://', 'data:')):
                 full_path = Path(base_path) / src
                 if full_path.exists():
                     image_path = str(full_path)
 
-            # Classify image type
             image_type = self.classifier.classify(src, alt_text)
 
-            # Extract OCR text if path available
             ocr_text = ""
             if image_path and self.ocr_processor.available:
                 ocr_text = self.ocr_processor.extract_text(image_path)

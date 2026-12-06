@@ -75,13 +75,12 @@ class CitationVerifier:
     - Unit-testable: fake citations are always rejected
     """
 
-    # Citation patterns to detect
     CITATION_PATTERNS = [
-        r'\[Source:\s*(\d+)\]',            # [Source: 1]
-        r'\[(\d+)\]',                       # [1]
-        r'\(Doc:\s*([^\)]+)\)',            # (Doc: xyz)
-        r'\(Source:\s*([^\)]+)\)',         # (Source: xyz)
-        r'ChunkID:\s*([^\s\]\)]+)',        # ChunkID: abc-123
+        r'\[Source:\s*(\d+)\]',
+        r'\[(\d+)\]',
+        r'\(Doc:\s*([^\)]+)\)',
+        r'\(Source:\s*([^\)]+)\)',
+        r'ChunkID:\s*([^\s\]\)]+)',
     ]
 
     REPAIR_PROMPT = """The following answer contains citations that do not match the provided source documents.
@@ -137,7 +136,6 @@ Output ONLY the corrected answer text, nothing else."""
         for i, chunk in enumerate(chunks):
             chunk_id = getattr(chunk, 'id', None) or getattr(chunk, 'chunk_id', None)
             if chunk_id:
-                # Map the full chunk ID
                 valid[str(chunk_id)] = str(chunk_id)
                 # Also map 1-based numeric index
                 valid[str(i + 1)] = str(chunk_id)
@@ -208,7 +206,6 @@ Output ONLY the corrected answer text, nothing else."""
             result.final_pass = True
             return result
 
-        # Attempt repair using LLM
         current_answer = answer
         for attempt in range(self._max_repair_attempts):
             result.repair_attempts = attempt + 1
@@ -240,7 +237,6 @@ Output ONLY the corrected answer text, nothing else."""
                     timeout=self._repair_timeout,
                 )
 
-                # Verify the repaired answer
                 new_result = self.verify(repaired.strip(), chunks)
                 new_result.repair_attempts = attempt + 1
 
@@ -261,7 +257,6 @@ Output ONLY the corrected answer text, nothing else."""
                 ))
                 break
 
-        # Repair failed - mark answer with warning
         result.verified_answer = self._mark_unverified(current_answer, result.citation_checks)
         result.final_pass = False
         return result
@@ -298,10 +293,8 @@ Output ONLY the corrected answer text, nothing else."""
             result.final_pass = True
             return answer, result
 
-        # Get set of invalid citation texts
         invalid_texts = {c.original_text for c in result.citation_checks if not c.valid}
 
-        # Remove sentences containing invalid citations
         sentences = re.split(r'(?<=[.!?])\s+', answer)
         kept_sentences = []
         removed_count = 0

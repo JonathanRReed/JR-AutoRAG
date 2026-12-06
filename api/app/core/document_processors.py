@@ -80,15 +80,13 @@ class ExtractedTable:
 class TableExtractor:
     """Extracts tables from various formats."""
 
-    # Markdown table pattern
     MD_TABLE_PATTERN = re.compile(
-        r'(\|[^\n]+\|\n)'  # Header row
-        r'(\|[-:\s|]+\|\n)'  # Separator row
-        r'((?:\|[^\n]+\|\n?)+)',  # Data rows
+        r'(\|[^\n]+\|\n)'
+        r'(\|[-:\s|]+\|\n)'
+        r'((?:\|[^\n]+\|\n?)+)',
         re.MULTILINE
     )
 
-    # Simple delimited table (CSV-like)
     DELIMITED_PATTERN = re.compile(
         r'^([^\n,\t]+[,\t][^\n]+)(\n[^\n,\t]+[,\t][^\n]+)+$',
         re.MULTILINE
@@ -102,14 +100,12 @@ class TableExtractor:
             header_row = match.group(1)
             data_rows = match.group(3)
 
-            # Parse headers
             headers = [
                 cell.strip()
                 for cell in header_row.strip().split('|')
                 if cell.strip()
             ]
 
-            # Parse data rows
             rows = []
             for line in data_rows.strip().split('\n'):
                 if line.strip():
@@ -130,7 +126,6 @@ class TableExtractor:
         """Extract HTML tables."""
         tables = []
 
-        # Simple HTML table extraction
         table_pattern = re.compile(r'<table[^>]*>(.*?)</table>', re.DOTALL | re.IGNORECASE)
         row_pattern = re.compile(r'<tr[^>]*>(.*?)</tr>', re.DOTALL | re.IGNORECASE)
         cell_pattern = re.compile(r'<t[dh][^>]*>(.*?)</t[dh]>', re.DOTALL | re.IGNORECASE)
@@ -148,7 +143,6 @@ class TableExtractor:
                     for cell in cell_pattern.finditer(row_content)
                 ]
 
-                # First row with th or first row is headers
                 if i == 0 and '<th' in row_content.lower() or i == 0 and not headers:
                     headers = cells
                 else:
@@ -170,13 +164,11 @@ class TableExtractor:
 class ListExtractor:
     """Extracts lists from documents."""
 
-    # Bullet list patterns
     BULLET_PATTERN = re.compile(
         r'^[\s]*[-*•]\s+(.+)$',
         re.MULTILINE
     )
 
-    # Numbered list patterns
     NUMBERED_PATTERN = re.compile(
         r'^[\s]*\d+[.)]\s+(.+)$',
         re.MULTILINE
@@ -224,13 +216,11 @@ class ListExtractor:
 class CodeBlockExtractor:
     """Extracts code blocks with language detection."""
 
-    # Fenced code block pattern
     FENCED_PATTERN = re.compile(
         r'```(\w*)\n(.*?)```',
         re.DOTALL
     )
 
-    # Indented code block (4 spaces or 1 tab)
     INDENTED_PATTERN = re.compile(
         r'^(?:[ ]{4}|\t)(.+)$',
         re.MULTILINE
@@ -255,7 +245,6 @@ class CodeBlockExtractor:
 class HeaderExtractor:
     """Extracts document headers for structure analysis."""
 
-    # Markdown header patterns
     MD_HEADER_PATTERN = re.compile(
         r'^(#{1,6})\s+(.+)$',
         re.MULTILINE
@@ -329,12 +318,10 @@ class DocumentProcessor:
         """
         enhanced_parts = [text]
 
-        # Add table Q&A pairs
         for table in self.table_extractor.extract_all_tables(text):
             for q, a in table.to_qa_pairs():
                 enhanced_parts.append(f"Q: {q} A: {a}")
 
-        # Add flattened lists
         for lst in self.list_extractor.extract_bullet_lists(text):
             enhanced_parts.append("List items: " + ", ".join(lst))
 

@@ -22,11 +22,6 @@ from .audit import get_audit_log
 from .auth import get_auth
 from .rate_limiter import get_rate_limiter
 
-# =============================================================================
-# Configuration
-# =============================================================================
-
-# Safe default origins (localhost only)
 DEFAULT_ALLOWED_ORIGINS = [
     "http://localhost:3000",
     "http://localhost:3001",
@@ -36,7 +31,6 @@ DEFAULT_ALLOWED_ORIGINS = [
     "http://127.0.0.1:5173",
 ]
 
-# Paths that don't require authentication
 PUBLIC_PATHS = {
     "/",
     "/healthz",
@@ -48,7 +42,6 @@ PUBLIC_PATHS = {
 
 DOCS_PATHS = {"/docs", "/openapi.json", "/redoc"}
 
-# Scope requirements per route prefix
 ROUTE_SCOPES = {
     "/api/artifacts/build": "admin",
     "/api/cache/clear": "admin",
@@ -87,10 +80,6 @@ ROUTE_TIMEOUTS = {
     "default": 60,
 }
 
-
-# =============================================================================
-# API Key Header
-# =============================================================================
 
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
@@ -147,10 +136,6 @@ def _resolve_route_timeout(path: str) -> int:
     return timeout
 
 
-# =============================================================================
-# Authentication Dependency
-# =============================================================================
-
 async def verify_api_key(
     request: Request,
     api_key: str | None = Depends(api_key_header),
@@ -166,11 +151,9 @@ async def verify_api_key(
     auth = get_auth()
     path = request.url.path
 
-    # Default user context to None for downstream consumers
     request.state.user_id = None
     request.state.scopes = []
 
-    # Skip auth for public paths
     if path in PUBLIC_PATHS:
         return None
 
@@ -183,7 +166,6 @@ async def verify_api_key(
             ),
         )
 
-    # If auth is not enabled, allow
     if not auth.require_auth():
         return None
 
@@ -194,7 +176,6 @@ async def verify_api_key(
             detail="Authentication is enabled but no API keys are configured. Set AUTORAG_API_KEYS.",
         )
 
-    # Auth is required - verify key
     if not api_key:
         audit_log = get_audit_log()
         audit_log.log_auth(
@@ -235,7 +216,6 @@ async def verify_api_key(
         )
 
     scopes = auth.get_scopes(api_key)
-    # Log successful auth
     audit_log = get_audit_log()
     user_id = hashlib.sha256(api_key.encode()).hexdigest()[:16]
     audit_log.log_auth(
@@ -246,12 +226,8 @@ async def verify_api_key(
 
     request.state.user_id = user_id
     request.state.scopes = scopes
-    return user_id  # Return short hash as user identifier
+    return user_id
 
-
-# =============================================================================
-# Rate Limiting Middleware
-# =============================================================================
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """Middleware that enforces rate limiting per client."""
@@ -261,11 +237,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self.limiter = get_rate_limiter()
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        # Skip rate limiting for health checks and CORS preflight requests
         if request.url.path in {"/healthz", "/readyz"} or request.method == "OPTIONS":
             return await call_next(request)
 
-        # Determine rate limit key (API key > IP)
         api_key = request.headers.get("X-API-Key", "")
         if api_key:
             # Use hash of API key instead of plaintext prefix for rate limiting
@@ -274,7 +248,6 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             client_ip = request.client.host if request.client else "unknown"
             rate_key = f"ip:{client_ip}"
 
-        # Check rate limit
         if not self.limiter.allow(rate_key):
             wait_time = self.limiter.get_wait_time(rate_key)
             return Response(
@@ -286,7 +259,6 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 },
             )
 
-        # Add rate limit headers to response
         response = await call_next(request)
         remaining = self.limiter.get_remaining(rate_key)
         response.headers["X-RateLimit-Remaining"] = str(remaining)
@@ -294,10 +266,6 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         return response
 
-
-# =============================================================================
-# Exposed Mode Docs Guard
-# =============================================================================
 
 class ExposedDocsBlockerMiddleware(BaseHTTPMiddleware):
     """Middleware that disables interactive docs when the API is exposed."""
@@ -310,10 +278,6 @@ class ExposedDocsBlockerMiddleware(BaseHTTPMiddleware):
             )
         return await call_next(request)
 
-
-# =============================================================================
-# Request Size Limit Middleware
-# =============================================================================
 
 class RequestSizeLimitMiddleware:
     """Enforce the body limit against declared and actually received bytes."""
@@ -408,20 +372,14 @@ class UnsafeOriginGuardMiddleware:
         await self.app(scope, receive, send)
 
 
-# =============================================================================
-# Timeout Middleware
-# =============================================================================
-
 class TimeoutMiddleware(BaseHTTPMiddleware):
     """Middleware that enforces route-level timeouts."""
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         path = request.url.path
 
-        # Determine timeout for this route
         timeout = _resolve_route_timeout(path)
 
-        # Store timeout in request state for handlers to use
         request.state.timeout = timeout
         request.state.start_time = time.time()
 
@@ -433,16 +391,11 @@ class TimeoutMiddleware(BaseHTTPMiddleware):
                 status_code=504,
             )
 
-        # Add timing header
         elapsed = time.time() - request.state.start_time
         response.headers["X-Response-Time"] = f"{elapsed:.3f}s"
 
         return response
 
-
-# =============================================================================
-# Security Headers Middleware
-# =============================================================================
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     """Middleware that adds security headers to responses."""
@@ -450,22 +403,16 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         response = await call_next(request)
 
-        # Add security headers
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["X-XSS-Protection"] = "1; mode=block"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
 
-        # CSP for API responses
         if not request.url.path.startswith("/docs"):
             response.headers["Content-Security-Policy"] = "default-src 'none'"
 
         return response
 
-
-# =============================================================================
-# Apply Security to App
-# =============================================================================
 
 def configure_security(app: FastAPI, *, strict: bool = False) -> None:
     """Configure all security middleware for the application.
@@ -482,7 +429,6 @@ def configure_security(app: FastAPI, *, strict: bool = False) -> None:
     app.add_middleware(ExposedDocsBlockerMiddleware)
     app.add_middleware(UnsafeOriginGuardMiddleware)
 
-    # Log configuration
     auth = get_auth()
     rate_limiter = get_rate_limiter()
 

@@ -29,10 +29,6 @@ if TYPE_CHECKING:
     from .orchestrator import Orchestrator
 
 
-# =============================================================================
-# Thresholds
-# =============================================================================
-
 @dataclass
 class EvalThresholds:
     """Quality thresholds for evaluation gates.
@@ -40,22 +36,18 @@ class EvalThresholds:
     All values are 0.0-1.0 (percentages) except latency which is in ms.
     Default values are conservative production-ready thresholds.
     """
-    # Retrieval quality
     citation_coverage_min: float = 0.85
     recall_at_k_min: float = 0.70
     mrr_min: float = 0.60
     ndcg_min: float = 0.65
 
-    # Answer quality
     faithfulness_min: float = 0.90
     completeness_min: float = 0.70
     abstention_accuracy_min: float = 0.95
     coherence_min: float = 0.80
 
-    # Citation quality
     citation_precision_min: float = 0.90
 
-    # Performance
     p95_latency_max_ms: float = 6000
     p99_latency_max_ms: float = 10000
 
@@ -112,10 +104,6 @@ class EvalThresholds:
             p99_latency_max_ms=30000,
         )
 
-
-# =============================================================================
-# Gate Results
-# =============================================================================
 
 @dataclass
 class GateCheck:
@@ -183,10 +171,6 @@ class EvalGateFailure(Exception):
         super().__init__(f"Evaluation gates failed: {', '.join(result.failed_gates)}")
 
 
-# =============================================================================
-# Gated Evaluator
-# =============================================================================
-
 class GatedEvaluator:
     """Evaluator that enforces quality thresholds as gates.
 
@@ -226,14 +210,12 @@ class GatedEvaluator:
         """
         thresholds = thresholds or self.thresholds
 
-        # Run the evaluation
         eval_result = await self._inner.run_batch(
             orchestrator=orchestrator,
             set_name=golden_set,
             on_progress=on_progress,
         )
 
-        # Check gates
         gate_checks = self._check_gates(eval_result, thresholds)
         failed_gates = [g.name for g in gate_checks if not g.passed]
 
@@ -256,7 +238,6 @@ class GatedEvaluator:
         """Check all gates against thresholds."""
         checks = []
 
-        # Retrieval gates (higher is better)
         checks.append(self._check_min(
             "citation_coverage",
             result.retrieval_metrics.citation_coverage,
@@ -278,7 +259,6 @@ class GatedEvaluator:
             thresholds.ndcg_min,
         ))
 
-        # Answer gates (higher is better)
         checks.append(self._check_min(
             "faithfulness",
             result.answer_metrics.faithfulness,
@@ -300,7 +280,6 @@ class GatedEvaluator:
             thresholds.abstention_accuracy_min,
         ))
 
-        # Latency gates (lower is better)
         p95_latency = self._compute_p95_latency(result)
         checks.append(self._check_max(
             "p95_latency",
@@ -361,10 +340,6 @@ class GatedEvaluator:
         if not result.all_passed:
             raise EvalGateFailure(result)
 
-
-# =============================================================================
-# Built-in Benchmark Datasets
-# =============================================================================
 
 BUILTIN_DATASETS = {
     "generic_qa": [
@@ -526,10 +501,6 @@ def install_builtin_datasets(store: GoldenSetStore | None = None) -> int:
     return installed
 
 
-# =============================================================================
-# CLI Helper
-# =============================================================================
-
 def run_eval_gates_cli(
     golden_set: str,
     strict: bool = False,
@@ -541,7 +512,6 @@ def run_eval_gates_cli(
     """
     import asyncio
 
-    # Load thresholds
     if thresholds_file:
         with open(thresholds_file) as f:
             thresholds = EvalThresholds.from_dict(json.load(f))
@@ -553,7 +523,6 @@ def run_eval_gates_cli(
     print(f"Running evaluation gates on '{golden_set}'...")
     print(f"Using {'strict' if strict else 'default'} thresholds")
 
-    # Initialize evaluator
     evaluator = GatedEvaluator(thresholds=thresholds)
 
     # We need an orchestrator - this would be injected in real usage
@@ -561,7 +530,6 @@ def run_eval_gates_cli(
     from ..services import get_container
     container = get_container()
 
-    # Run evaluation
     async def run():
         return await evaluator.evaluate_with_gates(
             orchestrator=container.orchestrator,
@@ -571,7 +539,6 @@ def run_eval_gates_cli(
 
     result = asyncio.run(run())
 
-    # Report results
     print("\n" + "=" * 60)
     print(result.summary())
     print("=" * 60)

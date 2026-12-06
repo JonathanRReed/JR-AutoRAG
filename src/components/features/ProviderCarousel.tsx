@@ -47,7 +47,6 @@ export function ProviderCarousel({
   const requests = useRequestOwner(apiBaseUrl, apiKey);
   const [activeTab, setActiveTab] = useState<ProviderTab>("ollama");
   
-  // OpenRouter state
   const [openRouterStatus, setOpenRouterStatus] = useState<OpenRouterStatus | null>(null);
   const [openRouterModels, setOpenRouterModels] = useState<OpenRouterModel[]>([]);
   const [openRouterLoading, setOpenRouterLoading] = useState(false);
@@ -59,12 +58,10 @@ export function ProviderCarousel({
     generator: "",
   });
 
-  // RAGFuzz state
   const [ragfuzzStatus, setRagfuzzStatus] = useState<RAGFuzzStatus | null>(null);
   const [ollamaFilter, setOllamaFilter] = useState("");
   const [lmstudioFilter, setLmstudioFilter] = useState("");
   
-  // Ollama Cloud state
   const [ollamaCloudApiKey, setOllamaCloudApiKey] = useState("");
   const [ollamaCloudModels, setOllamaCloudModels] = useState<string[]>([]);
   const [ollamaCloudLoading, setOllamaCloudLoading] = useState(false);
@@ -281,7 +278,6 @@ export function ProviderCarousel({
     await persistConfig(nextConfig, `Applied Ollama Cloud (${nextConfig.provider?.planner_model})`);
   };
 
-  // Get provider by type
   const ollamaProvider = localProviders.find(p => p.kind === "ollama");
   const lmstudioProvider = localProviders.find(p => p.kind === "lmstudio");
 
@@ -760,7 +756,6 @@ export function ProviderCarousel({
 
   return (
     <div className="space-y-6">
-      {/* Provider Carousel */}
       <Card>
         <div className="flex items-center justify-between border-b border-border/50 px-4 py-3">
           <Button
@@ -818,7 +813,6 @@ export function ProviderCarousel({
         </CardContent>
       </Card>
 
-      {/* RAGFuzz Integration - Simple Status */}
       <Card>
         <CardContent className="py-4">
           <div className="flex flex-wrap items-center justify-between gap-3">

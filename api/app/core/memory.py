@@ -57,7 +57,6 @@ class ConversationMemory:
     - Entity extraction for context
     """
 
-    # Patterns indicating follow-up questions
     FOLLOW_UP_PATTERNS = [
         r"^(what|how|why|when|where|who) (about|else|more)\b",
         r"^(and|also|additionally)\b",
@@ -68,7 +67,6 @@ class ConversationMemory:
         r"\b(you (said|mentioned|told))\b",
     ]
 
-    # Words that suggest a new topic
     NEW_TOPIC_PATTERNS = [
         r"^(let's talk about|changing topic|new question)\b",
         r"^(forget|ignore) (that|previous)\b",
@@ -125,7 +123,6 @@ class ConversationMemory:
 
         self._conversations[conversation_id].append(turn)
 
-        # Trim if exceeds max
         if len(self._conversations[conversation_id]) > self._max_turns:
             self._conversations[conversation_id] = (
                 self._conversations[conversation_id][-self._max_turns:]
@@ -146,12 +143,10 @@ class ConversationMemory:
 
     def is_follow_up(self, query: str) -> bool:
         """Detect if a query is a follow-up to previous context."""
-        # Check for new topic indicators first
         for pattern in self._new_topic_re:
             if pattern.search(query):
                 return False
 
-        # Check for follow-up indicators
         for pattern in self._follow_up_re:
             if pattern.search(query):
                 return True
@@ -172,7 +167,6 @@ class ConversationMemory:
                 # Skip first word of sentence
                 if i == 0:
                     continue
-                # Check if capitalized (potential entity)
                 if word and word[0].isupper() and len(word) > 2:
                     clean = re.sub(r'[^\w]', '', word)
                     if clean:
@@ -198,16 +192,13 @@ class ConversationMemory:
 
         follow_up = self.is_follow_up(current_query)
 
-        # Extract entities from recent conversation
         all_text = " ".join(t.content for t in turns)
         entities = self._extract_entities(all_text)
 
-        # Build summary from last few turns
         recent = turns[-3:] if len(turns) >= 3 else turns
         summary_parts = []
         for turn in recent:
             role_label = "User" if turn.role == "user" else "Assistant"
-            # Truncate long content
             content = turn.content[:200] + "..." if len(turn.content) > 200 else turn.content
             summary_parts.append(f"{role_label}: {content}")
         summary = "\n".join(summary_parts)

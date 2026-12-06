@@ -141,11 +141,6 @@ async def ask(pipeline, **kwargs) -> dict:
     return await pipeline["orchestrator"].answer(QUESTION, conversation_id="conv-1", **kwargs)
 
 
-# ---------------------------------------------------------------------------
-# Policy resolution
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     ("required", "env", "active"),
     [
@@ -162,11 +157,6 @@ def test_policy_decides_and_env_can_only_add(monkeypatch, required, env, active)
     assert state.active is active
     assert state.required is required
     assert state.reason
-
-
-# ---------------------------------------------------------------------------
-# End to end through Orchestrator.answer
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -435,11 +425,6 @@ async def test_ids_scores_and_timings_survive_redaction(tmp_path, monkeypatch):
     assert all(isinstance(s["started_at"], str) for s in redacted["steps"])
 
 
-# ---------------------------------------------------------------------------
-# Detector precision and payload walking
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     ("text", "kept", "removed"),
     [
@@ -487,11 +472,6 @@ def test_redact_payload_keeps_identifiers_and_numbers():
     assert PHONE not in out["snippet"]
     assert EMAIL not in out["nested"][0]["text"]
     assert payload["snippet"] == f"call {PHONE}", "input must not be mutated"
-
-
-# ---------------------------------------------------------------------------
-# Reporting
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture()
@@ -783,11 +763,6 @@ async def test_default_retrieval_settings_leak_nothing(tmp_path, monkeypatch, pl
         assert_no_partial_email(text, where)
 
 
-# ---------------------------------------------------------------------------
-# Routes: stored traces, reporting after a failed update, artifacts
-# ---------------------------------------------------------------------------
-
-
 def test_stored_traces_are_redacted_when_returned(client):
     from app.services import get_container
 
@@ -1040,9 +1015,6 @@ async def test_graph_community_summary_never_cut_inside_a_value():
 
     summary = graph.communities[0].summary
     assert "dana" not in summary.lower(), summary[-40:]
-
-
-# Exceptions
 
 
 @pytest.mark.asyncio

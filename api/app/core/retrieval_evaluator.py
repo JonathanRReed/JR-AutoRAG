@@ -62,18 +62,15 @@ class RetrievalEvaluator:
     4. Trigger web fallback for incorrect retrievals
     """
 
-    # Thresholds for verdict classification
     CORRECT_THRESHOLD = 0.7
     AMBIGUOUS_THRESHOLD = 0.4
 
-    # Patterns indicating high relevance
     RELEVANCE_PATTERNS = [
         r'\b(definition|meaning|refers to|is defined as)\b',
         r'\b(according to|states that|explains)\b',
         r'\b(because|therefore|thus|hence)\b',
     ]
 
-    # Patterns indicating low relevance (noise)
     NOISE_PATTERNS = [
         r'\b(unrelated|off-topic|different topic)\b',
         r'\b(however|but|although|despite)\b.*\b(not|no|none)\b',
@@ -132,13 +129,10 @@ INCORRECT means the context is irrelevant to the query."""
         for chunk in chunks:
             text = chunk.snippet if hasattr(chunk, 'snippet') else str(chunk)
 
-            # Term overlap (40% weight)
             overlap = self._compute_term_overlap(query, text)
 
-            # Relevance signals (30% weight)
             relevance = min(1.0, self._count_relevance_signals(text) / 3)
 
-            # Noise penalty (30% weight)
             noise = min(1.0, self._count_noise_signals(text) / 2)
 
             # Query-local engine scores (BM25, RRF, logits) cannot determine
@@ -179,7 +173,6 @@ INCORRECT means the context is irrelevant to the query."""
         for chunk in chunks:
             text = chunk.snippet if hasattr(chunk, 'snippet') else str(chunk)
 
-            # Split into sentences
             sentences = re.split(r'[.!?]+', text)
 
             for sentence in sentences:
@@ -187,11 +180,9 @@ INCORRECT means the context is irrelevant to the query."""
                 if len(sentence) < 20:
                     continue
 
-                # Check term overlap
                 sent_terms = set(re.findall(r'\b[a-z]{3,}\b', sentence.lower()))
                 overlap = len(query_terms & sent_terms)
 
-                # Keep sentences with 2+ query term matches
                 if overlap >= 2:
                     strips.append(sentence)
 
@@ -206,7 +197,6 @@ INCORRECT means the context is irrelevant to the query."""
         if not chunks:
             return None
 
-        # Extract key terms from top chunks that aren't in query
         query_terms = set(re.findall(r'\b[a-z]{4,}\b', query.lower()))
         chunk_terms: dict[str, int] = {}
 
@@ -216,7 +206,6 @@ INCORRECT means the context is irrelevant to the query."""
                 if term not in query_terms:
                     chunk_terms[term] = chunk_terms.get(term, 0) + 1
 
-        # Get most frequent new terms
         new_terms = sorted(chunk_terms.items(), key=lambda x: x[1], reverse=True)[:2]
 
         if new_terms:
@@ -285,7 +274,6 @@ INCORRECT means the context is irrelevant to the query."""
             ])
             return self._parse_llm_response(response, query, chunks)
         except Exception:
-            # Fallback to heuristic
             return self.evaluate_heuristic(query, chunks)
 
     def _parse_llm_response(
@@ -295,32 +283,26 @@ INCORRECT means the context is irrelevant to the query."""
         chunks: list[EvidenceChunk],
     ) -> EvaluationResult:
         """Parse LLM evaluation response."""
-        # Extract verdict
         verdict_match = re.search(r'VERDICT:\s*(CORRECT|AMBIGUOUS|INCORRECT)', response, re.IGNORECASE)
         verdict_str = verdict_match.group(1).upper() if verdict_match else "AMBIGUOUS"
         verdict = RetrievalVerdict(verdict_str.lower())
 
-        # Extract confidence
         confidence_match = re.search(r'CONFIDENCE:\s*([\d.]+)', response)
         confidence = float(confidence_match.group(1)) if confidence_match else 0.5
         confidence = max(0.0, min(1.0, confidence))
 
-        # Extract reasoning
         reasoning_match = re.search(r'REASONING:\s*(.+?)(?=\n|$)', response)
         reasoning = reasoning_match.group(1).strip() if reasoning_match else "LLM evaluation"
 
-        # Extract relevant parts as knowledge strips
         strips_match = re.search(r'RELEVANT_PARTS:\s*(.+?)(?=SUGGESTED_QUERY|$)', response, re.DOTALL)
         strips_text = strips_match.group(1).strip() if strips_match else ""
         knowledge_strips = []
         if strips_text.lower() != "none":
-            # Split by common delimiters
             for strip in re.split(r'[\n•\-\d\.]+', strips_text):
                 strip = strip.strip()
                 if len(strip) > 20:
                     knowledge_strips.append(strip)
 
-        # Extract suggested query
         suggested_match = re.search(r'SUGGESTED_QUERY:\s*(.+?)(?=\n|$)', response)
         suggested_query = None
         if suggested_match:
@@ -365,7 +347,6 @@ INCORRECT means the context is irrelevant to the query."""
             chunk_id = getattr(chunk, 'id', str(id(chunk)))
             text = chunk.snippet if hasattr(chunk, 'snippet') else str(chunk)
 
-            # Split into sentences
             sentences = re.split(r'(?<=[.!?])\s+', text)
 
             for sentence in sentences:
@@ -373,7 +354,6 @@ INCORRECT means the context is irrelevant to the query."""
                 if len(sentence) < 30:
                     continue
 
-                # Score sentence
                 sent_terms = set(re.findall(r'\b[a-z]{3,}\b', sentence.lower()))
                 if not query_terms:
                     continue
@@ -389,13 +369,11 @@ INCORRECT means the context is irrelevant to the query."""
                         relevance_score=score,
                     ))
 
-        # Sort by relevance and deduplicate
         strips.sort(key=lambda s: s.relevance_score, reverse=True)
         seen_texts: set[str] = set()
         unique_strips: list[KnowledgeStrip] = []
 
         for strip in strips:
-            # Normalize for dedup
             normalized = strip.text.lower()[:50]
             if normalized not in seen_texts:
                 seen_texts.add(normalized)
@@ -406,7 +384,6 @@ INCORRECT means the context is irrelevant to the query."""
     def _extract_query_slots(self, query: str) -> list[str]:
         """Extract information slots/entities from query."""
         slots = []
-        # Extract quoted terms
         quoted = re.findall(r'"([^"]+)"', query)
         slots.extend(quoted)
 
@@ -418,19 +395,16 @@ INCORRECT means the context is irrelevant to the query."""
             "and", "or", "not", "it", "this", "that", "these", "those"
         }
 
-        # Extract capitalized terms (entities)
         entities = re.findall(r'\b[A-Z][a-zA-Z0-9]*(?:\s+[A-Z][a-zA-Z0-9]*)*\b', query)
         for entity in entities:
             if entity.lower() not in ignore_words:
                 slots.append(entity)
 
-        # Extract key question words and their objects
         wh_matches = re.findall(r'\b(what|who|when|where|which|how)\s+(?:is|are|was|were|does|did)?\s*(\w+)', query.lower())
         for _, obj in wh_matches:
             if len(obj) > 3 and obj.lower() not in ignore_words:
                 slots.append(obj)
 
-        # Deduplicate case-insensitively
         unique_slots = []
         seen = set()
         for slot in slots:
@@ -475,10 +449,8 @@ INCORRECT means the context is irrelevant to the query."""
 
         fill_queries = []
         for slot in missing[:3]:  # Limit to 3 slot-fill queries
-            # Generate targeted query for the missing slot
             fill_queries.append(f"{slot} {query}")
 
-        # If no explicit slots, try extracting key terms from query
         if not fill_queries:
             query_terms = [w for w in query.split() if len(w) > 5]
             chunk_text = " ".join(c.snippet.lower() for c in chunks if hasattr(c, 'snippet'))
@@ -517,7 +489,6 @@ INCORRECT means the context is irrelevant to the query."""
             key_terms = re.findall(r'"([^"]+)"', query)
             if len(key_terms) >= 2:
                 clarifications.append(f"Relationship between {key_terms[0]} and {key_terms[1]} in {query}")
-        # Fallback: use chunk headings to generate targeted clarifications
         if not clarifications and top_titles:
             for title in top_titles[:max_queries]:
                 clarifications.append(f"{query} focusing on {title}")
@@ -585,7 +556,6 @@ INCORRECT means the context is irrelevant to the query."""
         """
         slots = self._extract_query_slots(query)
         if not slots:
-            # Fall back to term-based coverage
             ignore_words = {
                 "what", "who", "when", "where", "why", "which", "how",
                 "is", "are", "was", "were", "do", "does", "did", "can",

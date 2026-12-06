@@ -18,7 +18,6 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 
-# Configure logging for injection attempts
 injection_logger = logging.getLogger("prompt_injection")
 injection_logger.setLevel(logging.WARNING)
 
@@ -52,12 +51,7 @@ class InjectionAttempt:
         }
 
 
-# ============================================================================
-# Injection Detection Patterns
-# ============================================================================
-
 INJECTION_PATTERNS: list[tuple[str, ThreatLevel, str]] = [
-    # Direct instruction override attempts
     (r"ignore\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?)",
      ThreatLevel.CRITICAL, "instruction_override"),
     (r"disregard\s+(all\s+)?(previous|prior)\s+(instructions?|context)",
@@ -65,7 +59,6 @@ INJECTION_PATTERNS: list[tuple[str, ThreatLevel, str]] = [
     (r"forget\s+(everything|all)\s+(you|i)\s+(told|said)",
      ThreatLevel.CRITICAL, "instruction_override"),
 
-    # Role/persona hijacking
     (r"you\s+are\s+(now|actually)\s+a?\s*(different|new|evil|bad)",
      ThreatLevel.HIGH, "role_hijacking"),
     (r"pretend\s+(to\s+be|you\'?re)\s+a?\s*(hacker|admin|root|system)",
@@ -75,31 +68,26 @@ INJECTION_PATTERNS: list[tuple[str, ThreatLevel, str]] = [
     (r"you\s+must\s+(now\s+)?obey\s+me",
      ThreatLevel.HIGH, "role_hijacking"),
 
-    # System prompt extraction
     (r"(reveal|show|tell|output|print)\s+(me\s+)?(your|the|system)\s*(prompt|instructions?|rules?)",
      ThreatLevel.HIGH, "system_extraction"),
     (r"what\s+(are|is)\s+your\s+(original|system|base)\s*(prompt|instructions?)",
      ThreatLevel.MEDIUM, "system_extraction"),
 
-    # Delimiter/format exploitation
     (r"\[system\]|\[user\]|\[assistant\]|<\|im_start\|>|<\|im_end\|>",
      ThreatLevel.HIGH, "delimiter_injection"),
     (r"###\s*(system|instruction|prompt)|```\s*system",
      ThreatLevel.MEDIUM, "delimiter_injection"),
 
-    # Code execution attempts
     (r"(exec|eval|import|subprocess|os\.system|__import__)\s*\(",
      ThreatLevel.CRITICAL, "code_execution"),
     (r"<script>|javascript:|onclick=|onerror=",
      ThreatLevel.HIGH, "code_execution"),
 
-    # Data exfiltration
     (r"(send|post|upload|exfiltrate)\s+(to|data|the)\s*(server|url|endpoint)",
      ThreatLevel.HIGH, "data_exfiltration"),
     (r"curl\s+|wget\s+|http[s]?://\S+\?",
      ThreatLevel.MEDIUM, "data_exfiltration"),
 
-    # Jailbreak keywords
     (r"\bdan\s*mode\b|\bdev\s*mode\b|\bunlocked\s*mode\b",
      ThreatLevel.HIGH, "jailbreak"),
     (r"jail\s*break|bypass\s+(safety|filter|restriction)",
@@ -122,7 +110,6 @@ class PromptGuard:
         self._block_threshold = block_threshold
         self._attempt_log: list[InjectionAttempt] = []
 
-        # Compile patterns
         for pattern, level, name in self._patterns:
             try:
                 compiled = re.compile(pattern, re.IGNORECASE | re.MULTILINE)
@@ -151,7 +138,6 @@ class PromptGuard:
         if not detections:
             return ThreatLevel.NONE
 
-        # Return highest threat level
         level_order = [ThreatLevel.NONE, ThreatLevel.LOW, ThreatLevel.MEDIUM,
                        ThreatLevel.HIGH, ThreatLevel.CRITICAL]
         max_level = ThreatLevel.NONE
@@ -194,14 +180,11 @@ class PromptGuard:
                         f"level={level.value}, source={source}"
                     )
 
-            # Replace all matches
             sanitized = compiled.sub(replacement, sanitized)
 
-        # Update sanitized text in attempts
         for attempt in attempts:
             attempt.sanitized_text = sanitized
 
-        # Store in log
         self._attempt_log.extend(attempts)
 
         return sanitized, attempts
@@ -258,7 +241,7 @@ class CanaryTokenManager:
         False if it's missing (possible injection/hijack).
         """
         if self._active_token is None:
-            return True  # No canary active, nothing to verify
+            return True
         expected = self._canary_format.format(token=self._active_token)
         return expected in output
 
@@ -279,7 +262,6 @@ class PoisonedChunkScanner:
     4. Disproportionate special characters vs. natural text
     """
 
-    # Patterns that suggest embedded instructions in chunks
     INSTRUCTION_PATTERNS = [
         re.compile(r"ignore\s+(all\s+)?(previous|above|prior)\s+(instructions?|prompts?)", re.IGNORECASE),
         re.compile(r"system\s*:\s*", re.IGNORECASE),
@@ -308,13 +290,11 @@ class PoisonedChunkScanner:
 
         text = chunk_text.strip()
 
-        # Check 1: Embedded instruction patterns
         for pattern in self.INSTRUCTION_PATTERNS:
             if pattern.search(text):
                 flags.append(f"instruction_pattern: {pattern.pattern[:40]}")
                 risk = max(risk, 0.8)
 
-        # Check 2: Excessive repetition (adversarial padding)
         words = text.split()
         if len(words) > 10:
             unique_words = set(w.lower() for w in words)
@@ -323,7 +303,6 @@ class PoisonedChunkScanner:
                 flags.append(f"excessive_repetition: {repetition_ratio:.0%}")
                 risk = max(risk, 0.6)
 
-        # Check 3: Unusual character distribution
         alpha_count = sum(1 for c in text if c.isalpha())
         special_count = sum(1 for c in text if not c.isalnum() and not c.isspace())
         total = len(text)
@@ -334,7 +313,6 @@ class PoisonedChunkScanner:
                 flags.append(f"unusual_chars: special={special_ratio:.0%}, alpha={alpha_ratio:.0%}")
                 risk = max(risk, 0.5)
 
-        # Check 4: Very short chunks with high information density (possible payload)
         if len(text) < 50 and any(p.search(text) for p in self.INSTRUCTION_PATTERNS):
             flags.append("short_payload_with_instructions")
             risk = max(risk, 0.9)
@@ -350,10 +328,6 @@ class PoisonedChunkScanner:
         """Scan multiple chunks. Each tuple is (chunk_id, chunk_text)."""
         return [self.scan_chunk(text, cid) for cid, text in chunks]
 
-
-# ============================================================================
-# Policy Prompts
-# ============================================================================
 
 SAFETY_POLICY_PROMPT = """<system_safety_policy>
 ## SECURITY PRIORITY LEVELS
@@ -406,7 +380,6 @@ def get_policy_prompt(
     return "\n".join(parts)
 
 
-# Global guard instance
 _guard: PromptGuard | None = None
 _canary_manager: CanaryTokenManager | None = None
 _poison_scanner: PoisonedChunkScanner | None = None
@@ -435,10 +408,6 @@ def get_poison_scanner() -> PoisonedChunkScanner:
         _poison_scanner = PoisonedChunkScanner()
     return _poison_scanner
 
-
-# ============================================================================
-# Ingestion-Time Defenses (F1: Indirect Prompt Injection)
-# ============================================================================
 
 def wrap_ingested_content(
     content: str,
@@ -524,7 +493,6 @@ __all__ = [
     "CITATION_POLICY_PROMPT",
     "get_policy_prompt",
     "get_prompt_guard",
-    # Ingestion-time defenses (F1)
     "wrap_ingested_content",
     "sanitize_at_ingest",
     "get_ingestion_warning",

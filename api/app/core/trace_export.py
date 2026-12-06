@@ -25,26 +25,20 @@ class TraceBundle(ToDictMixin):
     Contains all information needed to understand and reproduce
     a query's execution through the RAG pipeline.
     """
-    # Query and response
     query: str
     answer: str
 
-    # Version and configuration tracking
     corpus_version: str
     config_hash: str
     retrieval_mode_flags: int
 
-    # Pipeline execution details
     steps: list[dict[str, Any]] = field(default_factory=list)
 
-    # Evaluation and verification
     evaluator_verdicts: dict[str, str] = field(default_factory=dict)
     citation_check: dict[str, Any] = field(default_factory=dict)
 
-    # Performance metrics
     total_duration_ms: float = 0.0
 
-    # Metadata
     created_at: str = ""
     bundle_version: str = "1.0"
 

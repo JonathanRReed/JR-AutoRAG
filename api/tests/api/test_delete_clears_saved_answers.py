@@ -173,9 +173,6 @@ def _entries(tmp_path: Path, action: AuditAction) -> list[dict[str, Any]]:
     return [entry for entry in lines if entry["action"] == action.value]
 
 
-# --- every delete route clears the saved answers -------------------------------------
-
-
 @pytest.mark.parametrize("route", ROUTES)
 def test_a_delete_clears_every_trace_the_bundle_and_the_training_logs(env, route) -> None:
     client, container = env
@@ -271,9 +268,6 @@ def test_a_file_in_the_log_directory_that_is_not_the_loggers_is_left_alone(env) 
 
     assert _own_log_files() == []
     assert all(path.exists() for path in others)
-
-
-# --- a query that finishes after a delete ----------------------------------------------
 
 
 class PausingProvider:
@@ -378,9 +372,6 @@ def test_a_query_with_no_delete_keeps_its_answer(env) -> None:
     trace = container.telemetry.list()[0]
     assert trace.answer == result["answer"]
     assert container.orchestrator.get_trace_bundle() is not None
-
-
-# --- evaluation runs ---------------------------------------------------------------------
 
 
 def _save_run(run_id: str) -> EvalRunResult:

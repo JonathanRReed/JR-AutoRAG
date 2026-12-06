@@ -9,21 +9,18 @@ class TestAutoHybridWeights:
 
     def test_short_keyword_query_gets_more_sparse(self):
         dense, sparse = AutoHybridWeights.compute_weights("python asyncio", 0.6, 0.4)
-        # Short query with 2 tokens -> sparse boost
         assert sparse > 0.4, f"Expected sparse > 0.4, got {sparse}"
 
     def test_question_query_gets_more_dense(self):
         dense, sparse = AutoHybridWeights.compute_weights(
             "What is the difference between async and sync programming?", 0.6, 0.4
         )
-        # Has question word "what" and "difference" -> dense boost
         assert dense > 0.6, f"Expected dense > 0.6, got {dense}"
 
     def test_quoted_query_gets_more_sparse(self):
         dense, sparse = AutoHybridWeights.compute_weights(
             'find documents mentioning "exact phrase match"', 0.6, 0.4
         )
-        # Has quotes -> sparse boost
         assert sparse > 0.4, f"Expected sparse > 0.4, got {sparse}"
 
     def test_weights_sum_to_one(self):
@@ -38,7 +35,6 @@ class TestAutoHybridWeights:
 
     def test_numbers_boost_sparse(self):
         dense, sparse = AutoHybridWeights.compute_weights("error code 500", 0.6, 0.4)
-        # Has number -> sparse boost
         assert sparse > 0.4, f"Expected sparse > 0.4 for numeric query, got {sparse}"
 
 
@@ -66,9 +62,7 @@ class TestLateChunker:
         chunker = LateChunker(target_size=50)
         text = "Word " * 100
         chunks = chunker.chunk(text)
-        # Late chunking should not have overlapping content
         for i in range(1, len(chunks)):
-            # End of previous should be <= start of current (no overlap)
             assert chunks[i - 1].end_char <= chunks[i].start_char + 2  # small tolerance for stripping
 
     def test_get_chunker_returns_late_chunker(self):

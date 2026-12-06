@@ -341,7 +341,6 @@ def test_a_config_rollback_does_not_put_back_what_a_delete_forgot(tmp_path, monk
 
     assert orchestrator._graph_rag is None and orchestrator._graph_ready is False
     assert orchestrator._chunk_records == [] and orchestrator._document_trees == {}
-    # The config itself is put back.
     assert orchestrator._config is config
 
     # With no delete in between, a rollback restores everything.

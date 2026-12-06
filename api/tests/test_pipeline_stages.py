@@ -35,10 +35,6 @@ from app.core.retrieval import RetrievalResult
 from app.core.smart_planner import PlanStep, QueryType, RetrievalPlan, SmartPlanner
 from app.schemas.config import AppConfig, RetrievalDefaults
 
-# ============================================================================
-# Test Fixtures
-# ============================================================================
-
 @pytest.fixture
 def app_config():
     """Create a test AppConfig."""
@@ -105,10 +101,6 @@ def sample_chunks():
     ]
 
 
-# ============================================================================
-# 1. CACHE STAGE TESTS
-# ============================================================================
-
 class TestCacheStage:
     """Tests for the caching layer."""
 
@@ -116,14 +108,11 @@ class TestCacheStage:
         """Test basic LRU cache get/set operations."""
         cache: LRUCache[str] = LRUCache(max_size=3, default_ttl=3600)
 
-        # Set and get
         cache.set("key1", "value1")
         assert cache.get("key1") == "value1"
 
-        # Miss
         assert cache.get("nonexistent") is None
 
-        # Stats
         stats = cache.stats()
         assert stats["hits"] == 1
         assert stats["misses"] == 1
@@ -135,9 +124,9 @@ class TestCacheStage:
 
         cache.set("key1", "value1")
         cache.set("key2", "value2")
-        cache.set("key3", "value3")  # Should evict key1
+        cache.set("key3", "value3")
 
-        assert cache.get("key1") is None  # Evicted
+        assert cache.get("key1") is None
         assert cache.get("key2") == "value2"
         assert cache.get("key3") == "value3"
         assert cache.size == 2
@@ -150,7 +139,7 @@ class TestCacheStage:
         assert cache.get("key1") == "value1"
 
         time.sleep(0.15)  # Wait for expiration
-        assert cache.get("key1") is None  # Expired
+        assert cache.get("key1") is None
 
     def test_embedding_cache(self):
         """Test embedding cache operations."""
@@ -162,7 +151,6 @@ class TestCacheStage:
         result = cache.get("test query")
         assert result == embedding
 
-        # Different text should miss
         assert cache.get("different query") is None
 
     def test_embedding_cache_batch_operations(self):
@@ -184,11 +172,9 @@ class TestCacheStage:
         result = {"answer": "Test answer", "chunks": [], "score": 0.9}
         cache.set("test query", result, config_hash="abc123")
 
-        # Same query and config should hit
         cached = cache.get("test query", config_hash="abc123")
         assert cached == result
 
-        # Different config should miss
         assert cache.get("test query", config_hash="xyz789") is None
 
     def test_cache_manager_integration(self):
@@ -198,20 +184,16 @@ class TestCacheStage:
             query_cache_size=50,
         )
 
-        # Test embedding cache
         manager.embeddings.set("text", [0.1, 0.2, 0.3])
         assert manager.embeddings.get("text") == [0.1, 0.2, 0.3]
 
-        # Test query cache
         manager.queries.set("query", {"answer": "test"})
         assert manager.queries.get("query") == {"answer": "test"}
 
-        # Test stats
         stats = manager.stats()
         assert "embeddings" in stats
         assert "queries" in stats
 
-        # Test clear
         manager.embeddings.clear()
         manager.queries.invalidate_all()
         assert manager.embeddings.get("text") is None
@@ -223,10 +205,6 @@ class TestCacheStage:
         manager2 = get_cache_manager()
         assert manager1 is manager2
 
-
-# ============================================================================
-# 2. PLANNING STAGE TESTS
-# ============================================================================
 
 class TestPlanningStage:
     """Tests for the planning/query analysis stage."""
@@ -249,19 +227,15 @@ class TestPlanningStage:
         analysis = planner.analyze_query("Define Python programming language")
         assert analysis.query_type == QueryType.FACTUAL
 
-        # Comparative
         analysis = planner.analyze_query("Python vs JavaScript")
         assert analysis.query_type == QueryType.COMPARATIVE
 
-        # Procedural
         analysis = planner.analyze_query("How to install Python?")
         assert analysis.query_type == QueryType.PROCEDURAL
 
-        # Analytical
         analysis = planner.analyze_query("Why is Python popular?")
         assert analysis.query_type == QueryType.ANALYTICAL
 
-        # Summary
         analysis = planner.analyze_query("Explain machine learning")
         assert analysis.query_type == QueryType.SUMMARY
 
@@ -269,11 +243,9 @@ class TestPlanningStage:
         """Test query decomposition for complex queries."""
         planner = SmartPlanner(app_config)
 
-        # Comparative should decompose
         analysis = planner.analyze_query("Python vs JavaScript programming")
         assert len(analysis.sub_queries) >= 1
 
-        # Simple factual should not decompose much
         analysis = planner.analyze_query("What is Python?")
         assert len(analysis.sub_queries) <= 2
 
@@ -281,10 +253,8 @@ class TestPlanningStage:
         """Test complexity scoring."""
         planner = SmartPlanner(app_config)
 
-        # Simple query
         simple = planner.analyze_query("What is Python?")
 
-        # Complex query
         complex_q = planner.analyze_query(
             "Compare Python and JavaScript for web development, "
             "considering performance, ecosystem, and learning curve. "
@@ -316,10 +286,6 @@ class TestPlanningStage:
         # Should use new config's dense_k (adjusted for factual)
         assert plan.steps[0].dense_k <= 10
 
-
-# ============================================================================
-# 3. GATHERER STAGE TESTS
-# ============================================================================
 
 class TestGathererStage:
     """Tests for the evidence gathering stage."""
@@ -386,7 +352,6 @@ class TestGathererStage:
             document_ids=["doc1"]
         )
 
-        # Should only return chunks from doc1
         for chunk in evidence.chunks:
             assert "doc1" in chunk.id
 
@@ -407,10 +372,6 @@ class TestGathererStage:
 
         assert isinstance(evidence.cache_info, dict)
 
-
-# ============================================================================
-# 4. RETRIEVAL STAGE TESTS
-# ============================================================================
 
 class TestRetrievalStage:
     """Tests for the hybrid retrieval stage."""
@@ -522,10 +483,6 @@ class TestRetrievalStage:
         assert results == []
 
 
-# ============================================================================
-# 5. COMPRESSION STAGE TESTS
-# ============================================================================
-
 class TestCompressionStage:
     """Tests for the context compression stage."""
 
@@ -590,13 +547,8 @@ class TestCompressionStage:
 
         result = compressor.compress(sample_chunks, max_tokens=50)
 
-        # Should not exceed limit by much
         assert result.estimated_tokens <= 75  # Allow margin
 
-
-# ============================================================================
-# 6. GENERATION STAGE TESTS (Mocked)
-# ============================================================================
 
 class TestGenerationStage:
     """Tests for the generation stage (with mocked providers)."""
@@ -606,7 +558,6 @@ class TestGenerationStage:
         """Test LLM provider chat method."""
         from app.core.providers import LLMProvider
 
-        # Create mock provider
         mock_provider = MagicMock(spec=LLMProvider)
         mock_provider.chat = AsyncMock(return_value="Test response from LLM")
 
@@ -702,10 +653,6 @@ class TestGenerationStage:
         assert provider.base_url == "http://10.0.0.6:11434"
 
 
-# ============================================================================
-# 7. REFLECTION STAGE TESTS
-# ============================================================================
-
 class TestReflectionStage:
     """Tests for the self-reflection stage."""
 
@@ -788,16 +735,14 @@ class TestReflectionStage:
         """Test reflection correctly decides when to retry."""
         reflector = SelfReflector(min_confidence_threshold=0.5)
 
-        # Low quality should trigger retry
         bad_answer = "I don't know. Maybe?"
 
         result = reflector.reflect(
             answer=bad_answer,
             query="What is machine learning?",
-            chunks=[],  # No evidence
+            chunks=[],
         )
 
-        # Should recommend retry for low confidence + low quality
         if result.confidence < 0.5 and result.quality in [AnswerQuality.LOW, AnswerQuality.INSUFFICIENT]:
             assert result.should_retry
 
@@ -805,7 +750,6 @@ class TestReflectionStage:
         """Test reflection checks for citations."""
         reflector = SelfReflector()
 
-        # Answer without citations despite having evidence
         no_citations = (
             "Python is a programming language used for many purposes. "
             "It has libraries for data science and web development. "
@@ -822,16 +766,11 @@ class TestReflectionStage:
 
     def test_reflector_quality_levels(self, sample_chunks):
         """Test all quality levels are accessible."""
-        # Verify enum values
         assert AnswerQuality.HIGH.value == "high"
         assert AnswerQuality.MEDIUM.value == "medium"
         assert AnswerQuality.LOW.value == "low"
         assert AnswerQuality.INSUFFICIENT.value == "insufficient"
 
-
-# ============================================================================
-# INTEGRATION TEST
-# ============================================================================
 
 class TestPipelineIntegration:
     """Integration tests for the full pipeline."""
@@ -839,29 +778,24 @@ class TestPipelineIntegration:
 
     async def test_full_pipeline_flow(self, app_config, sample_documents, tmp_path):
         """Test complete pipeline flow from query to reflection."""
-        # 1. Setup
         doc_store = DocumentStore(path=tmp_path / "documents.db")
         for doc in sample_documents:
             doc_store.upsert(doc)
 
-        # 2. Planning
         planner = SmartPlanner(app_config)
         plan = planner.plan("What is Python programming?")
         assert len(plan.steps) >= 1
 
-        # 3. Retrieval setup
         retrieval = HybridRetrievalEngine(
             doc_store,
             HybridConfig(use_reranking=False)
         )
         retrieval.build()
 
-        # 4. Gathering
         gatherer = Gatherer(retrieval)
         evidence = await gatherer.gather(plan.steps[0].query, top_k=5)
         assert len(evidence.chunks) >= 0
 
-        # 5. Compression
         compressor = ContextCompressor(max_tokens=1000)
         compressed = compressor.compress(
             evidence.chunks,
@@ -869,7 +803,6 @@ class TestPipelineIntegration:
         )
         assert compressed.text is not None
 
-        # 6. Reflection (simulate generation)
         simulated_answer = (
             "Based on the context [1], Python is a programming language. "
             "It is known for simplicity [2]."

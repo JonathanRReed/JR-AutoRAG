@@ -63,7 +63,6 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager for startup and shutdown."""
-    # Initialize services on startup
     logger.info("=" * 60)
     logger.info("JR AutoRAG API - Starting...")
     logger.info("=" * 60)
@@ -74,7 +73,6 @@ async def lifespan(app: FastAPI):
     container = get_container()
     logger.info("Application Services Initialized.")
 
-    # Log startup in audit log
     get_audit_log().log(AuditEntry(
         timestamp=datetime.now(UTC),
         action=AuditAction.SYSTEM,
@@ -89,7 +87,6 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.warning("Could not list documents stored by 0.1.0", exc_info=True)
 
-    # Log security configuration
     logger.info("Security Configuration:")
     logger.info(f"  Allowed Origins: {get_allowed_origins()}")
     logger.info(f"  Exposed Mode: {is_exposed_mode()}")
@@ -111,16 +108,13 @@ async def lifespan(app: FastAPI):
     # stores it writes to are closed.
     await asyncio.to_thread(retention.stop_and_wait)
 
-    # Cleanup on shutdown
     logger.info("Shutting down Orchestrator...")
     if container.orchestrator:
         await container.orchestrator.stop()
 
-    # Close shared HTTP client
     logger.info("Closing HTTP connection pool...")
     await close_shared_client()
 
-    # Log shutdown in audit log
     get_audit_log().log(AuditEntry(
         timestamp=datetime.now(UTC),
         action=AuditAction.SYSTEM,
@@ -130,17 +124,12 @@ async def lifespan(app: FastAPI):
     logger.info("JR AutoRAG API - Shutdown complete.")
 
 
-# Create FastAPI app
 app = FastAPI(
     title="JR AutoRAG API",
     version=__version__,
     description="Production-ready RAG workbench with security, evaluation gates, and reproducibility",
     lifespan=lifespan,
 )
-
-# =============================================================================
-# CORS Configuration - Safe Defaults
-# =============================================================================
 
 # Use safe defaults instead of wildcard origins
 allowed_origins = get_allowed_origins()
@@ -154,16 +143,8 @@ app.add_middleware(
     expose_headers=["X-RateLimit-Remaining", "X-RateLimit-Limit", "X-Response-Time"],
 )
 
-# =============================================================================
-# Security Middleware
-# =============================================================================
-
 # Configure security middleware (rate limiting, request guards, security headers)
 configure_security(app)
-
-# =============================================================================
-# Routers
-# =============================================================================
 
 # Health endpoints (public, no auth required)
 app.include_router(health.router)
@@ -238,10 +219,6 @@ app.include_router(
     dependencies=[Depends(verify_api_key)],
 )
 
-
-# =============================================================================
-# Root Endpoint
-# =============================================================================
 
 @app.get("/")
 def root():

@@ -115,7 +115,6 @@ class RetrievalQualityGates:
                 message="No chunks to evaluate",
             )
 
-        # Get scores
         scores = []
         for c in chunks:
             score = getattr(c, key, None) or (c.get(key) if isinstance(c, dict) else 0)
@@ -134,7 +133,6 @@ class RetrievalQualityGates:
         avg_score = sum(scores) / len(scores)
         max_score = max(scores)
 
-        # Pass if best chunk exceeds threshold
         passed = max_score >= self.min_similarity
 
         return QualityGateResult(
@@ -187,7 +185,6 @@ class RetrievalQualityGates:
         elif avg_similarity < self.min_similarity:
             factors.append(f"Below-threshold similarity ({avg_similarity:.2f})")
 
-        # Determine risk level
         if len(factors) >= 2 or "No supporting evidence" in factors:
             risk = HallucinationRisk.CRITICAL
         elif "Very low similarity" in factors or len(chunks) == 0:
@@ -209,7 +206,6 @@ class RetrievalQualityGates:
         failed = []
         warnings = []
 
-        # Gate 1: Similarity
         sim_gate = self.check_similarity_gate(chunks, score_key)
         if sim_gate.passed:
             passed.append(sim_gate)
@@ -217,7 +213,6 @@ class RetrievalQualityGates:
             failed.append(sim_gate)
             warnings.append(f"Similarity below threshold: {sim_gate.message}")
 
-        # Gate 2: Evidence count
         count_gate = self.check_evidence_count_gate(chunks)
         if count_gate.passed:
             passed.append(count_gate)
@@ -225,7 +220,6 @@ class RetrievalQualityGates:
             failed.append(count_gate)
             warnings.append(f"Insufficient evidence: {count_gate.message}")
 
-        # Compute average similarity for risk assessment
         scores = []
         for c in chunks:
             score = getattr(c, score_key, None) or (c.get(score_key) if isinstance(c, dict) else None)
@@ -233,13 +227,11 @@ class RetrievalQualityGates:
                 scores.append(float(score))
         avg_sim = sum(scores) / len(scores) if scores else 0.0
 
-        # Hallucination risk
         risk, risk_factors = self.assess_hallucination_risk(chunks, avg_sim)
 
         if risk in (HallucinationRisk.HIGH, HallucinationRisk.CRITICAL):
             warnings.append(f"{risk.value.upper()} hallucination risk")
 
-        # Decision to proceed
         proceed = len(failed) == 0 or risk == HallucinationRisk.LOW
 
         return RetrievalQualityReport(
@@ -252,7 +244,6 @@ class RetrievalQualityGates:
         )
 
 
-# Global instance with defaults
 _quality_gates: RetrievalQualityGates | None = None
 
 

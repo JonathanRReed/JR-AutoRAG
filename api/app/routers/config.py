@@ -309,13 +309,11 @@ def get_active_preset(container: ServiceContainer = Depends(get_container)):
     cfg = container.config_store.read()
     current = cfg.retrieval
 
-    # Find best matching preset by comparing key parameters
     best_match = "balanced"
     best_score = 0
 
     for name, preset in RETRIEVAL_PRESETS.items():
         score = 0
-        # Compare key parameters
         if current.dense_k == preset.dense_k:
             score += 2
         elif abs(current.dense_k - preset.dense_k) <= 2:

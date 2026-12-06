@@ -32,7 +32,6 @@ class BQConfig:
     # Whether to L2-normalize vectors before thresholding
     normalize: bool = False
 
-    # Version identifier for reproducibility
     version: str = BQ_VERSION
 
     def to_dict(self) -> dict[str, str | bool]:
@@ -83,7 +82,6 @@ def float32_to_binary(
     """
     config = config or BQConfig()
 
-    # Convert to numpy if needed
     arr = np.array(vector, dtype=np.float32) if isinstance(vector, list) else vector.astype(np.float32)
 
     dim = len(arr)
@@ -93,20 +91,16 @@ def float32_to_binary(
             f"Consider padding or using a different embedding model."
         )
 
-    # Optional L2 normalization before thresholding
     if config.normalize:
         norm = np.linalg.norm(arr)
         if norm > 0:
             arr = arr / norm
 
-    # Apply quantization rule
     if config.rule == "sign_threshold_0":
-        # Baseline: bit = 1 if value >= 0 else 0
         bits = (arr >= 0).astype(np.uint8)
     else:
         raise ValueError(f"Unknown quantization rule: {config.rule}")
 
-    # Pack bits into bytes (8 bits per byte)
     return _pack_bits(bits)
 
 
@@ -132,7 +126,6 @@ def _pack_bits(bits: np.ndarray) -> bytes:
     Returns:
         Packed bytes
     """
-    # Reshape to groups of 8 bits
     bits_reshaped = bits.reshape(-1, 8)
 
     # Pack each group of 8 bits into a byte (MSB first)
@@ -177,7 +170,6 @@ def hamming_distance(a: bytes, b: bytes) -> int:
     arr_a = np.frombuffer(a, dtype=np.uint8)
     arr_b = np.frombuffer(b, dtype=np.uint8)
 
-    # XOR and count set bits
     xor = np.bitwise_xor(arr_a, arr_b)
     return int(np.unpackbits(xor).sum())
 
@@ -208,19 +200,16 @@ def batch_float32_to_binary(
             f"Embedding dimension {dim} must be divisible by 8 for binary quantization."
         )
 
-    # Optional L2 normalization
     if config.normalize:
         norms = np.linalg.norm(arr, axis=1, keepdims=True)
         norms = np.where(norms > 0, norms, 1.0)
         arr = arr / norms
 
-    # Apply quantization rule
     if config.rule == "sign_threshold_0":
         bits = (arr >= 0).astype(np.uint8)
     else:
         raise ValueError(f"Unknown quantization rule: {config.rule}")
 
-    # Pack each row
     return [_pack_bits(row) for row in bits]
 
 

@@ -12,7 +12,6 @@ from pathlib import Path
 from .core import (
     BQConfig,
     BQHybridRetrievalEngine,
-    # v2 Binary Quantization
     BQRetrievalConfig,
     ChunkingStrategy,
     ConfigStore,
@@ -89,7 +88,6 @@ class ServiceContainer:
         )
         self.telemetry = TelemetryStore(data_dir / "traces.json")
 
-        # Load config for retrieval settings
         cfg = self.config_store.read()
         sanitized = self._sanitize_config(cfg)
         if sanitized.model_dump() != cfg.model_dump():
@@ -105,7 +103,6 @@ class ServiceContainer:
         default_public, _ = resolve_acl_defaults(auth_enabled)
         get_acl_enforcer(default_public=default_public)
 
-        # Configure hybrid retrieval from app config
         retrieval_config = _build_retrieval_config(cfg)
 
         bq_config, bq_enabled = self._build_bq_config(cfg)
@@ -117,7 +114,6 @@ class ServiceContainer:
             persist_path=data_dir / "indexes",
         )
 
-        # Try loading cached index first - only rebuild if invalid/stale
         if not self.retrieval_engine.load_index():
             print("HybridRetrievalEngine: No valid cached index, building fresh...")
             self.retrieval_engine.build()
@@ -222,7 +218,6 @@ class ServiceContainer:
 
     def _build_bq_config(self, cfg: AppConfig) -> tuple[BQRetrievalConfig, bool]:
         """Build BQ retrieval configuration from app config."""
-        # Get embedding dimension from model info
         from .core.hybrid_retrieval import EmbeddingModelPreset
         model_info = EmbeddingModelPreset.get_info(cfg.retrieval.embedding_model)
         embedding_dim = model_info.get("dimensions", 768)
