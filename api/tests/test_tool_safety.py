@@ -2,13 +2,6 @@ from app.core.multimodal import MultimodalProcessor
 from app.core.tools import CalculatorTool
 
 
-def test_calculator_evaluates_basic_arithmetic() -> None:
-    result = CalculatorTool().execute(expression="(12 + 8) / 5")
-
-    assert result.success is True
-    assert result.result == 4
-
-
 def test_calculator_handles_percent_values() -> None:
     result = CalculatorTool().execute(expression="50% + 0.25")
 

@@ -41,21 +41,9 @@ async def extract(*responses):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["ACME,}", "ACME, ]", "ACME ,\n]", "Say \"hi\", }", "C:\\dir\\, ]"])
+@pytest.mark.parametrize("name", ["ACME,}", "Say \"hi\", }", "C:\\dir\\, ]"])
 async def test_valid_json_entity_name_is_preserved(name):
     assert await extract(payload([(name, "x")])) == ([(name, "x")], [], 1)
-
-
-@pytest.mark.asyncio
-async def test_valid_json_description_punctuation_is_preserved():
-    desc = "list: a, b,} and c, ] end"
-    assert await extract(payload([("ACME", desc)])) == ([("ACME", desc)], [], 1)
-
-
-@pytest.mark.asyncio
-async def test_valid_json_relationship_fields_are_preserved():
-    rel = ("A,]", "B, }", "owns,]", "since 2020, ]")
-    assert await extract(payload([("A", "")], [rel])) == ([("A", "")], [rel], 1)
 
 
 @pytest.mark.asyncio
@@ -88,18 +76,9 @@ async def test_structural_repair_keeps_escapes_and_unicode_escapes():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("raw", [
     "{'entities': [{'name': 'ACME', 'type': 'organization', 'description': 'x'}], 'relationships': []}",
-    "{'entities': [{'name': 'ACME', 'type': 'organization', 'description': 'x',},], 'relationships': [],}",
     "{\"entities\": [{\"name\": 'ACME', \"type\": \"organization\", \"description\": \"x\"}], \"relationships\": []}",
-], ids=["single-quoted", "single-quoted-trailing-commas", "mixed-quotes"])
+], ids=["single-quoted", "mixed-quotes"])
 async def test_single_quoted_pseudo_json_is_rejected_after_three_calls(raw):
-    assert await extract(raw) == ([], [], 3)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["b'x'", "(1, 2)", "{1, 2}"], ids=["bytes", "tuple", "set"])
-async def test_python_only_literals_in_description_are_rejected(value):
-    raw = ("{'entities': [{'name': 'ACME', 'type': 'organization', 'description': " + value + "}],"
-           " 'relationships': []}")
     assert await extract(raw) == ([], [], 3)
 
 

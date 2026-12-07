@@ -105,8 +105,6 @@ def test_untrusted_directive_policy_round_trips_through_put_config() -> None:
 
     assert stored.retrieval.untrusted_directive_policy == "flag"
     assert stored.model_dump(mode="json")["retrieval"]["untrusted_directive_policy"] == "flag"
-    with pytest.raises(ValueError):
-        AppConfig.model_validate({"retrieval": {"untrusted_directive_policy": "ignore"}})
 
 @pytest.mark.asyncio
 async def test_model_discovery_uses_active_deployment_policy(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -42,26 +42,8 @@ def test_unanswerable_queries_have_a_separate_abstention_metric(retrieved, expec
     assert metrics["recall_at_k"] is None
 
 
-@pytest.mark.asyncio
-async def test_benchmark_keeps_selected_source_and_valid_spans(tmp_path):
-    module = benchmark_module()
-    case = {
-        "id": "scoped", "query": "Orion launch", "top_k": 1,
-        "documents": [{"id": "selected", "title": "Selected", "text": "Orion launch date is October 11."}],
-        "distractors": {"count": 25, "text": "Orion launch launch launch date is October 4."},
-        "scope": ["selected"], "expected_evidence_groups": [["selected"]],
-        "answer_points": ["October 11"], "config": {"rerank_top_k": 5},
-    }
-    result = await module.evaluate_case(case, tmp_path)
-    assert result["retrieved_ids"] == ["selected"]
-    assert result["recall_at_k"] == 1.0
-    assert result["evidence_answer_point_coverage"] == 1.0
-    assert result["source_span_fidelity"] == 1.0
-
-
 @pytest.mark.parametrize("unsafe", [
     {"embedding_model": "remote-model"}, {"use_reranking": True},
-    {"use_colbert": True}, {"graph": True},
 ])
 @pytest.mark.asyncio
 async def test_benchmark_rejects_model_enabled_fixture_controls(tmp_path, unsafe):

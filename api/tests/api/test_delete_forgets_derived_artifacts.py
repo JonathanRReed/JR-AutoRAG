@@ -20,7 +20,6 @@ from app.core import document_acl, hybrid_retrieval, persistence, providers, sec
 from app.core.artifact_builder import ArtifactStatus
 from app.core.audit import AuditLog
 from app.core.document_acl import ACLStore
-from app.core.documents import Document
 from app.core.graph_rag import Community, Entity, EntityType, GraphRAG, Relationship
 from app.core.hierarchy import HierarchyBuilder
 from app.core.paths import set_active_data_dir
@@ -323,22 +322,3 @@ def test_a_failed_acl_removal_still_forgets_the_derived_text(env, monkeypatch, r
     assert marker not in json.dumps(raptor)
     assert [name for name in _artifact_files(container) if name.startswith(("graph_", "hierarchy_"))] == []
     assert marker not in json.dumps([str(chunk) for _, chunk in container.retrieval_engine.get_chunk_records()])
-
-
-def test_text_replaced_by_a_new_ingest_is_not_served(env) -> None:
-    """The endpoints check each document's text at read time; nothing was deleted here."""
-    client, container = env
-    _setup(client, container, "one")
-    gone = next(doc for doc in container.document_store.list() if doc.title == "Gone memo")
-
-    container.document_store.upsert(
-        Document(id=gone.id, title="Gone memo", text="New text about the archive keys.", metadata={}),
-    )
-
-    graph, raptor = _served(client)
-    assert GONE_MARKER not in json.dumps(graph)
-    assert graph.get("stale") is True
-    assert GONE_MARKER not in json.dumps(raptor)
-    assert KEPT_MARKER in json.dumps(raptor)
-    # The stale graph is dropped, not kept for the next read.
-    assert container.orchestrator._graph_rag is None

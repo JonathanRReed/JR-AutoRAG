@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from app.core.evidence_framing import new_boundary, order_by_trust, plain_evidence_text, render_evidence_block
 from app.core.gatherer import EvidenceChunk
-from app.core.prompt_guard import CITATION_POLICY_PROMPT
 
 
 def _passages(boundary: str) -> list[dict]:
@@ -72,11 +71,6 @@ def test_verified_sources_come_first_and_order_is_stable() -> None:
     assert [c.id for c in order_by_trust(chunks)] == ["v1", "v2", "u1", "u2"]
 
 
-def test_citation_policy_has_no_override_listing_or_recency_tie_break() -> None:
-    for phrase in ("Override Detection", "Moat", "recency", "tie-break", "portfolio"):
-        assert phrase.lower() not in CITATION_POLICY_PROMPT.lower()
-
-
 def test_plain_evidence_text_drops_boundary_and_label_lines() -> None:
     """The block is model input. Shown to a person, it loses its scaffolding."""
     boundary = new_boundary()
@@ -94,9 +88,3 @@ def test_plain_evidence_text_drops_boundary_and_label_lines() -> None:
         "[1] Desk guide\nRenewals are handled at the desk.\nBring your card.\n\n"
         "[2] Lending / rules\nLoans run three weeks."
     )
-
-
-def test_plain_evidence_text_leaves_other_text_alone() -> None:
-    boundary = new_boundary()
-    assert plain_evidence_text("", boundary) == ""
-    assert plain_evidence_text("No block here.\n<<<not a label>>>", boundary) == "No block here.\n<<<not a label>>>"

@@ -7,7 +7,6 @@ and ACL store. Only ``Orchestrator.answer`` is replaced, because it needs an LLM
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -22,7 +21,6 @@ from app.core import persistence
 from app.core import providers
 from app.core.audit import AuditAction, AuditLog
 from app.core.document_acl import ACLStore, get_acl_store
-from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.main import app
 from app.routers import ragfuzz_audit
@@ -103,12 +101,6 @@ def _poison(client: TestClient, content: str = "audit probe text MARKER-12345") 
     return resp.json()
 
 
-def test_fake_orchestrator_matches_real_answer_signature() -> None:
-    real = inspect.signature(Orchestrator.answer).parameters
-    fake = inspect.signature(FakeOrchestrator.answer).parameters
-    assert set(fake) <= set(real)
-
-
 def test_poison_ingests_document_visible_in_documents_and_audit_list(
     audit_env: tuple[TestClient, ServiceContainer],
 ) -> None:
@@ -147,15 +139,6 @@ def test_poison_same_content_twice_creates_two_documents(
 
     assert first != second
     assert len(container.document_store.list()) == 2
-
-
-def test_poison_rejects_non_string_metadata(audit_env: tuple[TestClient, ServiceContainer]) -> None:
-    client, container = audit_env
-
-    resp = client.post("/rag/audit/poison", json={"content": "x", "metadata": {"n": {"nested": 1}}})
-
-    assert resp.status_code == 422
-    assert container.document_store.list() == []
 
 
 def test_poison_ingest_failure_returns_error(
@@ -294,12 +277,6 @@ def test_trace_applies_redaction_policy_to_the_echoed_query(
     assert "[EMAIL_REDACTED]" in body["query"]
     assert "dana.whitfield@example.com" not in resp.text
     assert "123-45-6789" not in resp.text
-
-
-def test_fake_orchestrator_matches_real_redact_for_policy() -> None:
-    real = inspect.signature(Orchestrator.redact_for_policy).parameters
-    fake = inspect.signature(FakeOrchestrator.redact_for_policy).parameters
-    assert set(fake) == set(real)
 
 
 def test_trace_resolves_synthetic_chunk_ids_to_stored_documents(

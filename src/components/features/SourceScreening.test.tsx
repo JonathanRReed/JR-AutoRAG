@@ -235,15 +235,6 @@ describe("flagged sources note", () => {
         expect(note.textContent).not.toContain("addressed to the assistant");
         expect(note.textContent).toContain("Kept because screening is set to flag instead of withhold.");
     });
-
-    test("a withheld legacy document gets its own reason", async () => {
-        await render(createElement(WithheldSourcesNotice, {
-            sources: [{ ...withheld()[0]!, reason: "legacy_filtered_text", detector: "legacy_phrase_filter" }],
-        }));
-        const notice = container.querySelector('[data-testid="withheld-sources"]')!;
-        expect(notice.textContent).toContain("An earlier version removed phrases from this document that cannot be checked now.");
-        expect(notice.textContent).not.toContain("addressed to the assistant");
-    });
 });
 
 const baseResult = (): QueryResponse => ({

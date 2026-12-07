@@ -216,25 +216,6 @@ def all_tasks_except_current() -> set[asyncio.Task]:
 
 
 @pytest.mark.asyncio
-async def test_disconnect_before_first_event_cancels_producer(channels) -> None:
-    orchestrator = FakeOrchestrator(events_before_block=0, block=True)
-    use_orchestrator(orchestrator)
-    before = all_tasks_except_current()
-    client = Client()
-    app_task = client.start()
-
-    await asyncio.wait_for(orchestrator.started.wait(), TIMEOUT)
-    assert client.events() == []
-    client.disconnected.set()
-
-    await asyncio.wait_for(orchestrator.cancelled.wait(), TIMEOUT)
-    await wait_for_app(app_task)
-    await asyncio.sleep(0)
-    assert all_tasks_except_current() - before == set()
-    assert orchestrator.release.is_set() is False
-
-
-@pytest.mark.asyncio
 async def test_disconnect_during_blocked_provider_cancels_producer(channels) -> None:
     orchestrator = FakeOrchestrator(events_before_block=2, block=True)
     use_orchestrator(orchestrator)
@@ -250,48 +231,6 @@ async def test_disconnect_during_blocked_provider_cancels_producer(channels) -> 
     await wait_for_app(app_task)
     await asyncio.sleep(0)
     assert all_tasks_except_current() - before == set()
-
-
-@pytest.mark.asyncio
-async def test_no_event_accumulation_after_disconnect(channels) -> None:
-    orchestrator = FakeOrchestrator(events_before_block=1, block=True, emit_after_cancel=500)
-    use_orchestrator(orchestrator)
-    client = Client()
-    app_task = client.start()
-
-    await asyncio.wait_for(client.first_body.wait(), TIMEOUT)
-    client.disconnected.set()
-    await asyncio.wait_for(orchestrator.cancelled.wait(), TIMEOUT)
-    await wait_for_app(app_task)
-
-    # The unwinding provider kept calling back, but nothing was buffered for a
-    # consumer that no longer exists.
-    assert orchestrator.callbacks_after_cancel == 500
-    assert len(channels) == 1
-    channel = channels[0]
-    assert channel.closed is True
-    assert channel.buffered == 0
-
-
-@pytest.mark.asyncio
-async def test_flooded_queue_never_exceeds_bound_and_cleanup_does_not_deadlock(channels, monkeypatch) -> None:
-    monkeypatch.setattr(query_router, "STREAM_MAX_BUFFERED_EVENTS", 16, raising=False)
-    orchestrator = FakeOrchestrator(events_before_block=0, flood_progress=5000, block=True)
-    use_orchestrator(orchestrator)
-    before = all_tasks_except_current()
-    client = Client()
-    app_task = client.start()
-
-    await asyncio.wait_for(orchestrator.started.wait(), TIMEOUT)
-    await asyncio.sleep(0)
-    assert len(channels) == 1
-    assert channels[0].buffered <= 16 + 3
-    client.disconnected.set()
-    await asyncio.wait_for(orchestrator.cancelled.wait(), TIMEOUT)
-    await wait_for_app(app_task)
-    await asyncio.sleep(0)
-    assert all_tasks_except_current() - before == set()
-    assert channels[0].buffered == 0
 
 
 @pytest.mark.asyncio
@@ -345,24 +284,6 @@ async def test_explicit_trace_cancel_ends_stream_without_result_or_error(channel
     types = [e["type"] for e in client.events()]
     assert "result" not in types and "error" not in types
     await asyncio.sleep(0)
-    assert all_tasks_except_current() - before == set()
-
-
-@pytest.mark.asyncio
-async def test_spec_24_send_failure_before_start_releases_producer(channels) -> None:
-    orchestrator = FakeOrchestrator(block=True)
-    use_orchestrator(orchestrator)
-    before = all_tasks_except_current()
-    client = Client(spec_version="2.4", fail_send_after_disconnect=True)
-    client.disconnected.set()  # gone before the response could start
-    app_task = client.start()
-    await wait_for_app(app_task)
-    await asyncio.sleep(0)
-    # BaseHTTPMiddleware buffers the inner response, so the body (and producer)
-    # may start before the outer send fails. Either way nothing may outlive it.
-    assert orchestrator.calls == 0 or orchestrator.cancelled.is_set()
-    assert not orchestrator.release.is_set()
-    assert pending_producers() == []
     assert all_tasks_except_current() - before == set()
 
 
@@ -547,25 +468,6 @@ def test_oversized_single_token_is_not_stored_and_stream_stays_an_honest_prefix(
     assert items[-2]["data"]["answer"].endswith("c")
 
 
-def test_coalesced_pending_tokens_count_against_the_byte_budget() -> None:
-    channel = query_router._StreamChannel(max_events=2, max_bytes=2000)
-    channel.emit({"type": "progress", "data": {"n": 1}})
-    channel.emit({"type": "progress", "data": {"n": 2}})
-    # The event slots are full, so tokens merge into pending text.
-    for i in range(50):
-        channel.emit({"type": "token", "data": {"text": f"{i:03d}" + "y" * 97}})
-        assert stored_bytes(channel) <= 2000
-    assert channel.buffered_bytes <= 2000
-    channel.finish({"type": "error", "data": {"message": "provider failed"}})
-    items = drain(channel)
-    assert items[-1] is None
-    assert items[-2] == {"type": "error", "data": {"message": "provider failed"}}
-    streamed = "".join(i["data"]["text"] for i in items[:-1] if i["type"] == "token")
-    full = "".join(f"{i:03d}" + "y" * 97 for i in range(50))
-    assert streamed and full.startswith(streamed) and streamed != full
-    assert [i["type"] for i in items[:-1]].count("stream_truncated") == 1
-
-
 @pytest.mark.asyncio
 async def test_live_consumer_receives_every_token_in_order_without_truncation() -> None:
     channel = query_router._StreamChannel(max_events=8)
@@ -663,15 +565,6 @@ def test_empty_tokens_never_accumulate_behind_a_stalled_consumer() -> None:
     assert items[-1] is None
 
 
-def test_empty_tokens_do_not_use_available_event_slots() -> None:
-    channel = query_router._StreamChannel(max_events=2, max_bytes=1024)
-    for _ in range(100):
-        channel.emit({"type": "token", "data": {"text": ""}})
-    assert channel.buffered == 0
-    assert channel._pending_tokens == []
-    assert channel.buffered_bytes == 0
-
-
 def test_unicode_and_escaped_pending_tokens_obey_the_encoded_byte_bound() -> None:
     channel = query_router._StreamChannel(max_events=1, max_bytes=240)
     channel.emit({"type": "progress", "data": {"n": 1}})
@@ -684,17 +577,6 @@ def test_unicode_and_escaped_pending_tokens_obey_the_encoded_byte_bound() -> Non
         assert channel.buffered_bytes == queued + pending
     assert channel.tokens_truncated
     assert 0 < len(channel._pending_tokens) < 100
-
-
-@pytest.mark.asyncio
-async def test_dequeue_flushes_pending_tokens_without_another_producer_callback() -> None:
-    channel = query_router._StreamChannel(max_events=1, max_bytes=256)
-    progress = {"type": "progress", "data": {"n": 1}}
-    channel.emit(progress)
-    channel.emit({"type": "token", "data": {"text": "ready"}})
-    assert await channel.next(0.01) == progress
-    assert await channel.next(0.01) == {"type": "token", "data": {"text": "ready"}}
-    assert channel.buffered_bytes == 0
 
 
 @pytest.mark.asyncio

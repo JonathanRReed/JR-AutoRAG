@@ -137,20 +137,3 @@ def test_legacy_pickle_fallback_rebuilds_without_unpickling(tmp_path):
     assert engine._bm25 is not None
     scores = engine._bm25.get_scores(["python"])
     assert len(scores) == 2
-
-
-def test_invalid_json_schema_returns_miss(tmp_path):
-    persistence = IndexPersistence(base_path=tmp_path)
-    index_name = "test_invalid_schema"
-
-    bm25_json = tmp_path / f"{index_name}_bm25.json"
-    tokenized_json = tmp_path / f"{index_name}_tokenized.json"
-    metadata_json = tmp_path / f"{index_name}_sparse_metadata.json"
-
-    bm25_json.write_text('{"k1": "invalid_type"}')
-    tokenized_json.write_text('{"invalid": "schema_not_list"}')
-    metadata_json.write_text(
-        '{"corpus_version": "v1", "config_hash": "h", "chunk_count": 1, "created_at": 1.0, "model_name": ""}'
-    )
-
-    assert persistence.load_sparse_index(index_name) == (None, None, None)

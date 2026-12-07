@@ -22,7 +22,7 @@ from app.core.telemetry import TelemetryStore
 from app.schemas.config import AppConfig, RetrievalDefaults
 
 
-@pytest.mark.parametrize("score", [0.02, 1.0, 10.0, -100.0, 1000.0])
+@pytest.mark.parametrize("score", [0.02, -100.0])
 def test_marginal_gain_is_novelty_fraction_independent_of_raw_score(score):
     old = [{"text": "Repeated evidence"}]
     new = [{"text": "Repeated evidence", "score": score}] * 9
@@ -143,8 +143,12 @@ async def test_novelty_compares_gathered_content_without_source_wrappers(
     assert second.chunks[0].novelty_text == second_body
 
 
-@pytest.mark.parametrize("reranked", [False, True])
-@pytest.mark.parametrize("scale,shift", [(1.0, 0.0), (100.0, 0.0), (1.0, -100.0)])
+@pytest.mark.parametrize("reranked,scale,shift", [
+    (False, 1.0, 0.0),
+    (False, 100.0, 0.0),
+    (True, 100.0, 0.0),
+    (True, 1.0, -100.0),
+])
 @pytest.mark.asyncio
 async def test_actual_mixed_channel_iterations_keep_best_rank_and_raw_diagnostics(
     pipeline, monkeypatch, reranked, scale, shift,

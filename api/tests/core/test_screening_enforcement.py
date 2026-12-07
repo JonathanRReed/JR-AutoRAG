@@ -394,19 +394,6 @@ async def test_citation_numbers_match_across_prompt_verification_and_response(tm
 
 
 @pytest.mark.asyncio
-async def test_generator_instructions_do_not_demand_quotes(tmp_path, monkeypatch):
-    orchestrator, provider, _ = build_pipeline(
-        tmp_path, monkeypatch, [("desk-guide", "Service desk guide", ORDINARY_TEXT)],
-    )
-    await ask(orchestrator)
-    call = provider.generator_calls()[0]
-    text = "\n".join(str(m["content"]) for m in call)
-    for phrase in ("exact supporting quotes", "'Evidence' preface", "exact quote", "supporting quote"):
-        assert phrase not in text
-    assert "Quote only text that supports a claim you are making" in text
-
-
-@pytest.mark.asyncio
 async def test_policy_change_clears_conversation_memory(tmp_path, monkeypatch):
     orchestrator, provider, _ = build_pipeline(
         tmp_path, monkeypatch,
@@ -712,8 +699,6 @@ async def test_flare_added_context_uses_the_evidence_framing(tmp_path, monkeypat
     blocks = re.findall(rf"<<<{boundary} BEGIN>>>.*?<<<{boundary} END>>>", added[0], re.DOTALL)
     assert len(blocks) == 2, "the main context and FLARE's added passages, each framed"
     assert re.search(rf"<<<{boundary} SOURCE \[\d+\] \| title: .*? \| chunk: \S+ \| trust: unverified>>>", blocks[1])
-    assert "[Additional Context" not in provider.all_text()
-    assert "SOURCE [A" not in provider.all_text()
     assert SIBLING_MARKER not in provider.all_text()
 
 

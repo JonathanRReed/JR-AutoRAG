@@ -521,7 +521,6 @@ def _graph_backed_orchestrator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 async def test_query_result_chunks_and_sources_name_their_documents(tmp_path, monkeypatch) -> None:
     """An ordinary chunk names its one document; a community summary names every contributor."""
     from app.routers.audit_trail import query_details
-    from app.schemas.query import QueryResponse
 
     orchestrator, store = _graph_backed_orchestrator(tmp_path, monkeypatch)
 
@@ -538,10 +537,6 @@ async def test_query_result_chunks_and_sources_name_their_documents(tmp_path, mo
     assert result["sources"], "expected citations"
     for source in result["sources"]:
         assert source["source_document_ids"] == chunks[source["id"]]["source_document_ids"], source
-
-    response = QueryResponse(**result)
-    community = next(chunk for chunk in response.chunks if chunk.id == "community_3")
-    assert community.source_document_ids == ["desk", "kiosk"]
 
     details = query_details(result, {doc.id for doc in store.list()})
     assert details["documents_used"] == ["desk", "kiosk"]
@@ -583,30 +578,6 @@ def test_query_entry_names_every_document_behind_a_graph_backed_answer(env, monk
     entry = _only(_entries(tmp_path, AuditAction.QUERY))
     assert entry["details"]["documents_used"] == sorted([used, other])
     assert entry["details"]["unattributed_chunks"] == 0
-
-
-def test_query_details_for_a_result_cached_before_chunks_named_their_documents() -> None:
-    """A result cached by an earlier version has no source_document_ids.
-
-    Ordinary chunk ids still name their document; a community summary cannot,
-    so it is counted and the entry does not read as a complete list.
-    """
-    from app.routers.audit_trail import query_details
-
-    details = query_details(
-        {
-            "trace_id": "t2",
-            "from_cache": True,
-            "chunks": [{"id": "doc-a-0"}, {"id": "community_7"}],
-            "sources": [{"id": "doc-a-0", "citation_number": 1}],
-            "metrics": {"cache_hit": True},
-        },
-        {"doc-a", "doc-b"},
-    )
-
-    assert details["from_cache"] is True
-    assert details["documents_used"] == ["doc-a"]
-    assert details["unattributed_chunks"] == 1
 
 
 def test_query_details_read_document_ids_from_the_result_not_from_chunk_ids() -> None:

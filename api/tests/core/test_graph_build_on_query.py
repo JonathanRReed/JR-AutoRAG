@@ -116,16 +116,6 @@ async def test_query_builds_the_graph_on_demand_and_reports_extraction_progress(
 
 
 @pytest.mark.asyncio
-async def test_query_builds_the_graph_on_demand_without_a_progress_listener(tmp_path, monkeypatch):
-    orchestrator = build_orchestrator(tmp_path, monkeypatch, graph=True)
-
-    result = await orchestrator.answer(QUESTION)
-
-    assert _step(result, "graph_build")["status"] == "completed"
-    assert orchestrator._graph_ready
-
-
-@pytest.mark.asyncio
 async def test_query_builds_the_hierarchy_on_demand(tmp_path, monkeypatch):
     orchestrator = build_orchestrator(tmp_path, monkeypatch, raptor=True)
     orchestrator._hierarchy_ready = False

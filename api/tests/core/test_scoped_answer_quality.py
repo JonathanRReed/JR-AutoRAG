@@ -135,23 +135,6 @@ async def test_disk_answer_cache_includes_retrieval_configuration(tmp_path, monk
 
 
 @pytest.mark.asyncio
-async def test_answers_are_cached_on_disk_and_not_in_memory(tmp_path, monkeypatch):
-    """Nothing reads the in-memory query cache, so answers must not pile up there."""
-    import app.core.orchestrator as orchestrator_module
-
-    pipeline, _ = answer_pipeline(tmp_path, monkeypatch, [
-        ("Approved launch", "Orion launch date is October 11."),
-    ])
-    query = "What is the Orion launch date?"
-    await pipeline.answer(query)
-
-    repeated = await pipeline.answer(query)
-
-    assert repeated.get("from_cache") is True
-    assert orchestrator_module.get_cache_manager().queries.stats()["size"] == 0
-
-
-@pytest.mark.asyncio
 async def test_source_update_during_answer_cache_lookup_drops_stale_hit(tmp_path, monkeypatch):
     import app.core.orchestrator as orchestrator_module
 

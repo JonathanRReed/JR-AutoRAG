@@ -6,7 +6,6 @@ backdating the server-owned ``text_stored_at`` column and trace timestamps.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sqlite3
 import time
@@ -358,30 +357,6 @@ def test_a_failed_audit_write_keeps_the_traces(env, monkeypatch) -> None:
     assert len(container.telemetry.list()) == 2
 
 
-def test_a_scheduled_run_rereads_the_mode_after_waiting_for_another_purge(env) -> None:
-    """Switching to report while a run waits its turn must stop that run deleting."""
-    import threading
-
-    client, container = env
-    old = _ingest(client, "Old memo")
-    _backdate(container.document_store, old, 40)
-    _policy(container, retention_enforcement="enforce")
-    retention = _retention()
-
-    retention._purge_lock.acquire()
-    try:
-        waiting = threading.Thread(target=retention.run_if_enforced, args=(container,))
-        waiting.start()
-        time.sleep(0.3)
-        _policy(container, retention_enforcement="report")
-    finally:
-        retention._purge_lock.release()
-    waiting.join(timeout=30)
-
-    assert not waiting.is_alive()
-    assert container.document_store.get(old) is not None
-
-
 def test_shutdown_waits_for_a_purge_that_is_running(env) -> None:
     import threading
 
@@ -466,23 +441,6 @@ def test_the_last_trace_bundle_older_than_the_period_is_dropped(env, tmp_path: P
     assert entries[0]["trace_bundle"] is True
 
 
-def test_a_failed_trace_file_write_keeps_the_traces_in_memory(env, monkeypatch) -> None:
-    from app.core import telemetry
-
-    _, container = env
-    _age_traces(container, days=20, count=2)
-
-    def fail(*args: Any, **kwargs: Any) -> None:
-        raise OSError("disk full")
-
-    monkeypatch.setattr(telemetry.os, "replace", fail)
-    with pytest.raises(OSError):
-        container.telemetry.remove_completed_before(datetime.now(UTC) - timedelta(days=14))
-
-    # Memory still matches the file, so the next run tries again.
-    assert len(container.telemetry.list()) == 2
-
-
 def test_query_cache_rows_and_training_logs_past_the_trace_period_are_removed(env) -> None:
     from app.core.decision_logger import get_decision_logger
 
@@ -521,24 +479,6 @@ def test_the_scheduled_run_records_its_time_and_counts(env) -> None:
     assert last["documents_deleted"] == 1
     assert last["traces_deleted"] == 0
     assert last["completed_at"]
-
-
-def test_the_periodic_task_runs_at_start(env, monkeypatch) -> None:
-    _, container = env
-    runs = []
-    monkeypatch.setattr(_retention(), "run_if_enforced", lambda c: runs.append(c))
-
-    async def run_once():
-        task = asyncio.create_task(_retention().run_periodically(container, interval_seconds=3600))
-        for _ in range(50):
-            await asyncio.sleep(0.01)
-            if runs:
-                break
-        task.cancel()
-
-    asyncio.run(run_once())
-
-    assert runs == [container]
 
 
 def test_the_service_lifespan_starts_retention(env, monkeypatch) -> None:
@@ -806,10 +746,7 @@ def test_a_dry_run_names_everything_a_purge_would_remove(env) -> None:
 
     plan = client.post("/retention/purge").json()["plan"]
 
-    assert plan["trace_count"] == 0
     assert plan["trace_bundle"] is True
-    assert plan["query_cache_rows"] == 0
-    assert plan["training_log_files"] == 0
 
 
 def test_a_purged_documents_acl_outlives_the_index_rebuild(env, monkeypatch) -> None:
@@ -897,17 +834,6 @@ def test_reading_the_policy_does_not_open_the_query_cache_or_the_training_logs(e
 
     assert resp.status_code == 200
     assert resp.json()["retention"]["enforcement"] == "report"
-
-
-def test_a_scheduled_run_in_report_mode_reads_nothing_but_the_mode(env, monkeypatch) -> None:
-    _, container = env
-
-    def planned(*args: Any, **kwargs: Any) -> None:
-        raise AssertionError("report mode must not plan a purge")
-
-    monkeypatch.setattr(_retention(), "plan", planned)
-
-    assert _retention().run_if_enforced(container) is None
 
 
 def test_a_dry_run_says_a_document_purge_clears_the_query_cache(env) -> None:

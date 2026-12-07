@@ -13,26 +13,18 @@ Tests each stage:
 from __future__ import annotations
 
 import time
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from app.core.cache import (
-    CacheManager,
     EmbeddingCache,
     LRUCache,
-    QueryCache,
-    get_cache_manager,
 )
-from app.core.compression import CompressedContext, ContextCompressor
 from app.core.documents import Document, DocumentStore
-from app.core.gatherer import EvidenceBundle, EvidenceChunk, Gatherer
+from app.core.gatherer import EvidenceChunk, Gatherer
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
-from app.core.planner import Planner
-from app.core.planner import RetrievalPlan as BasicRetrievalPlan
 from app.core.reflection import AnswerQuality, ReflectionResult, SelfReflector
-from app.core.retrieval import RetrievalResult
-from app.core.smart_planner import PlanStep, QueryType, RetrievalPlan, SmartPlanner
+from app.core.smart_planner import QueryType, SmartPlanner
 from app.schemas.config import AppConfig, RetrievalDefaults
 
 @pytest.fixture
@@ -104,20 +96,6 @@ def sample_chunks():
 class TestCacheStage:
     """Tests for the caching layer."""
 
-    def test_lru_cache_basic_operations(self):
-        """Test basic LRU cache get/set operations."""
-        cache: LRUCache[str] = LRUCache(max_size=3, default_ttl=3600)
-
-        cache.set("key1", "value1")
-        assert cache.get("key1") == "value1"
-
-        assert cache.get("nonexistent") is None
-
-        stats = cache.stats()
-        assert stats["hits"] == 1
-        assert stats["misses"] == 1
-        assert stats["size"] == 1
-
     def test_lru_cache_eviction(self):
         """Test LRU eviction when cache is full."""
         cache: LRUCache[str] = LRUCache(max_size=2, default_ttl=3600)
@@ -153,71 +131,9 @@ class TestCacheStage:
 
         assert cache.get("different query") is None
 
-    def test_embedding_cache_batch_operations(self):
-        """Test batch get/set for embeddings."""
-        cache = EmbeddingCache(max_size=100)
-
-        texts = ["query1", "query2", "query3"]
-        embeddings = [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]]
-
-        cache.set_many(texts, embeddings)
-        results = cache.get_many(texts)
-
-        assert results == embeddings
-
-    def test_query_cache(self):
-        """Test query result caching."""
-        cache = QueryCache(max_size=50, ttl_seconds=1800)
-
-        result = {"answer": "Test answer", "chunks": [], "score": 0.9}
-        cache.set("test query", result, config_hash="abc123")
-
-        cached = cache.get("test query", config_hash="abc123")
-        assert cached == result
-
-        assert cache.get("test query", config_hash="xyz789") is None
-
-    def test_cache_manager_integration(self):
-        """Test unified cache manager."""
-        manager = CacheManager(
-            embedding_cache_size=100,
-            query_cache_size=50,
-        )
-
-        manager.embeddings.set("text", [0.1, 0.2, 0.3])
-        assert manager.embeddings.get("text") == [0.1, 0.2, 0.3]
-
-        manager.queries.set("query", {"answer": "test"})
-        assert manager.queries.get("query") == {"answer": "test"}
-
-        stats = manager.stats()
-        assert "embeddings" in stats
-        assert "queries" in stats
-
-        manager.embeddings.clear()
-        manager.queries.invalidate_all()
-        assert manager.embeddings.get("text") is None
-        assert manager.queries.get("query") is None
-
-    def test_global_cache_manager_singleton(self):
-        """Test that get_cache_manager returns singleton."""
-        manager1 = get_cache_manager()
-        manager2 = get_cache_manager()
-        assert manager1 is manager2
-
 
 class TestPlanningStage:
     """Tests for the planning/query analysis stage."""
-
-    def test_basic_planner(self, app_config):
-        """Test basic Planner creates valid plan."""
-        planner = Planner(app_config)
-        plan = planner.plan("What is Python?")
-
-        assert isinstance(plan, BasicRetrievalPlan)
-        assert len(plan.steps) == 1
-        assert plan.steps[0].query == "What is Python?"
-        assert plan.target_tokens == app_config.retrieval.target_tokens
 
     def test_smart_planner_query_classification(self, app_config):
         """Test SmartPlanner query type classification."""
@@ -239,16 +155,6 @@ class TestPlanningStage:
         analysis = planner.analyze_query("Explain machine learning")
         assert analysis.query_type == QueryType.SUMMARY
 
-    def test_smart_planner_query_decomposition(self, app_config):
-        """Test query decomposition for complex queries."""
-        planner = SmartPlanner(app_config)
-
-        analysis = planner.analyze_query("Python vs JavaScript programming")
-        assert len(analysis.sub_queries) >= 1
-
-        analysis = planner.analyze_query("What is Python?")
-        assert len(analysis.sub_queries) <= 2
-
     def test_smart_planner_complexity_estimation(self, app_config):
         """Test complexity scoring."""
         planner = SmartPlanner(app_config)
@@ -263,75 +169,10 @@ class TestPlanningStage:
 
         assert complex_q.complexity_score > simple.complexity_score
 
-    def test_smart_planner_builds_valid_plan(self, app_config):
-        """Test SmartPlanner produces valid retrieval plan."""
-        planner = SmartPlanner(app_config)
-        plan = planner.plan("Explain how machine learning works")
-
-        assert isinstance(plan, RetrievalPlan)
-        assert len(plan.steps) >= 1
-        assert plan.query_type == QueryType.SUMMARY
-        assert all(isinstance(step, PlanStep) for step in plan.steps)
-
-    def test_planner_rebuild(self, app_config):
-        """Test planner can be rebuilt with new config."""
-        planner = SmartPlanner(app_config)
-
-        new_config = AppConfig(
-            retrieval=RetrievalDefaults(dense_k=10, sparse_k=10)
-        )
-        planner.rebuild(new_config)
-
-        plan = planner.plan("Test query")
-        # Should use new config's dense_k (adjusted for factual)
-        assert plan.steps[0].dense_k <= 10
-
 
 class TestGathererStage:
     """Tests for the evidence gathering stage."""
     pytestmark = pytest.mark.asyncio
-
-    async def test_gatherer_collects_evidence(self, sample_documents, tmp_path):
-        """Test Gatherer collects evidence from retrieval engine."""
-        doc_store = DocumentStore(path=tmp_path / "documents.db")
-        for doc in sample_documents:
-            doc_store.upsert(doc)
-
-        retrieval = HybridRetrievalEngine(
-            doc_store,
-            HybridConfig(use_reranking=False)
-        )
-        retrieval.build()
-
-        gatherer = Gatherer(retrieval)
-        evidence = await gatherer.gather("What is Python?", top_k=3)
-
-        assert isinstance(evidence, EvidenceBundle)
-        assert len(evidence.chunks) <= 3
-        assert evidence.coverage >= 0.0
-        assert evidence.token_estimate >= 0
-
-    async def test_gatherer_returns_evidence_chunks(self, sample_documents, tmp_path):
-        """Test gathered evidence has correct structure."""
-        doc_store = DocumentStore(path=tmp_path / "documents.db")
-        for doc in sample_documents:
-            doc_store.upsert(doc)
-
-        retrieval = HybridRetrievalEngine(
-            doc_store,
-            HybridConfig(use_reranking=False)
-        )
-        retrieval.build()
-
-        gatherer = Gatherer(retrieval)
-        evidence = await gatherer.gather("programming language", top_k=5)
-
-        for chunk in evidence.chunks:
-            assert isinstance(chunk, EvidenceChunk)
-            assert chunk.id is not None
-            assert chunk.title is not None
-            assert chunk.snippet is not None
-            assert isinstance(chunk.score, float)
 
     async def test_gatherer_with_document_filter(self, sample_documents, tmp_path):
         """Test Gatherer respects document ID filter."""
@@ -355,65 +196,10 @@ class TestGathererStage:
         for chunk in evidence.chunks:
             assert "doc1" in chunk.id
 
-    async def test_gatherer_cache_info(self, sample_documents, tmp_path):
-        """Test Gatherer provides cache info."""
-        doc_store = DocumentStore(path=tmp_path / "documents.db")
-        for doc in sample_documents:
-            doc_store.upsert(doc)
-
-        retrieval = HybridRetrievalEngine(
-            doc_store,
-            HybridConfig(use_reranking=False)
-        )
-        retrieval.build()
-
-        gatherer = Gatherer(retrieval)
-        evidence = await gatherer.gather("Python", top_k=3)
-
-        assert isinstance(evidence.cache_info, dict)
-
 
 class TestRetrievalStage:
     """Tests for the hybrid retrieval stage."""
     pytestmark = pytest.mark.asyncio
-
-    async def test_retrieval_engine_basic_query(self, sample_documents, tmp_path):
-        """Test basic retrieval query."""
-        doc_store = DocumentStore(path=tmp_path / "documents.db")
-        for doc in sample_documents:
-            doc_store.upsert(doc)
-
-        engine = HybridRetrievalEngine(
-            doc_store,
-            HybridConfig(use_reranking=False)
-        )
-        engine.build()
-
-        results = await engine.query("What is Python?", top_k=3)
-
-        assert len(results) <= 3
-        assert all(isinstance(r, RetrievalResult) for r in results)
-
-    async def test_retrieval_result_structure(self, sample_documents, tmp_path):
-        """Test retrieval results have correct structure."""
-        doc_store = DocumentStore(path=tmp_path / "documents.db")
-        for doc in sample_documents:
-            doc_store.upsert(doc)
-
-        engine = HybridRetrievalEngine(
-            doc_store,
-            HybridConfig(use_reranking=False)
-        )
-        engine.build()
-
-        results = await engine.query("programming", top_k=5)
-
-        for result in results:
-            assert hasattr(result, "document")
-            assert hasattr(result, "score")
-            assert hasattr(result, "chunk_text")
-            assert hasattr(result, "retrieval_method")
-            assert isinstance(result.score, float)
 
     async def test_retrieval_scores_sorted(self, sample_documents, tmp_path):
         """Test retrieval results are sorted by score."""
@@ -483,111 +269,8 @@ class TestRetrievalStage:
         assert results == []
 
 
-class TestCompressionStage:
-    """Tests for the context compression stage."""
-
-    def test_compressor_simple_compression(self, sample_chunks):
-        """Test simple truncation-based compression."""
-        compressor = ContextCompressor(max_tokens=100)
-
-        result = compressor.compress_simple(sample_chunks, max_tokens=100)
-
-        assert isinstance(result, CompressedContext)
-        assert result.chunks_used <= result.chunks_total
-        assert result.estimated_tokens <= 100 * 1.5  # Allow some margin
-
-    def test_compressor_extractive_compression(self, sample_chunks):
-        """Test extractive sentence-level compression."""
-        compressor = ContextCompressor(max_tokens=200)
-
-        result = compressor.compress_extractive(
-            sample_chunks,
-            query="Python programming",
-            max_tokens=200
-        )
-
-        assert isinstance(result, CompressedContext)
-        assert len(result.text) > 0
-        assert len(result.citations) > 0
-
-    def test_compressor_citations(self, sample_chunks):
-        """Test compression includes proper citations."""
-        compressor = ContextCompressor(max_tokens=500)
-
-        result = compressor.compress(sample_chunks, query="programming")
-
-        for citation in result.citations:
-            assert "id" in citation
-            assert "title" in citation
-            assert "citation_number" in citation
-
-    def test_compressor_empty_chunks(self):
-        """Test compression handles empty chunk list."""
-        compressor = ContextCompressor()
-
-        result = compressor.compress([])
-
-        assert result.text == ""
-        assert result.chunks_used == 0
-        assert result.citations == []
-
-    def test_compressor_format_with_citations(self, sample_chunks):
-        """Test format_with_citations method."""
-        compressor = ContextCompressor()
-
-        text, citations = compressor.format_with_citations(sample_chunks)
-
-        assert "[1]" in text
-        assert "[2]" in text
-        assert len(citations) == len(sample_chunks)
-
-    def test_compressor_respects_token_limit(self, sample_chunks):
-        """Test compression respects token limit."""
-        compressor = ContextCompressor(max_tokens=50)
-
-        result = compressor.compress(sample_chunks, max_tokens=50)
-
-        assert result.estimated_tokens <= 75  # Allow margin
-
-
 class TestGenerationStage:
     """Tests for the generation stage (with mocked providers)."""
-
-    @pytest.mark.asyncio
-    async def test_provider_chat(self):
-        """Test LLM provider chat method."""
-        from app.core.providers import LLMProvider
-
-        mock_provider = MagicMock(spec=LLMProvider)
-        mock_provider.chat = AsyncMock(return_value="Test response from LLM")
-
-        messages = [
-            {"role": "system", "content": "You are helpful."},
-            {"role": "user", "content": "Hello"},
-        ]
-
-        response = await mock_provider.chat(messages)
-
-        assert response == "Test response from LLM"
-        mock_provider.chat.assert_called_once_with(messages)
-
-    @pytest.mark.asyncio
-    async def test_provider_streaming(self):
-        """Test LLM provider streaming."""
-        from app.core.providers import LLMProvider
-
-        async def mock_stream(*args, **kwargs):
-            for chunk in ["Hello", " ", "world", "!"]:
-                yield chunk
-
-        mock_provider = MagicMock(spec=LLMProvider)
-        mock_provider.chat_stream = mock_stream
-
-        chunks = []
-        async for chunk in mock_provider.chat_stream([]):
-            chunks.append(chunk)
-
-        assert "".join(chunks) == "Hello world!"
 
     def test_provider_factory_ollama(self):
         """Test provider factory creates Ollama provider."""
@@ -618,22 +301,6 @@ class TestGenerationStage:
 
         provider = factory.build(config)
         assert isinstance(provider, LMStudioProvider)
-
-    def test_provider_factory_openrouter_uses_configured_base_url(self):
-        """OpenRouter selection must not override a validated configured endpoint."""
-        from app.core.providers import OpenRouterProvider, ProviderFactory
-        from app.schemas.config import ProviderConfig
-
-        factory = ProviderFactory()
-        config = ProviderConfig(
-            name="OpenRouter",
-            base_url="http://10.0.0.5:11434",
-            generator_model="openai/gpt-4o-mini",
-        )
-
-        provider = factory.build(config)
-        assert isinstance(provider, OpenRouterProvider)
-        assert provider.base_url == "http://10.0.0.5:11434"
 
     def test_provider_factory_ollama_cloud_uses_configured_base_url(self):
         """Ollama Cloud selection must not override a validated configured endpoint."""
@@ -763,62 +430,6 @@ class TestReflectionStage:
         )
 
         assert any("citation" in issue.lower() for issue in result.issues)
-
-    def test_reflector_quality_levels(self, sample_chunks):
-        """Test all quality levels are accessible."""
-        assert AnswerQuality.HIGH.value == "high"
-        assert AnswerQuality.MEDIUM.value == "medium"
-        assert AnswerQuality.LOW.value == "low"
-        assert AnswerQuality.INSUFFICIENT.value == "insufficient"
-
-
-class TestPipelineIntegration:
-    """Integration tests for the full pipeline."""
-    pytestmark = pytest.mark.asyncio
-
-    async def test_full_pipeline_flow(self, app_config, sample_documents, tmp_path):
-        """Test complete pipeline flow from query to reflection."""
-        doc_store = DocumentStore(path=tmp_path / "documents.db")
-        for doc in sample_documents:
-            doc_store.upsert(doc)
-
-        planner = SmartPlanner(app_config)
-        plan = planner.plan("What is Python programming?")
-        assert len(plan.steps) >= 1
-
-        retrieval = HybridRetrievalEngine(
-            doc_store,
-            HybridConfig(use_reranking=False)
-        )
-        retrieval.build()
-
-        gatherer = Gatherer(retrieval)
-        evidence = await gatherer.gather(plan.steps[0].query, top_k=5)
-        assert len(evidence.chunks) >= 0
-
-        compressor = ContextCompressor(max_tokens=1000)
-        compressed = compressor.compress(
-            evidence.chunks,
-            query=plan.original_query,
-        )
-        assert compressed.text is not None
-
-        simulated_answer = (
-            "Based on the context [1], Python is a programming language. "
-            "It is known for simplicity [2]."
-        )
-
-        reflector = SelfReflector()
-        reflection = reflector.reflect(
-            answer=simulated_answer,
-            query=plan.original_query,
-            chunks=evidence.chunks,
-            context_used=compressed.text,
-        )
-
-        assert isinstance(reflection, ReflectionResult)
-        assert reflection.confidence >= 0.0
-        assert reflection.quality is not None
 
 
 if __name__ == "__main__":

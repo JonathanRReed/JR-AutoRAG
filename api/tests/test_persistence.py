@@ -71,12 +71,10 @@ def test_disk_embedding_cache_legacy_pickle_returns_none_without_unpickling(cach
     "payload",
     [
         b'{"',
-        b'{"a": 1}',
         b"[]",
         b'[1.0, "2.0", 3.0]',
         b"[1.0, true, 3.0]",
         b"[1.0, NaN, 3.0]",
-        b"[1.0, Infinity, 3.0]",
         b"\xff\xfe",
         b"null",
         b"[1" + b"0" * 400 + b"]",

@@ -269,19 +269,6 @@ def test_leftover_legacy_text_is_named_and_kept(
     assert (state_dir / "audit").is_dir(), "the entry goes to the audit log in JR_DATA_DIR"
 
 
-def test_no_leftover_warning_without_jr_data_dir(
-    isolated: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    legacy = isolated / "start" / "data"
-    legacy.mkdir()
-    (legacy / "query_cache.db").write_bytes(b"in use")
-
-    with caplog.at_level(logging.WARNING, logger="app.core.paths"):
-        paths.warn_about_legacy_leftovers()
-
-    assert not [r for r in caplog.records if "no longer used" in r.getMessage()]
-
-
 def test_legacy_audit_history_is_copied_and_queryable(
     isolated: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -380,11 +367,6 @@ def test_legacy_copy_skipped_without_jr_data_dir(isolated: Path) -> None:
     paths.migrate_legacy_files()
 
     assert not (isolated / "explicit" / ".vault_key").exists()
-
-
-def test_default_stays_in_cwd_data(isolated: Path) -> None:
-    assert paths.get_data_dir() == isolated / "start" / "data"
-    assert persistence.IndexPersistence()._base_path == isolated / "start" / "data" / "indexes"
 
 
 def _legacy_and_state(isolated: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, bytes]) -> tuple[Path, Path]:

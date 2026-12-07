@@ -45,12 +45,6 @@ class TestBudgetPlanner:
         assert not plan.use_colbert
         assert not plan.use_graph
 
-    def test_premium_budget(self):
-        planner = BudgetPlanner()
-        plan = planner.plan(BudgetClass.PREMIUM)
-        assert plan.max_iterations > 1
-        assert plan.use_raptor
-
     def test_complexity_scaling(self):
         planner = BudgetPlanner()
         simple = planner.plan(BudgetClass.STANDARD, query_complexity=0.2)

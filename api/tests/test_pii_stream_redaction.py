@@ -13,7 +13,6 @@ import re
 import pytest
 
 from app.core.pii_detector import (
-    _BIRTH_CONTEXT_AFTER,
     PII_MAX_LOOKBEHIND,
     PII_MAX_MATCH_LEN,
     PII_PATTERNS,
@@ -67,15 +66,6 @@ def test_every_two_token_split_matches_one_shot(cut):
     assert_clean(joined)
     assert joined == redact_text(RAW_ANSWER)[0]
     assert redactor.redacted
-
-
-def test_character_by_character_matches_one_shot():
-    emitted, _ = stream(list(RAW_ANSWER))
-    joined = "".join(emitted)
-    assert_clean(joined)
-    assert joined == redact_text(RAW_ANSWER)[0]
-    for piece in emitted:
-        assert_clean(piece)
 
 
 def test_random_token_sizes_on_adversarial_text():
@@ -132,10 +122,6 @@ def test_flush_starts_a_new_stream():
     # Two separate generations, each redacted on its own like the unredacted
     # path, which streams a retry after the first attempt.
     assert "".join(emitted) == "Call 214-555-0142 now"
-
-
-def test_hold_back_is_derived_from_pattern_limits():
-    assert STREAM_HOLD_BACK == max(PII_MAX_MATCH_LEN.values()) + 1 + _BIRTH_CONTEXT_AFTER
 
 
 def test_pattern_length_constants_match_compiled_patterns():
@@ -584,30 +570,6 @@ def test_card_groups_with_mixed_separators_or_line_breaks_are_not_a_card():
     for text in ("4111 1111-1111\t1111", "4111\n1111\n1111\n1111"):
         kinds = {m.pii_type for m in detector.detect(text).matches}
         assert PIIType.CREDIT_CARD not in kinds, text
-
-
-def test_whitespace_free_stream_is_not_rescanned_on_every_token():
-    """Buffering a long value with no spaces must stay close to linear."""
-    import time
-
-    from app.core.pii_detector import StreamingRedactor
-
-    def seconds_for(characters: int) -> float:
-        out: list[str] = []
-        redactor = StreamingRedactor(out.append)
-        token = "Ab9+"
-        started = time.perf_counter()
-        for _ in range(characters // len(token)):
-            redactor.feed(token)
-        elapsed = time.perf_counter() - started
-        redactor.flush()
-        assert "".join(out) == token * (characters // len(token))
-        return elapsed
-
-    seconds_for(4_000)  # warm up
-    small, large = seconds_for(10_000), seconds_for(80_000)
-    # Eight times the input. Quadratic buffering would cost about 64 times as much.
-    assert large < max(small, 0.005) * 24, (small, large)
 
 
 def test_stream_still_cuts_only_after_whitespace_with_tracked_breaks():

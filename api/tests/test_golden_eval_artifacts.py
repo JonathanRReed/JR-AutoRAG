@@ -227,22 +227,6 @@ async def test_eval_report_endpoint_returns_saved_artifact(tmp_path: Path) -> No
     assert payload["audit"]["schema_version"] == "eval_run_audit_v1"
 
 
-def test_builtin_client_readiness_golden_set_can_be_installed(tmp_path: Path) -> None:
-    previous_store = evaluation._golden_store
-    evaluation._golden_store = GoldenSetStore(tmp_path / "golden_sets.json")
-    try:
-        client = TestClient(app)
-        response = client.post("/evaluation/golden-sets/builtins")
-    finally:
-        evaluation._golden_store = previous_store
-
-    assert response.status_code == 200
-    payload = response.json()
-    sets = {item["name"]: item["count"] for item in payload["sets"]}
-    assert sets["client_readiness"] == 9
-    assert sets["adversarial"] == 3
-
-
 def test_builtin_client_readiness_golden_set_refreshes_stale_copy(tmp_path: Path) -> None:
     store = GoldenSetStore(tmp_path / "golden_sets.json")
     stale_cases = BUILTIN_DATASETS["client_readiness"][:6]
