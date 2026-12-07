@@ -144,9 +144,6 @@ def _age_traces(container: ServiceContainer, days: float, count: int) -> None:
     container.telemetry._persist()
 
 
-# --- documents -------------------------------------------------------------------
-
-
 def test_enforce_removes_a_document_past_the_period(env, tmp_path: Path) -> None:
     client, container = env
     old = _ingest(client, "Old memo")
@@ -407,9 +404,6 @@ def test_a_queued_background_build_does_not_reindex_a_purged_document(env, monke
     assert doc_id not in {chunk_doc for chunk_doc, _ in container.retrieval_engine.get_chunk_records()}
 
 
-# --- traces ----------------------------------------------------------------------
-
-
 def test_traces_past_the_period_are_removed_and_the_file_stays_valid(env, tmp_path: Path) -> None:
     _, container = env
     _age_traces(container, days=20, count=2)
@@ -473,9 +467,6 @@ def test_query_cache_rows_and_training_logs_past_the_trace_period_are_removed(en
     assert (log_dir / new_name).exists()
 
 
-# --- scheduling and status ---------------------------------------------------------
-
-
 def test_the_scheduled_run_records_its_time_and_counts(env) -> None:
     client, container = env
     _backdate(container.document_store, _ingest(client, "Old memo"), 40)
@@ -506,9 +497,6 @@ def test_the_service_lifespan_starts_retention(env, monkeypatch) -> None:
             time.sleep(0.02)
 
     assert container.document_store.get(old) is None
-
-
-# --- routes ------------------------------------------------------------------------
 
 
 def test_the_purge_route_requires_admin_when_auth_is_on(env, monkeypatch) -> None:
@@ -621,9 +609,6 @@ def test_trace_bundle_routes_are_audited_as_exports(env, tmp_path: Path) -> None
 
     kinds = [e["details"].get("kind") for e in _entries(tmp_path, AuditAction.EXPORT)]
     assert kinds == ["trace_bundle", "trace_bundle", "traces"]
-
-
-# --- review round 2 --------------------------------------------------------------
 
 
 def test_a_run_rereads_the_mode_after_waiting_for_an_index_build(env) -> None:
@@ -751,9 +736,6 @@ def test_the_purge_route_says_so_when_the_service_is_shutting_down(env) -> None:
     assert container.document_store.get(old) is not None
 
 
-# --- review round 3 --------------------------------------------------------------
-
-
 def test_a_dry_run_names_everything_a_purge_would_remove(env) -> None:
     client, container = env
     old = (datetime.now(UTC) - timedelta(days=20)).isoformat()
@@ -838,9 +820,6 @@ def test_a_list_does_not_return_a_private_document_deleted_while_it_ran(env, mon
     assert private not in {doc["id"] for doc in resp.json()}
 
 
-# --- review round 4 --------------------------------------------------------------
-
-
 def test_reading_the_policy_does_not_open_the_query_cache_or_the_training_logs(env, monkeypatch) -> None:
     """Status is read on every posture and install report. It must work when those stores do not."""
     client, _ = env
@@ -881,9 +860,6 @@ def test_the_install_report_does_not_copy_the_text_of_a_retention_error(env, mon
     report = client.get("/install/report").text
     assert "/Users/someone" not in report
     assert client.get("/install/report").json()["policy"]["retention"]["last_run_failed"] is True
-
-
-# --- review round 5 --------------------------------------------------------------
 
 
 def test_a_run_uses_one_reading_of_the_policy(env) -> None:

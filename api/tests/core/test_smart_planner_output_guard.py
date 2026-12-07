@@ -40,11 +40,9 @@ CASES = [
     pytest.param("SUB_QUERIES: [refund approval steps; refund manager approval]",
                  [QUESTION, "refund approval steps", "refund manager approval"], [], 0,
                  id="issue-bracketed-list"),
-    # Other spellings of "no sub-queries".
     pytest.param("SUB_QUERIES: none", [QUESTION], [], 0, id="bare-none"),
     pytest.param("SUB_QUERIES:", [QUESTION], [], 0, id="empty-line"),
     pytest.param("", [QUESTION], [], 0, id="empty-response"),
-    # A normal good answer.
     pytest.param(
         "TYPE: procedural\n"
         "SUB_QUERIES: refund approval policy; who approves refunds\n"
@@ -53,7 +51,6 @@ CASES = [
         [QUESTION, "refund approval policy", "who approves refunds"],
         ["refund", "approval", "policy"], 0, id="good-response",
     ),
-    # The question repeated, with different case and spacing, and a duplicate item.
     pytest.param(
         "SUB_QUERIES: how do i  get a REFUND approved?; refund approval policy; Refund approval  policy",
         [QUESTION, "refund approval policy"], [], 0, id="question-repeated",
@@ -65,13 +62,11 @@ CASES = [
         [QUESTION, "refund approval steps", "refund manager approval"], ["refund", "approval"], 0,
         id="bracketed-list-of-quoted-items",
     ),
-    # The whole list in one pair of quotes.
     pytest.param(
         'SUB_QUERIES: "refund approval steps; refund manager approval"',
         [QUESTION, "refund approval steps", "refund manager approval"], [], 0,
         id="quoted-whole-list",
     ),
-    # A quoted copy of the question is still a duplicate.
     pytest.param(
         f'SUB_QUERIES: ["{QUESTION}"; "refund window"]',
         [QUESTION, "refund window"], [], 0, id="quoted-question-repeated",
@@ -89,7 +84,6 @@ CASES = [
         "SUB_QUERIES: semicolon-separated list of 1-15 sub-queries; refund window",
         [QUESTION, "refund window"], [], 1, id="partial-placeholder-echo",
     ),
-    # Good items mixed with the placeholder, an example slot and a choice list.
     pytest.param(
         f"SUB_QUERIES: \"refund policy\"; {PLANNER_FORMAT['SUB_QUERIES']}; "
         "What is <topic A>?; [low|medium|high]; refund window\n"

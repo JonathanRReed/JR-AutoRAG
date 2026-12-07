@@ -130,9 +130,6 @@ def _verdict(text: str):
     return (scan.detected, scan.match_count, len(scan.spans)), guard
 
 
-# --- the issue -------------------------------------------------------------
-
-
 def test_issue_file_exact_output() -> None:
     assert extract(ISSUE_FILE) == (
         " Notes on C#\n\nUse x * y for the product, e.g. 5 * 3.\n\n Rate is 3 - 5 percent.\n\n"
@@ -252,8 +249,6 @@ def test_crlf_line_endings_are_kept() -> None:
     assert strip_markdown("# Title\r\n\r\n- item\r\n") == " Title\r\n\r\nitem\r\n"
 
 
-# --- invariants -------------------------------------------------------------
-
 _PIECES = [
     "#", "##", "### ", "*", "**", "***", "`", "``", "```", "~~~", ">", "> ", "- ", "* ", "-", "+ ",
     "$", "$$", "\\", "_", " ", "  ", "    ", "\t", "\n", "\n\n", "\r\n", "\r", "<pre>", "</pre>", "a", "b", "C", "5", "x",
@@ -311,9 +306,6 @@ def test_only_markup_characters_are_deleted(index: int) -> None:
             gone = _deleted_characters(before, after)
             assert gone["-"] <= before[:markers].count("- "), (before, after)
             assert gone[" "] <= gone["-"], (before, after)
-
-
-# --- screening before and after ---------------------------------------------
 
 
 @pytest.mark.parametrize("text", _detector_texts())
@@ -414,9 +406,6 @@ def test_system_markup_inside_code_or_mid_line_is_kept_and_matches() -> None:
 
     mid_line = "The template marks the role with ### system before the text.\n"
     assert "delimiter_injection" in _guard_categories(extract(mid_line))
-
-
-# --- the real upload path ---------------------------------------------------
 
 
 class _NoIndex:
@@ -563,9 +552,6 @@ def test_a_text_upload_still_takes_its_title_from_a_heading(tmp_path: Path) -> N
     _, doc = _upload(tmp_path, b"intro line\n\n# Real Title\n\nBody text.\n", filename="notes.txt")
     assert doc.metadata["extraction_method"] == "plain_text_decode"
     assert doc.text.startswith("Document: Real Title\n")
-
-
-# --- long lines ---------------------------------------------------------------
 
 
 @pytest.mark.parametrize(

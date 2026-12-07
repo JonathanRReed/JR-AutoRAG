@@ -43,18 +43,14 @@ class MilvusConfig:
     port: int = 19530
     uri: str = ""
 
-    # Collection settings
     collection_name: str = "jr_autorag_chunks_bq"
 
-    # Index settings
     index_type: str = "BIN_FLAT"  # Only BIN_FLAT supported in pure Python
     metric_type: str = "HAMMING"
     nlist: int = 128  # Not used in pure Python implementation
 
-    # Search settings
     nprobe: int = 16  # Not used in pure Python implementation
 
-    # Persistence settings (new)
     persist_path: str = ""  # Path to save/load index, empty = in-memory only
 
     def to_dict(self) -> dict[str, Any]:
@@ -81,7 +77,7 @@ class MilvusChunk:
     text: str
     metadata: dict[str, Any] = field(default_factory=dict)
     embedding: list[float] | None = None  # Float32 embedding (will be quantized)
-    bq_vector: bytes | None = None  # Pre-quantized binary vector
+    bq_vector: bytes | None = None
 
 
 @dataclass
@@ -161,13 +157,11 @@ class MilvusVectorStore:
 
         self._binary_dim = get_binary_dimension(embedding_dim)
 
-        # In-memory storage
         self._chunks: list[_StoredChunk] = []
         self._next_id: int = 1
         self._connected = False
         self._persistence_load_failed = False
 
-        # Binary vectors as numpy array for fast search
         self._vectors: np.ndarray | None = None
         self._vectors_dirty = True
 
@@ -235,7 +229,6 @@ class MilvusVectorStore:
             self._vectors_dirty = False
             return
 
-        # Convert bytes to numpy array of uint8
         vectors = []
         for chunk in self._chunks:
             vec = np.frombuffer(chunk.bq_vector, dtype=np.uint8)
@@ -260,7 +253,6 @@ class MilvusVectorStore:
 
         ids = []
         for chunk in chunks:
-            # Get or compute binary vector
             if chunk.bq_vector is not None:
                 bq_vector = chunk.bq_vector
             elif chunk.embedding is not None:
@@ -312,7 +304,6 @@ class MilvusVectorStore:
             all_ids.extend(ids)
             print(f"Inserted batch {i // batch_size + 1}: {len(ids)} chunks")
 
-        # Rebuild index after bulk insert
         self._rebuild_vectors()
 
         return all_ids
@@ -329,7 +320,6 @@ class MilvusVectorStore:
         Returns:
             Array of Hamming distances
         """
-        # XOR query with all vectors
         xor = np.bitwise_xor(vectors, query)
 
         # Count set bits using lookup table
@@ -337,7 +327,6 @@ class MilvusVectorStore:
         lookup = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
         bit_counts = lookup[xor]
 
-        # Sum across bytes to get total Hamming distance
         return bit_counts.sum(axis=1)
 
     def _document_filter_indices(
@@ -378,7 +367,6 @@ class MilvusVectorStore:
         if not self._chunks:
             return []
 
-        # Rebuild vectors if dirty
         if self._vectors_dirty or self._vectors is None:
             self._rebuild_vectors()
 
@@ -389,14 +377,12 @@ class MilvusVectorStore:
         if len(valid_indices) == 0:
             return []
 
-        # Quantize query embedding and compute Hamming distances only for the scoped vectors.
         query_bq = float32_to_binary(query_embedding, self._bq_config)
         query_arr = np.frombuffer(query_bq, dtype=np.uint8)
         distances = self._hamming_distance_batch(
             query_arr, self._vectors[valid_indices]
         )
 
-        # Get top-k indices
         if len(distances) <= top_k:
             sorted_indices = np.argsort(distances)
         else:
@@ -404,7 +390,6 @@ class MilvusVectorStore:
             partition_indices = np.argpartition(distances, top_k)[:top_k]
             sorted_indices = partition_indices[np.argsort(distances[partition_indices])]
 
-        # Build results
         results = []
         for idx in sorted_indices[:top_k]:
             chunk_idx = valid_indices[idx]

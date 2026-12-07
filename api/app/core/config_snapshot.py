@@ -25,10 +25,6 @@ from typing import Any
 
 from .paths import bind_to_data_dir, is_stale, migrate_legacy_file
 
-# =============================================================================
-# Version Detection
-# =============================================================================
-
 def get_tool_versions() -> dict[str, str]:
     """Get versions of key libraries for reproducibility."""
     versions = {}
@@ -70,10 +66,6 @@ def compute_corpus_hash(document_hashes: list[str]) -> str:
     combined = "|".join(sorted_hashes)
     return hashlib.sha256(combined.encode()).hexdigest()[:16]
 
-
-# =============================================================================
-# Config Snapshot
-# =============================================================================
 
 @dataclass(frozen=True)
 class RetrievalSnapshot(ToDictMixin):
@@ -168,16 +160,13 @@ class ConfigSnapshot:
     snapshot_id: str  # SHA-256 of contents
     timestamp: str  # ISO format
 
-    # Configuration components
     model: ModelSnapshot
     retrieval: RetrievalSnapshot
     prompts: PromptSnapshot
 
-    # Corpus state
     corpus_hash: str
     corpus_doc_count: int
 
-    # Environment
     tool_versions: tuple[tuple[str, str], ...]  # Hashable version of dict
     random_seed: int | None
 
@@ -246,7 +235,6 @@ class ConfigSnapshot:
         corpus_hash = compute_corpus_hash(corpus_doc_hashes)
         tool_versions = tuple(sorted(get_tool_versions().items()))
 
-        # Compute snapshot ID from all components
         id_content = json.dumps({
             "model": model.to_dict(),
             "retrieval": retrieval.to_dict(),
@@ -268,10 +256,6 @@ class ConfigSnapshot:
             random_seed=random_seed,
         )
 
-
-# =============================================================================
-# Snapshot Store
-# =============================================================================
 
 class ConfigSnapshotStore:
     """Persistent storage for configuration snapshots."""
@@ -312,7 +296,6 @@ class ConfigSnapshotStore:
 
     def list_recent(self, limit: int = 20) -> list[dict[str, Any]]:
         """List recent snapshots with summary info."""
-        # Sort by timestamp descending
         sorted_snapshots = sorted(
             self._snapshots.values(),
             key=lambda x: x["timestamp"],
@@ -347,10 +330,6 @@ class ConfigSnapshotStore:
         self._save()
         return len(to_delete)
 
-
-# =============================================================================
-# Singleton
-# =============================================================================
 
 _snapshot_store: ConfigSnapshotStore | None = None
 

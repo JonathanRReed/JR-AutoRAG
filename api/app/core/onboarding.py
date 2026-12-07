@@ -297,7 +297,6 @@ class OnboardingFlow:
         for step in self.steps:
             if step.id == step_id:
                 step.completed = True
-                # Move to next incomplete step
                 for i, s in enumerate(self.steps):
                     if not s.completed:
                         self.current_step = i

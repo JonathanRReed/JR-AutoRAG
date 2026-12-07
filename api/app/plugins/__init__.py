@@ -26,10 +26,6 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
-# =============================================================================
-# Core Types
-# =============================================================================
-
 @dataclass
 class Chunk:
     """A text chunk with metadata."""
@@ -89,10 +85,6 @@ class ProcessContext:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-# =============================================================================
-# Plugin Base
-# =============================================================================
-
 class PluginType(Enum):
     """Types of plugins."""
     INGESTOR = "ingestor"
@@ -143,10 +135,6 @@ class Plugin(ABC):
         return True
 
 
-# =============================================================================
-# Ingestor Plugin
-# =============================================================================
-
 class IngestorPlugin(Plugin):
     """Plugin for ingesting documents of different formats."""
 
@@ -182,10 +170,6 @@ class IngestorPlugin(Plugin):
         return []
 
 
-# =============================================================================
-# Chunker Plugin
-# =============================================================================
-
 class ChunkerPlugin(Plugin):
     """Plugin for splitting text into chunks."""
 
@@ -206,10 +190,6 @@ class ChunkerPlugin(Plugin):
         """Estimate number of chunks without actually chunking."""
         return max(1, len(text) // config.chunk_size)
 
-
-# =============================================================================
-# Embedder Plugin
-# =============================================================================
 
 class EmbedderPlugin(Plugin):
     """Plugin for generating embeddings."""
@@ -242,10 +222,6 @@ class EmbedderPlugin(Plugin):
         return 100
 
 
-# =============================================================================
-# Retriever Plugin
-# =============================================================================
-
 class RetrieverPlugin(Plugin):
     """Plugin for retrieving relevant documents."""
 
@@ -276,10 +252,6 @@ class RetrieverPlugin(Plugin):
         return False
 
 
-# =============================================================================
-# Reranker Plugin
-# =============================================================================
-
 class RerankerPlugin(Plugin):
     """Plugin for re-ranking retrieved documents."""
 
@@ -305,10 +277,6 @@ class RerankerPlugin(Plugin):
         """Maximum passages to rerank at once."""
         return 100
 
-
-# =============================================================================
-# Compressor Plugin
-# =============================================================================
 
 class CompressorPlugin(Plugin):
     """Plugin for compressing context to reduce tokens."""
@@ -337,10 +305,6 @@ class CompressorPlugin(Plugin):
         return len(text) // 4  # Rough estimate
 
 
-# =============================================================================
-# Post-Processor Plugin
-# =============================================================================
-
 class PostProcessorPlugin(Plugin):
     """Plugin for post-processing answers."""
 
@@ -361,10 +325,6 @@ class PostProcessorPlugin(Plugin):
         """Execution order. Lower = earlier. Default 100."""
         return 100
 
-
-# =============================================================================
-# Plugin Registry
-# =============================================================================
 
 class PluginRegistry:
     """Registry for discovering and managing plugins."""
@@ -497,10 +457,6 @@ class PluginRegistry:
         return results
 
 
-# =============================================================================
-# Singleton Registry
-# =============================================================================
-
 _registry: PluginRegistry | None = None
 
 
@@ -511,10 +467,6 @@ def get_plugin_registry() -> PluginRegistry:
         _registry = PluginRegistry()
     return _registry
 
-
-# =============================================================================
-# Convenience Functions
-# =============================================================================
 
 def get_ingestor(name: str) -> IngestorPlugin | None:
     """Get an ingestor plugin by name."""
@@ -547,16 +499,13 @@ def get_reranker(name: str) -> RerankerPlugin | None:
 
 
 __all__ = [
-    # Types
     "Chunk",
     "RetrievalResult",
     "ChunkConfig",
     "ProcessContext",
     "PluginType",
     "PluginInfo",
-    # Base
     "Plugin",
-    # Plugin ABCs
     "IngestorPlugin",
     "ChunkerPlugin",
     "EmbedderPlugin",
@@ -564,10 +513,8 @@ __all__ = [
     "RerankerPlugin",
     "CompressorPlugin",
     "PostProcessorPlugin",
-    # Registry
     "PluginRegistry",
     "get_plugin_registry",
-    # Convenience
     "get_ingestor",
     "get_chunker",
     "get_embedder",

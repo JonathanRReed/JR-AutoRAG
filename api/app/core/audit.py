@@ -101,7 +101,6 @@ class AuditLog:
         self._log_dir = Path(log_dir) if log_dir else data_path(self.DEFAULT_LOG_SUBDIR)
         self._log_dir.mkdir(parents=True, exist_ok=True)
 
-        # In-memory buffer for recent entries
         self._buffer: list[AuditEntry] = []
         self._current_date: str | None = None
         self._current_file: Path | None = None
@@ -127,14 +126,11 @@ class AuditLog:
         """
         self._ensure_file_for_today()
 
-        # Write to file
         with open(self._current_file, "a") as f:
             f.write(json.dumps(entry.to_dict()) + "\n")
 
-        # Add to buffer
         self._buffer.append(entry)
 
-        # Trim buffer if too large
         if len(self._buffer) > self.MAX_ENTRIES_IN_MEMORY:
             self._buffer = self._buffer[-self.MAX_ENTRIES_IN_MEMORY:]
 
@@ -239,7 +235,6 @@ class AuditLog:
         Returns:
             List of matching entries (newest first)
         """
-        # First check in-memory buffer
         entries = []
         for entry in reversed(self._buffer):
             if self._matches_filter(entry, since, until, action, user_id):
@@ -247,13 +242,10 @@ class AuditLog:
                 if len(entries) >= limit:
                     return entries
 
-        # If need more, read from files
         if len(entries) < limit:
-            # Get list of log files
             log_files = sorted(self._log_dir.glob("audit_*.jsonl"), reverse=True)
 
             for log_file in log_files:
-                # Check if file date is in range
                 file_date_str = log_file.stem.replace("audit_", "")
                 try:
                     file_date = datetime.strptime(file_date_str, "%Y-%m-%d")
@@ -264,7 +256,6 @@ class AuditLog:
                 except ValueError:
                     continue
 
-                # Read file entries
                 file_entries = self._read_log_file(log_file)
                 for entry in reversed(file_entries):
                     if entry not in self._buffer and self._matches_filter(entry, since, until, action, user_id):  # Avoid duplicates
@@ -371,7 +362,6 @@ class AuditLog:
         }
 
 
-# Singleton instance
 _audit_instance: AuditLog | None = None
 
 

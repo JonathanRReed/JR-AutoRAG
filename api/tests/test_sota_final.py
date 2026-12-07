@@ -41,7 +41,6 @@ class TestBudgetPlanner:
     def test_minimal_budget(self):
         planner = BudgetPlanner()
         plan = planner.plan(BudgetClass.MINIMAL)
-        # Minimal budget constrains max iterations
         assert plan.max_iterations <= 2
         assert not plan.use_colbert
         assert not plan.use_graph

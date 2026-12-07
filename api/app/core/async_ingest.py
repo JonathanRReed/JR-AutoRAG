@@ -65,7 +65,6 @@ class IngestJob:
     result: dict[str, Any] | None = None
     error: str | None = None
 
-    # Internal
     _content: bytes = field(default=b"", repr=False)
     _metadata: dict[str, str] = field(default_factory=dict)
 
@@ -106,7 +105,6 @@ class JobStore:
             _metadata=metadata or {},
         )
 
-        # Evict oldest if at capacity
         if len(self._jobs) >= self._max_jobs:
             oldest_id = min(
                 self._jobs.keys(),
@@ -132,7 +130,6 @@ class JobStore:
         if status:
             jobs = [j for j in jobs if j.status == status]
 
-        # Sort by created_at descending
         jobs.sort(key=lambda j: j.created_at, reverse=True)
         return jobs[:limit]
 
@@ -186,7 +183,6 @@ class AsyncIngestManager:
         """Submit a new ingestion job and return immediately."""
         job = self._job_store.create(title, content, metadata)
 
-        # Start processing in background
         asyncio.create_task(self._process_job(job.id))
 
         return job
@@ -208,12 +204,10 @@ class AsyncIngestManager:
             if not job:
                 return
 
-            # Update status
             job.status = JobStatus.RUNNING
             job.started_at = time.time()
 
             try:
-                # Report extraction stage
                 job.progress = JobProgress(
                     current=0,
                     total=100,
@@ -229,7 +223,6 @@ class AsyncIngestManager:
                     job,
                 )
 
-                # Complete
                 job.status = JobStatus.COMPLETED
                 job.completed_at = time.time()
                 job.progress = JobProgress(
@@ -254,7 +247,6 @@ class AsyncIngestManager:
 
     def _run_ingest(self, job: IngestJob) -> None:
         """Run the actual ingestion (synchronous)."""
-        # Update progress
         job.progress = JobProgress(
             current=30,
             total=100,
@@ -263,7 +255,6 @@ class AsyncIngestManager:
         )
         self._report_progress(job)
 
-        # Call pipeline
         result = self._pipeline.ingest_file(
             title=job.title,
             content=job._content,
@@ -276,7 +267,6 @@ class AsyncIngestManager:
             "chunk_count": result.chunk_count,
         }
 
-        # Update progress
         job.progress = JobProgress(
             current=80,
             total=100,
@@ -317,7 +307,6 @@ class AsyncIngestManager:
         return False
 
 
-# Global manager instance
 _manager: AsyncIngestManager | None = None
 
 

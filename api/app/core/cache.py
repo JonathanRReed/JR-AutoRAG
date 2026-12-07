@@ -102,13 +102,11 @@ class LRUCache(Generic[T]):
 
             entry = self._cache[cache_key]
 
-            # Check expiration
             if entry.is_expired:
                 del self._cache[cache_key]
                 self._misses += 1
                 return None
 
-            # Move to end (most recently used)
             self._cache.move_to_end(cache_key)
             entry.touch()
             self._hits += 1
@@ -119,15 +117,12 @@ class LRUCache(Generic[T]):
         """Set item in cache."""
         cache_key = self._make_key(key)
         with self._lock:
-            # Remove if exists
             if cache_key in self._cache:
                 del self._cache[cache_key]
 
-            # Evict oldest if at capacity
             while len(self._cache) >= self._max_size:
                 self._cache.popitem(last=False)
 
-            # Add new entry
             self._cache[cache_key] = CacheEntry(
                 key=cache_key,
                 value=value,
@@ -341,7 +336,6 @@ class CacheManager:
         }
 
 
-# Global cache manager instance
 _cache_manager: CacheManager | None = None
 
 

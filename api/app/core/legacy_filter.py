@@ -323,7 +323,6 @@ def _is_markup(layout: _Layout, pos: int) -> bool:
         and not layout.in_open_script(pos)
     ):
         return True
-    # javascript: as an attribute value.
     if _ATTRIBUTE_VALUE_START.search(before) and _JS_CALL.match(text, end):
         return True
     # onclick= / onerror=: inside an open tag, the attribute value follows.

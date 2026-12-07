@@ -111,7 +111,6 @@ async def test_query_builds_the_graph_on_demand_and_reports_extraction_progress(
 
     extraction = [e for e in events if e["stage"] == "extracting_graph"]
     assert extraction, "extraction progress reached the caller"
-    # The builder's per-chunk detail is passed through, not replaced.
     assert any(e.get("detail", "").startswith("Found 2 entities") for e in extraction)
     assert any(e["stage"] == "summarizing_communities" for e in events)
 

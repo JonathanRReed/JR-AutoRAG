@@ -31,11 +31,9 @@ class TokenBucket:
         now = time.time()
         elapsed = now - self.last_update
 
-        # Refill tokens based on elapsed time
         self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_rate)
         self.last_update = now
 
-        # Try to consume
         if self.tokens >= tokens_needed:
             self.tokens -= tokens_needed
             return True
@@ -155,7 +153,6 @@ class RateLimiter:
             return 0.0
 
         bucket = self._get_bucket(key)
-        # Update without consuming to get current state
         now = time.time()
         elapsed = now - bucket.last_update
         current_tokens = min(bucket.capacity, bucket.tokens + elapsed * bucket.refill_rate)
@@ -216,7 +213,6 @@ class RateLimiter:
         }
 
 
-# Singleton instance
 _rate_limiter: RateLimiter | None = None
 
 

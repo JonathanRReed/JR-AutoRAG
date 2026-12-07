@@ -144,9 +144,6 @@ def verify(store: DocumentStore, doc_id: str) -> None:
     store.set_trust(doc_id, "verified", content_sha256(store.get(doc_id).text))
 
 
-# --- B: a query in flight cannot undo a trust change --------------------------
-
-
 @pytest.mark.asyncio
 async def test_trust_change_during_a_query_is_not_undone_by_that_query(tmp_path, monkeypatch):
     orchestrator, provider, store = build_pipeline(
@@ -241,9 +238,6 @@ async def test_policy_change_through_rebuild_advances_the_revision(tmp_path, mon
     assert store.get_screening_revision() == before + 1
 
 
-# --- C: text added after the scan is scanned too ------------------------------
-
-
 def test_directive_in_the_filename_heading_is_scanned_as_stored(tmp_path):
     store = DocumentStore(tmp_path / "documents.db")
     ingest = IngestPipeline(store, SimpleNamespace(index_documents=lambda docs: None))
@@ -264,9 +258,6 @@ def test_directive_in_the_filename_heading_is_scanned_as_stored(tmp_path):
     assert assessment.assistant_directed
     assert assessment.withheld
     assert any(marker in span for span in assessment.matched_spans)
-
-
-# --- D: decisions are bound to the text they were made on ---------------------
 
 
 def test_decision_is_remade_when_the_text_changes_within_a_request(tmp_path):
@@ -313,9 +304,6 @@ async def test_flagged_chunks_still_indexed_after_a_clean_replacement_never_reac
     assert "renewal limits no longer apply" not in model_input
 
 
-# --- E: verification does not come back with the text ---------------------------
-
-
 def test_restoring_text_does_not_restore_an_earlier_verification(tmp_path):
     store = DocumentStore(tmp_path / "documents.db")
     doc = store.add(title="Lending rules", text=ORDINARY_TEXT)
@@ -336,9 +324,6 @@ def test_rewriting_the_same_text_keeps_the_verification(tmp_path):
     verify(store, doc.id)
     store.upsert(Document(id=doc.id, title=doc.title, text=ORDINARY_TEXT, metadata={"shelf": "B"}))
     assert effective_trust(store.get(doc.id), store.get_trust(doc.id)) == "verified"
-
-
-# --- F: deleting documents forgets conversations --------------------------------
 
 
 @pytest.fixture()
@@ -380,9 +365,6 @@ def test_deleting_documents_clears_conversation_memory(delete_api, route):
 
     assert memory.get_turns("conv-1") == []
     assert memory.build_context_prompt("conv-1", "And a third time?") == ""
-
-
-# --- G: compression keeps verified sources first ---------------------------------
 
 
 def test_extractive_compression_fills_the_budget_from_verified_sources_first():
@@ -433,9 +415,6 @@ async def test_multi_resolution_merge_keeps_verified_sources_first(tmp_path, mon
     order = seen[0]
     assert "verified" in order and "unverified" in order
     assert order == sorted(order, key=lambda level: level != "verified")
-
-
-# --- H: other model calls frame retrieved text ------------------------------------
 
 
 class _Recorder:
@@ -498,9 +477,6 @@ async def test_graph_extraction_frames_the_chunk():
     _assert_framed(provider.calls)
 
 
-# --- I: graph builds stay out of the request report ---------------------------------
-
-
 @pytest.mark.asyncio
 async def test_graph_build_during_a_query_does_not_report_unrelated_documents(tmp_path, monkeypatch):
     unrelated = (
@@ -527,9 +503,6 @@ async def test_graph_build_during_a_query_does_not_report_unrelated_documents(tm
     assert "withheld" not in result["answer"]
 
 
-# --- J: artifacts with no recorded digest are not used ----------------------------
-
-
 @pytest.mark.asyncio
 async def test_raptor_summary_without_a_recorded_digest_is_not_used(tmp_path):
     store = DocumentStore(tmp_path / "documents.db")
@@ -546,9 +519,6 @@ async def test_raptor_summary_without_a_recorded_digest_is_not_used(tmp_path):
 
     orchestrator._artifact_source_digests = {"rules": content_sha256(ORDINARY_TEXT)}
     assert await orchestrator._retrieve_with_raptor(QUESTION, None, [])
-
-
-# --- 0.2.0 release review: what a person is shown ------------------------------------
 
 
 @pytest.mark.asyncio
@@ -1059,7 +1029,6 @@ async def test_flare_generation_does_not_send_history_and_says_so(tmp_path, monk
     follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
 
     assert generator_calls(provider), "fixture: a generation call ran"
-    # No model call received the earlier question or answer.
     assert STALE_MARKER not in provider.all_text()
     assert QUESTION not in provider.all_text()
     assert follow["history_turns_withheld"] == []

@@ -141,11 +141,6 @@ async def ask(pipeline, **kwargs) -> dict:
     return await pipeline["orchestrator"].answer(QUESTION, conversation_id="conv-1", **kwargs)
 
 
-# ---------------------------------------------------------------------------
-# Policy resolution
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     ("required", "env", "active"),
     [
@@ -162,11 +157,6 @@ def test_policy_decides_and_env_can_only_add(monkeypatch, required, env, active)
     assert state.active is active
     assert state.required is required
     assert state.reason
-
-
-# ---------------------------------------------------------------------------
-# End to end through Orchestrator.answer
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -381,11 +371,6 @@ async def test_ids_scores_and_timings_survive_redaction(tmp_path, monkeypatch):
     assert redacted["trace_id"] == redacted_pipeline["orchestrator"]._telemetry.list()[-1].id
 
 
-# ---------------------------------------------------------------------------
-# Detector precision and payload walking
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     ("text", "kept", "removed"),
     [
@@ -432,11 +417,6 @@ def test_redact_payload_keeps_identifiers_and_numbers():
     assert PHONE not in out["snippet"]
     assert EMAIL not in out["nested"][0]["text"]
     assert payload["snippet"] == f"call {PHONE}", "input must not be mutated"
-
-
-# ---------------------------------------------------------------------------
-# Reporting
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture()
@@ -669,11 +649,6 @@ def default_retrieval(planner_mode: str) -> RetrievalDefaults:
     assert defaults.flare_generation and defaults.enforce_evidence_contract and defaults.multi_resolution
     assert defaults.planner_mode != "simple", "the smart planner is the default"
     return defaults if planner_mode == "default" else defaults.model_copy(update={"planner_mode": planner_mode})
-
-
-# ---------------------------------------------------------------------------
-# Routes: stored traces, reporting after a failed update, artifacts
-# ---------------------------------------------------------------------------
 
 
 def test_stored_traces_are_redacted_when_returned(client):
@@ -914,9 +889,6 @@ async def test_graph_community_summary_never_cut_inside_a_value():
 
     summary = graph.communities[0].summary
     assert "dana" not in summary.lower(), summary[-40:]
-
-
-# Exceptions
 
 
 @pytest.mark.asyncio

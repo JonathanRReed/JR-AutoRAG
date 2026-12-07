@@ -45,7 +45,6 @@ class SelfReflector:
     - Signs of hallucination
     """
 
-    # Patterns indicating uncertainty
     UNCERTAINTY_PATTERNS = [
         r"\bi('m| am) not (sure|certain)\b",
         r"\bI don't (know|have|think)\b",
@@ -60,7 +59,6 @@ class SelfReflector:
         r"\bcannot (find|determine|answer)\b",
     ]
 
-    # Patterns indicating the model is refusing to answer
     REFUSAL_PATTERNS = [
         r"\bI cannot\b",
         r"\bI'm unable to\b",
@@ -121,7 +119,6 @@ class SelfReflector:
         suggestions: list[str] = []
         confidence = 1.0
 
-        # Check answer length
         answer_len = len(answer)
         if answer_len < self.MIN_ANSWER_LENGTH:
             issues.append("Answer is very short")
@@ -131,7 +128,6 @@ class SelfReflector:
             issues.append("Answer may be overly verbose")
             confidence -= 0.1
 
-        # Check for uncertainty language
         uncertainty_count = self._count_uncertainty(answer)
         if uncertainty_count >= 3:
             issues.append(f"High uncertainty language ({uncertainty_count} markers)")
@@ -141,26 +137,22 @@ class SelfReflector:
             issues.append(f"Some uncertainty detected ({uncertainty_count} markers)")
             confidence -= 0.15
 
-        # Check for refusal patterns
         refusal_count = self._count_refusals(answer)
         if refusal_count >= 2:
             issues.append("Answer indicates insufficient information")
             confidence -= 0.4
             suggestions.append("Try different search terms")
 
-        # Check evidence support
         if len(chunks) < self.min_chunks_for_confidence:
             issues.append(f"Only {len(chunks)} evidence chunks (minimum: {self.min_chunks_for_confidence})")
             confidence -= 0.2
             suggestions.append("Increase retrieval depth")
 
-        # Check for citations in answer
         citation_count = self._count_citations(answer)
         if citation_count == 0 and len(chunks) > 0:
             issues.append("No citations in answer despite having evidence")
             confidence -= 0.1
 
-        # Check query terms appear in answer
         query_terms = set(re.findall(r'\b[a-z]{4,}\b', query.lower()))
         answer_terms = set(re.findall(r'\b[a-z]{4,}\b', answer.lower()))
         term_overlap = len(query_terms & answer_terms) / len(query_terms) if query_terms else 0
@@ -168,10 +160,8 @@ class SelfReflector:
             issues.append("Low overlap between query and answer terms")
             confidence -= 0.15
 
-        # Clamp confidence
         confidence = max(0.0, min(1.0, confidence))
 
-        # Determine quality level
         if confidence >= 0.8:
             quality = AnswerQuality.HIGH
         elif confidence >= 0.6:
@@ -181,7 +171,6 @@ class SelfReflector:
         else:
             quality = AnswerQuality.INSUFFICIENT
 
-        # Determine if retry is warranted
         should_retry = (
             quality in (AnswerQuality.LOW, AnswerQuality.INSUFFICIENT)
             and confidence < self.min_confidence_threshold

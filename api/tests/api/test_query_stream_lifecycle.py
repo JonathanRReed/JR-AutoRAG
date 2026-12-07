@@ -349,9 +349,6 @@ def test_closed_channel_ignores_late_callbacks() -> None:
     assert channel.buffered == 0
 
 
-# --- Byte-bounded storage under a token flood --------------------------------
-
-
 def stored_bytes(channel) -> int:
     """Bytes the channel is holding, measured from its storage, not its counters.
 
@@ -492,9 +489,6 @@ async def test_live_consumer_receives_every_token_in_order_without_truncation() 
     assert tokens == "".join(f"t{i};" for i in range(300))
     assert all(e["type"] != "stream_truncated" for e in received)
     assert received[-1] == {"type": "result", "data": {"answer": "ok"}}
-
-
-# --- A producer that outlives the cancel grace period ------------------------
 
 
 @pytest.mark.asyncio

@@ -119,12 +119,10 @@ def test_replacing_content_resets_trust(pipeline):
     verify(store, result.document_id)
     assert trust_of(store, result.document_id) == "verified"
 
-    # Unchanged content: incremental ingest skips, trust stays.
     skipped = ingest.ingest_incremental("Clinic hours", PLAIN_TEXT)
     assert skipped.was_modified is False
     assert trust_of(store, result.document_id) == "verified"
 
-    # Re-ingest with different text under the same title.
     ingest.ingest_incremental("Clinic hours", PLAIN_TEXT + " Closed on public holidays.")
     assert trust_of(store, result.document_id) == "unverified"
 
@@ -146,9 +144,6 @@ def test_upsert_with_new_text_reads_unverified(pipeline):
 def test_strip_only_touches_server_owned_keys():
     stripped = strip_server_owned_metadata(dict(FORGED, prompt_injection_attempts="9", poison_flags="x"))
     assert stripped == {"trusted": "true", "department": "clinic"}
-
-
-# --- FIX 1: authority never comes from metadata that already exists ---------
 
 
 def _forged_authority_metadata(text: str) -> dict[str, str]:
@@ -219,15 +214,13 @@ def test_existing_database_with_forged_trust_and_scan_opens_unverified_and_is_re
 
     for doc in store.list():
         assert trust_of(store, doc.id) == "unverified"
-        # Server-owned keys are gone from the stored row; free-form keys stay.
         assert not set(doc.metadata) & {"trust_level", "trust_content_sha256", "directive_detected",
                                         "directive_scan_version", "directive_scan_sha256"}
         assert doc.metadata["department"] == "clinic"
     assessments = _assess_all(store, ["doc-a", "doc-b"])
-    assert sorted(recording_detector) == sorted([DIRECTED_TEXT, PLAIN_TEXT])  # both rescanned
+    assert sorted(recording_detector) == sorted([DIRECTED_TEXT, PLAIN_TEXT])
     assert all(a.withheld and a.trust_level == "unverified" for a in assessments.values())
 
-    # The cleanup ran once and is recorded in the database.
     marker = sqlite3.connect(path).execute(
         "SELECT COUNT(*) FROM meta WHERE key = 'authority_metadata_cleanup_v1'"
     ).fetchone()[0]
@@ -261,9 +254,6 @@ def test_metadata_written_after_cleanup_still_carries_no_authority(tmp_path, rec
     assert trust_of(store, "doc-a") == "unverified"
     assert _assess_all(store, ["doc-a"])["doc-a"].withheld
     assert recording_detector == [DIRECTED_TEXT]
-
-
-# --- FIX 5: atomic trust and processing-state writes -------------------------
 
 
 def test_processing_status_write_keeps_concurrent_text_and_trust(tmp_path):
@@ -354,7 +344,6 @@ def test_trust_change_clears_conversation_memory(api):
 def test_trust_endpoint_returns_409_when_the_text_changed(api, monkeypatch):
     client, store, doc, invalidations = api
 
-    # The operator reviewed an older text.
     stale = client.put(
         f"/documents/{doc.id}/trust",
         json={"trust_level": "verified", "content_sha256": content_sha256("an older text")},

@@ -105,7 +105,6 @@ export function PresetSelector({ value, onChange, disabled, compact }: PresetSel
                     );
                 })}
             </div>
-            {/* Feature badges for selected preset */}
             <div className="flex flex-wrap gap-1 mt-2">
                 {presets.find(p => p.level === value)?.features.map((feature) => (
                     <span

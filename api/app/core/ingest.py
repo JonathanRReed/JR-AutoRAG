@@ -174,7 +174,6 @@ class IngestPipeline:
         augmented_text = self._append_langextract_sections(sanitized_text, langextract_result.get("synthetic_sections", []))
         self._apply_langextract_metadata(meta, langextract_result)
 
-        # Compute content hash for change detection (A1)
         content_hash = self._compute_content_hash(augmented_text)
         meta["content_hash"] = content_hash
 
@@ -324,12 +323,10 @@ class IngestPipeline:
         """
         content_hash = self._compute_content_hash(text)
 
-        # Check if document exists with same hash
         existing = self._store.get_by_title(title)
         if existing:
             existing_hash = existing.metadata.get("content_hash", "")
             if existing_hash == content_hash:
-                # Document unchanged - skip re-processing
                 return IngestResult(
                     document_id=existing.id,
                     title=existing.title,
@@ -568,7 +565,6 @@ class IngestPipeline:
         the simple header prepend if enrichment fails.
         """
         try:
-            # Build Chunk objects with positions for the enricher
             chunk_objs: list[Chunk] = []
             char_pos = 0
             for i, text in enumerate(chunks):
@@ -609,7 +605,6 @@ class IngestPipeline:
             if "date" in metadata:
                 header_parts.append(f"[Date: {metadata['date']}]")
             elif "uploaded_at" in metadata:
-                # Use upload date if no explicit date
                 upload_date = metadata["uploaded_at"][:10]  # YYYY-MM-DD
                 header_parts.append(f"[Date: {upload_date}]")
             if "author" in metadata:
@@ -825,7 +820,6 @@ class IngestPipeline:
             except Exception as exc:
                 print(f"Error extracting Word text: {exc}")
 
-        # Fallback: parse the document.xml from the docx zip
         try:
             with zipfile.ZipFile(io.BytesIO(content)) as archive:
                 xml_data = archive.read("word/document.xml")

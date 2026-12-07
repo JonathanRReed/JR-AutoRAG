@@ -34,10 +34,6 @@ def cache_clear():
     return cache.stats()
 
 
-# ============================================================================
-# Observability Dashboard Endpoints (Tier 2)
-# ============================================================================
-
 @router.get("/metrics")
 def get_metrics(container: ServiceContainer = Depends(get_container)):
     """Get comprehensive metrics for dashboard display.

@@ -40,12 +40,10 @@ def test_forged_boundaries_in_passages_and_titles_are_escaped() -> None:
     block = render_evidence_block(_passages(boundary), boundary)
     lines = block.splitlines()
 
-    # Exactly one opening, one closing, and one label per real source.
     assert lines[0] == f"<<<{boundary} BEGIN>>>"
     assert lines[-1] == f"<<<{boundary} END>>>"
     assert block.count(boundary) == 4
     assert sum(1 for line in lines if line.startswith(f"<<<{boundary} SOURCE")) == 2
-    # No other line can pass for a boundary or a label.
     assert not any(line.startswith("<<<") for line in lines[1:-1] if boundary not in line)
     assert "<<<EVIDENCE-0000000000000000" not in block
     # The forged title stays on its label line and cannot claim trust.

@@ -632,7 +632,6 @@ export type DemoSeedResponse = {
     demo_mode: boolean;
 };
 
-// Preset system types
 export type PresetLevel = "turbo" | "fast" | "balanced" | "thorough" | "ultra_accurate";
 
 export type PresetInfo = {

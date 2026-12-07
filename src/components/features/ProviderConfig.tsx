@@ -188,7 +188,6 @@ export function ProviderConfig({
       </CardHeader>
       <CardContent className="pt-6 space-y-6">
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-[240px_1fr]">
-          {/* Profiles Sidebar */}
           <div className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
             <div className="space-y-2">
               <Label htmlFor="active-provider-profile">Active Profile</Label>
@@ -240,7 +239,6 @@ export function ProviderConfig({
             )}
           </div>
 
-          {/* Config Fields */}
           <div className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">

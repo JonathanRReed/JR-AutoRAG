@@ -28,10 +28,6 @@ from typing import Any
 logger = logging.getLogger("autorag.pii")
 
 
-# =============================================================================
-# PII Types
-# =============================================================================
-
 class PIIType(Enum):
     """Types of PII that can be detected."""
     EMAIL = "email"
@@ -85,11 +81,6 @@ class DetectionResult:
         }
 
 
-# =============================================================================
-# Detection Patterns
-# =============================================================================
-
-# Compiled regex patterns for PII detection
 PII_PATTERNS = {
     PIIType.EMAIL: re.compile(
         r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b',
@@ -256,10 +247,6 @@ SENSITIVE_KEYWORDS = {
 }
 
 
-# =============================================================================
-# PII Detector
-# =============================================================================
-
 class PIIDetector:
     """Detect PII in text.
 
@@ -296,7 +283,6 @@ class PIIDetector:
         matches = []
         uuid_spans = [m.span() for m in _UUID.finditer(text)]
 
-        # Run pattern-based detection
         for pii_type, pattern in PII_PATTERNS.items():
             if pii_type not in self.enabled_types:
                 continue
@@ -333,11 +319,9 @@ class PIIDetector:
                         confidence=confidence,
                     ))
 
-        # Check for sensitive keywords
         text_lower = text.lower()
         for keyword in SENSITIVE_KEYWORDS:
             if keyword in text_lower:
-                # Find positions
                 pos = 0
                 while True:
                     idx = text_lower.find(keyword, pos)
@@ -352,7 +336,6 @@ class PIIDetector:
                     ))
                     pos = idx + 1
 
-        # Remove duplicates and sort by position
         seen = set()
         unique_matches = []
         for m in sorted(matches, key=lambda x: x.start):
@@ -384,7 +367,6 @@ class PIIDetector:
             return 0.9
 
         elif pii_type == PIIType.CREDIT_CARD:
-            # Luhn algorithm check
             digits = re.sub(r'\D', '', text)
             if len(digits) not in (15, 16):
                 return 0.0
@@ -393,7 +375,6 @@ class PIIDetector:
             return 0.3
 
         elif pii_type == PIIType.IP_ADDRESS:
-            # Check octets are valid (0-255)
             parts = text.split('.')
             try:
                 if all(0 <= int(p) <= 255 for p in parts):
@@ -406,14 +387,12 @@ class PIIDetector:
             return 0.5
 
         elif pii_type == PIIType.PHONE:
-            # Validate phone number format
             digits = re.sub(r'\D', '', text)
             if len(digits) < 7 or len(digits) > 15:
                 return 0.0
             return 0.8
 
         elif pii_type == PIIType.EMAIL:
-            # Basic email validation
             if '@' in text and '.' in text:
                 return 0.95
             return 0.0
@@ -463,7 +442,6 @@ class PIIDetector:
 
         redacted = text
         for match in sorted_matches:
-            # Use type-specific replacement if desired
             repl = f"[{match.pii_type.value.upper()}_REDACTED]"
             redacted = redacted[:match.start] + repl + redacted[match.end:]
 
@@ -506,10 +484,6 @@ class PIIDetector:
 
         return masked
 
-
-# =============================================================================
-# Redaction policy
-# =============================================================================
 
 PII_REDACT_ENV = "AUTORAG_PII_REDACT"
 _TRUTHY = {"true", "1", "yes", "on"}
@@ -1039,10 +1013,6 @@ def redact_payload(
         return (items if isinstance(value, list) else tuple(items)), changed
     return value, False
 
-
-# =============================================================================
-# Singleton
-# =============================================================================
 
 _pii_detector: PIIDetector | None = None
 

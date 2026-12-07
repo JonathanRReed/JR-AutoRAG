@@ -216,7 +216,6 @@ STRICT FORMATTING RULES:
                 if json_block_match:
                     clean_response = json_block_match.group(1)
                 else:
-                    # Fallback: Find first { and last }
                     json_match = re.search(r'(\{[\s\S]*\})', clean_response)
                     if json_match:
                         clean_response = json_match.group(1)
@@ -224,7 +223,7 @@ STRICT FORMATTING RULES:
                 data = _parse_llm_json(clean_response)
                 if data is None:
                     if attempt < 2:
-                        continue  # Retry on parse error
+                        continue
                     raise ValueError(f"Failed to parse JSON: {clean_response[:100]}...")
 
                 entities = []
@@ -265,7 +264,6 @@ STRICT FORMATTING RULES:
                 return entities, relationships
 
             except Exception as e:
-                # Backoff slightly on failure
                 await asyncio.sleep(0.5 * (attempt + 1))
                 if attempt == 2:
                     # Provide more descriptive error details for debugging
@@ -358,19 +356,15 @@ STRICT FORMATTING RULES:
 
         await asyncio.gather(*(process_chunk(c) for c in chunks))
 
-        # Merge entities with same name
         for entity in all_entities:
             norm_name = self._normalize_name(entity.name)
             if norm_name in self.entities:
-                # Merge mentions
                 self.entities[norm_name].mentions.extend(entity.mentions)
             else:
                 self.entities[norm_name] = entity
 
-        # Add relationships
         self.relationships.extend(all_relationships)
 
-        # Build NetworkX graph
         self._build_networkx_graph()
 
     def _build_networkx_graph(self) -> None:
@@ -380,7 +374,6 @@ STRICT FORMATTING RULES:
 
             self._graph = nx.Graph()
 
-            # Add entity nodes
             for name, entity in self.entities.items():
                 self._graph.add_node(
                     name,
@@ -389,14 +382,12 @@ STRICT FORMATTING RULES:
                     mentions=len(entity.mentions),
                 )
 
-            # Add relationship edges
             for rel in self.relationships:
                 source_norm = self._normalize_name(rel.source)
                 target_norm = self._normalize_name(rel.target)
 
                 if source_norm in self.entities and target_norm in self.entities:
                     if self._graph.has_edge(source_norm, target_norm):
-                        # Increase weight for existing edge
                         self._graph[source_norm][target_norm]['weight'] += rel.weight
                     else:
                         self._graph.add_edge(
@@ -421,12 +412,10 @@ STRICT FORMATTING RULES:
         try:
             import networkx as nx
 
-            # Try Louvain algorithm first
             try:
                 from networkx.algorithms.community import louvain_communities
                 communities_set = louvain_communities(self._graph, seed=42)
             except (ImportError, AttributeError):
-                # Fall back to connected components
                 communities_set = list(nx.connected_components(self._graph))
 
             self.communities = []
@@ -478,14 +467,12 @@ STRICT FORMATTING RULES:
                     on_progress("summarizing_communities", processed_communities, total_communities)
                 return
 
-            # Build entity descriptions
             entity_info = []
             for name in community.entities[:10]:  # Limit to 10 entities
                 if name in self.entities:
                     entity = self.entities[name]
                     entity_info.append(f"- {entity.name} ({entity.type.value}): {entity.description}")
 
-            # Get relationships within community
             community_rels = []
             community_set = set(community.entities)
             for rel in self.relationships[:20]:  # Limit relationships
@@ -536,7 +523,6 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
 
         scored_entities = []
         for name, entity in self.entities.items():
-            # Score by term overlap with name and description
             entity_terms = set(re.findall(r'\b[a-z]{3,}\b', name.lower()))
             entity_terms.update(re.findall(r'\b[a-z]{3,}\b', entity.description.lower()))
 
@@ -544,7 +530,6 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
             if overlap > 0:
                 scored_entities.append((entity, overlap))
 
-        # Sort by score and return top_k
         scored_entities.sort(key=lambda x: x[1], reverse=True)
         return [e for e, _ in scored_entities[:top_k]]
 
@@ -564,12 +549,10 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
 
         try:
 
-            # Find starting entities
             start_entities = self.query_entities(query, top_k=3)
             if not start_entities:
                 return []
 
-            # BFS traversal up to N hops
             visited_chunks: set[str] = set()
             visited_entities: set[str] = set()
 
@@ -582,11 +565,9 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
                     continue
                 visited_entities.add(entity_name)
 
-                # Add chunks where this entity is mentioned
                 if entity_name in self.entities:
                     visited_chunks.update(self.entities[entity_name].mentions)
 
-                # Add neighbors if within hop limit
                 if depth < hops and entity_name in self._graph:
                     for neighbor in self._graph.neighbors(entity_name):
                         if neighbor not in visited_entities:
@@ -616,7 +597,6 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
             "neighbors": [],
         }
 
-        # Get relationships involving this entity
         for rel in self.relationships:
             src_norm = self._normalize_name(rel.source)
             tgt_norm = self._normalize_name(rel.target)
@@ -629,7 +609,6 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
                     "description": rel.description,
                 })
 
-        # Get neighbor entities from graph
         if self._graph and norm_name in self._graph:
             for neighbor in self._graph.neighbors(norm_name):
                 if neighbor in self.entities:

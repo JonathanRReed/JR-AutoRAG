@@ -27,10 +27,6 @@ from app.core.reflection import AnswerQuality, ReflectionResult, SelfReflector
 from app.core.smart_planner import QueryType, SmartPlanner
 from app.schemas.config import AppConfig, RetrievalDefaults
 
-# ============================================================================
-# Test Fixtures
-# ============================================================================
-
 @pytest.fixture
 def app_config():
     """Create a test AppConfig."""
@@ -97,10 +93,6 @@ def sample_chunks():
     ]
 
 
-# ============================================================================
-# 1. CACHE STAGE TESTS
-# ============================================================================
-
 class TestCacheStage:
     """Tests for the caching layer."""
 
@@ -110,9 +102,9 @@ class TestCacheStage:
 
         cache.set("key1", "value1")
         cache.set("key2", "value2")
-        cache.set("key3", "value3")  # Should evict key1
+        cache.set("key3", "value3")
 
-        assert cache.get("key1") is None  # Evicted
+        assert cache.get("key1") is None
         assert cache.get("key2") == "value2"
         assert cache.get("key3") == "value3"
         assert cache.size == 2
@@ -125,7 +117,7 @@ class TestCacheStage:
         assert cache.get("key1") == "value1"
 
         time.sleep(0.15)  # Wait for expiration
-        assert cache.get("key1") is None  # Expired
+        assert cache.get("key1") is None
 
     def test_embedding_cache(self):
         """Test embedding cache operations."""
@@ -137,13 +129,8 @@ class TestCacheStage:
         result = cache.get("test query")
         assert result == embedding
 
-        # Different text should miss
         assert cache.get("different query") is None
 
-
-# ============================================================================
-# 2. PLANNING STAGE TESTS
-# ============================================================================
 
 class TestPlanningStage:
     """Tests for the planning/query analysis stage."""
@@ -156,19 +143,15 @@ class TestPlanningStage:
         analysis = planner.analyze_query("Define Python programming language")
         assert analysis.query_type == QueryType.FACTUAL
 
-        # Comparative
         analysis = planner.analyze_query("Python vs JavaScript")
         assert analysis.query_type == QueryType.COMPARATIVE
 
-        # Procedural
         analysis = planner.analyze_query("How to install Python?")
         assert analysis.query_type == QueryType.PROCEDURAL
 
-        # Analytical
         analysis = planner.analyze_query("Why is Python popular?")
         assert analysis.query_type == QueryType.ANALYTICAL
 
-        # Summary
         analysis = planner.analyze_query("Explain machine learning")
         assert analysis.query_type == QueryType.SUMMARY
 
@@ -176,10 +159,8 @@ class TestPlanningStage:
         """Test complexity scoring."""
         planner = SmartPlanner(app_config)
 
-        # Simple query
         simple = planner.analyze_query("What is Python?")
 
-        # Complex query
         complex_q = planner.analyze_query(
             "Compare Python and JavaScript for web development, "
             "considering performance, ecosystem, and learning curve. "
@@ -188,10 +169,6 @@ class TestPlanningStage:
 
         assert complex_q.complexity_score > simple.complexity_score
 
-
-# ============================================================================
-# 3. GATHERER STAGE TESTS
-# ============================================================================
 
 class TestGathererStage:
     """Tests for the evidence gathering stage."""
@@ -216,14 +193,9 @@ class TestGathererStage:
             document_ids=["doc1"]
         )
 
-        # Should only return chunks from doc1
         for chunk in evidence.chunks:
             assert "doc1" in chunk.id
 
-
-# ============================================================================
-# 4. RETRIEVAL STAGE TESTS
-# ============================================================================
 
 class TestRetrievalStage:
     """Tests for the hybrid retrieval stage."""
@@ -297,10 +269,6 @@ class TestRetrievalStage:
         assert results == []
 
 
-# ============================================================================
-# 6. GENERATION STAGE TESTS (Mocked)
-# ============================================================================
-
 class TestGenerationStage:
     """Tests for the generation stage (with mocked providers)."""
 
@@ -351,10 +319,6 @@ class TestGenerationStage:
         assert isinstance(provider, OllamaCloudProvider)
         assert provider.base_url == "http://10.0.0.6:11434"
 
-
-# ============================================================================
-# 7. REFLECTION STAGE TESTS
-# ============================================================================
 
 class TestReflectionStage:
     """Tests for the self-reflection stage."""
@@ -438,16 +402,14 @@ class TestReflectionStage:
         """Test reflection correctly decides when to retry."""
         reflector = SelfReflector(min_confidence_threshold=0.5)
 
-        # Low quality should trigger retry
         bad_answer = "I don't know. Maybe?"
 
         result = reflector.reflect(
             answer=bad_answer,
             query="What is machine learning?",
-            chunks=[],  # No evidence
+            chunks=[],
         )
 
-        # Should recommend retry for low confidence + low quality
         if result.confidence < 0.5 and result.quality in [AnswerQuality.LOW, AnswerQuality.INSUFFICIENT]:
             assert result.should_retry
 
@@ -455,7 +417,6 @@ class TestReflectionStage:
         """Test reflection checks for citations."""
         reflector = SelfReflector()
 
-        # Answer without citations despite having evidence
         no_citations = (
             "Python is a programming language used for many purposes. "
             "It has libraries for data science and web development. "

@@ -70,17 +70,14 @@ class CriticResult:
 @dataclass
 class SelfRAGConfig:
     """Configuration for Self-RAG critic."""
-    # Thresholds for regeneration
     min_support_for_accept: SupportScore = SupportScore.PARTIALLY_SUPPORTED
     min_utility_for_accept: UtilityScore = UtilityScore.ADEQUATE
     max_regeneration_attempts: int = 2
 
-    # Enable/disable specific checks
     check_relevance: bool = True
     check_support: bool = True
     check_utility: bool = True
 
-    # LLM settings
     use_llm_critic: bool = True
     fallback_to_heuristic: bool = True
 
@@ -150,7 +147,6 @@ SUGGESTIONS: [comma-separated improvements]"""
         """
         self.config = config or SelfRAGConfig()
 
-        # Heuristic patterns for fallback
         self._unsupported_patterns = [
             re.compile(r'\b(I think|I believe|probably|might be)\b', re.I),
             re.compile(r'\b(generally|typically|usually)\b', re.I),
@@ -227,38 +223,32 @@ SUGGESTIONS: [comma-separated improvements]"""
         chunks: list[EvidenceChunk],
     ) -> CriticResult:
         """Parse LLM critique response into CriticResult."""
-        # Extract relevance
         rel_match = re.search(r'RELEVANCE:\s*(RELEVANT|PARTIALLY_RELEVANT|IRRELEVANT)', llm_response, re.I)
         relevance = RelevanceScore.RELEVANT
         if rel_match:
             rel_str = rel_match.group(1).upper()
             relevance = RelevanceScore(rel_str.lower())
 
-        # Extract support
         sup_match = re.search(r'SUPPORT:\s*(FULLY_SUPPORTED|PARTIALLY_SUPPORTED|NO_SUPPORT|CONTRADICTS)', llm_response, re.I)
         support = SupportScore.PARTIALLY_SUPPORTED
         if sup_match:
             sup_str = sup_match.group(1).upper()
             support = SupportScore(sup_str.lower())
 
-        # Extract utility
         util_match = re.search(r'UTILITY:\s*(\d)', llm_response)
         utility = UtilityScore.ADEQUATE
         if util_match:
             util_val = int(util_match.group(1))
             utility = UtilityScore(max(1, min(5, util_val)))
 
-        # Extract regeneration decision
         regen_match = re.search(r'SHOULD_REGENERATE:\s*(yes|no)', llm_response, re.I)
         should_regenerate = False
         if regen_match:
             should_regenerate = regen_match.group(1).lower() == "yes"
 
-        # Extract critique
         crit_match = re.search(r'CRITIQUE:\s*(.+?)(?=SUGGESTIONS:|$)', llm_response, re.I | re.S)
         critique = crit_match.group(1).strip() if crit_match else ""
 
-        # Extract suggestions
         sugg_match = re.search(r'SUGGESTIONS:\s*(.+?)(?=$)', llm_response, re.I | re.S)
         suggestions = []
         if sugg_match:
@@ -266,7 +256,6 @@ SUGGESTIONS: [comma-separated improvements]"""
             suggestions = [s.strip() for s in sugg_text.split(",") if s.strip()]
 
 
-        # Override regeneration decision based on thresholds
         if not should_regenerate:
             support_levels = {
                 SupportScore.FULLY_SUPPORTED: 4,
@@ -304,7 +293,6 @@ SUGGESTIONS: [comma-separated improvements]"""
         issues = []
         suggestions = []
 
-        # Check relevance by term overlap
         query_terms = {w.lower() for w in re.findall(r'\b\w{4,}\b', query)}
         response_terms = {w.lower() for w in re.findall(r'\b\w{4,}\b', response)}
         chunk_terms = set()
@@ -320,7 +308,6 @@ SUGGESTIONS: [comma-separated improvements]"""
             relevance = RelevanceScore.IRRELEVANT
             issues.append("Retrieved evidence has low overlap with query")
 
-        # Check support by citation presence and hedging
         citation_count = len(re.findall(r'\[\d+\]', response))
         unsupported_count = sum(1 for p in self._unsupported_patterns if p.search(response))
 
@@ -333,7 +320,6 @@ SUGGESTIONS: [comma-separated improvements]"""
             issues.append("Response lacks citations or contains unsupported claims")
             suggestions.append("Add more citations to claims")
 
-        # Estimate utility
         response_len = len(response)
         query_response_overlap = len(query_terms & response_terms) / max(len(query_terms), 1)
 
@@ -347,7 +333,6 @@ SUGGESTIONS: [comma-separated improvements]"""
         else:
             utility = UtilityScore.ADEQUATE
 
-        # Determine regeneration
         should_regenerate = (
             support == SupportScore.NO_SUPPORT
             or support == SupportScore.CONTRADICTS
@@ -406,7 +391,6 @@ Ensure every claim has a citation [1], [2], etc.
 Only use information from the provided evidence."""
 
 
-# Singleton for easy access
 _self_rag_critic: SelfRAGCritic | None = None
 
 

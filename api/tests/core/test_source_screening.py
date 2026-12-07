@@ -157,9 +157,7 @@ async def test_unverified_directed_document_never_reaches_a_model(tmp_path, monk
     assert DIRECTIVE_MARKER not in model_input
     assert SIBLING_MARKER not in model_input
     assert "no longer needed" not in model_input
-    # The ordinary unverified document is still used.
     assert "ten working days" in model_input
-    # The evidence-contract retry path ran and stayed screened.
     step_names = [step["name"] for step in result["steps"]]
     assert any(name.startswith("generation_contract_retry") for name in step_names)
 
@@ -242,7 +240,6 @@ async def test_verifying_the_document_brings_it_back_flagged(tmp_path, monkeypat
     assert SIBLING_MARKER in provider.all_text() or DIRECTIVE_MARKER in provider.all_text()
     labels = [s["trust_level"] for s in second["sources"]]
     assert "verified" in labels
-    # Verified sources are numbered first.
     assert labels == sorted(labels, key=lambda level: level != "verified")
 
 

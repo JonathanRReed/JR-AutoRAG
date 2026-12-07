@@ -89,9 +89,8 @@ class CalculatorTool(Tool):
     def parameters(self) -> dict[str, str]:
         return {"expression": "Mathematical expression to evaluate (e.g., '2 + 2', '15 * 0.2')"}
 
-    # Patterns that suggest math
     MATH_PATTERNS = [
-        r'\b\d+\s*[\+\-\*\/\%]\s*\d+',  # 2 + 2
+        r'\b\d+\s*[\+\-\*\/\%]\s*\d+',
         r'\b(calculate|compute|what is)\b.*\d+',
         r'\b\d+\s*percent\b',
         r'\b(sum|total|average|mean)\b.*\d+',
@@ -271,7 +270,6 @@ class ToolRegistry:
 
     def __init__(self) -> None:
         self._tools: dict[str, Tool] = {}
-        # Register built-in tools
         self.register(CalculatorTool())
         self.register(DateTimeTool())
 

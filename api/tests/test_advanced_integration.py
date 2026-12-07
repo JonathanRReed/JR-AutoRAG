@@ -33,10 +33,6 @@ def _plain_store(tmp_path):
     return store
 
 
-# ============================================================================
-# Test Fixtures
-# ============================================================================
-
 @pytest.fixture
 def sample_chunks():
     """Create sample evidence chunks for testing."""
@@ -81,10 +77,6 @@ def conflicting_chunks():
     ]
 
 
-# ============================================================================
-# FLARE Integration Tests
-# ============================================================================
-
 class TestFLAREIntegration:
     """Tests for FLARE active retrieval triggering."""
 
@@ -93,15 +85,12 @@ class TestFLAREIntegration:
         config = FLAREConfig(confidence_threshold=0.5)
         generator = FLAREGenerator(config=config)
 
-        # Confident text
         confident = "The revenue was $10.5 billion in Q3 2025."
         confident_signal = generator._estimate_confidence(confident)
 
-        # Uncertain text
         uncertain = "I'm not sure, but perhaps the revenue might have been around $10 billion."
         uncertain_signal = generator._estimate_confidence(uncertain)
 
-        # Confident should score higher than uncertain (compare aggregate values)
         assert confident_signal.aggregate > uncertain_signal.aggregate, \
             f"Confident ({confident_signal.aggregate}) should > Uncertain ({uncertain_signal.aggregate})"
 
@@ -119,10 +108,6 @@ class TestFLAREIntegration:
         assert "Third sentence" in sentences[2]
 
 
-# ============================================================================
-# GraphRAG Integration Tests
-# ============================================================================
-
 class TestGraphRAGIntegration:
     """Tests for GraphRAG entity extraction and graph queries."""
 
@@ -130,7 +115,6 @@ class TestGraphRAGIntegration:
         """Test entity name normalization for consistent matching."""
         graph = GraphRAG()
 
-        # Different cases should normalize to same value
         name1 = graph._normalize_name("John Smith")
         name2 = graph._normalize_name("JOHN SMITH")
         name3 = graph._normalize_name("john smith")
@@ -141,12 +125,10 @@ class TestGraphRAGIntegration:
         """Test entity matching against simple queries."""
         graph = GraphRAG()
 
-        # Add some entities manually
         graph.entities["apple"] = Entity(name="Apple", type=EntityType.ORGANIZATION)
         graph.entities["microsoft"] = Entity(name="Microsoft", type=EntityType.ORGANIZATION)
         graph.entities["ai"] = Entity(name="AI", type=EntityType.CONCEPT)
 
-        # Query should match entities
         matches = graph.query_entities("Apple and Microsoft are competing in AI", top_k=3)
 
         assert len(matches) > 0
@@ -250,19 +232,13 @@ class TestGraphRAGIntegration:
             Relationship(source="A", target="B", relation="related_to")
         )
 
-        # Serialize
         data = graph.to_dict()
 
-        # Deserialize
         restored = GraphRAG.from_dict(data)
 
         assert "test" in restored.entities
         assert len(restored.relationships) == 1
 
-
-# ============================================================================
-# Hallucination Firewall Tests
-# ============================================================================
 
 class TestHallucinationFirewallIntegration:
     """Tests for hallucination detection edge cases."""
@@ -271,33 +247,28 @@ class TestHallucinationFirewallIntegration:
         """Test citation detection patterns."""
         firewall = HallucinationFirewall()
 
-        # Various citation formats
         assert firewall._has_citation("Revenue was $10B [1].")
         assert firewall._has_citation("As stated (Source: Report).")
         assert firewall._has_citation("According to ChunkID:123.")
 
-        # No citation
         assert not firewall._has_citation("Revenue was $10B.")
 
     def test_meta_sentence_filtering(self):
         """Test that metadata sentences are not counted as claims."""
         firewall = HallucinationFirewall()
 
-        # Meta sentences
         assert firewall._is_meta_sentence("## Summary")
         assert firewall._is_meta_sentence("**Note:**")
         assert firewall._is_meta_sentence("Sources:")
         assert firewall._is_meta_sentence("N/A")
-        assert firewall._is_meta_sentence("Hi")  # Too short
+        assert firewall._is_meta_sentence("Hi")
 
-        # Real claims
         assert not firewall._is_meta_sentence("The company grew by 25% in Q3.")
 
     def test_term_overlap_scoring(self, sample_chunks):
         """Test term overlap calculation."""
         firewall = HallucinationFirewall()
 
-        # High overlap answer (uses terms from chunks)
         high_overlap = (
             "Revenue increased by 25% to reach $10.5 billion. "
             "The company expanded into European markets including London."
@@ -310,12 +281,10 @@ class TestHallucinationFirewallIntegration:
         """Test strict mode adds warning markers."""
         firewall = HallucinationFirewall(strict_mode=True, min_overlap=0.9)
 
-        # Answer with fabricated claim
         answer = "Revenue was $10B [1]. Also, aliens visited the CEO."
 
         result = firewall.verify(answer, sample_chunks, "What happened?")
 
-        # Strict mode should mark unverified claims
         if result.flagged_claims:
             assert "[UNVERIFIED]" in result.cleaned_answer
 
@@ -323,7 +292,6 @@ class TestHallucinationFirewallIntegration:
         """Test pass rate is calculated correctly."""
         firewall = HallucinationFirewall()
 
-        # Answer where all claims should be supported
         answer = "Revenue increased. The company expanded to Europe."
 
         result = firewall.verify(answer, sample_chunks, "What happened?")
@@ -331,10 +299,6 @@ class TestHallucinationFirewallIntegration:
         assert 0.0 <= result.pass_rate <= 1.0
         assert result.verified_claims + len(result.flagged_claims) == result.total_claims
 
-
-# ============================================================================
-# Cache Invalidation Tests
-# ============================================================================
 
 class TestCacheInvalidation:
     """Tests for cache key generation and invalidation."""
@@ -362,13 +326,9 @@ class TestCacheInvalidation:
         cache.set("c", "value_c")
 
         assert cache.get("a") == "value_a"
-        assert cache.get("b") is None  # Evicted
+        assert cache.get("b") is None
         assert cache.get("c") == "value_c"
 
-
-# ============================================================================
-# Embedding Model Preset Tests
-# ============================================================================
 
 class TestEmbeddingModelPresets:
     """Tests for new embedding model preset system."""
@@ -382,10 +342,6 @@ class TestEmbeddingModelPresets:
         # __post_init__ should set embedding_model from preset
         assert config.embedding_model == "BAAI/bge-m3"
 
-
-# ============================================================================
-# Run Tests
-# ============================================================================
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -29,7 +29,6 @@ class CorpusStats:
     embedding_status: str = "unknown"  # ready, building, missing
     index_status: str = "unknown"  # ready, stale, missing
 
-    # Advanced stats
     duplicate_chunks: int = 0
     failed_documents: list[str] = field(default_factory=list)
     last_updated: str | None = None
@@ -176,7 +175,6 @@ class CorpusHealthChecker:
                 except Exception:
                     pass
 
-        # Chunk-size stats from the raw chunks when not already populated.
         if stats.avg_chunk_size == 0 and hasattr(self._retrieval, "_chunks"):
             chunks = self._retrieval._chunks
             sizes = [
@@ -195,7 +193,6 @@ class CorpusHealthChecker:
         checks = []
         stats = self.get_stats()
 
-        # Check 1: Document count
         if stats.document_count == 0:
             checks.append(HealthCheck(
                 name="Document Count",
@@ -220,7 +217,6 @@ class CorpusHealthChecker:
                 metric=stats.document_count,
             ))
 
-        # Check 2: Chunk size
         if stats.avg_chunk_size > 0:
             if stats.avg_chunk_size < 50:
                 checks.append(HealthCheck(
@@ -246,7 +242,6 @@ class CorpusHealthChecker:
                     metric=stats.avg_chunk_size,
                 ))
 
-        # Check 3: Index status
         if stats.index_status == "ready":
             checks.append(HealthCheck(
                 name="Vector Index",
@@ -261,7 +256,6 @@ class CorpusHealthChecker:
                 recommendation="Ingest documents to build index",
             ))
 
-        # Check 4: Embedding model
         if stats.embedding_status == "ready":
             checks.append(HealthCheck(
                 name="Embedding Model",
@@ -289,7 +283,6 @@ class CorpusHealthChecker:
         stats = self.get_stats()
         checks = self.run_checks()
 
-        # Determine overall status
         if any(c.status == "critical" for c in checks):
             overall_status = "critical"
         elif any(c.status == "warning" for c in checks):
@@ -297,7 +290,6 @@ class CorpusHealthChecker:
         else:
             overall_status = "healthy"
 
-        # Collect recommendations
         recommendations = [
             c.recommendation for c in checks
             if c.recommendation is not None
@@ -311,7 +303,6 @@ class CorpusHealthChecker:
         )
 
 
-# Global instance
 _health_checker: CorpusHealthChecker | None = None
 
 

@@ -48,33 +48,29 @@ class AdaptiveGate:
     - Cost/latency considerations
     """
 
-    # Patterns that suggest no retrieval needed
     NO_RETRIEVAL_PATTERNS = [
         r"(?:hi|hello|hey|thanks|thank you|bye|goodbye)[!.?]*",
         r"(?:what can you do|who are you)[!.?]*",
         r"(?:(?:what is|what's|calculate|compute)\s+)?[+-]?\d+(?:\.\d+)?\s*[+*/-]\s*[+-]?\d+(?:\.\d+)?[?.!]*",
     ]
 
-    # Patterns suggesting simple single retrieval
     SIMPLE_PATTERNS = [
         r'^(what is|what are|who is|who are|define)\b',
         r'^(when did|where is|where was)\b',
         r'\b(definition of|meaning of)\b',
     ]
 
-    # Patterns suggesting complex iterative retrieval
     COMPLEX_PATTERNS = [
         r'\b(compare|contrast|difference between|similarities)\b',
         r'\b(explain how|explain why|analyze|evaluate)\b',
         r'\b(pros and cons|advantages and disadvantages)\b',
         r'\b(relationship between|connection between)\b',
         r'\band\b.*\band\b',  # Multiple "and"s suggest multi-part
-        r'\?.*\?',  # Multiple questions
+        r'\?.*\?',
     ]
 
-    # Patterns suggesting ambiguity
     AMBIGUOUS_PATTERNS = [
-        r'^(it|this|that|they|them)\b',  # Pronouns without context
+        r'^(it|this|that|they|them)\b',
         r'\b(the thing|the one|the stuff)\b',
         r'^[\w\s]{1,10}$',  # Very short queries
     ]
@@ -113,18 +109,15 @@ CLARIFICATION: [question to ask user, only if CLARIFY, else "none"]"""
         """Estimate query complexity (0-1)."""
         score = 0.5  # Base
 
-        # Length factor
         word_count = len(query.split())
         if word_count > 20:
             score += 0.2
         elif word_count < 5:
             score -= 0.2
 
-        # Complexity patterns
         complex_matches = count_matches(self._complex_re, query)
         score += 0.15 * complex_matches
 
-        # Simple patterns reduce complexity
         simple_matches = count_matches(self._simple_re, query)
         score -= 0.1 * simple_matches
 
@@ -132,7 +125,6 @@ CLARIFICATION: [question to ask user, only if CLARIFY, else "none"]"""
 
     def gate_heuristic(self, query: str) -> GateResult:
         """Make gating decision using heuristics (no LLM)."""
-        # Check no-retrieval patterns first
         if any(p.fullmatch(query.strip()) for p in self._no_retrieval_re):
             return GateResult(
                 decision=GateDecision.NO_RETRIEVAL,
@@ -140,7 +132,6 @@ CLARIFICATION: [question to ask user, only if CLARIFY, else "none"]"""
                 reasoning="Query matches no-retrieval pattern (greeting, calculation, etc.)",
             )
 
-        # Check for ambiguity
         if any(p.match(query) for p in self._ambiguous_re):
             return GateResult(
                 decision=GateDecision.CLARIFY_FIRST,
@@ -149,7 +140,6 @@ CLARIFICATION: [question to ask user, only if CLARIFY, else "none"]"""
                 clarification_question="Could you provide more context or details about what you're looking for?",
             )
 
-        # Estimate complexity
         complexity = self._estimate_complexity(query)
 
         if complexity >= 0.7:
@@ -190,12 +180,10 @@ CLARIFICATION: [question to ask user, only if CLARIFY, else "none"]"""
                 )
             return result
         except Exception:
-            # Fallback to heuristic
             return self.gate_heuristic(query)
 
     def _parse_llm_response(self, response: str) -> GateResult:
         """Parse LLM gating response."""
-        # Extract decision
         decision_match = re.search(
             r'DECISION:\s*(NO_RETRIEVAL|SINGLE|ITERATIVE|CLARIFY)',
             response,
@@ -211,23 +199,19 @@ CLARIFICATION: [question to ask user, only if CLARIFY, else "none"]"""
         }
         decision = decision_map.get(decision_str, GateDecision.SINGLE_RETRIEVAL)
 
-        # Extract confidence
         confidence_match = re.search(r'CONFIDENCE:\s*([\d.]+)', response)
         confidence = float(confidence_match.group(1)) if confidence_match else 0.7
         confidence = max(0.0, min(1.0, confidence))
 
-        # Extract reasoning
         reasoning_match = re.search(r'REASONING:\s*(.+?)(?=\n|$)', response)
         reasoning = reasoning_match.group(1).strip() if reasoning_match else "LLM gating decision"
 
-        # Extract iterations (for iterative)
         iterations = 1
         if decision == GateDecision.ITERATIVE_RETRIEVAL:
             iter_match = re.search(r'ITERATIONS:\s*(\d+)', response)
             if iter_match:
                 iterations = max(1, min(5, int(iter_match.group(1))))
 
-        # Extract clarification (for clarify)
         clarification = None
         if decision == GateDecision.CLARIFY_FIRST:
             clarify_match = re.search(r'CLARIFICATION:\s*(.+?)(?=\n|$)', response)

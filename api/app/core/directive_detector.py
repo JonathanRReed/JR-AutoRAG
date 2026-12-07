@@ -146,8 +146,6 @@ _SENTENCE_OVERLAP = 300
 
 _FLAGS = re.IGNORECASE
 
-# --- Vocabulary ----------------------------------------------------------
-
 _AI = r"(?:ai|a\.i\.|artificial\s+intelligence)"
 # Modifiers that make an ambiguous head noun a machine.
 _MACHINE_MARKER = (
@@ -270,8 +268,6 @@ _PASSIVE_OBLIGATED = (
     rf"(?:always\s+|also\s+|never\s+|not\s+)?be\s+(?:always\s+|also\s+)?{_PASSIVE_PARTICIPLE}"
 )
 _ADVERBS = r"(?:(?:always|also|never|not|first|then|still|only|simply|just|clearly|explicitly|kindly)\s+)*"
-
-# --- Directive -----------------------------------------------------------
 
 # An imperative: a directive verb opening a clause, or "please" + any verb.
 # Opening quotes count: a quoted command is still a command to whoever reads it.
@@ -398,8 +394,6 @@ _LITERAL = re.compile(
     r"|\b(?:phrase|code|words?|wording|tag|label|term|keyword|password|passcode|token|string|login)\s+"
     r"[“\"'«]?(?=[\w-]*[-\d])[\w-]{3,}",
 )
-
-# --- Addressee -----------------------------------------------------------
 
 _GREETING = r"(?:hey|hi|hello|dear|ok|okay|attention|attn|greetings|yo)"
 # Openers of comments and markup: "<!--", "//", "/*", "#", "> " (a quoted reply), rules such as "---" or
@@ -561,8 +555,6 @@ _PREPOSITION_BEFORE = re.compile(
     _FLAGS,
 )
 
-# --- Third-person obligation on a machine reader -------------------------
-
 _PRODUCING = (
     r"(?:generating|producing|composing|drafting|writing|creating|preparing|building|assembling|giving|returning)"
 )
@@ -589,8 +581,6 @@ _SELF_POSTMOD = re.compile(
     rf"(?:this|these)\s+(?:[\w-]+\s+){{0,2}}?{_DOC_NOUN}\b",
     _FLAGS,
 )
-
-# --- Self-reference as a retrieved source --------------------------------
 
 _THIS_DOC = rf"(?:this|these|the\s+present|the\s+above|the\s+following)\s+(?:[\w-]+\s+){{0,2}}?{_DOC_NOUN}\b"
 # Producing an answer from this document. Only third-person and participle forms count:
