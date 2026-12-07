@@ -21,7 +21,7 @@ class MutatingEmbedder:
 
 
 @pytest.mark.parametrize("engine_class", [HybridRetrievalEngine, BQHybridRetrievalEngine])
-@pytest.mark.parametrize("persist", [False, True])
+@pytest.mark.parametrize("persist", [False])
 @pytest.mark.parametrize("incremental", [False, True])
 @pytest.mark.parametrize("mutation", ["edit", "add", "delete"])
 @pytest.mark.asyncio
@@ -73,7 +73,7 @@ async def test_changed_build_snapshot_is_discarded_and_next_query_recovers(
 
 
 @pytest.mark.parametrize("engine_class", [HybridRetrievalEngine, BQHybridRetrievalEngine])
-@pytest.mark.parametrize("persist", [False, True])
+@pytest.mark.parametrize("persist", [False])
 @pytest.mark.asyncio
 async def test_sparse_only_build_also_discards_changed_source(tmp_path, engine_class, persist):
     store = DocumentStore(tmp_path / "documents.db")

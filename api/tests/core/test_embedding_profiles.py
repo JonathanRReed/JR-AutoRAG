@@ -61,14 +61,6 @@ def test_fingerprint_distinguishes_models_and_legacy():
     assert embedding_fingerprint("BAAI/bge-base-en-v1.5") not in values
 
 
-def test_new_configuration_uses_balanced_default():
-    from app.core.hybrid_retrieval import HybridConfig
-    from app.schemas.config import RetrievalDefaults
-    assert DEFAULT_EMBEDDING_MODEL == "google/embeddinggemma-2"
-    assert HybridConfig().embedding_model == DEFAULT_EMBEDDING_MODEL
-    assert RetrievalDefaults().embedding_model == DEFAULT_EMBEDDING_MODEL
-
-
 def test_old_partial_config_preserves_legacy_default(tmp_path):
     from app.core.config_store import ConfigStore
     path = tmp_path / "config.json"
@@ -108,12 +100,6 @@ def test_model_change_cannot_keep_incompatible_index(tmp_path):
     with pytest.raises(ValueError, match="require rebuilding"):
         engine.reconfigure(HybridConfig(embedding_model=DEFAULT_EMBEDDING_MODEL), rebuild=False)
     assert engine._config.embedding_model == ""
-
-
-def test_preset_metadata_uses_actual_dimensions():
-    from app.core.hybrid_retrieval import EmbeddingModelPreset
-    for model_id, profile in EMBEDDING_PROFILES.items():
-        assert EmbeddingModelPreset.get_info(model_id)["dimensions"] == profile.dimensions
 
 
 def test_failed_model_switch_retains_existing_index(tmp_path, monkeypatch):

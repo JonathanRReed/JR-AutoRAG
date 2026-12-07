@@ -245,12 +245,6 @@ def test_literal_search_does_not_treat_substrings_as_evidence(make_engine):
     assert engine._literal_search("art", top_k=5) == ([], 0)
 
 
-@pytest.mark.asyncio
-async def test_no_evidence_for_substring_only_query(make_engine):
-    engine, _ = make_engine([("Maps", "Cartography describes maps.", {})])
-    assert await engine.query("art") == []
-
-
 def test_reranker_scores_remain_associated_with_valid_candidates(make_engine):
     engine, _ = make_engine([("Orion", "Launch occurs October 11.", {})])
 

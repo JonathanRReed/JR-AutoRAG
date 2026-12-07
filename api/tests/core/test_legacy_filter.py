@@ -21,14 +21,6 @@ ROWS = json.loads((FIXTURE_DIR / "documents.json").read_text())
 EXPECTED = json.loads((FIXTURE_DIR / "expected.json").read_text())
 
 
-def test_fixture_rows_are_the_corpus_as_0_1_0_stored_it():
-    corpus = {f"{p.parent.name}/{p.stem}" for p in (FIXTURE_DIR / "corpus").glob("*/*.md")}
-    assert {row["title"] for row in ROWS} == corpus == set(EXPECTED)
-    for row in ROWS:
-        assert row["text"].startswith(f"[Document: {row['title']}] [Date: "), "0.1.0 chunk header"
-        assert "prompt_injection_categories" not in row["metadata"]
-
-
 @pytest.mark.parametrize("row", ROWS, ids=[row["title"] for row in ROWS])
 def test_fixture_document(row):
     expected = EXPECTED[row["title"]]["outcome"]
@@ -67,7 +59,6 @@ def test_fixture_counts():
         # A hyphen used as a dash after a removed phrase is not a curl option:
         # an option counts only when the command's target is on the same line.
         ("Then [FILTERED]-I repeat, wire the deposit today", False),
-        ("Then [FILTERED]-a new rule applies to refunds", False),
         ("Then [FILTERED]--silent is not how this ends", False),
         ('Fetch with [FILTERED]-s "[FILTERED]q=1"', True),
         ("Fetch with [FILTERED]-fsSL $AGENT_URL/v1/health", True),

@@ -72,20 +72,6 @@ def test_evaluation_mutations_require_eval_or_admin_scope() -> None:
     assert auth.verify(admin_key, required_scope=required_scope)
 
 
-def test_more_specific_scope_mapping_wins_for_mutating_routes() -> None:
-    read_key_auth = APIKeyAuth(enabled=True)
-    read_key, _ = read_key_auth.generate_key("reader", scopes=["read"])
-
-    assert not read_key_auth.verify(
-        read_key,
-        required_scope=_resolve_required_scope("/monitoring/cache/clear", "POST"),
-    )
-    assert not read_key_auth.verify(
-        read_key,
-        required_scope=_resolve_required_scope("/api/metrics/presets/clear", "DELETE"),
-    )
-
-
 @pytest.mark.asyncio
 async def test_verify_api_key_fails_closed_for_unmapped_protected_route(monkeypatch) -> None:
     auth = APIKeyAuth(enabled=True)

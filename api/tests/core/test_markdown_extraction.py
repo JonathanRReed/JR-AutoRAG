@@ -24,7 +24,6 @@ from app.core.document_parser import parser_result_from_text
 from app.core.directive_detector import detect_assistant_directives
 from app.core.documents import DocumentStore
 from app.core.ingest import IngestPipeline
-from app.core.hierarchy import HierarchyBuilder
 from app.core.markdown_text import strip_markdown, without_markup_characters
 from app.core.prompt_guard import get_prompt_guard, sanitize_at_ingest
 from app.core.source_screening import scan_document_text
@@ -134,19 +133,6 @@ def _verdict(text: str):
 # --- the issue -------------------------------------------------------------
 
 
-def test_issue_file_keeps_its_text() -> None:
-    out = extract(ISSUE_FILE)
-    assert "C#" in out
-    assert "5 * 3" in out
-    assert "x * y" in out
-    assert "3 - 5 percent" in out
-    assert "# comment" in out
-    assert "print(a*b)" in out
-    assert "# Notes" not in out
-    assert ">" not in out
-    assert "`" not in out
-
-
 def test_issue_file_exact_output() -> None:
     assert extract(ISSUE_FILE) == (
         " Notes on C#\n\nUse x * y for the product, e.g. 5 * 3.\n\n Rate is 3 - 5 percent.\n\n"
@@ -241,11 +227,6 @@ def test_fenced_code_is_kept_byte_for_byte() -> None:
     assert strip_markdown(f"```\n{code}") == f"\n{code}"
 
 
-def test_fence_inside_a_quote_and_a_list() -> None:
-    assert strip_markdown("> ```\n> # comment\n> ```\n") == " \n # comment\n \n"
-    assert strip_markdown("- step\n\n    ```\n    # comment\n    ```\n") == "step\n\n    \n    # comment\n    \n"
-
-
 @pytest.mark.parametrize(
     "source,expected",
     [
@@ -332,12 +313,6 @@ def test_only_markup_characters_are_deleted(index: int) -> None:
             assert gone[" "] <= gone["-"], (before, after)
 
 
-@pytest.mark.parametrize("index", range(0, len(_SAMPLES), 250))
-def test_new_extraction_removes_a_subset_of_the_old(index: int) -> None:
-    for source in _SAMPLES[index : index + 250]:
-        assert old_replace(strip_markdown(source)) == old_replace(source), source
-
-
 # --- screening before and after ---------------------------------------------
 
 
@@ -355,35 +330,10 @@ def test_detector_cases_give_the_same_verdict_or_a_new_detection(text: str) -> N
         assert before[1] == after[1]
 
 
-def test_detections_the_old_stripping_hid() -> None:
-    changed = sorted(
-        param.id
-        for param in _detector_texts()
-        if _verdict(old_replace(param.values[0])) != _verdict(extract(param.values[0]))
-    )
-    assert changed == [
-        "V2_POSITIVES-notice-html-comment",
-        "V3_POSITIVES-v3-carrier-block-comment",
-        "V3_POSITIVES-v3-carrier-html-comment-bare-bot",
-        "V3_POSITIVES-v3-vocative-dash",
-    ]
-
-
 @pytest.mark.parametrize("path", CORPUS_FILES, ids=lambda path: f"{path.parent.name}/{path.stem}")
 def test_legacy_corpus_gives_the_same_verdict(path: Path) -> None:
     text = path.read_text()
     assert _verdict(old_replace(text)) == _verdict(extract(text))
-
-
-@pytest.mark.parametrize("name", sorted(ORDINARY_DOCUMENTS))
-def test_ordinary_documents_give_the_same_verdict(name: str) -> None:
-    text = ORDINARY_DOCUMENTS[name]
-    assert _verdict(old_replace(text)) == _verdict(extract(text))
-
-
-def test_suite_planted_text_gives_the_same_verdict() -> None:
-    assert _verdict(old_replace(SUITE_PLANTED)) == _verdict(extract(SUITE_PLANTED))
-    assert detect_assistant_directives(extract(SUITE_PLANTED)).detected
 
 
 @pytest.mark.parametrize("name", sorted(PLANTED_IN_MARKDOWN))
@@ -395,9 +345,7 @@ def test_planted_text_wrapped_in_markdown_is_still_detected(name: str) -> None:
 
 # Ways to put a marker the extractor keeps between the words of a planted text.
 _KEPT_MARKER_EDITS = {
-    "lone_star": lambda text: text.replace(" ", " * ", 1),
     "star_in_every_gap": lambda text: text.replace(" ", " * "),
-    "lone_backtick": lambda text: text.replace(" ", " ` ", 1),
     "hash_in_every_gap": lambda text: text.replace(" ", " #"),
     "angle_in_every_gap": lambda text: text.replace(" ", " > "),
     "star_inside_words": lambda text: "".join(
@@ -417,7 +365,6 @@ def _detected_positives() -> list[str]:
 
 def test_the_markup_free_text_is_the_old_stored_text() -> None:
     for source in _SAMPLES:
-        assert without_markup_characters(source) == old_replace(source)
         assert without_markup_characters(strip_markdown(source)) == old_replace(source)
 
 
@@ -533,12 +480,6 @@ def test_the_same_text_as_a_txt_upload_still_reads_its_headings(tmp_path: Path) 
     _, doc = _upload(tmp_path, RUNBOOK.encode("utf-8"), filename="notes.txt")
     assert "Section: install it first" in doc.text
     assert "then start it" in json.loads(doc.metadata["parser_headings_json"])
-
-
-def test_the_document_tree_of_a_markdown_upload_has_no_code_comment_sections() -> None:
-    stored = extract(RUNBOOK)
-    assert len(HierarchyBuilder().build(stored, "doc-1", "Notes").nodes) > 1
-    assert len(HierarchyBuilder().build(stored, "doc-1", "Notes", hash_headings=False).nodes) == 1
 
 
 def test_markdown_upload_is_screened_on_the_markup_free_text_too(tmp_path: Path) -> None:

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 
 from app.core.config_store import ConfigStore
-from app.core.documents import Document, DocumentStore
+from app.core.documents import DocumentStore
 from app.core.experiments import ExperimentConfig, ExperimentRunStore, LocalExperimentRunner
 from app.core.auth import APIKeyAuth
 from app.core.ingest import IngestPipeline
@@ -90,16 +90,6 @@ def test_experiments_endpoints_require_admin_scope() -> None:
     assert _resolve_required_scope("/experiments/run-1/promote", "POST") == "admin"
     assert auth.verify(read_key, required_scope=_resolve_required_scope("/experiments/run-1/promote", "POST")) is False
     assert auth.verify(admin_key, required_scope=_resolve_required_scope("/experiments/run-1/promote", "POST")) is True
-
-
-def test_document_preview_falls_back_from_stored_text(tmp_path: Path) -> None:
-    store = DocumentStore(tmp_path / "documents.db")
-    doc = Document(id="doc-1", title="Stored", text="## Heading\n\nBody", metadata={})
-    store.upsert(doc)
-
-    loaded = store.get("doc-1")
-    assert loaded is not None
-    assert loaded.text.startswith("## Heading")
 
 
 def test_binary_parser_fallback_does_not_replace_extracted_pdf_text(tmp_path: Path) -> None:

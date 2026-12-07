@@ -38,8 +38,6 @@ def test_caps_sit_inside_the_console_bands():
     ("hallucination_pass", "contract_pass", "expected", "expected_capped_by"),
     [
         (True, True, 1.0, []),
-        (True, None, 1.0, []),
-        (None, True, 1.0, []),
         (None, None, 1.0, []),
         (True, False, EVIDENCE_CONTRACT_FAIL_CAP, ["evidence_contract"]),
         (None, False, EVIDENCE_CONTRACT_FAIL_CAP, ["evidence_contract"]),

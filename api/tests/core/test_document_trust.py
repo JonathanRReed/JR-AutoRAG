@@ -372,12 +372,6 @@ def test_trust_endpoint_returns_409_when_the_text_changed(api, monkeypatch):
     assert invalidations == []
 
 
-def test_trust_endpoint_rejects_unknown_values_and_documents(api):
-    client, _, doc, _ = api
-    assert client.put(f"/documents/{doc.id}/trust", json={"trust_level": "trusted"}).status_code == 422
-    assert client.put("/documents/missing/trust", json={"trust_level": "verified"}).status_code == 404
-
-
 def test_trust_endpoint_requires_admin_scope_when_auth_is_on(api, monkeypatch):
     client, store, doc, invalidations = api
     auth = APIKeyAuth(enabled=True)

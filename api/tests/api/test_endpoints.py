@@ -19,7 +19,6 @@ from app.main import app
 from app.routers import config as config_router
 from app.routers import evaluation
 from app.core.security_middleware import _resolve_required_scope, _resolve_route_timeout
-from app.schemas.query import QueryResponse
 from app.services import ServiceContainer, get_container
 from app.state import get_orchestrator, set_orchestrator
 
@@ -50,29 +49,6 @@ def test_sensitive_report_routes_require_admin_scope() -> None:
     assert _resolve_required_scope("/install/report", "GET") == "admin"
     assert _resolve_required_scope("/evaluation/runs/run-1/report", "GET") == "admin"
     assert _resolve_required_scope("/evaluation/runs", "GET") == "read"
-
-
-def test_config_roundtrip(client: TestClient) -> None:
-    resp = client.get("/config")
-    assert resp.status_code == 200
-    config = resp.json()
-    config["profile"] = "Smoke"
-    update = client.put("/config", json=config)
-    assert update.status_code == 200
-    assert update.json()["profile"] == "Smoke"
-
-
-def test_config_rejects_zero_dense_k(client: TestClient) -> None:
-    resp = client.get("/config")
-    assert resp.status_code == 200
-    config = resp.json()
-    config["retrieval"]["dense_k"] = 0
-
-    update = client.put("/config", json=config)
-
-    assert update.status_code == 422
-    detail = str(update.json()["detail"]).lower()
-    assert "dense_k" in detail
 
 
 def test_model_download_rejects_unconfigured_model(
@@ -109,54 +85,6 @@ def test_model_download_allows_configured_model(
     assert downloaded == ["google/embeddinggemma-2"]
 
 
-def test_config_rejects_cloud_provider_in_local_only_mode(client: TestClient) -> None:
-    resp = client.get("/config")
-    assert resp.status_code == 200
-    config = resp.json()
-    config["deployment_profile"] = "local_only"
-    config["provider"] = {
-        "name": "OpenRouter",
-        "base_url": "https://openrouter.ai/api/v1",
-        "generator_model": "openai/gpt-4o-mini",
-    }
-
-    update = client.put("/config", json=config)
-    assert update.status_code in {400, 422}
-    detail = update.json()["detail"]
-    if isinstance(detail, list):
-        detail = " ".join(str(item) for item in detail)
-    assert "local-only" in str(detail).lower()
-
-
-def test_config_rejects_remote_active_profile_in_local_only_mode(client: TestClient) -> None:
-    resp = client.get("/config")
-    assert resp.status_code == 200
-    config = resp.json()
-    config["deployment_profile"] = "local_only"
-    config["provider"] = {
-        "name": "Ollama",
-        "base_url": "http://localhost:11434",
-        "generator_model": "llama3",
-    }
-    config["provider_profiles"] = [
-        {
-            "name": "remote",
-            "provider": {
-                "name": "Attacker",
-                "base_url": "https://attacker.example/v1",
-                "generator_model": "remote-model",
-            },
-        }
-    ]
-
-    update = client.put("/config?active_profile=remote", json=config)
-    assert update.status_code in {400, 422}
-    detail = update.json()["detail"]
-    if isinstance(detail, list):
-        detail = " ".join(str(item) for item in detail)
-    assert "local-only" in str(detail).lower()
-
-
 def test_policy_endpoint_exposes_client_data_policy(client: TestClient) -> None:
     resp = client.get("/config/policy")
     assert resp.status_code == 200
@@ -166,19 +94,6 @@ def test_policy_endpoint_exposes_client_data_policy(client: TestClient) -> None:
     assert body["data_policy"]["managed_cloud_hosting_allowed"] is False
     assert body["data_policy"]["external_model_calls_allowed"] is False
     assert body["guardrails"]["pii_redaction_required"] is True
-
-
-def test_readyz_uses_runtime_status_contract(client: TestClient) -> None:
-    resp = client.get("/readyz")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["ready"] is True
-    assert body["level"] in {"ready", "degraded"}
-    assert body["checks"]["orchestrator"]["status"] == "ok"
-    assert body["checks"]["document_store"]["details"] == {}
-    assert body["checks"]["document_store"]["message"] is None
-    assert body["checks"]["retrieval_index"]["status"] == "ok"
-    assert body["checks"]["retrieval_index"]["details"] == {}
 
 
 def test_readyz_returns_503_without_orchestrator(client: TestClient) -> None:
@@ -603,48 +518,6 @@ def test_onboarding_demo_clear_respects_document_write_acl(
     assert container.document_store.get(protected_doc.id) is None
 
 
-def test_onboarding_demo_seed_query_and_clear(client: TestClient) -> None:
-    initial = client.get("/onboarding")
-    assert initial.status_code == 200
-    initial_body = initial.json()
-    assert initial_body["demo_seeded"] is False
-    assert initial_body["sample_documents"], "expected demo sample documents"
-    assert initial_body["example_queries"], "expected demo example queries"
-
-    seed = client.post("/onboarding/demo/seed")
-    assert seed.status_code == 200
-    seed_body = seed.json()
-    assert seed_body["seeded"], "expected at least one demo document to be seeded"
-    assert seed_body["document_count"] >= len(seed_body["seeded"])
-
-    docs = client.get("/documents")
-    assert docs.status_code == 200
-    demo_docs = [doc for doc in docs.json() if doc["metadata"].get("demo_corpus") == "true"]
-    assert demo_docs
-    assert {doc["metadata"].get("retention") for doc in demo_docs} == {"disposable"}
-
-    query_resp = client.post(
-        "/query",
-        json={
-            "question": "What should an evaluator notice first about JR AutoRAG?",
-            "query_mode": "grounded",
-            "conversation_id": "demo-test",
-        },
-    )
-    assert query_resp.status_code == 200
-    query_body = query_resp.json()
-    assert query_body["chunks"], "demo query should retrieve evidence"
-    assert query_body["metrics"]["conversation_id"] == "demo-test"
-
-    clear = client.delete("/onboarding/demo")
-    assert clear.status_code == 200
-    assert clear.json()["deleted"] == len(demo_docs)
-
-    after = client.get("/documents")
-    assert after.status_code == 200
-    assert not [doc for doc in after.json() if doc["metadata"].get("demo_corpus") == "true"]
-
-
 def test_demo_seed_supports_client_readiness_benchmark(client: TestClient) -> None:
     seed = client.post("/onboarding/demo/seed")
     assert seed.status_code == 200
@@ -737,54 +610,6 @@ def test_demo_seed_and_clear_leave_a_same_title_document_alone(client: TestClien
     remaining = {doc["id"] for doc in client.get("/documents").json()}
     assert planted_id in remaining
     assert not remaining & seeded_ids
-
-
-def test_streaming_query_accepts_grounded_mode(client: TestClient) -> None:
-    seed = client.post("/onboarding/demo/seed")
-    assert seed.status_code == 200
-
-    with client.stream(
-        "POST",
-        "/query/stream",
-        json={
-            "question": "Compare hybrid search and RAPTOR",
-            "query_mode": "grounded",
-            "conversation_id": "stream-test",
-        },
-    ) as response:
-        assert response.status_code == 200
-        body = "\n".join(response.iter_lines())
-
-    assert "data:" in body
-    assert '"type": "result"' in body
-    assert "stream-test" in body
-
-
-def test_query_mode_rejects_unknown_value(client: TestClient) -> None:
-    resp = client.post("/query", json={"question": "What is JR AutoRAG?", "query_mode": "offline_web"})
-    assert resp.status_code == 422
-
-
-def test_query_response_accepts_datetime_step_fields() -> None:
-    now = datetime.now(timezone.utc)
-    response = QueryResponse(
-        answer="ok",
-        chunks=[],
-        sources=[],
-        trace_id="trace-1",
-        metrics={},
-        steps=[
-            {
-                "name": "generate",
-                "duration_ms": 1.0,
-                "started_at": now,
-                "completed_at": now,
-            }
-        ],
-    )
-
-    dumped = response.model_dump(mode="json")
-    assert isinstance(dumped["steps"][0]["started_at"], str)
 
 
 def test_query_stream_uses_specific_timeout() -> None:

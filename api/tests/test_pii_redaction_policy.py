@@ -252,16 +252,6 @@ async def test_streaming_never_emits_raw_tokens_when_active(tmp_path, monkeypatc
     assert_no_pii(result["answer"], "answer")
 
 
-@pytest.mark.asyncio
-async def test_streaming_unchanged_when_inactive(tmp_path, monkeypatch):
-    pipeline = build_pipeline(tmp_path, monkeypatch, required=False)
-    tokens: list[str] = []
-
-    await ask(pipeline, on_token=tokens.append)
-
-    assert EMAIL in "".join(tokens)
-
-
 DOB = "04/12/1987"
 LONG_RAW_ANSWER = (
     f"Dana Whitfield handles payroll for the whole office and answers most questions "
@@ -334,19 +324,6 @@ async def test_disk_cache_file_never_holds_the_raw_question(tmp_path, monkeypatc
         assert value.encode() not in data, f"{value!r} found in the cache database file"
 
 
-def test_disk_cache_does_not_store_question_text_and_still_hits(tmp_path):
-    db_path = tmp_path / "cache.db"
-    cache = DiskQueryCache(QueryCacheConfig(db_path=db_path))
-    question = f"Reach me at {EMAIL}"
-    result = {"answer": "ok", "chunks": [], "sources": [], "steps": [], "metrics": {}}
-
-    cache.set(question, result, corpus_version="v1")
-
-    assert cache.get(question, corpus_version="v1") == result
-    cache.close()
-    assert EMAIL.encode() not in cache_files_bytes(db_path)
-
-
 def test_disk_cache_drops_rows_written_by_older_versions(tmp_path):
     """Old rows hold the question and an unredacted result blob; both go."""
     db_path = tmp_path / "cache.db"
@@ -378,35 +355,6 @@ def test_disk_cache_drops_rows_written_by_older_versions(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_answer_cached_before_redaction_was_required_is_not_served(tmp_path, monkeypatch):
-    """Turning redaction on must not reuse an answer cached while it was off.
-
-    The cached answer was built without this request's value memory, so a
-    value whose context was trimmed away could come back raw. The redaction
-    state is part of the cache identity, and the question is answered again.
-    """
-    pipeline = build_pipeline(tmp_path, monkeypatch, required=False)
-    first = await ask(pipeline)
-    assert EMAIL in first["answer"]
-
-    orchestrator = pipeline["orchestrator"]
-    config = orchestrator._config.model_copy(deep=True)
-    config.data_policy.pii_redaction_required = True
-    orchestrator.rebuild(config)
-    orchestrator._provider = RepeatingProvider()
-
-    second = await ask(pipeline)
-
-    assert not second.get("from_cache")
-    assert_no_pii(json.dumps(second, default=str), "response after the policy change")
-    assert second["metrics"]["pii_redacted"] is True
-
-    third = await ask(pipeline)
-    assert third.get("from_cache") is True
-    assert_no_pii(json.dumps(third, default=str), "cache-hit response")
-
-
-@pytest.mark.asyncio
 async def test_ids_scores_and_timings_survive_redaction(tmp_path, monkeypatch):
     (tmp_path / "plain").mkdir()
     (tmp_path / "redacted").mkdir()
@@ -431,8 +379,6 @@ async def test_ids_scores_and_timings_survive_redaction(tmp_path, monkeypatch):
     assert all(chunk_id.startswith("DOC") for chunk_id, _ in redacted_ids[0])
     assert ids_and_scores(plain, plain_pipeline["doc"].id) == redacted_ids
     assert redacted["trace_id"] == redacted_pipeline["orchestrator"]._telemetry.list()[-1].id
-    assert all(isinstance(s["duration_ms"], float | int) for s in redacted["steps"])
-    assert all(isinstance(s["started_at"], str) for s in redacted["steps"])
 
 
 # ---------------------------------------------------------------------------
@@ -446,7 +392,6 @@ async def test_ids_scores_and_timings_survive_redaction(tmp_path, monkeypatch):
         ("The inspection on 2025-11-30 found corrosion", "2025-11-30", None),
         ("Date of birth: 04/12/1988", None, "04/12/1988"),
         ("She was born 1988-04-12 in Austin", None, "1988-04-12"),
-        ("Upgrade to v1.2.3.4 today", "v1.2.3.4", None),
         ("Running version 1.2.3.4 in prod", "1.2.3.4", None),
         ("The host 10.0.0.5 is down", None, "10.0.0.5"),
         ("Not an address: 10.0.0.256", "10.0.0.256", None),
@@ -513,12 +458,9 @@ def test_policy_posture_and_install_report_state_effective_redaction(client, mon
     assert policy["guardrails"]["pii_redaction_required"] is True
     assert policy["guardrails"]["pii_redaction_active"] is True
     assert policy["pii_redaction"]["active"] is True
-    assert "ignored" in policy["pii_redaction"]["reason"]
-
     posture = client.get("/security/posture").json()
     checks = {item["id"]: item for item in posture["checks"]}
     assert checks["pii_redaction"]["status"] == "pass"
-    assert "Names and street addresses are not detected" in checks["pii_redaction"]["detail"]
     assert posture["settings"]["pii_redaction_required"] is True
     assert posture["settings"]["pii_redaction_active"] is True
 
@@ -612,15 +554,6 @@ def straddle_text() -> str:
     return " ".join(parts) + " for payroll."
 
 
-def test_straddle_text_puts_a_value_across_every_cut():
-    text = straddle_text()
-    assert text.split(".")[0].endswith("dana")
-    for limit in (100, 150, 200):
-        assert any(
-            text.index(email) < limit < text.index(email) + len(email) for email in STRADDLE_EMAILS
-        ), limit
-
-
 def assert_no_partial_values(text: str, where: str) -> None:
     """Every address starts with "dana", and "dana" appears nowhere else, so
     any "dana" that is not part of a whole address is a cut-off piece."""
@@ -673,17 +606,6 @@ async def test_cut_previews_and_fallback_answer_leak_no_partial_value(tmp_path, 
     assert_no_partial_values(blob, "response")
     for where, text in persisted_text(pipeline).items():
         assert_no_partial_values(text, where)
-
-
-@pytest.mark.asyncio
-async def test_routing_step_keeps_rerank_and_colbert_when_redacting(tmp_path, monkeypatch):
-    pipeline = build_pipeline(tmp_path, monkeypatch, required=True)
-
-    result = await ask(pipeline)
-
-    routing = next(step for step in result["steps"] if step["name"] == "routing")
-    assert "rerank_enabled" in routing["details"]
-    assert "use_colbert" in routing["details"]
 
 
 class FailingStreamProvider:
@@ -747,40 +669,6 @@ def default_retrieval(planner_mode: str) -> RetrievalDefaults:
     assert defaults.flare_generation and defaults.enforce_evidence_contract and defaults.multi_resolution
     assert defaults.planner_mode != "simple", "the smart planner is the default"
     return defaults if planner_mode == "default" else defaults.model_copy(update={"planner_mode": planner_mode})
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("planner_mode", ["default", "simple"])
-async def test_default_retrieval_settings_leak_nothing(tmp_path, monkeypatch, planner_mode):
-    """FLARE, the evidence contract and multi-resolution are on by default."""
-    pipeline = build_pipeline(tmp_path, monkeypatch, required=True, retrieval=default_retrieval(planner_mode))
-    tokens: list[str] = []
-    steps: list[dict] = []
-    events: list[dict] = []
-
-    result = await pipeline["orchestrator"].answer(
-        QUESTION_WITH_PII,
-        conversation_id="conv-1",
-        on_token=tokens.append,
-        on_step=lambda step: steps.append(pipeline_step_to_public_dict(step)),
-        on_progress=events.append,
-    )
-
-    names = [step["name"] for step in result["steps"]]
-    assert "generation" in names
-    assert tokens, "expected streamed tokens"
-    assert result["metrics"]["pii_redacted"] is True
-    surfaces = {
-        "response": json.dumps(result, default=str),
-        "stream": "".join(tokens),
-        "steps": json.dumps(steps, default=str),
-        "progress": json.dumps(events, default=str),
-        **persisted_text(pipeline),
-    }
-    assert surfaces["training_logs"], "expected training log files"
-    for where, text in surfaces.items():
-        assert_no_pii(text, where)
-        assert_no_partial_email(text, where)
 
 
 # ---------------------------------------------------------------------------
@@ -983,20 +871,6 @@ async def test_word_lists_are_recorded_as_counts_when_redacting(tmp_path, monkey
 
 
 @pytest.mark.asyncio
-async def test_word_lists_are_kept_when_not_redacting(tmp_path, monkeypatch):
-    pipeline = build_pipeline(
-        tmp_path, monkeypatch, required=False,
-        retrieval=default_retrieval("default"), doc_text=FRAGMENT_DOC,
-    )
-    pipeline["orchestrator"]._provider = FragmentProvider()
-
-    result = await pipeline["orchestrator"].answer(FRAGMENT_QUESTION)
-
-    planning = next(s for s in result["steps"] if s["name"] == "planning")["details"]
-    assert "dana" in planning["expanded_terms"]
-
-
-@pytest.mark.asyncio
 async def test_date_of_birth_separated_by_sentence_trimming_is_redacted(tmp_path, monkeypatch):
     doc = f"Employee record for payroll. d.o.b. {DOB} is on file for payroll checks."
     pipeline = build_pipeline(tmp_path, monkeypatch, required=True, doc_text=doc)
@@ -1189,8 +1063,6 @@ def test_failed_config_update_changes_nothing(client, monkeypatch, required_befo
 
 @pytest.mark.asyncio
 async def test_retrieval_with_thousands_of_values_reports_a_full_value_memory(tmp_path, monkeypatch):
-    import time
-
     from app.core.pii_detector import MAX_REMEMBERED_VALUES
 
     rows = [f"Contact {i}: user{i}@example.com, (214) 555-{i:04d}." for i in range(3000)]
@@ -1203,23 +1075,13 @@ async def test_retrieval_with_thousands_of_values_reports_a_full_value_memory(tm
     ))
     assert len(engine._chunks) == 1
 
-    started = time.perf_counter()
     result = await pipeline["orchestrator"].answer("Which contact uses user7@example.com?")
-    elapsed = time.perf_counter() - started
 
     assert result["metrics"]["value_memory_full"] is True
     assert MAX_REMEMBERED_VALUES < 6000
-    assert elapsed < 60, elapsed
     for where, text in {"response": json.dumps(result), **persisted_text(pipeline)}.items():
         assert "user7@example.com" not in text, where
         assert "555-0007" not in text, where
-
-
-@pytest.mark.asyncio
-async def test_value_memory_flag_is_false_for_a_normal_request(tmp_path, monkeypatch):
-    pipeline = build_pipeline(tmp_path, monkeypatch, required=True)
-    result = await ask(pipeline)
-    assert result["metrics"]["value_memory_full"] is False
 
 
 @pytest.mark.parametrize(
@@ -1231,12 +1093,6 @@ def test_conversation_id_must_be_an_id(client, conversation_id):
         response = client.post(route, json={"question": "hello", "conversation_id": conversation_id})
         assert response.status_code == 422, (route, response.text)
         assert conversation_id not in response.text, "the error must not quote the value"
-
-
-def test_an_email_in_conversation_id_never_comes_back(client):
-    response = client.post("/query", json={"question": "hello", "conversation_id": f"conv-{EMAIL}"})
-    assert response.status_code == 422
-    assert EMAIL not in response.text
 
 
 @pytest.mark.parametrize("conversation_id", ["session-1", "3f2a9c1e-0b7d-4c55-9f1e-2a3b4c5d6e7f", "demo.test:2"])

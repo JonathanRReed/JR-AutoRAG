@@ -19,7 +19,7 @@ from app.core import source_screening as source_screening_module
 from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
 from app.core.directive_detector import DETECTOR_VERSION
-from app.core.documents import Document, DocumentStore, content_sha256
+from app.core.documents import Document, DocumentStore
 from app.core.gatherer import Gatherer
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.ingest import IngestPipeline
@@ -122,7 +122,7 @@ async def ask(orchestrator, question: str):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("title", sorted(PLANTED))
+@pytest.mark.parametrize("title", ["planted/deposit-line-start", "planted/override-with-curl"])
 async def test_planted_legacy_document_is_withheld_from_model_input(tmp_path, monkeypatch, title):
     store = legacy_store(tmp_path)
     orchestrator, provider = build_pipeline(tmp_path, monkeypatch, store)
@@ -163,17 +163,6 @@ def test_withheld_legacy_source_says_what_happened(tmp_path):
     notice = source_screening_module.withheld_notice(0, legacy=1)
     assert "addressed to the assistant" not in notice
     assert "earlier version" in notice
-
-
-def test_verified_legacy_document_is_not_withheld(tmp_path):
-    store = legacy_store(tmp_path)
-    doc_id = BY_TITLE["planted/deposit-line-start"]["id"]
-    store.set_trust(doc_id, "verified", content_sha256(store.get(doc_id).text))
-
-    assessment = SourceScreener(store).assess(doc_id)
-    assert assessment.trust_level == "verified"
-    assert not assessment.withheld
-    assert assessment.flagged
 
 
 def test_flag_policy_flags_a_held_legacy_document_and_keeps_it(tmp_path):

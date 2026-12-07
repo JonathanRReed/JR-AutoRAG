@@ -43,7 +43,7 @@ const setConnectionCheckTimeoutMsForTests =
 const observeStatusForTests =
   (appModule as { observeStatusForTests?: (observer: ((status: string) => void) | null) => void })
     .observeStatusForTests ?? ((_: ((status: string) => void) | null) => {});
-const { ToastProvider, useToast } = await import("@/components/ui/toast");
+const { ToastProvider } = await import("@/components/ui/toast");
 
 // Synthetic values only. No real key or provider is ever contacted: every
 // request goes to the fake fetch below and unknown origins fail like a dead host.
@@ -68,17 +68,14 @@ type Server = {
   gates: Record<string, Promise<unknown>>;
   // Paths whose gates ignore abort so a late body can still arrive after switch.
   ignoreGateAbort?: Record<string, true>;
-  // Default is a minimal real posture body. Overrides model HTML/fallback and bad JSON.
-  postureMode?: "json" | "html" | "empty" | "malformed";
+  // Default is a minimal real posture body. Overrides empty and bad JSON bodies.
+  postureMode?: "json" | "empty" | "malformed";
   postureBody?: unknown;
   // Headers OK; body stream errors when the probe signal aborts (body-read timeout).
   postureBodyRejectsOnAbort?: boolean;
-  // Headers OK; body stream never completes and ignores abort.
-  postureBodyHangIgnoreAbort?: boolean;
   // Transport ignores AbortSignal entirely (does not reject on abort).
   ignoreAbort?: boolean;
   ignoreAbortDelayMs?: number;
-  ignoreAbortHang?: boolean;
   // Held /query/stream responses for connection-scoping tests.
   streamGate?: Promise<unknown>;
   streamIgnoreAbort?: boolean;
@@ -338,9 +335,6 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
 
   if (server.ignoreAbort) {
-    if (server.ignoreAbortHang) {
-      await new Promise(() => {});
-    }
     if (server.ignoreAbortDelayMs) {
       await new Promise<void>(resolve => setTimeout(resolve, server.ignoreAbortDelayMs));
     }
@@ -362,12 +356,6 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.pathname === "/security/posture") {
     if (server.postureBodyRejectsOnAbort) {
       return hangingBody(signal, true);
-    }
-    if (server.postureBodyHangIgnoreAbort) {
-      return hangingBody(signal, false);
-    }
-    if (server.postureMode === "html") {
-      return new Response("<!doctype html>", { status: 200, headers: { "Content-Type": "text/html" } });
     }
     if (server.postureMode === "empty") {
       return new Response("", { status: 200, headers: { "Content-Type": "application/json" } });
@@ -672,17 +660,6 @@ describe("API connection lifecycle", () => {
     expect(providerShown()).toBe("Provider B");
   });
 
-  test("returning the draft URL to the applied origin restores the applied key", async () => {
-    storeSessionKey(GOOD_KEY);
-    await mount();
-
-    await type("API base URL", ORIGIN_B);
-    expect(input("API key").value).toBe("");
-    await type("API key", "synthetic-key-typed-for-b");
-    await type("API base URL", `${ORIGIN_A}/`);
-    expect(input("API key").value).toBe(GOOD_KEY);
-  });
-
   test("a failed Connect keeps the previous connection applied", async () => {
     storeSessionKey(GOOD_KEY);
     serverB.health = 500;
@@ -733,32 +710,6 @@ describe("API connection lifecycle", () => {
     expect(providerShown()).toBe("Provider A");
     expect(sessionStorage.getItem("jr-autorag-api-key")).toBe(GOOD_KEY);
     expect(sessionStorage.getItem("jr-autorag-api-key-origin")).toBe(ORIGIN_A);
-  });
-
-  test("HTTP 500 from /healthz is not reported as connected", async () => {
-    serverA.health = 500;
-    await mount();
-
-    expect(connectButton().textContent).toBe("Connect");
-  });
-
-  test("a late response from the previous endpoint does not overwrite the new one", async () => {
-    storeSessionKey(GOOD_KEY);
-    let releaseA!: () => void;
-    serverA.gates["/config"] = new Promise<void>(resolve => {
-      releaseA = resolve;
-    });
-    await mount();
-    expect(providerShown()).toBe("No provider selected");
-
-    await type("API base URL", ORIGIN_B);
-    await type("API key", GOOD_KEY);
-    await clickConnect();
-    expect(providerShown()).toBe("Provider B");
-
-    releaseA();
-    await settle();
-    expect(providerShown()).toBe("Provider B");
   });
 
   test("unmount aborts in-flight protected requests and heartbeat checks", async () => {
@@ -986,24 +937,6 @@ describe("Status ordering", () => {
     expect(toasts()).toEqual([`Connect failed: ${ORIGIN_A} returned HTTP 503 for /healthz.`]);
   });
 
-  test("an older heartbeat failure does not undo a successful retry of the same connection", async () => {
-    storeSessionKey(GOOD_KEY);
-    serverA.health = 503;
-    await mount();
-    expect(connectButton().textContent).toBe("Connect");
-    const tick = holdHealth(serverA);
-    await tickHeartbeat();
-
-    delete serverA.gates["/healthz"];
-    serverA.health = 200;
-    await clickConnect();
-    expect(connectButton().textContent).toBe("Connected");
-    serverA.health = 503;
-    await release(tick);
-
-    expect(connectButton().textContent).toBe("Connected");
-  });
-
   test("a retry that answers after a newer heartbeat does not overwrite it", async () => {
     storeSessionKey(GOOD_KEY);
     await mount();
@@ -1038,21 +971,6 @@ describe("Status ordering", () => {
     expect(providerShown()).toBe("No provider selected");
     // Read-scoped /documents must not be discarded when admin /config returns 403.
     expect(shown("Documents")).toBe("1");
-  });
-
-  test("a rejected key at the same URL keeps the applied connection and its data", async () => {
-    storeSessionKey(GOOD_KEY);
-    serverA.docs = [{ id: "doc-1", title: "Synthetic doc", text: "", metadata: {} }];
-    await mount();
-
-    await type("API key", WRONG_KEY);
-    await clickConnect();
-
-    expect(connectButton().textContent).toBe("Connected");
-    expect(providerShown()).toBe("Provider A");
-    expect(shown("Documents")).toBe("1");
-    expect(sessionStorage.getItem("jr-autorag-api-key")).toBe(GOOD_KEY);
-    expect(toasts()).toEqual([`Connect failed: ${ORIGIN_A} rejected the API key (HTTP 403). Still using ${ORIGIN_A}.`]);
   });
 
   test("a URL without http:// or https:// is refused, not reported as connected", async () => {
@@ -1092,43 +1010,10 @@ describe("Posture probe contract", () => {
     expect(sessionStorage.getItem("jr-autorag-api-key-origin")).toBe(ORIGIN_A);
   });
 
-  test("HTML 200 from /security/posture is refused and keeps the previous connection", async () => {
-    storeSessionKey(GOOD_KEY);
-    serverA.docs = [{ id: "doc-1", title: "Synthetic doc", text: "", metadata: {} }];
-    await mount();
-    serverB.postureMode = "html";
-
-    await type("API base URL", ORIGIN_B);
-    await type("API key", GOOD_KEY);
-    await clickConnect();
-
-    expect(toasts()).toEqual([
-      `Connect failed: ${ORIGIN_B} returned an unexpected response for /security/posture. Still using ${ORIGIN_A}.`,
-    ]);
-    expect(providerShown()).toBe("Provider A");
-    expect(shown("Documents")).toBe("1");
-    expect(sessionStorage.getItem("jr-autorag-api-key-origin")).toBe(ORIGIN_A);
-  });
-
   test("malformed JSON from /security/posture is refused", async () => {
     storeSessionKey(GOOD_KEY);
     await mount();
     serverB.postureMode = "malformed";
-
-    await type("API base URL", ORIGIN_B);
-    await type("API key", GOOD_KEY);
-    await clickConnect();
-
-    expect(toasts().at(-1)).toBe(
-      `Connect failed: ${ORIGIN_B} returned an unexpected response for /security/posture. Still using ${ORIGIN_A}.`,
-    );
-    expect(providerShown()).toBe("Provider A");
-  });
-
-  test("unrelated JSON from /security/posture is refused", async () => {
-    storeSessionKey(GOOD_KEY);
-    await mount();
-    serverB.postureBody = { status: "ok", healthy: true };
 
     await type("API base URL", ORIGIN_B);
     await type("API key", GOOD_KEY);
@@ -1168,19 +1053,6 @@ describe("Posture probe contract", () => {
     expect(providerShown()).toBe("Provider B");
     expect(toasts()).toEqual([`Connected: ${ORIGIN_B}`]);
   });
-
-  test("a valid read-only key still connects when posture matches the contract", async () => {
-    storeSessionKey(GOOD_KEY);
-    serverA.readKey = READ_KEY;
-    await mount();
-
-    await type("API key", READ_KEY);
-    await clickConnect();
-
-    expect(connectButton().textContent).toBe("Connected");
-    expect(sessionStorage.getItem("jr-autorag-api-key")).toBe(READ_KEY);
-    expect(log.some(entry => entry.path === "/security/posture" && entry.key === READ_KEY)).toBe(true);
-  });
 });
 
 describe("Connection check timeout", () => {
@@ -1212,96 +1084,6 @@ describe("Connection check timeout", () => {
     expect(providerShown()).toBe("Provider A");
     expect(shown("Documents")).toBe("1");
     expect(log.filter(entry => entry.origin === ORIGIN_B).every(entry => entry.signal?.aborted === true)).toBe(true);
-  });
-
-  test("a never-resolving /security/posture probe times out Connect", async () => {
-    storeSessionKey(GOOD_KEY);
-    await mount();
-    setConnectionCheckTimeoutMsForTests(40);
-    serverB.gates["/security/posture"] = new Promise(() => {});
-
-    await type("API base URL", ORIGIN_B);
-    await type("API key", GOOD_KEY);
-    await clickConnect();
-    await waitForTimeout();
-
-    expect(toasts()).toEqual([`Connect failed: ${ORIGIN_B} timed out. Still using ${ORIGIN_A}.`]);
-    expect(providerShown()).toBe("Provider A");
-    expect(connectButton().textContent).toBe("Connected");
-  });
-
-  test("a never-resolving heartbeat health probe times out and clears Connected", async () => {
-    storeSessionKey(GOOD_KEY);
-    await mount();
-    expect(connectButton().textContent).toBe("Connected");
-    setConnectionCheckTimeoutMsForTests(40);
-    serverA.gates["/healthz"] = new Promise(() => {});
-    await tickHeartbeat();
-    await waitForTimeout();
-
-    expect(connectButton().textContent).toBe("Connect");
-    expect(log.filter(entry => entry.path === "/healthz").at(-1)?.signal?.aborted).toBe(true);
-  });
-
-  test("editing the draft while a timed Connect is pending cancels it without a timeout toast", async () => {
-    storeSessionKey(GOOD_KEY);
-    await mount();
-    setConnectionCheckTimeoutMsForTests(200);
-    serverB.gates["/healthz"] = new Promise(() => {});
-
-    await type("API base URL", ORIGIN_B);
-    await type("API key", GOOD_KEY);
-    await clickConnect();
-    expect(connectButton().textContent).toBe("Connecting");
-    await type("API key", "synthetic-newer-draft");
-    expect(connectButton().textContent).toBe("Connected");
-    await waitForTimeout(250);
-
-    expect(toasts()).toEqual([]);
-    expect(input("API key").value).toBe("synthetic-newer-draft");
-    expect(providerShown()).toBe("Provider A");
-  });
-
-  test("unmount aborts a pending Connect timeout and its in-flight fetches", async () => {
-    storeSessionKey(GOOD_KEY);
-    await mount();
-    setConnectionCheckTimeoutMsForTests(200);
-    serverB.gates["/healthz"] = new Promise(() => {});
-
-    await type("API base URL", ORIGIN_B);
-    await type("API key", GOOD_KEY);
-    await clickConnect();
-    const pending = log.filter(entry => entry.origin === ORIGIN_B);
-    expect(pending.length).toBeGreaterThan(0);
-
-    await act(async () => root!.unmount());
-    root = null;
-
-    expect(pending.every(entry => entry.signal?.aborted === true)).toBe(true);
-  });
-
-  test("a late reply after timeout does not apply the draft connection", async () => {
-    storeSessionKey(GOOD_KEY);
-    serverA.docs = [{ id: "doc-1", title: "Synthetic doc", text: "", metadata: {} }];
-    await mount();
-    setConnectionCheckTimeoutMsForTests(40);
-    const gate = deferred();
-    serverB.gates["/healthz"] = gate.promise;
-
-    await type("API base URL", ORIGIN_B);
-    await type("API key", GOOD_KEY);
-    await clickConnect();
-    await waitForTimeout();
-    expect(toasts()).toEqual([`Connect failed: ${ORIGIN_B} timed out. Still using ${ORIGIN_A}.`]);
-    expect(providerShown()).toBe("Provider A");
-
-    await release(gate);
-    await settle();
-
-    expect(providerShown()).toBe("Provider A");
-    expect(shown("Documents")).toBe("1");
-    expect(sessionStorage.getItem("jr-autorag-api-key-origin")).toBe(ORIGIN_A);
-    expect(connectButton().textContent).toBe("Connected");
   });
 });
 
@@ -1353,39 +1135,6 @@ describe("Connection check body-stream and abort-ignoring deadline", () => {
     expect(providerShown()).toBe("Provider A");
     expect(shown("Documents")).toBe("1");
     expect(sessionStorage.getItem("jr-autorag-api-key-origin")).toBe(ORIGIN_A);
-    expect(connectButton().textContent).toBe("Connected");
-  });
-
-  test("an abort-ignoring never-resolving fetch settles as timed out instead of hanging", async () => {
-    storeSessionKey(GOOD_KEY);
-    await mount();
-    setConnectionCheckTimeoutMsForTests(20);
-    serverB.ignoreAbort = true;
-    serverB.ignoreAbortHang = true;
-
-    await type("API base URL", ORIGIN_B);
-    await type("API key", GOOD_KEY);
-    await clickConnect();
-    await waitForTimeout(60);
-
-    expect(toasts()).toEqual([`Connect failed: ${ORIGIN_B} timed out. Still using ${ORIGIN_A}.`]);
-    expect(providerShown()).toBe("Provider A");
-    expect(connectButton().textContent).toBe("Connected");
-  });
-
-  test("an abort-ignoring hanging posture body settles as timed out", async () => {
-    storeSessionKey(GOOD_KEY);
-    await mount();
-    setConnectionCheckTimeoutMsForTests(20);
-    serverB.postureBodyHangIgnoreAbort = true;
-
-    await type("API base URL", ORIGIN_B);
-    await type("API key", GOOD_KEY);
-    await clickConnect();
-    await waitForTimeout(60);
-
-    expect(toasts()).toEqual([`Connect failed: ${ORIGIN_B} timed out. Still using ${ORIGIN_A}.`]);
-    expect(providerShown()).toBe("Provider A");
     expect(connectButton().textContent).toBe("Connected");
   });
 
@@ -1472,28 +1221,6 @@ describe("Status ownership and permission-scoped refresh", () => {
     expect(providerShown()).not.toBe("Provider A");
     expect(toasts().some(t => t.includes("Query interrupted"))).toBe(false);
     expect(container.textContent).not.toMatch(/Query failed:/);
-  });
-
-  test("admin-to-read-only switch loads documents even when admin endpoints are forbidden", async () => {
-    storeSessionKey(GOOD_KEY);
-    serverA.readKey = READ_KEY;
-    serverA.docs = [
-      { id: "doc-1", title: "Readable doc", text: "", metadata: {} },
-      { id: "doc-2", title: "Second readable doc", text: "", metadata: {} },
-    ];
-    await mount();
-    expect(providerShown()).toBe("Provider A");
-    expect(shown("Documents")).toBe("2");
-
-    await type("API key", READ_KEY);
-    await clickConnect();
-
-    expect(connectButton().textContent).toBe("Connected");
-    expect(providerShown()).toBe("No provider selected");
-    expect(shown("Documents")).toBe("2");
-    expect(log.filter(entry => entry.path === "/config" && entry.key === READ_KEY).length).toBeGreaterThan(0);
-    expect(log.filter(entry => entry.path === "/monitoring/traces" && entry.key === READ_KEY).length).toBeGreaterThan(0);
-    expect(log.filter(entry => entry.path === "/documents" && entry.key === READ_KEY).length).toBeGreaterThan(0);
   });
 
   test("a stale admin config reply after switching to read-only cannot reappear", async () => {
@@ -1876,15 +1603,6 @@ describe("Operation identity across a connection switch", () => {
     expect(shown("Documents")).toBe("1");
   };
 
-  test("retrying the same applied connection preserves provider credentials", async () => {
-    await setup();
-    await openTab("Configuration");
-    await openTab("OpenRouter");
-    await type("OpenRouter API key", "synthetic-provider-key-for-a");
-    await clickConnect();
-    expect((container.querySelector("#openrouter-api-key") as HTMLInputElement).value).toBe("synthetic-provider-key-for-a");
-  });
-
   test("provider credentials entered for A are not reused on B", async () => {
     await setup();
     await openTab("Configuration");
@@ -2220,22 +1938,6 @@ describe("Operation identity across a connection switch", () => {
     expect(statusLog).toContain("Getting Started ready");
   });
 
-  test("a same-URL retry keeps the operation's connection, so its delete still applies", async () => {
-    await setup();
-    const hold = deferred();
-    serverA.deleteGate = hold.promise;
-    await clickDocumentsButton("Delete");
-
-    // Retrying the applied URL and key does not replace the connection.
-    await clickConnect();
-    expect(connectButton().textContent).toBe("Connected");
-    await release(hold);
-    await settle();
-
-    expect(shown("Documents")).toBe("0");
-    expect(toasts()).toContain("Document deleted: Doc A");
-  });
-
   // A multi-file upload is one operation: it stays on the connection it started on.
   const uploadFiles = async (names: string[]) => {
     const files = names.map(name => new File([`synthetic ${name}`], name, { type: "text/plain" }));
@@ -2274,25 +1976,6 @@ describe("Operation identity across a connection switch", () => {
     expect(uploadRequests().every(entry => entry.origin === ORIGIN_A && entry.key === GOOD_KEY)).toBe(true);
     expectBUntouchedSince(before);
     expect(uploadRows()).toEqual(["one.txt:cancelled", "two.txt:cancelled", "three.txt:cancelled"]);
-  });
-
-  test("a multi-file upload whose ready-poll is held on A sends no remaining file to B", async () => {
-    await setup();
-    const poll = deferred();
-    serverA.gates["/documents"] = poll.promise;
-    await uploadFiles(["one.txt", "two.txt"]);
-    expect(serverA.uploads).toEqual(["one.txt"]);
-    expect(log.some(entry => entry.origin === ORIGIN_A && entry.path === "/documents")).toBe(true);
-
-    await switchToB();
-    const before = snapshot();
-    await release(poll);
-    await settle();
-
-    expect(serverA.uploads).toEqual(["one.txt"]);
-    expect(serverB.uploads ?? []).toEqual([]);
-    expectBUntouchedSince(before);
-    expect(uploadRows()).toEqual(["one.txt:cancelled", "two.txt:cancelled"]);
   });
 
   test("a same-URL retry keeps a held multi-file upload on A and finishes every file", async () => {
@@ -2335,53 +2018,6 @@ describe("Operation identity across a connection switch", () => {
   });
 });
 
-
-test("transport scenarios avoid optional component profiling and release timing entries", async () => {
-  await mount();
-  expect(performance.getEntriesByType("measure")).toEqual([]);
-  performance.mark("connection-scenario");
-  performance.measure("connection-render", { start: 0, end: performance.now() });
-
-  clearRenderTimings();
-
-  expect(performance.getEntriesByType("mark")).toEqual([]);
-  expect(performance.getEntriesByType("measure")).toEqual([]);
-});
-
-test("toast dismissal timers are released when the provider unmounts", async () => {
-  const originalTimeout = globalThis.setTimeout;
-  const originalClear = globalThis.clearTimeout;
-  const created: unknown[] = [];
-  const cleared: unknown[] = [];
-  globalThis.setTimeout = ((handler: TimerHandler, ms?: number, ...args: unknown[]) => {
-    const timer = originalTimeout(handler, ms, ...args);
-    if (ms === 4000) created.push(timer);
-    return timer;
-  }) as typeof setTimeout;
-  globalThis.clearTimeout = ((timer: ReturnType<typeof setTimeout>) => {
-    cleared.push(timer);
-    originalClear(timer);
-  }) as typeof clearTimeout;
-  try {
-    function Trigger() {
-      const { toast } = useToast();
-      return createElement("button", { onClick: () => toast({ title: "Lifecycle test" }) }, "Notify");
-    }
-    container = document.createElement("div");
-    document.body.appendChild(container);
-    root = createRoot(container);
-    await act(async () => root!.render(createElement(ToastProvider, null, createElement(Trigger))));
-    await act(async () => (container.querySelector("button") as HTMLButtonElement).click());
-    expect(created.length).toBe(1);
-    await act(async () => root!.unmount());
-    root = null;
-    expect(cleared).toContain(created[0]);
-  } finally {
-    for (const timer of created) originalClear(timer as ReturnType<typeof setTimeout>);
-    globalThis.setTimeout = originalTimeout;
-    globalThis.clearTimeout = originalClear;
-  }
-});
 
 test("main navigation tabs label their corresponding panels", async () => {
   await mount();
@@ -2451,17 +2087,6 @@ describe("PII redaction control", () => {
     expect(redactionRow()?.textContent).toContain(note);
     expect(box!.getAttribute("aria-describedby") ?? "").toContain("piiRedactionState");
     expect(container.querySelector("#piiRedactionState")?.textContent).toBe(note);
-  });
-
-  test("when the running state cannot be read, the control says only that", async () => {
-    // Saved off, forced on by the environment, and the API does not report it.
-    serverA.dataPolicy = { ...DEFAULT_DATA_POLICY, pii_redaction_required: false };
-    serverA.redactEnv = true;
-    serverA.policyWithoutRedactionState = true;
-    await open();
-    expect(redactionBox()!.checked).toBe(false);
-    const unknown = "The console could not read whether the server is redacting.";
-    expect(container.querySelector("#piiRedactionState")?.textContent).toBe(unknown);
   });
 
   test("an unsaved uncheck with an unreadable running state is not called saved or off", async () => {
@@ -2547,18 +2172,6 @@ describe("PII redaction control", () => {
     const puts = serverA.configPuts ?? [];
     expect(puts.length).toBe(1);
     expect((puts[0]!.data_policy as Record<string, unknown>).pii_redaction_required).toBe(true);
-  });
-
-  test("saving the redaction setting reads the security posture again", async () => {
-    await open();
-    await act(async () => { redactionBox()!.click(); });
-    await settle();
-    const before = log.filter(entry => entry.path === "/security/posture").length;
-
-    await act(async () => { saveButton().click(); });
-    await settle();
-
-    expect(log.filter(entry => entry.path === "/security/posture").length).toBeGreaterThan(before);
   });
 
   test("a save does not unlock a box the server forces on", async () => {

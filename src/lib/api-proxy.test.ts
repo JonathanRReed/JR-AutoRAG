@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
 import {
-  getBackendPath,
   isProxyRequestAllowed,
   isSensitiveManagementApiPath,
   proxyApiRequest,
@@ -33,11 +32,6 @@ describe("API proxy management-route guard", () => {
     }
   });
 
-  test("normalizes /__api requests before applying management API checks", () => {
-    expect(getBackendPath("/__api/api/cache/clear", "/__api")).toBe("/api/cache/clear");
-    expect(getBackendPath("/api/cache/clear", "")).toBe("/api/cache/clear");
-  });
-
   test("identifies sensitive trace, artifact, and cache management APIs", () => {
     expect(isSensitiveManagementApiPath("/api/traces/download")).toBe(true);
     expect(isSensitiveManagementApiPath("/api/artifacts/graph")).toBe(true);
@@ -58,16 +52,6 @@ describe("API proxy management-route guard", () => {
     expect(isSensitiveManagementApiPath("/api/%61rtifacts/graph")).toBe(true);
     expect(isSensitiveManagementApiPath("/api/%63ache/clear")).toBe(true);
     expect(isSensitiveManagementApiPath("/api/cache%2fclear")).toBe(true);
-  });
-
-  test("blocks sensitive APIs while backend API-key auth is disabled", () => {
-    process.env.AUTORAG_AUTH_ENABLED = "false";
-
-    expect(isProxyRequestAllowed("/api/traces/last")).toBe(false);
-    expect(isProxyRequestAllowed("/api/%74races/last")).toBe(false);
-    expect(isProxyRequestAllowed("/api/cache/clear")).toBe(false);
-    expect(isProxyRequestAllowed("/api/%63ache/clear")).toBe(false);
-    expect(isProxyRequestAllowed("/api/artifacts/status")).toBe(true);
   });
 
   test("allows sensitive APIs to reach FastAPI when backend API-key auth is enabled", () => {

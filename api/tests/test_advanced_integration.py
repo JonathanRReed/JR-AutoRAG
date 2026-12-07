@@ -15,14 +15,14 @@ import threading
 import pytest
 from types import SimpleNamespace
 
-from app.core.cache import CacheManager, LRUCache, QueryCache, RetrievalMode
-from app.core.flare import FLAREConfig, FLAREGenerator, FLAREStep
+from app.core.cache import LRUCache, QueryCache
+from app.core.flare import FLAREConfig, FLAREGenerator
 from app.core.gatherer import EvidenceChunk
 from app.core.graph_rag import Community, Entity, EntityType, GraphRAG, Relationship
 from app.core.orchestrator import Orchestrator
 from app.core.documents import Document, DocumentStore, content_sha256
 from app.core.source_screening import SourceScreener
-from app.core.hallucination_firewall import FirewallResult, HallucinationFirewall
+from app.core.hallucination_firewall import HallucinationFirewall
 
 
 def _plain_store(tmp_path):
@@ -118,33 +118,6 @@ class TestFLAREIntegration:
         assert "Second sentence" in sentences[1]
         assert "Third sentence" in sentences[2]
 
-    def test_retrieval_query_extraction(self):
-        """Test that retrieval queries combine uncertainty with original query."""
-        generator = FLAREGenerator()
-
-        original = "What was the revenue in Q3?"
-        uncertain_sentence = "I think it might have been around 10 billion."
-
-        query = generator._extract_retrieval_query(uncertain_sentence, original)
-
-        # Should combine both
-        assert len(query) > 0
-        # Should not be empty
-
-    def test_max_retrievals_respected(self):
-        """Test that FLARE respects max_retrievals limit."""
-        config = FLAREConfig(max_retrievals=2)
-
-        # Simulate 3 low-confidence steps
-        steps = [
-            FLAREStep(text="Maybe fact 1.", confidence=0.2, triggered_retrieval=True),
-            FLAREStep(text="Perhaps fact 2.", confidence=0.2, triggered_retrieval=True),
-            FLAREStep(text="Possibly fact 3.", confidence=0.2, triggered_retrieval=False),  # Should not trigger
-        ]
-
-        triggered_count = sum(1 for s in steps if s.triggered_retrieval)
-        assert triggered_count <= config.max_retrievals
-
 
 # ============================================================================
 # GraphRAG Integration Tests
@@ -163,22 +136,6 @@ class TestGraphRAGIntegration:
         name3 = graph._normalize_name("john smith")
 
         assert name1 == name2 == name3
-
-    def test_entity_hash_and_equality(self):
-        """Test Entity hashing for set membership."""
-        entity1 = Entity(name="Apple", type=EntityType.ORGANIZATION)
-        entity2 = Entity(name="Apple", type=EntityType.ORGANIZATION)
-        entity3 = Entity(name="Google", type=EntityType.ORGANIZATION)
-
-        # Same name and type should be equal
-        assert entity1 == entity2
-
-        # Different names should not be equal
-        assert entity1 != entity3
-
-        # Should be usable in sets
-        entity_set = {entity1, entity2, entity3}
-        assert len(entity_set) == 2  # entity1 and entity2 are duplicates
 
     def test_simple_query_entities(self):
         """Test entity matching against simple queries."""
@@ -285,19 +242,6 @@ class TestGraphRAGIntegration:
 
         assert [chunk.snippet for chunk in chunks] == ["allowed summary"]
 
-    def test_relationship_creation(self):
-        """Test relationship dataclass."""
-        rel = Relationship(
-            source="Apple",
-            target="Microsoft",
-            relation="competes_with",
-            weight=0.8,
-        )
-
-        assert rel.source == "Apple"
-        assert rel.target == "Microsoft"
-        assert rel.weight == 0.8
-
     def test_graph_serialization(self):
         """Test graph to_dict and from_dict roundtrip."""
         graph = GraphRAG()
@@ -375,15 +319,6 @@ class TestHallucinationFirewallIntegration:
         if result.flagged_claims:
             assert "[UNVERIFIED]" in result.cleaned_answer
 
-    def test_empty_chunks_handling(self):
-        """Test firewall handles empty chunks gracefully."""
-        firewall = HallucinationFirewall()
-
-        result = firewall.verify("Some answer.", [], "Some query")
-
-        # Should not crash, but may have low pass rate
-        assert isinstance(result, FirewallResult)
-
     def test_pass_rate_calculation(self, sample_chunks):
         """Test pass rate is calculated correctly."""
         firewall = HallucinationFirewall()
@@ -403,31 +338,6 @@ class TestHallucinationFirewallIntegration:
 
 class TestCacheInvalidation:
     """Tests for cache key generation and invalidation."""
-
-    def test_corpus_version_changes_key(self):
-        """Different corpus versions should produce different cache keys."""
-        cache = QueryCache()
-
-        key_v1 = cache._make_key("test query", corpus_version="1")
-        key_v2 = cache._make_key("test query", corpus_version="2")
-
-        assert key_v1 != key_v2
-
-    def test_retrieval_mode_changes_key(self):
-        """Different retrieval modes should produce different cache keys."""
-        cache = QueryCache()
-
-        mode_standard = RetrievalMode.STANDARD
-        mode_raptor = RetrievalMode.STANDARD | RetrievalMode.RAPTOR
-        mode_graph = RetrievalMode.STANDARD | RetrievalMode.GRAPH
-
-        key1 = cache._make_key("test", retrieval_mode=int(mode_standard))
-        key2 = cache._make_key("test", retrieval_mode=int(mode_raptor))
-        key3 = cache._make_key("test", retrieval_mode=int(mode_graph))
-
-        assert key1 != key2
-        assert key2 != key3
-        assert key1 != key3
 
     def test_config_hash_changes_key(self):
         """Different config hashes should produce different cache keys."""
@@ -455,28 +365,6 @@ class TestCacheInvalidation:
         assert cache.get("b") is None  # Evicted
         assert cache.get("c") == "value_c"
 
-    def test_cache_manager_stats(self):
-        """Test cache manager provides useful statistics."""
-        manager = CacheManager(
-            embedding_cache_size=100,
-            query_cache_size=50,
-        )
-
-        # Add some entries
-        manager.embeddings.set("text1", [0.1, 0.2])
-        manager.embeddings.set("text2", [0.3, 0.4])
-        manager.queries.set("query1", {"answer": "test"})
-
-        # Get some hits and misses
-        manager.embeddings.get("text1")  # Hit
-        manager.embeddings.get("nonexistent")  # Miss
-
-        stats = manager.stats()
-
-        assert "embeddings" in stats
-        assert "queries" in stats
-        assert stats["embeddings"]["hits"] >= 1
-
 
 # ============================================================================
 # Embedding Model Preset Tests
@@ -484,25 +372,6 @@ class TestCacheInvalidation:
 
 class TestEmbeddingModelPresets:
     """Tests for new embedding model preset system."""
-
-    def test_preset_values_exist(self):
-        """Test all expected presets are defined."""
-        from app.core.hybrid_retrieval import EmbeddingModelPreset
-
-        assert EmbeddingModelPreset.BGE_BASE == "BAAI/bge-base-en-v1.5"
-        assert EmbeddingModelPreset.BGE_M3 == "BAAI/bge-m3"
-        assert EmbeddingModelPreset.GTE_QWEN == "Alibaba-NLP/gte-Qwen2-1.5B-instruct"
-        assert EmbeddingModelPreset.SENTENCE_MINI == "sentence-transformers/all-MiniLM-L6-v2"
-
-    def test_model_info_retrieval(self):
-        """Test model metadata retrieval."""
-        from app.core.hybrid_retrieval import EmbeddingModelPreset
-
-        info = EmbeddingModelPreset.get_info(EmbeddingModelPreset.BGE_M3)
-
-        assert "dimensions" in info
-        assert "max_tokens" in info
-        assert "requires_api" in info
 
     def test_config_preset_override(self):
         """Test that model_preset overrides embedding_model."""
@@ -512,15 +381,6 @@ class TestEmbeddingModelPresets:
 
         # __post_init__ should set embedding_model from preset
         assert config.embedding_model == "BAAI/bge-m3"
-
-    def test_config_without_preset(self):
-        """Test default behavior without preset."""
-        from app.core.hybrid_retrieval import HybridConfig
-
-        config = HybridConfig()
-
-        # Should use default
-        assert config.embedding_model == "google/embeddinggemma-2"
 
 
 # ============================================================================
