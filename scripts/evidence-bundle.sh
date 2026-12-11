@@ -225,7 +225,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -307,7 +307,7 @@ if install_summary.get("status") == "blocked":
 
 manifest = {
     "schema_version": "jr_autorag_evidence_bundle_v1",
-    "generated_at": datetime.now(UTC).isoformat(),
+    "generated_at": datetime.now(timezone.utc).isoformat(),
     "api_base_url": api_base_url,
     "api_port": api_port,
     "doctor": {

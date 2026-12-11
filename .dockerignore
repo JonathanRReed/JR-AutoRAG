@@ -25,5 +25,9 @@ htmlcov
 
 data
 api/data
+api/tests
+docs
+scripts
+*.md
 evidence
 audit/evidence/raw

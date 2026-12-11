@@ -5,6 +5,7 @@ import { AlertTriangle, RefreshCw } from "lucide-react";
 interface ErrorBoundaryProps {
     children: React.ReactNode;
     fallback?: React.ReactNode;
+    region?: string;
 }
 
 interface ErrorBoundaryState {
@@ -24,7 +25,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     }
 
     override componentDidCatch(error: Error, errorInfo: React.ErrorInfo): void {
-        console.error("ErrorBoundary caught an error:", error, errorInfo);
+        console.error(`ErrorBoundary (${this.props.region ?? "root"}) caught an error:`, error, errorInfo);
         this.setState({ errorInfo });
     }
 
@@ -42,30 +43,40 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
                 return this.props.fallback;
             }
 
+            const title = this.props.region
+                ? `${this.props.region} could not render`
+                : "Something went wrong";
+            const description = this.props.region
+                ? "The rest of the workspace still works. Retry this section or reload the page."
+                : "An unexpected error occurred. Retry or reload the page.";
+
             return (
-                <div className="flex min-h-[400px] flex-col items-center justify-center p-8 text-center">
-                    <div className="flex h-16 w-16 items-center justify-center rounded-full bg-destructive/10 mb-4">
-                        <AlertTriangle className="h-8 w-8 text-destructive" />
+                <div
+                    role="alert"
+                    className="flex min-h-[280px] flex-col items-center justify-center rounded-xl border border-border/70 bg-card p-8 text-center"
+                >
+                    <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-destructive/10">
+                        <AlertTriangle className="h-6 w-6 text-destructive" aria-hidden="true" />
                     </div>
-                    <h2 className="text-xl font-semibold text-foreground mb-2">
-                        Something went wrong
+                    <h2 className="font-editorial text-xl font-medium text-foreground mb-2">
+                        {title}
                     </h2>
-                    <p className="text-sm text-muted-foreground mb-4 max-w-md">
-                        An unexpected error occurred. Please try again or refresh the page.
+                    <p className="text-sm text-muted-foreground mb-5 max-w-md leading-relaxed">
+                        {description}
                     </p>
                     {process.env.NODE_ENV === "development" && this.state.error && (
-                        <pre className="mb-4 max-w-full overflow-auto rounded-lg bg-muted p-4 text-left text-xs text-muted-foreground">
+                        <pre className="mb-5 max-w-full overflow-auto rounded-lg bg-muted p-4 text-left font-mono text-xs text-muted-foreground">
                             {this.state.error.toString()}
                             {this.state.errorInfo?.componentStack}
                         </pre>
                     )}
-                    <div className="flex gap-3">
+                    <div className="flex flex-wrap justify-center gap-3">
                         <Button variant="outline" onClick={this.resetErrorBoundary}>
-                            <RefreshCw className="mr-2 h-4 w-4" data-icon="inline-start" />
-                            Try Again
+                            <RefreshCw className="h-4 w-4" data-icon="inline-start" />
+                            Retry section
                         </Button>
                         <Button onClick={this.handleReload}>
-                            Reload Page
+                            Reload page
                         </Button>
                     </div>
                 </div>
@@ -78,11 +89,12 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
 
 export function withErrorBoundary<P extends object>(
     WrappedComponent: React.ComponentType<P>,
-    fallback?: React.ReactNode
+    fallback?: React.ReactNode,
+    region?: string,
 ): React.FC<P> {
     return function WithErrorBoundaryWrapper(props: P) {
         return (
-            <ErrorBoundary fallback={fallback}>
+            <ErrorBoundary fallback={fallback} region={region}>
                 <WrappedComponent {...props} />
             </ErrorBoundary>
         );

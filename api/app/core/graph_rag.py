@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
+
 from .evidence_framing import evidence_rule, new_boundary, render_evidence_block
 from .pii_detector import clip_text
 
@@ -474,12 +476,14 @@ STRICT FORMATTING RULES:
                     entity_info.append(f"- {entity.name} ({entity.type.value}): {entity.description}")
 
             community_rels = []
-            community_set = set(community.entities)
-            for rel in self.relationships[:20]:  # Limit relationships
+            community_set = {self._normalize_name(e) for e in community.entities}
+            for rel in self.relationships:
                 src_norm = self._normalize_name(rel.source)
                 tgt_norm = self._normalize_name(rel.target)
                 if src_norm in community_set and tgt_norm in community_set:
                     community_rels.append(f"- {rel.source} {rel.relation} {rel.target}")
+                    if len(community_rels) >= 20:
+                        break
 
             prompt = f"""Summarize this thematic cluster of entities and their relationships.
 
@@ -577,6 +581,182 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
         except Exception:
             return []
 
+    def ppr_retrieve(
+        self,
+        query: str,
+        top_k: int = 5,
+        alpha: float = 0.15,
+        max_iter: int = 30,
+        tol: float = 1e-6,
+        seed_entities: list[str] | None = None,
+        allowed_doc_ids: set[str] | list[str] | None = None,
+        strict_provenance: bool = True,
+    ) -> list[tuple[str, float]]:
+        """Deterministic Personalized PageRank over the entity-chunk bipartite graph.
+
+        Implements HippoRAG 2-style multi-hop passage ranking:
+            r_{t+1} = alpha * s + (1 - alpha) * P^T r_t
+        using sparse NumPy edge arrays (O(E) memory and time) with zero external
+        graph dependencies.
+        """
+        if top_k <= 0 or not self.entities:
+            return []
+
+        allowed_set = set(allowed_doc_ids) if allowed_doc_ids is not None else None
+
+        def chunk_allowed(chunk_id: str) -> bool:
+            if allowed_set is None:
+                return True
+            doc_id = self.chunk_documents.get(chunk_id)
+            if doc_id is not None:
+                return doc_id in allowed_set
+            if strict_provenance:
+                return False
+            if "-" in chunk_id:
+                return chunk_id.rsplit("-", 1)[0] in allowed_set
+            return False
+
+        entity_names = sorted(self.entities.keys())
+        entity_index = {name: i for i, name in enumerate(entity_names)}
+
+        chunk_id_set: set[str] = set()
+        for entity in self.entities.values():
+            for cid in entity.mentions:
+                if chunk_allowed(cid):
+                    chunk_id_set.add(cid)
+        for rel in self.relationships:
+            for cid in rel.chunk_ids:
+                if chunk_allowed(cid):
+                    chunk_id_set.add(cid)
+
+        if not chunk_id_set:
+            return []
+
+        chunk_ids = sorted(chunk_id_set)
+        num_entities = len(entity_names)
+        chunk_index = {cid: num_entities + i for i, cid in enumerate(chunk_ids)}
+        num_nodes = num_entities + len(chunk_ids)
+
+        # Build personalization vector over seed entities.
+        seed_weights: dict[int, float] = {}
+        if seed_entities is not None:
+            for raw_name in seed_entities:
+                norm = self._normalize_name(raw_name)
+                if norm in entity_index:
+                    idx = entity_index[norm]
+                    seed_weights[idx] = seed_weights.get(idx, 0.0) + 1.0
+        else:
+            query_lower = query.strip().lower()
+            query_terms = set(re.findall(r"\b[a-z0-9]{2,}\b", query_lower))
+            for norm, entity in self.entities.items():
+                score = 0.0
+                if norm and norm in query_lower:
+                    prefix = r"\b" if norm[0].isalnum() else r"(?<!\w)"
+                    suffix = r"\b" if norm[-1].isalnum() else r"(?!\w)"
+                    if re.search(prefix + re.escape(norm) + suffix, query_lower):
+                        score += 2.0
+                name_terms = set(re.findall(r"\b[a-z0-9]{2,}\b", norm))
+                desc_terms = set(
+                    re.findall(r"\b[a-z0-9]{2,}\b", entity.description.lower())
+                )
+                score += 1.5 * len(query_terms & name_terms)
+                score += 0.5 * len(query_terms & desc_terms)
+                if score > 0.0:
+                    seed_weights[entity_index[norm]] = score
+
+        if not seed_weights:
+            return []
+
+        # Build undirected sparse edge weights over (entities + allowed chunks) in O(E).
+        edge_weights: dict[tuple[int, int], float] = {}
+
+        def add_undirected(u: int, v: int, w: float) -> None:
+            edge_weights[(u, v)] = edge_weights.get((u, v), 0.0) + w
+            edge_weights[(v, u)] = edge_weights.get((v, u), 0.0) + w
+
+        for norm, entity in self.entities.items():
+            e_idx = entity_index[norm]
+            for cid in entity.mentions:
+                c_idx = chunk_index.get(cid)
+                if c_idx is not None:
+                    add_undirected(e_idx, c_idx, 1.0)
+
+        for rel in self.relationships:
+            src_node = entity_index.get(self._normalize_name(rel.source))
+            tgt_node = entity_index.get(self._normalize_name(rel.target))
+            if src_node is None or tgt_node is None or src_node == tgt_node:
+                continue
+            if allowed_set is not None:
+                if not rel.chunk_ids:
+                    if strict_provenance:
+                        continue
+                elif not any(cid in chunk_index for cid in rel.chunk_ids):
+                    continue
+            weight = max(float(rel.weight), 0.0)
+            if weight <= 0.0:
+                continue
+            add_undirected(src_node, tgt_node, weight)
+            for cid in rel.chunk_ids:
+                c_idx = chunk_index.get(cid)
+                if c_idx is not None:
+                    add_undirected(src_node, c_idx, 0.5)
+                    add_undirected(tgt_node, c_idx, 0.5)
+
+        row_sums = np.zeros(num_nodes, dtype=np.float64)
+        if edge_weights:
+            sorted_edges = sorted(edge_weights.items())
+            edge_count = len(sorted_edges)
+            src_idx = np.fromiter(
+                (u for (u, _), _ in sorted_edges), dtype=np.intp, count=edge_count
+            )
+            dst_idx = np.fromiter(
+                (v for (_, v), _ in sorted_edges), dtype=np.intp, count=edge_count
+            )
+            raw_weights = np.fromiter(
+                (w for _, w in sorted_edges), dtype=np.float64, count=edge_count
+            )
+            np.add.at(row_sums, src_idx, raw_weights)
+            norm_weights = raw_weights / row_sums[src_idx]
+        else:
+            src_idx = np.empty(0, dtype=np.intp)
+            dst_idx = np.empty(0, dtype=np.intp)
+            norm_weights = np.empty(0, dtype=np.float64)
+
+        dangling_mask = row_sums <= 0.0
+        has_dangling = bool(np.any(dangling_mask))
+
+        s = np.zeros(num_nodes, dtype=np.float64)
+        for idx, weight in seed_weights.items():
+            s[idx] = weight
+        s_sum = float(s.sum())
+        if s_sum <= 0.0:
+            return []
+        s /= s_sum
+
+        damping = min(max(float(alpha), 1e-6), 1.0)
+        r = s.copy()
+        for _ in range(max(1, int(max_iter))):
+            dangling_mass = float(r[dangling_mask].sum()) if has_dangling else 0.0
+            propagated = np.zeros(num_nodes, dtype=np.float64)
+            if len(src_idx):
+                np.add.at(propagated, dst_idx, r[src_idx] * norm_weights)
+            r_next = (
+                (damping + (1.0 - damping) * dangling_mass) * s
+                + (1.0 - damping) * propagated
+            )
+            if float(np.abs(r_next - r).sum()) < tol:
+                r = r_next
+                break
+            r = r_next
+
+        ranked_chunks = [
+            (cid, float(r[chunk_index[cid]]))
+            for cid in chunk_ids
+            if r[chunk_index[cid]] > 0.0
+        ]
+        ranked_chunks.sort(key=lambda item: (-item[1], item[0]))
+        return ranked_chunks[:top_k]
+
     def get_entity_context(self, entity_name: str) -> dict[str, Any]:
         """Get full context for an entity including neighbors and relationships."""
         norm_name = self._normalize_name(entity_name)
@@ -638,6 +818,7 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
                     "relation": r.relation,
                     "weight": r.weight,
                     "chunk_ids": r.chunk_ids,
+                    "description": r.description,
                 }
                 for r in self.relationships
             ],
@@ -675,6 +856,7 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
                 relation=r_data["relation"],
                 weight=r_data.get("weight", 1.0),
                 chunk_ids=r_data.get("chunk_ids", []),
+                description=r_data.get("description", ""),
             )
             graph.relationships.append(relationship)
 

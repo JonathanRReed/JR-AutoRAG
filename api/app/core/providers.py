@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import hashlib
 import json
 import os
 import re
+import threading
+import weakref
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -29,7 +33,98 @@ DEFAULT_PROVIDER_TIMEOUT = 300.0
 DEFAULT_STREAM_TIMEOUT = 300.0
 DEFAULT_CLOUD_TIMEOUT = 120.0
 
-_shared_async_client: httpx.AsyncClient | None = None
+_shared_clients_by_loop: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, httpx.AsyncClient
+] = weakref.WeakKeyDictionary()
+# Track (weakref_to_loop, client) so finished/GC'd loops' clients can still be
+# cleanly closed without ever touching another active loop's pooled client.
+_tracked_loop_clients: list[
+    tuple[weakref.ReferenceType[asyncio.AbstractEventLoop], httpx.AsyncClient]
+] = []
+_fallback_async_client: httpx.AsyncClient | None = None
+_shared_client_lock = threading.Lock()
+_client_overrides: contextvars.ContextVar[
+    tuple[httpx.Timeout | None, dict[str, str] | None] | None
+] = contextvars.ContextVar("_provider_client_overrides", default=None)
+
+
+def _create_pooled_client() -> httpx.AsyncClient:
+    return _PooledAsyncClient(
+        timeout=httpx.Timeout(
+            connect=30.0,
+            read=DEFAULT_PROVIDER_TIMEOUT,
+            write=60.0,
+            pool=5.0,
+        ),
+        limits=httpx.Limits(
+            max_connections=100,
+            max_keepalive_connections=20,
+            keepalive_expiry=30.0,
+        ),
+    )
+
+
+class _PooledAsyncClient(httpx.AsyncClient):
+    """Shared pooled AsyncClient honoring per-task timeout/header overrides from get_client()."""
+
+    def build_request(
+        self,
+        method: str,
+        url: httpx.URL | str,
+        *,
+        headers: Any = None,
+        timeout: Any = httpx.USE_CLIENT_DEFAULT,
+        **kwargs: Any,
+    ) -> httpx.Request:
+        overrides = _client_overrides.get()
+        if overrides is not None:
+            ctx_timeout, ctx_headers = overrides
+            if ctx_headers:
+                merged = httpx.Headers(ctx_headers)
+                if headers is not None:
+                    merged.update(headers)
+                headers = merged
+            if ctx_timeout is not None and isinstance(timeout, type(httpx.USE_CLIENT_DEFAULT)):
+                timeout = ctx_timeout
+        return super().build_request(method, url, headers=headers, timeout=timeout, **kwargs)
+
+
+def _schedule_client_close(
+    client: httpx.AsyncClient,
+    old_loop: asyncio.AbstractEventLoop | None,
+    current_loop: asyncio.AbstractEventLoop | None,
+) -> None:
+    """Close a superseded pooled AsyncClient safely without leaking sockets or raising."""
+
+    async def _safe_close() -> None:
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+    try:
+        if old_loop is not None and not old_loop.is_closed() and old_loop.is_running():
+            if old_loop is current_loop:
+                old_loop.create_task(_safe_close())
+            else:
+                asyncio.run_coroutine_threadsafe(_safe_close(), old_loop)
+            return
+        if current_loop is not None and not current_loop.is_closed() and current_loop.is_running():
+            current_loop.create_task(_safe_close())
+    except Exception:
+        pass
+
+
+def _extract_stream_error(data: Any) -> str | None:
+    """Extract a human-readable error message from a mid-stream JSON error frame."""
+    if not isinstance(data, dict):
+        return None
+    err = data.get("error")
+    if not err:
+        return None
+    if isinstance(err, dict):
+        return str(err.get("message") or err.get("error") or err.get("code") or err)
+    return str(err)
 
 _TRUSTED_CLOUD_SECRET_KEYS = {
     "https://api.openai.com": "OPENAI_API_KEY",
@@ -40,52 +135,131 @@ _TRUSTED_CLOUD_SECRET_KEYS = {
 }
 
 
+def _build_timeout(timeout: float | httpx.Timeout | None) -> httpx.Timeout | None:
+    if timeout is None:
+        return None
+    if isinstance(timeout, httpx.Timeout):
+        return timeout
+    return httpx.Timeout(
+        connect=30.0,
+        read=float(timeout),
+        write=60.0,
+        pool=5.0,
+    )
+
+
 def get_shared_client() -> httpx.AsyncClient:
-    """Get or create a shared httpx AsyncClient with connection pooling."""
-    global _shared_async_client
-    if _shared_async_client is None or _shared_async_client.is_closed:
-        _shared_async_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(
-                connect=30.0,
-                read=DEFAULT_PROVIDER_TIMEOUT,
-                write=60.0,
-                pool=5.0,
-            ),
-            limits=httpx.Limits(
-                max_connections=100,
-                max_keepalive_connections=20,
-                keepalive_expiry=30.0,
-            ),
-        )
-    return _shared_async_client
+    """Get or create a per-event-loop pooled httpx AsyncClient.
+
+    Each running event loop gets its own pooled client stored in a
+    WeakKeyDictionary so background ``asyncio.run(...)`` calls on worker
+    threads never close another loop's active streaming client. Clients whose
+    owning loop has closed or been garbage-collected are swept and closed.
+    """
+    global _fallback_async_client
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+
+    stale_clients: list[httpx.AsyncClient] = []
+
+    with _shared_client_lock:
+        alive_tracked: list[
+            tuple[weakref.ReferenceType[asyncio.AbstractEventLoop], httpx.AsyncClient]
+        ] = []
+        for loop_ref, tracked_client in _tracked_loop_clients:
+            loop_obj = loop_ref()
+            if loop_obj is None or loop_obj.is_closed():
+                if not tracked_client.is_closed:
+                    stale_clients.append(tracked_client)
+                if loop_obj is not None:
+                    _shared_clients_by_loop.pop(loop_obj, None)
+            elif not tracked_client.is_closed:
+                alive_tracked.append((loop_ref, tracked_client))
+        _tracked_loop_clients[:] = alive_tracked
+
+        if current_loop is None:
+            if _fallback_async_client is None or _fallback_async_client.is_closed:
+                _fallback_async_client = _create_pooled_client()
+            client = _fallback_async_client
+        else:
+            client = _shared_clients_by_loop.get(current_loop)
+            if client is None or client.is_closed:
+                client = _create_pooled_client()
+                _shared_clients_by_loop[current_loop] = client
+                _tracked_loop_clients.append((weakref.ref(current_loop), client))
+
+    for stale in stale_clients:
+        _schedule_client_close(stale, None, current_loop)
+    return client
 
 
 async def close_shared_client() -> None:
-    """Close the shared httpx client (call on app shutdown)."""
-    global _shared_async_client
-    if _shared_async_client is not None:
-        await _shared_async_client.aclose()
-        _shared_async_client = None
+    """Close the current loop's pooled httpx client and any closed-loop leftovers."""
+    global _fallback_async_client
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+
+    to_close: list[httpx.AsyncClient] = []
+    with _shared_client_lock:
+        if current_loop is not None:
+            current_client = _shared_clients_by_loop.pop(current_loop, None)
+            if current_client is not None and not current_client.is_closed:
+                to_close.append(current_client)
+
+        alive_tracked: list[
+            tuple[weakref.ReferenceType[asyncio.AbstractEventLoop], httpx.AsyncClient]
+        ] = []
+        for loop_ref, tracked_client in _tracked_loop_clients:
+            loop_obj = loop_ref()
+            if tracked_client in to_close:
+                continue
+            if loop_obj is None or loop_obj.is_closed():
+                if not tracked_client.is_closed:
+                    to_close.append(tracked_client)
+                if loop_obj is not None:
+                    _shared_clients_by_loop.pop(loop_obj, None)
+            elif not tracked_client.is_closed:
+                alive_tracked.append((loop_ref, tracked_client))
+        _tracked_loop_clients[:] = alive_tracked
+
+        if _fallback_async_client is not None:
+            if not _fallback_async_client.is_closed:
+                to_close.append(_fallback_async_client)
+            _fallback_async_client = None
+
+    for client in to_close:
+        if not client.is_closed:
+            try:
+                await client.aclose()
+            except RuntimeError:
+                # Transport belonged to an already-closed event loop; drop cleanly.
+                pass
 
 
 @asynccontextmanager
 async def get_client(timeout: float | httpx.Timeout | None = None, headers: dict[str, str] | None = None):
-    """Get a client for making requests.
+    """Yield the shared pooled httpx.AsyncClient with optional per-task timeout/header defaults.
 
-    Uses the shared client with connection pooling for better performance.
-    For custom timeout/headers, creates a temporary client.
+    When ``timeout`` or ``headers`` are passed, they apply to requests made
+    within this context block via ContextVar isolation while preserving
+    connection pooling on the shared client. Explicit per-request kwargs still
+    take precedence.
     """
+    client = get_shared_client()
     if timeout is None and headers is None:
-        yield get_shared_client()
-    else:
-        effective_timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(
-            connect=30.0,
-            read=timeout or DEFAULT_PROVIDER_TIMEOUT,
-            write=60.0,
-            pool=5.0,
-        )
-        async with httpx.AsyncClient(timeout=effective_timeout, headers=headers) as client:
-            yield client
+        yield client
+        return
+    resolved_timeout = _build_timeout(timeout) if timeout is not None else None
+    resolved_headers = dict(headers) if headers else None
+    token = _client_overrides.set((resolved_timeout, resolved_headers))
+    try:
+        yield client
+    finally:
+        _client_overrides.reset(token)
 
 
 def _get_timeout(env_key: str, default: float) -> float:
@@ -178,15 +352,68 @@ class _HTTPProvider(LLMProvider):
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         try:
-            timeout = _get_timeout("JR_PROVIDER_TIMEOUT", DEFAULT_PROVIDER_TIMEOUT)
-            async with get_client(timeout) as client:
-                response = await client.post(url, json=payload)
+            timeout = _build_timeout(_get_timeout("JR_PROVIDER_TIMEOUT", DEFAULT_PROVIDER_TIMEOUT))
+            async with get_client() as client:
+                response = await client.post(url, json=payload, timeout=timeout)
             response.raise_for_status()
             return response.json()
         except httpx.HTTPStatusError as exc:
             raise ProviderError(f"Provider error {exc.response.status_code}: {exc}") from exc
         except httpx.HTTPError as exc:
             raise ProviderError(f"Provider request failed ({type(exc).__name__}): {exc}") from exc
+
+    async def _iter_openai_sse_stream(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        headers: dict[str, str] | None = None,
+        error_prefix: str = "Provider",
+    ) -> AsyncIterator[str]:
+        """Stream OpenAI-compatible Server-Sent Events (SSE) chat completions."""
+        url = f"{self.base_url}{path}"
+        try:
+            timeout = _build_timeout(_get_timeout("JR_PROVIDER_STREAM_TIMEOUT", DEFAULT_STREAM_TIMEOUT))
+            async with get_client() as client, client.stream(
+                "POST", url, json=payload, headers=headers, timeout=timeout
+            ) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line:
+                        continue
+                    stripped = line.strip()
+                    if not stripped.startswith("data:"):
+                        if stripped.startswith("{"):
+                            try:
+                                bare_data = json.loads(stripped)
+                            except json.JSONDecodeError:
+                                continue
+                            err_msg = _extract_stream_error(bare_data)
+                            if err_msg:
+                                raise ProviderError(f"{error_prefix} stream error: {err_msg}")
+                        continue
+                    data_str = stripped[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        if data_str == "[DONE]":
+                            break
+                        continue
+                    try:
+                        data = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    err_msg = _extract_stream_error(data)
+                    if err_msg:
+                        raise ProviderError(f"{error_prefix} stream error: {err_msg}")
+                    choices = data.get("choices") or []
+                    if choices:
+                        delta = choices[0].get("delta") or {}
+                        content = delta.get("content") or ""
+                        if content:
+                            yield content
+        except httpx.HTTPStatusError as exc:
+            raise ProviderError(f"{error_prefix} error {exc.response.status_code}: {exc}") from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"{error_prefix} request failed ({type(exc).__name__}): {exc}") from exc
 
 
 def _ollama_generation_controls(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -233,9 +460,9 @@ class OllamaProvider(_HTTPProvider):
         url = f"{self.base_url}{path}"
         headers = self._get_headers()
         try:
-            timeout = _get_timeout("JR_PROVIDER_TIMEOUT", DEFAULT_PROVIDER_TIMEOUT)
-            async with get_client(timeout, headers) as client:
-                response = await client.post(url, json=payload)
+            timeout = _build_timeout(_get_timeout("JR_PROVIDER_TIMEOUT", DEFAULT_PROVIDER_TIMEOUT))
+            async with get_client() as client:
+                response = await client.post(url, json=payload, headers=headers, timeout=timeout)
             response.raise_for_status()
             return response.json()
         except httpx.HTTPStatusError as exc:
@@ -252,7 +479,7 @@ class OllamaProvider(_HTTPProvider):
             **_ollama_generation_controls(kwargs),
         }
         data = await self._post("/api/chat", payload)
-        return data.get("message", {}).get("content", "")
+        return (data.get("message") or {}).get("content") or ""
 
     async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any):
         model = kwargs.get("model") or self.default_model or "qwen3.5:4b"
@@ -265,9 +492,9 @@ class OllamaProvider(_HTTPProvider):
         url = f"{self.base_url}/api/chat"
         headers = self._get_headers()
         try:
-            timeout = _get_timeout("JR_PROVIDER_STREAM_TIMEOUT", DEFAULT_STREAM_TIMEOUT)
-            async with httpx.AsyncClient(timeout=timeout, headers=headers) as client, client.stream(
-                "POST", url, json=payload
+            timeout = _build_timeout(_get_timeout("JR_PROVIDER_STREAM_TIMEOUT", DEFAULT_STREAM_TIMEOUT))
+            async with get_client() as client, client.stream(
+                "POST", url, json=payload, headers=headers, timeout=timeout
             ) as response:
                 response.raise_for_status()
                 async for line in response.aiter_lines():
@@ -277,8 +504,11 @@ class OllamaProvider(_HTTPProvider):
                         data = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    message = data.get("message", {})
-                    content = message.get("content", "")
+                    err_msg = _extract_stream_error(data)
+                    if err_msg:
+                        raise ProviderError(f"Ollama stream error: {err_msg}")
+                    message = data.get("message") or {}
+                    content = message.get("content") or ""
                     if content:
                         yield content
                     if data.get("done") is True:
@@ -293,7 +523,7 @@ class OllamaProvider(_HTTPProvider):
         payload = {"model": model, "prompt": prompt, "stream": False,
                    **_ollama_generation_controls(kwargs)}
         data = await self._post("/api/generate", payload)
-        return data.get("response", "")
+        return data.get("response") or ""
 
 
 class OllamaCloudProvider(OllamaProvider):
@@ -329,8 +559,8 @@ class OllamaCloudProvider(OllamaProvider):
         """Fetch available cloud models from Ollama."""
         headers = self._get_headers()
         try:
-            async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
-                response = await client.get(f"{self.base_url}/api/tags")
+            async with get_client() as client:
+                response = await client.get(f"{self.base_url}/api/tags", headers=headers, timeout=15.0)
             response.raise_for_status()
             data = response.json()
             return [model.get("name", "") for model in data.get("models", []) if model.get("name")]
@@ -341,17 +571,39 @@ class OllamaCloudProvider(OllamaProvider):
 class LMStudioProvider(_HTTPProvider):
     async def chat(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> str:
         model = kwargs.get("model") or self.default_model or "gpt-3.5-turbo"
-        payload = {"model": model, "messages": list(messages)}
+        payload: dict[str, Any] = {"model": model, "messages": list(messages)}
+        if kwargs.get("temperature") is not None:
+            payload["temperature"] = kwargs["temperature"]
+        if kwargs.get("max_tokens") is not None:
+            payload["max_tokens"] = kwargs["max_tokens"]
         data = await self._post("/v1/chat/completions", payload)
         choices = data.get("choices") or []
-        return choices[0]["message"]["content"] if choices else ""
+        return ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+
+    async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> AsyncIterator[str]:
+        model = kwargs.get("model") or self.default_model or "gpt-3.5-turbo"
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": list(messages),
+            "stream": True,
+        }
+        if kwargs.get("temperature") is not None:
+            payload["temperature"] = kwargs["temperature"]
+        if kwargs.get("max_tokens") is not None:
+            payload["max_tokens"] = kwargs["max_tokens"]
+        async for chunk in self._iter_openai_sse_stream(
+            "/v1/chat/completions",
+            payload,
+            error_prefix="LM Studio",
+        ):
+            yield chunk
 
     async def complete(self, prompt: str, **kwargs: Any) -> str:
         model = kwargs.get("model") or self.default_model or "gpt-3.5-turbo-instruct"
         payload = {"model": model, "prompt": prompt}
         data = await self._post("/v1/completions", payload)
         choices = data.get("choices") or []
-        return choices[0].get("text", "") if choices else ""
+        return (choices[0].get("text") or "") if choices else ""
 
 
 class CloudProvider(_HTTPProvider):
@@ -359,13 +611,16 @@ class CloudProvider(_HTTPProvider):
         super().__init__(base_url, default_model)
         self.api_key = api_key
 
+    def _get_headers(self) -> dict[str, str] | None:
+        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else None
+
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
-        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else None
+        headers = self._get_headers()
         try:
-            timeout = _get_timeout("JR_PROVIDER_TIMEOUT", DEFAULT_CLOUD_TIMEOUT)
-            async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
-                response = await client.post(url, json=payload)
+            timeout = _build_timeout(_get_timeout("JR_PROVIDER_TIMEOUT", DEFAULT_CLOUD_TIMEOUT))
+            async with get_client() as client:
+                response = await client.post(url, json=payload, headers=headers, timeout=timeout)
             response.raise_for_status()
             return response.json()
         except httpx.HTTPStatusError as exc:
@@ -375,17 +630,40 @@ class CloudProvider(_HTTPProvider):
 
     async def chat(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> str:
         model = kwargs.get("model") or self.default_model or "gpt-4o-mini"
-        payload = {"model": model, "messages": list(messages)}
+        payload: dict[str, Any] = {"model": model, "messages": list(messages)}
+        if kwargs.get("temperature") is not None:
+            payload["temperature"] = kwargs["temperature"]
+        if kwargs.get("max_tokens") is not None:
+            payload["max_tokens"] = kwargs["max_tokens"]
         data = await self._post("/v1/chat/completions", payload)
         choices = data.get("choices") or []
-        return choices[0]["message"]["content"] if choices else ""
+        return ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+
+    async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> AsyncIterator[str]:
+        model = kwargs.get("model") or self.default_model or "gpt-4o-mini"
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": list(messages),
+            "stream": True,
+        }
+        if kwargs.get("temperature") is not None:
+            payload["temperature"] = kwargs["temperature"]
+        if kwargs.get("max_tokens") is not None:
+            payload["max_tokens"] = kwargs["max_tokens"]
+        async for chunk in self._iter_openai_sse_stream(
+            "/v1/chat/completions",
+            payload,
+            headers=self._get_headers(),
+            error_prefix="Cloud provider",
+        ):
+            yield chunk
 
     async def complete(self, prompt: str, **kwargs: Any) -> str:
         model = kwargs.get("model") or self.default_model or "gpt-4o-mini"
         payload = {"model": model, "prompt": prompt}
         data = await self._post("/v1/completions", payload)
         choices = data.get("choices") or []
-        return choices[0].get("text", "") if choices else ""
+        return (choices[0].get("text") or "") if choices else ""
 
 
 class OpenRouterProvider(_HTTPProvider):
@@ -420,9 +698,9 @@ class OpenRouterProvider(_HTTPProvider):
         url = f"{self.base_url}{path}"
         headers = self._get_headers()
         try:
-            timeout = _get_timeout("JR_PROVIDER_TIMEOUT", DEFAULT_CLOUD_TIMEOUT)
-            async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
-                response = await client.post(url, json=payload)
+            timeout = _build_timeout(_get_timeout("JR_PROVIDER_TIMEOUT", DEFAULT_CLOUD_TIMEOUT))
+            async with get_client() as client:
+                response = await client.post(url, json=payload, headers=headers, timeout=timeout)
             response.raise_for_status()
             return response.json()
         except httpx.HTTPStatusError as exc:
@@ -443,43 +721,26 @@ class OpenRouterProvider(_HTTPProvider):
 
         data = await self._post("/chat/completions", payload)
         choices = data.get("choices") or []
-        return choices[0]["message"]["content"] if choices else ""
+        return ((choices[0].get("message") or {}).get("content") or "") if choices else ""
 
     async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> AsyncIterator[str]:
         model = kwargs.get("model") or self.default_model
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": list(messages),
             "stream": True,
         }
-        url = f"{self.base_url}/chat/completions"
-        headers = self._get_headers()
-        try:
-            timeout = _get_timeout("JR_PROVIDER_STREAM_TIMEOUT", DEFAULT_STREAM_TIMEOUT)
-            async with httpx.AsyncClient(timeout=timeout, headers=headers) as client, client.stream(
-                "POST", url, json=payload
-            ) as response:
-                response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if not line or not line.startswith("data: "):
-                        continue
-                    data_str = line[6:]  # Remove "data: " prefix
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        data = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
-                    choices = data.get("choices", [])
-                    if choices:
-                        delta = choices[0].get("delta", {})
-                        content = delta.get("content", "")
-                        if content:
-                            yield content
-        except httpx.HTTPStatusError as exc:
-            raise ProviderError(f"OpenRouter error {exc.response.status_code}: {exc}") from exc
-        except httpx.HTTPError as exc:
-            raise ProviderError(f"OpenRouter request failed ({type(exc).__name__}): {exc}") from exc
+        if kwargs.get("temperature") is not None:
+            payload["temperature"] = kwargs["temperature"]
+        if kwargs.get("max_tokens") is not None:
+            payload["max_tokens"] = kwargs["max_tokens"]
+        async for chunk in self._iter_openai_sse_stream(
+            "/chat/completions",
+            payload,
+            headers=self._get_headers(),
+            error_prefix="OpenRouter",
+        ):
+            yield chunk
 
     async def complete(self, prompt: str, **kwargs: Any) -> str:
         messages = [{"role": "user", "content": prompt}]
@@ -489,8 +750,8 @@ class OpenRouterProvider(_HTTPProvider):
         """Fetch available models from OpenRouter."""
         headers = self._get_headers()
         try:
-            async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
-                response = await client.get(f"{self.base_url}/models")
+            async with get_client() as client:
+                response = await client.get(f"{self.base_url}/models", headers=headers, timeout=15.0)
             response.raise_for_status()
             data = response.json()
             return data.get("data", [])
@@ -603,26 +864,26 @@ async def discover_models(
             return f"{base_url}/models"
         return f"{base_url}/v1/models"
 
-    async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
+    async with get_client() as client:
         try:
             if "ollama" in kind:
-                resp = await client.get(f"{base}/api/tags")
+                resp = await client.get(f"{base}/api/tags", headers=headers, timeout=15.0)
                 resp.raise_for_status()
                 data = resp.json()
                 return [model.get("name", "") for model in data.get("models", []) if model.get("name")]
             if "openrouter" in kind or "openrouter.ai" in base_lower:
                 if not api_key:
                     raise ProviderError("OpenRouter requires an API key.")
-                resp = await client.get(_models_url(base))
+                resp = await client.get(_models_url(base), headers=headers, timeout=15.0)
                 resp.raise_for_status()
                 data = resp.json()
                 return [item.get("id", "") for item in data.get("data", []) if item.get("id")]
             if "lm" in kind or "studio" in kind:
-                resp = await client.get(_models_url(base))
+                resp = await client.get(_models_url(base), headers=headers, timeout=15.0)
                 resp.raise_for_status()
                 data = resp.json()
                 return [item.get("id", "") for item in data.get("data", []) if item.get("id")]
-            resp = await client.get(_models_url(base))
+            resp = await client.get(_models_url(base), headers=headers, timeout=15.0)
             resp.raise_for_status()
             data = resp.json()
             return [item.get("id", "") for item in data.get("data", []) if item.get("id")]
@@ -636,9 +897,9 @@ _DEFAULT_LMSTUDIO_URL = os.environ.get("JR_LMSTUDIO_URL", "http://localhost:1234
 
 async def _probe_ollama(base_url: str) -> LocalProviderInfo:
     base = base_url.rstrip("/")
-    async with httpx.AsyncClient(timeout=3.0) as client:
+    async with get_client() as client:
         try:
-            tags = await client.get(f"{base}/api/tags")
+            tags = await client.get(f"{base}/api/tags", timeout=3.0)
             tags.raise_for_status()
             data = tags.json()
         except (httpx.HTTPError, httpx.RequestError) as exc:
@@ -648,7 +909,7 @@ async def _probe_ollama(base_url: str) -> LocalProviderInfo:
 
         running: list[str] = []
         try:
-            ps_resp = await client.get(f"{base}/api/ps")
+            ps_resp = await client.get(f"{base}/api/ps", timeout=3.0)
             ps_resp.raise_for_status()
             running = [model.get("model", "") for model in ps_resp.json().get("models", []) if model.get("model")]
         except (httpx.HTTPError, httpx.RequestError):
@@ -656,7 +917,7 @@ async def _probe_ollama(base_url: str) -> LocalProviderInfo:
 
         version: str | None = None
         try:
-            version_resp = await client.get(f"{base}/api/version")
+            version_resp = await client.get(f"{base}/api/version", timeout=3.0)
             version_resp.raise_for_status()
             version = version_resp.json().get("version")
         except (httpx.HTTPError, httpx.RequestError):
@@ -674,9 +935,9 @@ async def _probe_ollama(base_url: str) -> LocalProviderInfo:
 
 async def _probe_lmstudio(base_url: str) -> LocalProviderInfo:
     base = base_url.rstrip("/")
-    async with httpx.AsyncClient(timeout=3.0) as client:
+    async with get_client() as client:
         try:
-            models_resp = await client.get(f"{base}/api/v0/models")
+            models_resp = await client.get(f"{base}/api/v0/models", timeout=3.0)
             models_resp.raise_for_status()
         except (httpx.HTTPError, httpx.RequestError) as exc:
             raise ProviderError(f"LM Studio models request failed: {exc}") from exc
@@ -688,7 +949,7 @@ async def _probe_lmstudio(base_url: str) -> LocalProviderInfo:
 
         version: str | None = None
         try:
-            version_resp = await client.get(f"{base}/api/v0/version")
+            version_resp = await client.get(f"{base}/api/v0/version", timeout=3.0)
             version_resp.raise_for_status()
             version = version_resp.json().get("version")
         except (httpx.HTTPError, httpx.RequestError):

@@ -88,7 +88,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 bundle = Path(sys.argv[1])
@@ -122,7 +122,7 @@ def file_meta(name: str) -> dict[str, object]:
 
 manifest = {
     "schema_version": "jr_autorag_evidence_bundle_v1",
-    "generated_at": datetime.now(UTC).isoformat(),
+    "generated_at": datetime.now(timezone.utc).isoformat(),
     "doctor": {"summary": {"status": "pass", "failed": 0}},
     "install_report": {"status": install_status},
     "security": {"level": security_level},

@@ -1,12 +1,15 @@
 """Metrics API routes for 3.0 features."""
 
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, Request
 
+from ..core.audit import AuditAction
 from ..core.corpus_health import get_corpus_health_checker
 from ..core.model_roles import RECOMMENDED_MODELS, Role
 from ..core.preset_metrics import get_preset_metrics_tracker
 from ..core.retrieval_quality import get_retrieval_quality_gates
+from ..services import ServiceContainer, get_container
+from . import audit_trail
 
 router = APIRouter(prefix="/api/metrics", tags=["metrics"])
 
@@ -55,10 +58,14 @@ def get_model_recommendations():
 
 
 @router.delete("/presets/clear")
-def clear_preset_metrics(preset: str | None = None):
+def clear_preset_metrics(request: Request, preset: str | None = None):
     """Clear metrics data for a preset or all presets."""
     tracker = get_preset_metrics_tracker()
     tracker.clear(preset)
+    audit_trail.record(request, AuditAction.SYSTEM, {
+        "action": "preset_metrics_clear",
+        "preset": preset or "all",
+    })
 
     return {
         "cleared": preset or "all",
@@ -67,20 +74,20 @@ def clear_preset_metrics(preset: str | None = None):
 
 
 @router.get("/corpus/health")
-def get_corpus_health():
+def get_corpus_health(container: ServiceContainer = Depends(get_container)):
     """Get corpus health report with stats and checks.
 
     Returns overall health status, stats, and recommendations.
     """
-    checker = get_corpus_health_checker()
+    checker = get_corpus_health_checker(container.retrieval_engine)
     report = checker.generate_report()
     return report.to_dict()
 
 
 @router.get("/corpus/stats")
-def get_corpus_stats():
+def get_corpus_stats(container: ServiceContainer = Depends(get_container)):
     """Get basic corpus statistics."""
-    checker = get_corpus_health_checker()
+    checker = get_corpus_health_checker(container.retrieval_engine)
     stats = checker.get_stats()
     return stats.to_dict()
 

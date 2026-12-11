@@ -86,3 +86,18 @@ class DocumentPreviewResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     blocks: list[ParsedBlock] = Field(default_factory=list)
     pages: list[ParsedPage] = Field(default_factory=list)
+
+
+class DocumentSpanResponse(BaseModel):
+    document_id: str
+    title: str
+    start_char: int
+    end_char: int
+    window_start: int
+    window_end: int
+    before: str
+    text: str
+    after: str
+    total_length: int
+    trust_level: TrustLevelValue
+    pii_redacted: bool = False

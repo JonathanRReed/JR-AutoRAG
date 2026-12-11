@@ -1,8 +1,10 @@
 import { useMemo } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Activity, Database, Gauge, TrendingUp, Zap, Info, Clock, Layers } from "lucide-react";
-import { StatCard, GaugeRing, Sparkline, DurationBar } from "./LiveMetricsChart";
+import { InlineHint } from "@/components/ui/shared";
+import { Activity, Database, Gauge, TrendingUp, Zap, Clock, Layers } from "lucide-react";
+import { StatCard, GaugeRing, DurationBar } from "./LiveMetricsChart";
+import type { StreamMode } from "@/lib/use-monitoring-stream";
 import type { CacheStats } from "@/types";
 
 interface MetricsDashboardProps {
@@ -14,24 +16,19 @@ interface MetricsDashboardProps {
     cacheStats?: CacheStats;
     onClearCache?: () => void;
     isClearingCache?: boolean;
-}
-
-function InlineHint({ label, detail }: { label: string; detail: string }) {
-    return (
-        <span
-            className="inline-flex items-center gap-2 rounded-full bg-muted px-2.5 py-1 text-[11px] font-medium text-muted-foreground"
-            title={detail}
-        >
-            <Info className="h-3.5 w-3.5 text-muted-foreground" />
-            <span className="truncate">{label}</span>
-        </span>
-    );
+    streamMode?: StreamMode;
 }
 
 const getMetricNumber = (value: number | string | undefined) =>
     typeof value === "number" && Number.isFinite(value) ? value : 0;
 
-export function MetricsDashboard({ traces, cacheStats, onClearCache, isClearingCache }: MetricsDashboardProps) {
+export function MetricsDashboard({
+    traces,
+    cacheStats,
+    onClearCache,
+    isClearingCache,
+    streamMode = "offline",
+}: MetricsDashboardProps) {
     const totalQueries = traces.length;
     const avgLatency = totalQueries > 0
         ? traces.reduce((sum, t) => sum + getMetricNumber(t.metrics.duration_ms as number | string), 0) / totalQueries
@@ -55,86 +52,80 @@ export function MetricsDashboard({ traces, cacheStats, onClearCache, isClearingC
         recentQueries.map(t => getMetricNumber(t.metrics.duration_ms as number | string)),
         [recentQueries]
     );
-    const coverageSparkline = useMemo(() =>
-        recentQueries.map(t => getMetricNumber(t.metrics.coverage as number | string) * 100),
-        [recentQueries]
-    );
 
     const displayQueries = traces.slice(-5).reverse();
 
     return (
-        <Card className="overflow-hidden">
-            <CardHeader className="glass-panel">
-                <CardTitle className="flex items-center gap-3">
-                    <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary/10">
-                        <Activity className="h-5 w-5 text-primary" />
-                    </div>
-                    <div>
-                        <span className="flex items-center gap-2">
-                            System Metrics
-                            <span className="live-indicator">
-                                <span className="live-dot" />
+        <Card className="overflow-hidden border-border/70">
+            <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                    <Activity className="size-4 text-primary" aria-hidden="true" />
+                    <span className="flex items-center gap-2 font-editorial text-lg font-medium">
+                        System Metrics
+                        {streamMode === "live" && (
+                            <span className="live-indicator" title="Live telemetry stream" aria-label="Live telemetry">
+                                <span className="live-dot" aria-hidden="true" />
                             </span>
-                        </span>
-                    </div>
+                        )}
+                    </span>
                 </CardTitle>
                 <CardDescription>
-                    Real-time performance metrics and cache statistics
+                    Query latency, context coverage, and local cache hit rates across recent runs.
                 </CardDescription>
-                <div className="mt-3 flex flex-wrap gap-2">
-                    <InlineHint label="Coverage" detail="Portion of context matched to query; aim for >70%." />
-                    <InlineHint label="Latency" detail="End-to-end time per query across planning, retrieval, generation." />
-                    <InlineHint label="Cache health" detail="Embedding + query cache hit rates; clear if stale." />
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                    <InlineHint label="Coverage" detail="Share of the answer supported by retrieved passages." />
+                    <InlineHint label="Latency" detail="End-to-end query time from planning through generation." />
+                    <InlineHint label="Cache health" detail="Embedding and query cache hit rates." />
                 </div>
             </CardHeader>
             <CardContent className="space-y-6 p-6">
-                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4 stagger-in">
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                     <StatCard
                         title="Total Queries"
                         value={totalQueries}
-                        subtitle="All time queries"
-                        icon={<Zap className="h-5 w-5" />}
+                        subtitle="Recorded traces"
+                        icon={<Zap className="h-4 w-4" />}
                         sparklineData={latencySparkline.slice(-6)}
                     />
                     <StatCard
-                        title="Avg Latency"
+                        title="Average Latency"
                         value={`${avgLatency.toFixed(0)}ms`}
-                        subtitle={avgLatency < 500 ? "Excellent" : avgLatency < 1000 ? "Good" : "Needs optimization"}
-                        icon={<Clock className="h-5 w-5" />}
+                        subtitle={totalQueries === 0 ? "No queries yet" : avgLatency < 500 ? "Fast" : avgLatency < 1500 ? "Typical" : "Slow"}
+                        icon={<Clock className="h-4 w-4" />}
                         sparklineData={latencySparkline}
                     />
                     <StatCard
-                        title="Avg Coverage"
+                        title="Average Coverage"
                         value={`${(avgCoverage * 100).toFixed(0)}%`}
-                        subtitle="Context relevance"
+                        subtitle="Context match"
                         gauge={avgCoverage * 100}
-                        icon={<TrendingUp className="h-5 w-5" />}
+                        icon={<TrendingUp className="h-4 w-4" />}
                     />
                     <StatCard
                         title="Cache Hit Rate"
                         value={`${embeddingHitRate.toFixed(0)}%`}
-                        subtitle={`${embeddingHits} hits / ${embeddingTotal} total`}
+                        subtitle={`${embeddingHits} hits / ${embeddingTotal} lookups`}
                         gauge={embeddingHitRate}
-                        icon={<Database className="h-5 w-5" />}
+                        icon={<Database className="h-4 w-4" />}
                     />
                 </div>
 
                 {displayQueries.length > 0 && (
                     <div className="space-y-3">
                         <div className="flex items-center justify-between">
-                            <h4 className="text-sm font-semibold text-foreground flex items-center gap-2">
-                                <Gauge className="h-4 w-4 text-muted-foreground" />
-                                Recent Query Performance
+                            <h4 className="flex items-center gap-2 text-sm font-medium text-foreground">
+                                <Gauge className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
+                                Recent Query Timings
                             </h4>
-                            <span className="text-xs text-muted-foreground">
-                                Last {displayQueries.length} queries
+                            <span className="font-mono text-xs text-muted-foreground">
+                                Last {displayQueries.length}
                             </span>
                         </div>
-                        <div className="glass-card rounded-lg p-4 space-y-3">
+                        <div className="space-y-3 rounded-lg bg-muted/35 p-4">
                             {displayQueries.map((trace) => (
                                 <DurationBar
                                     key={trace.id}
-                                    label={trace.prompt.slice(0, 45) + (trace.prompt.length > 45 ? "..." : "")}
+                                    label={trace.prompt.slice(0, 50) + (trace.prompt.length > 50 ? "..." : "")}
                                     value={getMetricNumber(trace.metrics.duration_ms as number | string)}
                                     max={2000}
                                 />
@@ -144,10 +135,10 @@ export function MetricsDashboard({ traces, cacheStats, onClearCache, isClearingC
                 )}
 
                 {cacheStats && (
-                    <div className="space-y-4">
+                    <div className="space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-3">
-                            <h4 className="text-sm font-semibold text-foreground flex items-center gap-2">
-                                <Layers className="h-4 w-4 text-muted-foreground" />
+                            <h4 className="flex items-center gap-2 text-sm font-medium text-foreground">
+                                <Layers className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
                                 Cache Controls
                             </h4>
                             {onClearCache && (
@@ -163,30 +154,30 @@ export function MetricsDashboard({ traces, cacheStats, onClearCache, isClearingC
                             )}
                         </div>
                         <div className="grid gap-4 sm:grid-cols-2">
-                            <div className="glass-card rounded-lg p-4">
+                            <div className="rounded-lg border border-border bg-card p-4">
                                 <div className="flex items-start justify-between">
                                     <div>
-                                        <h5 className="text-xs font-medium uppercase text-muted-foreground">Embedding Cache</h5>
+                                        <h5 className="text-xs font-medium text-muted-foreground">Embedding cache</h5>
                                         <div className="mt-2 flex items-baseline gap-2">
-                                            <span className="text-2xl font-bold stat-value">{cacheStats.embeddings?.size || 0}</span>
-                                            <span className="text-sm text-muted-foreground">items cached</span>
+                                            <span className="stat-value font-mono text-2xl font-medium">{cacheStats.embeddings?.size || 0}</span>
+                                            <span className="text-xs text-muted-foreground">entries</span>
                                         </div>
-                                        <p className="mt-1 text-xs text-muted-foreground">
+                                        <p className="mt-1 font-mono text-xs tabular-nums text-muted-foreground">
                                             {embeddingHitRate.toFixed(1)}% hit rate
                                         </p>
                                     </div>
                                     <GaugeRing value={embeddingHitRate} size={44} />
                                 </div>
                             </div>
-                            <div className="glass-card rounded-lg p-4">
+                            <div className="rounded-lg border border-border bg-card p-4">
                                 <div className="flex items-start justify-between">
                                     <div>
-                                        <h5 className="text-xs font-medium uppercase text-muted-foreground">Query Cache</h5>
+                                        <h5 className="text-xs font-medium text-muted-foreground">Query cache</h5>
                                         <div className="mt-2 flex items-baseline gap-2">
-                                            <span className="text-2xl font-bold stat-value">{cacheStats.queries?.size || 0}</span>
-                                            <span className="text-sm text-muted-foreground">items cached</span>
+                                            <span className="stat-value font-mono text-2xl font-medium">{cacheStats.queries?.size || 0}</span>
+                                            <span className="text-xs text-muted-foreground">entries</span>
                                         </div>
-                                        <p className="mt-1 text-xs text-muted-foreground">
+                                        <p className="mt-1 font-mono text-xs tabular-nums text-muted-foreground">
                                             {queryHitRate.toFixed(1)}% hit rate
                                         </p>
                                     </div>
@@ -198,13 +189,13 @@ export function MetricsDashboard({ traces, cacheStats, onClearCache, isClearingC
                 )}
 
                 {totalQueries === 0 && (
-                    <div className="flex flex-col items-center justify-center glass-card rounded-lg p-12 text-center fade-in">
-                        <div className="flex h-14 w-14 items-center justify-center rounded-full bg-muted/50">
-                            <Activity className="h-7 w-7 text-muted-foreground" />
+                    <div className="flex flex-col items-center justify-center rounded-lg bg-muted/35 p-10 text-center">
+                        <div className="flex h-12 w-12 items-center justify-center rounded-full bg-muted">
+                            <Activity className="h-6 w-6 text-muted-foreground" aria-hidden="true" />
                         </div>
-                        <h3 className="mt-4 font-semibold text-foreground">No metrics yet</h3>
-                        <p className="mt-2 max-w-sm text-sm text-muted-foreground">
-                            Run a query to start collecting performance data and analytics.
+                        <h3 className="mt-4 font-medium text-foreground">No metrics yet</h3>
+                        <p className="mt-1 max-w-sm text-sm text-muted-foreground">
+                            Ask a question in the Query tab to record latency, coverage, and cache readings here.
                         </p>
                     </div>
                 )}

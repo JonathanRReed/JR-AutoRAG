@@ -393,6 +393,16 @@ class RetrievalDefaults(BaseModel):
     proximity_weight: float = 0.5
     diversity: float = 0.0
     matryoshka_dim: int = 0
+    fusion_mode: Literal["rrf", "cc_dbsf"] = "rrf"
+    bq_hybrid_shortlist: bool = False
+    merge_adjacent_chunks: bool = True
+    max_merged_chars: int = Field(default=1800, ge=200, le=12000)
+    max_merge_gap_chars: int = Field(default=80, ge=0, le=500)
+    enable_local_span_bridge: bool = True
+    thinking_outline_mode: Literal["off", "async", "sync"] = "off"
+    preset_id: str | None = None
+    datamark_unverified_evidence: bool = False
+    corpus_poisoning_guard: Literal["off", "flag", "dedupe_cluster"] = "flag"
     use_hyde: bool = False
     abstain_when_unverified: bool = False
     self_rag_critic: bool = False
@@ -444,6 +454,7 @@ class RetrievalDefaults(BaseModel):
 
 RETRIEVAL_PRESETS = {
     "turbo": RetrievalDefaults(
+        preset_id="turbo",
         hybrid=True,
         dense_k=2,
         sparse_k=3,
@@ -474,6 +485,7 @@ RETRIEVAL_PRESETS = {
         milvus_nprobe=8,
     ),
     "fast": RetrievalDefaults(
+        preset_id="fast",
         hybrid=True,
         dense_k=3,
         sparse_k=5,
@@ -504,6 +516,7 @@ RETRIEVAL_PRESETS = {
         milvus_nprobe=12,
     ),
     "balanced": RetrievalDefaults(
+        preset_id="balanced",
         hybrid=True,
         dense_k=5,
         sparse_k=10,
@@ -534,6 +547,7 @@ RETRIEVAL_PRESETS = {
         milvus_nprobe=16,
     ),
     "thorough": RetrievalDefaults(
+        preset_id="thorough",
         hybrid=True,
         dense_k=10,
         sparse_k=20,
@@ -568,6 +582,7 @@ RETRIEVAL_PRESETS = {
         milvus_nprobe=24,
     ),
     "ultra_accurate": RetrievalDefaults(
+        preset_id="ultra_accurate",
         hybrid=True,
         dense_k=20,
         sparse_k=30,

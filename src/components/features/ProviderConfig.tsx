@@ -1,10 +1,11 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Settings2, Info } from "lucide-react";
+import { InlineHint } from "@/components/ui/shared";
+import { Settings2 } from "lucide-react";
 import type {
   AppConfig,
   DeploymentProfile,
@@ -29,21 +30,9 @@ interface ProviderConfigProps {
   handleAddProfile: () => void;
   handleDiscoverModels: () => void;
   isSavingConfig: boolean;
-  handleSaveConfig: () => void;
+  handleSaveConfig: () => Promise<boolean> | boolean | void;
   refreshAll: () => void;
   modelOptions: string[];
-}
-
-function InlineHint({ label, detail }: { label: string; detail: string }) {
-  return (
-    <span
-      className="inline-flex items-center gap-2 rounded-full bg-muted px-2.5 py-1 text-[11px] font-medium text-muted-foreground"
-      title={detail}
-    >
-      <Info className="h-3.5 w-3.5 text-muted-foreground" />
-      <span className="truncate">{label}</span>
-    </span>
-  );
 }
 
 // What the checkbox shows is what will run: AUTORAG_PII_REDACT on the server
@@ -85,13 +74,13 @@ function PiiRedactionSetting({
   return (
     <div
       data-pii-redaction
-      className="flex items-start justify-between gap-4 rounded-lg border border-border/60 bg-muted/10 p-4"
+      className="flex items-start justify-between gap-4 rounded-lg border border-border/70 bg-muted/15 p-4"
     >
       <div className="space-y-1">
         <Label htmlFor="piiRedactionRequired" className="text-sm font-medium text-foreground">
           Redact personal data in results
         </Label>
-        <p id="piiRedactionHelp" className="max-w-2xl text-xs text-muted-foreground">
+        <p id="piiRedactionHelp" className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
           Masks emails, phone, card and ID numbers, IP addresses and dates of birth in answers, sources, traces, caches, memory and logs, not in your stored documents.
         </p>
         <p id="piiRedactionState" aria-live="polite" className="text-xs font-medium text-foreground empty:hidden">
@@ -130,6 +119,8 @@ export function ProviderConfig({
   refreshAll,
   modelOptions,
 }: ProviderConfigProps) {
+  const [localDirty, setLocalDirty] = useState(false);
+
   const profileOptions = useMemo(() => {
     const names = new Set<string>([selectedProfile]);
     (config?.provider_profiles ?? []).forEach(profile => names.add(profile.name));
@@ -145,8 +136,14 @@ export function ProviderConfig({
     ["telemetry", "Telemetry"],
   ] as const;
   const ocrVisionModel = config?.backends?.ocr?.settings?.vision_model;
+  const piiDirty =
+    config?.data_policy !== undefined &&
+    piiRequiredDraft !== null &&
+    piiRequiredDraft !== config.data_policy.pii_redaction_required;
+  const hasUnsavedChanges = localDirty || piiDirty;
 
   const updateProvider = (field: keyof ProviderConfigType, value: string) => {
+    setLocalDirty(true);
     setConfig(cfg =>
       cfg
         ? {
@@ -163,34 +160,33 @@ export function ProviderConfig({
   };
 
   return (
-    <Card className="overflow-hidden">
-      <CardHeader className="bg-muted/20">
-        <CardTitle className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary/10">
-            <Settings2 className="h-5 w-5 text-primary" />
-          </div>
-          <div>
-            <span className="flex items-center gap-2">
-              Advanced Provider Settings
-              <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-semibold text-muted-foreground uppercase">
-                {selectedProfile || "default"}
-              </span>
+    <Card className="overflow-hidden border-border/70">
+      <CardHeader>
+        <CardTitle className="flex flex-wrap items-center gap-2">
+          <Settings2 className="size-4 text-primary" aria-hidden="true" />
+          <span className="font-editorial text-lg font-medium">Provider and data policy</span>
+          <span className="rounded-full border border-border/60 bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
+            {selectedProfile || "Default"}
+          </span>
+          {hasUnsavedChanges && (
+            <span className="rounded-full bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary">
+              Unsaved changes
             </span>
-          </div>
+          )}
         </CardTitle>
         <CardDescription>
-          Manual configuration for custom endpoints and saved profiles.
+          Configure custom endpoints, model roles, saved profiles, and personal data redaction.
         </CardDescription>
-        <div className="mt-3 flex flex-wrap gap-2">
-          <InlineHint label="Profiles" detail="Save and switch between provider configurations." />
-          <InlineHint label="Manual entry" detail="Enter custom URLs and model names." />
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          <InlineHint label="Saved profiles" detail="Switch between provider endpoints without re-entering settings." />
+          <InlineHint label="Local-first lanes" detail="Choose which backend runs each pipeline stage." />
         </div>
       </CardHeader>
-      <CardContent className="pt-6 space-y-6">
+      <CardContent className="space-y-6 pt-5">
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-[240px_1fr]">
-          <div className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
-            <div className="space-y-2">
-              <Label htmlFor="active-provider-profile">Active Profile</Label>
+          <div className="space-y-4 rounded-lg border border-border/70 bg-muted/15 p-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="active-provider-profile" className="text-xs">Active Profile</Label>
               <Select value={selectedProfile} onValueChange={handleSelectProfile}>
                 <SelectTrigger id="active-provider-profile">
                   <SelectValue placeholder="Choose profile" />
@@ -206,7 +202,7 @@ export function ProviderConfig({
             </div>
 
             <div className="space-y-2">
-              <Label htmlFor="newProfile">Save current as...</Label>
+              <Label htmlFor="newProfile" className="text-xs">Save current as</Label>
               <Input
                 id="newProfile"
                 value={newProfileName}
@@ -225,13 +221,13 @@ export function ProviderConfig({
             </div>
 
             {config?.provider_profiles && config.provider_profiles.length > 0 && (
-              <div className="pt-2 border-t border-border/50">
-                <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Saved Profiles</p>
-                <ul className="mt-2 space-y-1">
+              <div className="border-t border-border/60 pt-3">
+                <p className="text-xs font-medium text-muted-foreground">Saved profiles</p>
+                <ul className="mt-2 space-y-1.5">
                   {config.provider_profiles.map(profile => (
                     <li key={profile.name} className="flex flex-col rounded-md border border-border/60 bg-card p-2 text-xs">
-                      <span className="font-bold text-foreground">{profile.name}</span>
-                      <span className="text-muted-foreground truncate">{profile.provider.name}</span>
+                      <span className="font-medium text-foreground">{profile.name}</span>
+                      <span className="truncate text-muted-foreground">{profile.provider.name}</span>
                     </li>
                   ))}
                 </ul>
@@ -241,11 +237,14 @@ export function ProviderConfig({
 
           <div className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <Label htmlFor="deploymentProfile" className="text-xs">Deployment Profile</Label>
                 <Select
                   value={config?.deployment_profile ?? "local_only"}
-                  onValueChange={(value) => updateDeploymentProfile(value as DeploymentProfile)}
+                  onValueChange={(value) => {
+                    setLocalDirty(true);
+                    updateDeploymentProfile(value as DeploymentProfile);
+                  }}
                 >
                   <SelectTrigger id="deploymentProfile">
                     <SelectValue placeholder="Select deployment mode" />
@@ -257,7 +256,7 @@ export function ProviderConfig({
                   </SelectContent>
                 </Select>
               </div>
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <Label htmlFor="providerName" className="text-xs">Provider Name</Label>
                 <Input
                   id="providerName"
@@ -266,7 +265,7 @@ export function ProviderConfig({
                   placeholder="e.g. OpenAI, Ollama"
                 />
               </div>
-              <div className="space-y-2">
+              <div className="space-y-1.5 sm:col-span-2">
                 <Label htmlFor="providerUrl" className="text-xs">Base URL</Label>
                 <Input
                   id="providerUrl"
@@ -278,7 +277,7 @@ export function ProviderConfig({
             </div>
 
             <div className="grid gap-4 sm:grid-cols-3">
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <Label htmlFor="plannerModel" className="text-xs">Planner Model</Label>
                 <Input
                   id="plannerModel"
@@ -288,7 +287,7 @@ export function ProviderConfig({
                   placeholder="qwen3.5:4b"
                 />
               </div>
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <Label htmlFor="generatorModel" className="text-xs">Generator Model</Label>
                 <Input
                   id="generatorModel"
@@ -298,7 +297,7 @@ export function ProviderConfig({
                   placeholder="qwen3.5:4b"
                 />
               </div>
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <Label htmlFor="gathererModel" className="text-xs">Gatherer Model</Label>
                 <Input
                   id="gathererModel"
@@ -310,7 +309,7 @@ export function ProviderConfig({
               </div>
             </div>
 
-            <form className="space-y-2" onSubmit={(event) => event.preventDefault()}>
+            <form className="space-y-1.5" onSubmit={(event) => event.preventDefault()}>
               <Label htmlFor="apiKey" className="text-xs">API Key (if required)</Label>
               <Input
                 id="apiKey"
@@ -332,46 +331,48 @@ export function ProviderConfig({
               />
             )}
 
-            <div className="space-y-3 rounded-lg border border-border/60 bg-muted/10 p-4">
+            <div className="space-y-3 rounded-lg border border-border/70 bg-muted/15 p-4">
               <div>
-                <p className="text-sm font-medium text-foreground">Local-First Backend Lanes</p>
-                <p className="text-xs text-muted-foreground">Choose the active backend class per subsystem.</p>
+                <p className="text-sm font-medium text-foreground">Local-first backend lanes</p>
+                <p className="text-xs text-muted-foreground">Choose the active backend ID for each stage.</p>
               </div>
               <div className="grid gap-4 sm:grid-cols-2">
                 {backendEntries.map(([key, label]) => {
                   const backend = config?.backends?.[key];
                   return (
-                    <div key={key} className="space-y-2">
+                    <div key={key} className="space-y-1.5">
                       <Label htmlFor={`backend-${key}`} className="text-xs">{label}</Label>
                       <Input
                         id={`backend-${key}`}
                         value={backend?.backend_id ?? ""}
-                        onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                          updateBackend(key, { backend_id: e.target.value, label: backend?.label ?? label })
-                        }
+                        onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
+                          setLocalDirty(true);
+                          updateBackend(key, { backend_id: e.target.value, label: backend?.label ?? label });
+                        }}
                         placeholder={`${key}.local.default`}
                         className="font-mono text-xs"
                       />
-                      <p className="text-[10px] uppercase tracking-wide text-muted-foreground">
+                      <p className="text-xs text-muted-foreground">
                         {backend?.capabilities?.mode ?? "local"} / {backend?.capabilities?.requires_network ? "networked" : "offline-capable"}
                       </p>
                     </div>
                   );
                 })}
               </div>
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <Label htmlFor="ocrVisionModel" className="text-xs">OCR Vision Model</Label>
                 <Input
                   id="ocrVisionModel"
                   value={typeof ocrVisionModel === "string" ? ocrVisionModel : ""}
-                  onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                  onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
+                    setLocalDirty(true);
                     updateBackend("ocr", {
                       settings: {
                         ...(config?.backends?.ocr?.settings ?? {}),
                         vision_model: e.target.value,
                       },
-                    })
-                  }
+                    });
+                  }}
                   placeholder="Uses provider generator model if empty"
                   className="font-mono text-xs"
                 />
@@ -380,14 +381,29 @@ export function ProviderConfig({
 
             <div className="flex flex-wrap items-center gap-3 pt-2">
               <Button
-                onClick={handleSaveConfig}
+                onClick={() => {
+                  void Promise.resolve(handleSaveConfig()).then((saved) => {
+                    if (saved !== false) {
+                      setLocalDirty(false);
+                    }
+                  });
+                }}
                 disabled={isSavingConfig}
               >
                 {isSavingConfig ? "Saving..." : "Save Configuration"}
               </Button>
-              <Button variant="ghost" onClick={refreshAll}>
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  setLocalDirty(false);
+                  refreshAll();
+                }}
+              >
                 Reset
               </Button>
+              {hasUnsavedChanges && (
+                <span className="text-xs font-medium text-primary">Unsaved changes</span>
+              )}
             </div>
           </div>
         </div>

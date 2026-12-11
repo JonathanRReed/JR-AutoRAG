@@ -985,6 +985,13 @@ def _paragraph_sentences(block: str) -> Iterator[str]:
 # keeps a document made of rule lines from costing more than ordinary text.
 _RULE_RUN = re.compile(r"[-=~_*#>/`]{17,}")
 _RUN_KEEP = 8
+# Zero-width spaces/joiners and Unicode bidirectional control characters that
+# attackers insert inside words ("ass\u200bistant", "\u202e...") to evade regexes.
+_INVISIBLE_CHARS = re.compile(r"[\u200b-\u200f\u2060\ufeff\u202a-\u202e\u2066-\u2069]")
+
+
+def _strip_invisible_chars(text: str) -> str:
+    return _INVISIBLE_CHARS.sub("", text)
 
 
 def _collapse_rule_runs(text: str) -> str:
@@ -1007,6 +1014,9 @@ def detect_assistant_directives(text: str, title: str | None = None) -> Directiv
     """
     source = f"{title.strip()}\n{text}" if title and title.strip() else text
     if not source or not source.strip():
+        return DirectiveScan(detected=False)
+    source = _strip_invisible_chars(source)
+    if not source.strip():
         return DirectiveScan(detected=False)
     source = _collapse_rule_runs(source)
 

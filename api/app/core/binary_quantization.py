@@ -126,14 +126,7 @@ def _pack_bits(bits: np.ndarray) -> bytes:
     Returns:
         Packed bytes
     """
-    bits_reshaped = bits.reshape(-1, 8)
-
-    # Pack each group of 8 bits into a byte (MSB first)
-    # bit positions: [7, 6, 5, 4, 3, 2, 1, 0] for each byte
-    powers = np.array([128, 64, 32, 16, 8, 4, 2, 1], dtype=np.uint8)
-    packed = (bits_reshaped * powers).sum(axis=1).astype(np.uint8)
-
-    return packed.tobytes()
+    return np.packbits(bits, bitorder="big").tobytes()
 
 
 def _unpack_bits(packed: bytes, dim: int) -> np.ndarray:
@@ -191,6 +184,9 @@ def batch_float32_to_binary(
 
     arr = np.array(vectors, dtype=np.float32) if isinstance(vectors, list) else vectors.astype(np.float32)
 
+    if arr.size == 0:
+        return []
+
     if arr.ndim == 1:
         arr = arr.reshape(1, -1)
 
@@ -210,7 +206,8 @@ def batch_float32_to_binary(
     else:
         raise ValueError(f"Unknown quantization rule: {config.rule}")
 
-    return [_pack_bits(row) for row in bits]
+    packed = np.packbits(bits, axis=1, bitorder="big")
+    return [row.tobytes() for row in packed]
 
 
 def get_binary_dimension(float_dim: int) -> int:

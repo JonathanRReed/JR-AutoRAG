@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 from threading import RLock
 
@@ -28,6 +30,24 @@ class ConfigStore:
     def path(self) -> Path:
         return self._path
 
+    def _atomic_write_text(self, text: str) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=self._path.parent,
+            prefix=f".{self._path.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self._path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
     def read(self) -> AppConfig:
         with self._lock:
             data = json.loads(self._path.read_text(encoding="utf-8"))
@@ -45,11 +65,11 @@ class ConfigStore:
             cfg = AppConfig.model_validate(data)
             if repaired:
                 payload = cfg.model_dump(mode="json")
-                self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                self._atomic_write_text(json.dumps(payload, indent=2))
             return cfg
 
     def write(self, cfg: AppConfig) -> AppConfig:
         payload = cfg.model_dump(mode="json")
         with self._lock:
-            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            self._atomic_write_text(json.dumps(payload, indent=2))
         return cfg

@@ -17,6 +17,7 @@
     height: 100%;
     overflow: hidden;
     overscroll-behavior: none;
+    text-rendering: optimizeLegibility;
   }
 
   #root {
@@ -33,22 +34,30 @@
   display: none;
 }
 
-/* Smooth transitions for theme changes — scoped to avoid perf issues */
-/* Only apply transitions to interactive elements, not all elements */
-button, a, input, textarea, select, [role="tab"], [role="button"] {
-  transition-property: background-color, border-color, color, fill, stroke;
-  transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
-  transition-duration: 150ms;
+.font-editorial {
+  font-family: var(--font-serif);
+  font-optical-sizing: auto;
 }
 
-/* Focus ring — single consistent style to avoid triple rings */
+/* Targeted transitions on interactive controls */
+button,
+a,
+input,
+textarea,
+select,
+[role="tab"],
+[role="button"] {
+  transition-property: background-color, border-color, color, fill, stroke, opacity;
+  transition-timing-function: var(--ease-out);
+  transition-duration: 160ms;
+}
+
+/* Single consistent focus ring */
 *:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
 }
 
-/* Remove the box-shadow focus from buttons/inputs to avoid double rings.
-   The outline above is the single focus indicator. */
 button:focus-visible,
 input:focus,
 textarea:focus,
@@ -56,13 +65,28 @@ select:focus {
   box-shadow: none;
 }
 
-@media (prefers-reduced-motion) {
+.composer-textarea:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ring) 55%, transparent);
+}
 
+/* Respect reduced motion while preserving gentle opacity/color cues */
+@media (prefers-reduced-motion: reduce) {
   *,
   ::before,
   ::after {
-    animation: none !important;
-    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+
+  button,
+  a,
+  [role="button"],
+  .toast-item,
+  .drawer-surface {
+    transition-property: background-color, border-color, color, opacity !important;
+    transition-duration: 120ms !important;
   }
 }
 
@@ -71,17 +95,26 @@ button[class*="bg-primary"] {
   background: var(--primary);
 }
 
-button[class*="bg-primary"]:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--primary) 88%, var(--foreground));
+@media (hover: hover) and (pointer: fine) {
+  button[class*="bg-primary"]:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--primary) 88%, var(--foreground));
+  }
 }
 
-.glass-card {
-  background: var(--card);
-  border: 1px solid var(--border);
+/* Toast entrance using @starting-style */
+.toast-item {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity 180ms var(--ease-out),
+    transform 200ms var(--ease-out);
 }
 
-.glass-panel {
-  background: var(--muted);
+@starting-style {
+  .toast-item {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
 }
 
 /* ========================================
@@ -121,11 +154,7 @@ button[class*="bg-primary"]:hover:not(:disabled) {
   justify-content: center;
 }
 
-.timeline-dot.completed {
-  background: var(--primary);
-  border-color: var(--primary);
-}
-
+.timeline-dot.completed,
 .timeline-dot.passed {
   background: var(--primary);
   border-color: var(--primary);
@@ -144,18 +173,17 @@ button[class*="bg-primary"]:hover:not(:disabled) {
 .timeline-dot.running {
   background: var(--secondary);
   border-color: var(--secondary);
-  animation: pulse-dot 1.5s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  animation: pulse-dot 1.5s var(--ease-out) infinite;
 }
 
 @keyframes pulse-dot {
-
   0%,
   100% {
-    box-shadow: 0 0 0 0 rgba(255, 93, 115, 0.4);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--primary) 35%, transparent);
   }
 
   50% {
-    box-shadow: 0 0 0 8px rgba(255, 93, 115, 0);
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--primary) 0%, transparent);
   }
 }
 
@@ -174,53 +202,38 @@ button[class*="bg-primary"]:hover:not(:disabled) {
 .duration-bar-fill {
   height: 100%;
   border-radius: 3px;
-  background: linear-gradient(90deg, var(--primary) 0%, var(--foreground) 100%);
-  transition: width 0.5s cubic-bezier(0.4, 0, 0.2, 1);
+  background: var(--primary);
+  transition: width 220ms var(--ease-out);
 }
 
 .duration-bar-fill.fast {
-  background: linear-gradient(90deg, var(--primary) 0%, var(--secondary) 100%);
+  background: var(--primary);
 }
 
 .duration-bar-fill.medium {
-  background: linear-gradient(90deg, var(--secondary) 0%, var(--muted-foreground) 100%);
+  background: var(--secondary);
 }
 
 .duration-bar-fill.slow {
-  background: linear-gradient(90deg, var(--destructive) 0%, var(--primary) 100%);
+  background: var(--destructive);
 }
 
 /* ========================================
-   Stat Card Animations
+   Stat Card & Metric Readouts
    ======================================== */
 
 .stat-card {
-  transition: border-color 0.2s ease;
+  transition: border-color 160ms var(--ease-out);
 }
 
-.stat-card:hover {
-  border-color: color-mix(in srgb, var(--primary) 35%, var(--border));
+@media (hover: hover) and (pointer: fine) {
+  .stat-card:hover {
+    border-color: color-mix(in srgb, var(--primary) 35%, var(--border));
+  }
 }
 
 .stat-value {
   font-variant-numeric: tabular-nums;
-}
-
-/* Count-up animation helper */
-@keyframes count-up {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
-
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.animate-count-up {
-  animation: count-up 0.4s ease-out forwards;
 }
 
 /* ========================================
@@ -240,8 +253,8 @@ button[class*="bg-primary"]:hover:not(:disabled) {
   max-width: 6px;
   background: var(--primary);
   border-radius: 2px 2px 0 0;
-  transition: height 0.3s ease;
-  opacity: 0.6;
+  transition: height 200ms var(--ease-out);
+  opacity: 0.55;
 }
 
 .sparkline-bar:last-child {
@@ -273,7 +286,7 @@ button[class*="bg-primary"]:hover:not(:disabled) {
   stroke: var(--primary);
   stroke-width: 4;
   stroke-linecap: round;
-  transition: stroke-dashoffset 0.5s ease;
+  transition: stroke-dashoffset 220ms var(--ease-out);
 }
 
 .gauge-ring-value {
@@ -284,6 +297,7 @@ button[class*="bg-primary"]:hover:not(:disabled) {
   justify-content: center;
   font-size: 0.75rem;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 /* ========================================
@@ -293,41 +307,29 @@ button[class*="bg-primary"]:hover:not(:disabled) {
 .step-card {
   position: relative;
   overflow: hidden;
-  transition: all 0.2s ease;
+  transition:
+    background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out);
 }
 
 .step-card.completed,
 .step-card.passed {
-  border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+  border-color: color-mix(in srgb, var(--primary) 40%, var(--border));
 }
 
 .step-card.repaired,
 .step-card.running {
-  border-color: color-mix(in srgb, var(--secondary) 45%, var(--border));
+  border-color: color-mix(in srgb, var(--secondary) 40%, var(--border));
 }
 
 .step-card.failed {
-  border-color: color-mix(in srgb, var(--destructive) 55%, var(--border));
+  border-color: color-mix(in srgb, var(--destructive) 50%, var(--border));
 }
 
-.step-card.running {
-  animation: step-pulse 1s ease-in-out infinite;
-}
-
-@keyframes step-pulse {
-
-  0%,
-  100% {
-    opacity: 1;
+@media (hover: hover) and (pointer: fine) {
+  .step-card:hover {
+    background: color-mix(in srgb, var(--muted) 70%, transparent);
   }
-
-  50% {
-    opacity: 0.5;
-  }
-}
-
-.step-card:hover {
-  background: color-mix(in srgb, var(--secondary) 16%, transparent);
 }
 
 /* ========================================
@@ -352,6 +354,7 @@ button[class*="bg-primary"]:hover:not(:disabled) {
   gap: 4px;
   font-size: 0.75rem;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
 /* ========================================
@@ -360,13 +363,17 @@ button[class*="bg-primary"]:hover:not(:disabled) {
 
 .source-card {
   position: relative;
-  transition: all 0.2s ease;
+  transition:
+    background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out);
   border-left: 3px solid transparent;
 }
 
-.source-card:hover {
-  border-left-color: var(--primary);
-  background: color-mix(in srgb, var(--secondary) 16%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .source-card:hover {
+    border-left-color: var(--primary);
+    background: color-mix(in srgb, var(--muted) 65%, transparent);
+  }
 }
 
 .source-badge {
@@ -380,6 +387,7 @@ button[class*="bg-primary"]:hover:not(:disabled) {
   color: var(--primary-foreground);
   font-size: 0.75rem;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 /* ========================================
@@ -397,63 +405,38 @@ button[class*="bg-primary"]:hover:not(:disabled) {
   height: 8px;
   border-radius: 50%;
   background: var(--primary);
-  animation: live-pulse 2s ease-in-out infinite;
+  animation: live-pulse 2.2s ease-in-out infinite;
 }
 
 @keyframes live-pulse {
-
   0%,
   100% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--primary) 40%, transparent);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--primary) 35%, transparent);
   }
 
   50% {
-    box-shadow: 0 0 0 6px color-mix(in srgb, var(--primary) 0%, transparent);
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--primary) 0%, transparent);
   }
 }
 
 /* ========================================
-   Smooth Page Transitions
+   Subtle Entrances
    ======================================== */
 
 .fade-in {
-  animation: fade-in 0.3s ease-out;
+  animation: fade-in 200ms var(--ease-out);
 }
 
 @keyframes fade-in {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(4px);
   }
 
   to {
     opacity: 1;
     transform: translateY(0);
   }
-}
-
-.stagger-in>* {
-  animation: fade-in 0.3s ease-out backwards;
-}
-
-.stagger-in>*:nth-child(1) {
-  animation-delay: 0ms;
-}
-
-.stagger-in>*:nth-child(2) {
-  animation-delay: 50ms;
-}
-
-.stagger-in>*:nth-child(3) {
-  animation-delay: 100ms;
-}
-
-.stagger-in>*:nth-child(4) {
-  animation-delay: 150ms;
-}
-
-.stagger-in>*:nth-child(5) {
-  animation-delay: 200ms;
 }
 
 @media (pointer: coarse) {

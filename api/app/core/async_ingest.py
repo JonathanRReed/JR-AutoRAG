@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -65,7 +66,7 @@ class IngestJob:
     result: dict[str, Any] | None = None
     error: str | None = None
 
-    _content: bytes = field(default=b"", repr=False)
+    _content: bytes | None = field(default=b"", repr=False)
     _metadata: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -88,6 +89,7 @@ class JobStore:
     def __init__(self, max_jobs: int = 100) -> None:
         self._jobs: dict[str, IngestJob] = {}
         self._max_jobs = max_jobs
+        self._lock = threading.Lock()
 
     def create(
         self,
@@ -105,19 +107,24 @@ class JobStore:
             _metadata=metadata or {},
         )
 
-        if len(self._jobs) >= self._max_jobs:
-            oldest_id = min(
-                self._jobs.keys(),
-                key=lambda k: self._jobs[k].created_at
-            )
-            del self._jobs[oldest_id]
+        with self._lock:
+            if len(self._jobs) >= self._max_jobs:
+                evictable = [
+                    k
+                    for k, existing in self._jobs.items()
+                    if existing.status not in {JobStatus.RUNNING, JobStatus.QUEUED}
+                ]
+                if evictable:
+                    oldest_id = min(evictable, key=lambda k: self._jobs[k].created_at)
+                    del self._jobs[oldest_id]
 
-        self._jobs[job_id] = job
+            self._jobs[job_id] = job
         return job
 
     def get(self, job_id: str) -> IngestJob | None:
         """Get job by ID."""
-        return self._jobs.get(job_id)
+        with self._lock:
+            return self._jobs.get(job_id)
 
     def list(
         self,
@@ -125,7 +132,8 @@ class JobStore:
         limit: int = 50,
     ) -> list[IngestJob]:
         """List jobs, optionally filtered by status."""
-        jobs = list(self._jobs.values())
+        with self._lock:
+            jobs = list(self._jobs.values())
 
         if status:
             jobs = [j for j in jobs if j.status == status]
@@ -135,22 +143,24 @@ class JobStore:
 
     def update(self, job_id: str, **kwargs) -> IngestJob | None:
         """Update job fields."""
-        job = self.get(job_id)
-        if not job:
-            return None
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return None
 
-        for key, value in kwargs.items():
-            if hasattr(job, key):
-                setattr(job, key, value)
+            for key, value in kwargs.items():
+                if hasattr(job, key):
+                    setattr(job, key, value)
 
-        return job
+            return job
 
     def delete(self, job_id: str) -> bool:
         """Delete a job."""
-        if job_id in self._jobs:
-            del self._jobs[job_id]
-            return True
-        return False
+        with self._lock:
+            if job_id in self._jobs:
+                del self._jobs[job_id]
+                return True
+            return False
 
 
 class AsyncIngestManager:
@@ -166,6 +176,7 @@ class AsyncIngestManager:
         self._max_concurrent = max_concurrent
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._on_progress: Callable[[str, JobProgress], None] | None = None
+        self._tasks: set[asyncio.Task[Any]] = set()
 
     def set_progress_callback(
         self,
@@ -183,7 +194,9 @@ class AsyncIngestManager:
         """Submit a new ingestion job and return immediately."""
         job = self._job_store.create(title, content, metadata)
 
-        asyncio.create_task(self._process_job(job.id))
+        task = asyncio.create_task(self._process_job(job.id))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
         return job
 
@@ -197,53 +210,79 @@ class AsyncIngestManager:
         job = self._job_store.create(title, content, metadata)
         return job
 
+    async def stop(self) -> None:
+        """Cancel and await all tracked background ingestion tasks."""
+        tasks = list(self._tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
+
     async def _process_job(self, job_id: str) -> None:
         """Process a single job."""
-        async with self._semaphore:
-            job = self._job_store.get(job_id)
-            if not job:
-                return
+        job = self._job_store.get(job_id)
+        if not job or job.status == JobStatus.CANCELLED:
+            if job is not None:
+                job._content = None
+            return
 
-            job.status = JobStatus.RUNNING
-            job.started_at = time.time()
+        try:
+            async with self._semaphore:
+                job = self._job_store.get(job_id)
+                if not job or job.status == JobStatus.CANCELLED:
+                    return
 
-            try:
-                job.progress = JobProgress(
-                    current=0,
-                    total=100,
-                    stage="extracting",
-                    message=f"Extracting text from {job.title}",
-                )
-                self._report_progress(job)
+                job.status = JobStatus.RUNNING
+                job.started_at = time.time()
 
-                # Run ingestion (blocking, but we're in async context with semaphore)
-                await asyncio.get_event_loop().run_in_executor(
-                    None,
-                    self._run_ingest,
-                    job,
-                )
+                try:
+                    job.progress = JobProgress(
+                        current=0,
+                        total=100,
+                        stage="extracting",
+                        message=f"Extracting text from {job.title}",
+                    )
+                    self._report_progress(job)
 
-                job.status = JobStatus.COMPLETED
-                job.completed_at = time.time()
-                job.progress = JobProgress(
-                    current=100,
-                    total=100,
-                    stage="completed",
-                    message="Ingestion complete",
-                )
-                self._report_progress(job)
+                    # Run ingestion (blocking, but we're in async context with semaphore)
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(
+                        None,
+                        self._run_ingest,
+                        job,
+                    )
 
-            except Exception as e:
-                job.status = JobStatus.FAILED
-                job.error = str(e)
-                job.completed_at = time.time()
-                job.progress = JobProgress(
-                    current=0,
-                    total=100,
-                    stage="failed",
-                    message=str(e),
-                )
-                self._report_progress(job)
+                    job.status = JobStatus.COMPLETED
+                    job.completed_at = time.time()
+                    job.progress = JobProgress(
+                        current=100,
+                        total=100,
+                        stage="completed",
+                        message="Ingestion complete",
+                    )
+                    self._report_progress(job)
+
+                except asyncio.CancelledError:
+                    if job.status not in {JobStatus.COMPLETED, JobStatus.FAILED}:
+                        job.status = JobStatus.CANCELLED
+                        job.completed_at = time.time()
+                    raise
+                except Exception as e:
+                    job.status = JobStatus.FAILED
+                    job.error = str(e)
+                    job.completed_at = time.time()
+                    job.progress = JobProgress(
+                        current=0,
+                        total=100,
+                        stage="failed",
+                        message=str(e),
+                    )
+                    self._report_progress(job)
+        finally:
+            if job is not None:
+                job._content = None
 
     def _run_ingest(self, job: IngestJob) -> None:
         """Run the actual ingestion (synchronous)."""
@@ -255,9 +294,10 @@ class AsyncIngestManager:
         )
         self._report_progress(job)
 
+        content = job._content if job._content is not None else b""
         result = self._pipeline.ingest_file(
             title=job.title,
-            content=job._content,
+            content=content,
             metadata=job._metadata,
         )
 
@@ -302,6 +342,7 @@ class AsyncIngestManager:
         if job.status == JobStatus.QUEUED:
             job.status = JobStatus.CANCELLED
             job.completed_at = time.time()
+            job._content = None
             return True
 
         return False

@@ -1,10 +1,11 @@
 import { useRequestOwner } from "@/lib/use-request-owner";
 import type { RequestOwner } from "@/lib/request-owner";
-import { useEffect, useMemo, useState } from "react";
-import { Activity, ArrowUpRight, Beaker, Download, FileCheck2, FileSearch, RefreshCw, ShieldCheck, Trophy } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Activity, ArrowUpRight, Beaker, Check, Copy, Download, FileCheck2, FileSearch, RefreshCw, ShieldCheck, Trophy } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { EmptyState, ProgressBar, StatusBadge, StatCard } from "@/components/ui/shared";
 import type {
   DocumentOut,
@@ -20,6 +21,8 @@ type QualityCockpitProps = {
   buildHeaders: (extra?: HeadersInit) => Headers;
   onPresetPromoted: () => void;
 };
+
+const FETCH_TIMEOUT_MS = 15_000;
 
 const toMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -70,7 +73,24 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
   const [isRunningExperiment, setIsRunningExperiment] = useState(false);
   const [isRunningClientReadiness, setIsRunningClientReadiness] = useState(false);
   const [downloadingReportId, setDownloadingReportId] = useState("");
+  const [copiedShaKey, setCopiedShaKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [error, setError] = useState("");
+
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
+
+  const copyReportSha = async (sha: string, key: string) => {
+    try {
+      await navigator.clipboard.writeText(sha);
+      setCopiedShaKey(key);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedShaKey(null), 1500);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts.
+    }
+  };
 
   const selectedDocument = useMemo(
     () => documents.find((doc) => doc.id === selectedDocumentId) ?? documents[0],
@@ -79,10 +99,11 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
 
   const refresh = async () => {
     const operation = requests.start("quality-refresh");
+    const timeoutId = setTimeout(() => operation.abort(), FETCH_TIMEOUT_MS);
     setIsLoading(true);
     setError("");
     try {
-      const [recommendationData, experimentData, evalData] = await Promise.all([
+      const [recRes, expRes, evalRes] = await Promise.allSettled([
         operation.fetch(buildUrl("/config/recommendations"), { headers: buildHeaders() }).then((response) =>
           readJson<QualityRecommendations>(response, operation),
         ),
@@ -94,13 +115,31 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
         ),
       ]);
       if (!operation.current()) return;
-      setRecommendations(recommendationData);
-      setExperiments(experimentData);
-      setEvalRuns(evalData);
+
+      const failures: string[] = [];
+      if (recRes.status === "fulfilled") {
+        setRecommendations(recRes.value);
+      } else {
+        failures.push(toMessage(recRes.reason));
+      }
+      if (expRes.status === "fulfilled") {
+        setExperiments(expRes.value);
+      } else {
+        failures.push(toMessage(expRes.reason));
+      }
+      if (evalRes.status === "fulfilled") {
+        setEvalRuns(evalRes.value);
+      } else {
+        failures.push(toMessage(evalRes.reason));
+      }
+      if (failures.length === 3) {
+        setError(failures[0] ?? "Could not load quality metrics.");
+      }
     } catch (caught) {
       if (!operation.current()) return;
       setError(toMessage(caught));
     } finally {
+      clearTimeout(timeoutId);
       if (operation.current()) setIsLoading(false);
       operation.finish();
     }
@@ -108,7 +147,9 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
 
   const loadPreview = async (documentId: string) => {
     const operation = requests.start("document-preview");
+    const timeoutId = setTimeout(() => operation.abort(), FETCH_TIMEOUT_MS);
     if (!documentId) {
+      clearTimeout(timeoutId);
       setPreview(null);
       operation.finish();
       return;
@@ -125,12 +166,14 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
       if (!operation.current()) return;
       setError(toMessage(caught));
     } finally {
+      clearTimeout(timeoutId);
       operation.finish();
     }
   };
 
   const runExperiment = async () => {
     const operation = requests.start();
+    const timeoutId = setTimeout(() => operation.abort(), FETCH_TIMEOUT_MS * 2);
     setIsRunningExperiment(true);
     setError("");
     try {
@@ -150,6 +193,7 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
       if (!operation.current()) return;
       setError(toMessage(caught));
     } finally {
+      clearTimeout(timeoutId);
       if (operation.current()) setIsRunningExperiment(false);
       operation.finish();
     }
@@ -157,6 +201,7 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
 
   const runClientReadinessBenchmark = async () => {
     const operation = requests.start();
+    const timeoutId = setTimeout(() => operation.abort(), FETCH_TIMEOUT_MS * 2);
     setIsRunningClientReadiness(true);
     setError("");
     try {
@@ -175,6 +220,7 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
       if (!operation.current()) return;
       setError(toMessage(caught));
     } finally {
+      clearTimeout(timeoutId);
       if (operation.current()) setIsRunningClientReadiness(false);
       operation.finish();
     }
@@ -182,6 +228,7 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
 
   const promoteExperiment = async (runId: string) => {
     const operation = requests.start();
+    const timeoutId = setTimeout(() => operation.abort(), FETCH_TIMEOUT_MS);
     setError("");
     try {
       await operation.fetch(buildUrl(`/experiments/${runId}/promote`), {
@@ -194,12 +241,14 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
       if (!operation.current()) return;
       setError(toMessage(caught));
     } finally {
+      clearTimeout(timeoutId);
       operation.finish();
     }
   };
 
   const downloadEvalReport = async (run: EvalRunSummary) => {
     const operation = requests.start();
+    const timeoutId = setTimeout(() => operation.abort(), FETCH_TIMEOUT_MS);
     setDownloadingReportId(run.run_id);
     setError("");
     try {
@@ -220,6 +269,7 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
       if (!operation.current()) return;
       setError(toMessage(caught));
     } finally {
+      clearTimeout(timeoutId);
       if (operation.current()) setDownloadingReportId("");
       operation.finish();
     }
@@ -269,9 +319,9 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
     <section className="flex flex-col gap-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h2 className="text-lg font-semibold tracking-tight">Quality Cockpit</h2>
+          <h2 className="font-editorial text-2xl font-medium tracking-tight text-foreground">Quality Cockpit</h2>
           <p className="text-sm text-muted-foreground">
-            Corpus health, extraction previews, eval runs, and local preset promotion.
+            Inspect parser output, run golden benchmarks, and compare local experiments.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -279,7 +329,7 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
             {isLoading ? "Refreshing quality data" : isRunningExperiment ? "Running quality advisory" : ""}
           </span>
           <Button variant="outline" size="sm" onClick={refresh} disabled={isLoading}>
-            <RefreshCw data-icon="inline-start" />
+            <RefreshCw className={isLoading ? "animate-spin" : ""} data-icon="inline-start" />
             {isLoading ? "Refreshing" : "Refresh"}
           </Button>
           <Button size="sm" onClick={runExperiment} disabled={isRunningExperiment}>
@@ -300,37 +350,37 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
           title="Corpus"
           value={corpusDocumentCount}
           subtitle={`${lowConfidenceCount} low confidence`}
-          icon={<FileSearch />}
+          icon={<FileSearch className="h-4 w-4" />}
           trend={lowConfidenceCount > 0 ? "down" : "neutral"}
         />
         <StatCard
           title="Faithfulness"
           value={formatScore(faithfulness)}
-          subtitle={latestExperiment?.winning_preset ? `Preset ${latestExperiment.winning_preset}` : "No matrix run yet"}
-          icon={<ShieldCheck />}
+          subtitle={latestExperiment?.winning_preset ? `Preset ${latestExperiment.winning_preset}` : "No run yet"}
+          icon={<ShieldCheck className="h-4 w-4" />}
           trend={faithfulness > 0.75 ? "up" : "neutral"}
         />
         <StatCard
           title="Context Precision"
           value={formatScore(contextPrecision)}
-          subtitle={`${experiments.length} experiment run(s)`}
-          icon={<Activity />}
+          subtitle={`${experiments.length} ${experiments.length === 1 ? "experiment run" : "experiment runs"}`}
+          icon={<Activity className="h-4 w-4" />}
           trend={contextPrecision > 0.75 ? "up" : "neutral"}
         />
         <StatCard
           title="Eval Runs"
           value={evalRuns.length}
           subtitle={latestEval?.report_sha256 ? `Report ${shortHash(latestEval.report_sha256)}` : latestEval ? latestEval.golden_set_name : "No golden run yet"}
-          icon={<Trophy />}
+          icon={<Trophy className="h-4 w-4" />}
           trend={evalRuns.length ? "up" : "neutral"}
         />
       </div>
 
-      <div className="grid gap-6 xl:grid-cols-[minmax(0,1.05fr),minmax(380px,0.95fr)]">
-        <Card>
+      <div className="grid gap-6 xl:grid-cols-[minmax(0,1.05fr)_minmax(380px,0.95fr)]">
+        <Card className="border-border/70">
           <CardHeader>
-            <CardTitle>Extraction Preview</CardTitle>
-            <CardDescription>Inspect parser confidence, headings, tables, OCR metadata, and chunk provenance hints.</CardDescription>
+            <CardTitle className="font-editorial text-lg font-medium">Extraction Preview</CardTitle>
+            <CardDescription>Check parser confidence, detected headings, tables, and OCR metadata for any document.</CardDescription>
             <CardAction>
               <Button
                 variant="outline"
@@ -345,26 +395,30 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
             {documents.length === 0 ? (
-              <EmptyState icon={<FileSearch />} title="No corpus yet" description="Ingest documents to inspect parser quality." />
+              <EmptyState icon={<FileSearch />} title="No documents yet" description="Add documents in the Documents tab to inspect parser output." />
             ) : (
               <>
-                <label className="flex flex-col gap-2 text-sm">
-                  <span className="font-medium text-foreground">Document</span>
-                  <select
-                    className="h-9 rounded-md border border-border bg-background px-3 text-sm"
+                <div className="flex flex-col gap-1.5 text-sm">
+                  <span className="text-xs font-medium text-muted-foreground">Document</span>
+                  <Select
                     value={selectedDocument?.id ?? ""}
-                    onChange={(event) => {
-                      setSelectedDocumentId(event.target.value);
-                      void loadPreview(event.target.value);
+                    onValueChange={(value) => {
+                      setSelectedDocumentId(value);
+                      void loadPreview(value);
                     }}
                   >
-                    {documents.map((doc) => (
-                      <option key={doc.id} value={doc.id}>
-                        {doc.title}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                    <SelectTrigger aria-label="Select document to preview" className="h-9 bg-background text-sm">
+                      <SelectValue placeholder="Select a document" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {documents.map((doc) => (
+                        <SelectItem key={doc.id} value={doc.id}>
+                          {doc.title}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
                 {preview ? (
                   <div className="flex flex-col gap-4">
                     <div className="grid gap-3 sm:grid-cols-3">
@@ -374,7 +428,7 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
                       </div>
                       <div className="rounded-lg border border-border/60 bg-muted/20 p-3">
                         <div className="text-xs text-muted-foreground">Pages</div>
-                        <div className="mt-1 text-sm font-medium">{preview.page_count}</div>
+                        <div className="mt-1 font-mono text-sm font-medium tabular-nums">{preview.page_count}</div>
                       </div>
                       <div className="rounded-lg border border-border/60 bg-muted/20 p-3">
                         <div className="text-xs text-muted-foreground">Confidence</div>
@@ -390,15 +444,15 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
                             <StatusBadge status={block.type === "heading" ? "info" : block.type === "table" ? "warning" : "neutral"}>
                               {block.type}
                             </StatusBadge>
-                            <span className="text-xs text-muted-foreground">Page {block.page ?? 1}</span>
+                            <span className="font-mono text-xs text-muted-foreground">Page {block.page ?? 1}</span>
                           </div>
-                          <p className="text-sm leading-relaxed text-foreground">{block.text || "No extracted text"}</p>
+                          <p className="font-editorial text-sm leading-relaxed text-foreground">{block.text || "No extracted text"}</p>
                         </div>
                       ))}
                     </div>
                   </div>
                 ) : (
-                  <EmptyState icon={<FileSearch />} title="Preview not loaded" description="Choose a document and load its extraction preview." />
+                  <EmptyState icon={<FileSearch />} title="Preview not loaded" description="Choose a document and click Preview to inspect its parsed blocks." />
                 )}
               </>
             )}
@@ -406,9 +460,9 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
         </Card>
 
         <div className="flex flex-col gap-6">
-          <Card>
+          <Card className="border-border/70">
             <CardHeader>
-              <CardTitle>Evaluation Evidence</CardTitle>
+              <CardTitle className="font-editorial text-lg font-medium">Evaluation Evidence</CardTitle>
               <CardDescription>Golden-run artifacts, corpus fingerprints, and exportable quality receipts.</CardDescription>
               <CardAction>
                 <div className="flex flex-wrap items-center justify-end gap-2">
@@ -434,14 +488,36 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
               </CardAction>
             </CardHeader>
             <CardContent className="flex flex-col gap-3">
-              <div className="rounded-lg border border-border/60 bg-background p-3">
+              <div className="rounded-lg border border-border/60 bg-background p-3.5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="text-sm font-medium">Client Readiness</div>
-                    <div className="mt-1 text-xs text-muted-foreground">
-                      {clientReadinessEval?.report_sha256
-                        ? `Report ${shortHash(clientReadinessEval.report_sha256)}`
-                        : "No client handoff receipt yet"}
+                    <div className="mt-1 flex items-center gap-2 font-mono text-xs text-muted-foreground">
+                      <span>
+                        {clientReadinessEval?.report_sha256
+                          ? `Report ${shortHash(clientReadinessEval.report_sha256)}`
+                          : "No client handoff receipt yet"}
+                      </span>
+                      {clientReadinessEval?.report_sha256 && (
+                        <button
+                          type="button"
+                          onClick={() => void copyReportSha(clientReadinessEval.report_sha256!, "client")}
+                          aria-label={copiedShaKey === "client" ? "Copied report SHA" : "Copy report SHA"}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-sans font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                        >
+                          {copiedShaKey === "client" ? (
+                            <>
+                              <Check className="size-3 text-primary" aria-hidden="true" />
+                              <span className="text-primary">Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="size-3" aria-hidden="true" />
+                              <span>Copy</span>
+                            </>
+                          )}
+                        </button>
+                      )}
                     </div>
                   </div>
                   <StatusBadge status={clientReadinessReady ? "success" : clientReadinessEval ? "warning" : "neutral"}>
@@ -453,7 +529,7 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
                     {Object.entries(clientReadinessMetrics).map(([name, value]) => (
                       <div key={name} className="flex items-center justify-between gap-3 rounded-md border border-border/50 px-3 py-2">
                         <span className="text-xs text-muted-foreground">{name}</span>
-                        <span className="font-mono text-xs font-semibold">{formatScore(value)}</span>
+                        <span className="font-mono text-xs font-semibold tabular-nums">{formatScore(value)}</span>
                       </div>
                     ))}
                   </div>
@@ -478,7 +554,29 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
                       <div className="mt-1 truncate text-sm font-medium">{latestEval.golden_set_name}</div>
                     </div>
                     <div className="rounded-lg border border-border/60 bg-muted/20 p-3">
-                      <div className="text-xs text-muted-foreground">Report SHA</div>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-xs text-muted-foreground">Report SHA</div>
+                        {latestEval.report_sha256 && (
+                          <button
+                            type="button"
+                            onClick={() => void copyReportSha(latestEval.report_sha256!, "latest")}
+                            aria-label={copiedShaKey === "latest" ? "Copied report SHA" : "Copy report SHA"}
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                          >
+                            {copiedShaKey === "latest" ? (
+                              <>
+                                <Check className="size-3 text-primary" aria-hidden="true" />
+                                <span className="text-primary">Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="size-3" aria-hidden="true" />
+                                <span>Copy</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
                       <div className="mt-1 font-mono text-sm font-medium">{shortHash(latestEval.report_sha256)}</div>
                     </div>
                     <div className="rounded-lg border border-border/60 bg-muted/20 p-3">
@@ -493,11 +591,11 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 bg-background p-3">
                       <span className="text-sm text-muted-foreground">Recall</span>
-                      <span className="font-mono text-sm font-semibold">{formatScore(latestEval.retrieval_metrics.recall_at_k)}</span>
+                      <span className="font-mono text-sm font-semibold tabular-nums">{formatScore(latestEval.retrieval_metrics.recall_at_k)}</span>
                     </div>
                     <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 bg-background p-3">
                       <span className="text-sm text-muted-foreground">Faithfulness</span>
-                      <span className="font-mono text-sm font-semibold">{formatScore(latestEval.answer_metrics.faithfulness)}</span>
+                      <span className="font-mono text-sm font-semibold tabular-nums">{formatScore(latestEval.answer_metrics.faithfulness)}</span>
                     </div>
                   </div>
                 </>
@@ -505,19 +603,19 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
             </CardContent>
           </Card>
 
-          <Card>
+          <Card className="border-border/70">
             <CardHeader>
-              <CardTitle>Recommendations</CardTitle>
-              <CardDescription>Local-first actions ranked from the current corpus and config.</CardDescription>
+              <CardTitle className="font-editorial text-lg font-medium">Recommendations</CardTitle>
+              <CardDescription>Ranked actions based on your current corpus and retrieval config.</CardDescription>
             </CardHeader>
             <CardContent className="flex flex-col gap-3">
               {(recommendations?.recommendations.length ?? 0) === 0 ? (
-                <EmptyState icon={<ShieldCheck />} title="No recommendations" description="Current quality signals are clean." />
+                <EmptyState icon={<ShieldCheck />} title="No recommendations" description="Current quality signals look clean." />
               ) : (
                 recommendations?.recommendations.map((item) => (
-                  <div key={item.id} className="rounded-lg border border-border/60 bg-background p-3">
-                    <div className="mb-2 flex items-center justify-between gap-3">
-                      <div className="font-medium text-sm">{item.title}</div>
+                  <div key={item.id} className="rounded-lg border border-border/60 bg-background p-3.5">
+                    <div className="mb-1.5 flex items-center justify-between gap-3">
+                      <div className="text-sm font-medium">{item.title}</div>
                       <StatusBadge status={item.priority === "high" ? "error" : item.priority === "medium" ? "warning" : "neutral"}>
                         {item.priority}
                       </StatusBadge>
@@ -529,23 +627,23 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
             </CardContent>
           </Card>
 
-          <Card>
+          <Card className="border-border/70">
             <CardHeader>
-              <CardTitle>Experiment Leaderboard</CardTitle>
-              <CardDescription>Promote the latest winning preset after reviewing its metric set.</CardDescription>
+              <CardTitle className="font-editorial text-lg font-medium">Experiment Leaderboard</CardTitle>
+              <CardDescription>Promote a winning preset once its scores look solid.</CardDescription>
             </CardHeader>
             <CardContent className="flex flex-col gap-3">
               {experiments.length === 0 ? (
-                <EmptyState icon={<Beaker />} title="No experiment runs" description="Run a local quality advisory to create the first leaderboard entry." />
+                <EmptyState icon={<Beaker />} title="No experiment runs" description="Run a local quality advisory to record your first comparison." />
               ) : (
                 experiments.slice(0, 6).map((run) => {
                   const score = run.metrics.find((metric) => metric.name === "faithfulness")?.value ?? 0;
                   return (
-                    <div key={run.id} className="rounded-lg border border-border/60 bg-background p-3">
+                    <div key={run.id} className="rounded-lg border border-border/60 bg-background p-3.5">
                       <div className="flex items-center justify-between gap-3">
                         <div className="min-w-0">
                           <div className="truncate text-sm font-medium">{run.config.name}</div>
-                          <div className="text-xs text-muted-foreground">{run.created_at}</div>
+                          <div className="font-mono text-xs text-muted-foreground">{run.created_at}</div>
                         </div>
                         <Button variant="outline" size="sm" onClick={() => void promoteExperiment(run.id)}>
                           <ArrowUpRight data-icon="inline-start" />
@@ -553,7 +651,7 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
                         </Button>
                       </div>
                       <div className="mt-3 flex items-center gap-3">
-                        <div className="min-w-24 text-sm font-medium">{formatScore(score)}</div>
+                        <div className="min-w-20 font-mono text-sm font-medium tabular-nums">{formatScore(score)}</div>
                         <div className="flex-1">
                           <ProgressBar value={score * 100} showValue={false} size="sm" />
                         </div>

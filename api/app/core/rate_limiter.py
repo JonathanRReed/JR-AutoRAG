@@ -10,6 +10,7 @@ Designed for local/internal hosting with in-memory state.
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -78,6 +79,7 @@ class RateLimiter:
         requests_per_minute: int = 60,
         burst_capacity: int | None = None,
         enabled: bool = True,
+        max_buckets: int = 10_000,
     ) -> None:
         """Initialize rate limiter.
 
@@ -85,23 +87,41 @@ class RateLimiter:
             requests_per_minute: Sustained rate limit
             burst_capacity: Maximum burst size (defaults to 1/6 of rate)
             enabled: Whether rate limiting is active
+            max_buckets: Maximum number of tracked client buckets
         """
         self._requests_per_minute = requests_per_minute
         self._burst_capacity = burst_capacity or max(1, requests_per_minute // 6)
         self._refill_rate = requests_per_minute / 60.0
         self._enabled = enabled
+        self._max_buckets = max(1, max_buckets)
 
+        self._lock = threading.Lock()
         self._buckets: dict[str, TokenBucket] = {}
         self._last_cleanup = time.time()
 
     @property
     def enabled(self) -> bool:
         """Check if rate limiting is enabled."""
-        return self._enabled
+        with self._lock:
+            return self._enabled
 
     def _get_bucket(self, key: str) -> TokenBucket:
-        """Get or create token bucket for a key."""
+        """Get or create token bucket for a key (caller holds self._lock)."""
         if key not in self._buckets:
+            if len(self._buckets) >= self._max_buckets:
+                # Evict stale buckets first, then oldest last_update if still at capacity
+                now = time.time()
+                stale_keys = [
+                    k for k, b in self._buckets.items() if now - b.last_update > self.BUCKET_TTL
+                ]
+                for stale_key in stale_keys:
+                    del self._buckets[stale_key]
+                while len(self._buckets) >= self._max_buckets:
+                    oldest_key = min(
+                        self._buckets,
+                        key=lambda k: self._buckets[k].last_update,
+                    )
+                    del self._buckets[oldest_key]
             self._buckets[key] = TokenBucket(
                 tokens=float(self._burst_capacity),
                 last_update=time.time(),
@@ -111,17 +131,17 @@ class RateLimiter:
         return self._buckets[key]
 
     def _cleanup_stale_buckets(self) -> None:
-        """Remove buckets that haven't been used recently."""
+        """Remove buckets that haven't been used recently (caller holds self._lock)."""
         now = time.time()
         if now - self._last_cleanup < 300:  # Clean up every 5 minutes
             return
 
         self._last_cleanup = now
-        stale_keys = []
-
-        for key, bucket in self._buckets.items():
-            if now - bucket.last_update > self.BUCKET_TTL:
-                stale_keys.append(key)
+        stale_keys = [
+            key
+            for key, bucket in self._buckets.items()
+            if now - bucket.last_update > self.BUCKET_TTL
+        ]
 
         for key in stale_keys:
             del self._buckets[key]
@@ -136,12 +156,13 @@ class RateLimiter:
         Returns:
             True if request is allowed
         """
-        if not self._enabled:
-            return True
+        with self._lock:
+            if not self._enabled:
+                return True
 
-        self._cleanup_stale_buckets()
-        bucket = self._get_bucket(key)
-        return bucket.update_and_consume(tokens)
+            self._cleanup_stale_buckets()
+            bucket = self._get_bucket(key)
+            return bucket.update_and_consume(tokens)
 
     def get_wait_time(self, key: str = "default") -> float:
         """Get time until next request is allowed.
@@ -149,39 +170,42 @@ class RateLimiter:
         Returns:
             Seconds until a request would be allowed
         """
-        if not self._enabled:
-            return 0.0
+        with self._lock:
+            if not self._enabled:
+                return 0.0
 
-        bucket = self._get_bucket(key)
-        now = time.time()
-        elapsed = now - bucket.last_update
-        current_tokens = min(bucket.capacity, bucket.tokens + elapsed * bucket.refill_rate)
+            bucket = self._get_bucket(key)
+            now = time.time()
+            elapsed = now - bucket.last_update
+            current_tokens = min(bucket.capacity, bucket.tokens + elapsed * bucket.refill_rate)
 
-        if current_tokens >= 1.0:
-            return 0.0
-        return (1.0 - current_tokens) / bucket.refill_rate
+            if current_tokens >= 1.0:
+                return 0.0
+            return (1.0 - current_tokens) / bucket.refill_rate
 
     def get_remaining(self, key: str = "default") -> int:
         """Get remaining requests in current window.
 
         Returns approximate number of requests available.
         """
-        if not self._enabled:
-            return 999999
+        with self._lock:
+            if not self._enabled:
+                return 999999
 
-        bucket = self._get_bucket(key)
-        now = time.time()
-        elapsed = now - bucket.last_update
-        current_tokens = min(bucket.capacity, bucket.tokens + elapsed * bucket.refill_rate)
+            bucket = self._get_bucket(key)
+            now = time.time()
+            elapsed = now - bucket.last_update
+            current_tokens = min(bucket.capacity, bucket.tokens + elapsed * bucket.refill_rate)
 
-        return int(current_tokens)
+            return int(current_tokens)
 
     def reset(self, key: str | None = None) -> None:
         """Reset rate limit for a key or all keys."""
-        if key is None:
-            self._buckets.clear()
-        elif key in self._buckets:
-            del self._buckets[key]
+        with self._lock:
+            if key is None:
+                self._buckets.clear()
+            elif key in self._buckets:
+                del self._buckets[key]
 
     def configure(
         self,
@@ -193,24 +217,27 @@ class RateLimiter:
 
         Note: Changes affect new buckets; existing buckets retain old settings.
         """
-        if requests_per_minute is not None:
-            self._requests_per_minute = requests_per_minute
-            self._refill_rate = requests_per_minute / 60.0
+        with self._lock:
+            if requests_per_minute is not None:
+                self._requests_per_minute = requests_per_minute
+                self._refill_rate = requests_per_minute / 60.0
 
-        if burst_capacity is not None:
-            self._burst_capacity = burst_capacity
+            if burst_capacity is not None:
+                self._burst_capacity = burst_capacity
 
-        if enabled is not None:
-            self._enabled = enabled
+            if enabled is not None:
+                self._enabled = enabled
 
     def get_stats(self) -> dict[str, Any]:
         """Get rate limiter statistics."""
-        return {
-            "enabled": self._enabled,
-            "requests_per_minute": self._requests_per_minute,
-            "burst_capacity": self._burst_capacity,
-            "active_buckets": len(self._buckets),
-        }
+        with self._lock:
+            return {
+                "enabled": self._enabled,
+                "requests_per_minute": self._requests_per_minute,
+                "burst_capacity": self._burst_capacity,
+                "active_buckets": len(self._buckets),
+                "max_buckets": self._max_buckets,
+            }
 
 
 _rate_limiter: RateLimiter | None = None

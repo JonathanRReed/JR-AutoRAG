@@ -134,6 +134,13 @@ export type RetrievalDefaults = {
     langextract_timeout_sec?: number;
     langextract_max_chars?: number;
     langextract_max_synthetic_facts?: number;
+    preset_id?: string;
+    // Pass 2 frontier retrieval and safety controls
+    fusion_mode?: "rrf" | "cc_dbsf";
+    bq_hybrid_shortlist?: boolean;
+    thinking_outline_mode?: "off" | "async" | "sync";
+    datamark_unverified_evidence?: boolean;
+    corpus_poisoning_guard?: "off" | "flag" | "dedupe_cluster";
 };
 
 // 3.0: Stage budget configuration
@@ -467,16 +474,150 @@ export type CacheEvent = {
     preset_id: string;
 };
 
+export type DocumentSpanResponse = {
+    document_id: string;
+    title: string;
+    start_char: number;
+    end_char: number;
+    window_start: number;
+    window_end: number;
+    before: string;
+    text: string;
+    after: string;
+    total_length: number;
+    trust_level?: TrustLevel;
+    pii_redacted?: boolean;
+};
+
+export type ConflictPair = {
+    claim_a: string;
+    claim_b: string;
+    chunk_id_a?: string;
+    chunk_id_b?: string;
+    doc_id_a?: string;
+    doc_id_b?: string;
+    title_a?: string;
+    title_b?: string;
+    trust_level_a?: TrustLevel;
+    trust_level_b?: TrustLevel;
+    conflict_type: string;
+};
+
+export type ClaimVerification = {
+    claim: string;
+    status: "supported" | "unsupported" | "invalid_citation";
+    cited_source_ids: string[];
+    cited_doc_ids?: string[];
+    term_overlap?: number;
+    numeric_consistent?: boolean;
+    polarity_consistent?: boolean;
+    has_citation?: boolean;
+};
+
+export type WatcherRootSummary = {
+    id?: string;
+    path: string;
+    resolved_path?: string | null;
+    directory?: string;
+    status?: "ok" | "unavailable" | "pending" | string;
+    active?: boolean;
+    enabled?: boolean;
+    tracked_files?: number;
+    file_count?: number;
+    pending_stable_files?: number;
+    dead_letter_count?: number;
+    last_warning?: string | null;
+    last_scan_at?: string | null;
+    last_scan?: string | null;
+};
+
+export type WatcherDeadLetterFile = {
+    root?: string;
+    relative_path?: string;
+    path?: string;
+    last_error?: string;
+    error?: string;
+    reason?: string;
+    last_failed_at?: string;
+    failed_at?: string;
+    attempts?: number;
+};
+
+export type WatcherConfigUpdatePayload = {
+    interval_seconds?: number;
+    stability_seconds?: number;
+    recursive?: boolean;
+    max_file_bytes?: number;
+    delete_missing?: boolean;
+};
+
+export type WatcherStatusPayload = {
+    enabled: boolean;
+    running: boolean;
+    healthy: boolean;
+    watch_dirs: string[];
+    interval_seconds?: number;
+    stability_seconds?: number;
+    recursive?: boolean;
+    max_file_bytes?: number;
+    delete_missing?: boolean;
+    tracked_files: number;
+    pending_stable_files: number;
+    dead_letter_count: number;
+    dead_letter_files?: Array<string | WatcherDeadLetterFile>;
+    last_scan_at?: string | null;
+    last_scan_summary?: Record<string, unknown> | null;
+    warnings?: string[];
+    roots?: WatcherRootSummary[];
+};
+
+export type MonitoringSnapshot = {
+    timestamp?: string;
+    status?: string;
+    readiness?: Record<string, unknown>;
+    corpus_health?: {
+        overall_status?: string;
+        status?: string;
+        summary?: string;
+        stats?: {
+            document_count?: number;
+            chunk_count?: number;
+            avg_chunk_size?: number;
+            embedding_status?: string;
+            index_status?: string;
+            duplicate_chunks?: number;
+            failed_count?: number;
+        };
+    };
+    watchers?: WatcherStatusPayload;
+    artifacts?: {
+        graph_rag?: Record<string, unknown>;
+        raptor?: Record<string, unknown>;
+        graph_rag_status?: string;
+        raptor_status?: string;
+        graph_build_progress?: number;
+        raptor_build_progress?: number;
+        graph_version?: string;
+        raptor_version?: string;
+        corpus_version?: string;
+    };
+    trigger?: string;
+};
+
 export type QueryResponse = {
     answer: string;
     chunks: ChunkOut[];
     sources?: Array<{
         id: string;
+        document_id?: string;
+        chunk_id?: string;
         title: string;
         snippet_preview?: string;
         citation_number?: number;
         score?: number;
         trust_level?: TrustLevel;
+        start_char?: number;
+        end_char?: number;
     }>;
     trace_id: string;
     metrics: Record<string, number | string | boolean>;
@@ -513,6 +654,8 @@ export type QueryResponse = {
     grounding?: GroundingInfo;
     from_cache?: boolean;
     cache_event?: CacheEvent;
+    conflicts?: ConflictPair[];
+    claim_verifications?: ClaimVerification[];
 };
 
 export type TraceOut = {
@@ -651,13 +794,13 @@ export const PRESET_DEFINITIONS: PresetInfo[] = [
     {
         level: "fast",
         name: "Fast",
-        description: "Quick & good",
+        description: "Fast with reranking",
         features: ["Reranking"],
     },
     {
         level: "balanced",
         name: "Balanced",
-        description: "Speed & accuracy",
+        description: "Speed and accuracy",
         features: ["Reranking", "Multi-resolution"],
     },
     {
@@ -670,6 +813,6 @@ export const PRESET_DEFINITIONS: PresetInfo[] = [
         level: "ultra_accurate",
         name: "Ultra Accurate",
         description: "Maximum accuracy",
-        features: ["All SOTA features", "Evidence contract", "GraphRAG"],
+        features: ["Full verification stack", "Evidence contract", "GraphRAG"],
     },
 ];

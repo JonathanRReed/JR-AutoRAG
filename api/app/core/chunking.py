@@ -140,13 +140,21 @@ class SemanticChunker:
         ):
             return []
 
-        embeddings = self._embedder.encode(sentences, convert_to_numpy=True)
+        embeddings = np.asarray(
+            self._embedder.encode(sentences, convert_to_numpy=True),
+            dtype=np.float32,
+        )
+        norms = np.linalg.norm(embeddings, axis=1)
 
         boundaries: list[int] = []
         for i in range(1, len(embeddings)):
-            sim = np.dot(embeddings[i-1], embeddings[i]) / (
-                np.linalg.norm(embeddings[i-1]) * np.linalg.norm(embeddings[i])
-            )
+            denom = float(norms[i - 1] * norms[i])
+            if not np.isfinite(denom) or denom <= 0.0:
+                sim = 0.0
+            else:
+                sim = float(np.dot(embeddings[i - 1], embeddings[i]) / denom)
+                if not np.isfinite(sim):
+                    sim = 0.0
             # Low similarity indicates a topic shift
             if sim < self._similarity_threshold:
                 boundaries.append(i)

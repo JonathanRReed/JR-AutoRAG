@@ -16,11 +16,11 @@ export function Sparkline({ data, height = 24, className = "" }: SparklineProps)
 
     if (normalizedData.length === 0) {
         return (
-            <div className={`sparkline ${className}`} style={{ height }}>
-                <div className="sparkline-bar" style={{ height: "20%" }} />
-                <div className="sparkline-bar" style={{ height: "20%" }} />
-                <div className="sparkline-bar" style={{ height: "20%" }} />
-            </div>
+            <div
+                className={`flex items-end border-b border-border/70 ${className}`}
+                style={{ height, minWidth: 36 }}
+                aria-hidden="true"
+            />
         );
     }
 
@@ -52,9 +52,10 @@ export function GaugeRing({
     className = "",
     showValue = true,
 }: GaugeRingProps) {
+    const clamped = Math.max(0, Math.min(100, value));
     const radius = (size - strokeWidth) / 2;
     const circumference = 2 * Math.PI * radius;
-    const offset = circumference - (value / 100) * circumference;
+    const offset = circumference - (clamped / 100) * circumference;
 
     return (
         <div className={`gauge-ring ${className}`} style={{ width: size, height: size }}>
@@ -77,8 +78,8 @@ export function GaugeRing({
                 />
             </svg>
             {showValue && (
-                <span className="gauge-ring-value">
-                    {value.toFixed(0)}%
+                <span className="gauge-ring-value font-mono">
+                    {clamped.toFixed(0)}%
                 </span>
             )}
         </div>
@@ -89,13 +90,12 @@ interface TrendIndicatorProps {
     current: number;
     previous: number;
     format?: (v: number) => string;
-    inverted?: boolean; // If true, lower is better (e.g., latency)
+    inverted?: boolean;
 }
 
 export function TrendIndicator({
     current,
     previous,
-    format = v => v.toFixed(1),
     inverted = false,
 }: TrendIndicatorProps) {
     const diff = current - previous;
@@ -107,7 +107,7 @@ export function TrendIndicator({
     if (isNeutral) {
         return (
             <span className="trend-indicator trend-neutral">
-                <Minus className="h-3 w-3" />
+                <Minus className="h-3 w-3" aria-hidden="true" />
                 <span>No change</span>
             </span>
         );
@@ -116,9 +116,9 @@ export function TrendIndicator({
     return (
         <span className={`trend-indicator ${isPositive ? "trend-up" : "trend-down"}`}>
             {isPositive ? (
-                <TrendingUp className="h-3 w-3" />
+                <TrendingUp className="h-3 w-3" aria-hidden="true" />
             ) : (
-                <TrendingDown className="h-3 w-3" />
+                <TrendingDown className="h-3 w-3" aria-hidden="true" />
             )}
             <span>{Math.abs(percentChange).toFixed(1)}%</span>
         </span>
@@ -133,7 +133,7 @@ interface AnimatedStatProps {
 
 export function AnimatedStat({ value, format = v => v.toFixed(0), className = "" }: AnimatedStatProps) {
     return (
-        <span className={`stat-value animate-count-up ${className}`}>
+        <span className={`stat-value font-mono ${className}`}>
             {format(value)}
         </span>
     );
@@ -161,17 +161,17 @@ export function StatCard({
     className = "",
 }: StatCardProps) {
     return (
-        <div className={`stat-card glass-card rounded-lg p-5 ${className}`}>
+        <div className={`stat-card rounded-lg border border-border bg-card p-4 ${className}`}>
             <div className="flex items-start justify-between gap-3">
-                <div className="flex-1 min-w-0">
-                    <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                <div className="min-w-0 flex-1">
+                    <p className="text-xs font-medium text-muted-foreground">
                         {title}
                     </p>
-                    <p className="mt-2 text-3xl font-bold text-foreground stat-value">
+                    <p className="stat-value mt-2 font-mono text-2xl font-medium text-foreground">
                         {value}
                     </p>
                     {subtitle && (
-                        <p className="mt-1.5 text-xs text-muted-foreground">
+                        <p className="mt-1 text-xs text-muted-foreground">
                             {subtitle}
                         </p>
                     )}
@@ -183,7 +183,7 @@ export function StatCard({
                 </div>
                 <div className="flex flex-col items-end gap-2">
                     {icon && (
-                        <span className="text-muted-foreground/60">
+                        <span className="text-muted-foreground/70">
                             {icon}
                         </span>
                     )}
@@ -212,9 +212,9 @@ export function DurationBar({ label, value, max, className = "" }: DurationBarPr
 
     return (
         <div className={`space-y-1 ${className}`}>
-            <div className="flex justify-between text-xs">
-                <span className="text-muted-foreground truncate">{label}</span>
-                <span className="font-medium text-foreground shrink-0">{value.toFixed(0)}ms</span>
+            <div className="flex justify-between gap-3 text-xs">
+                <span className="truncate text-muted-foreground">{label}</span>
+                <span className="shrink-0 font-mono font-medium tabular-nums text-foreground">{value.toFixed(0)}ms</span>
             </div>
             <div className="duration-bar">
                 <div

@@ -15,21 +15,39 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from .binary_quantization import (
     BQ_VERSION,
     batch_float32_to_binary,
     float32_to_binary,
     validate_dimension,
 )
-from .binary_vector_store import MilvusChunk, MilvusSearchResult, MilvusVectorStore
+from .binary_vector_store import (
+    _POPCOUNT_LUT,
+    MilvusChunk,
+    MilvusSearchResult,
+    MilvusVectorStore,
+)
 from .bq_retrieval import BQRetrievalConfig, RetrievalDebug, RetrievalModeV2, RetrievalTimings
 from .chunking import Chunk
 from .documents import Document
-from .hybrid_retrieval import DEFAULT_INDEX_DIR, HybridConfig, HybridRetrievalEngine, RetrievalResult, _IndexChangedDuringQuery
+from .hybrid_retrieval import (
+    DEFAULT_INDEX_DIR,
+    HybridConfig,
+    HybridRetrievalEngine,
+    RetrievalResult,
+    _IndexChangedDuringQuery,
+    _ReconfigurationRejected,
+)
 
 _last_bq_debug: contextvars.ContextVar[RetrievalDebug | None] = contextvars.ContextVar(
     "last_bq_debug", default=None
 )
+_bq_hybrid_shortlist_active: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
+    "bq_hybrid_shortlist_active", default=None
+)
+_FALLBACK_TO_FLOAT32 = object()
 
 
 class BQHybridRetrievalEngine(HybridRetrievalEngine):
@@ -56,6 +74,45 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         self._bq_ready = False
         self._bq_embedding_dim = int(self._bq_config.embedding_dim or 0)
         self._last_bq_error: str | None = None
+        self._bq_bits_key: tuple[int, int, str, bool] | None = None
+        self._bq_bits_matrix: np.ndarray | None = None
+
+    def reconfigure(self, config: HybridConfig, rebuild: bool | None = None) -> bool:
+        with self._mutating_index():
+            prev_model = self._bq_config.embedding_model
+            prev_bq_state = (
+                self._bq_store,
+                self._bq_initialized,
+                self._bq_ready,
+                self._bq_bits_key,
+                self._bq_bits_matrix,
+            )
+            model_changed = config.embedding_model != self._config.embedding_model
+            if model_changed or prev_model != config.embedding_model:
+                self._bq_config.embedding_model = config.embedding_model
+                if model_changed:
+                    self._bq_store = None
+                    self._bq_initialized = False
+                    self._bq_ready = False
+                    self._bq_bits_key = None
+                    self._bq_bits_matrix = None
+            try:
+                rebuilt = super()._reconfigure(config, rebuild)
+            except _ReconfigurationRejected:
+                self._bq_config.embedding_model = prev_model
+                (
+                    self._bq_store,
+                    self._bq_initialized,
+                    self._bq_ready,
+                    self._bq_bits_key,
+                    self._bq_bits_matrix,
+                ) = prev_bq_state
+                raise
+            except Exception:
+                self._bq_config.embedding_model = self._config.embedding_model
+                raise
+            self._bq_config.embedding_model = self._config.embedding_model
+            return rebuilt
 
     def set_bq_config(
         self,
@@ -81,6 +138,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             self._bq_store = None
             self._bq_initialized = False
             self._bq_ready = False
+            self._bq_bits_key = None
+            self._bq_bits_matrix = None
 
         if rebuild and self._bq_enabled and self._chunks and self._embeddings is not None:
             self._try_binary_update(self._build_bq_index)
@@ -278,8 +337,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             if self._bq_enabled:
                 self._try_binary_update(self._build_bq_index)
 
-    def clear(self) -> bool:
-        cleared = super().clear()
+    def clear(self, include_disk: bool = True) -> bool:
+        cleared = self.clear_cache(include_disk=include_disk)
         if self._bq_store:
             self._bq_store.clear()
         self._bq_initialized = False
@@ -319,11 +378,191 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
     def _reset_index_data(self) -> None:
         super()._reset_index_data()
         self._bq_ready = False
+        self._bq_bits_key = None
+        self._bq_bits_matrix = None
         # The binary store holds chunk text too. It is refilled only when the
         # mode is on and there is something to index, so a rebuild after the
         # last document is deleted, or with the mode off, must empty it here.
         if self._bq_store is not None:
             self._bq_store.clear()
+
+    def _get_or_build_bq_bits_matrix(
+        self,
+        embeddings: np.ndarray,
+        bits_key: tuple[int, int, str, bool],
+    ) -> np.ndarray:
+        """Return cached packed uint8 bit-matrix for Hamming shortlist search."""
+        with self._index_lock:
+            if self._bq_bits_key == bits_key and self._bq_bits_matrix is not None:
+                return self._bq_bits_matrix
+
+        arr = np.asarray(embeddings, dtype=np.float32)
+        bq_cfg = self._bq_config.bq_config
+        if bq_cfg.normalize:
+            norms = np.linalg.norm(arr, axis=1, keepdims=True)
+            norms = np.where(norms > 0, norms, 1.0)
+            arr = arr / norms
+        if bq_cfg.rule != "sign_threshold_0":
+            raise ValueError(f"Unknown quantization rule: {bq_cfg.rule}")
+        bits = (arr >= 0).astype(np.uint8)
+        packed = np.packbits(bits, axis=1, bitorder="big")
+
+        with self._index_lock:
+            if (
+                not self._index_building
+                and (
+                    self._index_generation,
+                    id(self._embeddings),
+                    bq_cfg.rule,
+                    bq_cfg.normalize,
+                )
+                == bits_key
+            ):
+                self._bq_bits_key = bits_key
+                self._bq_bits_matrix = packed
+        return packed
+
+    def _dense_search(
+        self,
+        query: str,
+        top_k: int,
+        allowed_indices: set[int] | None = None,
+        expected_generation: int | None = None,
+    ) -> list[tuple[int, float]]:
+        """Dense search using optional two-stage BQ Hamming shortlist + exact float32 rescore."""
+        active = _bq_hybrid_shortlist_active.get()
+        if active is None:
+            active = bool(self._bq_config.bq_hybrid_shortlist)
+        if not active:
+            return super()._dense_search(
+                query,
+                top_k,
+                allowed_indices=allowed_indices,
+                expected_generation=expected_generation,
+            )
+
+        with self._index_lock:
+            self._check_index_generation(expected_generation)
+            embedder = self._embedder
+            embeddings = self._embeddings
+            cache_key = self._embedding_cache_key(query)
+            norms_key = (self._index_generation, id(embeddings))
+            document_norms = (
+                self._embedding_norms if self._embedding_norms_key == norms_key else None
+            )
+            bq_cfg = self._bq_config.bq_config
+            bits_key = (
+                self._index_generation,
+                id(embeddings),
+                bq_cfg.rule,
+                bq_cfg.normalize,
+            )
+
+        if embedder is None or embeddings is None:
+            self._last_cache = {"embedding_cache": "skipped"}
+            return []
+
+        if embeddings.ndim != 2 or not validate_dimension(int(embeddings.shape[1])):
+            return super()._dense_search(
+                query,
+                top_k,
+                allowed_indices=allowed_indices,
+                expected_generation=expected_generation,
+            )
+
+        cached = self._cache_manager.embeddings.get(cache_key)
+        if cached is not None:
+            query_embedding = np.asarray(cached, dtype=np.float32)
+            self._last_cache = {"embedding_cache": "hit"}
+        else:
+            query_embedding = np.asarray(
+                encode_query(embedder, [query], convert_to_numpy=True)[0],
+                dtype=np.float32,
+            )
+            self._cache_manager.embeddings.set(cache_key, query_embedding.tolist())
+            self._last_cache = {"embedding_cache": "miss"}
+
+        if query_embedding.ndim != 1 or len(query_embedding) != embeddings.shape[1]:
+            return super()._dense_search(
+                query,
+                top_k,
+                allowed_indices=allowed_indices,
+                expected_generation=expected_generation,
+            )
+
+        query_norm = float(np.linalg.norm(query_embedding))
+        if not np.isfinite(query_norm) or query_norm <= 0.0:
+            return []
+
+        num_vecs = len(embeddings)
+        if allowed_indices is None:
+            indices = np.arange(num_vecs, dtype=int)
+        else:
+            indices = np.array(
+                sorted(i for i in allowed_indices if 0 <= i < num_vecs),
+                dtype=int,
+            )
+        if top_k <= 0 or len(indices) == 0:
+            return []
+
+        stage1_k = max(top_k * 4, int(self._bq_config.stage1_candidates))
+        if len(indices) > stage1_k:
+            try:
+                bits_matrix = self._get_or_build_bq_bits_matrix(embeddings, bits_key)
+                query_bq = float32_to_binary(query_embedding, bq_cfg)
+            except ValueError:
+                return super()._dense_search(
+                    query,
+                    top_k,
+                    allowed_indices=allowed_indices,
+                    expected_generation=expected_generation,
+                )
+            query_bits = np.frombuffer(query_bq, dtype=np.uint8)
+            xor = np.bitwise_xor(bits_matrix[indices], query_bits)
+            hamming_dists = _POPCOUNT_LUT[xor].sum(axis=1)
+            part = np.argpartition(hamming_dists, stage1_k - 1)[:stage1_k]
+            shortlist_indices = indices[part]
+        else:
+            shortlist_indices = indices
+
+        cand_vecs = embeddings[shortlist_indices]
+        cand_norms = (
+            document_norms[shortlist_indices]
+            if document_norms is not None
+            else np.linalg.norm(cand_vecs, axis=1)
+        )
+        denom = cand_norms * query_norm
+        cand_sims = np.divide(
+            cand_vecs @ query_embedding,
+            denom,
+            out=np.full(len(shortlist_indices), -np.inf, dtype=np.float64),
+            where=denom > 0,
+        )
+        finite_mask = np.isfinite(cand_sims)
+        valid_indices = shortlist_indices[finite_mask]
+        valid_sims = cand_sims[finite_mask]
+        if len(valid_indices) == 0:
+            return []
+        if len(valid_indices) > top_k * 2:
+            part = np.argpartition(-valid_sims, top_k - 1)[:top_k]
+            top_idx = valid_indices[part]
+            top_sim = valid_sims[part]
+            order = np.lexsort((top_idx, -top_sim))
+            return [(int(top_idx[i]), float(top_sim[i])) for i in order]
+        order = np.lexsort((valid_indices, -valid_sims))[:top_k]
+        return [(int(valid_indices[i]), float(valid_sims[i])) for i in order]
+
+    def _should_use_bq_hybrid_shortlist(self, routing_params: dict[str, Any] | None) -> bool:
+        raw_mode = (
+            str(routing_params.get("retrieval_mode", "")).strip().lower()
+            if routing_params and "retrieval_mode" in routing_params
+            else ""
+        )
+        if raw_mode == "binary_hybrid":
+            return True
+        if raw_mode in {"float32", "binary", "bq", "hamming"}:
+            return False
+        return bool(self._bq_config.bq_hybrid_shortlist)
 
     async def query(
         self,
@@ -341,15 +580,49 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 self._last_cache["index_changed"] = "retrieval_aborted"
                 return []
 
+        if self._should_use_bq_hybrid_shortlist(routing_params):
+            total_start = time.perf_counter()
+            token = _bq_hybrid_shortlist_active.set(True)
+            try:
+                results = await super().query(
+                    text,
+                    top_k=top_k,
+                    document_ids=document_ids,
+                    routing_params=routing_params,
+                    on_progress=on_progress,
+                )
+            finally:
+                _bq_hybrid_shortlist_active.reset(token)
+            timings = RetrievalTimings(
+                t_total_ms=(time.perf_counter() - total_start) * 1000
+            )
+            _last_bq_debug.set(
+                RetrievalDebug(
+                    mode="binary_hybrid",
+                    top_k=top_k,
+                    candidates_searched=max(top_k * 4, int(self._bq_config.stage1_candidates)),
+                    results_returned=len(results),
+                    timings=timings,
+                    chunk_ids=[r.chunk_id for r in results],
+                    embedding_version=embedding_fingerprint(self._bq_config.embedding_model),
+                    quantization_version=self._bq_config.bq_config.version or BQ_VERSION,
+                )
+            )
+            return results
+
         if not self._should_use_binary(routing_params):
             _last_bq_debug.set(None)
-            return await super().query(
-                text,
-                top_k=top_k,
-                document_ids=document_ids,
-                routing_params=routing_params,
-                on_progress=on_progress,
-            )
+            token = _bq_hybrid_shortlist_active.set(False)
+            try:
+                return await super().query(
+                    text,
+                    top_k=top_k,
+                    document_ids=document_ids,
+                    routing_params=routing_params,
+                    on_progress=on_progress,
+                )
+            finally:
+                _bq_hybrid_shortlist_active.reset(token)
 
         if not self._chunks:
             self.build()
@@ -367,7 +640,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 self._try_binary_update(self._build_bq_index)
 
         if not self._bq_ready:
-            _last_bq_debug.set(RetrievalDebug(
+            fallback_debug = RetrievalDebug(
                 mode="binary->float32",
                 top_k=top_k,
                 candidates_searched=0,
@@ -377,14 +650,21 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 fallback_reason=self._last_bq_error or "Binary index unavailable",
                 embedding_version=embedding_fingerprint(self._bq_config.embedding_model),
                 quantization_version=self._bq_config.bq_config.version,
-            ))
-            return await super().query(
-                text,
-                top_k=top_k,
-                document_ids=document_ids,
-                routing_params=routing_params,
-                on_progress=on_progress,
             )
+            token = _bq_hybrid_shortlist_active.set(False)
+            try:
+                fallback_results = await super().query(
+                    text,
+                    top_k=top_k,
+                    document_ids=document_ids,
+                    routing_params=routing_params,
+                    on_progress=on_progress,
+                )
+            finally:
+                _bq_hybrid_shortlist_active.reset(token)
+            fallback_debug.results_returned = len(fallback_results)
+            _last_bq_debug.set(fallback_debug)
+            return fallback_results
 
         loop = asyncio.get_event_loop()
         with self._index_lock:
@@ -392,14 +672,31 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             source_revision = self._docs.get_revision()
             if self._index_building:
                 return []
-        results, debug = await loop.run_in_executor(
-            None,
-            self._query_binary_sync,
-            text,
-            top_k,
-            document_ids,
-            routing_params,
-        )
+
+        def _run_binary_sync():
+            self._last_cache = {}
+            res = self._query_binary_sync(text, top_k, document_ids, routing_params)
+            return res, dict(self._last_cache)
+
+        (results, debug), binary_cache = await loop.run_in_executor(None, _run_binary_sync)
+        if binary_cache:
+            self._last_cache = binary_cache
+        if results is _FALLBACK_TO_FLOAT32:
+            token = _bq_hybrid_shortlist_active.set(False)
+            try:
+                fallback_results = await super().query(
+                    text,
+                    top_k=top_k,
+                    document_ids=document_ids,
+                    routing_params=routing_params,
+                    on_progress=on_progress,
+                )
+            finally:
+                _bq_hybrid_shortlist_active.reset(token)
+            debug.results_returned = len(fallback_results)
+            _last_bq_debug.set(debug)
+            return fallback_results
+
         try:
             self._check_index_generation(generation)
             if self._docs.get_revision() != source_revision:
@@ -454,7 +751,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 timings,
                 "Embedding model unavailable",
             )
-            return self._fallback_float32(query, top_k, document_ids, routing_params), debug
+            return _FALLBACK_TO_FLOAT32, debug
 
         quant_start = time.perf_counter()
         try:
@@ -466,7 +763,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 timings,
                 f"Quantization failed: {exc}",
             )
-            return self._fallback_float32(query, top_k, document_ids, routing_params), debug
+            return _FALLBACK_TO_FLOAT32, debug
 
         timings.t_quantize_query_ms = (time.perf_counter() - quant_start) * 1000
 
@@ -484,11 +781,14 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 timings,
                 f"Binary search failed: {exc}",
             )
-            return self._fallback_float32(query, top_k, document_ids, routing_params), debug
+            return _FALLBACK_TO_FLOAT32, debug
         timings.t_milvus_search_ms = (time.perf_counter() - search_start) * 1000
 
         allowed = set(document_ids) if document_ids else None
-        sources = {doc.id: doc for doc in self._docs.list()}
+        needed_doc_ids = {
+            r.doc_id for r in results if allowed is None or r.doc_id in allowed
+        }
+        sources = self._fetch_documents_by_id(needed_doc_ids)
         valid_results = []
         for result in results:
             if allowed is not None and result.doc_id not in allowed:
@@ -511,14 +811,14 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                     timings,
                     f"Insufficient results: {len(results)}",
                 )
-                return self._fallback_float32(query, top_k, document_ids, routing_params), debug
+                return _FALLBACK_TO_FLOAT32, debug
             if results and results[0].distance > self._bq_config.fallback_distance_threshold:
                 debug = self._fallback_debug(
                     top_k,
                     timings,
                     f"High distance: {results[0].distance}",
                 )
-                return self._fallback_float32(query, top_k, document_ids, routing_params), debug
+                return _FALLBACK_TO_FLOAT32, debug
 
         reranked_scores: dict[str, float] | None = None
         if self._bq_config.two_stage_enabled and self._reranker and len(results) > top_k:
@@ -534,7 +834,9 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             results = results[:top_k]
 
         context_start = time.perf_counter()
-        retrieval_results = self._build_binary_results(results, reranked_scores)
+        retrieval_results = self._build_binary_results(
+            results, reranked_scores, sources=sources
+        )
         timings.t_context_build_ms = (time.perf_counter() - context_start) * 1000
         timings.t_total_ms = (time.perf_counter() - total_start) * 1000
 
@@ -578,8 +880,13 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         self,
         results: list[MilvusSearchResult],
         rerank_scores: dict[str, float] | None,
+        sources: dict[str, Document] | None = None,
     ) -> list[RetrievalResult]:
-        docs = {doc.id: doc for doc in self._docs.list()}
+        docs = (
+            sources
+            if sources is not None
+            else self._fetch_documents_by_id({r.doc_id for r in results})
+        )
         retrieval_results: list[RetrievalResult] = []
 
         for result in results:
@@ -625,27 +932,6 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             )
 
         return retrieval_results
-
-    def _fallback_float32(
-        self,
-        query: str,
-        top_k: int,
-        document_ids: list[str] | None,
-        routing_params: dict[str, Any] | None = None,
-    ) -> list[RetrievalResult]:
-        loop = asyncio.new_event_loop()
-        try:
-            asyncio.set_event_loop(loop)
-            return loop.run_until_complete(
-                super().query(
-                    query,
-                    top_k=top_k,
-                    document_ids=document_ids,
-                    routing_params=routing_params,
-                )
-            )
-        finally:
-            loop.close()
 
     def _fallback_debug(
         self,

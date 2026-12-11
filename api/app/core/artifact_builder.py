@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -34,6 +36,19 @@ if TYPE_CHECKING:
 
 class _Superseded(Exception):
     """A reset happened after this build took its input; its result is discarded."""
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via a temp file in the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        Path(tmp_path).unlink(missing_ok=True)
+        raise
 
 
 class ArtifactStatus(str, Enum):
@@ -245,6 +260,15 @@ class ArtifactBuilder:
             self._run_builds(chunks, provider, corpus_version, generation, screening)
         )
 
+    async def stop(self) -> None:
+        """Cancel any active background artifact build cleanly."""
+        task = self._build_task
+        self._build_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
     async def _run_builds(
         self,
         chunks: list[EvidenceChunk],
@@ -353,7 +377,7 @@ class ArtifactBuilder:
             with self._lock:
                 if not should_continue():
                     raise _Superseded
-                graph_path.write_text(graph_data)
+                _atomic_write_text(graph_path, graph_data)
                 self._graph = graph
                 self._progress.graph_rag.status = ArtifactStatus.READY
                 self._progress.graph_rag.completed_at = time.time()
@@ -443,7 +467,7 @@ class ArtifactBuilder:
             with self._lock:
                 if not self._is_current(generation):
                     raise _Superseded
-                hierarchy_path.write_text(json.dumps(tree_data, indent=2))
+                _atomic_write_text(hierarchy_path, json.dumps(tree_data, indent=2))
                 self._trees = trees
                 self._progress.raptor.status = ArtifactStatus.READY
                 self._progress.raptor.completed_at = time.time()
@@ -474,32 +498,30 @@ class ArtifactBuilder:
         """Try to load artifacts from disk.
 
         Returns True if artifacts were loaded successfully.
+        Only marks an artifact READY when its in-memory representation was
+        actually deserialized.
         """
         graph_path = self._persist_path / f"graph_{corpus_version}.json"
-        hierarchy_path = self._persist_path / f"hierarchy_{corpus_version}.json"
-
         loaded_any = False
 
         if graph_path.exists():
             try:
                 from .graph_rag import GraphRAG
-                data = json.loads(graph_path.read_text())
-                self._graph = GraphRAG.from_dict(data)
-                self._progress.graph_rag.status = ArtifactStatus.READY
-                self._progress.graph_rag.corpus_version = corpus_version
+                data = json.loads(graph_path.read_text(encoding="utf-8"))
+                graph = GraphRAG.from_dict(data)
+                with self._lock:
+                    self._graph = graph
+                    self._progress.graph_rag.status = ArtifactStatus.READY
+                    self._progress.graph_rag.corpus_version = corpus_version
+                    self._progress.graph_rag.progress = 100.0
+                    self._progress.graph_rag.item_count = len(graph.entities)
                 loaded_any = True
             except Exception:
                 pass
 
-        if hierarchy_path.exists():
-            try:
-                # Note: Full deserialization would need to reconstruct trees
-                self._progress.raptor.status = ArtifactStatus.READY
-                self._progress.raptor.corpus_version = corpus_version
-                loaded_any = True
-            except Exception:
-                pass
-
+        # Note: hierarchy_{corpus_version}.json only stores summary counts, not
+        # full DocumentTree nodes. Never mark RAPTOR READY unless self._trees is
+        # actually reconstructed.
         return loaded_any
 
     def reset(self) -> None:

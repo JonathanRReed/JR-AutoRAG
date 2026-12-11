@@ -1,8 +1,10 @@
 """Router for detailed artifact data (G4)."""
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 
+from ..core.audit import AuditAction
 from ..state import get_orchestrator
+from . import audit_trail
 
 router = APIRouter(prefix="/api/artifacts", tags=["artifacts"])
 
@@ -31,10 +33,15 @@ async def get_raptor_data() -> dict:
 
 
 @router.post("/build")
-async def trigger_build(force: bool = False) -> dict:
+async def trigger_build(request: Request, force: bool = False) -> dict:
     """Manually trigger background artifact build (G4)."""
     orchestrator = get_orchestrator()
     if orchestrator is None:
         raise HTTPException(status_code=503, detail="Orchestrator not initialized")
 
-    return orchestrator.trigger_artifact_build(force=force)
+    result = orchestrator.trigger_artifact_build(force=force)
+    audit_trail.record(request, AuditAction.SYSTEM, {
+        "action": "artifact_build",
+        "force": force,
+    })
+    return result

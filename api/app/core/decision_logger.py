@@ -163,8 +163,9 @@ class RAGDecisionLogger:
             reasoning=reasoning,
             request_id=request_id,
         )
-        self._gate_logs.append(log)
-        self._maybe_flush()
+        with self._lock:
+            self._gate_logs.append(log)
+            self._maybe_flush()
 
     def log_route_decision(
         self,
@@ -174,7 +175,7 @@ class RAGDecisionLogger:
         suggested_k: int,
         use_rerank: bool,
         max_iterations: int,
-            request_id: str = "",
+        request_id: str = "",
     ) -> None:
         """Log a routing decision."""
         log = RouteDecisionLog(
@@ -186,8 +187,9 @@ class RAGDecisionLogger:
             max_iterations=max_iterations,
             request_id=request_id,
         )
-        self._route_logs.append(log)
-        self._maybe_flush()
+        with self._lock:
+            self._route_logs.append(log)
+            self._maybe_flush()
 
     def log_retrieval_verdict(
         self,
@@ -211,8 +213,9 @@ class RAGDecisionLogger:
             coverage_ratio=coverage_ratio,
             missing_aspects=missing_aspects or [],
         )
-        self._verdict_logs.append(log)
-        self._maybe_flush()
+        with self._lock:
+            self._verdict_logs.append(log)
+            self._maybe_flush()
 
     def log_answer_quality(
         self,
@@ -240,8 +243,9 @@ class RAGDecisionLogger:
             reflection_quality=reflection_quality,
             should_retry=should_retry,
         )
-        self._quality_logs.append(log)
-        self._maybe_flush()
+        with self._lock:
+            self._quality_logs.append(log)
+            self._maybe_flush()
 
     def log_hard_negative(
         self,
@@ -259,8 +263,9 @@ class RAGDecisionLogger:
             hard_negative_chunk=hard_negative_chunk,
             hard_negative_score=hard_negative_score,
         )
-        self._hard_negatives.append(example)
-        self._maybe_flush()
+        with self._lock:
+            self._hard_negatives.append(example)
+            self._maybe_flush()
 
     def update_outcome(
         self,
@@ -283,58 +288,62 @@ class RAGDecisionLogger:
                 return log.request_id == request_id
             return log.query == query
 
-        for log in self._gate_logs[-10:]:  # Check recent logs
-            if owns(log):
-                log.outcome_quality = outcome_quality
-                break
+        with self._lock:
+            for log in self._gate_logs[-10:]:  # Check recent logs
+                if owns(log):
+                    log.outcome_quality = outcome_quality
+                    break
 
-        for log in self._route_logs[-10:]:
-            if owns(log):
-                log.outcome_quality = outcome_quality
-                break
+            for log in self._route_logs[-10:]:
+                if owns(log):
+                    log.outcome_quality = outcome_quality
+                    break
 
     def _maybe_flush(self) -> None:
         """Flush to disk if threshold reached."""
-        total = (
-            len(self._gate_logs) +
-            len(self._route_logs) +
-            len(self._verdict_logs) +
-            len(self._quality_logs) +
-            len(self._hard_negatives)
-        )
-        if total >= self._flush_threshold:
-            self.flush()
+        with self._lock:
+            total = (
+                len(self._gate_logs) +
+                len(self._route_logs) +
+                len(self._verdict_logs) +
+                len(self._quality_logs) +
+                len(self._hard_negatives)
+            )
+            if total >= self._flush_threshold:
+                self.flush()
 
     def flush(self) -> None:
         """Flush all logs to disk."""
-        timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+        with self._lock:
+            timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
 
-        if self._gate_logs:
-            self._write_logs(f"gate_decisions_{timestamp}.jsonl", self._gate_logs)
-            self._gate_logs = []
+            if self._gate_logs:
+                self._write_logs(f"gate_decisions_{timestamp}.jsonl", self._gate_logs)
+                self._gate_logs = []
 
-        if self._route_logs:
-            self._write_logs(f"route_decisions_{timestamp}.jsonl", self._route_logs)
-            self._route_logs = []
+            if self._route_logs:
+                self._write_logs(f"route_decisions_{timestamp}.jsonl", self._route_logs)
+                self._route_logs = []
 
-        if self._verdict_logs:
-            self._write_logs(f"retrieval_verdicts_{timestamp}.jsonl", self._verdict_logs)
-            self._verdict_logs = []
+            if self._verdict_logs:
+                self._write_logs(f"retrieval_verdicts_{timestamp}.jsonl", self._verdict_logs)
+                self._verdict_logs = []
 
-        if self._quality_logs:
-            self._write_logs(f"answer_quality_{timestamp}.jsonl", self._quality_logs)
-            self._quality_logs = []
+            if self._quality_logs:
+                self._write_logs(f"answer_quality_{timestamp}.jsonl", self._quality_logs)
+                self._quality_logs = []
 
-        if self._hard_negatives:
-            self._write_logs(f"hard_negatives_{timestamp}.jsonl", self._hard_negatives)
-            self._hard_negatives = []
+            if self._hard_negatives:
+                self._write_logs(f"hard_negatives_{timestamp}.jsonl", self._hard_negatives)
+                self._hard_negatives = []
 
     def _write_logs(self, filename: str, logs: list) -> None:
         """Write logs to JSONL file."""
-        filepath = self.log_dir / filename
-        with open(filepath, "a") as f:
-            for log in logs:
-                f.write(json.dumps(asdict(log)) + "\n")
+        with self._lock:
+            filepath = self.log_dir / filename
+            with open(filepath, "a", encoding="utf-8") as f:
+                for log in logs:
+                    f.write(json.dumps(asdict(log)) + "\n")
 
     def files_before(self, cutoff: datetime) -> list[Path]:
         """Log files flushed before ``cutoff``.
@@ -342,12 +351,13 @@ class RAGDecisionLogger:
         A file is named for the time it was flushed, and holds entries from
         that time or earlier. Files whose names carry no timestamp are left out.
         """
-        old: list[Path] = []
-        for path in self.log_dir.glob("*.jsonl"):
-            flushed = _flushed_at(path)
-            if flushed is not None and flushed < cutoff:
-                old.append(path)
-        return old
+        with self._lock:
+            old: list[Path] = []
+            for path in self.log_dir.glob("*.jsonl"):
+                flushed = _flushed_at(path)
+                if flushed is not None and flushed < cutoff:
+                    old.append(path)
+            return old
 
     def clear(self) -> int:
         """Drop the unflushed entries and delete every log file this logger wrote.
@@ -379,13 +389,14 @@ class RAGDecisionLogger:
 
     def get_stats(self) -> dict[str, int]:
         """Get logging statistics."""
-        return {
-            "gate_logs": len(self._gate_logs),
-            "route_logs": len(self._route_logs),
-            "verdict_logs": len(self._verdict_logs),
-            "quality_logs": len(self._quality_logs),
-            "hard_negatives": len(self._hard_negatives),
-        }
+        with self._lock:
+            return {
+                "gate_logs": len(self._gate_logs),
+                "route_logs": len(self._route_logs),
+                "verdict_logs": len(self._verdict_logs),
+                "quality_logs": len(self._quality_logs),
+                "hard_negatives": len(self._hard_negatives),
+            }
 
 
 _decision_logger: RAGDecisionLogger | None = None

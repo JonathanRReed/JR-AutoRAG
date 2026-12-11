@@ -94,7 +94,7 @@ for sources, local diagnostics, and the checks still required before release.
 JR_DEMO_MODE=1 bun run dev:all
 ```
 
-In Configuration, select Load Demo Corpus, ask an example question, and inspect citations and Why this answer. Quality contains recommendations and experiments.
+On Home, open Sample corpus for walkthroughs and select Load Demo Corpus, ask an example question, and inspect citations and Why this answer. Quality contains recommendations and experiments.
 
 Without an explicit data directory, demo storage is temporary and disposable after exit. Demo mode also relaxes local rate limits unless `AUTORAG_RATE_LIMIT_ENABLED` is set explicitly. Do not use it as a production configuration.
 
@@ -106,7 +106,7 @@ Normal runs use ignored `data/` and `api/data/` directories. Set a durable locat
 JR_DATA_DIR=/path/to/local-state bun run dev:all
 ```
 
-Everything goes there: documents, indexes, caches, traces, the audit log, ACLs and the secrets vault. Before version 0.2.0 only some of it did. If you set `JR_DATA_DIR` on an older version, the first start copies the vault, its key, the ACL file, config snapshots and audit logs across from `./data` and leaves the originals in place. Indexes and caches are rebuilt. Startup warns about the old stores still sitting in `./data`, which can hold unredacted text, and names them. Delete them once the new directory works.
+Everything goes there: documents, indexes, caches, traces, the audit log, ACLs, the secrets vault, and local folder watcher state (`watcher_config.json` and `watcher_manifest.json`). Before version 0.2.0 only some of it did. If you set `JR_DATA_DIR` on an older version, the first start copies the vault, its key, the ACL file, config snapshots and audit logs across from `./data` and leaves the originals in place. Indexes and caches are rebuilt. Startup warns about the old stores still sitting in `./data`, which can hold unredacted text, and names them. Delete them once the new directory works.
 
 Do not commit documents, data directories, `.env` files, credentials, or traces containing sensitive text.
 
@@ -126,6 +126,14 @@ Do not commit documents, data directories, `.env` files, credentials, or traces 
 | `AUTORAG_RATE_LIMIT_ENABLED` | `true`, or `false` in demo mode |
 | `AUTORAG_RATE_LIMIT_RPM` | `600` requests per minute |
 | `AUTORAG_RATE_LIMIT_BURST` | `80` |
+| `AUTORAG_WATCH_DIRS` | Unset; comma or pathsep-separated local directories to watch automatically |
+| `AUTORAG_WATCH_INTERVAL_SECONDS` | `5.0`; polling interval in seconds for watched folders |
+| `AUTORAG_WATCH_STABILITY_SECONDS` | `2.0`; unchanged wait window before ingesting a new or edited file |
+| `AUTORAG_WATCH_RECURSIVE` | `false`; watch subdirectories inside watched folders |
+| `AUTORAG_WATCH_MAX_FILE_BYTES` | `26214400` (25 MB); maximum file size ingested by the folder watcher |
+| `AUTORAG_WATCH_DELETE_MISSING` | `false`; remove indexed documents when their source file disappears from a healthy watched folder |
+| `AUTORAG_WATCH_ALLOWED_BASE_DIRS` | Unset; optional base directories that confine runtime-added watch folders |
+| `AUTORAG_MONITORING_MAX_SSE_CLIENTS` | `16`; maximum concurrent clients connected to `GET /monitoring/stream` |
 
 The API binds locally by default, limits request sizes and duration, and applies security headers. Local-only deployment policy rejects public cloud providers unless the selected profile permits them. PII redaction runs when the data policy requires it, which is the default.
 
@@ -157,6 +165,7 @@ Version 0.3.2 closes the four limits 0.3.1 left open as issues. An index rebuild
 | `GET /providers/local` | Discover Ollama and LM Studio |
 | `POST /documents/upload`, `POST /documents/text` | Import files or text |
 | `GET /documents`, `DELETE /documents/{id}` | List documents with their trust level, or delete one |
+| `GET /documents/{id}/span` | Read a character slice from a stored document for citation inspection |
 | `PUT /documents/{id}/trust` | Mark a document `verified` or `unverified` |
 | `POST /query`, `POST /query/stream` | Ask a question |
 | `POST /query/cancel` | Cancel a stream |
@@ -166,6 +175,10 @@ Version 0.3.2 closes the four limits 0.3.1 left open as issues. An index rebuild
 | `GET /evaluation/runs` | Evaluation history |
 | `DELETE /evaluation/runs/{run_id}` | Remove one evaluation run and its report. Admin scope |
 | `GET /query/traces` | Stored traces, redacted when the policy requires it. Logged as an export |
+| `GET /monitoring/health/detailed` | Component health across readiness, corpus health, retention, artifacts, and watched folders |
+| `GET /monitoring/stream` | Bounded SSE stream of live monitoring snapshots |
+| `GET /monitoring/watchers`, `POST /monitoring/watchers/scan` | Inspect watched folder status or trigger an immediate scan. Scan requires admin scope |
+| `POST /monitoring/watchers/dirs`, `DELETE /monitoring/watchers/dirs`, `PATCH /monitoring/watchers/config` | Add or remove watched folders and update persisted watcher settings at runtime. Admin scope |
 | `/rag/audit/*` | Hooks for security testing tools. On in development, off in production |
 
 ## Verify

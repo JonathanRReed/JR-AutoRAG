@@ -6,7 +6,8 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from starlette.concurrency import run_in_threadpool
 
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
@@ -22,10 +23,19 @@ from ..core.documents import (
     content_sha256,
 )
 from ..core.persistence import get_disk_query_cache
+from ..core.pii_detector import (
+    PIIMatch,
+    PIIType,
+    PIIValueMemory,
+    get_pii_detector,
+    pii_redaction_state,
+    redact_text,
+)
 from ..core.source_screening import effective_trust
 from ..schemas.documents import (
     DocumentOut,
     DocumentPreviewResponse,
+    DocumentSpanResponse,
     DocumentTrustOut,
     DocumentTrustUpdate,
     IngestResponse,
@@ -43,6 +53,52 @@ def _invalidate_query_caches_after_document_mutation() -> None:
     """Prevent stale query responses from exposing deleted document content."""
     get_cache_manager().queries.invalidate_all()
     get_disk_query_cache().clear()
+
+
+def _emit_document_change_event(action: str, detail: dict[str, Any] | None = None) -> None:
+    """Notify monitoring subscribers of document mutations if the event bus is present."""
+    try:
+        from ..core.monitoring_events import publish_monitoring_event
+
+        payload = {"action": action, **(detail or {})}
+        publish_monitoring_event("document_change", detail=payload)
+    except Exception:
+        pass
+
+
+def _redact_span_slice(
+    full_text: str,
+    seg_start: int,
+    seg_end: int,
+    full_matches: list[PIIMatch],
+    detector: Any,
+    memory: PIIValueMemory,
+) -> tuple[str, bool]:
+    """Redact a slice while preserving full-document PII detection across boundaries."""
+    segment = full_text[seg_start:seg_end]
+    if not segment:
+        return segment, False
+    local_matches: list[PIIMatch] = []
+    for match in full_matches:
+        if match.start < seg_end and match.end > seg_start:
+            local_start = max(0, match.start - seg_start)
+            local_end = min(seg_end - seg_start, match.end - seg_start)
+            if local_end > local_start:
+                local_matches.append(
+                    PIIMatch(
+                        pii_type=match.pii_type,
+                        text=segment[local_start:local_end],
+                        start=local_start,
+                        end=local_end,
+                        confidence=match.confidence,
+                    )
+                )
+    changed = False
+    if local_matches:
+        segment = detector.redact(segment, local_matches)
+        changed = True
+    segment, mem_changed = redact_text(segment, detector=detector, memory=memory)
+    return segment, changed or mem_changed
 
 
 def _create_acl_for_new_document(
@@ -80,6 +136,23 @@ def _forget_derived_at_once(container: ServiceContainer) -> None:
         logger.exception("Could not forget derived artifacts right after a delete")
 
 
+class _SingleFullTextDetector:
+    """Reuse one full-document PII detection pass when populating PIIValueMemory."""
+
+    def __init__(self, base: Any, cached_text: str, cached_result: Any) -> None:
+        self._base = base
+        self._cached_text = cached_text
+        self._cached_result = cached_result
+
+    def detect(self, text: str) -> Any:
+        if text == self._cached_text and self._cached_result is not None:
+            return self._cached_result
+        return self._base.detect(text)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
 def _rebuild_index_after_delete(container: ServiceContainer) -> None:
     """Forget what was built from documents, rebuild the index, then take the rebuilt copies.
 
@@ -87,14 +160,17 @@ def _rebuild_index_after_delete(container: ServiceContainer) -> None:
     tree or chunk record of the deleted text. The rebuild is attempted even
     if removing an old graph file failed.
     """
+    from ..core import ingest
+
     orchestrator = container.orchestrator
-    try:
-        orchestrator.forget_derived_artifacts()
-    finally:
-        # Read after the forget, whether or not it raised. A later delete moves it.
-        generation = orchestrator.derived_generation
-        container.retrieval_engine.build()
-        orchestrator.take_derived_artifacts_after_rebuild(generation)
+    with ingest._INDEX_LOCK:
+        try:
+            orchestrator.forget_derived_artifacts()
+        finally:
+            # Read after the forget, whether or not it raised. A later delete moves it.
+            generation = orchestrator.derived_generation
+            container.retrieval_engine.build()
+            orchestrator.take_derived_artifacts_after_rebuild(generation)
 
 
 def _clean_up_after_delete(
@@ -197,6 +273,8 @@ def list_documents(
     request: Request,
     container: ServiceContainer = Depends(get_container),
 ):
+    get_rev = getattr(container.document_store, "get_revision", None)
+    rev_before = get_rev() if callable(get_rev) else None
     docs = container.document_store.list()
     trust_records = getattr(container.document_store, "trust_records", None)
     trust = trust_records() if trust_records is not None else {}
@@ -215,10 +293,15 @@ def list_documents(
         doc for doc in docs if enforcer.check_access(doc.id, user_id, "read")[0]
     ]
     # A document deleted since `docs` was read has lost its ACL too, and a
-    # missing ACL reads as public under the default. Only return what is
-    # still stored.
-    still_stored = {doc.id for doc in container.document_store.list()}
-    return [_document_out(doc, trust.get(doc.id)) for doc in allowed_docs if doc.id in still_stored]
+    # missing ACL reads as public under the default. Only recheck existence
+    # when default_public is enabled and a store mutation happened mid-request.
+    if default_public and allowed_docs:
+        rev_after = get_rev() if callable(get_rev) else None
+        if rev_before is None or rev_after != rev_before:
+            allowed_docs = [
+                doc for doc in allowed_docs if container.document_store.get(doc.id) is not None
+            ]
+    return [_document_out(doc, trust.get(doc.id)) for doc in allowed_docs]
 
 
 @router.get("/{document_id}/preview", response_model=DocumentPreviewResponse)
@@ -248,6 +331,95 @@ def get_document_preview(
         warnings=list(payload.get("warnings", []) or []),
         blocks=list(payload.get("blocks", []) or []),
         pages=list(payload.get("pages", []) or []),
+    )
+
+
+@router.get("/{document_id}/span", response_model=DocumentSpanResponse)
+def get_document_span(
+    document_id: str,
+    request: Request,
+    start_char: int = Query(..., ge=0),
+    end_char: int = Query(..., ge=0),
+    context_chars: int = Query(default=400, ge=0, le=4000),
+    container: ServiceContainer = Depends(get_container),
+):
+    if end_char < start_char:
+        raise HTTPException(
+            status_code=422,
+            detail="end_char must be greater than or equal to start_char",
+        )
+    doc = container.document_store.get(document_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    _ensure_document_read_access(document_id, request)
+    # Deleted since it was read: its ACL went with it, so the check above
+    # may have passed on "no ACL".
+    rechecked = container.document_store.get(document_id)
+    if rechecked is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    doc = rechecked
+
+    full_text = doc.text or ""
+    total_length = len(full_text)
+    clamped_start = min(start_char, total_length)
+    clamped_end = min(end_char, total_length)
+    window_start = max(0, clamped_start - context_chars)
+    window_end = min(total_length, clamped_end + context_chars)
+
+    trust_getter = getattr(container.document_store, "get_trust", None)
+    trust_record = trust_getter(document_id) if callable(trust_getter) else None
+    trust_level = effective_trust(doc, trust_record)
+
+    orchestrator = getattr(container, "orchestrator", None)
+    if orchestrator is not None and hasattr(orchestrator, "pii_redaction_state"):
+        pii_active = bool(orchestrator.pii_redaction_state().active)
+    else:
+        cfg = container.config_store.read()
+        pii_active = bool(pii_redaction_state(bool(cfg.data_policy.pii_redaction_required)).active)
+
+    title = doc.title
+    pii_redacted = False
+    if pii_active:
+        detector = get_pii_detector()
+        full_detection = detector.detect(full_text) if full_text else None
+        full_matches = [
+            match
+            for match in (full_detection.matches if full_detection is not None else [])
+            if match.pii_type is not PIIType.UNKNOWN
+        ]
+        memory = PIIValueMemory(
+            detector=_SingleFullTextDetector(detector, full_text, full_detection)
+        )
+        memory.register(full_text, title)
+        title, title_changed = redact_text(title, detector=detector, memory=memory)
+        before, before_changed = _redact_span_slice(
+            full_text, window_start, clamped_start, full_matches, detector, memory
+        )
+        text, text_changed = _redact_span_slice(
+            full_text, clamped_start, clamped_end, full_matches, detector, memory
+        )
+        after, after_changed = _redact_span_slice(
+            full_text, clamped_end, window_end, full_matches, detector, memory
+        )
+        pii_redacted = title_changed or before_changed or text_changed or after_changed
+    else:
+        before = full_text[window_start:clamped_start]
+        text = full_text[clamped_start:clamped_end]
+        after = full_text[clamped_end:window_end]
+
+    return DocumentSpanResponse(
+        document_id=doc.id,
+        title=title,
+        start_char=clamped_start,
+        end_char=clamped_end,
+        window_start=window_start,
+        window_end=window_end,
+        before=before,
+        text=text,
+        after=after,
+        total_length=total_length,
+        trust_level=trust_level,
+        pii_redacted=pii_redacted,
     )
 
 
@@ -293,6 +465,7 @@ def set_document_trust(
         "to": new_level,
         "content_sha256": record.content_sha256,
     })
+    _emit_document_change_event("trust_change", {"document_id": document_id, "trust_level": new_level})
     return DocumentTrustOut(
         document_id=document_id,
         title=current.title,
@@ -334,6 +507,7 @@ def ingest_text(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     _record_ingest(request, result, existing, source="text")
+    _emit_document_change_event("ingest_text", {"document_id": result.document_id})
     return IngestResponse(document_id=result.document_id, title=result.title, chunk_count=result.chunk_count)
 
 
@@ -359,6 +533,7 @@ def delete_document(
 
     cleared = _remove_document(document_id, container)
     audit_trail.record(request, AuditAction.DELETE, {"document_id": document_id, "title": doc.title, **cleared})
+    _emit_document_change_event("delete", {"document_id": document_id})
 
 
 @router.delete("", status_code=204)
@@ -380,6 +555,7 @@ def delete_all_documents(
         remove_artifacts=[lambda: container.ingest.remove_document_artifacts()],
     )
     audit_trail.record(request, AuditAction.DELETE, {"all_documents": True, "count": count, **cleared})
+    _emit_document_change_event("delete_all", {"count": count})
 
 
 @router.post("/upload", response_model=IngestResponse)
@@ -401,14 +577,15 @@ async def ingest_file(
     filename = file.filename or "untitled"
     effective_title = title or filename
 
-    existing = container.document_store.get_by_title(effective_title)
+    existing = await run_in_threadpool(container.document_store.get_by_title, effective_title)
     if auth_enabled and "admin" not in scopes:
         if existing and not enforcer.check_access(existing.id, user_id, "write")[0]:
             raise HTTPException(status_code=403, detail="Insufficient permissions to update this document")
 
-    try:
-        content = await file.read()
-        result = container.ingest.ingest_file(
+    content = await file.read()
+
+    def _ingest_and_apply_acl():
+        ingest_result = container.ingest.ingest_file(
             title=effective_title,
             content=content,
             metadata={
@@ -420,8 +597,13 @@ async def ingest_file(
             langextract_profile_override=langextract_profile_override,
             langextract_prompt_override=langextract_prompt_override,
         )
-        _create_acl_for_new_document(result.document_id, request, container, existing)
+        _create_acl_for_new_document(ingest_result.document_id, request, container, existing)
+        return ingest_result
+
+    try:
+        result = await run_in_threadpool(_ingest_and_apply_acl)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    _record_ingest(request, result, existing, source="upload")
+    await run_in_threadpool(_record_ingest, request, result, existing, source="upload")
+    _emit_document_change_event("ingest_upload", {"document_id": result.document_id})
     return IngestResponse(document_id=result.document_id, title=result.title, chunk_count=result.chunk_count)

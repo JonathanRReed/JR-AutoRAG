@@ -87,4 +87,5 @@ else
 fi
 
 git diff --check
+git diff --cached --check
 echo "release_gate=pass"

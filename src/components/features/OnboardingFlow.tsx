@@ -5,7 +5,6 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
-import { Progress } from "@/components/ui/progress";
 import { Separator } from "@/components/ui/separator";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { OnboardingExampleQuery, OnboardingState } from "@/types";
@@ -15,6 +14,7 @@ type OnboardingFlowProps = {
   apiReady: boolean;
   docsReady: boolean;
   modelsReady: boolean;
+  readyPercent?: number;
   isSeedingDemo: boolean;
   activeMode: "guided" | "advanced";
   onModeChange: (mode: "guided" | "advanced") => void;
@@ -24,10 +24,10 @@ type OnboardingFlowProps = {
 };
 
 const steps = [
-  { id: "connect", title: "Connect", description: "API health and local services", icon: Network },
-  { id: "knowledge", title: "Knowledge", description: "Client documents", icon: Database },
-  { id: "ask", title: "First Answer", description: "Streaming answer with citations", icon: MessageSquare },
-  { id: "inspect", title: "Inspect", description: "Trace, sources, and quality", icon: FileSearch },
+  { id: "connect", title: "Connect API", description: "Verify local API health", icon: Network },
+  { id: "knowledge", title: "Add documents", description: "Upload files or paste text", icon: Database },
+  { id: "ask", title: "Ask a question", description: "Stream a cited answer", icon: MessageSquare },
+  { id: "inspect", title: "Check evidence", description: "Review sources and traces", icon: FileSearch },
 ];
 
 const fallbackQueries: OnboardingExampleQuery[] = [
@@ -53,7 +53,7 @@ const fallbackQueries: OnboardingExampleQuery[] = [
   },
 ];
 
-function readinessProgress(apiReady: boolean, docsReady: boolean, modelsReady: boolean) {
+function fallbackReadinessProgress(apiReady: boolean, docsReady: boolean, modelsReady: boolean) {
   const checks = [apiReady, docsReady, modelsReady];
   return Math.round((checks.filter(Boolean).length / checks.length) * 100);
 }
@@ -69,11 +69,11 @@ function ExampleQueryButton({
     <button
       type="button"
       onClick={() => onAskExample(query.query)}
-      className="group flex min-h-24 flex-col items-start justify-between gap-3 rounded-lg border border-border/60 bg-card p-4 text-left transition-colors hover:border-primary/40 hover:bg-muted/20"
+      className="group flex min-h-24 flex-col items-start justify-between gap-3 rounded-lg border border-border/70 bg-background/70 p-4 text-left transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] hover:border-primary/40 hover:bg-muted/40 active:scale-[0.98]"
     >
       <div className="flex w-full items-center justify-between gap-3">
-        <Badge variant="outline">{query.category}</Badge>
-        <ArrowRight data-icon="inline-end" className="opacity-0 transition-opacity group-hover:opacity-100" />
+        <Badge variant="outline" className="capitalize">{query.category}</Badge>
+        <ArrowRight className="h-3.5 w-3.5 text-muted-foreground opacity-60 transition-opacity group-hover:text-primary group-hover:opacity-100" aria-hidden="true" />
       </div>
       <span className="text-sm font-medium leading-relaxed text-foreground">{query.query}</span>
     </button>
@@ -85,6 +85,7 @@ export function OnboardingFlow({
   apiReady,
   docsReady,
   modelsReady,
+  readyPercent,
   isSeedingDemo,
   activeMode,
   onModeChange,
@@ -106,15 +107,17 @@ export function OnboardingFlow({
     sample_documents: [],
     example_queries: fallbackQueries,
   };
-  const progress = readinessProgress(apiReady, docsReady, modelsReady);
+  const progress = typeof readyPercent === "number" ? readyPercent : fallbackReadinessProgress(apiReady, docsReady, modelsReady);
   const demoSeeded = Boolean(onboardingState.demo_seeded || onboardingState.demo_document_count);
   const examples = onboardingState.example_queries.slice(0, 4);
 
   return (
-    <Card className="overflow-hidden">
+    <Card className="overflow-hidden border-border/70">
       <CardHeader>
-        <CardTitle>Install Onboarding</CardTitle>
-        <CardDescription className="col-start-1">Connect services, ingest client knowledge, then prove answer quality with evidence.</CardDescription>
+        <CardTitle className="font-editorial text-xl font-medium">Getting started</CardTitle>
+        <CardDescription className="col-start-1">
+          Connect your local API, load documents, and try a question with verifiable citations.
+        </CardDescription>
         <CardAction className="@max-sm/card-header:col-start-1 @max-sm/card-header:row-span-1 @max-sm/card-header:row-start-3 @max-sm/card-header:justify-self-start">
           <ToggleGroup aria-label="Onboarding mode">
             <ToggleGroupItem pressed={activeMode === "guided"} onClick={() => onModeChange("guided")}>
@@ -128,19 +131,43 @@ export function OnboardingFlow({
       </CardHeader>
       <CardContent className="flex flex-col gap-5">
         <div className="flex flex-col gap-4">
-          <div className="flex flex-col gap-4">
-            <Alert variant={onboardingState.demo_mode ? "info" : "default"}>
+          {onboardingState.demo_mode && (
+            <Alert variant="info">
               <ShieldCheck data-icon="inline-start" />
-              <AlertTitle>{onboardingState.demo_mode ? "Demo Walkthrough Mode" : "Client Install Mode"}</AlertTitle>
+              <AlertTitle>Demo walkthrough mode</AlertTitle>
               <AlertDescription>
-                {onboardingState.demo_mode
-                  ? "This run uses a temporary local directory for sales or evaluation walkthroughs."
-                  : "Persistent local storage is active. Client installs start with the customer's documents and finish with evidence receipts."}
+                This session writes to a temporary directory for walkthroughs. Switch to persistent storage for real client documents.
               </AlertDescription>
             </Alert>
+          )}
 
-            <div className="grid gap-3 md:grid-cols-4">
-              {steps.map((step) => {
+          {progress >= 100 ? (
+            <details className="rounded-lg border border-border/60 bg-muted/20 px-3.5 py-2.5">
+              <summary className="flex cursor-pointer items-center justify-between gap-2 text-xs font-medium text-foreground">
+                <span className="inline-flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-primary" aria-hidden="true" />
+                  All 4 setup steps complete
+                </span>
+                <span className="text-muted-foreground">Show steps</span>
+              </summary>
+              <div className="mt-3 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                {steps.map((step, index) => (
+                  <div key={step.id} className="rounded-lg border border-border/60 bg-card p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[11px] font-medium tabular-nums text-muted-foreground">
+                        0{index + 1}
+                      </span>
+                      <CheckCircle2 className="h-3.5 w-3.5 text-primary" aria-label="Completed" />
+                    </div>
+                    <div className="mt-2 text-sm font-medium text-foreground">{step.title}</div>
+                    <div className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{step.description}</div>
+                  </div>
+                ))}
+              </div>
+            </details>
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {steps.map((step, index) => {
                 const Icon = step.icon;
                 const complete =
                   (step.id === "connect" && apiReady) ||
@@ -148,46 +175,42 @@ export function OnboardingFlow({
                   (step.id === "ask" && docsReady) ||
                   (step.id === "inspect" && docsReady);
                 return (
-                  <div key={step.id} className="rounded-lg border border-border/60 bg-muted/10 p-3">
+                  <div key={step.id} className="rounded-lg border border-border/60 bg-muted/25 p-3.5">
                     <div className="flex items-center justify-between gap-2">
-                      <Icon className="text-muted-foreground" />
-                      {complete ? <CheckCircle2 className="text-primary" /> : <span className="size-2 rounded-full bg-muted-foreground/40" />}
+                      <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium tabular-nums text-muted-foreground">
+                        <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                        0{index + 1}
+                      </span>
+                      {complete ? (
+                        <CheckCircle2 className="h-4 w-4 text-primary" aria-label="Completed" />
+                      ) : (
+                        <span className="size-2 rounded-full bg-muted-foreground/40" aria-hidden="true" />
+                      )}
                     </div>
-                    <div className="mt-3 text-sm font-medium text-foreground">{step.title}</div>
-                    <div className="mt-1 text-xs leading-relaxed text-muted-foreground">{step.description}</div>
+                    <div className="mt-2.5 text-sm font-medium text-foreground">{step.title}</div>
+                    <div className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{step.description}</div>
                   </div>
                 );
               })}
             </div>
+          )}
 
-            <div className="flex flex-col gap-2">
-              <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
-                <span>Readiness</span>
-                <span>{progress}%</span>
-              </div>
-              <Progress value={progress} />
-            </div>
-          </div>
-
-          <details className="rounded-lg border border-border/60 bg-muted/10 p-3">
-            <summary className="cursor-pointer text-sm font-medium text-muted-foreground">Demo walkthrough options</summary>
+          <details className="rounded-lg border border-border/60 bg-muted/20 px-3.5 py-2.5">
+            <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+              Sample corpus for walkthroughs
+            </summary>
             <div className="mt-3 flex flex-col gap-3">
-              <div className="text-xs leading-relaxed text-muted-foreground">
-                Load sample documents only for sales or evaluator walkthroughs. Client installs should use the Documents tab.
-              </div>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                Load built-in sample documents when you want to test queries right away. For your own files, use the Documents tab.
+              </p>
               <Separator />
-              <div className="grid grid-cols-3 gap-2 text-xs">
-                <Badge variant={apiReady ? "default" : "muted"}>API</Badge>
-                <Badge variant={modelsReady ? "default" : "muted"}>Models</Badge>
-                <Badge variant={docsReady ? "default" : "muted"}>Corpus</Badge>
-              </div>
               <div className="flex flex-wrap gap-2">
                 <Button variant="outline" size="sm" onClick={onSeedDemo} disabled={!apiReady || isSeedingDemo}>
                   <Play data-icon="inline-start" />
-                  {isSeedingDemo ? "Loading Demo" : demoSeeded ? "Refresh Demo" : "Load Demo"}
+                  {isSeedingDemo ? "Loading sample docs" : demoSeeded ? "Refresh sample docs" : "Load sample docs"}
                 </Button>
                 <Button variant="ghost" size="sm" onClick={() => onOpenTab("documents")}>
-                  Documents
+                  Open Documents
                 </Button>
               </div>
             </div>
@@ -195,10 +218,13 @@ export function OnboardingFlow({
         </div>
 
         {activeMode === "guided" ? (
-          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-            {examples.map((query) => (
-              <ExampleQueryButton key={query.query} query={query} onAskExample={onAskExample} />
-            ))}
+          <div className="space-y-2.5">
+            <p className="text-xs font-medium text-muted-foreground">Quick-try prompts</p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              {examples.map((query) => (
+                <ExampleQueryButton key={query.query} query={query} onAskExample={onAskExample} />
+              ))}
+            </div>
           </div>
         ) : (
           <Empty className="min-h-[160px]">
@@ -206,14 +232,14 @@ export function OnboardingFlow({
               <EmptyMedia>
                 <FileSearch />
               </EmptyMedia>
-              <EmptyTitle>Advanced Path</EmptyTitle>
+              <EmptyTitle>Advanced setup</EmptyTitle>
               <EmptyDescription>
-                Configure providers, tune retrieval, run advisory experiments, and inspect parser previews before client handoff.
+                Configure model providers, tune retrieval parameters, and inspect extraction previews before sharing this workspace.
               </EmptyDescription>
             </EmptyHeader>
             <EmptyContent>
               <Button variant="outline" onClick={() => onOpenTab("config")}>Open Configuration</Button>
-              <Button variant="outline" onClick={() => onOpenTab("quality")}>Open Quality Cockpit</Button>
+              <Button variant="outline" onClick={() => onOpenTab("quality")}>Open Quality</Button>
             </EmptyContent>
           </Empty>
         )}

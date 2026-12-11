@@ -5,31 +5,40 @@ import {
   Activity,
   ArrowRight,
   BarChart3,
+  Check,
+  Command,
+  Copy,
   Database,
   FileCheck2,
   FileText,
+  FolderSync,
   Home,
   MessageSquare,
   Moon,
-  PackageCheck,
+  Plug,
+  Search,
   Settings,
   ShieldCheck,
   Sun,
   TerminalSquare,
+  Trash2,
   Trophy,
 } from "lucide-react";
 
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { useToast } from "@/components/ui/toast";
 import { LoadingSpinner } from "@/components/ui/loading";
 import { buildApiUrl, normalizeApiBaseUrl, resolveDefaultApiBaseUrl } from "@/lib/api-url";
 import { requestDocumentTrust, type TrustUpdateResult } from "@/lib/document-trust";
-import { TrustLabel } from "@/components/features/SourceScreening";
+import { useMonitoringStream } from "@/lib/use-monitoring-stream";
+import { TrustLabel } from "@/components/features/TrustLabel";
 
 const AdvancedRAGSettings = lazy(() => import("@/components/features/AdvancedRAGSettings").then(m => ({ default: m.AdvancedRAGSettings })));
 const ChatInterface = lazy(() => import("@/components/features/ChatInterface").then(m => ({ default: m.ChatInterface })));
+const CommandPalette = lazy(() => import("@/components/features/CommandPalette").then(m => ({ default: m.CommandPalette })));
+const DocumentReaderDrawer = lazy(() => import("@/components/features/DocumentReaderDrawer").then(m => ({ default: m.DocumentReaderDrawer })));
 const EnterpriseStatusPanel = lazy(() => import("@/components/features/EnterpriseStatusPanel").then(m => ({ default: m.EnterpriseStatusPanel })));
 const IngestPanel = lazy(() => import("@/components/features/IngestPanel").then(m => ({ default: m.IngestPanel })));
 const MetricsDashboard = lazy(() => import("@/components/features/MetricsDashboard").then(m => ({ default: m.MetricsDashboard })));
@@ -37,14 +46,17 @@ const OnboardingFlow = lazy(() => import("@/components/features/OnboardingFlow")
 const ProviderConfig = lazy(() => import("@/components/features/ProviderConfig").then(m => ({ default: m.ProviderConfig })));
 const ProviderCarousel = lazy(() => import("@/components/features/ProviderCarousel").then(m => ({ default: m.ProviderCarousel })));
 const QualityCockpit = lazy(() => import("@/components/features/QualityCockpit").then(m => ({ default: m.QualityCockpit })));
+const ShortcutsModal = lazy(() => import("@/components/features/ShortcutsModal").then(m => ({ default: m.ShortcutsModal })));
 const TraceLog = lazy(() => import("@/components/features/TraceLog").then(m => ({ default: m.TraceLog })));
 const PresetSelector = lazy(() => import("@/components/features/PresetSelector").then(m => ({ default: m.PresetSelector })));
+const WatchedFoldersCard = lazy(() => import("@/components/features/WatchedFoldersCard").then(m => ({ default: m.WatchedFoldersCard })));
 
 import "./index.css";
 import type {
   AppConfig,
   CacheStats,
   DocumentOut,
+  DocumentSpanResponse,
   IngestResponse,
   InstallReportResponse,
   LocalProviderInfo,
@@ -405,7 +417,21 @@ export function App() {
   const configWrites = useRef(0);
   // Only the latest posture read applies, from a refresh or after a save.
   const latestPostureRead = useRef(0);
-  const [question, setQuestion] = useState("");
+  const [question, setQuestion] = useState(() => {
+    if (typeof window === "undefined") return "";
+    return localStorage.getItem("jr-autorag-question-draft") ?? "";
+  });
+  const [lastQueryError, setLastQueryError] = useState<string | null>(null);
+  const [lastFailedQuestion, setLastFailedQuestion] = useState<string | null>(null);
+  const [showMobileConnection, setShowMobileConnection] = useState(false);
+  const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
+  const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
+  const [readerDocumentId, setReaderDocumentId] = useState<string | null>(null);
+  const [docSearchQuery, setDocSearchQuery] = useState("");
+  const [highlightedDocumentId, setHighlightedDocumentId] = useState<string | null>(null);
+  const [copiedDoctorCmd, setCopiedDoctorCmd] = useState(false);
+  const doctorCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const apiUrlInputRef = useRef<HTMLInputElement>(null);
   const [queryResult, setQueryResult] = useState<QueryResponse | null>(null);
   // The connection that produced queryResult. null when it is unknown (a restored session).
   const [queryResultScope, setQueryResultScope] = useState<ConnectionScope | null>(null);
@@ -431,7 +457,9 @@ export function App() {
   };
   const queryIdSeq = useRef(0);
   const activeQueryTransport = useRef<ActiveQueryTransport | null>(null);
-  const [selectedDocumentIds, setSelectedDocumentIds] = useState<string[]>([]);
+  const [selectedDocumentIds, setSelectedDocumentIds] = useState<string[]>(() => {
+    return readStoredJson<string[]>("jr-autorag-selected-docs", []);
+  });
   const [ingestTitle, setIngestTitle] = useState("Getting Started");
   const [ingestText, setIngestText] = useState("Paste onboarding doc content here...");
   const [isSavingConfig, setIsSavingConfig] = useState(false);
@@ -481,9 +509,11 @@ export function App() {
     }
     return "home";
   });
+  const [visitedTabs, setVisitedTabs] = useState<Set<TabId>>(() => new Set([activeTab]));
 
   useEffect(() => {
     localStorage.setItem("activeTab", activeTab);
+    setVisitedTabs(prev => (prev.has(activeTab) ? prev : new Set([...prev, activeTab])));
   }, [activeTab]);
   const [modelStatus, setModelStatus] = useState<ModelStatus>({
     embedding: "unknown",
@@ -522,9 +552,36 @@ export function App() {
     }
     return "balanced";
   });
-  const [queryMode, setQueryMode] = useState<QueryMode>("grounded");
+  const [queryMode, setQueryMode] = useState<QueryMode>(() => {
+    if (typeof window !== "undefined") {
+      const saved = localStorage.getItem("jr-autorag-query-mode");
+      if (saved === "grounded" || saved === "open_domain") {
+        return saved;
+      }
+    }
+    return "grounded";
+  });
 
-  // Toggle dark mode
+  // Persist user workbench state
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (question) {
+      localStorage.setItem("jr-autorag-question-draft", question);
+    } else {
+      localStorage.removeItem("jr-autorag-question-draft");
+    }
+  }, [question]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    localStorage.setItem("jr-autorag-selected-docs", JSON.stringify(selectedDocumentIds));
+  }, [selectedDocumentIds]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    localStorage.setItem("jr-autorag-query-mode", queryMode);
+  }, [queryMode]);
+
   useEffect(() => {
     localStorage.setItem("chatHistory", JSON.stringify(chatHistory));
   }, [chatHistory]);
@@ -568,17 +625,74 @@ export function App() {
     }
   }, [isDarkMode]);
 
-  const chatEndRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (activeTab === "query") {
-      chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
-  }, [chatHistory, queryResult?.answer, activeTab]);
+    const onGlobalSingleKeyShortcut = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (typeof document !== "undefined" && document.querySelector('[role="dialog"]')) {
+        return;
+      }
+      const isShiftCmdD = (event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "d";
+      const isPlainD = !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "d";
+      if (isShiftCmdD || isPlainD) {
+        event.preventDefault();
+        setIsDarkMode(prev => !prev);
+        return;
+      }
+      const isQuestionMark = event.key === "?" && !event.metaKey && !event.ctrlKey && !event.altKey;
+      if (isQuestionMark) {
+        event.preventDefault();
+        setIsShortcutsModalOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onGlobalSingleKeyShortcut);
+    return () => window.removeEventListener("keydown", onGlobalSingleKeyShortcut);
+  }, []);
+
+  const chatEndRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => () => {
+    if (doctorCopyTimerRef.current) clearTimeout(doctorCopyTimerRef.current);
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setIsCommandPaletteOpen(false);
+        setIsShortcutsModalOpen(false);
+        setReaderDocumentId(null);
+        setActiveTab("query");
+        requestAnimationFrame(() => {
+          composerRef.current?.focus();
+        });
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        setIsShortcutsModalOpen(false);
+        setIsCommandPaletteOpen(prev => !prev);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
 
   // Only for child components that issue their own requests (QualityCockpit).
   // App operations use scopedFetch/scopedFetchJson with a captured scope.
   const buildUrl = (path: string) => buildApiUrl(baseUrl, path);
   const fetchJson = scopedFetchJson;
+  const monitoringStream = useMonitoringStream(baseUrl, apiKey, isConnected);
+  const liveWatchers = monitoringStream.snapshot?.watchers ?? null;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -1114,6 +1228,7 @@ export function App() {
       setLocalProviders([]);
       setLocalSelections({});
       setSelectedDocumentIds([]);
+      setReaderDocumentId(null);
     }
     setBaseUrl(nextBaseUrl);
     setApiKey(nextApiKey);
@@ -1194,32 +1309,101 @@ export function App() {
   const persistConfig = (nextConfig: AppConfig, message?: string) =>
     persistConfigIn(currentScope(), nextConfig, message);
 
-  const handleSaveConfig = async () => {
+  const handleSaveConfig = async (): Promise<boolean> => {
     if (!config) {
-      return;
+      return false;
     }
-    await persistConfig(config);
+    try {
+      await persistConfig(config);
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   // Save Configuration in the provider settings: the one save that sends an
   // unsaved redaction change.
-  const handleSaveProviderConfig = async () => {
+  const handleSaveProviderConfig = async (): Promise<boolean> => {
     if (!config) {
-      return;
+      return false;
     }
     // Not while the server forces redaction on: the box is locked then, and
     // an edit made before that was known must not be saved from behind it.
     const draft = piiRedaction?.env_enabled ? null : piiRequiredDraft;
     const scope = currentScope();
-    await persistConfigIn(
-      scope,
-      draft !== null && config.data_policy
-        ? { ...config, data_policy: { ...config.data_policy, pii_redaction_required: draft } }
-        : config,
-    );
-    // Saved on this connection. Clear the edit that was sent, and keep a
-    // newer one, or one made on another connection since.
-    if (isCurrentScope(scope)) setPiiRequiredDraft(current => (current === draft ? null : current));
+    try {
+      await persistConfigIn(
+        scope,
+        draft !== null && config.data_policy
+          ? { ...config, data_policy: { ...config.data_policy, pii_redaction_required: draft } }
+          : config,
+      );
+      // Saved on this connection. Clear the edit that was sent, and keep a
+      // newer one, or one made on another connection since.
+      if (isCurrentScope(scope)) setPiiRequiredDraft(current => (current === draft ? null : current));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleFetchDocumentSpan = async (
+    documentId: string,
+    startChar: number,
+    endChar: number,
+    contextChars: number,
+  ): Promise<DocumentSpanResponse | null> => {
+    const scope = currentScope();
+    try {
+      const qs = new URLSearchParams({
+        start_char: String(startChar),
+        end_char: String(endChar),
+        context_chars: String(contextChars),
+      });
+      const res = await scopedFetch(scope, `/documents/${encodeURIComponent(documentId)}/span?${qs.toString()}`);
+      if (!res.ok || !isCurrentScope(scope)) return null;
+      return (await res.json()) as DocumentSpanResponse;
+    } catch {
+      return null;
+    }
+  };
+
+  const handleScanWatchers = async () => {
+    const scope = currentScope();
+    try {
+      const res = await scopedFetch(scope, "/monitoring/watchers/scan", { method: "POST" });
+      if (!isCurrentScope(scope)) return;
+      if (res.ok) {
+        const data = await res.json().catch(() => null) as { enabled?: boolean; message?: string } | null;
+        if (!isCurrentScope(scope)) return;
+        if (data && data.enabled === false) {
+          toast({
+            title: "Watcher not active",
+            description: data.message || "Add a watched folder before running a scan.",
+            variant: "info",
+          });
+          return;
+        }
+        toast({ title: "Watcher scan started", description: "Checking watched folders for changes.", variant: "success" });
+        void refreshAll(scope);
+      } else {
+        toast({ title: "Watcher scan unavailable", description: `Server returned HTTP ${res.status}.`, variant: "info" });
+      }
+    } catch (error) {
+      if (!isCurrentScope(scope)) return;
+      toast({ title: "Watcher scan failed", description: toMessage(error), variant: "error" });
+    }
+  };
+
+  const handleCopyDoctorCommand = async () => {
+    try {
+      await navigator.clipboard.writeText("bun run doctor");
+      setCopiedDoctorCmd(true);
+      if (doctorCopyTimerRef.current) clearTimeout(doctorCopyTimerRef.current);
+      doctorCopyTimerRef.current = setTimeout(() => setCopiedDoctorCmd(false), 1500);
+    } catch {
+      // Clipboard may be unavailable.
+    }
   };
 
   const handleDiscoverModels = async () => {
@@ -1334,8 +1518,27 @@ export function App() {
     setIsQuerying(true);
     setQueryResult(null);
     setQueryResultScope(null);
+    setLastQueryError(null);
+    setLastFailedQuestion(null);
     setActiveStage("planning");
     setProgress(null);
+
+    const STREAM_INACTIVITY_MS = 45_000;
+    let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+    let timedOut = false;
+    const clearInactivityTimer = () => {
+      if (inactivityTimer !== null) {
+        clearTimeout(inactivityTimer);
+        inactivityTimer = null;
+      }
+    };
+    const armInactivityTimer = () => {
+      clearInactivityTimer();
+      inactivityTimer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, STREAM_INACTIVITY_MS);
+    };
 
     try {
       // Use currentQuestion instead of state 'question'
@@ -1389,14 +1592,28 @@ export function App() {
 
       while (true) {
         if (controller.signal.aborted || !ownsQuery()) {
+          clearInactivityTimer();
           try {
             await reader.cancel();
           } catch {
             // Reader may already be closed by fetch abort.
           }
+          if (timedOut && ownsQuery()) {
+            throw new Error("Stream timed out after 45 seconds of inactivity.");
+          }
           break;
         }
-        const { value, done } = await reader.read();
+        armInactivityTimer();
+        let readResult: Awaited<ReturnType<typeof reader.read>>;
+        try {
+          readResult = await reader.read();
+        } finally {
+          clearInactivityTimer();
+        }
+        if (timedOut && ownsQuery()) {
+          throw new Error("Stream timed out after 45 seconds of inactivity.");
+        }
+        const { value, done } = readResult;
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         let boundary = buffer.indexOf("\n\n");
@@ -1515,7 +1732,7 @@ export function App() {
         }
       }
 
-      if (controller.signal.aborted || !ownsQuery()) {
+      if (!timedOut && (controller.signal.aborted || !ownsQuery())) {
         return;
       }
 
@@ -1523,11 +1740,17 @@ export function App() {
         throw new Error("Query ended before returning a result");
       }
     } catch (error) {
-      if (controller.signal.aborted || !ownsQuery()) {
+      if (!timedOut && (controller.signal.aborted || !ownsQuery())) {
         return;
       }
+      if (!ownsQuery() || !connectionStillCurrent()) {
+        return;
+      }
+      const errorMessage = timedOut ? "Stream timed out after 45 seconds of inactivity." : toMessage(error);
       console.error("Query execution error:", error);
-      setStatus(`Query failed: ${toMessage(error)}`);
+      setStatus(`Query failed: ${errorMessage}`);
+      setLastQueryError(errorMessage);
+      setLastFailedQuestion(currentQuestion);
 
       setQueryResult((currentPartial) => {
         if (mayApplyQueryUi() && currentPartial?.answer && localSessionId === currentSessionIdRef.current) {
@@ -1544,8 +1767,9 @@ export function App() {
         return currentPartial;
       });
 
-      toast({ title: "Query interrupted", description: toMessage(error), variant: "error" });
+      toast({ title: "Query interrupted", description: errorMessage, variant: "error" });
     } finally {
+      clearInactivityTimer();
       if (activeQueryTransport.current?.queryId === queryId) {
         activeQueryTransport.current = null;
         setIsQuerying(false);
@@ -1680,7 +1904,7 @@ export function App() {
         headers: JSON_HEADERS,
       });
       if (!isCurrentScope(scope)) return;
-      setStatus(`Demo corpus ready with ${result.document_count} document(s)`);
+      setStatus(`Demo corpus ready with ${result.document_count} ${result.document_count === 1 ? "document" : "documents"}`);
       toast({
         title: "Demo corpus ready",
         description: `${result.seeded.length} added, ${result.skipped.length} already present`,
@@ -1955,33 +2179,64 @@ export function App() {
       detail: securityPosture?.summary ?? "Load security posture",
     },
   ];
-  const readyPercent = Math.round((readyChecks.filter(check => check.ready).length / readyChecks.length) * 100);
+  const readyCount = readyChecks.filter(check => check.ready).length;
+  const readyPercent = Math.round((readyCount / readyChecks.length) * 100);
   const providerName = config?.provider?.name || "No provider selected";
   const retrievalMode = activePreset.replace("_", " ");
   const demoMode = onboarding?.demo_mode ?? false;
-  const demoSeeded = Boolean(onboarding?.demo_seeded || onboarding?.demo_document_count || docsReady);
+  const readerDocument = readerDocumentId ? documents.find(doc => doc.id === readerDocumentId) ?? null : null;
+
+  const handlePresetChange = async (newPreset: PresetLevel) => {
+    const scope = currentScope();
+    const previousPreset = activePreset;
+    setActivePreset(newPreset);
+    try {
+      const updated = await fetchJson<AppConfig>(scope, `/config/presets/${newPreset}`, { method: "POST" });
+      if (!isCurrentScope(scope)) return;
+      setConfig(updated);
+      toast({ title: "Preset applied", description: `Switched to ${newPreset.replace("_", " ")}`, variant: "success" });
+    } catch (e) {
+      if (!isCurrentScope(scope)) return;
+      setActivePreset(previousPreset);
+      toast({ title: "Preset change failed", description: toMessage(e), variant: "error" });
+    }
+  };
+
+  const filteredDocuments = docSearchQuery.trim()
+    ? documents.filter(doc =>
+      doc.title.toLowerCase().includes(docSearchQuery.trim().toLowerCase()) ||
+      (doc.metadata?.source ?? "").toLowerCase().includes(docSearchQuery.trim().toLowerCase())
+    )
+    : documents;
+  const showHeaderFreshnessPill = Boolean(
+    liveWatchers && (liveWatchers.enabled || liveWatchers.dead_letter_count > 0),
+  );
 
   return (
-    <div className="flex flex-col h-screen overflow-hidden bg-background transition-colors duration-300">
-      <header className="flex-none relative z-50 border-b border-border/60 bg-background/95">
-        <div className="mx-auto grid max-w-[1600px] grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-4 py-3 lg:grid-cols-[176px_minmax(0,1fr)_auto] lg:gap-3">
+    <div className="flex h-screen w-full max-w-full flex-col overflow-hidden bg-background transition-colors duration-200">
+      <div className="sr-only" role="status" aria-live="polite">
+        {status}
+      </div>
+
+      <header className="relative z-50 w-full max-w-full flex-none border-b border-border/70 bg-background/95">
+        <div className="mx-auto grid w-full min-w-0 max-w-[1600px] grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-3 py-2.5 sm:px-4 lg:grid-cols-[auto_minmax(0,1fr)_auto_auto] lg:gap-2 xl:gap-3">
           <div className="flex min-w-0 items-center gap-2">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <img
-                src="/HWC-Icon.png"
-                alt="JR AutoRAG"
-                className="size-9 shrink-0 rounded-lg object-cover shadow-sm"
-              />
-              <div className="min-w-0">
-                <h1 className="truncate text-lg font-bold leading-tight text-foreground sm:text-xl">JR AutoRAG</h1>
-                <p className="hidden truncate text-xs text-muted-foreground sm:block">Document workspace</p>
-              </div>
+            <img
+              src="/HWC-Icon.png"
+              alt="JR AutoRAG"
+              className="size-8 shrink-0 rounded-md border border-border/60 object-cover"
+            />
+            <div className="min-w-0">
+              <h1 className="truncate font-editorial text-lg font-medium leading-tight tracking-tight text-foreground sm:text-xl">
+                JR AutoRAG
+              </h1>
+              <p className="hidden truncate text-[11px] text-muted-foreground 2xl:block">Research workbench</p>
             </div>
           </div>
 
-          {/* Top Navigation — ARIA tablist with roving tabindex + arrow keys */}
+          {/* Top Navigation: ARIA tablist with roving tabindex + arrow keys */}
           <nav
-            className="col-span-2 row-start-2 flex min-w-0 items-center gap-1 overflow-x-auto lg:col-span-1 lg:col-start-2 lg:row-start-1"
+            className="no-scrollbar col-span-2 row-start-2 flex min-w-0 max-w-full items-center gap-0.5 overflow-x-auto lg:col-span-1 lg:col-start-2 lg:row-start-1 xl:gap-1"
             role="tablist"
             aria-label="Main navigation"
             onKeyDown={(e) => {
@@ -2016,630 +2271,845 @@ export function App() {
                   aria-label={tab.label}
                   title={tab.label}
                   tabIndex={isActive ? 0 : -1}
-                  className={`flex min-h-11 shrink-0 items-center gap-2 rounded-md px-3 py-2 text-sm font-medium transition-colors ${isActive
+                  className={`flex min-h-9 shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] font-medium transition-colors ${isActive
                     ? "bg-accent text-accent-foreground"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                    : "text-muted-foreground hover:bg-muted/70 hover:text-foreground"
                     }`}
                 >
-                  <Icon className="size-4 shrink-0" />
+                  <Icon className="size-3.5 shrink-0" aria-hidden="true" />
                   <span className="inline">{tab.label}</span>
                 </button>
               );
             })}
           </nav>
 
-          <div className="col-start-2 row-start-1 flex min-w-0 items-center justify-end gap-2 lg:col-start-3">
-            <form
-              className="hidden lg:flex items-center gap-2"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void handleTestConnection();
+          {/* Connection form: direct grid child so mobile expand spans full row cleanly while staying mounted in DOM */}
+          <form
+            className={`${showMobileConnection ? "col-span-2 row-start-3 flex min-w-0 flex-wrap border-t border-border/60 pt-2.5" : "hidden"} items-center gap-1.5 lg:col-span-1 lg:col-start-3 lg:row-start-1 lg:flex lg:flex-nowrap lg:border-t-0 lg:pt-0`}
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleTestConnection();
+            }}
+          >
+            <Input
+              ref={apiUrlInputRef}
+              className="w-36 font-mono text-xs xl:w-40 2xl:w-44"
+              type="url"
+              autoComplete="url"
+              required
+              value={draftBaseUrl}
+              onChange={e => handleDraftBaseUrlChange(e.target.value)}
+              placeholder="API URL"
+              aria-label="API base URL"
+            />
+            <Input
+              className={`${showMobileConnection ? "block w-40 max-w-full" : "hidden 2xl:block w-36"} font-mono text-xs`}
+              value={draftApiKey}
+              onChange={e => {
+                cancelPendingConnect();
+                setDraftApiKey(e.target.value);
               }}
+              type="password"
+              autoComplete="off"
+              placeholder="X-API-Key (session)"
+              aria-label="API key"
+            />
+            <Button size="sm" variant="outline" type="submit" disabled={isTestingConnection} className="shrink-0">
+              {isTestingConnection ? "Connecting" : apiReady ? "Connected" : "Connect"}
+            </Button>
+          </form>
+
+          <div className="col-start-2 row-start-1 flex min-w-0 shrink-0 items-center justify-end gap-1.5 lg:col-start-4 xl:gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="hidden h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground sm:inline-flex"
+              onClick={() => setIsCommandPaletteOpen(true)}
+              aria-label="Open command palette"
             >
-              <Input
-                className="w-40 2xl:w-48 text-xs"
-                type="url"
-                required
-                value={draftBaseUrl}
-                onChange={e => handleDraftBaseUrlChange(e.target.value)}
-                placeholder="API URL"
-                aria-label="API base URL"
-              />
-              <Input
-                className="hidden 2xl:block w-40 text-xs"
-                value={draftApiKey}
-                onChange={e => {
-                  cancelPendingConnect();
-                  setDraftApiKey(e.target.value);
-                }}
-                type="password"
-                autoComplete="off"
-                placeholder="X-API-Key (session)"
-                aria-label="API key"
-              />
-              <Button size="sm" variant="outline" type="submit" disabled={isTestingConnection}>
-                {isTestingConnection ? "Connecting" : apiReady ? "Connected" : "Connect"}
-              </Button>
-            </form>
+              <Command className="size-3.5" aria-hidden="true" />
+              <span>Jump</span>
+              <kbd className="rounded bg-muted px-1 py-0.5 font-mono text-[10px]">⌘J</kbd>
+            </Button>
+
+            {showHeaderFreshnessPill && liveWatchers && (
+              <button
+                type="button"
+                onClick={() => setActiveTab("documents")}
+                className={`hidden items-center gap-1.5 rounded-full border px-2 py-1 text-xs font-medium transition-colors 2xl:inline-flex ${
+                  liveWatchers.dead_letter_count > 0
+                    ? "border-warning/40 bg-warning/10 text-warning"
+                    : "border-border/70 bg-muted/40 text-muted-foreground hover:text-foreground"
+                }`}
+                title="Open watched folders in Documents"
+              >
+                <FolderSync className="size-3.5" aria-hidden="true" />
+                <span className="font-mono tabular-nums">
+                  {liveWatchers.dead_letter_count > 0
+                    ? `${liveWatchers.dead_letter_count} failed`
+                    : `Watching ${liveWatchers.watch_dirs.length}`}
+                </span>
+              </button>
+            )}
+
+            <Button
+              type="button"
+              variant={showMobileConnection ? "secondary" : "outline"}
+              size="sm"
+              className="h-8 gap-1.5 px-2 text-xs lg:hidden"
+              onClick={() => setShowMobileConnection(v => !v)}
+              aria-expanded={showMobileConnection}
+              aria-label="Toggle API connection settings"
+            >
+              <Plug className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{apiReady ? "Connected" : "API"}</span>
+            </Button>
 
             <div
-              className="hidden items-center gap-1.5 rounded-full bg-muted/30 px-2.5 py-1.5 text-xs text-muted-foreground/80 xl:flex"
+              className="hidden items-center gap-1.5 rounded-full border border-border/60 bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground xl:flex 2xl:gap-2 2xl:px-3"
               aria-label={`Readiness: API ${apiReady ? "ready" : "needs attention"}, models ${modelsReady ? "ready" : "needs attention"}, knowledge ${docsReady ? "ready" : "needs attention"}, security ${securityReady ? "ready" : "needs attention"}`}
             >
               {readyChecks.map(check => (
                 <div key={check.label} className="flex items-center gap-1.5">
-                  <div className={`h-2 w-2 rounded-full ${check.ready ? "bg-primary" : "bg-secondary"}`} />
-                  <span className="font-medium">{check.label === "Corpus" ? "Knowledge" : check.label}</span>
+                  <span className={`h-1.5 w-1.5 rounded-full ${check.ready ? "bg-primary" : "bg-muted-foreground/40"}`} aria-hidden="true" />
+                  <span className="hidden font-medium 2xl:inline">{check.label === "Corpus" ? "Knowledge" : check.label}</span>
                 </div>
               ))}
+              <span className="pl-0.5 font-mono text-[11px] font-medium tabular-nums text-foreground 2xl:hidden">
+                {readyCount}/{readyChecks.length}
+              </span>
             </div>
 
             <Button
+              type="button"
               variant="ghost"
               size="icon"
               onClick={() => setIsDarkMode(!isDarkMode)}
-              className="text-foreground"
+              className="h-8 w-8 shrink-0 text-foreground"
               aria-label={isDarkMode ? "Switch to light mode" : "Switch to dark mode"}
             >
-              {isDarkMode ? <Moon className="h-5 w-5" /> : <Sun className="h-5 w-5" />}
+              {isDarkMode ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
             </Button>
           </div>
         </div>
       </header>
 
-      <main className="flex-1 min-h-0 mx-auto w-full max-w-[1600px]">
-        <div className="flex h-full flex-col">
-          <div className={`flex-1 bg-background ${activeTab === "query" ? "overflow-hidden p-0" : "overflow-auto p-4 sm:p-6"}`}>
-            <div id="tabpanel-home" role="tabpanel" aria-labelledby="tab-home" tabIndex={0} className={`h-full ${activeTab !== "home" ? "hidden" : ""}`}>
-              <div className="mx-auto flex max-w-[1500px] flex-col gap-6">
-                <section className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
-                  <div className="rounded-xl bg-card p-6 sm:p-8">
-                    <div className="flex flex-col gap-6 lg:flex-row lg:items-start lg:justify-between">
-                      <div className="max-w-3xl">
-                        <div className="mb-3 flex items-center gap-2 text-sm font-medium text-primary">
-                          <ShieldCheck className="size-4" />
-                          Local-first workspace
+      <main className="mx-auto min-h-0 min-w-0 w-full max-w-[1600px] flex-1 overflow-x-hidden">
+        <div className="flex h-full min-w-0 max-w-full flex-col">
+          <div className={`min-w-0 max-w-full flex-1 bg-background ${activeTab === "query" ? "overflow-hidden p-0" : "overflow-y-auto overflow-x-hidden p-4 sm:p-6"}`}>
+            {/* HOME TAB */}
+            <div id="tabpanel-home" role="tabpanel" aria-labelledby="tab-home" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "home" ? "hidden" : ""}`}>
+              {visitedTabs.has("home") && (
+              <ErrorBoundary region="Home">
+                <div className="mx-auto flex min-w-0 max-w-[1440px] flex-col gap-6">
+                  {/* Zone 1: Editorial Hero + Unified Horizontal Readiness Bar */}
+                  <section className="min-w-0 max-w-full overflow-hidden rounded-xl border border-border/70 bg-card p-5 sm:p-8">
+                    <div className="flex min-w-0 flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
+                      <div className="min-w-0 max-w-2xl">
+                        <div className="mb-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-primary">
+                          <ShieldCheck className="size-4 shrink-0" aria-hidden="true" />
+                          <span>{demoMode ? "Walkthrough workspace" : "Local-first research desk"}</span>
                         </div>
-                        <h2 className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
-                          Your documents. Clearer answers.
+                        <h2 className="break-words font-editorial text-2xl font-medium tracking-tight text-foreground sm:text-4xl">
+                          Ask questions across your local documents.
                         </h2>
-                        <p className="mt-3 max-w-2xl text-sm leading-6 text-muted-foreground">
-                          Connect a model, add documents, and ask questions. Inspect the source passages behind each answer.
+                        <p className="mt-3 max-w-xl text-sm leading-relaxed text-muted-foreground">
+                          Index PDFs, notes, and handbooks on your own machine, stream grounded answers, and inspect every cited passage in place.
                         </p>
                       </div>
 
-                      <div className="grid min-w-[260px] gap-2 rounded-lg border border-border/60 bg-muted/10 p-4">
-                        <div className="flex items-center justify-between gap-3">
-                          <span className="text-sm font-medium text-muted-foreground">Workspace setup</span>
-                          <span className="tabular-nums text-2xl font-semibold text-foreground">{readyPercent}%</span>
-                        </div>
-                        <div className="h-2 overflow-hidden rounded-full bg-muted">
-                          <div className="h-full rounded-full bg-primary transition-all duration-300" style={{ width: `${readyPercent}%` }} />
-                        </div>
-                        <div className="text-xs leading-relaxed text-muted-foreground">
-                          {demoMode ? "Demo mode is active for this run. Use persistent mode for client installs." : "Persistent local mode is active for client installs."}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="rounded-xl bg-card p-5">
-                    <div className="mb-4 flex items-center justify-between gap-3">
-                      <div>
-                        <div className="text-sm font-semibold text-foreground">Get started</div>
-                        <div className="text-xs text-muted-foreground">Build a searchable document collection.</div>
-                      </div>
-                      <PackageCheck className="size-5 text-primary" />
-                    </div>
-                    <div className="grid gap-2">
-                      <Button onClick={() => setActiveTab("documents")}>
-                        <FileText className="size-4" data-icon="inline-start" />
-                        Add documents
-                      </Button>
-                      <div className="grid grid-cols-2 gap-2">
-                        <Button variant="outline" onClick={() => setActiveTab("config")}>
+                      <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                        <Button onClick={() => setActiveTab("query")}>
+                          <MessageSquare className="size-4" data-icon="inline-start" />
+                          Open Query
+                        </Button>
+                        <Button variant="outline" onClick={() => setActiveTab("documents")}>
+                          <FileText className="size-4" data-icon="inline-start" />
+                          Add documents
+                        </Button>
+                        <Button variant="ghost" onClick={() => setActiveTab("config")}>
                           <Settings className="size-4" data-icon="inline-start" />
                           Configure
                         </Button>
-                        <Button variant="outline" onClick={() => setActiveTab("query")}>
-                          <MessageSquare className="size-4" data-icon="inline-start" />
-                          Query
-                        </Button>
-                      </div>
-                      <Button variant="secondary" onClick={() => setActiveTab("quality")}>
-                        <FileCheck2 className="size-4" data-icon="inline-start" />
-                        Review quality
-                      </Button>
-                    </div>
-                  </div>
-                </section>
-
-                <section className="grid gap-4 lg:grid-cols-4">
-                  {readyChecks.map(check => (
-                    <div key={check.label} className="rounded-xl bg-card p-5">
-                      <div className="flex items-start justify-between gap-3">
-                        <div>
-                          <div className="text-sm font-medium text-muted-foreground">{check.label}</div>
-                          <div className="mt-2 text-lg font-semibold text-foreground">{check.ready ? "Ready" : "Needs attention"}</div>
-                          <div className="mt-1 text-sm leading-6 text-muted-foreground">{check.detail}</div>
-                        </div>
-                        <div className={`rounded-full border p-2 ${check.ready ? "border-primary/30 bg-primary/10 text-primary" : "border-border bg-muted/20 text-muted-foreground"}`}>
-                          {check.label === "API" ? <Activity className="size-4" /> : check.label === "Corpus" ? <FileText className="size-4" /> : <ShieldCheck className="size-4" />}
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </section>
-
-                <section className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_420px]">
-                  <Suspense fallback={<LoadingSpinner message="Loading onboarding..." />}>
-                    <OnboardingFlow
-                      onboarding={onboarding}
-                      apiReady={apiReady}
-                      docsReady={docsReady}
-                      modelsReady={modelsReady}
-                      isSeedingDemo={isSeedingDemo}
-                      activeMode={onboardingMode}
-                      onModeChange={setOnboardingMode}
-                      onSeedDemo={handleSeedDemo}
-                      onOpenTab={setActiveTab}
-                      onAskExample={handleAskExample}
-                    />
-                  </Suspense>
-
-                  <div className="grid content-start gap-4">
-                    <div className="rounded-xl bg-card p-5">
-                      <div className="mb-4 flex items-center justify-between gap-3">
-                        <div>
-                          <div className="text-sm font-semibold text-foreground">Validation reports</div>
-                          <div className="text-xs text-muted-foreground">Check the setup before sharing a workspace.</div>
-                        </div>
-                        <FileCheck2 className="size-5 text-primary" />
-                      </div>
-                      <div className="grid gap-3 text-sm">
-                        <div className="flex items-center justify-between gap-3 rounded-md border border-border/50 bg-muted/10 px-3 py-2">
-                          <span className="text-muted-foreground">Install doctor</span>
-                          <code className="rounded bg-muted px-2 py-1 text-xs text-foreground">bun run doctor</code>
-                        </div>
-                        <div className="flex items-center justify-between gap-3 rounded-md border border-border/50 bg-muted/10 px-3 py-2">
-                          <span className="text-muted-foreground">Client handoff</span>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => void downloadInstallReport()}
-                            disabled={!apiReady || isExportingInstallReport}
-                          >
-                            {isExportingInstallReport ? "Exporting" : "Export"}
-                            <ArrowRight className="size-4" data-icon="inline-end" />
-                          </Button>
-                        </div>
-                        <div className="flex items-center justify-between gap-3 rounded-md border border-border/50 bg-muted/10 px-3 py-2">
-                          <span className="text-muted-foreground">Quality checks</span>
-                          <Button variant="ghost" size="sm" onClick={() => setActiveTab("quality")}>
-                            Open
-                            <ArrowRight className="size-4" data-icon="inline-end" />
-                          </Button>
-                        </div>
-                        <div className="flex items-center justify-between gap-3 rounded-md border border-border/50 bg-muted/10 px-3 py-2">
-                          <span className="text-muted-foreground">Runtime traces</span>
-                          <Button variant="ghost" size="sm" onClick={() => setActiveTab("metrics")}>
-                            Inspect
-                            <ArrowRight className="size-4" data-icon="inline-end" />
-                          </Button>
-                        </div>
                       </div>
                     </div>
 
-                    <div className="rounded-xl bg-card p-5">
-                      <div className="mb-4 flex items-center justify-between gap-3">
-                        <div>
-                          <div className="text-sm font-semibold text-foreground">Security Posture</div>
-                          <div className="text-xs text-muted-foreground">Pre-exposure checks for client installs.</div>
-                        </div>
-                        <ShieldCheck className={`size-5 ${securityReady ? "text-primary" : "text-destructive"}`} />
+                    {/* Unified Horizontal Readiness Strip */}
+                    <div className="mt-6 border-t border-border/60 pt-5">
+                      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-muted-foreground">Workspace readiness</span>
+                        <span className="font-mono font-semibold tabular-nums text-foreground">{readyPercent}%</span>
                       </div>
-                      <div className="grid gap-3 text-sm">
-                        <div className="flex items-center justify-between gap-3 rounded-md border border-border/50 bg-muted/10 px-3 py-2">
-                          <span className="text-muted-foreground">Posture</span>
-                          <span className={`rounded-full px-2 py-1 text-xs font-semibold capitalize ${securityReady ? "bg-primary/10 text-primary" : "bg-destructive/10 text-destructive"}`}>
-                            {securityLabel}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-3 rounded-md border border-border/50 bg-muted/10 px-3 py-2">
-                          <span className="text-muted-foreground">Blocking checks</span>
-                          <span className="font-mono text-foreground">{securityBlockers}</span>
-                        </div>
-                        <Button variant="outline" size="sm" onClick={() => setActiveTab("config")}>
-                          Open Configuration
-                          <ArrowRight className="size-4" data-icon="inline-end" />
-                        </Button>
+                      <div className="mb-4 h-1.5 overflow-hidden rounded-full bg-muted">
+                        <div
+                          className="h-full rounded-full bg-primary transition-[width] duration-200 ease-[var(--ease-out)]"
+                          style={{ width: `${readyPercent}%` }}
+                        />
                       </div>
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                        {readyChecks.map(check => {
+                          const handleCheckClick = () => {
+                            if (check.label === "API") {
+                              setShowMobileConnection(true);
+                              requestAnimationFrame(() => apiUrlInputRef.current?.focus());
+                            } else if (check.label === "Corpus") {
+                              setActiveTab("documents");
+                            } else {
+                              setActiveTab("config");
+                            }
+                          };
+                          return (
+                            <button
+                              type="button"
+                              key={check.label}
+                              onClick={handleCheckClick}
+                              className="flex min-w-0 items-start justify-between gap-3 rounded-lg border border-border/60 bg-muted/20 px-3.5 py-2.5 text-left transition-colors hover:border-primary/40 hover:bg-muted/35"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <span className={`h-2 w-2 shrink-0 rounded-full ${check.ready ? "bg-primary" : "bg-muted-foreground/40"}`} aria-hidden="true" />
+                                  <span className="text-xs font-medium text-foreground">
+                                    {check.label === "Corpus" ? "Documents" : check.label}
+                                  </span>
+                                </div>
+                                <p className="mt-1 truncate text-xs text-muted-foreground">{check.detail}</p>
+                              </div>
+                              <span className={`shrink-0 text-[11px] font-medium ${check.ready ? "text-primary" : "text-muted-foreground"}`}>
+                                {check.ready ? "Ready" : "Pending"}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* Zone 2: Asymmetric 2-Column Workspace */}
+                  <section className="grid min-w-0 max-w-full grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1fr)_380px]">
+                    <div className="min-w-0 max-w-full">
+                      <Suspense fallback={<LoadingSpinner message="Loading onboarding..." />}>
+                        <OnboardingFlow
+                          onboarding={onboarding}
+                          apiReady={apiReady}
+                          docsReady={docsReady}
+                          modelsReady={modelsReady}
+                          readyPercent={readyPercent}
+                          isSeedingDemo={isSeedingDemo}
+                          activeMode={onboardingMode}
+                          onModeChange={setOnboardingMode}
+                          onSeedDemo={handleSeedDemo}
+                          onOpenTab={setActiveTab}
+                          onAskExample={handleAskExample}
+                        />
+                      </Suspense>
                     </div>
 
-                    <div className="rounded-xl bg-card p-5">
-                      <div className="mb-4 flex items-center gap-2">
-                        <TerminalSquare className="size-5 text-primary" />
-                        <div>
-                          <div className="text-sm font-semibold text-foreground">Current Runtime</div>
-                          <div className="text-xs text-muted-foreground">Local operator context.</div>
+                    <div className="flex min-w-0 max-w-full flex-col gap-5">
+                      {/* Unified Runtime, Security & Handoff Card */}
+                      <div className="min-w-0 rounded-xl border border-border/70 bg-card p-5">
+                        <div className="mb-4 flex items-center gap-2.5">
+                          <TerminalSquare className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                          <div className="min-w-0">
+                            <h3 className="font-editorial text-lg font-medium text-foreground">Runtime &amp; Handoff</h3>
+                            <p className="text-xs text-muted-foreground">Active local configuration and export checks.</p>
+                          </div>
+                        </div>
+
+                        <dl className="grid gap-2.5 text-sm">
+                          <div className="flex items-center justify-between gap-3">
+                            <dt className="text-muted-foreground">Provider</dt>
+                            <dd className="max-w-[210px] truncate font-medium text-foreground">{providerName}</dd>
+                          </div>
+                          <div className="flex items-center justify-between gap-3">
+                            <dt className="text-muted-foreground">Preset</dt>
+                            <dd className="font-medium capitalize text-foreground">{retrievalMode}</dd>
+                          </div>
+                          <div className="flex items-center justify-between gap-3">
+                            <dt className="text-muted-foreground">Documents</dt>
+                            <dd className="font-mono tabular-nums text-foreground">{documents.length}</dd>
+                          </div>
+                          <div className="flex items-center justify-between gap-3">
+                            <dt className="text-muted-foreground">Traces</dt>
+                            <dd className="font-mono tabular-nums text-foreground">{traces.length}</dd>
+                          </div>
+                        </dl>
+
+                        <div className="my-4 border-t border-border/60 pt-4">
+                          <div className="mb-2.5 flex items-center justify-between gap-2 text-xs">
+                            <span className="font-medium text-foreground">Security posture</span>
+                            <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium capitalize ${securityReady ? "bg-primary/10 text-primary" : "bg-destructive/10 text-destructive"}`}>
+                              {securityLabel}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between text-xs text-muted-foreground">
+                            <span>Blocking checks</span>
+                            <span className="font-mono tabular-nums text-foreground">{securityBlockers}</span>
+                          </div>
+                        </div>
+
+                        <div className="space-y-2 border-t border-border/60 pt-4 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/50 bg-muted/20 px-3 py-2">
+                            <span className="text-muted-foreground">Install doctor</span>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyDoctorCommand()}
+                              aria-label={copiedDoctorCmd ? "Copied bun run doctor" : "Copy bun run doctor command"}
+                              className="inline-flex items-center gap-1.5 rounded bg-muted px-2 py-0.5 font-mono text-foreground transition-colors hover:bg-muted/80"
+                            >
+                              <span>bun run doctor</span>
+                              {copiedDoctorCmd ? (
+                                <span className="inline-flex items-center gap-1 font-sans text-[11px] font-medium text-primary">
+                                  <Check className="size-3" aria-hidden="true" />
+                                  Copied
+                                </span>
+                              ) : (
+                                <Copy className="size-3 text-muted-foreground" aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2 pt-1">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => void downloadInstallReport()}
+                              disabled={!apiReady || isExportingInstallReport}
+                            >
+                              {isExportingInstallReport ? "Exporting..." : "Export Report"}
+                            </Button>
+                            <Button variant="ghost" size="sm" onClick={() => setActiveTab("quality")}>
+                              Quality
+                              <ArrowRight className="size-3.5" data-icon="inline-end" />
+                            </Button>
+                          </div>
                         </div>
                       </div>
-                      <dl className="grid gap-3 text-sm">
-                        <div className="flex items-center justify-between gap-3">
-                          <dt className="text-muted-foreground">Provider</dt>
-                          <dd className="max-w-[220px] truncate font-medium text-foreground">{providerName}</dd>
-                        </div>
-                        <div className="flex items-center justify-between gap-3">
-                          <dt className="text-muted-foreground">Preset</dt>
-                          <dd className="font-medium capitalize text-foreground">{retrievalMode}</dd>
-                        </div>
-                        <div className="flex items-center justify-between gap-3">
-                          <dt className="text-muted-foreground">Documents</dt>
-                          <dd className="font-mono text-foreground">{documents.length}</dd>
-                        </div>
-                        <div className="flex items-center justify-between gap-3">
-                          <dt className="text-muted-foreground">Traces</dt>
-                          <dd className="font-mono text-foreground">{traces.length}</dd>
-                        </div>
-                      </dl>
                     </div>
-                  </div>
-                </section>
-              </div>
+                  </section>
+                </div>
+              </ErrorBoundary>
+              )}
             </div>
 
-            <div id="tabpanel-config" role="tabpanel" aria-labelledby="tab-config" tabIndex={0} className={`h-full ${activeTab !== "config" ? "hidden" : ""}`}>
-              <div className="space-y-6 max-w-[1600px] mx-auto">
-                <div>
-                  <h2 className="text-lg font-semibold tracking-tight">System Configuration</h2>
-                  <p className="text-sm text-muted-foreground">Manage LLM providers and retrieval settings.</p>
-                </div>
+            {/* CONFIGURATION TAB */}
+            <div id="tabpanel-config" role="tabpanel" aria-labelledby="tab-config" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "config" ? "hidden" : ""}`}>
+              {visitedTabs.has("config") && (
+              <ErrorBoundary region="Configuration">
+                <div className="mx-auto min-w-0 max-w-[1440px] space-y-6">
+                  <div>
+                    <h2 className="font-editorial text-2xl font-medium tracking-tight text-foreground">System Configuration</h2>
+                    <p className="text-sm text-muted-foreground">Connect model providers, pick a retrieval preset, and manage data policy.</p>
+                  </div>
 
-                <div className="grid grid-cols-1 gap-6">
-                  <Suspense fallback={<LoadingSpinner message="Loading onboarding..." />}>
-                    <OnboardingFlow
-                      onboarding={onboarding}
-                      apiReady={apiReady}
-                      docsReady={docsReady}
-                      modelsReady={modelsReady}
-                      isSeedingDemo={isSeedingDemo}
-                      activeMode={onboardingMode}
-                      onModeChange={setOnboardingMode}
-                      onSeedDemo={handleSeedDemo}
-                      onOpenTab={setActiveTab}
-                      onAskExample={handleAskExample}
-                    />
-                  </Suspense>
-
-                  <Suspense fallback={<LoadingSpinner message="Loading providers..." />}>
-                    <ProviderCarousel
-                      key={currentScope().generation}
-                      config={config}
-                      setConfig={setConfig}
-                      isSavingConfig={isSavingConfig}
-                      handleSaveConfig={handleSaveConfig}
-                      persistConfig={persistConfig}
-                      localProviders={localProviders}
-                      localProvidersStatus={localProvidersStatus}
-                      refreshLocalProviders={() => void refreshLocalProviders(currentScope())}
-                      localSelections={localSelections}
-                      setLocalSelection={setLocalSelection}
-                      applyLocalProvider={applyLocalProvider}
-                      apiBaseUrl={baseUrl}
-                      apiKey={apiKey}
-                      isConnected={isConnected}
-                    />
-                  </Suspense>
-
-                  <Suspense fallback={<LoadingSpinner message="Loading configuration..." />}>
-                    <ProviderConfig
-                      config={config}
-                      setConfig={setConfig}
-                      updateDeploymentProfile={updateDeploymentProfile}
-                      piiRedaction={piiRedaction}
-                      piiRequiredDraft={piiRequiredDraft}
-                      updatePiiRedactionRequired={updatePiiRedactionRequired}
-                      updateBackend={updateBackend}
-                      handleSaveConfig={handleSaveProviderConfig}
-                      modelOptions={modelOptions}
-                      handleDiscoverModels={handleDiscoverModels}
-                      isSavingConfig={isSavingConfig}
-                      selectedProfile={selectedProfile}
-                      handleSelectProfile={handleSelectProfile}
-                      handleAddProfile={handleAddProfile}
-                      newProfileName={newProfileName}
-                      setNewProfileName={setNewProfileName}
-                      refreshAll={() => {
-                        setPiiRequiredDraft(null);
-                        void refreshAll(currentScope());
-                      }}
-                    />
-                  </Suspense>
-
-                  <div className="bg-card rounded-lg border border-border/60 p-6 shadow-sm">
-                    <div className="flex items-center gap-2 mb-2">
-                      <Settings className="h-5 w-5 text-primary" />
-                      <h3 className="font-semibold">Advanced Engineering Presets</h3>
-                    </div>
-                    <p className="text-sm text-muted-foreground mb-4">
-                      Apply tuned defaults for common workflows
-                    </p>
-                    <Suspense fallback={<LoadingSpinner message="Loading presets..." />}>
-                      <PresetSelector
-                        value={activePreset}
-                        onChange={async (newPreset: PresetLevel) => {
-                          const scope = currentScope();
-                          setActivePreset(newPreset);
-                          try {
-                            const updated = await fetchJson<AppConfig>(scope, `/config/presets/${newPreset}`, { method: "POST" });
-                            if (!isCurrentScope(scope)) return;
-                            setConfig(updated);
-                            toast({ title: `Applied ${newPreset} preset`, variant: "default" });
-                          } catch (e) {
-                            if (!isCurrentScope(scope)) return;
-                            toast({ title: toMessage(e), variant: "error" });
-                          }
-                        }}
-                        disabled={isSavingConfig}
+                  <div className="grid min-w-0 grid-cols-1 gap-6">
+                    <Suspense fallback={<LoadingSpinner message="Loading providers..." />}>
+                      <ProviderCarousel
+                        key={currentScope().generation}
+                        config={config}
+                        setConfig={setConfig}
+                        isSavingConfig={isSavingConfig}
+                        handleSaveConfig={handleSaveConfig}
+                        persistConfig={persistConfig}
+                        localProviders={localProviders}
+                        localProvidersStatus={localProvidersStatus}
+                        refreshLocalProviders={() => void refreshLocalProviders(currentScope())}
+                        localSelections={localSelections}
+                        setLocalSelection={setLocalSelection}
+                        applyLocalProvider={applyLocalProvider}
+                        apiBaseUrl={baseUrl}
+                        apiKey={apiKey}
+                        isConnected={isConnected}
                       />
                     </Suspense>
-                  </div>
 
-                  <Suspense fallback={<LoadingSpinner message="Loading RAG settings..." />}>
-                    <AdvancedRAGSettings
-                      retrieval={config?.retrieval}
-                      backends={config?.backends}
-                      fallbacks={config?.fallbacks}
-                      updateBackend={updateBackend}
-                      updateRetrieval={updateRetrieval}
-                      onSave={handleSaveConfig}
-                      isSaving={isSavingConfig}
-                      modelStatus={modelStatus}
-                      onRefreshModelStatus={() => refreshModelStatus(currentScope(), config?.retrieval?.embedding_model, config?.retrieval?.reranker_model)}
-                      onDownloadEmbedding={() => downloadModel("embedding")}
-                      onDownloadReranker={() => downloadModel("reranker")}
-                      onDeleteEmbedding={() => deleteModel("embedding")}
-                      onDeleteReranker={() => deleteModel("reranker")}
-                      isDownloadingEmbedding={isDownloadingEmbedding}
-                      isDownloadingReranker={isDownloadingReranker}
-                      isCheckingModels={isCheckingModels}
-                      modelActionMessage={modelActionMessage}
-                    />
-                  </Suspense>
+                    <Suspense fallback={<LoadingSpinner message="Loading configuration..." />}>
+                      <ProviderConfig
+                        key={currentScope().generation}
+                        config={config}
+                        setConfig={setConfig}
+                        updateDeploymentProfile={updateDeploymentProfile}
+                        piiRedaction={piiRedaction}
+                        piiRequiredDraft={piiRequiredDraft}
+                        updatePiiRedactionRequired={updatePiiRedactionRequired}
+                        updateBackend={updateBackend}
+                        handleSaveConfig={handleSaveProviderConfig}
+                        modelOptions={modelOptions}
+                        handleDiscoverModels={handleDiscoverModels}
+                        isSavingConfig={isSavingConfig}
+                        selectedProfile={selectedProfile}
+                        handleSelectProfile={handleSelectProfile}
+                        handleAddProfile={handleAddProfile}
+                        newProfileName={newProfileName}
+                        setNewProfileName={setNewProfileName}
+                        refreshAll={() => {
+                          setPiiRequiredDraft(null);
+                          void refreshAll(currentScope());
+                        }}
+                      />
+                    </Suspense>
 
-                  <div className="bg-card rounded-lg border border-border/60 p-6 shadow-sm">
-                    <div className="flex items-center justify-between mb-4">
-                      <div className="flex items-center gap-2">
-                        <BarChart3 className="h-5 w-5 text-primary" />
-                        <h3 className="font-semibold">System Cache</h3>
+                    <div className="rounded-lg border border-border/70 bg-card p-6">
+                      <div className="mb-1.5 flex items-center gap-2.5">
+                        <Settings className="h-4 w-4 text-primary" aria-hidden="true" />
+                        <h3 className="font-editorial text-lg font-medium text-foreground">Retrieval presets</h3>
                       </div>
-                      <Button
-                        variant="destructive"
-                        size="sm"
-                        onClick={handleClearCache}
-                        disabled={isClearingCache}
-                      >
-                        {isClearingCache ? "Clearing..." : "Clear All Caches"}
-                      </Button>
+                      <p className="mb-4 text-sm text-muted-foreground">
+                        Switch between fast local lookup and multi-stage verification.
+                      </p>
+                      <Suspense fallback={<LoadingSpinner message="Loading presets..." />}>
+                        <PresetSelector
+                          value={activePreset}
+                          onChange={handlePresetChange}
+                          disabled={isSavingConfig}
+                        />
+                      </Suspense>
                     </div>
-                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 text-sm">
-                      <div className="p-3 bg-muted/40 rounded-lg border border-border/40">
-                        <div className="text-muted-foreground mb-1">Embedding Cache</div>
-                        <div className="text-xl font-mono font-medium">{cacheStats?.embeddings?.size || 0}</div>
+
+                    <Suspense fallback={<LoadingSpinner message="Loading RAG settings..." />}>
+                      <AdvancedRAGSettings
+                        key={currentScope().generation}
+                        retrieval={config?.retrieval}
+                        backends={config?.backends}
+                        fallbacks={config?.fallbacks}
+                        updateBackend={updateBackend}
+                        updateRetrieval={updateRetrieval}
+                        onSave={handleSaveConfig}
+                        isSaving={isSavingConfig}
+                        modelStatus={modelStatus}
+                        onRefreshModelStatus={() => refreshModelStatus(currentScope(), config?.retrieval?.embedding_model, config?.retrieval?.reranker_model)}
+                        onDownloadEmbedding={() => downloadModel("embedding")}
+                        onDownloadReranker={() => downloadModel("reranker")}
+                        onDeleteEmbedding={() => deleteModel("embedding")}
+                        onDeleteReranker={() => deleteModel("reranker")}
+                        isDownloadingEmbedding={isDownloadingEmbedding}
+                        isDownloadingReranker={isDownloadingReranker}
+                        isCheckingModels={isCheckingModels}
+                        modelActionMessage={modelActionMessage}
+                      />
+                    </Suspense>
+
+                    <div className="rounded-lg border border-border/70 bg-card p-6">
+                      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <BarChart3 className="h-4 w-4 text-primary" aria-hidden="true" />
+                          <h3 className="font-editorial text-lg font-medium text-foreground">Local cache</h3>
+                        </div>
+                        <Button
+                          variant="destructive"
+                          size="sm"
+                          onClick={handleClearCache}
+                          disabled={isClearingCache}
+                        >
+                          {isClearingCache ? "Clearing..." : "Clear All Caches"}
+                        </Button>
                       </div>
-                      <div className="p-3 bg-muted/40 rounded-lg border border-border/40">
-                        <div className="text-muted-foreground mb-1">Query Cache</div>
-                        <div className="text-xl font-mono font-medium">{cacheStats?.queries?.size || 0}</div>
-                      </div>
-                      <div className="p-3 bg-muted/40 rounded-lg border border-border/40">
-                        <div className="text-muted-foreground mb-1">Cache Size</div>
-                        <div className="text-xl font-mono font-medium">{(cacheStats?.embeddings?.size || 0) + (cacheStats?.queries?.size || 0)} items</div>
+                      <div className="grid grid-cols-2 gap-4 text-sm lg:grid-cols-3">
+                        <div className="rounded-lg border border-border/60 bg-muted/25 p-3.5">
+                          <div className="mb-1 text-xs text-muted-foreground">Embedding cache</div>
+                          <div className="font-mono text-xl font-medium tabular-nums">{cacheStats?.embeddings?.size || 0}</div>
+                        </div>
+                        <div className="rounded-lg border border-border/60 bg-muted/25 p-3.5">
+                          <div className="mb-1 text-xs text-muted-foreground">Query cache</div>
+                          <div className="font-mono text-xl font-medium tabular-nums">{cacheStats?.queries?.size || 0}</div>
+                        </div>
+                        <div className="rounded-lg border border-border/60 bg-muted/25 p-3.5">
+                          <div className="mb-1 text-xs text-muted-foreground">Total entries</div>
+                          <div className="font-mono text-xl font-medium tabular-nums">{(cacheStats?.embeddings?.size || 0) + (cacheStats?.queries?.size || 0)}</div>
+                        </div>
                       </div>
                     </div>
                   </div>
                 </div>
-              </div>
+              </ErrorBoundary>
+              )}
             </div>
 
-            <div id="tabpanel-documents" role="tabpanel" aria-labelledby="tab-documents" tabIndex={0} className={`h-full ${activeTab !== "documents" ? "hidden" : ""}`}>
-              <div className="space-y-6 max-w-[1600px] mx-auto flex flex-col">
-                <div>
-                  <h2 className="text-lg font-semibold tracking-tight">Knowledge Base</h2>
-                  <p className="text-sm text-muted-foreground">Ingest and manage documents.</p>
-                </div>
+            {/* DOCUMENTS TAB */}
+            <div id="tabpanel-documents" role="tabpanel" aria-labelledby="tab-documents" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "documents" ? "hidden" : ""}`}>
+              {visitedTabs.has("documents") && (
+              <ErrorBoundary region="Documents">
+                <div className="mx-auto flex min-w-0 max-w-[1440px] flex-col space-y-6">
+                  <div className="flex flex-wrap items-end justify-between gap-3">
+                    <div className="min-w-0">
+                      <h2 className="font-editorial text-2xl font-medium tracking-tight text-foreground">Documents</h2>
+                      <p className="text-sm text-muted-foreground">Upload files, paste text, and manage trust levels for your local corpus.</p>
+                    </div>
+                    {liveWatchers && (
+                      <div className="inline-flex items-center gap-2 rounded-full border border-border/70 bg-card px-3 py-1 text-xs text-muted-foreground">
+                        <span
+                          className={`h-2 w-2 rounded-full ${
+                            liveWatchers.dead_letter_count > 0
+                              ? "bg-warning"
+                              : liveWatchers.running
+                                ? "bg-primary"
+                                : "bg-muted-foreground/40"
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <span className="font-mono tabular-nums">
+                          {liveWatchers.watch_dirs.length} watched · {liveWatchers.tracked_files} tracked
+                          {liveWatchers.dead_letter_count > 0 ? ` · ${liveWatchers.dead_letter_count} failed` : ""}
+                        </span>
+                      </div>
+                    )}
+                  </div>
 
-                <div className="grid lg:grid-cols-[350px,1fr] gap-6 min-h-0">
-                  <Suspense fallback={<LoadingSpinner message="Loading ingest panel..." />}>
-                    <IngestPanel
-                      ingestTitle={ingestTitle}
-                      setIngestTitle={setIngestTitle}
-                      ingestText={ingestText}
-                      setIngestText={setIngestText}
-                      handleIngest={handleIngest}
-                      isIngesting={isIngesting}
-                      ingestSync={ingestSync}
-                      setIngestSync={setIngestSync}
-                      startUploadBatch={startUploadBatch}
-                      isUploadingFile={isUploadingFile}
-                      fileInputRef={fileInputRef}
-                      documents={documents}
-                      handleDeleteDocument={handleDeleteDocument}
-                      handleDeleteAllDocuments={handleDeleteAllDocuments}
-                      formatDateTime={formatDateTime}
-                      langextractProfileOverride={langextractProfileOverride}
-                      setLangextractProfileOverride={setLangextractProfileOverride}
-                      langextractPromptOverride={langextractPromptOverride}
-                      setLangextractPromptOverride={setLangextractPromptOverride}
-                      langextractDefaultProfile={config?.retrieval?.langextract_profile_default}
-                      ocrPolicy={config?.ingest?.ocr?.policy ?? "auto"}
-                      setOcrPolicy={updateIngestOcrPolicy}
-                    />
-                  </Suspense>
+                  <div className="grid min-h-0 min-w-0 max-w-full grid-cols-1 gap-6 lg:grid-cols-[380px_minmax(0,1fr)]">
+                    <div className="flex min-w-0 flex-col gap-5">
+                      <Suspense fallback={<LoadingSpinner message="Loading ingest panel..." />}>
+                        <IngestPanel
+                          ingestTitle={ingestTitle}
+                          setIngestTitle={setIngestTitle}
+                          ingestText={ingestText}
+                          setIngestText={setIngestText}
+                          handleIngest={handleIngest}
+                          isIngesting={isIngesting}
+                          ingestSync={ingestSync}
+                          setIngestSync={setIngestSync}
+                          startUploadBatch={startUploadBatch}
+                          isUploadingFile={isUploadingFile}
+                          fileInputRef={fileInputRef}
+                          documents={documents}
+                          handleDeleteDocument={handleDeleteDocument}
+                          handleDeleteAllDocuments={handleDeleteAllDocuments}
+                          formatDateTime={formatDateTime}
+                          langextractProfileOverride={langextractProfileOverride}
+                          setLangextractProfileOverride={setLangextractProfileOverride}
+                          langextractPromptOverride={langextractPromptOverride}
+                          setLangextractPromptOverride={setLangextractPromptOverride}
+                          langextractDefaultProfile={config?.retrieval?.langextract_profile_default}
+                          ocrPolicy={config?.ingest?.ocr?.policy ?? "auto"}
+                          setOcrPolicy={updateIngestOcrPolicy}
+                        />
+                      </Suspense>
 
-                  <div className="bg-card rounded-lg border border-border/60 shadow-sm flex flex-col min-h-0">
-                    <div className="p-4 border-b border-border/40 flex items-center justify-between">
-                      <h3 className="font-semibold flex items-center gap-2">
-                        <FileText className="h-4 w-4 text-primary" />
-                        Documents ({documents.length})
-                      </h3>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="text-destructive hover:text-destructive hover:bg-destructive/10 h-8"
-                        onClick={handleDeleteAllDocuments}
-                        disabled={documents.length === 0}
-                      >
-                        Delete All
-                      </Button>
+                      <Suspense fallback={<LoadingSpinner message="Loading watched folders..." />}>
+                        <WatchedFoldersCard
+                          key={currentScope().generation}
+                          baseUrl={baseUrl}
+                          apiKey={apiKey}
+                          streamWatchers={liveWatchers}
+                          streamMode={monitoringStream.mode}
+                          onCorpusChanged={() => void refreshAll(currentScope())}
+                          compact
+                        />
+                      </Suspense>
                     </div>
 
-                    <div className="flex-1 overflow-auto p-2">
-                      {documents.length === 0 ? (
-                        <div className="h-full flex flex-col items-center justify-center text-muted-foreground p-8">
-                          <FileText className="h-12 w-12 mb-4 opacity-20" />
-                          <p>No documents found.</p>
-                          <p className="text-xs opacity-70">Add content using the ingest panel.</p>
-                        </div>
-                      ) : (
-                        <div className="space-y-2">
-                          {documents.map((doc) => (
-                            <div key={doc.id} className="group flex items-center justify-between p-3 rounded-lg border border-border/40 bg-background hover:border-primary/40 transition-all">
-                              <div>
-                                <div className="font-medium text-sm truncate flex-1 min-w-0">{doc.title}</div>
-                                <div className="flex items-center gap-2 text-xs text-muted-foreground mt-1">
-                                  <span className="bg-muted px-1.5 py-0.5 rounded text-[10px] uppercase">{doc.metadata?.source || "text"}</span>
-                                  <span>{formatDateTime(doc.created_at)}</span>
-                                  <span>- {doc.chunk_count} chunks</span>
-                                  {doc.trust_level && <TrustLabel level={doc.trust_level} />}
-                                </div>
-                              </div>
-                              <div className="flex items-center gap-2 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
-                                <div className={`text-[10px] font-mono px-2 py-0.5 rounded-full ${doc.metadata?.processing_status === 'ready' ? 'bg-primary/10 text-primary' :
-                                  doc.metadata?.processing_status === 'error' ? 'bg-destructive/10 text-destructive' :
-                                    'bg-muted text-muted-foreground'
-                                  }`}>
-                                  {doc.metadata?.processing_status || 'unknown'}
-                                </div>
-                                {doc.trust_level && (
-                                  <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
-                                    disabled={trustPendingId === doc.id}
-                                    aria-label={`${doc.trust_level === "verified" ? "Mark unverified" : "Mark verified"}: ${doc.title}`}
-                                    onClick={() => void handleToggleDocumentTrust(doc)}
-                                  >
-                                    {doc.trust_level === "verified" ? "Mark unverified" : "Mark verified"}
-                                  </Button>
-                                )}
-                                <Button
-                                  variant="ghost"
-                                  size="icon"
-                                  className="h-8 w-8 text-muted-foreground hover:text-destructive"
-                                  onClick={() => handleDeleteDocument(doc.id, doc.title)}
-                                >
-                                  <span className="sr-only">Delete</span>
-                                  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h18" /><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /></svg>
-                                </Button>
-                              </div>
-                            </div>
-                          ))}
+                    <div className="flex min-h-0 min-w-0 flex-col rounded-lg border border-border/70 bg-card">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-4 py-3.5">
+                        <h3 className="flex items-center gap-2 font-editorial text-lg font-medium text-foreground">
+                          <FileText className="h-4 w-4 text-primary" aria-hidden="true" />
+                          Documents ({documents.length})
+                        </h3>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-8 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                          onClick={handleDeleteAllDocuments}
+                          disabled={documents.length === 0}
+                        >
+                          Delete All
+                        </Button>
+                      </div>
+
+                      {documents.length > 5 && (
+                        <div className="border-b border-border/50 px-4 py-2.5">
+                          <div className="relative">
+                            <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
+                            <Input
+                              value={docSearchQuery}
+                              onChange={e => setDocSearchQuery(e.target.value)}
+                              placeholder="Filter documents by title or source..."
+                              aria-label="Filter documents"
+                              className="h-8 pl-8 text-xs"
+                            />
+                          </div>
                         </div>
                       )}
+
+                      <div className="flex-1 overflow-auto p-3">
+                        {documents.length === 0 ? (
+                          <div className="flex h-full min-h-[260px] flex-col items-center justify-center p-8 text-center text-muted-foreground">
+                            <FileText className="mb-3 h-10 w-10 opacity-30" aria-hidden="true" />
+                            <p className="font-medium text-foreground">No documents indexed yet</p>
+                            <p className="mt-1 text-xs">Drop files or paste text in the panel on the left to get started.</p>
+                          </div>
+                        ) : filteredDocuments.length === 0 ? (
+                          <div className="flex min-h-[200px] flex-col items-center justify-center p-8 text-center text-muted-foreground">
+                            <p className="text-sm font-medium text-foreground">
+                              No documents matched &ldquo;{docSearchQuery.trim()}&rdquo;.
+                            </p>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="mt-3"
+                              onClick={() => setDocSearchQuery("")}
+                            >
+                              Clear filter
+                            </Button>
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {filteredDocuments.map((doc) => {
+                              const isHighlighted = highlightedDocumentId === doc.id;
+                              const isTrustBusy = trustPendingId === doc.id;
+                              return (
+                                <div
+                                  key={doc.id}
+                                  id={`document-row-${doc.id}`}
+                                  className={`group flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-background px-3.5 py-3 transition-colors ${
+                                    isHighlighted
+                                      ? "border-primary ring-1 ring-primary/35"
+                                      : "border-border/60 hover:border-primary/40"
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => setReaderDocumentId(doc.id)}
+                                      className="block max-w-full truncate text-left text-sm font-medium text-foreground hover:text-primary hover:underline"
+                                    >
+                                      {doc.title}
+                                    </button>
+                                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{doc.metadata?.source || "text"}</span>
+                                      <span>{formatDateTime(doc.created_at)}</span>
+                                      <span className="font-mono tabular-nums">{doc.chunk_count ?? 0} chunks</span>
+                                      {doc.trust_level && <TrustLabel level={doc.trust_level} />}
+                                    </div>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2 opacity-80 transition-opacity hover:opacity-100 focus-within:opacity-100">
+                                    <span className={`rounded-full px-2 py-0.5 font-mono text-[11px] ${doc.metadata?.processing_status === "ready" ? "bg-primary/10 text-primary" :
+                                      doc.metadata?.processing_status === "error" ? "bg-destructive/10 text-destructive" :
+                                        "bg-muted text-muted-foreground"
+                                      }`}>
+                                      {doc.metadata?.processing_status || "unknown"}
+                                    </span>
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="sm"
+                                      className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
+                                      aria-label={`Preview ${doc.title}`}
+                                      onClick={() => setReaderDocumentId(doc.id)}
+                                    >
+                                      Preview
+                                    </Button>
+                                    {doc.trust_level && (
+                                      <Button
+                                        variant="ghost"
+                                        size="sm"
+                                        className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
+                                        disabled={isTrustBusy}
+                                        aria-busy={isTrustBusy}
+                                        aria-label={`${doc.trust_level === "verified" ? "Mark unverified" : "Mark verified"}: ${doc.title}`}
+                                        onClick={() => void handleToggleDocumentTrust(doc)}
+                                      >
+                                        {isTrustBusy
+                                          ? "Updating..."
+                                          : doc.trust_level === "verified"
+                                            ? "Mark unverified"
+                                            : "Mark verified"}
+                                      </Button>
+                                    )}
+                                    <Button
+                                      variant="ghost"
+                                      size="icon"
+                                      aria-label={`Delete ${doc.title}`}
+                                      className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                                      onClick={() => handleDeleteDocument(doc.id, doc.title)}
+                                    >
+                                      <span className="sr-only">Delete</span>
+                                      <Trash2 className="size-4" aria-hidden="true" />
+                                    </Button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
                 </div>
-              </div>
+              </ErrorBoundary>
+              )}
             </div>
 
-            <div id="tabpanel-query" role="tabpanel" aria-labelledby="tab-query" tabIndex={0} className={`h-full ${activeTab !== "query" ? "hidden" : ""}`}>
-              <Suspense fallback={<LoadingSpinner message="Loading chat interface..." />}>
-                <ChatInterface
-                  question={question}
-                  setQuestion={setQuestion}
-                  handleAsk={handleAsk}
-                  isQuerying={isQuerying}
-                  queryResult={queryResult}
-                  history={chatHistory}
-                  documents={documents}
-                  selectedDocumentIds={selectedDocumentIds}
-                  setSelectedDocumentIds={setSelectedDocumentIds}
-                  activeStage={activeStage}
-                  progress={progress ? { ...progress, progress: progress.progress || 0 } : undefined}
-                  providerConfig={config?.provider}
-                  baseUrl={baseUrl}
-                  apiKey={apiKey}
-                  onNewChat={handleNewChat}
-                  onCancel={handleCancelQuery}
-                  savedSessions={savedSessions}
-                  onLoadSession={handleLoadSession}
-                  onDeleteSession={handleDeleteSession}
-                  onClearHistory={handleClearHistory}
-                  scrollRef={chatEndRef}
-                  currentSessionId={currentSessionId}
-                  preset={activePreset}
-                  queryMode={queryMode}
-                  onQueryModeChange={setQueryMode}
-                  onSetDocumentTrust={answerTrustAllowed ? handleSetDocumentTrustFromAnswer : undefined}
-                  trustActionNote={answerTrustAllowed ? undefined : "This answer came from another connection or a saved session. Ask again to change its sources."}
-                  onPresetChange={async (preset) => {
-                    const scope = currentScope();
-                    setActivePreset(preset);
-                    try {
-                      const updated = await fetchJson<AppConfig>(scope, `/config/presets/${preset}`, { method: "POST" });
-                      if (!isCurrentScope(scope)) return;
-                      setConfig(updated);
-                      toast({ title: "Preset applied", description: `Switched to ${preset} mode`, variant: "success" });
-                    } catch (e) {
-                      console.error("Failed to apply preset:", e);
-                    }
-                  }}
-                />
-              </Suspense>
-            </div>
-
-            <div id="tabpanel-quality" role="tabpanel" aria-labelledby="tab-quality" tabIndex={0} className={`h-full ${activeTab !== "quality" ? "hidden" : ""}`}>
-              <div className="mx-auto max-w-[1400px]">
-                <Suspense fallback={<LoadingSpinner message="Loading quality cockpit..." />}>
-                  <QualityCockpit
-                    key={currentScope().generation}
+            {/* QUERY TAB */}
+            <div id="tabpanel-query" role="tabpanel" aria-labelledby="tab-query" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "query" ? "hidden" : ""}`}>
+              {visitedTabs.has("query") && (
+              <ErrorBoundary region="Query">
+                <Suspense fallback={<LoadingSpinner message="Loading chat interface..." />}>
+                  <ChatInterface
+                    question={question}
+                    setQuestion={setQuestion}
+                    handleAsk={handleAsk}
+                    isQuerying={isQuerying}
+                    queryResult={queryResult}
+                    history={chatHistory}
                     documents={documents}
-                    buildUrl={buildUrl}
-                    buildHeaders={buildHeaders}
-                    onPresetPromoted={() => void refreshAll(currentScope())}
+                    selectedDocumentIds={selectedDocumentIds}
+                    setSelectedDocumentIds={setSelectedDocumentIds}
+                    activeStage={activeStage}
+                    progress={progress ? { ...progress, progress: progress.progress || 0 } : undefined}
+                    providerConfig={config?.provider}
+                    baseUrl={baseUrl}
+                    apiKey={apiKey}
+                    onNewChat={handleNewChat}
+                    onCancel={handleCancelQuery}
+                    savedSessions={savedSessions}
+                    onLoadSession={handleLoadSession}
+                    onDeleteSession={handleDeleteSession}
+                    onClearHistory={handleClearHistory}
+                    scrollRef={chatEndRef}
+                    composerRef={composerRef}
+                    currentSessionId={currentSessionId}
+                    preset={activePreset}
+                    queryMode={queryMode}
+                    onQueryModeChange={setQueryMode}
+                    onSetDocumentTrust={answerTrustAllowed ? handleSetDocumentTrustFromAnswer : undefined}
+                    trustActionNote={answerTrustAllowed ? undefined : "This answer came from another connection or a saved session. Ask again to change its sources."}
+                    onPresetChange={handlePresetChange}
+                    lastQueryError={lastQueryError}
+                    lastFailedQuestion={lastFailedQuestion}
+                    onFetchDocumentSpan={handleFetchDocumentSpan}
+                    onOpenTab={tab => setActiveTab(tab)}
                   />
                 </Suspense>
-              </div>
+              </ErrorBoundary>
+              )}
             </div>
 
-            <div id="tabpanel-metrics" role="tabpanel" aria-labelledby="tab-metrics" tabIndex={0} className={`h-full ${activeTab !== "metrics" ? "hidden" : ""}`}>
-              <div className="space-y-6 max-w-5xl mx-auto">
-                <Suspense fallback={<LoadingSpinner message="Loading status panel..." />}>
-                  <EnterpriseStatusPanel key={currentScope().generation} baseUrl={baseUrl} apiKey={apiKey} />
-                </Suspense>
+            {/* QUALITY TAB */}
+            <div id="tabpanel-quality" role="tabpanel" aria-labelledby="tab-quality" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "quality" ? "hidden" : ""}`}>
+              {visitedTabs.has("quality") && (
+              <ErrorBoundary region="Quality">
+                <div className="mx-auto min-w-0 max-w-[1400px]">
+                  <Suspense fallback={<LoadingSpinner message="Loading quality cockpit..." />}>
+                    <QualityCockpit
+                      key={currentScope().generation}
+                      documents={documents}
+                      buildUrl={buildUrl}
+                      buildHeaders={buildHeaders}
+                      onPresetPromoted={() => void refreshAll(currentScope())}
+                    />
+                  </Suspense>
+                </div>
+              </ErrorBoundary>
+              )}
+            </div>
 
-                <Suspense fallback={<LoadingSpinner message="Loading metrics..." />}>
-                  <MetricsDashboard
-                    traces={traces}
-                    cacheStats={cacheStats ?? undefined}
-                    onClearCache={handleClearCache}
-                    isClearingCache={isClearingCache}
-                  />
-                </Suspense>
-                <Suspense fallback={<LoadingSpinner message="Loading traces..." />}>
-                  <TraceLog
-                    isEvaluating={isEvaluating}
-                    handleEvaluation={handleEvaluation}
-                    evaluationSummary={evaluationSummary}
-                    traces={traces}
-                    formatNumber={formatNumber}
-                  />
-                </Suspense>
-              </div>
+            {/* METRICS TAB */}
+            <div id="tabpanel-metrics" role="tabpanel" aria-labelledby="tab-metrics" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "metrics" ? "hidden" : ""}`}>
+              {visitedTabs.has("metrics") && (
+              <ErrorBoundary region="Metrics">
+                <div className="mx-auto min-w-0 max-w-5xl space-y-6">
+                  <Suspense fallback={<LoadingSpinner message="Loading status panel..." />}>
+                    <EnterpriseStatusPanel
+                      key={currentScope().generation}
+                      baseUrl={baseUrl}
+                      apiKey={apiKey}
+                      monitoringSnapshot={monitoringStream.snapshot}
+                      streamMode={monitoringStream.mode}
+                    />
+                  </Suspense>
+
+                  <Suspense fallback={<LoadingSpinner message="Loading metrics..." />}>
+                    <MetricsDashboard
+                      traces={traces}
+                      cacheStats={cacheStats ?? undefined}
+                      onClearCache={handleClearCache}
+                      isClearingCache={isClearingCache}
+                      streamMode={monitoringStream.mode}
+                    />
+                  </Suspense>
+
+                  <Suspense fallback={<LoadingSpinner message="Loading traces..." />}>
+                    <TraceLog
+                      isEvaluating={isEvaluating}
+                      handleEvaluation={handleEvaluation}
+                      evaluationSummary={evaluationSummary}
+                      traces={traces}
+                      formatNumber={formatNumber}
+                    />
+                  </Suspense>
+                </div>
+              </ErrorBoundary>
+              )}
             </div>
           </div>
         </div>
       </main>
+
+      {isCommandPaletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={isCommandPaletteOpen}
+            onClose={() => setIsCommandPaletteOpen(false)}
+            activeTab={activeTab}
+            onSelectTab={setActiveTab}
+            onNewChat={() => {
+              setActiveTab("query");
+              handleNewChat();
+            }}
+            onFocusComposer={() => {
+              setActiveTab("query");
+              requestAnimationFrame(() => composerRef.current?.focus());
+            }}
+            isDarkMode={isDarkMode}
+            onToggleTheme={() => setIsDarkMode(prev => !prev)}
+            onScanWatchers={() => void handleScanWatchers()}
+            onExportInstallReport={() => void downloadInstallReport()}
+            onOpenShortcuts={() => setIsShortcutsModalOpen(true)}
+            activePreset={activePreset}
+            onSelectPreset={preset => void handlePresetChange(preset)}
+            documents={documents}
+            onOpenDocument={doc => {
+              setActiveTab("documents");
+              setDocSearchQuery("");
+              setHighlightedDocumentId(doc.id);
+              setReaderDocumentId(doc.id);
+              requestAnimationFrame(() => {
+                const row = document.getElementById(`document-row-${doc.id}`);
+                if (row && typeof row.scrollIntoView === "function") {
+                  row.scrollIntoView({ behavior: "smooth", block: "center" });
+                }
+              });
+            }}
+          />
+        </Suspense>
+      )}
+
+      {readerDocument && (
+        <Suspense fallback={null}>
+          <DocumentReaderDrawer
+            document={readerDocument}
+            baseUrl={baseUrl}
+            apiKey={apiKey}
+            onClose={() => setReaderDocumentId(null)}
+            onToggleTrust={doc => void handleToggleDocumentTrust(doc)}
+            isTrustPending={trustPendingId === readerDocument.id}
+            onAskAboutDocument={doc => {
+              setSelectedDocumentIds([doc.id]);
+              setReaderDocumentId(null);
+              setActiveTab("query");
+              requestAnimationFrame(() => composerRef.current?.focus());
+            }}
+          />
+        </Suspense>
+      )}
+
+      {isShortcutsModalOpen && (
+        <Suspense fallback={null}>
+          <ShortcutsModal
+            open={isShortcutsModalOpen}
+            onClose={() => setIsShortcutsModalOpen(false)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import plugin from "bun-plugin-tailwind";
 import { existsSync } from "fs";
-import { rm } from "fs/promises";
+import { copyFile, rm } from "fs/promises";
 import path from "path";
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
@@ -131,13 +131,31 @@ const result = await Bun.build({
   outdir,
   plugins: [plugin],
   minify: true,
+  splitting: true,
   target: "browser",
-  sourcemap: "linked",
+  sourcemap: "external",
+  env: "BUN_PUBLIC_*",
   define: {
     "process.env.NODE_ENV": JSON.stringify("production"),
   },
   ...(cliConfig as Partial<Bun.BuildConfig>),
 });
+
+if (!result.success) {
+  console.error("Build failed:");
+  for (const log of result.logs) {
+    console.error(log);
+  }
+  process.exit(1);
+}
+
+const staticAssets = ["HWC-Icon.png"];
+for (const asset of staticAssets) {
+  const sourcePath = path.resolve("src", asset);
+  if (existsSync(sourcePath)) {
+    await copyFile(sourcePath, path.join(outdir, asset));
+  }
+}
 
 const end = performance.now();
 

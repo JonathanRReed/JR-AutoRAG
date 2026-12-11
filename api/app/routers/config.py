@@ -361,9 +361,20 @@ def apply_preset(
 
     before = container.config_store.read()
     cfg = before.model_copy(deep=True)
-    cfg.retrieval = RETRIEVAL_PRESETS[preset_name_lower].model_copy()
-    stored = container.config_store.write(cfg)
-    container.apply_config(stored)
+    cfg.retrieval = RETRIEVAL_PRESETS[preset_name_lower].model_copy(
+        update={"preset_id": preset_name_lower}
+    )
+    try:
+        sanitized = container.prepare_config_for_storage(cfg)
+        # Apply runtime policy/config before writing config.json (mirroring PUT /config)
+        # so a rejected config never diverges disk from runtime.
+        stored = container.apply_config(
+            sanitized,
+            persist=lambda: container.config_store.write(sanitized),
+        )
+    except Exception as e:
+        audit_trail.record_config_failure(request, f"preset:{preset_name_lower}", e)
+        raise HTTPException(status_code=400, detail=str(e)) from e
     audit_trail.record(
         request,
         AuditAction.CONFIG_CHANGE,

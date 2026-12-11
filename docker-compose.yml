@@ -1,4 +1,3 @@
-version: '3.9'
 services:
   api:
     build: ./api
@@ -14,6 +13,12 @@ services:
       AUTORAG_API_KEYS: ${AUTORAG_API_KEYS:?Set AUTORAG_API_KEYS before starting the exposed API}
     volumes:
       - api-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
   web:
     build:
       context: .
@@ -21,10 +26,18 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     environment:
+      AUTORAG_AUTH_ENABLED: "true"
       BUN_PUBLIC_API_BASE_URL: http://api:8000
       BUN_PUBLIC_BROWSER_API_BASE_URL: http://127.0.0.1:8000
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const res = await fetch('http://127.0.0.1:3000/'); if (!res.ok) process.exit(1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
 volumes:
   api-data:

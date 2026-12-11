@@ -11,7 +11,11 @@ Designed for internal company hosting with file-based persistence.
 
 from __future__ import annotations
 
+import csv
+import io
 import json
+import threading
+from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -19,6 +23,16 @@ from pathlib import Path
 from typing import Any
 
 from .paths import bind_to_data_dir, data_path, is_stale
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _escape_csv_cell(value: Any) -> str:
+    """Neutralize spreadsheet formula injection in CSV export cells."""
+    text = "" if value is None else str(value)
+    if text and text[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + text
+    return text
 
 
 class AuditAction(str, Enum):
@@ -101,7 +115,8 @@ class AuditLog:
         self._log_dir = Path(log_dir) if log_dir else data_path(self.DEFAULT_LOG_SUBDIR)
         self._log_dir.mkdir(parents=True, exist_ok=True)
 
-        self._buffer: list[AuditEntry] = []
+        self._lock = threading.RLock()
+        self._buffer: deque[AuditEntry] = deque(maxlen=self.MAX_ENTRIES_IN_MEMORY)
         self._current_date: str | None = None
         self._current_file: Path | None = None
 
@@ -113,7 +128,7 @@ class AuditLog:
         return self._log_dir / f"audit_{date_str}.jsonl"
 
     def _ensure_file_for_today(self) -> None:
-        """Ensure we have the correct file handle for today."""
+        """Ensure we have the correct file handle for today (caller holds self._lock)."""
         today = datetime.now(UTC).strftime("%Y-%m-%d")
         if self._current_date != today:
             self._current_date = today
@@ -124,15 +139,14 @@ class AuditLog:
 
         Writes to disk immediately for durability.
         """
-        self._ensure_file_for_today()
+        with self._lock:
+            self._ensure_file_for_today()
+            assert self._current_file is not None
 
-        with open(self._current_file, "a") as f:
-            f.write(json.dumps(entry.to_dict()) + "\n")
+            with open(self._current_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry.to_dict()) + "\n")
 
-        self._buffer.append(entry)
-
-        if len(self._buffer) > self.MAX_ENTRIES_IN_MEMORY:
-            self._buffer = self._buffer[-self.MAX_ENTRIES_IN_MEMORY:]
+            self._buffer.append(entry)
 
     def log_query(
         self,
@@ -235,35 +249,37 @@ class AuditLog:
         Returns:
             List of matching entries (newest first)
         """
-        entries = []
-        for entry in reversed(self._buffer):
-            if self._matches_filter(entry, since, until, action, user_id):
-                entries.append(entry)
-                if len(entries) >= limit:
-                    return entries
+        with self._lock:
+            buffer_snapshot = list(self._buffer)
+            entries: list[AuditEntry] = []
+            for entry in reversed(buffer_snapshot):
+                if self._matches_filter(entry, since, until, action, user_id):
+                    entries.append(entry)
+                    if len(entries) >= limit:
+                        return entries
 
-        if len(entries) < limit:
-            log_files = sorted(self._log_dir.glob("audit_*.jsonl"), reverse=True)
+            if len(entries) < limit:
+                log_files = sorted(self._log_dir.glob("audit_*.jsonl"), reverse=True)
 
-            for log_file in log_files:
-                file_date_str = log_file.stem.replace("audit_", "")
-                try:
-                    file_date = datetime.strptime(file_date_str, "%Y-%m-%d")
-                    if since and file_date.date() < since.date():
+                for log_file in log_files:
+                    file_date_str = log_file.stem.replace("audit_", "")
+                    try:
+                        file_date = datetime.strptime(file_date_str, "%Y-%m-%d")
+                        if since and file_date.date() < since.date():
+                            continue
+                        if until and file_date.date() > until.date():
+                            continue
+                    except ValueError:
                         continue
-                    if until and file_date.date() > until.date():
-                        continue
-                except ValueError:
-                    continue
 
-                file_entries = self._read_log_file(log_file)
-                for entry in reversed(file_entries):
-                    if entry not in self._buffer and self._matches_filter(entry, since, until, action, user_id):  # Avoid duplicates
-                        entries.append(entry)
-                        if len(entries) >= limit:
-                            return entries
+                    file_entries = self._read_log_file(log_file)
+                    for entry in reversed(file_entries):
+                        if entry not in buffer_snapshot and self._matches_filter(entry, since, until, action, user_id):  # Avoid duplicates
+                            entries.append(entry)
+                            if len(entries) >= limit:
+                                return entries
 
-        return entries
+            return entries
 
     def _matches_filter(
         self,
@@ -286,7 +302,7 @@ class AuditLog:
         """Read entries from a log file."""
         entries = []
         try:
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
                     if line:
@@ -320,15 +336,19 @@ class AuditLog:
         if format == "json":
             return json.dumps([e.to_dict() for e in entries], indent=2)
         elif format == "csv":
-            lines = ["timestamp,action,user_id,ip_address,success,details"]
+            output = io.StringIO()
+            writer = csv.writer(output, lineterminator="\n")
+            writer.writerow(["timestamp", "action", "user_id", "ip_address", "success", "details"])
             for e in entries:
-                details_str = json.dumps(e.details).replace('"', '""')
-                lines.append(
-                    f'{e.timestamp.isoformat()},{e.action.value},'
-                    f'{e.user_id or ""},{e.ip_address or ""},'
-                    f'{e.success},"{details_str}"'
-                )
-            return "\n".join(lines)
+                writer.writerow([
+                    _escape_csv_cell(e.timestamp.isoformat()),
+                    _escape_csv_cell(e.action.value),
+                    _escape_csv_cell(e.user_id or ""),
+                    _escape_csv_cell(e.ip_address or ""),
+                    _escape_csv_cell(str(e.success)),
+                    _escape_csv_cell(json.dumps(e.details)),
+                ])
+            return output.getvalue().rstrip("\n")
         else:
             raise ValueError(f"Unknown format: {format}")
 

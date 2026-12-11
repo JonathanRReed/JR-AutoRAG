@@ -13,6 +13,7 @@ Paper: https://arxiv.org/abs/2305.06983
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -21,11 +22,16 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .hybrid_retrieval import HybridRetrievalEngine
     from .providers import LLMProvider
+from .telemetry import PUBLIC_PROVIDER_ERROR_MESSAGE
 from .uncertainty_monitor import (
     UNCERTAINTY_PATTERNS,
     ConfidenceSignal,
     UncertaintyMonitor,
+    compute_evidence_coverage,
+    tokenize_evidence_terms,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -86,17 +92,30 @@ class FLAREGenerator:
         threshold = self.config.confidence_threshold
         self._monitor = monitor or UncertaintyMonitor(threshold=threshold)
         self._uncertainty_re = [re.compile(p, re.IGNORECASE) for p in UNCERTAINTY_PATTERNS]
-        # Cancellation flag set by stop() so in-flight generation loops can
-        # exit promptly instead of running to completion after a cancel request.
+        # Per-call cancellation events tracked here so concurrent requests do
+        # not clear each other's cancellation state, while stop() cancels all
+        # active generations.
         self._cancelled: asyncio.Event = asyncio.Event()
+        self._active_cancels: set[asyncio.Event] = set()
 
-    def _estimate_confidence(self, text: str) -> ConfidenceSignal:
-        """Estimate confidence of generated text."""
+    def _estimate_confidence(
+        self,
+        text: str,
+        *,
+        context_tokens: set[str] | None = None,
+    ) -> ConfidenceSignal:
+        """Estimate confidence of generated text, grounded in retrieved context tokens."""
+        evidence_coverage = (
+            compute_evidence_coverage(text, context_tokens)
+            if context_tokens is not None
+            else None
+        )
+        return self._monitor.estimate(text, evidence_coverage=evidence_coverage)
 
-        return self._monitor.estimate(text)
-
-    def _is_cancelled(self) -> bool:
-        """True when stop() has been requested for the current generation."""
+    def _is_cancelled(self, cancel_event: asyncio.Event | None = None) -> bool:
+        """True when cancellation has been requested for this generation."""
+        if cancel_event is not None:
+            return cancel_event.is_set()
         return self._cancelled.is_set()
 
     def _split_sentences(self, text: str) -> list[str]:
@@ -134,6 +153,8 @@ class FLAREGenerator:
         continue_instruction: str | None = None,
         result_filter: Callable[[list], list] | None = None,
         context_formatter: Callable[[list], str] | None = None,
+        on_token: Callable[[str], None] | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> FLAREResult:
         """Generate answer with active retrieval on uncertainty.
 
@@ -143,6 +164,8 @@ class FLAREGenerator:
             provider: LLM provider for generation
             retriever: Retrieval engine for active retrieval
             document_ids: Optional document filter
+            on_token: Optional streaming callback invoked sentence-by-sentence
+            cancel_event: Optional per-call cancellation event
 
         Returns:
             FLAREResult with complete answer and step details
@@ -151,10 +174,11 @@ class FLAREGenerator:
         current_context = initial_context
         retrieval_count = 0
         all_chunk_ids: set[str] = set()
-        # Clear any prior cancellation request from a previous generation.
-        self._cancelled.clear()
+        local_cancel = cancel_event if cancel_event is not None else asyncio.Event()
+        self._active_cancels.add(local_cancel)
 
-        system_prompt = system_prompt or """You are a FLARE-Enhanced RAG Assistant with active retrieval capabilities.
+        try:
+            system_prompt = system_prompt or """You are a FLARE-Enhanced RAG Assistant with active retrieval capabilities.
 
 ## YOUR ROLE
 You generate answers with confidence awareness. When you're uncertain, you signal it clearly so the system can retrieve more context.
@@ -174,123 +198,138 @@ When you're not confident about something:
 ## OUTPUT
 Generate accurate, well-cited answers. Signal uncertainty clearly so the system can help."""
 
-        answer_instruction = answer_instruction or (
-            "Answer using ONLY the provided context. Include [1], [2] citations for every fact. "
-            "If uncertain, use hedging language so the system can retrieve more context."
-        )
-        continue_instruction = continue_instruction or (
-            "Continue with the next sentence. Include citations. Signal uncertainty with hedging words if needed."
-        )
+            answer_instruction = answer_instruction or (
+                "Answer using ONLY the provided context. Include [1], [2] citations for every fact. "
+                "If uncertain, use hedging language so the system can retrieve more context."
+            )
+            continue_instruction = continue_instruction or (
+                "Continue with the next sentence. Include citations. Signal uncertainty with hedging words if needed."
+            )
 
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {
-                "role": "user",
-                "content": (
-                    f"Context:\n{current_context}\n\nQuestion: {query}\n\n"
-                    f"{answer_instruction}"
-                ),
-            },
-        ]
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Context:\n{current_context}\n\nQuestion: {query}\n\n"
+                        f"{answer_instruction}"
+                    ),
+                },
+            ]
 
-        try:
-            full_response = await provider.chat(messages)
-        except Exception as e:
+            try:
+                full_response = await provider.chat(messages)
+            except Exception as exc:
+                logger.warning("FLARE generation failed: %s", type(exc).__name__)
+                return FLAREResult(
+                    answer=PUBLIC_PROVIDER_ERROR_MESSAGE,
+                    steps=[],
+                    total_retrievals=0,
+                    total_chunks_used=0,
+                )
+
+            sentences = self._split_sentences(full_response)
+            context_tokens = tokenize_evidence_terms(current_context)
+
+            final_answer_parts: list[str] = []
+
+            for _i, sentence in enumerate(sentences):
+                if self._is_cancelled(local_cancel):
+                    break
+                signal = self._estimate_confidence(sentence, context_tokens=context_tokens)
+                confidence_value = signal.aggregate
+                step = FLAREStep(
+                    text=sentence,
+                    confidence=confidence_value,
+                    confidence_signal=signal,
+                )
+
+                if (
+                    self._monitor.should_trigger(signal) and
+                    retrieval_count < self.config.max_retrievals and
+                    len(sentence) >= self.config.min_sentence_length
+                ):
+
+                    retrieval_query = self._extract_retrieval_query(sentence, query)
+
+                    try:
+                        results = await retriever.query(
+                            retrieval_query,
+                            top_k=self.config.retrieval_top_k,
+                            document_ids=document_ids,
+                        )
+                        if result_filter is not None:
+                            # Source screening: withheld documents never join the context.
+                            results = result_filter(list(results or []))
+
+                        if results:
+                            step.triggered_retrieval = True
+                            step.retrieved_chunks = [r.chunk_id for r in results]
+                            all_chunk_ids.update(step.retrieved_chunks)
+                            retrieval_count += 1
+
+                            # Add new context, framed like the main context when
+                            # the caller supplies a formatter.
+                            if context_formatter is not None:
+                                new_context = context_formatter(list(results))
+                            else:
+                                new_context = "\n\n".join([
+                                    f"[Additional Context {j+1}]: {r.chunk_text[:500]}"
+                                    for j, r in enumerate(results)
+                                ])
+
+                            regen_messages = [
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": (
+                                    f"Context:\n{current_context}\n\n"
+                                    f"{new_context}\n\n"
+                                    f"Question: {query}\n\n"
+                                    f"Continue the answer after: {' '.join(final_answer_parts)}\n"
+                                    f"{continue_instruction}"
+                                )},
+                            ]
+
+                            updated_context_tokens = context_tokens | tokenize_evidence_terms(new_context)
+
+                            try:
+                                regenerated = await provider.chat(regen_messages)
+                                regen_sentences = self._split_sentences(regenerated)
+                                if regen_sentences:
+                                    sentence = regen_sentences[0]
+                                    signal = self._estimate_confidence(
+                                        sentence, context_tokens=updated_context_tokens
+                                    )
+                                    step.text = sentence
+                                    step.confidence = signal.aggregate
+                                    step.confidence_signal = signal
+                            except Exception:
+                                pass  # Keep original sentence
+
+                            current_context = f"{current_context}\n\n{new_context}"
+                            context_tokens = updated_context_tokens
+
+                    except Exception:
+                        pass  # Continue with original sentence
+
+                if self._is_cancelled(local_cancel):
+                    break
+
+                steps.append(step)
+                if on_token is not None and sentence:
+                    prefix = " " if final_answer_parts else ""
+                    on_token(f"{prefix}{sentence}")
+                final_answer_parts.append(sentence)
+
+            final_answer = " ".join(final_answer_parts)
+
             return FLAREResult(
-                answer=f"Generation error: {e}",
-                steps=[],
-                total_retrievals=0,
-                total_chunks_used=0,
+                answer=final_answer,
+                steps=steps,
+                total_retrievals=retrieval_count,
+                total_chunks_used=len(all_chunk_ids),
             )
-
-        sentences = self._split_sentences(full_response)
-
-        final_answer_parts = []
-
-        for _i, sentence in enumerate(sentences):
-            if self._is_cancelled():
-                break
-            signal = self._estimate_confidence(sentence)
-            confidence_value = signal.aggregate
-            step = FLAREStep(
-                text=sentence,
-                confidence=confidence_value,
-                confidence_signal=signal,
-            )
-
-            if (
-                self._monitor.should_trigger(signal) and
-                retrieval_count < self.config.max_retrievals and
-                len(sentence) >= self.config.min_sentence_length
-            ):
-
-                retrieval_query = self._extract_retrieval_query(sentence, query)
-
-                try:
-                    results = await retriever.query(
-                        retrieval_query,
-                        top_k=self.config.retrieval_top_k,
-                        document_ids=document_ids,
-                    )
-                    if result_filter is not None:
-                        # Source screening: withheld documents never join the context.
-                        results = result_filter(list(results or []))
-
-                    if results:
-                        step.triggered_retrieval = True
-                        step.retrieved_chunks = [r.chunk_id for r in results]
-                        all_chunk_ids.update(step.retrieved_chunks)
-                        retrieval_count += 1
-
-                        # Add new context, framed like the main context when
-                        # the caller supplies a formatter.
-                        if context_formatter is not None:
-                            new_context = context_formatter(list(results))
-                        else:
-                            new_context = "\n\n".join([
-                                f"[Additional Context {j+1}]: {r.chunk_text[:500]}"
-                                for j, r in enumerate(results)
-                            ])
-
-                        regen_messages = [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": (
-                                f"Context:\n{current_context}\n\n"
-                                f"{new_context}\n\n"
-                                f"Question: {query}\n\n"
-                                f"Continue the answer after: {' '.join(final_answer_parts)}\n"
-                                f"{continue_instruction}"
-                            )},
-                        ]
-
-                        try:
-                            regenerated = await provider.chat(regen_messages)
-                            regen_sentences = self._split_sentences(regenerated)
-                            if regen_sentences:
-                                sentence = regen_sentences[0]
-                                signal = self._estimate_confidence(sentence)
-                                step.text = sentence
-                                step.confidence = signal.aggregate
-                                step.confidence_signal = signal
-                        except Exception:
-                            pass  # Keep original sentence
-
-                        current_context = f"{current_context}\n\n{new_context}"
-
-                except Exception:
-                    pass  # Continue with original sentence
-
-            steps.append(step)
-            final_answer_parts.append(sentence)
-
-        final_answer = " ".join(final_answer_parts)
-
-        return FLAREResult(
-            answer=final_answer,
-            steps=steps,
-            total_retrievals=retrieval_count,
-            total_chunks_used=len(all_chunk_ids),
-        )
+        finally:
+            self._active_cancels.discard(local_cancel)
 
     async def generate_streaming_with_flare(
         self,
@@ -305,15 +344,10 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
         continue_instruction: str | None = None,
         result_filter: Callable[[list], list] | None = None,
         context_formatter: Callable[[list], str] | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> FLAREResult:
-        """Generate with FLARE and streaming output.
-
-        Similar to generate_with_flare but yields tokens as they're generated.
-        Retrieval triggers may cause brief pauses in the stream.
-        """
-        # For simplicity, this implementation generates fully then streams
-        # A full implementation would integrate with streaming generation
-        result = await self.generate_with_flare(
+        """Generate with FLARE and sentence-by-sentence streaming output."""
+        return await self.generate_with_flare(
             query,
             initial_context,
             provider,
@@ -324,23 +358,15 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
             continue_instruction=continue_instruction,
             result_filter=result_filter,
             context_formatter=context_formatter,
+            on_token=on_token,
+            cancel_event=cancel_event,
         )
 
-        if on_token:
-            for char in result.answer:
-                on_token(char)
-
-        return result
-
     async def stop(self) -> None:
-        """Request cancellation of any active generation.
-
-        Sets the cancellation flag so in-flight ``generate_with_flare`` loops
-        exit at the next sentence boundary. The flag is cleared at the start of
-        the next generation, so a single stop() call does not permanently
-        disable the generator.
-        """
+        """Request cancellation of all active FLARE generations."""
         self._cancelled.set()
+        for event in list(self._active_cancels):
+            event.set()
 
 
 __all__ = [

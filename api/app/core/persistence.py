@@ -8,10 +8,15 @@ This module provides:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import sqlite3
+import tempfile
+import threading
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -39,6 +44,36 @@ if TYPE_CHECKING:
     from rank_bm25 import BM25Okapi
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via a temp file in the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        Path(tmp_path).unlink(missing_ok=True)
+        raise
+
+
+def _atomic_save_npy(path: Path, array: np.ndarray) -> None:
+    """Atomically save a NumPy .npy array via a temp file in the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            np.save(handle, array, allow_pickle=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        Path(tmp_path).unlink(missing_ok=True)
+        raise
+
+
 class DiskCacheBase:
     """Base class for disk-backed SQLite caches."""
 
@@ -46,12 +81,27 @@ class DiskCacheBase:
         self._db_path = db_path
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: sqlite3.Connection | None = None
+        self._lock = threading.RLock()
 
     def _get_conn(self) -> sqlite3.Connection:
         """Get or create database connection."""
-        if self._conn is None:
-            self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
-        return self._conn
+        with self._lock:
+            if self._conn is None:
+                conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA busy_timeout=5000")
+                self._conn = conn
+            return self._conn
+
+    def close(self) -> None:
+        """Close database connection cleanly."""
+        with self._lock:
+            if self._conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                self._conn.close()
+                self._conn = None
 
 
 @dataclass
@@ -82,33 +132,40 @@ class DiskEmbeddingCache(DiskCacheBase):
 
         self._config = config
         super().__init__(config.db_path)
+        self._approx_count = 0
         self._init_db()
 
     def _init_db(self) -> None:
         """Initialize database schema."""
-        conn = self._get_conn()
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS embeddings (
-                key TEXT PRIMARY KEY,
-                model TEXT NOT NULL,
-                text_hash TEXT NOT NULL,
-                embedding BLOB NOT NULL,
-                created_at REAL NOT NULL,
-                hit_count INTEGER DEFAULT 0
-            )
-        """)
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_model_hash
-            ON embeddings(model, text_hash)
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS metadata (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL,
-                updated_at REAL NOT NULL
-            )
-        """)
-        conn.commit()
+        with self._lock:
+            conn = self._get_conn()
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS embeddings (
+                    key TEXT PRIMARY KEY,
+                    model TEXT NOT NULL,
+                    text_hash TEXT NOT NULL,
+                    embedding BLOB NOT NULL,
+                    created_at REAL NOT NULL,
+                    hit_count INTEGER DEFAULT 0
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_model_hash
+                ON embeddings(model, text_hash)
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_embeddings_created_at
+                ON embeddings(created_at)
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+            """)
+            conn.commit()
+            self._approx_count = int(conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0])
 
     def _make_key(self, text: str, model: str | None = None) -> tuple[str, str]:
         """Create cache key from text and model."""
@@ -120,35 +177,37 @@ class DiskEmbeddingCache(DiskCacheBase):
     def get(self, text: str, model: str | None = None) -> list[float] | None:
         """Get cached embedding for text."""
         key, _ = self._make_key(text, model)
-        conn = self._get_conn()
+        with self._lock:
+            conn = self._get_conn()
 
-        cursor = conn.execute(
-            "SELECT embedding, created_at FROM embeddings WHERE key = ?", (key,)
-        )
-        row = cursor.fetchone()
+            cursor = conn.execute(
+                "SELECT embedding, created_at FROM embeddings WHERE key = ?", (key,)
+            )
+            row = cursor.fetchone()
 
-        if row is None:
-            return None
+            if row is None:
+                return None
 
-        created_at = row[1]
-        if not finite_number(created_at):
-            return None
-        if time.time() - created_at > self._config.ttl_days * 86400:
-            conn.execute("DELETE FROM embeddings WHERE key = ?", (key,))
+            created_at = row[1]
+            if not finite_number(created_at):
+                return None
+            if time.time() - created_at > self._config.ttl_days * 86400:
+                conn.execute("DELETE FROM embeddings WHERE key = ?", (key,))
+                conn.commit()
+                self._approx_count = max(0, self._approx_count - 1)
+                return None
+
+            # Legacy and malformed bytes are cache misses, never migration inputs.
+            try:
+                embedding = validate_vector(decode_json(row[0]))
+            except INVALID_DATA_ERRORS:
+                return None
+
+            conn.execute(
+                "UPDATE embeddings SET hit_count = hit_count + 1 WHERE key = ?", (key,)
+            )
             conn.commit()
-            return None
-
-        # Legacy and malformed bytes are cache misses, never migration inputs.
-        try:
-            embedding = validate_vector(decode_json(row[0]))
-        except INVALID_DATA_ERRORS:
-            return None
-
-        conn.execute(
-            "UPDATE embeddings SET hit_count = hit_count + 1 WHERE key = ?", (key,)
-        )
-        conn.commit()
-        return embedding
+            return embedding
 
     def set(
         self,
@@ -160,120 +219,256 @@ class DiskEmbeddingCache(DiskCacheBase):
         embedding_bytes = encode_json(validate_vector(embedding)).encode("utf-8")
         model = model or self._config.model_name
         key, text_hash = self._make_key(text, model)
-        conn = self._get_conn()
+        with self._lock:
+            conn = self._get_conn()
 
-        cursor = conn.execute("SELECT COUNT(*) FROM embeddings")
-        count = cursor.fetchone()[0]
+            if self._approx_count >= self._config.max_entries:
+                count = int(conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0])
+                if count >= self._config.max_entries:
+                    to_remove = max(1, int(self._config.max_entries * 0.1))
+                    deleted = conn.execute(
+                        """
+                        DELETE FROM embeddings WHERE key IN (
+                            SELECT key FROM embeddings
+                            ORDER BY created_at ASC
+                            LIMIT ?
+                        )
+                    """,
+                        (to_remove,),
+                    ).rowcount
+                    count = max(0, count - max(0, deleted))
+                self._approx_count = count
 
-        if count >= self._config.max_entries:
-            to_remove = int(self._config.max_entries * 0.1)
             conn.execute(
                 """
-                DELETE FROM embeddings WHERE key IN (
-                    SELECT key FROM embeddings
-                    ORDER BY created_at ASC
-                    LIMIT ?
-                )
+                INSERT OR REPLACE INTO embeddings
+                (key, model, text_hash, embedding, created_at, hit_count)
+                VALUES (?, ?, ?, ?, ?, 0)
             """,
-                (to_remove,),
+                (key, model, text_hash, embedding_bytes, time.time()),
             )
-
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO embeddings
-            (key, model, text_hash, embedding, created_at, hit_count)
-            VALUES (?, ?, ?, ?, ?, 0)
-        """,
-            (key, model, text_hash, embedding_bytes, time.time()),
-        )
-        conn.commit()
+            conn.commit()
+            self._approx_count += 1
 
     def get_many(
         self,
         texts: list[str],
         model: str | None = None,
-    ) -> list[list[float] | None]:
-        """Get cached embeddings for multiple texts."""
-        return [self.get(text, model) for text in texts]
+        *,
+        expected_dim: int | None = None,
+        track_hits: bool = False,
+    ) -> dict[str, np.ndarray]:
+        """Get cached embeddings for multiple texts in SQLite batches of 500."""
+        if not texts:
+            return {}
+
+        key_to_texts: dict[str, list[str]] = {}
+        for text in dict.fromkeys(texts):
+            key, _ = self._make_key(text, model)
+            key_to_texts.setdefault(key, []).append(text)
+
+        keys = list(key_to_texts.keys())
+        hits: dict[str, np.ndarray] = {}
+        hit_keys: list[str] = []
+        expired_keys: list[str] = []
+        batch_size = 500
+        now = time.time()
+        ttl_seconds = self._config.ttl_days * 86400
+
+        with self._lock:
+            conn = self._get_conn()
+            for start in range(0, len(keys), batch_size):
+                batch_keys = keys[start : start + batch_size]
+                placeholders = ",".join("?" for _ in batch_keys)
+                cursor = conn.execute(
+                    f"SELECT key, embedding, created_at FROM embeddings WHERE key IN ({placeholders})",
+                    batch_keys,
+                )
+                for key, raw_embedding, created_at in cursor.fetchall():
+                    if not finite_number(created_at):
+                        continue
+                    if now - created_at > ttl_seconds:
+                        expired_keys.append(key)
+                        continue
+                    try:
+                        vec = validate_vector(decode_json(raw_embedding))
+                    except INVALID_DATA_ERRORS:
+                        continue
+                    if expected_dim is not None and len(vec) != expected_dim:
+                        continue
+                    arr = np.asarray(vec, dtype=np.float32)
+                    if arr.ndim != 1 or arr.size == 0 or not bool(np.isfinite(arr).all()):
+                        continue
+                    for text in key_to_texts[key]:
+                        hits[text] = arr
+                    if track_hits:
+                        hit_keys.append(key)
+
+            mutated = False
+            if expired_keys:
+                deleted_total = 0
+                for start in range(0, len(expired_keys), batch_size):
+                    batch_expired = expired_keys[start : start + batch_size]
+                    placeholders = ",".join("?" for _ in batch_expired)
+                    deleted_total += max(
+                        0,
+                        conn.execute(
+                            f"DELETE FROM embeddings WHERE key IN ({placeholders})",
+                            batch_expired,
+                        ).rowcount,
+                    )
+                self._approx_count = max(0, self._approx_count - deleted_total)
+                mutated = True
+
+            if track_hits and hit_keys:
+                for start in range(0, len(hit_keys), batch_size):
+                    batch_hits = hit_keys[start : start + batch_size]
+                    placeholders = ",".join("?" for _ in batch_hits)
+                    conn.execute(
+                        f"UPDATE embeddings SET hit_count = hit_count + 1 WHERE key IN ({placeholders})",
+                        batch_hits,
+                    )
+                mutated = True
+
+            if mutated:
+                conn.commit()
+
+        return hits
 
     def set_many(
         self,
         texts: list[str],
-        embeddings: list[list[float]],
+        embeddings: list[list[float]] | list[np.ndarray] | np.ndarray,
         model: str | None = None,
-    ) -> None:
-        """Cache multiple embeddings."""
-        for text, embedding in zip(texts, embeddings, strict=False):
-            self.set(text, embedding, model)
+    ) -> int:
+        """Validate and cache multiple embeddings in a single transaction."""
+        if len(texts) != len(embeddings):
+            raise ValueError(
+                f"Mismatched texts ({len(texts)}) and embeddings ({len(embeddings)}) lengths"
+            )
+        model = model or self._config.model_name
+        now = time.time()
+        rows_by_key: dict[str, tuple[str, str, str, bytes, float]] = {}
+
+        for text, embedding in zip(texts, embeddings, strict=True):
+            raw_vec = embedding.tolist() if isinstance(embedding, np.ndarray) else embedding
+            validated = validate_vector(raw_vec)
+            embedding_bytes = encode_json(validated).encode("utf-8")
+            key, text_hash = self._make_key(text, model)
+            rows_by_key[key] = (key, model, text_hash, embedding_bytes, now)
+
+        if not rows_by_key:
+            return 0
+
+        rows = list(rows_by_key.values())
+        with self._lock:
+            conn = self._get_conn()
+            if self._approx_count + len(rows) > self._config.max_entries or (
+                self._approx_count >= self._config.max_entries
+            ):
+                count = int(conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0])
+                if count + len(rows) > self._config.max_entries or count >= self._config.max_entries:
+                    overflow = max(0, (count + len(rows)) - self._config.max_entries)
+                    to_remove = max(overflow, max(1, int(self._config.max_entries * 0.1)))
+                    deleted = conn.execute(
+                        """
+                        DELETE FROM embeddings WHERE key IN (
+                            SELECT key FROM embeddings
+                            ORDER BY created_at ASC
+                            LIMIT ?
+                        )
+                    """,
+                        (to_remove,),
+                    ).rowcount
+                    count = max(0, count - max(0, deleted))
+                self._approx_count = count
+
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO embeddings
+                (key, model, text_hash, embedding, created_at, hit_count)
+                VALUES (?, ?, ?, ?, ?, 0)
+            """,
+                rows,
+            )
+            conn.commit()
+            self._approx_count += len(rows)
+            return len(rows)
 
     def invalidate_by_model(self, model: str) -> int:
         """Invalidate all entries for a model."""
-        conn = self._get_conn()
-        cursor = conn.execute("DELETE FROM embeddings WHERE model = ?", (model,))
-        conn.commit()
-        return cursor.rowcount
+        with self._lock:
+            conn = self._get_conn()
+            cursor = conn.execute("DELETE FROM embeddings WHERE model = ?", (model,))
+            conn.commit()
+            removed = max(0, cursor.rowcount)
+            self._approx_count = max(0, self._approx_count - removed)
+            return cursor.rowcount
 
     def set_corpus_version(self, version: str) -> None:
         """Set corpus version for invalidation tracking."""
-        conn = self._get_conn()
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO metadata (key, value, updated_at)
-            VALUES (?, ?, ?)
-        """,
-            (self._config.corpus_version_key, version, time.time()),
-        )
-        conn.commit()
+        with self._lock:
+            conn = self._get_conn()
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO metadata (key, value, updated_at)
+                VALUES (?, ?, ?)
+            """,
+                (self._config.corpus_version_key, version, time.time()),
+            )
+            conn.commit()
 
     def get_corpus_version(self) -> str | None:
         """Get current corpus version."""
-        conn = self._get_conn()
-        cursor = conn.execute(
-            "SELECT value FROM metadata WHERE key = ?",
-            (self._config.corpus_version_key,),
-        )
-        row = cursor.fetchone()
-        return row[0] if row else None
+        with self._lock:
+            conn = self._get_conn()
+            cursor = conn.execute(
+                "SELECT value FROM metadata WHERE key = ?",
+                (self._config.corpus_version_key,),
+            )
+            row = cursor.fetchone()
+            return row[0] if row else None
 
     def clear(self) -> None:
         """Clear all cached embeddings."""
-        conn = self._get_conn()
-        conn.execute("DELETE FROM embeddings")
-        conn.commit()
+        with self._lock:
+            conn = self._get_conn()
+            conn.execute("DELETE FROM embeddings")
+            conn.commit()
+            self._approx_count = 0
 
     def cleanup_expired(self) -> int:
         """Remove expired entries."""
         cutoff = time.time() - self._config.ttl_days * 86400
-        conn = self._get_conn()
-        cursor = conn.execute("DELETE FROM embeddings WHERE created_at < ?", (cutoff,))
-        conn.commit()
-        return cursor.rowcount
+        with self._lock:
+            conn = self._get_conn()
+            cursor = conn.execute("DELETE FROM embeddings WHERE created_at < ?", (cutoff,))
+            conn.commit()
+            removed = max(0, cursor.rowcount)
+            self._approx_count = max(0, self._approx_count - removed)
+            return cursor.rowcount
 
     def stats(self) -> dict[str, Any]:
         """Get cache statistics."""
-        conn = self._get_conn()
-        cursor = conn.execute("""
-            SELECT
-                COUNT(*) as total,
-                SUM(hit_count) as total_hits,
-                COUNT(DISTINCT model) as models
-            FROM embeddings
-        """)
-        row = cursor.fetchone()
+        with self._lock:
+            conn = self._get_conn()
+            cursor = conn.execute("""
+                SELECT
+                    COUNT(*) as total,
+                    SUM(hit_count) as total_hits,
+                    COUNT(DISTINCT model) as models
+                FROM embeddings
+            """)
+            row = cursor.fetchone()
+            self._approx_count = int(row[0])
 
-        return {
-            "total_entries": row[0],
-            "total_hits": row[1] or 0,
-            "models": row[2],
-            "db_path": str(self._db_path),
-            "max_entries": self._config.max_entries,
-        }
-
-    def close(self) -> None:
-        """Close database connection."""
-        if self._conn:
-            self._conn.close()
-            self._conn = None
+            return {
+                "total_entries": row[0],
+                "total_hits": row[1] or 0,
+                "models": row[2],
+                "db_path": str(self._db_path),
+                "max_entries": self._config.max_entries,
+            }
 
 
 @dataclass
@@ -331,42 +526,63 @@ class DiskQueryCache(DiskCacheBase):
 
         self._config = config
         super().__init__(config.db_path)
-        self._last_event: CacheEvent | None = None
+        self._last_event_var: ContextVar[CacheEvent | None] = ContextVar(
+            f"disk_query_cache_last_event_{id(self)}", default=None
+        )
+        self._approx_count = 0
         self._init_db()
+
+    @property
+    def _last_event(self) -> CacheEvent | None:
+        return self._last_event_var.get()
+
+    @_last_event.setter
+    def _last_event(self, event: CacheEvent | None) -> None:
+        self._last_event_var.set(event)
 
     def _init_db(self) -> None:
         """Initialize database schema."""
-        conn = self._get_conn()
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS query_cache (
-                key TEXT PRIMARY KEY,
-                query_normalized TEXT NOT NULL,
-                corpus_version TEXT NOT NULL,
-                retrieval_mode INTEGER NOT NULL,
-                preset_id TEXT NOT NULL,
-                model_ids TEXT NOT NULL,
-                result BLOB NOT NULL,
-                created_at REAL NOT NULL,
-                hit_count INTEGER DEFAULT 0
-            )
-        """)
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_query_corpus
-            ON query_cache(query_normalized, corpus_version)
-        """)
-        # query_normalized is never read: lookups go by the hashed key. It
-        # used to hold the question text, and rows written before PII
-        # redaction ran by default also hold unredacted answers and sources
-        # in ``result``. Those rows are the ones with a non-empty
-        # query_normalized (this version writes ''), so they are deleted once
-        # on open; it is a cache, so they are simply recomputed. secure_delete
-        # overwrites the old text on disk instead of leaving it in free pages.
-        if conn.execute(
-            "SELECT 1 FROM query_cache WHERE query_normalized != '' LIMIT 1"
-        ).fetchone():
-            conn.execute("PRAGMA secure_delete = ON")
-            conn.execute("DELETE FROM query_cache WHERE query_normalized != ''")
-        conn.commit()
+        with self._lock:
+            conn = self._get_conn()
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS query_cache (
+                    key TEXT PRIMARY KEY,
+                    query_normalized TEXT NOT NULL,
+                    corpus_version TEXT NOT NULL,
+                    retrieval_mode INTEGER NOT NULL,
+                    preset_id TEXT NOT NULL,
+                    model_ids TEXT NOT NULL,
+                    result BLOB NOT NULL,
+                    created_at REAL NOT NULL,
+                    hit_count INTEGER DEFAULT 0
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_query_corpus
+                ON query_cache(query_normalized, corpus_version)
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_query_cache_created_at
+                ON query_cache(created_at)
+            """)
+            # query_normalized is never read: lookups go by the hashed key. It
+            # used to hold the question text, and rows written before PII
+            # redaction ran by default also hold unredacted answers and sources
+            # in ``result``. Those rows are the ones with a non-empty
+            # query_normalized (this version writes ''), so they are deleted once
+            # on open; it is a cache, so they are simply recomputed. secure_delete
+            # overwrites the old text on disk instead of leaving it in free pages.
+            if conn.execute(
+                "SELECT 1 FROM query_cache WHERE query_normalized != '' LIMIT 1"
+            ).fetchone():
+                conn.execute("PRAGMA secure_delete = ON")
+                conn.execute("DELETE FROM query_cache WHERE query_normalized != ''")
+                conn.commit()
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            else:
+                conn.commit()
+            self._approx_count = int(conn.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0])
 
     def _normalize_query(self, query: str) -> str:
         """Normalize query for cache key generation."""
@@ -406,102 +622,104 @@ class DiskQueryCache(DiskCacheBase):
         key = self._make_key(
             query, corpus_version, retrieval_mode, preset_id, model_ids, scope_key
         )
-        conn = self._get_conn()
+        with self._lock:
+            conn = self._get_conn()
 
-        cursor = conn.execute(
-            """SELECT result, created_at, corpus_version, retrieval_mode, preset_id
-               FROM query_cache WHERE key = ?""",
-            (key,),
-        )
-        row = cursor.fetchone()
-
-        if row is None:
-            self._last_event = CacheEvent(
-                hit=False,
-                key=key,
-                reason="not_found",
-                corpus_version=corpus_version,
-                retrieval_mode=retrieval_mode,
-                preset_id=preset_id,
-                scope_key=scope_key or "",
+            cursor = conn.execute(
+                """SELECT result, created_at, corpus_version, retrieval_mode, preset_id
+                   FROM query_cache WHERE key = ?""",
+                (key,),
             )
-            return None
+            row = cursor.fetchone()
 
-        result_bytes, created_at, stored_version, stored_mode, stored_preset = row
+            if row is None:
+                self._last_event = CacheEvent(
+                    hit=False,
+                    key=key,
+                    reason="not_found",
+                    corpus_version=corpus_version,
+                    retrieval_mode=retrieval_mode,
+                    preset_id=preset_id,
+                    scope_key=scope_key or "",
+                )
+                return None
 
-        # Invalid row timestamps cannot be used as live cache entries.
-        if not finite_number(created_at):
-            self._last_event = CacheEvent(
-                hit=False,
-                key=key,
-                reason="invalid_data",
-                corpus_version=corpus_version,
-                retrieval_mode=retrieval_mode,
-                preset_id=preset_id,
-                scope_key=scope_key or "",
+            result_bytes, created_at, stored_version, stored_mode, stored_preset = row
+
+            # Invalid row timestamps cannot be used as live cache entries.
+            if not finite_number(created_at):
+                self._last_event = CacheEvent(
+                    hit=False,
+                    key=key,
+                    reason="invalid_data",
+                    corpus_version=corpus_version,
+                    retrieval_mode=retrieval_mode,
+                    preset_id=preset_id,
+                    scope_key=scope_key or "",
+                )
+                return None
+
+            if time.time() - created_at > self._config.ttl_hours * 3600:
+                conn.execute("DELETE FROM query_cache WHERE key = ?", (key,))
+                conn.commit()
+                self._approx_count = max(0, self._approx_count - 1)
+                self._last_event = CacheEvent(
+                    hit=False,
+                    key=key,
+                    reason="expired",
+                    corpus_version=corpus_version,
+                    retrieval_mode=retrieval_mode,
+                    preset_id=preset_id,
+                    scope_key=scope_key or "",
+                )
+                return None
+
+            # Verify version match (defense in depth)
+            if (
+                stored_version != corpus_version
+                or stored_mode != retrieval_mode
+                or stored_preset != preset_id
+            ):
+                self._last_event = CacheEvent(
+                    hit=False,
+                    key=key,
+                    reason="version_mismatch",
+                    corpus_version=corpus_version,
+                    retrieval_mode=retrieval_mode,
+                    preset_id=preset_id,
+                    scope_key=scope_key or "",
+                )
+                return None
+
+            try:
+                result = decode_json(result_bytes)
+                validate_query_result(result)
+            except INVALID_DATA_ERRORS:
+                self._last_event = CacheEvent(
+                    hit=False,
+                    key=key,
+                    reason="invalid_data",
+                    corpus_version=corpus_version,
+                    retrieval_mode=retrieval_mode,
+                    preset_id=preset_id,
+                    scope_key=scope_key or "",
+                )
+                return None
+
+            conn.execute(
+                "UPDATE query_cache SET hit_count = hit_count + 1 WHERE key = ?", (key,)
             )
-            return None
-
-        if time.time() - created_at > self._config.ttl_hours * 3600:
-            conn.execute("DELETE FROM query_cache WHERE key = ?", (key,))
             conn.commit()
+
             self._last_event = CacheEvent(
-                hit=False,
+                hit=True,
                 key=key,
-                reason="expired",
                 corpus_version=corpus_version,
                 retrieval_mode=retrieval_mode,
                 preset_id=preset_id,
                 scope_key=scope_key or "",
             )
-            return None
-
-        # Verify version match (defense in depth)
-        if (
-            stored_version != corpus_version
-            or stored_mode != retrieval_mode
-            or stored_preset != preset_id
-        ):
-            self._last_event = CacheEvent(
-                hit=False,
-                key=key,
-                reason="version_mismatch",
-                corpus_version=corpus_version,
-                retrieval_mode=retrieval_mode,
-                preset_id=preset_id,
-                scope_key=scope_key or "",
-            )
-            return None
-
-        try:
-            result = decode_json(result_bytes)
-            validate_query_result(result)
-        except INVALID_DATA_ERRORS:
-            self._last_event = CacheEvent(
-                hit=False,
-                key=key,
-                reason="invalid_data",
-                corpus_version=corpus_version,
-                retrieval_mode=retrieval_mode,
-                preset_id=preset_id,
-                scope_key=scope_key or "",
-            )
-            return None
-
-        conn.execute(
-            "UPDATE query_cache SET hit_count = hit_count + 1 WHERE key = ?", (key,)
-        )
-        conn.commit()
-
-        self._last_event = CacheEvent(
-            hit=True,
-            key=key,
-            corpus_version=corpus_version,
-            retrieval_mode=retrieval_mode,
-            preset_id=preset_id,
-            scope_key=scope_key or "",
-        )
-        return result
+            return result
 
     def set(
         self,
@@ -520,42 +738,45 @@ class DiskQueryCache(DiskCacheBase):
             query, corpus_version, retrieval_mode, preset_id, model_ids, scope_key
         )
         model_str = json.dumps(model_ids or {}, sort_keys=True)
-        conn = self._get_conn()
+        with self._lock:
+            conn = self._get_conn()
 
-        cursor = conn.execute("SELECT COUNT(*) FROM query_cache")
-        count = cursor.fetchone()[0]
+            if self._approx_count >= self._config.max_entries:
+                count = int(conn.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0])
+                if count >= self._config.max_entries:
+                    to_remove = max(1, int(self._config.max_entries * 0.1))
+                    deleted = conn.execute(
+                        """
+                        DELETE FROM query_cache WHERE key IN (
+                            SELECT key FROM query_cache
+                            ORDER BY created_at ASC
+                            LIMIT ?
+                        )
+                    """,
+                        (to_remove,),
+                    ).rowcount
+                    count = max(0, count - max(0, deleted))
+                self._approx_count = count
 
-        if count >= self._config.max_entries:
-            to_remove = int(self._config.max_entries * 0.1)
             conn.execute(
                 """
-                DELETE FROM query_cache WHERE key IN (
-                    SELECT key FROM query_cache
-                    ORDER BY created_at ASC
-                    LIMIT ?
-                )
+                INSERT OR REPLACE INTO query_cache
+                (key, query_normalized, corpus_version, retrieval_mode, preset_id, model_ids, result, created_at, hit_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
             """,
-                (to_remove,),
+                (
+                    key,
+                    "",  # query_normalized: kept for schema compatibility, never read
+                    corpus_version,
+                    retrieval_mode,
+                    preset_id,
+                    model_str,
+                    result_bytes,
+                    time.time(),
+                ),
             )
-
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO query_cache
-            (key, query_normalized, corpus_version, retrieval_mode, preset_id, model_ids, result, created_at, hit_count)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
-        """,
-            (
-                key,
-                "",  # query_normalized: kept for schema compatibility, never read
-                corpus_version,
-                retrieval_mode,
-                preset_id,
-                model_str,
-                result_bytes,
-                time.time(),
-            ),
-        )
-        conn.commit()
+            conn.commit()
+            self._approx_count += 1
 
     def get_last_event(self) -> CacheEvent | None:
         """Get the last cache event for tracing."""
@@ -563,61 +784,66 @@ class DiskQueryCache(DiskCacheBase):
 
     def invalidate_by_corpus(self, corpus_version: str) -> int:
         """Invalidate all entries for a corpus version."""
-        conn = self._get_conn()
-        cursor = conn.execute(
-            "DELETE FROM query_cache WHERE corpus_version = ?", (corpus_version,)
-        )
-        conn.commit()
-        return cursor.rowcount
+        with self._lock:
+            conn = self._get_conn()
+            cursor = conn.execute(
+                "DELETE FROM query_cache WHERE corpus_version = ?", (corpus_version,)
+            )
+            conn.commit()
+            removed = max(0, cursor.rowcount)
+            self._approx_count = max(0, self._approx_count - removed)
+            return cursor.rowcount
 
     def clear(self) -> None:
         """Clear all cached queries."""
-        conn = self._get_conn()
-        conn.execute("DELETE FROM query_cache")
-        conn.commit()
+        with self._lock:
+            conn = self._get_conn()
+            conn.execute("DELETE FROM query_cache")
+            conn.commit()
+            self._approx_count = 0
 
     def count_created_before(self, cutoff: float) -> int:
         """How many cached answers were written before ``cutoff`` (epoch seconds)."""
-        row = self._get_conn().execute("SELECT COUNT(*) FROM query_cache WHERE created_at < ?", (cutoff,)).fetchone()
-        return int(row[0])
+        with self._lock:
+            row = self._get_conn().execute("SELECT COUNT(*) FROM query_cache WHERE created_at < ?", (cutoff,)).fetchone()
+            return int(row[0])
 
     def delete_created_before(self, cutoff: float) -> int:
         """Delete cached answers written before ``cutoff`` (epoch seconds), for retention."""
-        conn = self._get_conn()
-        deleted = conn.execute("DELETE FROM query_cache WHERE created_at < ?", (cutoff,)).rowcount
-        conn.commit()
-        return deleted
+        with self._lock:
+            conn = self._get_conn()
+            deleted = conn.execute("DELETE FROM query_cache WHERE created_at < ?", (cutoff,)).rowcount
+            conn.commit()
+            self._approx_count = max(0, self._approx_count - max(0, deleted))
+            return deleted
 
     def stats(self) -> dict[str, Any]:
         """Get cache statistics."""
-        conn = self._get_conn()
-        cursor = conn.execute("""
-            SELECT
-                COUNT(*) as total,
-                SUM(hit_count) as total_hits,
-                COUNT(DISTINCT corpus_version) as versions,
-                COUNT(DISTINCT preset_id) as presets
-            FROM query_cache
-        """)
-        row = cursor.fetchone()
+        with self._lock:
+            conn = self._get_conn()
+            cursor = conn.execute("""
+                SELECT
+                    COUNT(*) as total,
+                    SUM(hit_count) as total_hits,
+                    COUNT(DISTINCT corpus_version) as versions,
+                    COUNT(DISTINCT preset_id) as presets
+                FROM query_cache
+            """)
+            row = cursor.fetchone()
+            self._approx_count = int(row[0])
 
-        return {
-            "total_entries": row[0],
-            "total_hits": row[1] or 0,
-            "corpus_versions": row[2],
-            "presets": row[3],
-            "db_path": str(self._db_path),
-            "max_entries": self._config.max_entries,
-            "ttl_hours": self._config.ttl_hours,
-        }
-
-    def close(self) -> None:
-        """Close database connection."""
-        if self._conn:
-            self._conn.close()
-            self._conn = None
+            return {
+                "total_entries": row[0],
+                "total_hits": row[1] or 0,
+                "corpus_versions": row[2],
+                "presets": row[3],
+                "db_path": str(self._db_path),
+                "max_entries": self._config.max_entries,
+                "ttl_hours": self._config.ttl_hours,
+            }
 
 
+_disk_caches_lock = threading.Lock()
 _disk_embedding_cache: DiskEmbeddingCache | None = None
 _disk_query_cache: DiskQueryCache | None = None
 
@@ -625,21 +851,35 @@ _disk_query_cache: DiskQueryCache | None = None
 def get_disk_embedding_cache() -> DiskEmbeddingCache:
     """Get or create global disk embedding cache."""
     global _disk_embedding_cache
-    if is_stale(_disk_embedding_cache):
-        if _disk_embedding_cache is not None:
-            _disk_embedding_cache.close()
-        _disk_embedding_cache = bind_to_data_dir(DiskEmbeddingCache())
-    return _disk_embedding_cache
+    with _disk_caches_lock:
+        if is_stale(_disk_embedding_cache):
+            if _disk_embedding_cache is not None:
+                _disk_embedding_cache.close()
+            _disk_embedding_cache = bind_to_data_dir(DiskEmbeddingCache())
+        return _disk_embedding_cache
 
 
 def get_disk_query_cache() -> DiskQueryCache:
     """Get or create global disk query cache."""
     global _disk_query_cache
-    if is_stale(_disk_query_cache):
+    with _disk_caches_lock:
+        if is_stale(_disk_query_cache):
+            if _disk_query_cache is not None:
+                _disk_query_cache.close()
+            _disk_query_cache = bind_to_data_dir(DiskQueryCache())
+        return _disk_query_cache
+
+
+def close_disk_caches() -> None:
+    """Close any initialized global SQLite caches cleanly."""
+    global _disk_embedding_cache, _disk_query_cache
+    with _disk_caches_lock:
+        if _disk_embedding_cache is not None:
+            _disk_embedding_cache.close()
+            _disk_embedding_cache = None
         if _disk_query_cache is not None:
             _disk_query_cache.close()
-        _disk_query_cache = bind_to_data_dir(DiskQueryCache())
-    return _disk_query_cache
+            _disk_query_cache = None
 
 
 @dataclass
@@ -737,9 +977,9 @@ class IndexPersistence:
         metadata_json = encode_json(metadata.to_dict())
 
         embeddings_path = self._embeddings_path(index_name)
-        np.save(str(embeddings_path), embeddings, allow_pickle=False)
-        self._chunks_path(index_name).write_text(chunks_json, encoding="utf-8")
-        self._metadata_path(index_name).write_text(metadata_json, encoding="utf-8")
+        _atomic_save_npy(embeddings_path, embeddings)
+        _atomic_write_text(self._chunks_path(index_name), chunks_json)
+        _atomic_write_text(self._metadata_path(index_name), metadata_json)
         return embeddings_path
 
     def load_dense_index(
@@ -786,9 +1026,9 @@ class IndexPersistence:
         corpus_json = encode_json(tokenized_corpus)
         metadata_json = encode_json(metadata.to_dict())
         path = self._bm25_path(index_name)
-        path.write_text(params_json, encoding="utf-8")
-        self._tokenized_path(index_name).write_text(corpus_json, encoding="utf-8")
-        self._metadata_path(f"{index_name}_sparse").write_text(metadata_json, encoding="utf-8")
+        _atomic_write_text(path, params_json)
+        _atomic_write_text(self._tokenized_path(index_name), corpus_json)
+        _atomic_write_text(self._metadata_path(f"{index_name}_sparse"), metadata_json)
         return path
 
     def load_sparse_index(
@@ -854,8 +1094,7 @@ class IndexPersistence:
             self._metadata_path(f"{index_name}_trees"),
         ]
         for path in paths:
-            if path.exists():
-                path.unlink()
+            path.unlink(missing_ok=True)
 
     def _save_structured_index(
         self,
@@ -873,8 +1112,8 @@ class IndexPersistence:
             validate_trees(data)
         metadata_json = encode_json(metadata.to_dict())
         path = self._base_path / f"{index_name}_{kind}.json"
-        path.write_text(data_json, encoding="utf-8")
-        self._metadata_path(f"{index_name}_{kind}").write_text(metadata_json, encoding="utf-8")
+        _atomic_write_text(path, data_json)
+        _atomic_write_text(self._metadata_path(f"{index_name}_{kind}"), metadata_json)
         return path
 
     def _load_structured_index(
@@ -941,4 +1180,5 @@ __all__ = [
     "IndexPersistence",
     "get_disk_embedding_cache",
     "get_disk_query_cache",
+    "close_disk_caches",
 ]

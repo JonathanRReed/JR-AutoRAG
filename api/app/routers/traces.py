@@ -4,6 +4,8 @@ Implements E1: Trace bundle export endpoints for offline reproducibility.
 Also provides artifact build status (G4).
 """
 
+import json
+
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from ..core.audit import AuditAction
@@ -11,6 +13,17 @@ from ..state import get_orchestrator
 from . import audit_trail
 
 router = APIRouter(tags=["traces"])
+
+
+def _redacted_bundle_payload(orchestrator, bundle) -> dict:
+    """Apply the active PII redaction policy to a trace bundle while preserving created_at."""
+    payload = bundle.to_dict()
+    created_at = payload.get("created_at", bundle.created_at)
+    redacted = orchestrator.redact_for_policy(payload)
+    if isinstance(redacted, dict):
+        redacted = dict(redacted)
+        redacted["created_at"] = created_at
+    return redacted
 
 
 def _record_bundle_export(request: Request, route: str, created_at: str) -> None:
@@ -40,7 +53,8 @@ async def download_trace(request: Request) -> Response:
             status_code=404,
             detail="No trace bundle available. Run a query first."
         )
-    trace_json = bundle.to_json()
+    payload = _redacted_bundle_payload(orchestrator, bundle)
+    trace_json = json.dumps(payload, indent=2, default=str)
     _record_bundle_export(request, "download", bundle.created_at)
 
     return Response(
@@ -69,8 +83,9 @@ async def get_last_trace(request: Request) -> dict:
             status_code=404,
             detail="No trace bundle available. Run a query first."
         )
+    payload = _redacted_bundle_payload(orchestrator, bundle)
     _record_bundle_export(request, "last", bundle.created_at)
-    return bundle.to_dict()
+    return payload
 
 
 @router.get("/artifacts/status")

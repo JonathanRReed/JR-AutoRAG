@@ -162,6 +162,32 @@ PY
   fi
 }
 
+check_ml_extras() {
+  local py
+  py="$(python_bin 2>/dev/null || true)"
+  if [[ -z "${py}" ]]; then
+    add_check "ml_extras" "warn" "Skipped optional ML extras check without Python" "Install optional ML extras with uv sync --project api --extra ml."
+    return
+  fi
+  local extra_name extra_status
+  while IFS='=' read -r extra_name extra_status; do
+    [[ -n "${extra_name}" ]] || continue
+    if [[ "${extra_status}" == "installed" ]]; then
+      add_check "ml_${extra_name}" "pass" "Optional ML extra ${extra_name} is installed" "Detected via Python importlib."
+    else
+      add_check "ml_${extra_name}" "warn" "Optional ML extra ${extra_name} is not installed" "Core readiness is unaffected; install with uv sync --project api --extra ml."
+    fi
+  done < <(
+    cd "${API_DIR}" && "${py}" - <<'PY' 2>/dev/null || true
+import importlib.util
+
+for module in ("sentence_transformers", "docling"):
+    status = "installed" if importlib.util.find_spec(module) is not None else "missing"
+    print(f"{module}={status}")
+PY
+  )
+}
+
 check_command() {
   local id="$1"
   local label="$2"
@@ -185,21 +211,131 @@ check_port() {
   fi
 }
 
-check_data_dir() {
-  local data_dir="${JR_DATA_DIR:-${ROOT_DIR}/data}"
-  local parent
-  parent="$(dirname "${data_dir}")"
-  if [[ -d "${data_dir}" && -w "${data_dir}" ]]; then
-    add_check "data_dir" "pass" "Data directory is writable" "${data_dir}"
-  elif [[ ! -e "${data_dir}" && -w "${parent}" ]]; then
-    add_check "data_dir" "pass" "Data directory can be created" "${data_dir}"
+is_truthy() {
+  local lowered
+  lowered="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  [[ "${lowered}" =~ ^(1|true|yes|on)$ ]]
+}
+
+is_falsy() {
+  local lowered
+  lowered="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  [[ "${lowered}" =~ ^(0|false|no|off)$ ]]
+}
+
+check_writable_dir() {
+  local id="$1"
+  local label="$2"
+  local dir_path="$3"
+  if [[ -d "${dir_path}" ]]; then
+    if [[ -w "${dir_path}" ]]; then
+      add_check "${id}" "pass" "${label} is writable" "${dir_path}"
+    else
+      add_check "${id}" "fail" "${label} is not writable" "${dir_path}"
+    fi
+    return
+  fi
+  if [[ -e "${dir_path}" ]]; then
+    add_check "${id}" "fail" "${label} path exists and is not a directory" "${dir_path}"
+    return
+  fi
+  local ancestor
+  ancestor="$(dirname "${dir_path}")"
+  while [[ ! -e "${ancestor}" && "${ancestor}" != "/" && "${ancestor}" != "." ]]; do
+    local next_ancestor
+    next_ancestor="$(dirname "${ancestor}")"
+    [[ "${next_ancestor}" == "${ancestor}" ]] && break
+    ancestor="${next_ancestor}"
+  done
+  if [[ -d "${ancestor}" && -w "${ancestor}" ]]; then
+    add_check "${id}" "pass" "${label} can be created" "${dir_path} (writable ancestor: ${ancestor})"
   else
-    add_check "data_dir" "fail" "Data directory is not writable" "${data_dir}"
+    add_check "${id}" "fail" "${label} is not writable" "${dir_path}"
   fi
 }
 
+check_data_dir() {
+  local data_dir="${JR_DATA_DIR:-${ROOT_DIR}/data}"
+  check_writable_dir "data_dir" "Data directory" "${data_dir}"
+  if [[ -n "${JR_DATA_DIR:-}" ]]; then
+    if [[ -d "${API_DIR}/data" && -w "${API_DIR}/data" ]]; then
+      add_check "api_data_dir" "pass" "API data directory is writable (unused while JR_DATA_DIR is set)" "${API_DIR}/data"
+    else
+      add_check "api_data_dir" "pass" "API data directory is unused because JR_DATA_DIR is set" "JR_DATA_DIR=${JR_DATA_DIR}"
+    fi
+  else
+    check_writable_dir "api_data_dir" "API data directory" "${API_DIR}/data"
+  fi
+}
+
+check_watch_dirs() {
+  if [[ -z "${AUTORAG_WATCH_DIRS:-}" ]]; then
+    return
+  fi
+  local py
+  py="$(python_bin 2>/dev/null || true)"
+  if [[ -z "${py}" ]]; then
+    add_check "watch_dirs" "warn" "Skipped AUTORAG_WATCH_DIRS check without Python" "${AUTORAG_WATCH_DIRS}"
+    return
+  fi
+  local result
+  result="$("${py}" - "${AUTORAG_WATCH_DIRS}" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+raw = sys.argv[1]
+parts = []
+for chunk in raw.split(","):
+    chunk = chunk.strip()
+    if not chunk:
+        continue
+    for item in chunk.split(os.pathsep):
+        item = item.strip()
+        if item:
+            parts.append(item)
+
+if not parts:
+    print("empty")
+    raise SystemExit(0)
+
+issues = []
+ok_count = 0
+for item in parts:
+    p = Path(os.path.expanduser(item))
+    if not p.exists():
+        issues.append(f"missing:{p}")
+    elif not p.is_dir():
+        issues.append(f"not_dir:{p}")
+    else:
+        try:
+            with os.scandir(p) as it:
+                next(it, None)
+            ok_count += 1
+        except OSError as exc:
+            issues.append(f"unreadable:{p} ({exc})")
+
+if issues:
+    print("warn|" + "; ".join(issues))
+else:
+    print(f"pass|{ok_count} directory(s) readable")
+PY
+  )"
+  case "${result}" in
+    empty)
+      return
+      ;;
+    pass\|*)
+      add_check "watch_dirs" "pass" "Configured watched directories are readable" "${result#pass|}"
+      ;;
+    warn\|*)
+      add_check "watch_dirs" "warn" "One or more AUTORAG_WATCH_DIRS entries are unavailable" "${result#warn|}"
+      ;;
+  esac
+}
+
 check_auth_env() {
-  if [[ "${AUTORAG_AUTH_ENABLED:-false}" =~ ^(1|true|yes)$ ]] && [[ -z "${AUTORAG_API_KEYS:-}" ]]; then
+  if is_truthy "${AUTORAG_AUTH_ENABLED:-false}" && [[ -z "${AUTORAG_API_KEYS:-}" ]]; then
     add_check "auth_keys" "fail" "Auth is enabled but AUTORAG_API_KEYS is empty" "Set AUTORAG_API_KEYS before exposing the API."
   else
     add_check "auth_keys" "pass" "Auth environment is internally consistent" "AUTORAG_AUTH_ENABLED=${AUTORAG_AUTH_ENABLED:-false}"
@@ -214,11 +350,11 @@ check_security_posture() {
   local wildcard_cors=0
   local default_rate="true"
 
-  [[ "${AUTORAG_EXPOSE:-false}" =~ ^(1|true|yes)$ ]] && exposed=1
-  [[ "${AUTORAG_AUTH_ENABLED:-false}" =~ ^(1|true|yes)$ ]] && auth_enabled=1
+  is_truthy "${AUTORAG_EXPOSE:-false}" && exposed=1
+  is_truthy "${AUTORAG_AUTH_ENABLED:-false}" && auth_enabled=1
   [[ -n "${AUTORAG_API_KEYS:-}" ]] && keys_configured=1
-  [[ "${JR_DEMO_MODE:-false}" =~ ^(1|true|yes)$ ]] && default_rate="false"
-  if [[ "${AUTORAG_RATE_LIMIT_ENABLED:-${default_rate}}" =~ ^(0|false|no)$ ]]; then
+  is_truthy "${JR_DEMO_MODE:-false}" && default_rate="false"
+  if is_falsy "${AUTORAG_RATE_LIMIT_ENABLED:-${default_rate}}"; then
     rate_enabled=0
   fi
   case ",${AUTORAG_ALLOWED_ORIGINS:-}," in
@@ -239,7 +375,7 @@ check_security_posture() {
 }
 
 check_provider() {
-  if [[ "${JR_DOCTOR_SKIP_PROVIDERS:-0}" =~ ^(1|true|yes)$ ]]; then
+  if is_truthy "${JR_DOCTOR_SKIP_PROVIDERS:-0}"; then
     add_check "local_providers" "warn" "Local provider check skipped" "Unset JR_DOCTOR_SKIP_PROVIDERS to check Ollama and LM Studio."
     return
   fi
@@ -322,11 +458,13 @@ check_bun
 check_python
 check_uv
 check_api_dependencies
+check_ml_extras
 check_command "ocr_tesseract" "Tesseract OCR" "tesseract" "Install tesseract for scanned PDF OCR."
 check_command "ocr_poppler" "Poppler PDF tools" "pdftotext" "Install poppler for PDF text extraction and preview."
 check_port "port_api" "API" "${API_PORT:-8000}"
 check_port "port_web" "Web" "${PORT:-3000}"
 check_data_dir
+check_watch_dirs
 check_auth_env
 check_security_posture
 check_provider

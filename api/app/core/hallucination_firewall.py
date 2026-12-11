@@ -24,6 +24,7 @@ class FirewallResult:
     total_claims: int
     pass_rate: float
     details: dict = field(default_factory=dict)
+    claim_verifications: list[dict] = field(default_factory=list)
 
 
 class HallucinationFirewall:
@@ -51,6 +52,37 @@ class HallucinationFirewall:
         'of', 'in', 'on', 'at', 'by', 'with', 'from', 'as', 'into', 'through',
     }
 
+    _TOKEN_RE = re.compile(r"\b[a-z0-9]+(?:[./%-][a-z0-9]+)*%?")
+    # Leading +/- is treated as a sign only after start-of-string or delimiter
+    # whitespace/punctuation so hyphenated ranges like "5-10" or "5%-10%" parse
+    # as {"5", "10"} rather than {"5", "-10"}.
+    _NUMBER_RE = re.compile(
+        r"(?:(?<=^)|(?<=[\s(\[:,=]))[+-]?\d+(?:[,.]\d+)*(?:%)?|(?<!\w)\d+(?:[,.]\d+)*(?:%)?"
+    )
+    # Quantity-aware numeric token extractor for claim verification:
+    # preserves version strings (v2.1), % suffixes (50% != 50), and signed
+    # currency (-$500 != $500) while normalizing equivalent floats (1000.0 == 1000).
+    _NUMERIC_TOKEN_RE = re.compile(
+        r"(?P<version>\bv\d+(?:\.\d+)+\b)"
+        r"|(?:(?P<lead_sign>(?:(?<=^)|(?<=[\s(\[:,=]))[+-])\s*(?P<curr_after>[$€£])?"
+        r"|(?P<curr_before>[$€£])\s*(?P<sign_after>[+-])?)?"
+        r"(?<!\w)(?P<num>\d+(?:,\d{3})*(?:\.\d+)*)(?P<pct>%?)",
+        re.IGNORECASE,
+    )
+    _NEGATION_RE = re.compile(
+        r"\b(?:not|no|never|without|cannot|can't|won't|isn't|aren't|doesn't|didn't|wasn't|weren't|neither|nor)\b",
+        re.IGNORECASE,
+    )
+    _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+    _SENTENCE_PARTS_RE = re.compile(r"((?<=[.!?])\s+|\n+)")
+    _CITATION_PATTERNS = (
+        ("slot", re.compile(r"\[Source:\s*(\d+)\]")),
+        ("slot", re.compile(r"\[(\d+)\]")),
+        ("ref", re.compile(r"\(Doc:\s*([^\)]+)\)")),
+        ("ref", re.compile(r"\(Source:\s*([^\)]+)\)")),
+        ("id", re.compile(r"ChunkID:\s*([^\s\]\)]+)")),
+    )
+
     def __init__(
         self,
         strict_mode: bool = False,
@@ -69,13 +101,81 @@ class HallucinationFirewall:
         self.min_pass_rate = min_pass_rate
 
     def _tokenize(self, text: str) -> set[str]:
-        """Tokenize and filter stopwords."""
-        words = re.findall(r'\b[a-z]+\b', text.lower())
-        return {w for w in words if w not in self.STOPWORDS and len(w) > 2}
+        """Tokenize content words plus numeric/version/date/percentage tokens."""
+        tokens = self._TOKEN_RE.findall(text.lower())
+        result: set[str] = set()
+        for token in tokens:
+            if any(ch.isdigit() for ch in token):
+                result.add(token)
+            elif token not in self.STOPWORDS and len(token) > 2:
+                result.add(token)
+        return result
+
+    @staticmethod
+    def _normalize_numeric_part(raw_num: str) -> str:
+        """Normalize comma-grouped and trailing-zero floats (1,000.00 -> 1000)."""
+        cleaned = raw_num.replace(",", "")
+        if cleaned.count(".") > 1:
+            return cleaned
+        if "." in cleaned:
+            int_part, frac_part = cleaned.split(".", 1)
+            frac_part = frac_part.rstrip("0")
+            int_part = int_part.lstrip("0") or "0"
+            return f"{int_part}.{frac_part}" if frac_part else int_part
+        return cleaned.lstrip("0") or "0"
+
+    def _extract_numbers(self, text: str) -> set[str]:
+        """Extract normalized bare numeric literals (commas and trailing % stripped)."""
+        nums: set[str] = set()
+        for raw in self._NUMBER_RE.findall(text):
+            cleaned = raw.replace(",", "").rstrip("%")
+            if cleaned:
+                nums.add(cleaned)
+        return nums
+
+    def _extract_numeric_tokens(self, text: str) -> set[str]:
+        """Extract normalized quantity/version tokens preserving %, currency, and sign."""
+        tokens: set[str] = set()
+        for match in self._NUMERIC_TOKEN_RE.finditer(text):
+            version = match.group("version")
+            if version:
+                tokens.add(version.lower())
+                continue
+            raw_num = match.group("num")
+            if not raw_num:
+                continue
+            normalized = self._normalize_numeric_part(raw_num)
+            sign = match.group("lead_sign") or match.group("sign_after") or ""
+            currency = match.group("curr_after") or match.group("curr_before") or ""
+            pct = match.group("pct") or ""
+            prefix_sign = "-" if sign == "-" and normalized != "0" else ""
+            tokens.add(f"{prefix_sign}{currency}{normalized}{pct}")
+        return tokens
+
+    def _is_negated(self, text: str) -> bool:
+        return bool(self._NEGATION_RE.search(text))
+
+    def _extract_citations_typed(self, sentence: str) -> list[tuple[str, str, str]]:
+        """Return list of (kind, citation_key, matched_text) tuples."""
+        matches: list[tuple[str, str, str]] = []
+        for kind, pattern in self._CITATION_PATTERNS:
+            for match in pattern.finditer(sentence):
+                matches.append((kind, match.group(1).strip(), match.group(0)))
+        return matches
+
+    def _extract_citations(self, sentence: str) -> list[tuple[str, str]]:
+        """Return list of (citation_key, matched_text) tuples."""
+        return [(key, text) for _, key, text in self._extract_citations_typed(sentence)]
+
+    def _strip_citations(self, sentence: str, citations: list[tuple[str, str]]) -> str:
+        cleaned = sentence
+        for _, marker in citations:
+            cleaned = cleaned.replace(marker, "")
+        return cleaned
 
     def _has_citation(self, sentence: str) -> bool:
         """Check if sentence has citation markers."""
-        return bool(re.search(r'\[\d+\]|\(Doc:|\(Source:|ChunkID:', sentence))
+        return bool(self._extract_citations(sentence))
 
     def _is_meta_sentence(self, sentence: str) -> bool:
         """Check if sentence is metadata/header, not a claim."""
@@ -86,6 +186,32 @@ class HallucinationFirewall:
             or len(sentence.split()) < 4
         )
 
+    def _polarity_consistent(
+        self,
+        claim_terms: set[str],
+        claim_negated: bool,
+        candidate_sentences: list[tuple[set[str], bool]],
+    ) -> bool:
+        """Check whether the best-matching evidence sentence(s) agree on negation polarity."""
+        if not candidate_sentences:
+            return False
+        best_overlap = 0.0
+        best_polarities: list[bool] = []
+        for sent_terms, sent_negated in candidate_sentences:
+            if not sent_terms:
+                continue
+            ov = len(claim_terms & sent_terms) / len(claim_terms) if claim_terms else 0.0
+            if ov <= 0.0:
+                continue
+            if ov > best_overlap + 1e-9:
+                best_overlap = ov
+                best_polarities = [sent_negated]
+            elif abs(ov - best_overlap) <= 1e-9:
+                best_polarities.append(sent_negated)
+        if not best_polarities:
+            return False
+        return claim_negated in best_polarities
+
     def verify(
         self,
         answer: str,
@@ -94,61 +220,221 @@ class HallucinationFirewall:
     ) -> FirewallResult:
         """Verify answer against source chunks.
 
-        Args:
-            answer: Generated answer to verify
-            chunks: Source evidence chunks
-            query: Original user query
-
-        Returns:
-            FirewallResult with verification details
+        When a sentence cites specific chunk(s) like ``[1]``, support is
+        verified specifically against those cited chunks (requiring lexical
+        overlap, numeric consistency, and polarity consistency). Uncited
+        sentences fall back to checking overlap and consistency across all
+        chunks. A bare citation marker alone never approves an unsupported
+        claim.
         """
-        chunk_texts = [c.snippet.lower() for c in chunks]
-        all_source_terms = set()
-        for text in chunk_texts:
-            all_source_terms.update(self._tokenize(text))
+        # Precompute per-chunk terms, numeric tokens, and sentence-level polarity
+        chunk_features: list[tuple[EvidenceChunk, set[str], set[str], list[tuple[set[str], bool]]]] = []
+        all_source_terms: set[str] = set()
+        all_source_numbers: set[str] = set()
+        all_source_sentences: list[tuple[set[str], bool]] = []
+        # Store 1-based numeric citation slots first and keep chunk IDs and titles
+        # separate so a document titled "1" can never overwrite citation slot [1],
+        # and multiple chunks sharing a title all resolve together.
+        slot_lookup: dict[str, int] = {}
+        id_lookup: dict[str, int] = {}
+        title_lookup: dict[str, list[int]] = {}
 
-        sentences = re.split(r'(?<=[.!?])\s+', answer)
+        for idx, chunk in enumerate(chunks):
+            snippet = chunk.snippet or ""
+            terms = self._tokenize(snippet)
+            numbers = self._extract_numeric_tokens(snippet)
+            sent_list = [
+                (self._tokenize(s), self._is_negated(s))
+                for s in self._SENTENCE_SPLIT_RE.split(snippet)
+                if s.strip()
+            ]
+            chunk_features.append((chunk, terms, numbers, sent_list))
+            all_source_terms.update(terms)
+            all_source_numbers.update(numbers)
+            all_source_sentences.extend(sent_list)
+
+            slot_lookup[str(idx + 1)] = idx
+            if chunk.id:
+                id_lookup.setdefault(str(chunk.id), idx)
+                id_lookup.setdefault(str(chunk.id).lower(), idx)
+            explicit_chunk_id = getattr(chunk, "chunk_id", None)
+            if explicit_chunk_id:
+                id_lookup.setdefault(str(explicit_chunk_id), idx)
+                id_lookup.setdefault(str(explicit_chunk_id).lower(), idx)
+            if chunk.title:
+                title_key = chunk.title.strip().lower()
+                if title_key:
+                    title_lookup.setdefault(title_key, []).append(idx)
+
+        parts = self._SENTENCE_PARTS_RE.split(answer)
 
         flagged: list[str] = []
         verified_count = 0
         claim_count = 0
         per_sentence_details: list[dict] = []
+        claim_verifications: list[dict] = []
+        cleaned_parts: list[str] = list(parts)
 
-        for sentence in sentences:
-            sentence = sentence.strip()
+        for part_idx in range(0, len(parts), 2):
+            raw_part = parts[part_idx]
+            sentence = raw_part.strip()
 
             if self._is_meta_sentence(sentence):
                 continue
 
             claim_count += 1
 
-            has_citation = self._has_citation(sentence)
+            typed_citations = self._extract_citations_typed(sentence)
+            citations = [(key, text) for _, key, text in typed_citations]
+            has_citation = bool(citations)
+            clean_sentence = self._strip_citations(sentence, citations) if has_citation else sentence
+            sentence_terms = self._tokenize(clean_sentence)
+            claim_numbers = self._extract_numeric_tokens(clean_sentence)
+            claim_negated = self._is_negated(clean_sentence)
 
-            sentence_terms = self._tokenize(sentence)
-            overlap = len(sentence_terms & all_source_terms) / len(sentence_terms) if sentence_terms else 0.0
+            cited_indices: list[int] = []
+            all_citations_valid = True
+            if has_citation:
+                for kind, key, _ in typed_citations:
+                    matched_list: list[int] = []
+                    if kind == "slot":
+                        slot_idx = slot_lookup.get(key)
+                        if slot_idx is not None:
+                            matched_list.append(slot_idx)
+                    elif kind == "id":
+                        id_idx = id_lookup.get(key)
+                        if id_idx is None:
+                            id_idx = id_lookup.get(key.lower())
+                        if id_idx is None:
+                            id_idx = slot_lookup.get(key)
+                        if id_idx is not None:
+                            matched_list.append(id_idx)
+                    else:
+                        # (Doc: ...) / (Source: ...) reference: numeric slots first, then IDs,
+                        # then exact title list, then all title substring matches.
+                        lowered_key = key.lower()
+                        if key in slot_lookup:
+                            matched_list.append(slot_lookup[key])
+                        elif key in id_lookup:
+                            matched_list.append(id_lookup[key])
+                        elif lowered_key in id_lookup:
+                            matched_list.append(id_lookup[lowered_key])
+                        elif lowered_key in title_lookup:
+                            matched_list.extend(title_lookup[lowered_key])
+                        elif lowered_key and not key.isdigit():
+                            for idx, (chunk, _, _, _) in enumerate(chunk_features):
+                                if lowered_key in (chunk.title or "").lower():
+                                    matched_list.append(idx)
 
-            is_supported = has_citation or overlap >= self.min_overlap
+                    if not matched_list:
+                        all_citations_valid = False
+                    else:
+                        for matched_idx in matched_list:
+                            if matched_idx not in cited_indices:
+                                cited_indices.append(matched_idx)
+
+            invalid_citation = has_citation and (not all_citations_valid or not cited_indices)
+            if has_citation:
+                if invalid_citation or not sentence_terms:
+                    overlap = 0.0
+                    numeric_consistent = False
+                    polarity_consistent = False
+                    is_supported = False
+                else:
+                    cited_terms: set[str] = set()
+                    cited_numbers: set[str] = set()
+                    cited_sentences: list[tuple[set[str], bool]] = []
+                    for c_idx in cited_indices:
+                        _, c_terms, c_nums, c_sents = chunk_features[c_idx]
+                        cited_terms.update(c_terms)
+                        cited_numbers.update(c_nums)
+                        cited_sentences.extend(c_sents)
+
+                    overlap = len(sentence_terms & cited_terms) / len(sentence_terms)
+                    numeric_consistent = claim_numbers.issubset(cited_numbers)
+                    polarity_consistent = self._polarity_consistent(
+                        sentence_terms, claim_negated, cited_sentences
+                    )
+                    is_supported = (
+                        overlap >= self.min_overlap
+                        and numeric_consistent
+                        and polarity_consistent
+                    )
+            else:
+                if not chunks or not sentence_terms:
+                    overlap = 0.0
+                    numeric_consistent = False
+                    polarity_consistent = False
+                    is_supported = False
+                else:
+                    overlap = len(sentence_terms & all_source_terms) / len(sentence_terms)
+                    numeric_consistent = claim_numbers.issubset(all_source_numbers)
+                    polarity_consistent = self._polarity_consistent(
+                        sentence_terms, claim_negated, all_source_sentences
+                    )
+                    is_supported = (
+                        overlap >= self.min_overlap
+                        and numeric_consistent
+                        and polarity_consistent
+                    )
+
+            cited_source_ids = [chunks[i].id for i in cited_indices]
+            cited_doc_ids: list[str] = []
+            for c_idx in cited_indices:
+                chunk_obj = chunks[c_idx]
+                src_docs = getattr(chunk_obj, "source_document_ids", ()) or ()
+                if src_docs:
+                    for doc_id in src_docs:
+                        doc_id_str = str(doc_id)
+                        if doc_id_str and doc_id_str not in cited_doc_ids:
+                            cited_doc_ids.append(doc_id_str)
+                else:
+                    doc_id_val = getattr(chunk_obj, "doc_id", None)
+                    if doc_id_val:
+                        doc_id_str = str(doc_id_val)
+                        if doc_id_str not in cited_doc_ids:
+                            cited_doc_ids.append(doc_id_str)
+
+            if invalid_citation:
+                claim_status = "invalid_citation"
+            elif is_supported:
+                claim_status = "supported"
+            else:
+                claim_status = "unsupported"
 
             detail = {
                 "sentence": sentence[:100] + "..." if len(sentence) > 100 else sentence,
                 "has_citation": has_citation,
+                "cited_chunks": cited_source_ids,
                 "term_overlap": round(overlap, 3),
+                "numeric_consistent": numeric_consistent,
+                "polarity_consistent": polarity_consistent,
                 "supported": is_supported,
             }
             per_sentence_details.append(detail)
+            claim_verifications.append({
+                "claim": sentence,
+                "status": claim_status,
+                "cited_source_ids": cited_source_ids,
+                "cited_doc_ids": cited_doc_ids,
+                "term_overlap": round(overlap, 3),
+                "numeric_consistent": numeric_consistent,
+                "polarity_consistent": polarity_consistent,
+                "has_citation": has_citation,
+            })
 
             if is_supported:
                 verified_count += 1
             else:
                 flagged.append(sentence)
+                if self.strict_mode and not sentence.startswith("[UNVERIFIED]"):
+                    leading_len = len(raw_part) - len(raw_part.lstrip())
+                    trailing_len = len(raw_part) - len(raw_part.rstrip())
+                    leading_ws = raw_part[:leading_len]
+                    trailing_ws = raw_part[len(raw_part) - trailing_len:] if trailing_len else ""
+                    cleaned_parts[part_idx] = f"{leading_ws}[UNVERIFIED] {sentence}{trailing_ws}"
 
-        cleaned = answer
-        if self.strict_mode and flagged:
-            for claim in flagged:
-                cleaned = cleaned.replace(
-                    claim,
-                    f"[UNVERIFIED] {claim}"
-                )
+        cleaned = "".join(cleaned_parts) if (self.strict_mode and flagged) else answer
 
         pass_rate = verified_count / max(claim_count, 1)
 
@@ -165,6 +451,7 @@ class HallucinationFirewall:
                 "meets_threshold": pass_rate >= self.min_pass_rate,
                 "per_sentence": per_sentence_details[:10],  # Limit for logs
             },
+            claim_verifications=claim_verifications,
         )
 
 

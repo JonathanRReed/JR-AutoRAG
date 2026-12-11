@@ -1,23 +1,29 @@
 """Cache management API routes."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
+from starlette.concurrency import run_in_threadpool
 
 from ..core.artifact_builder import get_artifact_builder
+from ..core.audit import AuditAction
 from ..core.cache import get_cache_manager
+from ..core.ingest import _INDEX_LOCK
+from ..core.persistence import get_disk_embedding_cache, get_disk_query_cache
 from ..services import ServiceContainer, get_container
+from . import audit_trail
 
 router = APIRouter(prefix="/api/cache", tags=["cache"])
 
 
 @router.delete("/clear", status_code=200)
 async def clear_cache(
+    request: Request,
     include_disk: bool = True,
     container: ServiceContainer = Depends(get_container),
 ):
     """Clear all cached indexes and query results.
 
     Args:
-        include_disk: If True, also delete persisted index files on disk.
+        include_disk: If True, also delete persisted index files and disk query cache.
 
     Returns:
         Status and confirmation message.
@@ -31,9 +37,17 @@ async def clear_cache(
         # Reset artifact builder state (G4)
         get_artifact_builder().reset()
     finally:
+        if include_disk:
+            get_disk_query_cache().clear()
+            get_disk_embedding_cache().clear()
         # Clear retrieval engine cache (both in-memory and optionally disk),
         # also when a saved graph file could not be removed.
         container.retrieval_engine.clear_cache(include_disk=include_disk)
+
+    audit_trail.record(request, AuditAction.SYSTEM, {
+        "action": "cache_clear",
+        "include_disk": include_disk,
+    })
 
     return {
         "status": "cleared",
@@ -66,7 +80,10 @@ async def cache_status(container: ServiceContainer = Depends(get_container)):
 
 
 @router.post("/rebuild", status_code=200)
-async def rebuild_index(container: ServiceContainer = Depends(get_container)):
+async def rebuild_index(
+    request: Request,
+    container: ServiceContainer = Depends(get_container),
+):
     """Force a full index rebuild.
 
     This will clear existing index and rebuild from all documents.
@@ -74,11 +91,31 @@ async def rebuild_index(container: ServiceContainer = Depends(get_container)):
     Returns:
         Status and new index statistics.
     """
-    container.retrieval_engine.clear_cache(include_disk=True)
-    container.retrieval_engine.build()
+
+    def _do_rebuild() -> tuple[int, str]:
+        with _INDEX_LOCK:
+            container.retrieval_engine.clear_cache(include_disk=True)
+            container.retrieval_engine.build()
+            orchestrator = getattr(container, "orchestrator", None)
+            sync_derived = getattr(orchestrator, "sync_derived_from_retriever", None)
+            if callable(sync_derived):
+                sync_derived()
+            get_cache_manager().queries.clear()
+            get_disk_query_cache().clear()
+            return (
+                len(container.retrieval_engine._chunks),
+                container.retrieval_engine.get_corpus_version(),
+            )
+
+    chunk_count, corpus_version = await run_in_threadpool(_do_rebuild)
+    audit_trail.record(request, AuditAction.SYSTEM, {
+        "action": "index_rebuild",
+        "chunk_count": chunk_count,
+        "corpus_version": corpus_version,
+    })
 
     return {
         "status": "rebuilt",
-        "chunk_count": len(container.retrieval_engine._chunks),
-        "corpus_version": container.retrieval_engine.get_corpus_version(),
+        "chunk_count": chunk_count,
+        "corpus_version": corpus_version,
     }

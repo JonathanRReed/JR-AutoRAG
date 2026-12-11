@@ -6,9 +6,13 @@ WORKDIR /app
 COPY package.json bun.lock* ./
 RUN bun install --frozen-lockfile
 
-COPY . .
+COPY bunfig.toml tsconfig.json ./
+COPY styles ./styles
+COPY src ./src
 
 ENV NODE_ENV=production
 EXPOSE 3000
+
+USER bun
 
 CMD ["bun", "start"]

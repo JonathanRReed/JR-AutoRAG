@@ -1,12 +1,12 @@
 import { useState, useMemo } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { InlineHint } from "@/components/ui/shared";
 import {
     Activity,
     ClipboardList,
     Inbox,
-    Timer,
-    Info,
     Sparkles,
     Search,
     ChevronDown,
@@ -16,7 +16,7 @@ import {
     Filter,
     FileText,
 } from "lucide-react";
-import { GaugeRing, DurationBar } from "./LiveMetricsChart";
+import { GaugeRing } from "./LiveMetricsChart";
 import type { TraceOut, PipelineStep } from "@/types";
 
 interface TraceLogProps {
@@ -25,18 +25,6 @@ interface TraceLogProps {
     evaluationSummary: string;
     traces: TraceOut[];
     formatNumber: (value?: number) => string;
-}
-
-function InlineHint({ label, detail }: { label: string; detail: string }) {
-    return (
-        <span
-            className="inline-flex items-center gap-2 rounded-full bg-muted px-2.5 py-1 text-[11px] font-medium text-muted-foreground"
-            title={detail}
-        >
-            <Info className="h-3.5 w-3.5 text-muted-foreground" />
-            <span className="truncate">{label}</span>
-        </span>
-    );
 }
 
 function MiniTimeline({ steps }: { steps: PipelineStep[] }) {
@@ -56,7 +44,7 @@ function MiniTimeline({ steps }: { steps: PipelineStep[] }) {
                 return (
                     <div
                         key={idx}
-                        className={`h-2 rounded-full transition-all ${isComplete ? "bg-primary" : isSkipped ? "bg-muted" : "bg-secondary"
+                        className={`h-1.5 rounded-full transition-[width] duration-200 ease-[var(--ease-out)] ${isComplete ? "bg-primary" : isSkipped ? "bg-muted" : "bg-secondary"
                             }`}
                         style={{ width: `${width}%`, minWidth: 8 }}
                         title={`${step.name}: ${step.duration_ms?.toFixed(0) || 0}ms`}
@@ -82,12 +70,12 @@ function TraceCard({ trace, formatNumber }: { trace: TraceOut; formatNumber: (va
     const qualityLabel = coverage > 0.7 ? "High" : coverage > 0.4 ? "Medium" : "Low";
 
     return (
-        <div className="glass-card rounded-lg p-4 transition-all hover:shadow-lg">
+        <div className="rounded-lg border border-border bg-card p-4 transition-colors hover:border-border">
             <div className="flex items-start justify-between gap-4">
-                <div className="flex-1 min-w-0">
-                    <p className="font-medium text-foreground truncate">{trace.prompt}</p>
-                    <p className="mt-1 text-sm text-muted-foreground line-clamp-2">
-                        {trace.answer.slice(0, 150)}...
+                <div className="min-w-0 flex-1">
+                    <p className="truncate font-medium text-foreground">{trace.prompt}</p>
+                    <p className="mt-1 line-clamp-2 text-sm text-muted-foreground">
+                        {trace.answer.slice(0, 160)}{trace.answer.length > 160 ? "..." : ""}
                     </p>
                 </div>
                 <button
@@ -95,15 +83,15 @@ function TraceCard({ trace, formatNumber }: { trace: TraceOut; formatNumber: (va
                     onClick={() => setExpanded(!expanded)}
                     aria-expanded={expanded}
                     aria-controls={`trace-details-${trace.id}`}
-                    className="shrink-0 flex items-center gap-1 rounded-md border border-border/60 px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/40 transition-colors"
+                    className="flex shrink-0 items-center gap-1 rounded-md border border-border/70 px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
                 >
                     {expanded ? (
                         <>
-                            Less <ChevronUp className="h-3 w-3" />
+                            Less <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
                         </>
                     ) : (
                         <>
-                            More <ChevronDown className="h-3 w-3" />
+                            More <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
                         </>
                     )}
                 </button>
@@ -115,28 +103,28 @@ function TraceCard({ trace, formatNumber }: { trace: TraceOut; formatNumber: (va
                 </div>
             )}
 
-            <div className="mt-3 flex flex-wrap items-center gap-3">
+            <div className="mt-3 flex flex-wrap items-center gap-2.5">
                 <div className="flex items-center gap-2">
-                    <GaugeRing value={coverage * 100} size={32} strokeWidth={3} showValue={false} />
+                    <GaugeRing value={coverage * 100} size={30} strokeWidth={3} showValue={false} />
                     <div className="text-xs">
-                        <span className={`font-semibold ${coverageColor}`}>
+                        <span className={`font-mono font-semibold tabular-nums ${coverageColor}`}>
                             {(coverage * 100).toFixed(0)}%
                         </span>
-                        <span className="text-muted-foreground ml-1">coverage</span>
+                        <span className="ml-1 text-muted-foreground">coverage</span>
                     </div>
                 </div>
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-1 text-xs text-muted-foreground">
-                    <FileText className="h-3 w-3" />
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-0.5 font-mono text-xs tabular-nums text-muted-foreground">
+                    <FileText className="h-3 w-3" aria-hidden="true" />
                     {formatNumber(tokens)} tokens
                 </span>
                 {duration > 0 && (
-                    <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-1 text-xs text-muted-foreground">
-                        <Clock className="h-3 w-3" />
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-0.5 font-mono text-xs tabular-nums text-muted-foreground">
+                        <Clock className="h-3 w-3" aria-hidden="true" />
                         {duration.toFixed(0)}ms
                     </span>
                 )}
-                <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${coverage > 0.7 ? "bg-primary/10 text-primary" :
-                    coverage > 0.4 ? "bg-secondary/10 text-foreground" :
+                <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ${coverage > 0.7 ? "bg-primary/10 text-primary" :
+                    coverage > 0.4 ? "bg-secondary/15 text-foreground" :
                         "bg-destructive/10 text-destructive"
                     }`}>
                     {qualityLabel} quality
@@ -144,49 +132,52 @@ function TraceCard({ trace, formatNumber }: { trace: TraceOut; formatNumber: (va
             </div>
 
             {expanded && (
-                <div className="mt-4 space-y-4 border-t border-border/60 pt-4 fade-in">
+                <div
+                    id={`trace-details-${trace.id}`}
+                    className="fade-in mt-4 space-y-4 border-t border-border/60 pt-4"
+                >
                     <div>
-                        <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">Full Answer</p>
-                        <p className="mt-2 text-sm text-foreground whitespace-pre-wrap leading-relaxed">
+                        <p className="text-xs font-medium text-muted-foreground">Full answer</p>
+                        <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-foreground">
                             {trace.answer}
                         </p>
                     </div>
 
                     {trace.steps && trace.steps.length > 0 && (
                         <div>
-                            <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">
-                                Pipeline Steps ({trace.steps.length})
+                            <p className="text-xs font-medium text-muted-foreground">
+                                Pipeline steps ({trace.steps.length})
                             </p>
                             <div className="mt-2 space-y-2">
                                 {trace.steps.map((step, idx) => (
                                     <div
                                         key={idx}
-                                        className={`step-card ${step.status === "error" ? "failed" : step.status} rounded-md border border-border/60 bg-card/50 p-3`}
+                                        className={`step-card ${step.status === "error" ? "failed" : step.status} rounded-md border border-border/60 bg-card/60 p-3`}
                                     >
                                         <div className="flex items-center justify-between gap-2">
                                             <div className="flex items-center gap-2">
                                                 {["completed", "passed", "repaired"].includes(step.status) ? (
-                                                    <CheckCircle2 className="h-4 w-4 text-primary" />
+                                                    <CheckCircle2 className="h-4 w-4 text-primary" aria-hidden="true" />
                                                 ) : step.status === "failed" ? (
-                                                    <Activity className="h-4 w-4 text-destructive" />
+                                                    <Activity className="h-4 w-4 text-destructive" aria-hidden="true" />
                                                 ) : (
-                                                    <Activity className="h-4 w-4 text-muted-foreground" />
+                                                    <Activity className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
                                                 )}
-                                                <span className="font-medium capitalize text-foreground text-sm">
-                                                    {step.name}
+                                                <span className="text-sm font-medium capitalize text-foreground">
+                                                    {step.name.replace(/_/g, " ")}
                                                 </span>
                                             </div>
-                                            <span className="text-xs text-muted-foreground">
+                                            <span className="font-mono text-xs tabular-nums text-muted-foreground">
                                                 {step.duration_ms < 1 ? "<1ms" : `${step.duration_ms.toFixed(0)}ms`}
                                             </span>
                                         </div>
                                         {step.details && Object.keys(step.details).length > 0 && (
-                                            <div className="mt-2 pt-2 border-t border-border/40">
-                                                <div className="flex flex-wrap gap-2">
+                                            <div className="mt-2 border-t border-border/40 pt-2">
+                                                <div className="flex flex-wrap gap-1.5">
                                                     {Object.entries(step.details).slice(0, 4).map(([key, value]) => (
-                                                        <span key={key} className="inline-flex items-center gap-1 text-[10px] text-muted-foreground bg-muted/50 px-1.5 py-0.5 rounded">
-                                                            <span className="font-medium">{key}:</span>
-                                                            <span>{typeof value === 'number' ? value.toFixed(2) : String(value).slice(0, 20)}</span>
+                                                        <span key={key} className="inline-flex items-center gap-1 rounded bg-muted/60 px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+                                                            <span className="font-medium text-foreground/80">{key}:</span>
+                                                            <span>{typeof value === "number" ? value.toFixed(2) : String(value).slice(0, 24)}</span>
                                                         </span>
                                                     ))}
                                                 </div>
@@ -236,31 +227,30 @@ export function TraceLog({
         return result;
     }, [traces, searchQuery, filterStatus]);
 
+    const hasActiveFilter = Boolean(searchQuery.trim()) || filterStatus !== "all";
+
     return (
-        <Card className="overflow-hidden">
-            <CardHeader className="glass-panel">
+        <Card className="overflow-hidden border-border/70">
+            <CardHeader>
                 <CardTitle className="flex items-center gap-2">
-                    <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary/10">
-                        <ClipboardList className="h-5 w-5 text-primary" />
-                    </div>
-                    <span>Evaluation & Traces</span>
+                    <ClipboardList className="size-4 text-primary" aria-hidden="true" />
+                    <span className="font-editorial text-lg font-medium">Evaluation &amp; Traces</span>
                 </CardTitle>
                 <CardDescription>
-                    Run evaluations and inspect query traces for debugging and optimization.
+                    Run quick smoke checks and inspect step-by-step timings for every query.
                 </CardDescription>
-                <div className="mt-3 flex flex-wrap gap-2">
-                    <InlineHint label="Step 1: Run evaluation" detail="Smoke test sample questions to validate models and retrieval." />
-                    <InlineHint label="Step 2: Inspect traces" detail="Review coverage, tokens, and timings per query." />
-                    <InlineHint label="Step 3: Tune settings" detail="Adjust provider and retrieval settings to improve outcomes." />
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                    <InlineHint label="Smoke test" detail="Run sample questions to verify models and retrieval." />
+                    <InlineHint label="Per-stage timings" detail="Expand any trace to inspect each pipeline step." />
                 </div>
             </CardHeader>
             <CardContent className="space-y-6 p-6">
-                <div className="glass-card rounded-lg p-4">
+                <div className="rounded-lg bg-muted/35 p-4">
                     <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                         <div>
-                            <h4 className="font-semibold text-foreground">Quick Evaluation</h4>
+                            <h4 className="font-medium text-foreground">Quick Evaluation</h4>
                             <p className="text-sm text-muted-foreground">
-                                Run a smoke test with sample questions
+                                Run a short check across sample questions to verify the current setup.
                             </p>
                         </div>
                         <Button
@@ -270,12 +260,12 @@ export function TraceLog({
                         >
                             {isEvaluating ? (
                                 <>
-                                    <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent mr-2" />
+                                    <span className="mr-2 inline-block h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
                                     Running...
                                 </>
                             ) : (
                                 <>
-                                    <Sparkles className="mr-2 h-4 w-4" data-icon="inline-start" />
+                                    <Sparkles className="h-4 w-4" data-icon="inline-start" />
                                     Run Evaluation
                                 </>
                             )}
@@ -283,7 +273,7 @@ export function TraceLog({
                     </div>
 
                     {evaluationSummary && (
-                        <div className="mt-4 rounded-lg border border-border/60 bg-card/60 p-3">
+                        <div className="mt-4 rounded-lg border border-border/60 bg-muted/25 p-3">
                             <p className="text-sm font-medium text-foreground">{evaluationSummary}</p>
                         </div>
                     )}
@@ -291,67 +281,96 @@ export function TraceLog({
 
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
                     <div className="relative flex-1">
-                        <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                        <Search className="absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
                         <input
                             type="text"
                             id="trace-search"
                             value={searchQuery}
                             onChange={(e) => setSearchQuery(e.target.value)}
-                            placeholder="Search traces..."
+                            placeholder="Search prompts or answers..."
                             aria-label="Search traces"
-                            className="w-full rounded-lg border border-border/60 bg-card pl-9 pr-4 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
+                            className="h-9 w-full rounded-md border border-border/80 bg-card pr-4 pl-9 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
                         />
                     </div>
                     <div className="flex items-center gap-2">
-                        <Filter className="h-4 w-4 text-muted-foreground" />
-                        <label htmlFor="quality-filter" className="sr-only">Filter by quality</label>
-                        <select
-                            id="quality-filter"
-                            value={filterStatus}
-                            onChange={(e) => setFilterStatus(e.target.value as typeof filterStatus)}
-                            className="rounded-lg border border-border/60 bg-card px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
-                        >
-                            <option value="all">All Quality</option>
-                            <option value="high">High ({'>'}70%)</option>
-                            <option value="medium">Medium (40-70%)</option>
-                            <option value="low">Low ({'<'}40%)</option>
-                        </select>
+                        <Filter className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
+                        <Select value={filterStatus} onValueChange={(value) => setFilterStatus(value as typeof filterStatus)}>
+                            <SelectTrigger id="quality-filter" aria-label="Filter by quality" className="h-9 w-[170px] bg-card text-sm">
+                                <SelectValue placeholder="All Quality" />
+                            </SelectTrigger>
+                            <SelectContent>
+                                <SelectItem value="all">All Quality</SelectItem>
+                                <SelectItem value="high">High (&gt;70%)</SelectItem>
+                                <SelectItem value="medium">Medium (40-70%)</SelectItem>
+                                <SelectItem value="low">Low (&lt;40%)</SelectItem>
+                            </SelectContent>
+                        </Select>
                     </div>
                 </div>
 
                 <div className="space-y-3">
                     <div className="flex items-center justify-between">
-                        <h4 className="font-semibold text-foreground">
+                        <h4 className="font-medium text-foreground">
                             Recent Traces
-                            <span className="ml-2 rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
+                            <span className="ml-2 rounded-full bg-muted px-2 py-0.5 font-mono text-xs tabular-nums text-muted-foreground">
                                 {filteredTraces.length}
                             </span>
                         </h4>
+                        {hasActiveFilter && (
+                            <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                                onClick={() => {
+                                    setSearchQuery("");
+                                    setFilterStatus("all");
+                                }}
+                            >
+                                Clear filters
+                            </Button>
+                        )}
                     </div>
 
                     {filteredTraces.length === 0 ? (
-                        <div className="glass-card rounded-lg p-8 text-center fade-in">
-                            <Inbox className="mx-auto h-10 w-10 text-muted-foreground" />
+                        <div className="rounded-lg bg-muted/35 p-8 text-center">
+                            <Inbox className="mx-auto h-9 w-9 text-muted-foreground" aria-hidden="true" />
                             <p className="mt-3 font-medium text-foreground">
                                 {traces.length === 0 ? "No traces yet" : "No matching traces"}
                             </p>
                             <p className="mt-1 text-sm text-muted-foreground">
                                 {traces.length === 0
-                                    ? "Run a query to capture one."
-                                    : "Try adjusting your search or filters."
+                                    ? "Run a query to capture your first trace."
+                                    : searchQuery.trim()
+                                        ? `No traces matched "${searchQuery.trim()}".`
+                                        : "No traces matched the selected quality filter."
                                 }
                             </p>
-                            {traces.length === 0 && (
+                            {traces.length === 0 ? (
                                 <div className="mt-4">
                                     <Button variant="secondary" size="sm" onClick={handleEvaluation}>
-                                        <Sparkles className="mr-2 h-4 w-4" data-icon="inline-start" />
+                                        <Sparkles className="h-4 w-4" data-icon="inline-start" />
                                         Run quick evaluation
+                                    </Button>
+                                </div>
+                            ) : (
+                                <div className="mt-4">
+                                    <Button
+                                        type="button"
+                                        variant="outline"
+                                        size="sm"
+                                        onClick={() => {
+                                            setSearchQuery("");
+                                            setFilterStatus("all");
+                                        }}
+                                    >
+                                        Clear filters
                                     </Button>
                                 </div>
                             )}
                         </div>
                     ) : (
-                        <div className="space-y-3 max-h-[600px] overflow-y-auto pr-2 stagger-in">
+                        <div className="max-h-[600px] space-y-3 overflow-y-auto pr-1">
                             {filteredTraces.map(trace => (
                                 <TraceCard
                                     key={trace.id}

@@ -165,14 +165,17 @@ def source_identity(api_root: Path) -> dict:
                            "documents.py", "orchestrator.py")}
     commit = subprocess.run(["git", "-C", str(api_root.parent), "rev-parse", "HEAD"],
                             text=True, capture_output=True, check=False).stdout.strip()
-    dirty = subprocess.run(["git", "-C", str(api_root.parent), "diff", "--quiet"],
-                           check=False).returncode != 0
+    unstaged_dirty = subprocess.run(["git", "-C", str(api_root.parent), "diff", "--quiet"],
+                                    check=False).returncode != 0
+    staged_dirty = subprocess.run(["git", "-C", str(api_root.parent), "diff", "--cached", "--quiet"],
+                                  check=False).returncode != 0
+    dirty = unstaged_dirty or staged_dirty
     return {"checkout_commit": commit, "tracked_worktree_dirty": dirty, "source_sha256": hashes,
             "benchmark_driver_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
 
 
 async def run(fixture: Path, api_root: Path, performance: bool) -> dict:
-    cases = json.loads(fixture.read_text())["cases"]
+    cases = json.loads(fixture.read_text(encoding="utf-8"))["cases"]
     results = []
     with tempfile.TemporaryDirectory(prefix="jr-quality-benchmark-") as directory:
         for case in cases:
@@ -207,7 +210,7 @@ def main():
     encoded = json.dumps(report, indent=2) + "\n"
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(encoded)
+        args.output.write_text(encoded, encoding="utf-8")
     print(encoded, end="")
 
 

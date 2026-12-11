@@ -1,10 +1,13 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { ChevronRight, EyeOff, Info, Loader2, Shield, ShieldAlert, ShieldCheck } from "lucide-react";
+import { ChevronRight, EyeOff, Info, Loader2, ShieldAlert, ShieldCheck } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { TrustLabel } from "./TrustLabel";
 import type { TrustUpdateResult } from "@/lib/document-trust";
 import type { ScreenedSource, TrustLevel } from "@/types";
+
+export { TrustLabel };
 
 export type SetDocumentTrust = (documentId: string, trustLevel: TrustLevel) => Promise<TrustUpdateResult>;
 
@@ -20,25 +23,6 @@ export function describeScreeningReason(reason: string): string {
 }
 
 const plural = (count: number, one: string, many: string) => (count === 1 ? one : many);
-
-/** Small neutral label. Unverified is the normal state, so it reads as information, not a warning. */
-export function TrustLabel({ level, className }: { level: TrustLevel; className?: string }) {
-    const verified = level === "verified";
-    const Icon = verified ? ShieldCheck : Shield;
-    return (
-        <span
-            data-trust={level}
-            className={cn(
-                "inline-flex shrink-0 items-center gap-1 text-[11px] font-medium",
-                verified ? "text-foreground/80" : "text-muted-foreground",
-                className,
-            )}
-        >
-            <Icon className={cn("h-3 w-3", verified ? "text-primary" : "text-muted-foreground/80")} aria-hidden="true" />
-            {verified ? "Verified" : "Unverified"}
-        </span>
-    );
-}
 
 /**
  * Matched document text behind a disclosure. The text is not in the DOM until

@@ -32,10 +32,9 @@ export function QueryModeToggle({ mode, onChange, disabled }: QueryModeTogglePro
                             <span>Grounded</span>
                         </ToggleGroupItem>
                     </TooltipTrigger>
-                    <TooltipContent side="bottom" className="max-w-[200px]">
-                        <p className="text-xs">
-                            <strong>Grounded Mode:</strong> Answers only from your documents.
-                            If no evidence found, returns helpful suggestions instead of guessing.
+                    <TooltipContent side="bottom" className="max-w-[220px]">
+                        <p className="text-xs leading-relaxed">
+                            Answers only from your documents. If nothing supports the question, the model says so instead of guessing.
                         </p>
                     </TooltipContent>
                 </Tooltip>
@@ -51,10 +50,9 @@ export function QueryModeToggle({ mode, onChange, disabled }: QueryModeTogglePro
                             <span>Open</span>
                         </ToggleGroupItem>
                     </TooltipTrigger>
-                    <TooltipContent side="bottom" className="max-w-[200px]">
-                        <p className="text-xs">
-                            <strong>Open Domain:</strong> LLM can use general knowledge
-                            when corpus evidence is insufficient.
+                    <TooltipContent side="bottom" className="max-w-[220px]">
+                        <p className="text-xs leading-relaxed">
+                            Lets the model fall back on general knowledge when your documents do not cover the question.
                         </p>
                     </TooltipContent>
                 </Tooltip>

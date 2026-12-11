@@ -101,6 +101,7 @@ class AbstentionRules:
         coverage_ratio: float = 0.5,
         plan_coverage_ratio: float = 0.5,
         query: str = "",
+        score_scale: str | None = None,
     ) -> AbstentionResult:
         """Check if we should abstain from answering.
 
@@ -111,6 +112,10 @@ class AbstentionRules:
             coverage_ratio: Query aspect coverage ratio (0-1)
             plan_coverage_ratio: Plan query coverage ratio (0-1)
             query: Original user query
+            score_scale: Optional hint ("normalized", "rrf", "logit", "uncalibrated").
+                When None, raw RRF scores (0 < score <= 0.05) and cross-encoder logits
+                (< 0) are not rejected solely for being below ``min_avg_chunk_score``
+                when chunks have real coverage or rank relevance.
 
         Returns:
             AbstentionResult with decision and explanation
@@ -125,6 +130,8 @@ class AbstentionRules:
             "verdict": retrieval_verdict.value if retrieval_verdict else "unknown",
             "verdict_confidence": round(verdict_confidence, 3),
         }
+        if score_scale is not None:
+            details["score_scale"] = score_scale
 
         if len(chunks) < self.config.min_chunks_required:
             return AbstentionResult(
@@ -135,41 +142,70 @@ class AbstentionRules:
                 suggested_response=self.config.no_documents_response,
             )
 
-        avg_score = sum(c.score for c in chunks) / len(chunks) if chunks else 0
-        details["avg_chunk_score"] = round(avg_score, 3)
+        avg_score = sum(c.score for c in chunks) / len(chunks) if chunks else 0.0
+        details["avg_chunk_score"] = round(avg_score, 4)
 
         if avg_score < self.config.min_avg_chunk_score:
-            return AbstentionResult(
-                should_abstain=True,
-                reason=AbstentionReason.INSUFFICIENT_EVIDENCE,
-                confidence=0.85,
-                details=details,
-                suggested_response=self.config.insufficient_evidence_response,
+            has_real_coverage = (
+                coverage_ratio >= self.config.min_coverage_ratio
+                and plan_coverage_ratio >= self.config.min_plan_coverage_ratio
             )
+            if score_scale == "normalized":
+                enforce_score_threshold = True
+            elif score_scale in ("rrf", "logit", "uncalibrated"):
+                enforce_score_threshold = False
+            else:
+                # Auto-detect uncalibrated RRF (max ~1/61 ≈ 0.0164 per channel) or
+                # cross-encoder logits (unbounded real numbers, often negative).
+                looks_like_rrf = all(0.0 < c.score <= 0.05 for c in chunks)
+                looks_like_logit = any(c.score < 0.0 for c in chunks)
+                has_rank_relevance = any(
+                    getattr(c, "retrieval_rank", None) is not None for c in chunks
+                )
+                bypass = has_real_coverage and (
+                    looks_like_rrf
+                    or looks_like_logit
+                    or (has_rank_relevance and avg_score > 0.0)
+                )
+                enforce_score_threshold = not bypass
+
+            if enforce_score_threshold:
+                return AbstentionResult(
+                    should_abstain=True,
+                    reason=AbstentionReason.INSUFFICIENT_EVIDENCE,
+                    confidence=0.85,
+                    details=details,
+                    suggested_response=self.config.insufficient_evidence_response,
+                )
+            details["score_threshold_bypassed"] = score_scale or "uncalibrated_score_scale"
 
         if coverage_ratio < self.config.min_coverage_ratio:
             details["coverage_gap"] = round(
                 self.config.min_coverage_ratio - coverage_ratio, 3
             )
-            return AbstentionResult(
-                should_abstain=True,
-                reason=AbstentionReason.LOW_COVERAGE,
-                confidence=0.8,
-                details=details,
-                suggested_response=self.config.insufficient_evidence_response,
-            )
+            if self.config.abstain_on_low_coverage:
+                return AbstentionResult(
+                    should_abstain=True,
+                    reason=AbstentionReason.LOW_COVERAGE,
+                    confidence=0.8,
+                    details=details,
+                    suggested_response=self.config.insufficient_evidence_response,
+                )
+            details["low_coverage_warning"] = True
 
         if plan_coverage_ratio < self.config.min_plan_coverage_ratio:
             details["plan_coverage_gap"] = round(
                 self.config.min_plan_coverage_ratio - plan_coverage_ratio, 3
             )
-            return AbstentionResult(
-                should_abstain=True,
-                reason=AbstentionReason.LOW_COVERAGE,
-                confidence=0.75,
-                details=details,
-                suggested_response=self.config.insufficient_evidence_response,
-            )
+            if self.config.abstain_on_low_coverage:
+                return AbstentionResult(
+                    should_abstain=True,
+                    reason=AbstentionReason.LOW_COVERAGE,
+                    confidence=0.75,
+                    details=details,
+                    suggested_response=self.config.insufficient_evidence_response,
+                )
+            details["low_coverage_warning"] = True
 
         if retrieval_verdict:
             from .retrieval_evaluator import RetrievalVerdict

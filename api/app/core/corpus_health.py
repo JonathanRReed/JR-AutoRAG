@@ -8,8 +8,10 @@ This module implements P2.15: Ingestion & Corpus Health Dashboard
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -175,16 +177,59 @@ class CorpusHealthChecker:
                 except Exception:
                     pass
 
-        if stats.avg_chunk_size == 0 and hasattr(self._retrieval, "_chunks"):
-            chunks = self._retrieval._chunks
-            sizes = [
-                len(chunk.text.split())
-                for _doc_id, chunk in chunks
-                if hasattr(chunk, "text") and chunk.text
-            ]
-            if sizes:
-                stats.avg_chunk_size = sum(sizes) // len(sizes)
-                stats.total_tokens = int(sum(sizes) * 1.3)  # Rough token estimate
+        chunks = getattr(self._retrieval, "_chunks", None)
+        if chunks:
+            if stats.avg_chunk_size == 0:
+                sizes = [
+                    len(chunk.text.split())
+                    for _doc_id, chunk in chunks
+                    if hasattr(chunk, "text") and chunk.text
+                ]
+                if sizes:
+                    stats.avg_chunk_size = sum(sizes) // len(sizes)
+                    stats.total_tokens = int(sum(sizes) * 1.3)  # Rough token estimate
+
+            seen_hashes: set[str] = set()
+            duplicates = 0
+            for _doc_id, chunk in chunks:
+                text = getattr(chunk, "text", None)
+                if not isinstance(text, str) or not text.strip():
+                    continue
+                normalized = " ".join(text.split()).lower()
+                digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+                if digest in seen_hashes:
+                    duplicates += 1
+                else:
+                    seen_hashes.add(digest)
+            stats.duplicate_chunks = duplicates
+
+        docs = getattr(self._retrieval, "_docs", None)
+        if docs is not None and hasattr(docs, "list"):
+            try:
+                doc_list = docs.list()
+                failed_docs: list[str] = []
+                latest_ts: str | None = None
+                for doc in doc_list:
+                    meta = getattr(doc, "metadata", None)
+                    if not isinstance(meta, dict):
+                        continue
+                    if meta.get("processing_status") == "error" or meta.get("processing_error"):
+                        label = getattr(doc, "title", None) or getattr(doc, "id", "unknown")
+                        failed_docs.append(str(label))
+                    for ts_key in ("processed_at", "updated_at", "created_at"):
+                        ts_val = meta.get(ts_key)
+                        if isinstance(ts_val, str) and ts_val:
+                            if latest_ts is None or ts_val > latest_ts:
+                                latest_ts = ts_val
+                stats.failed_documents = failed_docs
+                if latest_ts is not None:
+                    stats.last_updated = latest_ts
+                elif hasattr(docs, "_get_last_mutation"):
+                    last_mut = docs._get_last_mutation()
+                    if isinstance(last_mut, (int, float)) and last_mut > 0:
+                        stats.last_updated = datetime.fromtimestamp(last_mut, UTC).isoformat()
+            except Exception:
+                pass
 
         return stats
 
@@ -275,6 +320,26 @@ class CorpusHealthChecker:
                 status="warning",
                 message=f"Status: {stats.embedding_status}",
             ))
+
+        if stats.failed_documents:
+            checks.append(HealthCheck(
+                name="Failed Documents",
+                status="warning",
+                message=f"{len(stats.failed_documents)} document(s) failed processing",
+                metric=len(stats.failed_documents),
+                recommendation="Inspect or re-ingest failed documents",
+            ))
+
+        if stats.duplicate_chunks > 0 and stats.chunk_count > 0:
+            dup_ratio = stats.duplicate_chunks / stats.chunk_count
+            if dup_ratio > 0.2:
+                checks.append(HealthCheck(
+                    name="Duplicate Chunks",
+                    status="warning",
+                    message=f"{stats.duplicate_chunks} duplicate chunks ({dup_ratio:.0%})",
+                    metric=stats.duplicate_chunks,
+                    recommendation="Remove duplicate documents to improve retrieval diversity",
+                ))
 
         return checks
 

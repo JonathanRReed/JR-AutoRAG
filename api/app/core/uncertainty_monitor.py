@@ -15,12 +15,60 @@ UNCERTAINTY_PATTERNS: tuple[str, ...] = (
     r"\?+$",
 )
 
-CONFIDENCE_PATTERNS: tuple[str, ...] = (
-    r"\b(definitely|certainly|clearly|obviously|according to)\b",
-    r"\b(research shows|studies indicate|data shows)\b",
-    r"\[[0-9]+\]",
-    r"\b(confirms|demonstrates|establishes)\b",
+# Assertive tone words ("definitely", "obviously", "clearly") are intentionally
+# excluded: models often use confident phrasing when hallucinating, so rewarding
+# assertive tone inverts calibration. Confidence must come from grounding/coverage
+# and model logprob/entropy signals, while hedges remain penalized.
+CONFIDENCE_PATTERNS: tuple[str, ...] = ()
+
+_COVERAGE_STOPWORDS: frozenset[str] = frozenset({
+    "the", "a", "an", "is", "are", "was", "were", "be", "been", "being",
+    "have", "has", "had", "do", "does", "did", "will", "would", "could",
+    "should", "may", "might", "must", "shall", "can", "and", "but", "or",
+    "if", "then", "else", "when", "where", "why", "how", "all", "each",
+    "every", "both", "few", "more", "most", "other", "some", "such", "no",
+    "not", "only", "same", "so", "than", "too", "very", "just", "also",
+    "now", "here", "there", "this", "that", "these", "those", "for", "to",
+    "of", "in", "on", "at", "by", "with", "from", "as", "into", "through",
+    "it", "its", "they", "their", "them", "we", "our", "you", "your",
+})
+_COVERAGE_TOKEN_RE = re.compile(r"\b[a-z0-9]+(?:[./-][a-z0-9]+)*\b")
+_CITATION_MARKER_RE = re.compile(
+    r"\[\d+\]|\[Source:\s*\d+\]|\(Doc:\s*[^\)]+\)|\(Source:\s*[^\)]+\)"
 )
+_FRAMING_LINE_RE = re.compile(r"^<<<EVIDENCE-[^>]+>>>$", re.MULTILINE)
+
+
+def tokenize_evidence_terms(text: str) -> set[str]:
+    """Extract content words and numeric tokens for cheap lexical coverage."""
+    if not text:
+        return set()
+    cleaned = _FRAMING_LINE_RE.sub(" ", text)
+    cleaned = _CITATION_MARKER_RE.sub(" ", cleaned)
+    tokens = _COVERAGE_TOKEN_RE.findall(cleaned.lower())
+    return {
+        tok
+        for tok in tokens
+        if any(ch.isdigit() for ch in tok) or (len(tok) > 2 and tok not in _COVERAGE_STOPWORDS)
+    }
+
+
+def compute_evidence_coverage(
+    sentence: str,
+    context_tokens: set[str] | frozenset[str] | str,
+) -> float | None:
+    """Return fraction of content tokens in ``sentence`` present in retrieved context.
+
+    Returns ``None`` when either the sentence or the retrieved context has no
+    extractable content terms so callers gracefully fall back to neutral heuristics.
+    """
+    sentence_terms = tokenize_evidence_terms(sentence)
+    if not sentence_terms:
+        return None
+    ctx_terms = tokenize_evidence_terms(context_tokens) if isinstance(context_tokens, str) else context_tokens
+    if not ctx_terms:
+        return None
+    return len(sentence_terms & ctx_terms) / len(sentence_terms)
 
 
 @dataclass
@@ -33,13 +81,14 @@ class ConfidenceSignal:
     entropy: float | None = None
     logit_margin: float | None = None
     aggregate: float = 0.0
+    evidence_coverage: float | None = None
 
     def should_trigger(self, threshold: float) -> bool:
         return self.aggregate < threshold
 
 
 class UncertaintyMonitor:
-    """Combines heuristics and optional model signals to detect uncertainty."""
+    """Combines grounding/hedge heuristics and optional model signals to detect uncertainty."""
 
     def __init__(
         self,
@@ -51,25 +100,36 @@ class UncertaintyMonitor:
         self.threshold = threshold
         self.heuristic_weight = heuristic_weight
         unc_patterns = uncertainty_patterns or UNCERTAINTY_PATTERNS
-        conf_patterns = confidence_patterns or CONFIDENCE_PATTERNS
+        # Keep parameter for backward compatibility; assertive tone is not rewarded.
         self._uncertainty_re = [re.compile(p, re.IGNORECASE) for p in unc_patterns]
-        self._confidence_re = [re.compile(p, re.IGNORECASE) for p in conf_patterns]
+        self._confidence_re = [re.compile(p, re.IGNORECASE) for p in (confidence_patterns or ())]
 
-    def score_heuristics(self, text: str) -> float:
-        """Return heuristic confidence score in [0, 1]."""
+    def score_heuristics(
+        self,
+        text: str,
+        *,
+        evidence_coverage: float | None = None,
+    ) -> float:
+        """Return heuristic confidence score in [0, 1].
+
+        Derives confidence from evidence coverage (when provided) and absence
+        of hedging/uncertainty cues rather than assertive tone words.
+        """
         clean = text.strip()
         if not clean:
-            return 0.4
+            return 0.4 if evidence_coverage is None else max(0.0, min(1.0, float(evidence_coverage) * 0.4))
         uncertainty_hits = sum(1 for pattern in self._uncertainty_re if pattern.search(clean))
-        confidence_hits = sum(1 for pattern in self._confidence_re if pattern.search(clean))
-        base = 0.55
+        if evidence_coverage is not None:
+            clamped_coverage = max(0.0, min(1.0, float(evidence_coverage)))
+            base = 0.20 + (0.75 * clamped_coverage)
+        else:
+            base = 0.55
         penalty = 0.12 * uncertainty_hits
-        bonus = 0.15 * confidence_hits
         if len(clean) < 40:
             penalty += 0.08
         if len(clean) > 320:
             penalty += 0.05
-        score = base - penalty + bonus
+        score = base - penalty
         return max(0.0, min(1.0, score))
 
     def _score_logprob(self, avg_logprob: float | None) -> float | None:
@@ -100,9 +160,10 @@ class UncertaintyMonitor:
         avg_logprob: float | None = None,
         entropy: float | None = None,
         logit_margin: float | None = None,
+        evidence_coverage: float | None = None,
     ) -> ConfidenceSignal:
         """Combine available signals into a single confidence estimate."""
-        heuristic_score = self.score_heuristics(text)
+        heuristic_score = self.score_heuristics(text, evidence_coverage=evidence_coverage)
         extras: list[float] = []
         logprob_score = self._score_logprob(avg_logprob)
         if logprob_score is not None:
@@ -130,6 +191,7 @@ class UncertaintyMonitor:
             entropy=entropy,
             logit_margin=logit_margin,
             aggregate=aggregate,
+            evidence_coverage=evidence_coverage,
         )
 
     def should_trigger(self, signal: ConfidenceSignal) -> bool:
@@ -141,4 +203,6 @@ __all__ = [
     "UNCERTAINTY_PATTERNS",
     "ConfidenceSignal",
     "UncertaintyMonitor",
+    "compute_evidence_coverage",
+    "tokenize_evidence_terms",
 ]

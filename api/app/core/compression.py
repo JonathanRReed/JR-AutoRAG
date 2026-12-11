@@ -48,6 +48,20 @@ class CitedPassage:
     chunk_title: str
     relevance_score: float
     verified: bool = False
+    sentence_index: int = 0
+
+
+_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "are", "was",
+        "were", "have", "has", "had", "not", "but", "what", "when", "where",
+        "which", "who", "how", "why", "into", "about", "than", "then", "them",
+        "they", "their", "there", "these", "those", "will", "would", "could",
+        "should", "can", "may", "might", "is", "it", "in", "on", "at", "to",
+        "of", "by", "as", "an", "be", "or", "if", "do", "no", "so", "up",
+        "we", "he", "she", "my", "our", "your", "its", "been", "being", "also",
+    }
+)
 
 
 Redact = Callable[[str], str]
@@ -94,9 +108,15 @@ class ContextCompressor:
         sentences = re.split(pattern, text)
         return [s.strip() for s in sentences if s.strip()]
 
+    def _extract_terms(self, text: str) -> set[str]:
+        """Extract alphanumeric content terms (preserving versions, dates, IDs)."""
+        raw_terms = set(re.findall(r"\b[a-z0-9]{2,}\b", text.lower()))
+        filtered = raw_terms - _STOPWORDS
+        return filtered if filtered else raw_terms
+
     def _score_sentence(self, sentence: str, query_terms: set[str]) -> float:
         """Score a sentence by relevance to query terms."""
-        words = set(re.findall(r'\b[a-z]+\b', sentence.lower()))
+        words = self._extract_terms(sentence)
         if not words:
             return 0.0
 
@@ -166,13 +186,13 @@ class ContextCompressor:
         redact = redact or _unchanged
         max_tokens = max_tokens or self.max_tokens
 
-        query_terms = set(re.findall(r'\b[a-z]{3,}\b', query.lower()))
+        query_terms = self._extract_terms(query)
 
         scored_passages: list[CitedPassage] = []
 
         for chunk in chunks:
             sentences = self._split_sentences(chunk.snippet)
-            for sentence in sentences:
+            for sent_idx, sentence in enumerate(sentences):
                 score = self._score_sentence(sentence, query_terms)
                 scored_passages.append(CitedPassage(
                     text=sentence,
@@ -180,6 +200,7 @@ class ContextCompressor:
                     chunk_title=chunk.title,
                     relevance_score=score,
                     verified=getattr(chunk, "trust_level", "unverified") == "verified",
+                    sentence_index=sent_idx,
                 ))
 
         # The token budget is filled from verified sources first, then
@@ -203,11 +224,11 @@ class ContextCompressor:
             used_chunk_ids.add(passage.chunk_id)
             current_chars += passage_chars
 
-        by_source: dict[str, list[str]] = {}
+        by_source: dict[str, list[tuple[int, str]]] = {}
         for passage in selected:
-            if passage.chunk_id not in by_source:
-                by_source[passage.chunk_id] = []
-            by_source[passage.chunk_id].append(passage.text)
+            by_source.setdefault(passage.chunk_id, []).append(
+                (passage.sentence_index, passage.text)
+            )
 
         texts = []
         citations = []
@@ -220,15 +241,16 @@ class ContextCompressor:
             [chunk.id for chunk in chunks if chunk.id in by_source] + list(by_source)
         ))
         for i, chunk_id in enumerate(ordered_sources, 1):
-            sentences = by_source[chunk_id]
-            chunk_title = next(
-                (p.chunk_title for p in selected if p.chunk_id == chunk_id),
-                "Unknown"
-            )
+            # Restore original sentence order within each chunk.
+            ordered_sentences = [
+                text for _, text in sorted(by_source[chunk_id], key=lambda item: item[0])
+            ]
+            chunk_obj = chunk_by_id.get(chunk_id)
+            chunk_title = chunk_obj.title if chunk_obj is not None else "Unknown"
 
-            combined = " ".join(sentences)
+            combined = " ".join(ordered_sentences)
             texts.append(f"[{i}] {combined}")
-            passages.append(_passage(i, chunk_by_id.get(chunk_id), chunk_id, chunk_title, combined))
+            passages.append(_passage(i, chunk_obj, chunk_id, chunk_title, combined))
             citations.append({
                 "id": chunk_id,
                 "title": chunk_title,

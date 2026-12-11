@@ -184,7 +184,7 @@ After this upgrade session, the codebase has:
 
 ### Phase D — Frontend Polish
 
-- Enable bundle splitting (`splitting: true` in `build.ts`)
+- [x] Enable bundle splitting (`splitting: true` in `build.ts`) — completed
 - Add `AbortController` to `fetchJson` and cancel streams on unmount
 - Stabilize handlers with `useCallback` and memoize heavy chat subcomponents
 - Split `AdvancedRAGSettings` into grouped accordions with sticky actions

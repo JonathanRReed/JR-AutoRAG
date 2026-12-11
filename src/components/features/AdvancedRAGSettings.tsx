@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
-import { Boxes, ChevronDown, GitMerge, Layers3, Package, Sliders, Info, ShieldCheck, Loader2, Binary, Zap } from "lucide-react";
+import { InlineHint } from "@/components/ui/shared";
+import { Boxes, ChevronDown, GitMerge, Layers3, Package, Sliders, ShieldCheck, Loader2, Binary } from "lucide-react";
 import type { FallbackConfig, RetrievalDefaults, SubsystemBackendConfig } from "@/types";
 
 interface AdvancedRAGSettingsProps {
@@ -13,7 +14,7 @@ interface AdvancedRAGSettingsProps {
     fallbacks: Record<string, FallbackConfig> | undefined;
     updateBackend: (subsystem: string, patch: Partial<SubsystemBackendConfig>) => void;
     updateRetrieval: (field: keyof RetrievalDefaults, value: string | number | boolean) => void;
-    onSave: () => void;
+    onSave: () => Promise<boolean> | boolean | void;
     isSaving: boolean;
     modelStatus: {
         embedding: "installed" | "missing" | "unknown" | "error";
@@ -30,18 +31,6 @@ interface AdvancedRAGSettingsProps {
     onDeleteReranker: () => void;
     isDownloadingEmbedding: boolean;
     isDownloadingReranker: boolean;
-}
-
-function InlineHint({ label, detail }: { label: string; detail: string }) {
-    return (
-        <span
-            className="inline-flex items-center gap-2 rounded-full bg-muted px-2.5 py-1 text-[11px] font-medium text-muted-foreground"
-            title={detail}
-        >
-            <Info className="h-3.5 w-3.5 text-muted-foreground" />
-            <span className="truncate">{label}</span>
-        </span>
-    );
 }
 
 export function AdvancedRAGSettings({
@@ -63,7 +52,13 @@ export function AdvancedRAGSettings({
     isDownloadingEmbedding,
     isDownloadingReranker,
 }: AdvancedRAGSettingsProps) {
-    const [isExpanded, setIsExpanded] = useState(true);
+    const [isExpanded, setIsExpanded] = useState(false);
+    const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+
+    useEffect(() => {
+        setHasUnsavedChanges(false);
+    }, [retrieval?.preset_id]);
+
     const chunkSizeOptions = [100, 150, 200, 250, 300, 350, 400, 450, 500, 600, 800, 1000];
     const overlapOptions = [0, 50, 100, 150, 200];
     const targetTokenOptions = [800, 1000, 1200, 1500, 1800, 2000, 2400, 3000, 3600];
@@ -109,74 +104,112 @@ export function AdvancedRAGSettings({
         ["sparse_index", "Sparse Index"],
         ["graph_store", "Graph Store"],
     ] as const;
+
+    const handleRetrievalChange = (field: keyof RetrievalDefaults, value: string | number | boolean) => {
+        setHasUnsavedChanges(true);
+        updateRetrieval(field, value);
+    };
+
+    const handleBackendChange = (subsystem: string, patch: Partial<SubsystemBackendConfig>) => {
+        setHasUnsavedChanges(true);
+        updateBackend(subsystem, patch);
+    };
+
+    const activeSummary = [
+        `Chunk ${retrieval?.chunk_size ?? 400}`,
+        `Top ${retrieval?.top_n ?? 5}`,
+        (retrieval?.use_reranking ?? true) ? "Rerank on" : "Rerank off",
+        retrieval?.hybrid ? "Hybrid on" : "Dense only",
+        retrieval?.raptor ? "RAPTOR" : null,
+        retrieval?.graph ? "GraphRAG" : null,
+        retrieval?.retrieval_mode === "binary" ? "Binary vectors" : null,
+        retrieval?.bq_hybrid_shortlist ? "BQ shortlist" : null,
+        retrieval?.fusion_mode === "cc_dbsf" ? "Fusion CC/DBSF" : null,
+        retrieval?.thinking_outline_mode && retrieval.thinking_outline_mode !== "off"
+            ? `Outline ${retrieval.thinking_outline_mode}`
+            : null,
+        retrieval?.datamark_unverified_evidence ? "Datamark on" : null,
+        retrieval?.corpus_poisoning_guard && retrieval.corpus_poisoning_guard !== "flag"
+            ? `Poison guard ${retrieval.corpus_poisoning_guard === "dedupe_cluster" ? "dedupe" : "off"}`
+            : null,
+    ].filter(Boolean) as string[];
+
     return (
-        <Card className="overflow-hidden">
-            <CardHeader className="bg-muted/20">
-                <div className="flex items-center justify-between gap-4">
+        <Card className="overflow-hidden border-border/70">
+            <CardHeader>
+                <div className="flex flex-wrap items-center justify-between gap-4">
                     <CardTitle className="flex items-center gap-2 text-foreground">
-                        <Sliders className="h-5 w-5" />
-                        Advanced Engineering
+                        <Sliders className="size-4 text-primary" aria-hidden="true" />
+                        <span className="font-editorial text-lg font-medium">Retrieval and model tuning</span>
+                        {hasUnsavedChanges && (
+                            <span className="rounded-full bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary">
+                                Unsaved changes
+                            </span>
+                        )}
                     </CardTitle>
                     <button
                         type="button"
                         onClick={() => setIsExpanded((prev) => !prev)}
-                        className="inline-flex items-center gap-2 rounded-md border border-border/60 bg-card/60 px-3 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted/40"
+                        className="inline-flex items-center gap-2 rounded-md border border-border/80 bg-card px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted/60"
                         aria-expanded={isExpanded}
                     >
-                        {isExpanded ? "Collapse" : "Expand"}
-                        <ChevronDown className={`h-4 w-4 transition-transform ${isExpanded ? "rotate-180" : ""}`} />
+                        {isExpanded ? "Hide settings" : "Edit settings"}
+                        <ChevronDown className={`h-4 w-4 transition-transform duration-150 ${isExpanded ? "rotate-180" : ""}`} aria-hidden="true" />
                     </button>
                 </div>
                 <CardDescription className="text-muted-foreground">
-                    Fine-tune the retrieval engine, chunking strategies, and reranking parameters.
+                    Fine-tune chunking, embedding models, reranking, and optional retrieval stages.
                 </CardDescription>
-                <div className="mt-3 flex flex-wrap gap-2">
-                    <InlineHint label="Presets" detail="Apply tuned defaults for speed, balance, or depth." />
-                    <InlineHint label="Chunking" detail="Control segment size/overlap to balance recall vs speed." />
-                    <InlineHint label="Hybrid + rerank" detail="Blend dense/sparse retrieval; rerank for precision." />
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                    {activeSummary.map((item) => (
+                        <span key={item} className="rounded-full border border-border/60 bg-background/80 px-2.5 py-0.5 font-mono text-xs text-muted-foreground">
+                            {item}
+                        </span>
+                    ))}
                 </div>
-                <div className="mt-3 flex flex-wrap gap-2 text-xs text-muted-foreground">
-                    <span className="inline-flex items-center gap-2 rounded-lg bg-muted px-2.5 py-1">
-                        <ShieldCheck className="h-3.5 w-3.5 text-primary" />
+                <div className="mt-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
+                    <span className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2.5 py-1">
+                        <ShieldCheck className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
                         {modelStatus.embedding === "installed" ? "Embedding model ready" : "Embedding model not installed"}
                     </span>
-                    <span className="inline-flex items-center gap-2 rounded-lg bg-muted px-2.5 py-1">
-                        <ShieldCheck className="h-3.5 w-3.5 text-primary" />
+                    <span className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2.5 py-1">
+                        <ShieldCheck className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
                         {modelStatus.reranker === "installed" ? "Reranker ready" : "Reranker not installed"}
                     </span>
                     {isCheckingModels && (
-                        <span className="inline-flex items-center gap-2 rounded-lg bg-muted px-2.5 py-1">
-                            <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
+                        <span className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2.5 py-1">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" aria-hidden="true" />
                             Checking models...
                         </span>
                     )}
                 </div>
             </CardHeader>
             {isExpanded && (
-                <CardContent className="pt-8">
-                    <div className="grid grid-cols-1 gap-6">
-                        <section className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
-                            <div className="flex items-center gap-2">
-                                <div className="h-4 w-1 rounded-full bg-border" />
-                                <div>
-                                    <h4 className="text-sm font-semibold uppercase tracking-wider text-foreground">Backend Routing</h4>
-                                    <p className="text-xs text-muted-foreground">Control local-first retrieval backends and fallback chains.</p>
-                                </div>
+                <CardContent className="pt-6">
+                    <div className="mb-4 flex flex-wrap gap-1.5">
+                        <InlineHint label="Chunking" detail="Adjust segment size and overlap to balance recall and speed." />
+                        <InlineHint label="Hybrid + rerank" detail="Combine dense and sparse search, then rerank for precision." />
+                    </div>
+                    <div className="grid grid-cols-1 gap-5">
+                        <section className="space-y-4 rounded-lg border border-border/70 bg-muted/15 p-4">
+                            <div>
+                                <h4 className="text-sm font-semibold text-foreground">Backend routing</h4>
+                                <p className="text-xs text-muted-foreground">Control local-first retrieval backends and fallback chains.</p>
                             </div>
                             <div className="grid gap-4 sm:grid-cols-2">
                                 {retrievalBackends.map(([key, label]) => {
                                     const backend = backends?.[key];
                                     const fallback = fallbacks?.[key];
                                     return (
-                                        <div key={key} className="space-y-2">
+                                        <div key={key} className="space-y-1.5">
                                             <Label htmlFor={`routing-${key}`} className="text-xs">{label}</Label>
                                             <Input
                                                 id={`routing-${key}`}
                                                 value={backend?.backend_id ?? ""}
-                                                onChange={(e) => updateBackend(key, { backend_id: e.target.value, label: backend?.label ?? label })}
+                                                onChange={(e) => handleBackendChange(key, { backend_id: e.target.value, label: backend?.label ?? label })}
                                                 className="font-mono text-xs"
                                             />
-                                            <p className="text-[10px] uppercase tracking-tight text-muted-foreground">
+                                            <p className="text-xs text-muted-foreground">
                                                 {backend?.capabilities?.mode ?? "local"} / fallback {fallback?.enabled ? "on" : "off"} / {fallback?.order?.[0] ?? "none"}
                                             </p>
                                         </div>
@@ -185,20 +218,17 @@ export function AdvancedRAGSettings({
                             </div>
                         </section>
 
-                        <section className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
-                            <div className="flex items-center gap-2">
-                                <div className="h-4 w-1 rounded-full bg-border" />
-                                <div>
-                                    <h4 className="text-sm font-semibold uppercase tracking-wider text-foreground">Chunking Configuration</h4>
-                                    <p className="text-xs text-muted-foreground">Control how documents are segmented for retrieval.</p>
-                                </div>
+                        <section className="space-y-4 rounded-lg border border-border/70 bg-muted/15 p-4">
+                            <div>
+                                <h4 className="text-sm font-semibold text-foreground">Chunking configuration</h4>
+                                <p className="text-xs text-muted-foreground">Control how documents are split before indexing.</p>
                             </div>
                             <div className="grid gap-4 sm:grid-cols-3">
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="chunkingStrategy" className="text-xs">Strategy</Label>
                                     <Select
                                         value={retrieval?.chunking_strategy ?? "fixed"}
-                                        onValueChange={(value) => updateRetrieval("chunking_strategy", value)}
+                                        onValueChange={(value) => handleRetrievalChange("chunking_strategy", value)}
                                     >
                                         <SelectTrigger id="chunkingStrategy" className="h-9">
                                             <SelectValue placeholder="Select strategy" />
@@ -210,11 +240,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="chunkSize" className="text-xs">Chunk Size</Label>
                                     <Select
                                         value={String(retrieval?.chunk_size ?? 400)}
-                                        onValueChange={(value) => updateRetrieval("chunk_size", Number(value))}
+                                        onValueChange={(value) => handleRetrievalChange("chunk_size", Number(value))}
                                     >
                                         <SelectTrigger id="chunkSize" className="h-9">
                                             <SelectValue placeholder="Select size" />
@@ -228,11 +258,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="chunkOverlap" className="text-xs">Overlap</Label>
                                     <Select
                                         value={String(retrieval?.chunk_overlap ?? 50)}
-                                        onValueChange={(value) => updateRetrieval("chunk_overlap", Number(value))}
+                                        onValueChange={(value) => handleRetrievalChange("chunk_overlap", Number(value))}
                                     >
                                         <SelectTrigger id="chunkOverlap" className="h-9">
                                             <SelectValue placeholder="Select overlap" />
@@ -249,20 +279,17 @@ export function AdvancedRAGSettings({
                             </div>
                         </section>
 
-                        <section className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
-                            <div className="flex items-center gap-2">
-                                <div className="h-4 w-1 rounded-full bg-border" />
-                                <div>
-                                    <h4 className="text-sm font-semibold uppercase tracking-wider text-foreground">Models & Reranking</h4>
-                                    <p className="text-xs text-muted-foreground">Select embedding and reranking models for quality control.</p>
-                                </div>
+                        <section className="space-y-4 rounded-lg border border-border/70 bg-muted/15 p-4">
+                            <div>
+                                <h4 className="text-sm font-semibold text-foreground">Models and reranking</h4>
+                                <p className="text-xs text-muted-foreground">Pick the local embedding and cross-encoder reranker models.</p>
                             </div>
                             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="embeddingModel" className="text-xs">Dense Embedding Model</Label>
                                     <Select
                                         value={retrieval?.embedding_model ?? "google/embeddinggemma-2"}
-                                        onValueChange={(value) => updateRetrieval("embedding_model", value)}
+                                        onValueChange={(value) => handleRetrievalChange("embedding_model", value)}
                                     >
                                         <SelectTrigger id="embeddingModel" className="h-9 max-w-full font-mono text-xs">
                                             <SelectValue placeholder="Select model" />
@@ -270,18 +297,26 @@ export function AdvancedRAGSettings({
                                         <SelectContent>
                                             {embeddingModels.map(model => (
                                                 <SelectItem key={model} value={model} className="font-mono text-xs">
-                                                    {model === "microsoft/harrier-oss-v1-0.6b" ? "Harrier 0.6B — Quality alternative" : model === "google/embeddinggemma-2" ? "EmbeddingGemma 2 — Recommended" : model === "Qwen/Qwen3-Embedding-4B" ? "Qwen3 Embedding 4B — High memory" : model}
+                                                    {model === "microsoft/harrier-oss-v1-0.6b"
+                                                        ? "Harrier 0.6B (quality alternative)"
+                                                        : model === "google/embeddinggemma-2"
+                                                            ? "EmbeddingGemma 2 (recommended)"
+                                                            : model === "Qwen/Qwen3-Embedding-4B"
+                                                                ? "Qwen3 Embedding 4B (high memory)"
+                                                                : model}
                                                 </SelectItem>
                                             ))}
                                         </SelectContent>
                                     </Select>
-                                    <p className="text-[10px] text-muted-foreground uppercase tracking-tight">Local text embeddings require the ML extra and model download. Switching models rebuilds the index. Qwen3 4B needs substantially more RAM.</p>
+                                    <p className="text-xs leading-relaxed text-muted-foreground">
+                                        Local embeddings need the ML extra and model download. Switching models rebuilds the index, and Qwen3 4B needs significantly more RAM.
+                                    </p>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="rerankerModel" className="text-xs">Cross-Encoder Reranker</Label>
                                     <Select
                                         value={retrieval?.reranker_model ?? "cross-encoder/ms-marco-MiniLM-L-6-v2"}
-                                        onValueChange={(value) => updateRetrieval("reranker_model", value)}
+                                        onValueChange={(value) => handleRetrievalChange("reranker_model", value)}
                                     >
                                         <SelectTrigger id="rerankerModel" className="h-9 max-w-full font-mono text-xs">
                                             <SelectValue placeholder="Select reranker" />
@@ -294,15 +329,15 @@ export function AdvancedRAGSettings({
                                             ))}
                                         </SelectContent>
                                     </Select>
-                                    <p className="text-[10px] text-muted-foreground uppercase tracking-tight">Used for high-precision ranking</p>
+                                    <p className="text-xs text-muted-foreground">Scores retrieved chunks for final precision.</p>
                                 </div>
                             </div>
                             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="useReranking" className="text-xs">Reranking</Label>
                                     <Select
                                         value={(retrieval?.use_reranking ?? true) ? "on" : "off"}
-                                        onValueChange={(value) => updateRetrieval("use_reranking", value === "on")}
+                                        onValueChange={(value) => handleRetrievalChange("use_reranking", value === "on")}
                                     >
                                         <SelectTrigger id="useReranking" className="h-9 max-w-full">
                                             <SelectValue placeholder="Select mode" />
@@ -316,42 +351,38 @@ export function AdvancedRAGSettings({
                                 <div className="space-y-2">
                                     <Label className="text-xs">Model Assets</Label>
                                     <div className="flex flex-wrap items-center gap-2">
-                                        <span className={`rounded-full px-2.5 py-1 text-[10px] font-semibold ${modelStatus.embedding === "installed"
+                                        <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${modelStatus.embedding === "installed"
                                             ? "bg-primary/10 text-primary"
-                                            : modelStatus.embedding === "missing"
-                                                ? "bg-muted text-muted-foreground"
-                                                : modelStatus.embedding === "error"
-                                                    ? "bg-destructive/20 text-destructive"
-                                                    : "bg-muted/60 text-muted-foreground"
+                                            : modelStatus.embedding === "error"
+                                                ? "bg-destructive/15 text-destructive"
+                                                : "bg-muted text-muted-foreground"
                                             }`}>
                                             Embedding: {modelStatus.embedding}
                                         </span>
-                                        <span className={`rounded-full px-2.5 py-1 text-[10px] font-semibold ${modelStatus.reranker === "installed"
+                                        <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${modelStatus.reranker === "installed"
                                             ? "bg-primary/10 text-primary"
-                                            : modelStatus.reranker === "missing"
-                                                ? "bg-muted text-muted-foreground"
-                                                : modelStatus.reranker === "error"
-                                                    ? "bg-destructive/20 text-destructive"
-                                                    : "bg-muted/60 text-muted-foreground"
+                                            : modelStatus.reranker === "error"
+                                                ? "bg-destructive/15 text-destructive"
+                                                : "bg-muted text-muted-foreground"
                                             }`}>
                                             Reranker: {modelStatus.reranker}
                                         </span>
                                         <button
                                             type="button"
                                             onClick={onRefreshModelStatus}
-                                            className="text-[10px] font-semibold text-muted-foreground hover:text-foreground"
+                                            className="text-xs font-medium text-muted-foreground hover:text-foreground"
                                             disabled={isCheckingModels}
                                         >
                                             {isCheckingModels ? "Checking..." : "Refresh"}
                                         </button>
                                     </div>
                                     {(modelStatus.embedding_message || modelStatus.reranker_message) && (
-                                        <p className="text-[10px] text-muted-foreground">
+                                        <p className="text-xs text-muted-foreground">
                                             {modelStatus.embedding_message || modelStatus.reranker_message}
                                         </p>
                                     )}
                                     {modelActionMessage && (
-                                        <p className="text-[10px] text-muted-foreground">{modelActionMessage}</p>
+                                        <p className="text-xs text-muted-foreground">{modelActionMessage}</p>
                                     )}
                                     <div className="flex flex-wrap gap-2">
                                         <Button
@@ -397,20 +428,17 @@ export function AdvancedRAGSettings({
                             </div>
                         </section>
 
-                        <section className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
-                            <div className="flex items-center gap-2">
-                                <div className="h-4 w-1 rounded-full bg-border" />
-                                <div>
-                                    <h4 className="text-sm font-semibold uppercase tracking-wider text-foreground">Operational Parameters</h4>
-                                    <p className="text-xs text-muted-foreground">Tune recall, coverage, and rerank pool sizes.</p>
-                                </div>
+                        <section className="space-y-4 rounded-lg border border-border/70 bg-muted/15 p-4">
+                            <div>
+                                <h4 className="text-sm font-semibold text-foreground">Retrieval budgets</h4>
+                                <p className="text-xs text-muted-foreground">Tune candidate pool sizes, coverage target, and context limits.</p>
                             </div>
-                            <div className="grid gap-4 grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                                <div className="space-y-2">
+                            <div className="grid grid-cols-2 gap-4 lg:grid-cols-3 xl:grid-cols-4">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="targetTokens" className="text-xs text-muted-foreground">Target Tokens</Label>
                                     <Select
                                         value={String(retrieval?.target_tokens ?? 1600)}
-                                        onValueChange={(value) => updateRetrieval("target_tokens", Number(value))}
+                                        onValueChange={(value) => handleRetrievalChange("target_tokens", Number(value))}
                                     >
                                         <SelectTrigger id="targetTokens" className="h-9">
                                             <SelectValue placeholder="Select target" />
@@ -424,11 +452,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="maxContextTokens" className="text-xs text-muted-foreground">Max Context</Label>
                                     <Select
                                         value={String(retrieval?.max_context_tokens ?? 4096)}
-                                        onValueChange={(value) => updateRetrieval("max_context_tokens", Number(value))}
+                                        onValueChange={(value) => handleRetrievalChange("max_context_tokens", Number(value))}
                                     >
                                         <SelectTrigger id="maxContextTokens" className="h-9">
                                             <SelectValue placeholder="Select max" />
@@ -442,11 +470,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="coverageTarget" className="text-xs text-muted-foreground">Coverage</Label>
                                     <Select
                                         value={String(retrieval?.coverage_target ?? 0.7)}
-                                        onValueChange={(value) => updateRetrieval("coverage_target", Number(value))}
+                                        onValueChange={(value) => handleRetrievalChange("coverage_target", Number(value))}
                                     >
                                         <SelectTrigger id="coverageTarget" className="h-9">
                                             <SelectValue placeholder="Select coverage" />
@@ -460,11 +488,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="topN" className="text-xs text-muted-foreground">Top N</Label>
                                     <Select
                                         value={String(retrieval?.top_n ?? 5)}
-                                        onValueChange={(value) => updateRetrieval("top_n", Number(value))}
+                                        onValueChange={(value) => handleRetrievalChange("top_n", Number(value))}
                                     >
                                         <SelectTrigger id="topN" className="h-9">
                                             <SelectValue placeholder="Select top N" />
@@ -478,11 +506,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="denseK" className="text-xs text-muted-foreground">Dense K</Label>
                                     <Select
                                         value={String(retrieval?.dense_k ?? 5)}
-                                        onValueChange={(value) => updateRetrieval("dense_k", Number(value))}
+                                        onValueChange={(value) => handleRetrievalChange("dense_k", Number(value))}
                                     >
                                         <SelectTrigger id="denseK" className="h-9">
                                             <SelectValue placeholder="Select dense K" />
@@ -496,11 +524,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="sparseK" className="text-xs text-muted-foreground">Sparse K</Label>
                                     <Select
                                         value={String(retrieval?.sparse_k ?? 10)}
-                                        onValueChange={(value) => updateRetrieval("sparse_k", Number(value))}
+                                        onValueChange={(value) => handleRetrievalChange("sparse_k", Number(value))}
                                     >
                                         <SelectTrigger id="sparseK" className="h-9">
                                             <SelectValue placeholder="Select sparse K" />
@@ -514,11 +542,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="rerankPool" className="text-xs text-muted-foreground">Rerank Pool</Label>
                                     <Select
                                         value={String(retrieval?.rerank_pool ?? 20)}
-                                        onValueChange={(value) => updateRetrieval("rerank_pool", Number(value))}
+                                        onValueChange={(value) => handleRetrievalChange("rerank_pool", Number(value))}
                                     >
                                         <SelectTrigger id="rerankPool" className="h-9">
                                             <SelectValue placeholder="Select rerank pool" />
@@ -535,20 +563,17 @@ export function AdvancedRAGSettings({
                             </div>
                         </section>
 
-                        <section className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
-                            <div className="flex items-center gap-2">
-                                <div className="h-4 w-1 rounded-full bg-border" />
-                                <div>
-                                    <h4 className="text-sm font-semibold uppercase tracking-wider text-foreground">Pipeline Features</h4>
-                                    <p className="text-xs text-muted-foreground">Enable optional stages for higher fidelity.</p>
-                                </div>
+                        <section className="space-y-4 rounded-lg border border-border/70 bg-muted/15 p-4">
+                            <div>
+                                <h4 className="text-sm font-semibold text-foreground">Pipeline stages</h4>
+                                <p className="text-xs text-muted-foreground">Turn optional retrieval and compression stages on or off.</p>
                             </div>
                             <div className="grid gap-4 sm:grid-cols-[minmax(0,240px)_minmax(0,1fr)] sm:items-center">
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="plannerMode" className="text-xs">Planner Mode</Label>
                                     <Select
                                         value={retrieval?.planner_mode ?? "smart"}
-                                        onValueChange={(value) => updateRetrieval("planner_mode", value)}
+                                        onValueChange={(value) => handleRetrievalChange("planner_mode", value)}
                                     >
                                         <SelectTrigger id="plannerMode" className="h-9">
                                             <SelectValue placeholder="Select mode" />
@@ -560,7 +585,7 @@ export function AdvancedRAGSettings({
                                     </Select>
                                 </div>
                                 <p className="text-xs text-muted-foreground">
-                                    Smart planner decomposes complex queries; simple planner is faster and uses defaults.
+                                    Smart planner breaks multi-part questions into sub-queries. Simple planner skips that call for lower latency.
                                 </p>
                             </div>
                             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -572,12 +597,12 @@ export function AdvancedRAGSettings({
                                 ].map((feature) => (
                                     <div key={feature.id} className="space-y-2 rounded-lg border border-border/60 bg-card p-3">
                                         <div className="flex items-center gap-2">
-                                            <feature.icon className="h-4 w-4 text-foreground" />
-                                            <span className="text-xs font-semibold">{feature.label}</span>
+                                            <feature.icon className="h-4 w-4 text-foreground" aria-hidden="true" />
+                                            <span className="text-xs font-medium">{feature.label}</span>
                                         </div>
                                         <Select
                                             value={retrieval?.[feature.id as keyof RetrievalDefaults] ? "on" : "off"}
-                                            onValueChange={(value) => updateRetrieval(feature.id as keyof RetrievalDefaults, value === "on")}
+                                            onValueChange={(value) => handleRetrievalChange(feature.id as keyof RetrievalDefaults, value === "on")}
                                         >
                                             <SelectTrigger
                                                 className="h-8 text-xs"
@@ -595,23 +620,22 @@ export function AdvancedRAGSettings({
                             </div>
                         </section>
 
-                        <section className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
-                            <div className="flex items-center gap-2">
-                                <div className="h-4 w-1 rounded-full bg-primary" />
-                                <div>
-                                    <h4 className="text-sm font-semibold uppercase tracking-wider text-foreground flex items-center gap-2">
-                                        <Binary className="h-4 w-4" />
-                                        Binary Quantization (v2)
-                                    </h4>
-                                    <p className="text-xs text-muted-foreground">Memory-efficient retrieval with ~32x storage savings using binary vectors.</p>
-                                </div>
+                        <section className="space-y-4 rounded-lg border border-border/70 bg-muted/15 p-4">
+                            <div>
+                                <h4 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                                    <Binary className="h-4 w-4 text-primary" aria-hidden="true" />
+                                    Binary quantization
+                                </h4>
+                                <p className="text-xs text-muted-foreground">
+                                    Store compact binary vectors for lower memory use and fast Hamming-distance search.
+                                </p>
                             </div>
                             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="retrievalMode" className="text-xs">Retrieval Mode</Label>
                                     <Select
                                         value={retrieval?.retrieval_mode ?? "float32"}
-                                        onValueChange={(value) => updateRetrieval("retrieval_mode", value)}
+                                        onValueChange={(value) => handleRetrievalChange("retrieval_mode", value)}
                                     >
                                         <SelectTrigger id="retrievalMode" className="h-9">
                                             <SelectValue placeholder="Select mode" />
@@ -621,13 +645,12 @@ export function AdvancedRAGSettings({
                                             <SelectItem value="binary">Binary (32x smaller)</SelectItem>
                                         </SelectContent>
                                     </Select>
-                                    <p className="text-[10px] text-muted-foreground">Binary mode uses Hamming distance for fast search</p>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="bqEnabled" className="text-xs">Binary Quantization</Label>
                                     <Select
                                         value={(retrieval?.bq_enabled ?? false) ? "on" : "off"}
-                                        onValueChange={(value) => updateRetrieval("bq_enabled", value === "on")}
+                                        onValueChange={(value) => handleRetrievalChange("bq_enabled", value === "on")}
                                     >
                                         <SelectTrigger id="bqEnabled" className="h-9">
                                             <SelectValue placeholder="Select" />
@@ -638,11 +661,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="bqNormalize" className="text-xs">Normalize Before Quantization</Label>
                                     <Select
                                         value={(retrieval?.bq_normalize ?? false) ? "on" : "off"}
-                                        onValueChange={(value) => updateRetrieval("bq_normalize", value === "on")}
+                                        onValueChange={(value) => handleRetrievalChange("bq_normalize", value === "on")}
                                     >
                                         <SelectTrigger id="bqNormalize" className="h-9">
                                             <SelectValue placeholder="Select" />
@@ -652,15 +675,32 @@ export function AdvancedRAGSettings({
                                             <SelectItem value="off">No Normalization</SelectItem>
                                         </SelectContent>
                                     </Select>
-                                    <p className="text-[10px] text-muted-foreground">L2-normalize vectors before sign thresholding</p>
+                                </div>
+                                <div className="space-y-1.5">
+                                    <Label htmlFor="bqHybridShortlist" className="text-xs">Binary Hybrid Shortlist</Label>
+                                    <Select
+                                        value={(retrieval?.bq_hybrid_shortlist ?? false) ? "on" : "off"}
+                                        onValueChange={(value) => handleRetrievalChange("bq_hybrid_shortlist", value === "on")}
+                                    >
+                                        <SelectTrigger id="bqHybridShortlist" className="h-9">
+                                            <SelectValue placeholder="Select" />
+                                        </SelectTrigger>
+                                        <SelectContent>
+                                            <SelectItem value="off">Off (default)</SelectItem>
+                                            <SelectItem value="on">On</SelectItem>
+                                        </SelectContent>
+                                    </Select>
+                                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                                        Use binary Hamming search to shortlist candidates before hybrid fusion and rescoring.
+                                    </p>
                                 </div>
                             </div>
                             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="bqTwoStage" className="text-xs">Two-Stage Retrieval</Label>
                                     <Select
                                         value={(retrieval?.bq_two_stage ?? false) ? "on" : "off"}
-                                        onValueChange={(value) => updateRetrieval("bq_two_stage", value === "on")}
+                                        onValueChange={(value) => handleRetrievalChange("bq_two_stage", value === "on")}
                                     >
                                         <SelectTrigger id="bqTwoStage" className="h-9">
                                             <SelectValue placeholder="Select" />
@@ -671,11 +711,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="bqStage1Candidates" className="text-xs">Stage 1 Candidates</Label>
                                     <Select
                                         value={String(retrieval?.bq_stage1_candidates ?? 50)}
-                                        onValueChange={(value) => updateRetrieval("bq_stage1_candidates", Number(value))}
+                                        onValueChange={(value) => handleRetrievalChange("bq_stage1_candidates", Number(value))}
                                     >
                                         <SelectTrigger id="bqStage1Candidates" className="h-9">
                                             <SelectValue placeholder="Select" />
@@ -687,11 +727,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="bqFallback" className="text-xs">Fallback to Float32</Label>
                                     <Select
                                         value={(retrieval?.bq_fallback_enabled ?? true) ? "on" : "off"}
-                                        onValueChange={(value) => updateRetrieval("bq_fallback_enabled", value === "on")}
+                                        onValueChange={(value) => handleRetrievalChange("bq_fallback_enabled", value === "on")}
                                     >
                                         <SelectTrigger id="bqFallback" className="h-9 max-w-full">
                                             <SelectValue placeholder="Select" />
@@ -702,11 +742,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="bqFallbackThreshold" className="text-xs">Fallback Threshold</Label>
                                     <Select
                                         value={String(retrieval?.bq_fallback_threshold ?? 500)}
-                                        onValueChange={(value) => updateRetrieval("bq_fallback_threshold", Number(value))}
+                                        onValueChange={(value) => handleRetrievalChange("bq_fallback_threshold", Number(value))}
                                     >
                                         <SelectTrigger id="bqFallbackThreshold" className="h-9">
                                             <SelectValue placeholder="Select" />
@@ -717,15 +757,14 @@ export function AdvancedRAGSettings({
                                             ))}
                                         </SelectContent>
                                     </Select>
-                                    <p className="text-[10px] text-muted-foreground">Hamming distance threshold</p>
                                 </div>
                             </div>
                             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="bqRule" className="text-xs">Quantization Rule</Label>
                                     <Select
                                         value={retrieval?.bq_rule ?? "sign_threshold_0"}
-                                        onValueChange={(value) => updateRetrieval("bq_rule", value)}
+                                        onValueChange={(value) => handleRetrievalChange("bq_rule", value)}
                                     >
                                         <SelectTrigger id="bqRule" className="h-9">
                                             <SelectValue placeholder="Select rule" />
@@ -735,12 +774,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="milvusIndexType" className="text-xs">Local Binary Index Type</Label>
-                                    <p className="text-xs text-muted-foreground">This version uses in-process NumPy Hamming search, not an external Milvus server. Legacy connection fields are retained for compatibility only.</p>
                                     <Select
                                         value={retrieval?.milvus_index_type ?? "BIN_FLAT"}
-                                        onValueChange={(value) => updateRetrieval("milvus_index_type", value)}
+                                        onValueChange={(value) => handleRetrievalChange("milvus_index_type", value)}
                                     >
                                         <SelectTrigger id="milvusIndexType" className="h-9">
                                             <SelectValue placeholder="Select index" />
@@ -750,11 +788,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="milvusMetric" className="text-xs">Local Distance Metric</Label>
                                     <Select
                                         value={retrieval?.milvus_metric ?? "HAMMING"}
-                                        onValueChange={(value) => updateRetrieval("milvus_metric", value)}
+                                        onValueChange={(value) => handleRetrievalChange("milvus_metric", value)}
                                     >
                                         <SelectTrigger id="milvusMetric" className="h-9">
                                             <SelectValue placeholder="Select metric" />
@@ -765,87 +803,147 @@ export function AdvancedRAGSettings({
                                     </Select>
                                 </div>
                             </div>
-                            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                                <div className="space-y-2">
-                                    <Label htmlFor="milvusHost" className="text-xs">Legacy Host (inactive)</Label>
-                                    <Input
-                                        id="milvusHost"
-                                        disabled
-                                        value={retrieval?.milvus_host ?? "localhost"}
-                                        onChange={(e) => updateRetrieval("milvus_host", e.target.value)}
-                                        placeholder="localhost"
-                                        className="h-9"
-                                    />
-                                </div>
-                                <div className="space-y-2">
-                                    <Label htmlFor="milvusPort" className="text-xs">Legacy Port (inactive)</Label>
-                                    <Input
-                                        id="milvusPort"
-                                        disabled
-                                        type="number"
-                                        value={String(retrieval?.milvus_port ?? 19530)}
-                                        onChange={(e) => updateRetrieval("milvus_port", Number(e.target.value))}
-                                        placeholder="19530"
-                                        className="h-9"
-                                    />
-                                </div>
-                                <div className="space-y-2">
-                                    <Label htmlFor="milvusCollection" className="text-xs">Collection Name</Label>
-                                    <Input
-                                        id="milvusCollection"
-                                        value={retrieval?.milvus_collection ?? "jr_autorag_chunks_bq"}
-                                        onChange={(e) => updateRetrieval("milvus_collection", e.target.value)}
-                                        placeholder="jr_autorag_chunks_bq"
-                                        className="h-9"
-                                    />
-                                </div>
+
+                            <div className="space-y-1.5">
+                                <Label htmlFor="milvusCollection" className="text-xs">Collection Name</Label>
+                                <Input
+                                    id="milvusCollection"
+                                    value={retrieval?.milvus_collection ?? "jr_autorag_chunks_bq"}
+                                    onChange={(e) => handleRetrievalChange("milvus_collection", e.target.value)}
+                                    placeholder="jr_autorag_chunks_bq"
+                                    className="h-9 max-w-sm"
+                                />
                             </div>
-                            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-2">
-                                <div className="space-y-2">
-                                    <Label htmlFor="milvusNlist" className="text-xs">Legacy nlist (inactive)</Label>
-                                    <Input
-                                        id="milvusNlist"
-                                        disabled
-                                        type="number"
-                                        value={String(retrieval?.milvus_nlist ?? 128)}
-                                        onChange={(e) => updateRetrieval("milvus_nlist", Number(e.target.value))}
-                                        placeholder="128"
-                                        className="h-9"
-                                    />
+
+                            <details className="rounded-lg border border-border/60 bg-background/70 px-3.5 py-2.5">
+                                <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+                                    Legacy compatibility
+                                </summary>
+                                <p className="mt-2 text-xs text-muted-foreground">
+                                    This release uses in-process NumPy Hamming search, so these old Milvus fields stay inactive and read-only.
+                                </p>
+                                <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                                    <div className="space-y-1">
+                                        <Label htmlFor="milvusHost" className="text-xs">Legacy Host</Label>
+                                        <Input id="milvusHost" disabled value={retrieval?.milvus_host ?? "localhost"} className="h-8 text-xs" />
+                                    </div>
+                                    <div className="space-y-1">
+                                        <Label htmlFor="milvusPort" className="text-xs">Legacy Port</Label>
+                                        <Input id="milvusPort" disabled type="number" value={String(retrieval?.milvus_port ?? 19530)} className="h-8 text-xs" />
+                                    </div>
+                                    <div className="space-y-1">
+                                        <Label htmlFor="milvusNlist" className="text-xs">Legacy nlist</Label>
+                                        <Input id="milvusNlist" disabled type="number" value={String(retrieval?.milvus_nlist ?? 128)} className="h-8 text-xs" />
+                                    </div>
+                                    <div className="space-y-1">
+                                        <Label htmlFor="milvusNprobe" className="text-xs">Legacy nprobe</Label>
+                                        <Input id="milvusNprobe" disabled type="number" value={String(retrieval?.milvus_nprobe ?? 16)} className="h-8 text-xs" />
+                                    </div>
                                 </div>
-                                <div className="space-y-2">
-                                    <Label htmlFor="milvusNprobe" className="text-xs">Legacy nprobe (inactive)</Label>
-                                    <Input
-                                        id="milvusNprobe"
-                                        disabled
-                                        type="number"
-                                        value={String(retrieval?.milvus_nprobe ?? 16)}
-                                        onChange={(e) => updateRetrieval("milvus_nprobe", Number(e.target.value))}
-                                        placeholder="16"
-                                        className="h-9"
-                                    />
+                            </details>
+                        </section>
+
+                        <section className="space-y-4 rounded-lg border border-border/70 bg-muted/15 p-4">
+                            <div>
+                                <h4 className="text-sm font-semibold text-foreground">Ranking, outline, and evidence guards</h4>
+                                <p className="text-xs text-muted-foreground">
+                                    Adjust how hybrid scores merge, whether the model drafts a brief outline first, and how unverified or repeated passages are handled.
+                                </p>
+                            </div>
+                            <div className="grid gap-4 sm:grid-cols-2">
+                                <div className="space-y-1.5">
+                                    <Label htmlFor="fusionMode" className="text-xs">Hybrid score fusion</Label>
+                                    <Select
+                                        value={retrieval?.fusion_mode ?? "rrf"}
+                                        onValueChange={(value) => handleRetrievalChange("fusion_mode", value)}
+                                    >
+                                        <SelectTrigger id="fusionMode" className="h-9">
+                                            <SelectValue placeholder="Select fusion mode" />
+                                        </SelectTrigger>
+                                        <SelectContent>
+                                            <SelectItem value="rrf">Reciprocal rank fusion (default)</SelectItem>
+                                            <SelectItem value="cc_dbsf">Distribution-based score fusion (CC/DBSF)</SelectItem>
+                                        </SelectContent>
+                                    </Select>
+                                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                                        Combine dense and sparse rankings by rank order or normalized score distribution.
+                                    </p>
+                                </div>
+
+                                <div className="space-y-1.5">
+                                    <Label htmlFor="thinkingOutlineMode" className="text-xs">Thinking outline</Label>
+                                    <Select
+                                        value={retrieval?.thinking_outline_mode ?? "off"}
+                                        onValueChange={(value) => handleRetrievalChange("thinking_outline_mode", value)}
+                                    >
+                                        <SelectTrigger id="thinkingOutlineMode" className="h-9">
+                                            <SelectValue placeholder="Select outline mode" />
+                                        </SelectTrigger>
+                                        <SelectContent>
+                                            <SelectItem value="off">Off (default)</SelectItem>
+                                            <SelectItem value="async">Async (background)</SelectItem>
+                                            <SelectItem value="sync">Sync (before answer)</SelectItem>
+                                        </SelectContent>
+                                    </Select>
+                                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                                        Draft a short plan before writing the final answer. Async keeps first-token latency lower.
+                                    </p>
+                                </div>
+
+                                <div className="space-y-1.5">
+                                    <Label htmlFor="datamarkUnverified" className="text-xs">Mark unverified evidence</Label>
+                                    <Select
+                                        value={(retrieval?.datamark_unverified_evidence ?? false) ? "on" : "off"}
+                                        onValueChange={(value) => handleRetrievalChange("datamark_unverified_evidence", value === "on")}
+                                    >
+                                        <SelectTrigger id="datamarkUnverified" className="h-9">
+                                            <SelectValue placeholder="Select mode" />
+                                        </SelectTrigger>
+                                        <SelectContent>
+                                            <SelectItem value="off">Off (default)</SelectItem>
+                                            <SelectItem value="on">On</SelectItem>
+                                        </SelectContent>
+                                    </Select>
+                                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                                        Tag passages from unverified documents so the model treats them strictly as quoted evidence.
+                                    </p>
+                                </div>
+
+                                <div className="space-y-1.5">
+                                    <Label htmlFor="corpusPoisoningGuard" className="text-xs">Corpus poisoning guard</Label>
+                                    <Select
+                                        value={retrieval?.corpus_poisoning_guard ?? "flag"}
+                                        onValueChange={(value) => handleRetrievalChange("corpus_poisoning_guard", value)}
+                                    >
+                                        <SelectTrigger id="corpusPoisoningGuard" className="h-9">
+                                            <SelectValue placeholder="Select guard" />
+                                        </SelectTrigger>
+                                        <SelectContent>
+                                            <SelectItem value="flag">Flag repeated claims (default)</SelectItem>
+                                            <SelectItem value="dedupe_cluster">Deduplicate repeated clusters</SelectItem>
+                                            <SelectItem value="off">Off</SelectItem>
+                                        </SelectContent>
+                                    </Select>
+                                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                                        Watch for near-duplicate passages trying to crowd the top results.
+                                    </p>
                                 </div>
                             </div>
                         </section>
 
-                        <section className="space-y-4 rounded-lg border border-border/60 bg-muted/10 p-4">
-                            <div className="flex items-center gap-2">
-                                <div className="h-4 w-1 rounded-full bg-primary" />
-                                <div>
-                                    <h4 className="text-sm font-semibold uppercase tracking-wider text-foreground">
-                                        LangExtract Enrichment
-                                    </h4>
-                                    <p className="text-xs text-muted-foreground">
-                                        Optional ingestion-time structured fact extraction (fail-open).
-                                    </p>
-                                </div>
+                        <section className="space-y-4 rounded-lg border border-border/70 bg-muted/15 p-4">
+                            <div>
+                                <h4 className="text-sm font-semibold text-foreground">LangExtract enrichment</h4>
+                                <p className="text-xs text-muted-foreground">
+                                    Optional ingestion-time structured fact extraction. Failures fall back cleanly to normal indexing.
+                                </p>
                             </div>
                             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="langextractEnabled" className="text-xs">Enabled</Label>
                                     <Select
                                         value={(retrieval?.langextract_enabled ?? false) ? "on" : "off"}
-                                        onValueChange={(value) => updateRetrieval("langextract_enabled", value === "on")}
+                                        onValueChange={(value) => handleRetrievalChange("langextract_enabled", value === "on")}
                                     >
                                         <SelectTrigger id="langextractEnabled" className="h-9">
                                             <SelectValue placeholder="Select mode" />
@@ -856,11 +954,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="langextractProfileDefault" className="text-xs">Default Profile</Label>
                                     <Select
                                         value={retrieval?.langextract_profile_default ?? "generic_entities_v1"}
-                                        onValueChange={(value) => updateRetrieval("langextract_profile_default", value)}
+                                        onValueChange={(value) => handleRetrievalChange("langextract_profile_default", value)}
                                     >
                                         <SelectTrigger id="langextractProfileDefault" className="h-9">
                                             <SelectValue placeholder="Select profile" />
@@ -872,11 +970,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="langextractModelSource" className="text-xs">Model Source</Label>
                                     <Select
                                         value={retrieval?.langextract_model_source ?? "gatherer"}
-                                        onValueChange={(value) => updateRetrieval("langextract_model_source", value)}
+                                        onValueChange={(value) => handleRetrievalChange("langextract_model_source", value)}
                                     >
                                         <SelectTrigger id="langextractModelSource" className="h-9">
                                             <SelectValue placeholder="Select role" />
@@ -888,11 +986,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="langextractTimeout" className="text-xs">Timeout (sec)</Label>
                                     <Select
                                         value={String(retrieval?.langextract_timeout_sec ?? 20)}
-                                        onValueChange={(value) => updateRetrieval("langextract_timeout_sec", Number(value))}
+                                        onValueChange={(value) => handleRetrievalChange("langextract_timeout_sec", Number(value))}
                                     >
                                         <SelectTrigger id="langextractTimeout" className="h-9">
                                             <SelectValue placeholder="Select timeout" />
@@ -904,11 +1002,11 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="langextractMaxChars" className="text-xs">Max Source Chars</Label>
                                     <Select
                                         value={String(retrieval?.langextract_max_chars ?? 12000)}
-                                        onValueChange={(value) => updateRetrieval("langextract_max_chars", Number(value))}
+                                        onValueChange={(value) => handleRetrievalChange("langextract_max_chars", Number(value))}
                                     >
                                         <SelectTrigger id="langextractMaxChars" className="h-9">
                                             <SelectValue placeholder="Select max chars" />
@@ -920,14 +1018,14 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <div className="space-y-2">
+                                <div className="space-y-1.5">
                                     <Label htmlFor="langextractMaxFacts" className="text-xs">Max Synthetic Facts</Label>
                                     <Select
                                         value={String(retrieval?.langextract_max_synthetic_facts ?? 200)}
-                                        onValueChange={(value) => updateRetrieval("langextract_max_synthetic_facts", Number(value))}
+                                        onValueChange={(value) => handleRetrievalChange("langextract_max_synthetic_facts", Number(value))}
                                     >
                                         <SelectTrigger id="langextractMaxFacts" className="h-9">
-                                            <SelectValue placeholder="Select cap" />
+                                            <SelectValue placeholder="Select max facts" />
                                         </SelectTrigger>
                                         <SelectContent>
                                             {langExtractMaxFacts.map(option => (
@@ -939,17 +1037,24 @@ export function AdvancedRAGSettings({
                             </div>
                         </section>
 
-                        <section className="pt-2">
-                            <div className="flex justify-end">
-                                <Button
-                                    onClick={onSave}
-                                    disabled={isSaving}
-                                    className="px-8"
-                                >
-                                    {isSaving ? "Saving..." : "Apply Advanced Settings"}
-                                </Button>
-                            </div>
-                        </section>
+                        <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
+                            {hasUnsavedChanges && (
+                                <span className="text-xs font-medium text-primary">Unsaved changes</span>
+                            )}
+                            <Button
+                                type="button"
+                                onClick={() => {
+                                    void Promise.resolve(onSave()).then((saved) => {
+                                        if (saved !== false) {
+                                            setHasUnsavedChanges(false);
+                                        }
+                                    });
+                                }}
+                                disabled={isSaving}
+                            >
+                                {isSaving ? "Saving..." : "Save Retrieval Settings"}
+                            </Button>
+                        </div>
                     </div>
                 </CardContent>
             )}

@@ -40,13 +40,16 @@ need_command uv
 check_port_available "${API_PORT}" "api"
 check_port_available "${WEB_PORT}" "web"
 
-if [[ "${SKIP_SYNC}" != "1" ]]; then
+UV_RUN_ARGS=()
+if [[ "${SKIP_SYNC}" == "1" ]]; then
+  UV_RUN_ARGS=(--no-sync)
+else
   uv sync --project "${API_DIR}" --all-groups --locked
 fi
 
 (
   cd "${API_DIR}"
-  uv run python - <<'PY'
+  uv run ${UV_RUN_ARGS[@]+"${UV_RUN_ARGS[@]}"} python - <<'PY'
 from app.main import app
 
 # Use the OpenAPI schema as the source of truth for registered paths. Starlette
@@ -55,7 +58,17 @@ from app.main import app
 # routes added with include_router. The OpenAPI paths reflect every route
 # regardless of router nesting.
 routes = set(app.openapi().get("paths", {}).keys())
-required = {"/healthz", "/readyz", "/install/report", "/security/posture"}
+required = {
+    "/healthz",
+    "/readyz",
+    "/install/report",
+    "/security/posture",
+    "/monitoring/watchers",
+    "/monitoring/watchers/scan",
+    "/monitoring/watchers/dirs",
+    "/monitoring/watchers/config",
+    "/monitoring/stream",
+}
 missing = sorted(required - routes)
 if missing:
     raise SystemExit(f"missing required API routes: {missing}")
@@ -109,7 +122,7 @@ API_PID="$!"
 
 (
   cd "${ROOT_DIR}"
-  env -i \
+  exec env -i \
     PATH="${PATH}" \
     HOME="${HOME}" \
     BUN_PUBLIC_API_BASE_URL="http://127.0.0.1:${API_PORT}" \
@@ -139,7 +152,7 @@ for _ in {1..80}; do
   sleep 0.25
 done
 
-printf 'Install smoke failed. api=%s web=%s proxy=%s same_origin=%s\n' "${api_code:-none}" "${web_code:-none}" "${proxy_body:-none}" "${same_origin_body:-none}" >&2
+printf 'Install smoke failed. api=%s web=%s proxy=%s\n' "${api_code:-none}" "${web_code:-none}" "${proxy_body:-none}" >&2
 printf 'Web server log:\n' >&2
 tail -n 80 "${TMP_DIR}/web.log" >&2 || true
 exit 1

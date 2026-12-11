@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import mimetypes
 import tempfile
 import xml.etree.ElementTree as ET
@@ -24,19 +25,7 @@ import re
 import shutil
 import subprocess
 
-try:  # pragma: no cover - optional dependency
-    from pypdf import PdfReader  # type: ignore
-    print("PDF library (pypdf) loaded successfully")
-except ImportError:  # pragma: no cover
-    PdfReader = None  # type: ignore
-    print("WARNING: PDF library (pypdf) failed to load")
-
-try:  # pragma: no cover
-    import docx  # type: ignore
-    print("DOCX library loaded successfully")
-except ImportError:  # pragma: no cover
-    docx = None  # type: ignore
-    print("WARNING: docx library failed to load")
+from typing import Any
 
 from ..schemas.config import AppConfig, OCRPolicy, ProviderConfig
 from .archive_safety import validate_docx_archive
@@ -62,10 +51,41 @@ from .source_screening import (
     strip_server_owned_metadata,
 )
 
+_UNLOADED: Any = object()
+PdfReader: Any = _UNLOADED
+docx: Any = _UNLOADED
+
+
+def _get_pdf_reader() -> Any:
+    """Lazy-load pypdf.PdfReader on first PDF extraction while honoring monkeypatches."""
+    global PdfReader
+    if PdfReader is _UNLOADED:
+        try:  # pragma: no cover - optional dependency
+            from pypdf import PdfReader as _PdfReader  # type: ignore
+
+            PdfReader = _PdfReader
+        except ImportError:  # pragma: no cover
+            PdfReader = None
+    return PdfReader
+
+
+def _get_docx() -> Any:
+    """Lazy-load python-docx on first DOCX extraction while honoring monkeypatches."""
+    global docx
+    if docx is _UNLOADED:
+        try:  # pragma: no cover - optional dependency
+            import docx as _docx  # type: ignore
+
+            docx = _docx
+        except ImportError:  # pragma: no cover
+            docx = None
+    return docx
+
 _INDEX_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autorag-index")
 _INDEX_LOCK = Lock()
 _LANGEXTRACT_SYNTHETIC_BEGIN = "[[LANGEXTRACT_SYNTHETIC_FACTS_BEGIN]]"
 _LANGEXTRACT_SYNTHETIC_END = "[[LANGEXTRACT_SYNTHETIC_FACTS_END]]"
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -94,12 +114,14 @@ class IngestPipeline:
         config_getter: Callable[[], AppConfig] | None = None,
         data_dir: Path | None = None,
         policy_registry: LocalFirstRegistry | None = None,
+        on_index_updated: Callable[[], None] | None = None,
     ) -> None:
         self._store = store
         self._retrieval = retrieval
         self._config_getter = config_getter
         self._langextract = LangExtractEnricher(data_dir=data_dir)
         self._policy_registry = policy_registry
+        self._on_index_updated = on_index_updated
         self._parser_router = DocumentParserRouter()
         self._enricher = ContextualEnricher(EnrichmentConfig(
             add_document_title=True,
@@ -109,6 +131,10 @@ class IngestPipeline:
             use_llm_for_summary=False,  # Sync path uses heuristic summaries
             fallback_to_heuristic=True,
         ))
+
+    def set_on_index_updated(self, callback: Callable[[], None] | None) -> None:
+        """Register a callback invoked after newly ingested documents are indexed."""
+        self._on_index_updated = callback
 
     def ingest_text(
         self,
@@ -214,6 +240,11 @@ class IngestPipeline:
                         self._retrieval.build()
                         if hasattr(self._retrieval, "increment_corpus_version"):
                             self._retrieval.increment_corpus_version()
+                if self._on_index_updated is not None:
+                    try:
+                        self._on_index_updated()
+                    except Exception:
+                        logger.warning("on_index_updated callback failed", exc_info=True)
                 self._update_stored_metadata(doc, {
                     "processing_status": "ready",
                     "processed_at": datetime.now(UTC).isoformat(),
@@ -710,19 +741,19 @@ class IngestPipeline:
         native_text = self._extract_pdf_text(content)
         native_confidence = self._estimate_text_confidence(native_text)
 
-        pdftotext_text = self._extract_pdf_text_pdftotext(content)
-        pdftotext_confidence = self._estimate_text_confidence(pdftotext_text)
-
         extracted_text = native_text
         extraction_engine = "pypdf"
         extraction_method = "native_text"
         extraction_confidence = native_confidence
 
-        if pdftotext_confidence > extraction_confidence:
-            extracted_text = pdftotext_text
-            extraction_engine = "pdftotext"
-            extraction_method = "layout_text"
-            extraction_confidence = pdftotext_confidence
+        if native_confidence < 0.9:
+            pdftotext_text = self._extract_pdf_text_pdftotext(content)
+            pdftotext_confidence = self._estimate_text_confidence(pdftotext_text)
+            if pdftotext_confidence > extraction_confidence:
+                extracted_text = pdftotext_text
+                extraction_engine = "pdftotext"
+                extraction_method = "layout_text"
+                extraction_confidence = pdftotext_confidence
 
         ocr_policy = self._resolve_ocr_policy(metadata)
         if ocr_policy != OCRPolicy.OFF and self._policy_registry is not None:
@@ -765,10 +796,11 @@ class IngestPipeline:
         return strip_markdown(content.decode("utf-8", errors="ignore"))
 
     def _extract_pdf_text(self, content: bytes) -> str:
-        if not PdfReader:
+        reader_cls = _get_pdf_reader()
+        if not reader_cls:
             return ""
         try:
-            reader = PdfReader(io.BytesIO(content), strict=False)  # type: ignore[name-defined]
+            reader = reader_cls(io.BytesIO(content), strict=False)
             if getattr(reader, "is_encrypted", False):
                 try:
                     reader.decrypt("")  # type: ignore[attr-defined]
@@ -795,6 +827,7 @@ class IngestPipeline:
                     check=False,
                     capture_output=True,
                     text=True,
+                    timeout=30,
                 )
                 if result.returncode != 0:
                     return ""
@@ -806,17 +839,19 @@ class IngestPipeline:
 
     def _extract_docx_text(self, content: bytes) -> str:
         """Extract text from a .docx using python-docx or a zip/XML fallback."""
-        if docx:
+        docx_mod = _get_docx()
+        if docx_mod:
             try:
-                doc = docx.Document(io.BytesIO(content))
-                text = "\n".join([para.text for para in doc.paragraphs])
-                if text.strip():
-                    return text
-                table_text = []
+                doc = docx_mod.Document(io.BytesIO(content))
+                parts = [para.text for para in doc.paragraphs if para.text and para.text.strip()]
                 for table in doc.tables:
                     for row in table.rows:
-                        table_text.append(" | ".join([cell.text for cell in row.cells]))
-                return "\n".join(table_text)
+                        row_text = " | ".join(cell.text.strip() for cell in row.cells)
+                        if row_text.strip(" |"):
+                            parts.append(row_text)
+                combined = "\n".join(parts)
+                if combined.strip():
+                    return combined
             except Exception as exc:
                 print(f"Error extracting Word text: {exc}")
 

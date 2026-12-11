@@ -103,7 +103,7 @@ def validate_query_result(data: Any) -> None:
     for key in ("answer", "trace_id"):
         if key in data:
             require(isinstance(data[key], str), f"Invalid query {key}")
-    for key in ("chunks", "sources", "steps"):
+    for key in ("chunks", "sources", "steps", "conflicts", "claim_verifications"):
         if key in data:
             require(
                 isinstance(data[key], list) and all(isinstance(item, dict) for item in data[key]),

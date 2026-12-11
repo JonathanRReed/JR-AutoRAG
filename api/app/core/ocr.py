@@ -7,21 +7,42 @@ import io
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import httpx
 
-try:  # pragma: no cover
-    from pdf2image import convert_from_bytes  # type: ignore
-except ImportError:  # pragma: no cover
-    convert_from_bytes = None  # type: ignore
-
-try:  # pragma: no cover
-    import pytesseract  # type: ignore
-except ImportError:  # pragma: no cover
-    pytesseract = None  # type: ignore
-
 from ..schemas.config import OCRPolicy, OCRSettings, ProviderConfig
 from .providers import resolve_provider_api_key
+
+_UNLOADED: Any = object()
+convert_from_bytes: Any = _UNLOADED
+pytesseract: Any = _UNLOADED
+
+
+def _get_convert_from_bytes() -> Any:
+    """Lazy-load pdf2image.convert_from_bytes while preserving module-level monkeypatches."""
+    global convert_from_bytes
+    if convert_from_bytes is _UNLOADED:
+        try:  # pragma: no cover
+            from pdf2image import convert_from_bytes as _convert_from_bytes  # type: ignore
+
+            convert_from_bytes = _convert_from_bytes
+        except ImportError:  # pragma: no cover
+            convert_from_bytes = None
+    return convert_from_bytes
+
+
+def _get_pytesseract() -> Any:
+    """Lazy-load pytesseract while preserving module-level monkeypatches."""
+    global pytesseract
+    if pytesseract is _UNLOADED:
+        try:  # pragma: no cover
+            import pytesseract as _pytesseract  # type: ignore
+
+            pytesseract = _pytesseract
+        except ImportError:  # pragma: no cover
+            pytesseract = None
+    return pytesseract
 
 
 @dataclass
@@ -50,20 +71,22 @@ class TesseractOCRProvider(BaseOCRProvider):
     engine = "tesseract"
 
     def available(self) -> bool:
-        return convert_from_bytes is not None and pytesseract is not None
+        return _get_convert_from_bytes() is not None and _get_pytesseract() is not None
 
     def extract(self, content: bytes) -> OCRResult:
-        if not self.available():
+        convert_fn = _get_convert_from_bytes()
+        tess = _get_pytesseract()
+        if convert_fn is None or tess is None:
             return OCRResult("", "ocr_unavailable", self.engine, 0.0, False, [self.backend_id])
 
         poppler_bin = shutil.which("pdftoppm") or shutil.which("pdftocairo")
         poppler_path = str(Path(poppler_bin).parent) if poppler_bin else None
         tesseract_bin = shutil.which("tesseract")
         if tesseract_bin:
-            pytesseract.pytesseract.tesseract_cmd = tesseract_bin  # type: ignore[attr-defined]
+            tess.pytesseract.tesseract_cmd = tesseract_bin  # type: ignore[attr-defined]
 
         try:
-            images = convert_from_bytes(content, poppler_path=poppler_path)  # type: ignore[name-defined]
+            images = convert_fn(content, poppler_path=poppler_path)
         except Exception:
             return OCRResult("", "ocr_error", self.engine, 0.0, False, [self.backend_id])
 
@@ -72,24 +95,51 @@ class TesseractOCRProvider(BaseOCRProvider):
         confidence_samples = 0
         for image in images:
             try:
-                text = pytesseract.image_to_string(image)  # type: ignore[attr-defined]
-                if text:
-                    text_chunks.append(text)
+                page_text = ""
                 try:
-                    data = pytesseract.image_to_data(  # type: ignore[attr-defined]
+                    data = tess.image_to_data(  # type: ignore[attr-defined]
                         image,
-                        output_type=pytesseract.Output.DICT,  # type: ignore[attr-defined]
+                        output_type=tess.Output.DICT,  # type: ignore[attr-defined]
                     )
-                    confidences = [
-                        float(raw)
-                        for raw in data.get("conf", [])
-                        if raw not in {"-1", "", None}
-                    ]
+                    texts = data.get("text", [])
+                    block_nums = data.get("block_num", [])
+                    par_nums = data.get("par_num", [])
+                    line_nums = data.get("line_num", [])
+                    lines: list[list[str]] = []
+                    current_key: tuple[int, int, int] | None = None
+                    for idx, word in enumerate(texts):
+                        cleaned = str(word).strip()
+                        if not cleaned:
+                            continue
+                        key = (
+                            int(block_nums[idx]) if idx < len(block_nums) else 0,
+                            int(par_nums[idx]) if idx < len(par_nums) else 0,
+                            int(line_nums[idx]) if idx < len(line_nums) else 0,
+                        )
+                        if key != current_key:
+                            lines.append([cleaned])
+                            current_key = key
+                        else:
+                            lines[-1].append(cleaned)
+                    page_text = "\n".join(" ".join(line) for line in lines if line)
+
+                    confidences = []
+                    for raw in data.get("conf", []):
+                        if raw in {"-1", "", None}:
+                            continue
+                        try:
+                            val = float(raw)
+                        except (TypeError, ValueError):
+                            continue
+                        if val >= 0.0:
+                            confidences.append(val)
                     if confidences:
                         total_confidence += max(0.0, min(sum(confidences) / len(confidences), 100.0)) / 100.0
                         confidence_samples += 1
                 except Exception:
-                    pass
+                    page_text = tess.image_to_string(image)  # type: ignore[attr-defined]
+                if page_text:
+                    text_chunks.append(page_text)
             finally:
                 image.close()
 
@@ -120,20 +170,32 @@ class VisionModelOCRProvider(BaseOCRProvider):
         self._max_pages = max_pages
 
     def available(self) -> bool:
-        return convert_from_bytes is not None and self._provider_config is not None and bool(self._resolved_model())
+        return (
+            _get_convert_from_bytes() is not None
+            and self._provider_config is not None
+            and bool(self._resolved_model())
+        )
 
     def extract(self, content: bytes) -> OCRResult:
         if not self.available():
             return OCRResult("", "ocr_unavailable", self.engine, 0.0, False, [self.backend_id])
 
         provider = self._provider_config
-        if provider is None:
+        convert_fn = _get_convert_from_bytes()
+        if provider is None or convert_fn is None:
             return OCRResult("", "ocr_unavailable", self.engine, 0.0, False, [self.backend_id])
 
         poppler_bin = shutil.which("pdftoppm") or shutil.which("pdftocairo")
         poppler_path = str(Path(poppler_bin).parent) if poppler_bin else None
         try:
-            images = convert_from_bytes(content, poppler_path=poppler_path)  # type: ignore[name-defined]
+            try:
+                images = convert_fn(
+                    content,
+                    poppler_path=poppler_path,
+                    last_page=self._max_pages,
+                )
+            except TypeError:
+                images = convert_fn(content, poppler_path=poppler_path)
         except Exception:
             return OCRResult("", "ocr_error", self.engine, 0.0, False, [self.backend_id])
 

@@ -189,6 +189,8 @@ Output ONLY the corrected answer text, nothing else."""
         answer: str,
         chunks: list[EvidenceChunk],
         provider: LLMProvider,
+        *,
+        datamark_unverified: bool = False,
     ) -> VerificationResult:
         """Verify citations and attempt LLM-based repair if invalid.
 
@@ -196,6 +198,7 @@ Output ONLY the corrected answer text, nothing else."""
             answer: Generated answer to verify
             chunks: Source evidence chunks
             provider: LLM provider for repair attempts
+            datamark_unverified: Whether to Spotlighting-datamark unverified chunks
 
         Returns:
             VerificationResult with repaired answer if needed
@@ -214,7 +217,12 @@ Output ONLY the corrected answer text, nothing else."""
             # generator's, with the same rule, because the repaired text
             # replaces the answer.
             boundary = new_boundary()
-            chunk_list = render_chunk_block(chunks, boundary, max_chars=150)
+            chunk_list = render_chunk_block(
+                chunks,
+                boundary,
+                max_chars=400,
+                datamark_unverified=datamark_unverified,
+            )
 
             invalid_ids = [c.citation_id for c in result.citation_checks if not c.valid]
 
@@ -230,7 +238,7 @@ Output ONLY the corrected answer text, nothing else."""
                         {
                             "role": "system",
                             "content": "You are a citation repair assistant. Fix invalid citations. "
-                            + evidence_rule(boundary),
+                            + evidence_rule(boundary, datamark_unverified=datamark_unverified),
                         },
                         {"role": "user", "content": prompt},
                     ]),

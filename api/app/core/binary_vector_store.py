@@ -29,6 +29,10 @@ if TYPE_CHECKING:
     pass
 
 
+# Precomputed 256-entry popcount lookup table for fast byte-level Hamming distance.
+_POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+
+
 def is_milvus_available() -> bool:
     """Always returns True - we use in-memory store, no external deps needed."""
     return True
@@ -322,10 +326,8 @@ class MilvusVectorStore:
         """
         xor = np.bitwise_xor(vectors, query)
 
-        # Count set bits using lookup table
-        # This is faster than np.unpackbits for large arrays
-        lookup = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
-        bit_counts = lookup[xor]
+        # Count set bits using module-level lookup table.
+        bit_counts = _POPCOUNT_LUT[xor]
 
         return bit_counts.sum(axis=1)
 

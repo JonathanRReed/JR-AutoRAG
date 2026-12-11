@@ -175,6 +175,152 @@ async def test_request_size_limit_counts_streamed_bytes_not_only_header(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [(b"content-length", b"10"), (b"content-length", b"20")],
+        [(b"content-length", b"-1")],
+        [(b"content-length", b"+10")],
+        [(b"content-length", b"1_0")],
+        [(b"content-length", b"not-a-number")],
+    ],
+)
+async def test_request_size_limit_rejects_conflicting_or_invalid_content_length(headers) -> None:
+    sent, downstream_called = await _run_http_middleware(
+        security_middleware.RequestSizeLimitMiddleware,
+        headers=headers,
+        body_chunks=[b"hello"],
+    )
+
+    response_start = next(message for message in sent if message["type"] == "http.response.start")
+    assert response_start["status"] == 400
+    assert downstream_called is False
+
+
+@pytest.mark.asyncio
+async def test_request_size_limit_streams_large_body_and_aborts_overflow_without_full_buffering(
+    monkeypatch,
+) -> None:
+    # Limit is 96 KiB (> 64 KiB preread limit). Stream 32 KiB chunks up to 160 KiB.
+    monkeypatch.setattr(security_middleware, "MAX_REQUEST_SIZE", 96 * 1024)
+
+    chunk = b"x" * (32 * 1024)
+    chunks_pulled = 0
+    downstream_started_at_pulls: list[int] = []
+    downstream_caught_and_tried_500 = False
+
+    async def receive() -> dict:
+        nonlocal chunks_pulled
+        if chunks_pulled < 5:
+            chunks_pulled += 1
+            return {
+                "type": "http.request",
+                "body": chunk,
+                "more_body": chunks_pulled < 5,
+            }
+        return {"type": "http.disconnect"}
+
+    sent: list[dict] = []
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    async def downstream(scope: dict, receive_call, send_call) -> None:
+        nonlocal downstream_caught_and_tried_500
+        downstream_started_at_pulls.append(chunks_pulled)
+        try:
+            while True:
+                msg = await receive_call()
+                if msg["type"] != "http.request" or not msg.get("more_body", False):
+                    break
+        except Exception:
+            downstream_caught_and_tried_500 = True
+            # Simulate an error handler trying to send a 500 instead of 413
+            await PlainTextResponse("internal error", status_code=500)(scope, receive_call, send_call)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/documents/upload",
+        "raw_path": b"/documents/upload",
+        "query_string": b"",
+        "headers": [],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8000),
+    }
+
+    await security_middleware.RequestSizeLimitMiddleware(downstream)(scope, receive, send)
+
+    # Pre-read stopped at 64 KiB (2 chunks of 32 KiB) before invoking downstream.
+    assert downstream_started_at_pulls == [2]
+    # Overflow tripped on chunk 4 (128 KiB > 96 KiB), never pulling chunk 5.
+    assert chunks_pulled == 4
+    assert downstream_caught_and_tried_500 is True
+    starts = [m for m in sent if m["type"] == "http.response.start"]
+    assert len(starts) == 1
+    assert starts[0]["status"] == 413
+
+
+@pytest.mark.asyncio
+async def test_request_size_limit_streams_valid_payload_above_preread_limit(monkeypatch) -> None:
+    monkeypatch.setattr(security_middleware, "MAX_REQUEST_SIZE", 128 * 1024)
+    part_a = b"a" * (40 * 1024)
+    part_b = b"b" * (40 * 1024)
+    part_c = b"c" * (20 * 1024)
+    received_by_app: list[bytes] = []
+
+    messages = [
+        {"type": "http.request", "body": part_a, "more_body": True},
+        {"type": "http.request", "body": part_b, "more_body": True},
+        {"type": "http.request", "body": part_c, "more_body": False},
+    ]
+
+    async def receive() -> dict:
+        if messages:
+            return messages.pop(0)
+        return {"type": "http.disconnect"}
+
+    sent: list[dict] = []
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    async def downstream(scope: dict, receive_call, send_call) -> None:
+        while True:
+            msg = await receive_call()
+            if msg["type"] == "http.request":
+                received_by_app.append(msg.get("body", b""))
+                if not msg.get("more_body", False):
+                    break
+            elif msg["type"] == "http.disconnect":
+                break
+        await PlainTextResponse("ok")(scope, receive_call, send_call)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/documents/upload",
+        "raw_path": b"/documents/upload",
+        "query_string": b"",
+        "headers": [(b"content-length", str(len(part_a) + len(part_b) + len(part_c)).encode())],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8000),
+    }
+
+    await security_middleware.RequestSizeLimitMiddleware(downstream)(scope, receive, send)
+
+    response_start = next(message for message in sent if message["type"] == "http.response.start")
+    assert response_start["status"] == 200
+    assert b"".join(received_by_app) == part_a + part_b + part_c
+
+
+@pytest.mark.asyncio
 async def test_unsafe_cross_origin_request_is_rejected_before_route_runs() -> None:
     middleware_type = security_middleware.UnsafeOriginGuardMiddleware
 

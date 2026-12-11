@@ -75,6 +75,9 @@ class ChunkOut(BaseModel):
             "several for a graph community summary. Empty when unknown."
         ),
     )
+    start_char: int | None = None
+    end_char: int | None = None
+    chunk_id: str | None = None
 
 
 class ScreenedSourceOut(BaseModel):
@@ -106,6 +109,35 @@ class ScreenedSourceOut(BaseModel):
     )
 
 
+class ConflictOut(BaseModel):
+    """Structured contradiction detected between two retrieved evidence chunks."""
+
+    claim_a: str
+    claim_b: str
+    chunk_id_a: str
+    chunk_id_b: str
+    doc_id_a: str = ""
+    doc_id_b: str = ""
+    title_a: str = ""
+    title_b: str = ""
+    trust_level_a: Literal["verified", "unverified"] = "unverified"
+    trust_level_b: Literal["verified", "unverified"] = "unverified"
+    conflict_type: str
+
+
+class ClaimVerificationOut(BaseModel):
+    """Per-claim verification outcome from the hallucination firewall."""
+
+    claim: str
+    status: Literal["supported", "unsupported", "invalid_citation"]
+    cited_source_ids: list[str] = Field(default_factory=list)
+    cited_doc_ids: list[str] = Field(default_factory=list)
+    term_overlap: float
+    numeric_consistent: bool
+    polarity_consistent: bool
+    has_citation: bool
+
+
 class PipelineStepOut(BaseModel):
     """A single step in the RAG pipeline with timing and details."""
     name: str
@@ -126,6 +158,8 @@ class QueryResponse(BaseModel):
     steps: list[PipelineStepOut] = Field(default_factory=list)
     trace_bundle_available: bool | None = None
     needs_clarification: bool | None = None
+    conflicts: list[ConflictOut] = Field(default_factory=list)
+    claim_verifications: list[ClaimVerificationOut] = Field(default_factory=list)
     withheld_sources: list[ScreenedSourceOut] = Field(
         default_factory=list,
         description=(

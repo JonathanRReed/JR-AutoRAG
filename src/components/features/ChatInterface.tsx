@@ -1,29 +1,29 @@
-
-import React, { useMemo, useState, useEffect } from "react";
+import React, { useMemo, useState, useEffect, useRef, useCallback } from "react";
 import {
     Activity,
     AlertTriangle,
+    ArrowDown,
     Box,
     Brain,
+    Check,
     CheckCircle2,
+    ChevronDown,
     Database,
     FileSearch,
     GitMerge,
     Loader2,
     MessageSquare,
+    Scale,
     Search,
     Sparkles,
     Target,
-    Gauge,
     FileText,
     Network,
     PanelLeftClose,
     PanelLeftOpen,
     PanelRightClose,
     PanelRightOpen,
-    ArrowRightLeft,
     HelpCircle,
-    Info,
     UploadCloud,
     ShieldCheck,
     PlusCircle,
@@ -32,7 +32,9 @@ import {
     History,
     Copy,
     RefreshCw,
-    ArrowRight
+    ArrowRight,
+    SlidersHorizontal,
+    X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -41,7 +43,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import { Progress as ProgressIndicator } from "@/components/ui/progress";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useToast } from "@/components/ui/toast";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -50,7 +52,20 @@ import { ConfidenceIndicator } from "./ConfidenceIndicator";
 import { QueryModeToggle } from "./QueryModeToggle";
 import { FlaggedSourcesNote, RedactionNote, TrustLabel, WithheldSourcesNotice, type SetDocumentTrust } from "./SourceScreening";
 import { formatSourceScore } from "@/lib/utils";
-import type { DocumentOut, PipelineStep, ProviderConfig, QueryResponse, ChatSession, ChatTurn, HistoryNotSentReason, PresetLevel, QueryMode, TrustLevel } from "@/types";
+import type {
+    ClaimVerification,
+    ConflictPair,
+    DocumentOut,
+    DocumentSpanResponse,
+    ProviderConfig,
+    QueryResponse,
+    ChatSession,
+    ChatTurn,
+    HistoryNotSentReason,
+    PresetLevel,
+    QueryMode,
+    TrustLevel,
+} from "@/types";
 
 interface ProgressData {
     stage: string;
@@ -59,6 +74,26 @@ interface ProgressData {
     progress?: number;
     elapsed_ms?: number;
     estimated_remaining_ms?: number;
+}
+
+type CitationSource = {
+    id: string;
+    document_id?: string;
+    chunk_id?: string;
+    title: string;
+    snippet_preview?: string;
+    citation_number?: number;
+    score?: number;
+    trust_level?: TrustLevel;
+    start_char?: number;
+    end_char?: number;
+};
+
+interface SelectedSourcePreview {
+    doc: DocumentOut;
+    startChar?: number;
+    endChar?: number;
+    snippet?: string;
 }
 
 interface ChatInterfaceProps {
@@ -83,19 +118,44 @@ interface ChatInterfaceProps {
     onDeleteSession?: (id: string) => void;
     onClearHistory?: () => void;
     scrollRef?: React.RefObject<HTMLDivElement | null>;
+    composerRef?: React.RefObject<HTMLTextAreaElement | null>;
     currentSessionId?: string | null;
     preset?: PresetLevel;
     onPresetChange?: (preset: PresetLevel) => void;
-    // 3.0: Query mode toggle
     queryMode?: QueryMode;
     onQueryModeChange?: (mode: QueryMode) => void;
-    // Sets a document's trust level through the app's scoped API transport.
     onSetDocumentTrust?: SetDocumentTrust;
-    /** Shown with withheld sources when trust actions are not offered for this answer. */
     trustActionNote?: string;
+    lastQueryError?: string | null;
+    lastFailedQuestion?: string | null;
+    onFetchDocumentSpan?: (
+        documentId: string,
+        startChar: number,
+        endChar: number,
+        contextChars: number,
+    ) => Promise<DocumentSpanResponse | null>;
+    onOpenTab?: (tab: "documents" | "config") => void;
 }
 
-const MessageContent = ({ content, onCitationClick }: { content: string; onCitationClick?: (id: string) => void }) => {
+const INTERRUPTED_MARKER = "*[Generation interrupted due to error]*";
+
+const MessageContent = ({
+    content,
+    sources = [],
+    onCitationClick,
+}: {
+    content: string;
+    sources?: CitationSource[];
+    onCitationClick?: (id: string, trigger?: HTMLElement | null) => void;
+}) => {
+    const sourceByNumber = useMemo(() => {
+        const map = new Map<string, CitationSource>();
+        sources.forEach((source, idx) => {
+            map.set(String(source.citation_number ?? idx + 1), source);
+        });
+        return map;
+    }, [sources]);
+
     const TextWithCitations = ({ text }: { text: string }) => {
         const parts = text.split(/(\[\d+\])/g);
         return (
@@ -104,16 +164,42 @@ const MessageContent = ({ content, onCitationClick }: { content: string; onCitat
                     const match = part.match(/^\[(\d+)\]$/);
                     if (match && match[1]) {
                         const id = match[1];
-                        return (
+                        const source = sourceByNumber.get(id);
+                        const pill = (
                             <button
-                                key={i}
-                                onClick={() => onCitationClick?.(id)}
-                                className="inline-flex items-center justify-center -translate-y-0.5 mx-0.5 h-4 min-w-[1rem] rounded-full bg-primary/20 px-1 text-[9px] font-bold text-primary hover:bg-primary hover:text-primary-foreground transition-all duration-200 shadow-sm border border-primary/10"
-                                title={`Jump to source ${id}`}
-                                aria-label={`Citation ${id} - jump to source`}
+                                type="button"
+                                onClick={(e) => onCitationClick?.(id, e.currentTarget)}
+                                className="mx-0.5 inline-flex h-[1.15rem] min-w-[1.15rem] -translate-y-0.5 items-center justify-center rounded-full border border-primary/20 bg-primary/10! px-1 font-mono text-[10px] font-semibold tabular-nums text-primary transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] hover:border-primary hover:bg-primary! hover:text-primary-foreground active:scale-95"
+                                aria-label={`Citation ${id}${source ? `: ${source.title}` : ""} - inspect source`}
                             >
                                 {id}
                             </button>
+                        );
+
+                        if (!source) {
+                            return <React.Fragment key={i}>{pill}</React.Fragment>;
+                        }
+
+                        return (
+                            <Tooltip key={i}>
+                                <TooltipTrigger asChild>{pill}</TooltipTrigger>
+                                <TooltipContent side="top" className="max-w-[280px] p-3">
+                                    <div className="space-y-1.5">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <span className="truncate font-editorial text-xs font-semibold text-foreground">
+                                                {source.title}
+                                            </span>
+                                            {source.trust_level && <TrustLabel level={source.trust_level} />}
+                                        </div>
+                                        {source.snippet_preview && (
+                                            <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                                                {source.snippet_preview}
+                                            </p>
+                                        )}
+                                        <p className="text-[11px] font-medium text-primary">Click to inspect passage</p>
+                                    </div>
+                                </TooltipContent>
+                            </Tooltip>
                         );
                     }
                     return <span key={i}>{part}</span>;
@@ -122,56 +208,59 @@ const MessageContent = ({ content, onCitationClick }: { content: string; onCitat
         );
     };
 
-    const processNode = (node: any): any => {
-        if (typeof node === 'string') {
+    const processNode = (node: unknown): React.ReactNode => {
+        if (typeof node === "string") {
             return <TextWithCitations text={node} />;
         }
         if (Array.isArray(node)) {
             return node.map((child, i) => <React.Fragment key={i}>{processNode(child)}</React.Fragment>);
         }
-        if (React.isValidElement(node) && (node.props as any).children) {
+        if (React.isValidElement<{ children?: React.ReactNode }>(node) && node.props.children) {
             return React.cloneElement(node, {
-                ...(node.props as any),
-                children: processNode((node.props as any).children)
+                ...node.props,
+                children: processNode(node.props.children),
             });
         }
-        return node;
+        return node as React.ReactNode;
     };
 
     return (
-        <div className="prose prose-sm dark:prose-invert max-w-none text-foreground leading-relaxed transition-all duration-200">
+        <div className="prose prose-sm dark:prose-invert max-w-[68ch] text-[15px] leading-[1.68] text-foreground">
             <ReactMarkdown
                 remarkPlugins={[remarkGfm]}
                 components={{
-                    p: ({ children }) => <p className="mb-3 last:mb-0">{processNode(children)}</p>,
-                    li: ({ children }) => <li>{processNode(children)}</li>,
-                    blockquote: ({ children }) => <blockquote className="border-l-2 border-primary/30 pl-4 py-1 my-3 bg-muted/10 italic">{processNode(children)}</blockquote>,
+                    h1: ({ children }) => <h1 className="mb-3 mt-4 font-editorial text-xl font-medium tracking-tight text-foreground first:mt-0">{processNode(children)}</h1>,
+                    h2: ({ children }) => <h2 className="mb-2.5 mt-4 font-editorial text-lg font-medium tracking-tight text-foreground first:mt-0">{processNode(children)}</h2>,
+                    h3: ({ children }) => <h3 className="mb-2 mt-3 font-editorial text-base font-medium tracking-tight text-foreground first:mt-0">{processNode(children)}</h3>,
+                    p: ({ children }) => <p className="mb-3.5 last:mb-0">{processNode(children)}</p>,
+                    li: ({ children }) => <li className="leading-[1.65]">{processNode(children)}</li>,
+                    blockquote: ({ children }) => (
+                        <blockquote className="my-3 border-l-2 border-primary/35 bg-muted/25 py-1.5 pl-4 font-editorial italic">
+                            {processNode(children)}
+                        </blockquote>
+                    ),
                     a: ({ node: _node, children, ...props }) => (
-                        <a {...props} className="text-primary hover:underline" target="_blank" rel="noopener noreferrer">
+                        <a {...props} className="text-primary underline-offset-4 hover:underline" target="_blank" rel="noopener noreferrer">
                             {children}
                         </a>
                     ),
-                    code: ({ node, ...props }) => (
-                        <code {...props} className="bg-muted px-1.5 py-0.5 rounded text-xs font-mono font-medium border border-border/40" />
+                    code: ({ node: _node, ...props }) => (
+                        <code {...props} className="rounded border border-border/50 bg-muted px-1.5 py-0.5 font-mono text-xs font-medium" />
                     ),
-                    pre: ({ node, ...props }) => (
-                        <pre {...props} className="bg-muted/50 p-3 rounded-lg border border-border/40 overflow-x-auto my-3 text-xs font-mono" />
+                    pre: ({ node: _node, ...props }) => (
+                        <pre {...props} className="my-3 overflow-x-auto rounded-lg border border-border/60 bg-muted/50 p-3 font-mono text-xs" />
                     ),
                     table: ({ children }) => (
-                        <div className="overflow-x-auto my-4 border border-border/40 rounded-lg shadow-sm">
-                            <table className="w-full text-left text-xs border-collapse">
+                        <div className="my-4 overflow-x-auto rounded-lg border border-border/60">
+                            <table className="w-full border-collapse text-left text-xs">
                                 {children}
                             </table>
                         </div>
                     ),
-                    th: ({ children }) => <th className="p-2 bg-muted/50 font-semibold border-b border-border/40">{children}</th>,
-                    td: ({ children }) => <td className="p-2 border-b border-border/40">{children}</td>,
-                    ul: ({ children }) => <ul className="list-disc pl-5 mb-3 space-y-1">{children}</ul>,
-                    ol: ({ children }) => <ol className="list-decimal pl-5 mb-3 space-y-1">{children}</ol>,
-                    // Override text nodes to handle [n] citations
-                    // This is slightly tricky in ReactMarkdown v9+ as it doesn't expose a 'text' component easily
-                    // But we can usually rely on simple string children in many cases or use a custom plugin.
-                    // For now, we'll keep it simple: if it's just a string, we process it.
+                    th: ({ children }) => <th className="border-b border-border/60 bg-muted/40 p-2 font-medium">{children}</th>,
+                    td: ({ children }) => <td className="border-b border-border/50 p-2">{children}</td>,
+                    ul: ({ children }) => <ul className="mb-3.5 list-disc space-y-1.5 pl-5">{children}</ul>,
+                    ol: ({ children }) => <ol className="mb-3.5 list-decimal space-y-1.5 pl-5">{children}</ol>,
                 }}
             >
                 {content}
@@ -180,75 +269,164 @@ const MessageContent = ({ content, onCitationClick }: { content: string; onCitat
     );
 };
 
+function formatAnswerWithCitations(content: string, sources: CitationSource[]): string {
+    const lines = sources.map((source, idx) => {
+        const num = source.citation_number ?? idx + 1;
+        const trustPart = source.trust_level ? ` (${source.trust_level})` : "";
+        const snippet = (source.snippet_preview ?? "").replace(/\s+/g, " ").trim();
+        return snippet
+            ? `[${num}] **${source.title}**${trustPart}: "${snippet}"`
+            : `[${num}] **${source.title}**${trustPart}`;
+    });
+    return `${content}\n\n---\n\n### Sources\n${lines.join("\n")}`;
+}
+
 const HistoryItem = ({
     role,
     content,
+    sources,
     notSent,
     historyNotSent,
     onCitationClick,
     onRegenerate,
+    onRetryInterrupted,
 }: {
     role: string;
     content: string;
+    sources?: CitationSource[];
     notSent?: boolean;
     historyNotSent?: HistoryNotSentReason;
-    onCitationClick?: (id: string) => void;
+    onCitationClick?: (id: string, trigger?: HTMLElement | null) => void;
     onRegenerate?: () => void;
+    onRetryInterrupted?: () => void;
 }) => {
-    const { toast } = useToast();
+    const [copied, setCopied] = useState(false);
+    const [copiedWithCitations, setCopiedWithCitations] = useState(false);
+    const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const copyCitationsTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const isAssistant = role === "assistant";
+    const isInterrupted = isAssistant && content.includes(INTERRUPTED_MARKER);
+    const hasCitationSources = Boolean(sources && sources.length > 0);
+
+    useEffect(() => () => {
+        if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+        if (copyCitationsTimeoutRef.current) clearTimeout(copyCitationsTimeoutRef.current);
+    }, []);
 
     const handleCopy = async () => {
         try {
             await navigator.clipboard.writeText(content);
-            toast({
-                title: "Copied!",
-                description: "Message content saved to clipboard.",
-            });
+            setCopied(true);
+            if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+            copyTimeoutRef.current = setTimeout(() => setCopied(false), 1500);
         } catch (err) {
             console.error("Failed to copy", err);
         }
     };
 
+    const handleCopyWithCitations = async () => {
+        if (!sources || sources.length === 0) return;
+        try {
+            await navigator.clipboard.writeText(formatAnswerWithCitations(content, sources));
+            setCopiedWithCitations(true);
+            if (copyCitationsTimeoutRef.current) clearTimeout(copyCitationsTimeoutRef.current);
+            copyCitationsTimeoutRef.current = setTimeout(() => setCopiedWithCitations(false), 1500);
+        } catch (err) {
+            console.error("Failed to copy with citations", err);
+        }
+    };
+
     return (
-        <div className={`flex w-full ${isAssistant ? "justify-start" : "justify-end"} group mb-6 animate-in fade-in slide-in-from-bottom-2 duration-300`}>
-            <div className={`flex gap-3 max-w-[85%] ${isAssistant ? "flex-row" : "flex-row-reverse"}`}>
-                <div className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg shadow-sm border transition-colors ${isAssistant
-                    ? "bg-primary/10 border-primary/20 text-primary"
-                    : "bg-primary border-primary text-primary-foreground"
-                    }`}>
-                    {isAssistant ? <Sparkles className="h-4 w-4" /> : <Target className="h-4 w-4" />}
+        <div className={`group mb-6 flex w-full ${isAssistant ? "justify-start" : "justify-end"}`}>
+            <div className={`flex max-w-[92%] flex-col gap-1.5 sm:max-w-[85%] ${isAssistant ? "items-start" : "items-end"}`}>
+                <div className="flex items-center gap-1.5 px-1">
+                    {isAssistant ? (
+                        <>
+                            <span className="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
+                            <span className="font-editorial text-xs font-medium tracking-tight text-foreground/85">AutoRAG</span>
+                        </>
+                    ) : (
+                        <span className="text-xs font-medium text-muted-foreground">You</span>
+                    )}
                 </div>
 
-                <div className="flex flex-col gap-1.5 min-w-0">
-                    <div className={`relative px-4 py-3 rounded-2xl shadow-sm border transition-all duration-300 ${isAssistant
-                        ? "bg-card border-border/40 rounded-tl-none hover:border-primary/30"
-                        : "bg-muted/30 border-border/40 rounded-tr-none hover:bg-muted/50"
+                <div className="min-w-0 flex w-full flex-col gap-1.5">
+                    <div className={`relative rounded-xl border px-4 py-3.5 transition-colors ${isAssistant
+                        ? "rounded-tl-sm border-border/70 bg-card"
+                        : "rounded-tr-sm border-border/60 bg-muted/45"
                         }`}>
-                        <MessageContent content={content} onCitationClick={onCitationClick} />
+                        <MessageContent content={content} sources={sources} onCitationClick={onCitationClick} />
 
                         {isAssistant && (
-                            <div className="absolute top-2 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
+                            <div className="mt-3 flex flex-wrap items-center gap-1 border-t border-border/40 pt-2">
                                 <Button
+                                    type="button"
                                     variant="ghost"
-                                    size="icon"
-                                    className="h-6 w-6 text-muted-foreground hover:text-primary hover:bg-primary/10"
+                                    size="sm"
+                                    className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:bg-muted/70 hover:text-foreground"
                                     onClick={handleCopy}
                                     title="Copy to clipboard"
-                                    aria-label="Copy message to clipboard"
+                                    aria-label={copied ? "Copied message to clipboard" : "Copy message to clipboard"}
                                 >
-                                    <Copy className="h-3 w-3" />
+                                    {copied ? (
+                                        <>
+                                            <Check className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                                            <span className="text-primary">Copied</span>
+                                        </>
+                                    ) : (
+                                        <>
+                                            <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                                            <span>Copy</span>
+                                        </>
+                                    )}
                                 </Button>
+                                {hasCitationSources && (
+                                    <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="sm"
+                                        className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:bg-muted/70 hover:text-foreground"
+                                        onClick={handleCopyWithCitations}
+                                        title="Copy answer and cited sources as Markdown"
+                                        aria-label={copiedWithCitations ? "Copied answer with citations" : "Copy with citations"}
+                                    >
+                                        {copiedWithCitations ? (
+                                            <>
+                                                <Check className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                                                <span className="text-primary">Copied</span>
+                                            </>
+                                        ) : (
+                                            <>
+                                                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                                                <span>Copy with citations</span>
+                                            </>
+                                        )}
+                                    </Button>
+                                )}
                                 {onRegenerate && (
                                     <Button
+                                        type="button"
                                         variant="ghost"
-                                        size="icon"
-                                        className="h-6 w-6 text-muted-foreground hover:text-primary hover:bg-primary/10"
+                                        size="sm"
+                                        className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:bg-muted/70 hover:text-foreground"
                                         onClick={onRegenerate}
                                         title="Regenerate response"
                                         aria-label="Regenerate response"
                                     >
-                                        <RefreshCw className="h-3 w-3" />
+                                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                                        <span>Regenerate</span>
+                                    </Button>
+                                )}
+                                {isInterrupted && onRetryInterrupted && (
+                                    <Button
+                                        type="button"
+                                        variant="outline"
+                                        size="sm"
+                                        className="h-7 gap-1.5 px-2.5 text-xs"
+                                        onClick={onRetryInterrupted}
+                                    >
+                                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                                        Retry
                                     </Button>
                                 )}
                             </div>
@@ -259,7 +437,6 @@ const HistoryItem = ({
                             Not sent to the model: it could not be verified under the current screening settings.
                         </p>
                     )}
-                    {/* Screening is already marked on each turn it left out. */}
                     {isAssistant && historyNotSent && historyNotSent !== "screening" && (
                         <p className="px-1 text-xs text-muted-foreground" data-testid="history-not-used">
                             {historyNotSent === "flare_generation"
@@ -273,637 +450,523 @@ const HistoryItem = ({
     );
 };
 
+const CONTEXT_STEPS = [400, 1200, 3000] as const;
 
-function StepIcon({ name, status }: { name: string; status: string }) {
-    const isComplete = ["completed", "passed", "repaired"].includes(status);
-    const isSkipped = status === "skipped";
-    const isFailed = status === "failed" || status === "error";
-    const icons: Record<string, typeof Target> = {
-        cache: Database,
-        planning: Target,
-        gating: HelpCircle,
-        routing: GitMerge,
-        graph_build: Network,
-        graph_retrieval: GitMerge,
-        gatherer: FileSearch,
-        retrieval: Search,
-        generation: Sparkles,
-        compression: Box,
-        conflict_detection: AlertTriangle,
-        thinking: Brain,
-        verification: ShieldCheck,
-        verification_retry: ShieldCheck,
-        evidence_contract: ShieldCheck,
-        citation_verification: ShieldCheck,
-        retrieval_retry: Search,
-        compression_retry: Box,
-        generation_retry: Sparkles,
-        reflection: Activity,
-    };
-    const Icon = icons[name] ?? Target;
-    return (
-        <span className={`flex h-8 w-8 items-center justify-center rounded-lg text-lg transition-all ${isComplete
-            ? "bg-primary/10"
-            : isSkipped
-                ? "bg-muted"
-                : isFailed
-                    ? "bg-destructive/10"
-                    : "bg-secondary/30"
-            }`}>
-            <Icon className="h-4 w-4 text-foreground" />
-        </span>
-    );
+function formatConflictType(raw: string): string {
+    const normalized = raw.trim().toLowerCase();
+    if (normalized.includes("num") || normalized.includes("amount") || normalized.includes("value")) {
+        return "Different number";
+    }
+    if (normalized.includes("polar") || normalized.includes("negat") || normalized.includes("opposite") || normalized.includes("contradict")) {
+        return "Opposite claim";
+    }
+    if (normalized.includes("date") || normalized.includes("time") || normalized.includes("temporal")) {
+        return "Different date";
+    }
+    return raw.replace(/_/g, " ");
 }
 
-function StepDetails({ step }: { step: PipelineStep }) {
-    const details = step.details;
+function ConflictCallout({
+    conflicts,
+    stepHasConflicts,
+    stepConflictCount,
+    answerKey,
+    onInspectSource,
+}: {
+    conflicts: ConflictPair[];
+    stepHasConflicts: boolean;
+    stepConflictCount: number;
+    answerKey?: string;
+    onInspectSource: (target: { docId?: string; chunkId?: string; title?: string }, trigger?: HTMLElement | null) => void;
+}) {
+    const [showAll, setShowAll] = useState(false);
 
-    if (step.name === "planning") {
-        const queries = (details.queries as string[] | undefined) ?? [];
-        const queryType = details.query_type as string | undefined;
-        const plannerMode = details.planner_mode as string | undefined;
-        const expandedTerms = (details.expanded_terms as string[] | undefined) ?? [];
-        return (
-            <div className="mt-2 space-y-2 text-sm">
-                {(queryType || plannerMode) && (
-                    <span className="inline-flex items-center rounded-full bg-secondary/30 px-2.5 py-0.5 text-xs font-medium text-foreground">
-                        {queryType ?? "planning"}{plannerMode ? ` / ${plannerMode}` : ""}
-                    </span>
-                )}
-                {expandedTerms.length > 0 && (
-                    <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
-                        {expandedTerms.slice(0, 5).map(term => (
-                            <span key={term} className="rounded-full bg-muted px-2 py-0.5">
-                                {term}
-                            </span>
-                        ))}
-                    </div>
-                )}
-                {queries.length > 0 && (
-                    <div className="space-y-1">
-                        <p className="text-xs font-medium text-muted-foreground">Sub-queries:</p>
-                        <ul className="ml-4 space-y-1 text-muted-foreground">
-                            {queries.map((q, i) => (
-                                <li key={i} className="flex items-start gap-2">
-                                    <span className="text-muted-foreground">-</span>
-                                    <span>{q}</span>
-                                </li>
-                            ))}
-                        </ul>
-                    </div>
-                )}
-            </div>
-        );
+    useEffect(() => {
+        setShowAll(false);
+    }, [answerKey, conflicts.length, stepConflictCount]);
+
+    if (conflicts.length === 0 && !stepHasConflicts && stepConflictCount <= 0) {
+        return null;
     }
 
-    if (step.name === "gating") {
-        const decision = details.decision as string | undefined;
-        const confidence = details.confidence as number | undefined;
-        const reasoning = details.reasoning as string | undefined;
-        const clarification = details.clarification as string | undefined;
-        return (
-            <div className="mt-2 space-y-2 text-sm">
-                {decision && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
-                        Decision: {decision}
-                    </span>
-                )}
-                {typeof confidence === "number" && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
-                        Confidence: {(confidence * 100).toFixed(0)}%
-                    </span>
-                )}
-                {(reasoning || clarification) && (
-                    <p className="text-xs text-muted-foreground">
-                        {clarification ? `Clarification: ${clarification}` : reasoning}
-                    </p>
-                )}
-            </div>
-        );
-    }
+    const total = conflicts.length > 0 ? conflicts.length : Math.max(1, stepConflictCount);
+    const visible = showAll ? conflicts : conflicts.slice(0, 1);
+    const hiddenCount = Math.max(0, conflicts.length - visible.length);
 
-    if (step.name === "routing") {
-        const useRaptor = details.use_raptor as boolean | undefined;
-        const useGraph = details.use_graph as boolean | undefined;
-        const useColbert = details.use_colbert as boolean | undefined;
-        const rerankEnabled = details.rerank_enabled as boolean | undefined;
-        return (
-            <div className="mt-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
-                {typeof useRaptor === "boolean" && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                        RAPTOR: {useRaptor ? "on" : "off"}
-                    </span>
-                )}
-                {typeof useGraph === "boolean" && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                        GraphRAG: {useGraph ? "on" : "off"}
-                    </span>
-                )}
-                {typeof useColbert === "boolean" && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                        ColBERT: {useColbert ? "on" : "off"}
-                    </span>
-                )}
-                {typeof rerankEnabled === "boolean" && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                        Rerank: {rerankEnabled ? "on" : "off"}
-                    </span>
-                )}
-            </div>
-        );
-    }
-
-    if (step.name === "retrieval") {
-        const totalChunks = details.total_chunks as number | undefined;
-        const uniqueSources = details.unique_sources as number | undefined;
-        const documentFilter = details.document_filter as string[] | undefined;
-        const embeddingHits = details.embedding_cache_hits as number | undefined;
-        const embeddingMisses = details.embedding_cache_misses as number | undefined;
-        const denseEnabled = details.dense_enabled as boolean | undefined;
-        const rerankerEnabled = details.reranker_enabled as boolean | undefined;
-        return (
-            <div className="mt-2 flex flex-wrap gap-3 text-sm">
-                <span className="inline-flex items-center gap-1.5 rounded-lg bg-muted px-2.5 py-1 text-xs">
-                    <FileText className="h-3.5 w-3.5" />
-                    {totalChunks ?? 0} chunks
-                </span>
-                <span className="inline-flex items-center gap-1.5 rounded-lg bg-muted px-2.5 py-1 text-xs">
-                    <FileText className="h-3.5 w-3.5" />
-                    {uniqueSources ?? 0} sources
-                </span>
-                {documentFilter && (
-                    <span className="inline-flex items-center gap-1.5 rounded-lg bg-muted px-2.5 py-1 text-xs">
-                        <Target className="h-3.5 w-3.5" />
-                        {documentFilter.length} docs filtered
-                    </span>
-                )}
-                {(typeof embeddingHits === "number" || typeof embeddingMisses === "number") && (
-                    <span className="inline-flex items-center gap-1.5 rounded-lg bg-muted px-2.5 py-1 text-xs">
-                        <Database className="h-3.5 w-3.5" />
-                        {embeddingHits ?? 0} hit / {embeddingMisses ?? 0} miss
-                    </span>
-                )}
-                {typeof rerankerEnabled === "boolean" && (
-                    <span className="inline-flex items-center gap-1.5 rounded-lg bg-muted px-2.5 py-1 text-xs">
-                        Rerank: {rerankerEnabled ? "on" : "off"}
-                    </span>
-                )}
-                {typeof details.raptor_chunks_added === "number" && (
-                    <span className="inline-flex items-center gap-1.5 rounded-lg bg-primary/10 text-primary px-2.5 py-1 text-xs font-medium">
-                        <Box className="h-3 w-3" />
-                        RAPTOR (+{details.raptor_chunks_added})
-                    </span>
-                )}
-                {typeof details.graph_chunks_added === "number" && (
-                    <span className="inline-flex items-center gap-1.5 rounded-lg bg-secondary text-secondary-foreground px-2.5 py-1 text-xs font-medium">
-                        <Network className="h-3 w-3" />
-                        GraphRAG (+{details.graph_chunks_added})
-                    </span>
-                )}
-            </div>
-        );
-    }
-
-    if (step.name === "graph_build") {
-        const ready = details.graph_ready as boolean | undefined;
-        const entityCount = details.entity_count as number | undefined;
-        const alreadyReady = details.already_ready as boolean | undefined;
-        const reason = details.reason as string | undefined;
-        return (
-            <div className="mt-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
-                <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                    {alreadyReady ? "Using cached graph" : ready ? "Graph ready" : "Graph build failed"}
-                </span>
-                {reason && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                        {reason}
-                    </span>
-                )}
-                {typeof entityCount === "number" && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                        {entityCount} entities
-                    </span>
-                )}
-            </div>
-        );
-    }
-
-    if (step.name === "graph_retrieval") {
-        const chunksAdded = details.chunks_added as number | undefined;
-        const durationMs = details.duration_ms as number | undefined;
-        return (
-            <div className="mt-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
-                <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                    {chunksAdded ?? 0} graph chunks
-                </span>
-                {typeof durationMs === "number" && durationMs > 0 && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                        {durationMs.toFixed(0)}ms
-                    </span>
-                )}
-            </div>
-        );
-    }
-
-    if (step.name === "generation") {
-        const provider = details.provider as string | undefined;
-        const model = details.model as string | undefined;
-        const fallback = details.fallback as boolean | undefined;
-        return (
-            <div className="mt-2 space-y-1 text-sm">
-                <div className="flex flex-wrap gap-2">
-                    {provider && (
-                        <span className="inline-flex items-center rounded-lg bg-muted px-2.5 py-1 text-xs">
-                            <Gauge className="mr-1 h-3.5 w-3.5" />
-                            {provider}
-                        </span>
-                    )}
-                    {model && (
-                        <span className="inline-flex items-center rounded-lg bg-muted px-2.5 py-1 text-xs font-mono">
-                            {model}
-                        </span>
-                    )}
+    return (
+        <section
+            data-testid="conflict-callout"
+            aria-label="Source disagreements"
+            className="rounded-lg border border-warning/40 bg-warning/5 p-4 text-sm"
+        >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                    <Scale className="size-4 shrink-0 text-warning" aria-hidden="true" />
+                    <h4 className="font-editorial text-base font-medium text-foreground">
+                        {total === 1 ? "Sources disagree on a detail" : `${total} source disagreements found`}
+                    </h4>
                 </div>
-                {fallback && (
-                    <p className="text-xs text-destructive">
-                        <AlertTriangle className="mr-1 inline h-3.5 w-3.5" />
-                        Using fallback (no LLM configured)
-                    </p>
-                )}
-            </div>
-        );
-    }
-
-    if (step.name === "thinking") {
-        const outline = details.outline as string | undefined;
-        const reason = details.reason as string | undefined;
-        return (
-            <div className="mt-2 space-y-2 text-sm">
-                {outline ? (
-                    <div className="rounded-md border border-border/60 bg-muted/30 p-2 text-xs text-foreground whitespace-pre-wrap">
-                        {outline}
-                    </div>
-                ) : (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5 text-xs text-muted-foreground">
-                        Outline unavailable{reason ? ` (${reason})` : ""}
-                    </span>
-                )}
-            </div>
-        );
-    }
-
-    if (step.name === "compression") {
-        const enabled = details.enabled as boolean | undefined;
-        const chunksUsed = details.chunks_used as number | undefined;
-        const chunksTotal = details.chunks_total as number | undefined;
-        const estimatedTokens = details.estimated_tokens as number | undefined;
-        return (
-            <div className="mt-2 flex flex-wrap gap-3 text-sm">
-                <span className="inline-flex items-center gap-1.5 rounded-lg bg-muted px-2.5 py-1 text-xs">
-                    {enabled ? <CheckCircle2 className="h-3.5 w-3.5" /> : <ArrowRightLeft className="h-3.5 w-3.5" />}
-                    {enabled ? "compression" : "skipped"}
+                <span className="rounded-full border border-warning/35 bg-card px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums text-warning">
+                    {total} {total === 1 ? "conflict" : "conflicts"}
                 </span>
-                <span className="inline-flex items-center gap-1.5 rounded-lg bg-muted px-2.5 py-1 text-xs">
-                    <FileText className="h-3.5 w-3.5" />
-                    {chunksUsed ?? 0}/{chunksTotal ?? 0}
-                </span>
-                {typeof estimatedTokens === "number" && (
-                    <span className="inline-flex items-center gap-1.5 rounded-lg bg-muted px-2.5 py-1 text-xs">
-                        <FileSearch className="h-3.5 w-3.5" />
-                        ~{estimatedTokens} tokens
-                    </span>
-                )}
             </div>
-        );
-    }
 
-    if (step.name === "conflict_detection") {
-        const hasConflicts = details.has_conflicts as boolean | undefined;
-        const conflictCount = details.conflict_count as number | undefined;
-        return (
-            <div className="mt-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
-                <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                    {hasConflicts ? "Conflicts detected" : "No conflicts"}
-                </span>
-                {typeof conflictCount === "number" && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                        {conflictCount} conflicts
-                    </span>
-                )}
-            </div>
-        );
-    }
-
-    if (step.name === "verification" || step.name === "verification_retry") {
-        const passRate = details.pass_rate as number | undefined;
-        const flagged = details.flagged_claims_count as number | undefined;
-        return (
-            <div className="mt-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
-                {typeof passRate === "number" && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                        Pass rate: {(passRate * 100).toFixed(0)}%
-                    </span>
-                )}
-                {typeof flagged === "number" && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                        {flagged} flagged
-                    </span>
-                )}
-            </div>
-        );
-    }
-
-    if (step.name === "evidence_contract") {
-        const coverageRatio = details.coverage_ratio as number | undefined;
-        const passThreshold = details.pass_threshold as number | undefined;
-        return (
-            <div className="mt-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
-                {typeof coverageRatio === "number" && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                        Coverage: {(coverageRatio * 100).toFixed(0)}%
-                    </span>
-                )}
-                {typeof passThreshold === "number" && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                        Target: {(passThreshold * 100).toFixed(0)}%
-                    </span>
-                )}
-            </div>
-        );
-    }
-
-    if (step.name === "citation_verification") {
-        const passRate = details.citation_check_pass_rate as number | undefined;
-        const invalid = details.invalid_citations as Array<{ id: string }> | undefined;
-        return (
-            <div className="mt-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
-                {typeof passRate === "number" && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                        Pass rate: {(passRate * 100).toFixed(0)}%
-                    </span>
-                )}
-                {invalid && (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5">
-                        {invalid.length} invalid
-                    </span>
-                )}
-            </div>
-        );
-    }
-
-    if (step.name === "reflection") {
-        const quality = details.quality as string | undefined;
-        const confidence = details.confidence as number | undefined;
-        const shouldRetry = details.should_retry as boolean | undefined;
-        return (
-            <div className="mt-2 flex flex-wrap gap-3 text-sm">
-                {quality && (
-                    <span className="inline-flex items-center gap-1.5 rounded-lg bg-muted px-2.5 py-1 text-xs">
-                        <Activity className="h-3.5 w-3.5" />
-                        {quality}
-                    </span>
-                )}
-                {typeof confidence === "number" && (
-                    <span className="inline-flex items-center gap-1.5 rounded-lg bg-muted px-2.5 py-1 text-xs">
-                        <Gauge className="h-3.5 w-3.5" />
-                        {(confidence * 100).toFixed(0)}%
-                    </span>
-                )}
-                {typeof shouldRetry === "boolean" && (
-                    <span className="inline-flex items-center gap-1.5 rounded-lg bg-muted px-2.5 py-1 text-xs">
-                        {shouldRetry ? "Retry" : "No retry"}
-                    </span>
-                )}
-            </div>
-        );
-    }
-
-    if (step.name === "gatherer") {
-        const subQueries = (details.sub_queries as Array<{ query: string; duration_ms?: number; literal_hits?: number }> | undefined) ?? [];
-        const embeddingHits = details.embedding_cache_hits as number | undefined;
-        const embeddingMisses = details.embedding_cache_misses as number | undefined;
-        const literalHits = details.literal_hits as number | undefined;
-        return (
-            <div className="mt-2 space-y-2 text-sm">
-                <div className="flex flex-wrap gap-2">
-                    <span className="inline-flex items-center rounded-lg bg-muted px-2.5 py-1 text-xs">
-                        {subQueries.length} sub-queries
-                    </span>
-                    {(typeof embeddingHits === "number" || typeof embeddingMisses === "number") && (
-                        <span className="inline-flex items-center rounded-lg bg-muted px-2.5 py-1 text-xs">
-                            Cache: {embeddingHits ?? 0} hit / {embeddingMisses ?? 0} miss
-                        </span>
-                    )}
-                    {typeof literalHits === "number" && (
-                        <span className="inline-flex items-center rounded-lg bg-muted px-2.5 py-1 text-xs">
-                            Literal hits: {literalHits}
-                        </span>
-                    )}
-                </div>
-                {subQueries.length > 0 && (
-                    <div className="space-y-1 text-xs text-muted-foreground">
-                        {subQueries.slice(0, 3).map((item, idx) => (
-                            <div key={idx} className="flex items-center justify-between gap-2">
-                                <span className="truncate">{item.query}</span>
-                                {typeof item.duration_ms === "number" && (
-                                    <span className="shrink-0">{item.duration_ms.toFixed(0)}ms</span>
+            {conflicts.length === 0 ? (
+                <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+                    {stepConflictCount > 0
+                        ? `The conflict check flagged ${stepConflictCount} disagreement${stepConflictCount === 1 ? "" : "s"} across the retrieved passages. Compare the cited sources before relying on a single figure or rule.`
+                        : "The conflict check flagged a disagreement across the retrieved passages. Compare the cited sources before relying on a single figure or rule."}
+                </p>
+            ) : (
+                <div className="mt-3 space-y-3">
+                    {visible.map((pair, idx) => (
+                        <div key={idx} className="space-y-2.5 rounded-lg border border-warning/30 bg-card/85 p-3">
+                            <div className="flex items-center justify-between gap-2">
+                                <span className="inline-flex items-center rounded-full bg-warning/15 px-2.5 py-0.5 text-[11px] font-medium text-warning">
+                                    {formatConflictType(pair.conflict_type)}
+                                </span>
+                                {conflicts.length > 1 && (
+                                    <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                                        {idx + 1} of {conflicts.length}
+                                    </span>
                                 )}
                             </div>
-                        ))}
-                    </div>
-                )}
-            </div>
-        );
-    }
 
-    if (step.name === "cache") {
-        const queryCache = details.query_cache as string | undefined;
-        return (
-            <div className="mt-2 flex flex-wrap gap-3 text-sm">
-                <span className="inline-flex items-center gap-1.5 rounded-lg bg-muted px-2.5 py-1 text-xs">
-                    <Database className="h-3.5 w-3.5" />
-                    Query cache: {queryCache ?? "unknown"}
-                </span>
-            </div>
-        );
-    }
-
-    return null;
-}
-
-function PipelinePanel({ steps, metrics }: { steps: PipelineStep[]; metrics: Record<string, number | string> }) {
-    const [expanded, setExpanded] = useState(true);
-    const totalMs = typeof metrics.duration_ms === "number" ? metrics.duration_ms : 0;
-    const formatStepMs = (ms: number) => (ms < 1 ? "<1ms" : `${ms.toFixed(0)}ms`);
-    const formatTime = (value?: string) => {
-        if (!value) return "";
-        const date = new Date(value);
-        if (Number.isNaN(date.getTime())) return "";
-        return date.toLocaleTimeString();
-    };
-
-    return (
-        <div className="rounded-lg border border-border/60 bg-card p-4">
-            <button
-                type="button"
-                className="flex w-full flex-wrap items-center justify-between gap-3 text-left"
-                onClick={() => setExpanded(!expanded)}
-            >
-                <div className="flex min-w-0 items-center gap-3">
-                    <div className="min-w-0">
-                        <span className="font-semibold text-foreground">Pipeline Details</span>
-                        <span className="ml-2 text-sm text-muted-foreground whitespace-nowrap">
-                            {totalMs.toFixed(0)}ms total
-                        </span>
-                    </div>
-                </div>
-                <span className="text-xs font-medium text-muted-foreground whitespace-nowrap">
-                    {expanded ? "Hide details" : "Show details"}
-                </span>
-            </button>
-
-            {expanded && (
-                <div className="mt-4 space-y-3">
-                    {steps.map((step, idx) => (
-                        <div
-                            key={idx}
-                            className="rounded-md border border-border/60 bg-card p-4 transition-colors"
-                        >
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex min-w-0 flex-1 items-center gap-3">
-                                    <StepIcon name={step.name} status={step.status} />
-                                    <span className="min-w-0 truncate font-medium capitalize text-foreground">{step.name}</span>
+                            <div className="grid gap-3 sm:grid-cols-2">
+                                <div className="flex min-w-0 flex-col justify-between gap-2 rounded-md border border-border/70 bg-background/80 p-3">
+                                    <div className="min-w-0 space-y-1.5">
+                                        <div className="flex min-w-0 items-center justify-between gap-1.5">
+                                            <span className="min-w-0 truncate text-[11px] font-medium text-muted-foreground" title={pair.title_a}>
+                                                Source A{pair.title_a ? ` · ${pair.title_a}` : ""}
+                                            </span>
+                                            {pair.trust_level_a && <TrustLabel level={pair.trust_level_a} />}
+                                        </div>
+                                        <p className="text-xs leading-relaxed text-foreground">{pair.claim_a}</p>
+                                    </div>
+                                    {(pair.doc_id_a || pair.chunk_id_a || pair.title_a) && (
+                                        <div>
+                                            <button
+                                                type="button"
+                                                onClick={e =>
+                                                    onInspectSource(
+                                                        { docId: pair.doc_id_a, chunkId: pair.chunk_id_a, title: pair.title_a },
+                                                        e.currentTarget,
+                                                    )
+                                                }
+                                                className="text-xs font-medium text-primary hover:underline"
+                                            >
+                                                Inspect Source A
+                                            </button>
+                                        </div>
+                                    )}
                                 </div>
-                                <div className="flex items-center gap-2">
-                                    <span className={`text-xs font-medium ${step.status === "completed"
-                                        || step.status === "passed"
-                                        || step.status === "repaired"
-                                        ? "text-primary"
-                                        : step.status === "skipped"
-                                            ? "text-muted-foreground"
-                                            : step.status === "failed"
-                                                ? "text-destructive"
-                                                : "text-muted-foreground"
-                                        }`}>
-                                        {step.status === "skipped" ? "skipped" : step.status}
-                                    </span>
-                                    <span className="text-xs text-muted-foreground whitespace-nowrap">
-                                        {formatStepMs(step.duration_ms)}
-                                    </span>
+
+                                <div className="flex min-w-0 flex-col justify-between gap-2 rounded-md border border-border/70 bg-background/80 p-3">
+                                    <div className="min-w-0 space-y-1.5">
+                                        <div className="flex min-w-0 items-center justify-between gap-1.5">
+                                            <span className="min-w-0 truncate text-[11px] font-medium text-muted-foreground" title={pair.title_b}>
+                                                Source B{pair.title_b ? ` · ${pair.title_b}` : ""}
+                                            </span>
+                                            {pair.trust_level_b && <TrustLabel level={pair.trust_level_b} />}
+                                        </div>
+                                        <p className="text-xs leading-relaxed text-foreground">{pair.claim_b}</p>
+                                    </div>
+                                    {(pair.doc_id_b || pair.chunk_id_b || pair.title_b) && (
+                                        <div>
+                                            <button
+                                                type="button"
+                                                onClick={e =>
+                                                    onInspectSource(
+                                                        { docId: pair.doc_id_b, chunkId: pair.chunk_id_b, title: pair.title_b },
+                                                        e.currentTarget,
+                                                    )
+                                                }
+                                                className="text-xs font-medium text-primary hover:underline"
+                                            >
+                                                Inspect Source B
+                                            </button>
+                                        </div>
+                                    )}
                                 </div>
                             </div>
-                            {(step.started_at || step.completed_at) && (
-                                <div className="mt-2 text-[10px] uppercase tracking-wide text-muted-foreground">
-                                    {step.started_at ? `Start ${formatTime(step.started_at)}` : ""}
-                                    {step.started_at && step.completed_at ? " - " : ""}
-                                    {step.completed_at ? `End ${formatTime(step.completed_at)}` : ""}
-                                </div>
-                            )}
-                            <StepDetails step={step} />
                         </div>
                     ))}
+
+                    {conflicts.length > 1 && (
+                        <button
+                            type="button"
+                            onClick={() => setShowAll(v => !v)}
+                            className="text-xs font-medium text-primary hover:underline"
+                        >
+                            {showAll
+                                ? "Show fewer disagreements"
+                                : `Show ${hiddenCount} more ${hiddenCount === 1 ? "disagreement" : "disagreements"}`}
+                        </button>
+                    )}
                 </div>
             )}
-        </div>
+        </section>
     );
 }
 
-function SourceDetailPanel({ doc, onClose }: { doc: DocumentOut; onClose: () => void }) {
-    return (
-        <div className="absolute inset-0 z-50 flex flex-col bg-background animate-in slide-in-from-right duration-300">
-            <div className="flex items-center justify-between p-4 border-b border-border/40 bg-muted/20">
-                <h3 className="text-sm font-semibold truncate flex-1 mr-4">{doc.title}</h3>
-                <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close document preview" className="h-8 w-8 shrink-0">
-                    <PanelRightClose className="h-4 w-4" />
-                </Button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-6 font-serif">
-                <p className="text-sm leading-relaxed whitespace-pre-wrap text-foreground/90">
-                    {doc.text}
-                </p>
-            </div>
-        </div>
+function SourceDetailPanel({
+    preview,
+    onClose,
+    onFetchDocumentSpan,
+}: {
+    preview: SelectedSourcePreview;
+    onClose: () => void;
+    onFetchDocumentSpan?: (
+        documentId: string,
+        startChar: number,
+        endChar: number,
+        contextChars: number,
+    ) => Promise<DocumentSpanResponse | null>;
+}) {
+    const closeBtnRef = useRef<HTMLButtonElement>(null);
+    const markRef = useRef<HTMLElement>(null);
+    const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const expandReqIdRef = useRef(0);
+    const mountedRef = useRef(true);
+
+    const [contextStepIndex, setContextStepIndex] = useState(0);
+    const [remoteSpan, setRemoteSpan] = useState<DocumentSpanResponse | null>(null);
+    const [isLoadingSpan, setIsLoadingSpan] = useState(false);
+    const [spanError, setSpanError] = useState<string | null>(null);
+    const [copiedExcerpt, setCopiedExcerpt] = useState(false);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            expandReqIdRef.current += 1;
+        };
+    }, []);
+
+    const { doc, startChar, endChar, snippet } = preview;
+    const localText = doc.text ?? "";
+    const hasSpanCoords =
+        typeof startChar === "number" &&
+        typeof endChar === "number" &&
+        startChar >= 0 &&
+        endChar > startChar;
+    const hasLocalValidSpan = hasSpanCoords && endChar <= localText.length;
+    const needsRemoteSpan = Boolean(
+        onFetchDocumentSpan &&
+        hasSpanCoords &&
+        (!localText || endChar > localText.length),
     );
-}
+    const isLongLocalDoc = hasLocalValidSpan && localText.length > 2400;
 
-type CitationSource = {
-    id: string;
-    title: string;
-    snippet_preview?: string;
-    citation_number?: number;
-    score?: number;
-    trust_level?: TrustLevel;
-};
+    useEffect(() => {
+        closeBtnRef.current?.focus();
+    }, [doc.id]);
 
-function SkeletonBlock({ className }: { className?: string }) {
+    useEffect(() => {
+        expandReqIdRef.current += 1;
+        setContextStepIndex(0);
+        setRemoteSpan(null);
+        setSpanError(null);
+        setCopiedExcerpt(false);
+        setIsLoadingSpan(false);
+    }, [doc.id, startChar, endChar]);
+
+    useEffect(() => () => {
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    }, []);
+
+    // Fetch initial span window only when local document text does not already cover the span.
+    useEffect(() => {
+        if (!needsRemoteSpan || !onFetchDocumentSpan || !hasSpanCoords) return;
+        let cancelled = false;
+        setIsLoadingSpan(true);
+        setSpanError(null);
+        void onFetchDocumentSpan(doc.id, startChar, endChar, CONTEXT_STEPS[0])
+            .then(result => {
+                if (cancelled) return;
+                if (result) {
+                    setRemoteSpan(result);
+                } else {
+                    setSpanError("Could not load surrounding passage from the API.");
+                }
+            })
+            .catch(() => {
+                if (!cancelled) setSpanError("Could not load surrounding passage from the API.");
+            })
+            .finally(() => {
+                if (!cancelled) setIsLoadingSpan(false);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [doc.id, startChar, endChar, needsRemoteSpan, onFetchDocumentSpan, hasSpanCoords]);
+
+    useEffect(() => {
+        if (markRef.current && typeof markRef.current.scrollIntoView === "function") {
+            markRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+    }, [doc.id, startChar, endChar, remoteSpan?.window_start]);
+
+    useEffect(() => {
+        const handleKey = (e: KeyboardEvent) => {
+            if (e.key === "Escape") {
+                if (typeof document !== "undefined" && document.querySelector('[aria-modal="true"]')) {
+                    return;
+                }
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                onClose();
+            }
+        };
+        window.addEventListener("keydown", handleKey, true);
+        return () => window.removeEventListener("keydown", handleKey, true);
+    }, [onClose]);
+
+    const contextChars = CONTEXT_STEPS[Math.min(contextStepIndex, CONTEXT_STEPS.length - 1)] ?? 3000;
+
+    const handleExpandContext = async () => {
+        const nextIndex = Math.min(contextStepIndex + 1, CONTEXT_STEPS.length - 1);
+        const nextChars = CONTEXT_STEPS[nextIndex] ?? 3000;
+        setContextStepIndex(nextIndex);
+
+        if (onFetchDocumentSpan && hasSpanCoords && (needsRemoteSpan || isLongLocalDoc)) {
+            const reqId = ++expandReqIdRef.current;
+            setIsLoadingSpan(true);
+            setSpanError(null);
+            try {
+                const fetched = await onFetchDocumentSpan(doc.id, startChar, endChar, nextChars);
+                if (!mountedRef.current || reqId !== expandReqIdRef.current) return;
+                if (fetched) {
+                    setRemoteSpan(fetched);
+                } else {
+                    setSpanError("Could not expand surrounding context.");
+                }
+            } catch {
+                if (!mountedRef.current || reqId !== expandReqIdRef.current) return;
+                setSpanError("Could not expand surrounding context.");
+            } finally {
+                if (mountedRef.current && reqId === expandReqIdRef.current) {
+                    setIsLoadingSpan(false);
+                }
+            }
+        }
+    };
+
+    const excerptText = remoteSpan
+        ? remoteSpan.text
+        : hasLocalValidSpan
+            ? localText.slice(startChar, endChar)
+            : snippet || localText.slice(0, 600);
+
+    const handleCopyExcerpt = async () => {
+        if (!excerptText) return;
+        try {
+            await navigator.clipboard.writeText(excerptText);
+            setCopiedExcerpt(true);
+            if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+            copyTimerRef.current = setTimeout(() => setCopiedExcerpt(false), 1500);
+        } catch {
+            // Clipboard may be unavailable.
+        }
+    };
+
+    // Determine rendered before / highlight / after slices
+    let beforeSlice = "";
+    let highlightSlice = "";
+    let afterSlice = "";
+    let canExpandMore = false;
+    let hasPrefixEllipsis = false;
+    let hasSuffixEllipsis = false;
+
+    if (remoteSpan) {
+        beforeSlice = remoteSpan.before;
+        highlightSlice = remoteSpan.text;
+        afterSlice = remoteSpan.after;
+        hasPrefixEllipsis = remoteSpan.window_start > 0;
+        hasSuffixEllipsis = remoteSpan.window_end < remoteSpan.total_length;
+        canExpandMore = (hasPrefixEllipsis || hasSuffixEllipsis) && contextStepIndex < CONTEXT_STEPS.length - 1;
+    } else if (hasLocalValidSpan) {
+        if (isLongLocalDoc) {
+            const winStart = Math.max(0, startChar - contextChars);
+            const winEnd = Math.min(localText.length, endChar + contextChars);
+            beforeSlice = localText.slice(winStart, startChar);
+            highlightSlice = localText.slice(startChar, endChar);
+            afterSlice = localText.slice(endChar, winEnd);
+            hasPrefixEllipsis = winStart > 0;
+            hasSuffixEllipsis = winEnd < localText.length;
+            canExpandMore = (hasPrefixEllipsis || hasSuffixEllipsis) && contextStepIndex < CONTEXT_STEPS.length - 1;
+        } else {
+            beforeSlice = localText.slice(0, startChar);
+            highlightSlice = localText.slice(startChar, endChar);
+            afterSlice = localText.slice(endChar);
+        }
+    }
+
+    const displayTrust = remoteSpan?.trust_level ?? doc.trust_level;
+
     return (
-        <Skeleton className={className} />
-    );
-}
-
-function InlineHint({ label, detail }: { label: string; detail: string }) {
-    return (
-        <span
-            className="inline-flex items-center gap-2 rounded-full bg-muted px-2.5 py-1 text-[11px] font-medium text-muted-foreground"
-            title={detail}
+        <div
+            role="dialog"
+            aria-label={`Source preview: ${doc.title}`}
+            className="absolute inset-0 z-30 flex flex-col bg-card transition-[opacity,transform] duration-150 ease-[var(--ease-out)]"
         >
-            <Info className="h-3.5 w-3.5 text-muted-foreground" />
-            <span className="truncate">{label}</span>
-        </span>
+            <div className="flex items-start justify-between gap-2 border-b border-border/70 px-4 py-3">
+                <div className="min-w-0 flex-1">
+                    <h3 className="truncate font-editorial text-base font-medium text-foreground">{doc.title}</h3>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                        {displayTrust && <TrustLabel level={displayTrust} />}
+                        {hasSpanCoords && (
+                            <span className="font-mono text-[11px] tabular-nums text-primary">
+                                Chars {startChar}-{endChar}
+                            </span>
+                        )}
+                    </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                    <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={!excerptText}
+                        onClick={() => void handleCopyExcerpt()}
+                        aria-label={copiedExcerpt ? "Copied excerpt" : "Copy excerpt"}
+                        className="h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+                    >
+                        {copiedExcerpt ? (
+                            <>
+                                <Check className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                                <span className="text-primary">Copied</span>
+                            </>
+                        ) : (
+                            <>
+                                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Copy excerpt</span>
+                            </>
+                        )}
+                    </Button>
+                    <Button
+                        ref={closeBtnRef}
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        onClick={onClose}
+                        aria-label="Close document preview"
+                        className="h-8 w-8 shrink-0"
+                    >
+                        <X className="h-4 w-4" aria-hidden="true" />
+                    </Button>
+                </div>
+            </div>
+            <div className="flex-1 overflow-y-auto p-5 font-editorial">
+                {isLoadingSpan && !remoteSpan && !hasLocalValidSpan ? (
+                    <div className="space-y-2.5 font-sans">
+                        <Skeleton className="h-3.5 w-11/12" />
+                        <Skeleton className="h-3.5 w-5/6" />
+                        <Skeleton className="h-3.5 w-3/4" />
+                    </div>
+                ) : remoteSpan || hasLocalValidSpan ? (
+                    <div className="space-y-4">
+                        <p className="whitespace-pre-wrap text-[15px] leading-[1.72] text-foreground/90">
+                            {hasPrefixEllipsis && <span className="text-muted-foreground">... </span>}
+                            {beforeSlice}
+                            <mark
+                                ref={markRef}
+                                data-testid="verified-citation-span"
+                                className="rounded-xs bg-primary/15 px-0.5 text-foreground ring-1 ring-primary/30"
+                            >
+                                {highlightSlice}
+                            </mark>
+                            {afterSlice}
+                            {hasSuffixEllipsis && <span className="text-muted-foreground"> ...</span>}
+                        </p>
+                        {canExpandMore && (
+                            <div className="font-sans">
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={isLoadingSpan}
+                                    onClick={() => void handleExpandContext()}
+                                    className="h-8 text-xs"
+                                >
+                                    {isLoadingSpan ? (
+                                        <>
+                                            <Loader2 className="h-3.5 w-3.5 animate-spin" data-icon="inline-start" />
+                                            Loading context...
+                                        </>
+                                    ) : (
+                                        "Show more surrounding context"
+                                    )}
+                                </Button>
+                            </div>
+                        )}
+                    </div>
+                ) : (
+                    <p className="whitespace-pre-wrap text-[15px] leading-[1.72] text-foreground/90">
+                        {localText || snippet || "No passage text available."}
+                    </p>
+                )}
+                {spanError && (
+                    <p className="mt-3 font-sans text-xs text-muted-foreground">{spanError}</p>
+                )}
+            </div>
+        </div>
     );
 }
 
-function SourcesList({ sources, highlightedSourceId, onSourceClick }: { sources: CitationSource[]; highlightedSourceId?: string | null; onSourceClick?: (s: CitationSource) => void }) {
+function SourcesList({
+    sources,
+    highlightedSourceId,
+    onSourceClick,
+}: {
+    sources: CitationSource[];
+    highlightedSourceId?: string | null;
+    onSourceClick?: (s: CitationSource, trigger?: HTMLElement | null) => void;
+}) {
     const [showAll, setShowAll] = useState(false);
     const displaySources = showAll ? sources : sources.slice(0, 3);
 
     return (
-        <div className="space-y-3 min-w-0">
-            <div className="flex items-center justify-between gap-3 min-w-0">
-                <h4 className="text-sm font-semibold text-foreground truncate">
+        <div className="min-w-0 space-y-3">
+            <div className="flex min-w-0 items-center justify-between gap-3">
+                <h4 className="truncate text-sm font-medium text-foreground">
                     Sources ({sources.length})
                 </h4>
                 {sources.length > 3 && (
                     <button
                         type="button"
                         onClick={() => setShowAll(!showAll)}
-                        className="text-xs font-medium text-primary hover:text-foreground whitespace-nowrap"
+                        className="whitespace-nowrap text-xs font-medium text-primary hover:text-foreground"
                     >
                         {showAll ? "Show less" : `Show all ${sources.length}`}
                     </button>
                 )}
             </div>
-            <div className="grid gap-2 min-w-0">
+            <div className="grid min-w-0 gap-2">
                 {displaySources.map((source, idx) => (
-                    <div
+                    <button
+                        type="button"
                         key={`${source.id}-${idx}`}
                         id={`source-${source.citation_number ?? idx + 1}`}
-                        onClick={() => onSourceClick?.(source)}
-                        onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                onSourceClick?.(source);
-                            }
-                        }}
-                        role="button"
-                        tabIndex={0}
+                        onClick={(e) => onSourceClick?.(source, e.currentTarget)}
                         aria-label={`Source ${source.citation_number ?? idx + 1}: ${source.title}${source.trust_level ? `, ${source.trust_level}` : ""}`}
-                        className={`group flex min-w-0 gap-3 rounded-md border p-3 transition-all duration-500 cursor-pointer ${highlightedSourceId === String(source.citation_number ?? idx + 1)
-                            ? "bg-primary/10 border-primary ring-1 ring-primary"
-                            : "bg-card border-border/60 hover:bg-muted/20 focus-within:bg-muted/20"
+                        className={`group flex min-w-0 cursor-pointer gap-3 rounded-lg border p-3 text-left transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.99] ${highlightedSourceId === String(source.citation_number ?? idx + 1)
+                            ? "border-primary bg-primary/10! ring-1 ring-primary/40"
+                            : "border-border/70 bg-card hover:border-primary/40 hover:bg-muted/35"
                             }`}
                     >
-                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-secondary/40 text-xs font-bold text-foreground">
+                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-muted font-mono text-xs font-semibold tabular-nums text-foreground">
                             {source.citation_number ?? idx + 1}
                         </span>
-                        <div className="flex-1 min-w-0">
+                        <div className="min-w-0 flex-1">
                             <div className="flex min-w-0 items-center gap-2">
                                 <span className="min-w-0 truncate font-medium text-foreground">{source.title}</span>
                                 {typeof source.score === "number" && (() => {
                                     const label = formatSourceScore(source.score);
                                     return (
                                         <span
-                                            className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium tabular-nums text-primary"
+                                            className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums text-primary"
                                             title={label.isPercent ? "Relevance" : "Retrieval score. Higher is closer. Not a percentage."}
                                         >
                                             {label.text}
@@ -911,12 +974,12 @@ function SourcesList({ sources, highlightedSourceId, onSourceClick }: { sources:
                                     );
                                 })()}
                             </div>
-                            <p className="mt-1 text-sm text-muted-foreground line-clamp-2">
+                            <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
                                 {source.snippet_preview ?? "No snippet available."}
                             </p>
                             {source.trust_level && <TrustLabel level={source.trust_level} className="mt-1.5" />}
                         </div>
-                    </div>
+                    </button>
                 ))}
             </div>
         </div>
@@ -941,6 +1004,7 @@ function WhyAnswerPanel({
     isQuerying,
     activeStage,
     progress,
+    onInspectClaimSource,
 }: {
     queryResult: QueryResponse | null;
     sources: CitationSource[];
@@ -948,7 +1012,36 @@ function WhyAnswerPanel({
     isQuerying: boolean;
     activeStage?: string | null;
     progress?: ProgressData | null;
+    onInspectClaimSource?: (claim: ClaimVerification, trigger?: HTMLElement | null) => void;
 }) {
+    const [copiedTrace, setCopiedTrace] = useState(false);
+    const traceCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    const claimVerifications = queryResult?.claim_verifications ?? [];
+    const supportedClaimCount = claimVerifications.filter(c => c.status === "supported").length;
+    const hasUnverifiedClaims = claimVerifications.length > 0 && supportedClaimCount < claimVerifications.length;
+    const [claimsExpanded, setClaimsExpanded] = useState(hasUnverifiedClaims);
+
+    useEffect(() => {
+        setClaimsExpanded(hasUnverifiedClaims);
+    }, [queryResult?.trace_id, hasUnverifiedClaims]);
+
+    useEffect(() => () => {
+        if (traceCopyTimerRef.current) clearTimeout(traceCopyTimerRef.current);
+    }, []);
+
+    const handleCopyTraceId = async () => {
+        if (!queryResult?.trace_id) return;
+        try {
+            await navigator.clipboard.writeText(queryResult.trace_id);
+            setCopiedTrace(true);
+            if (traceCopyTimerRef.current) clearTimeout(traceCopyTimerRef.current);
+            traceCopyTimerRef.current = setTimeout(() => setCopiedTrace(false), 1500);
+        } catch {
+            // Clipboard may be unavailable.
+        }
+    };
+
     const steps = queryResult?.steps ?? [];
     const routingStep = steps.find(step => step.name === "routing");
     const retrievalStep = steps.find(step => step.name === "retrieval");
@@ -970,18 +1063,38 @@ function WhyAnswerPanel({
 
     const totalChunks = typeof retrievalDetails.total_chunks === "number" ? retrievalDetails.total_chunks : queryResult?.chunks?.length ?? 0;
     const uniqueSources = typeof retrievalDetails.unique_sources === "number" ? retrievalDetails.unique_sources : sources.length;
-    const progressValue = typeof progress?.progress === "number" ? Math.round(progress.progress * 100) : isQuerying ? 35 : 100;
+    const hasKnownProgress = typeof progress?.progress === "number" && progress.progress > 0;
+    const progressValue = hasKnownProgress ? Math.round((progress?.progress ?? 0) * 100) : null;
 
     return (
-        <div className="flex flex-col gap-3 rounded-lg border border-border/60 bg-background p-4 shadow-sm">
+        <div className="flex flex-col gap-3 rounded-lg border border-border/70 bg-card p-4">
             <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
-                    <p className="text-sm font-semibold text-foreground">Why this answer</p>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                        Trace {queryResult?.trace_id || "pending"}, {queryMode === "grounded" ? "grounded mode" : "open domain mode"}
-                    </p>
+                    <p className="text-sm font-medium text-foreground">Why this answer</p>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+                        <span className="truncate">
+                            Trace {queryResult?.trace_id || "pending"} ({queryMode === "grounded" ? "grounded" : "open"})
+                        </span>
+                        {queryResult?.trace_id && (
+                            <button
+                                type="button"
+                                onClick={() => void handleCopyTraceId()}
+                                aria-label={copiedTrace ? "Copied trace ID" : "Copy trace ID"}
+                                className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-sans text-[11px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                            >
+                                {copiedTrace ? (
+                                    <>
+                                        <Check className="size-3 text-primary" aria-hidden="true" />
+                                        <span className="text-primary">Copied</span>
+                                    </>
+                                ) : (
+                                    <Copy className="size-3" aria-hidden="true" />
+                                )}
+                            </button>
+                        )}
+                    </div>
                 </div>
-                <Badge variant={noEvidence ? "destructive" : confidencePercent !== null && confidencePercent < 50 ? "secondary" : "outline"}>
+                <Badge variant={noEvidence ? "destructive" : confidencePercent !== null && confidencePercent < 50 ? "secondary" : "outline"} className="font-mono tabular-nums">
                     {noEvidence ? "No evidence" : confidencePercent !== null ? `${confidencePercent}%` : isQuerying ? "Streaming" : "Ready"}
                 </Badge>
             </div>
@@ -990,9 +1103,9 @@ function WhyAnswerPanel({
                 <div className="flex flex-col gap-2">
                     <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
                         <span>{formatStageLabel(activeStage || progress?.stage)}</span>
-                        <span>{progressValue}%</span>
+                        {progressValue !== null && <span className="font-mono tabular-nums">{progressValue}%</span>}
                     </div>
-                    <ProgressIndicator value={progressValue} />
+                    {progressValue !== null && <ProgressIndicator value={progressValue} />}
                     {progress?.detail && (
                         <p className="text-xs text-muted-foreground">{progress.detail}</p>
                     )}
@@ -1004,7 +1117,7 @@ function WhyAnswerPanel({
                     <AlertTriangle data-icon="inline-start" />
                     <AlertTitle>Evidence is not strong enough</AlertTitle>
                     <AlertDescription>
-                        Grounded mode did not find a reliable source set. Add documents, broaden the scope, or switch modes for a general response.
+                        Grounded mode did not find a reliable source set. Add documents, broaden the scope, or switch to Open mode.
                     </AlertDescription>
                 </Alert>
             )}
@@ -1012,23 +1125,99 @@ function WhyAnswerPanel({
             <Separator />
 
             <div className="grid grid-cols-3 gap-2 text-xs">
-                <div className="rounded-md bg-muted/40 p-2">
+                <div className="rounded-md bg-muted/45 p-2">
                     <p className="text-muted-foreground">Chunks</p>
-                    <p className="mt-1 font-mono text-sm text-foreground">{totalChunks}</p>
+                    <p className="mt-0.5 font-mono text-sm tabular-nums text-foreground">{totalChunks}</p>
                 </div>
-                <div className="rounded-md bg-muted/40 p-2">
+                <div className="rounded-md bg-muted/45 p-2">
                     <p className="text-muted-foreground">Sources</p>
-                    <p className="mt-1 font-mono text-sm text-foreground">{uniqueSources}</p>
+                    <p className="mt-0.5 font-mono text-sm tabular-nums text-foreground">{uniqueSources}</p>
                 </div>
-                <div className="rounded-md bg-muted/40 p-2">
+                <div className="rounded-md bg-muted/45 p-2">
                     <p className="text-muted-foreground">Checks</p>
-                    <p className="mt-1 font-mono text-sm text-foreground">
+                    <p className="mt-0.5 font-mono text-sm tabular-nums text-foreground">
                         {[evidenceStep, citationStep].filter(Boolean).length}/2
                     </p>
                 </div>
             </div>
 
-            <div className="flex flex-wrap gap-2">
+            {!isQuerying && claimVerifications.length > 0 && (
+                <div data-testid="claim-verification-breakdown" className="rounded-md border border-border/60 bg-muted/25">
+                    <button
+                        type="button"
+                        onClick={() => setClaimsExpanded(v => !v)}
+                        aria-expanded={claimsExpanded}
+                        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-foreground hover:bg-muted/40"
+                    >
+                        <span className="inline-flex items-center gap-1.5">
+                            {hasUnverifiedClaims ? (
+                                <AlertTriangle className="size-3.5 text-warning" aria-hidden="true" />
+                            ) : (
+                                <CheckCircle2 className="size-3.5 text-primary" aria-hidden="true" />
+                            )}
+                            <span>
+                                Claim check · {supportedClaimCount}/{claimVerifications.length} supported
+                            </span>
+                        </span>
+                        <ChevronDown
+                            className={`size-3.5 text-muted-foreground transition-transform duration-150 ${claimsExpanded ? "rotate-180" : ""}`}
+                            aria-hidden="true"
+                        />
+                    </button>
+                    {claimsExpanded && (
+                        <ul className="space-y-1.5 border-t border-border/50 p-2.5 text-xs">
+                            {claimVerifications.map((item, idx) => {
+                                const hasTarget = Boolean(
+                                    (item.cited_source_ids && item.cited_source_ids.length > 0) ||
+                                    (item.cited_doc_ids && item.cited_doc_ids.length > 0),
+                                );
+                                return (
+                                    <li
+                                        key={idx}
+                                        className="flex items-start gap-2 rounded-md bg-card px-2.5 py-2"
+                                    >
+                                        {item.status === "supported" ? (
+                                            <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-primary" aria-label="Supported" />
+                                        ) : item.status === "invalid_citation" ? (
+                                            <XCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" aria-label="Invalid citation" />
+                                        ) : (
+                                            <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" aria-label="Unsupported" />
+                                        )}
+                                        <div className="min-w-0 flex-1">
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                                <p className="leading-relaxed text-foreground">{item.claim}</p>
+                                            </div>
+                                            <div className="mt-1 flex flex-wrap items-center gap-2">
+                                                {item.status === "invalid_citation" && (
+                                                    <span className="rounded-full bg-destructive/10 px-2 py-0.5 text-[10px] font-medium text-destructive">
+                                                        Invalid citation
+                                                    </span>
+                                                )}
+                                                {item.status === "unsupported" && (
+                                                    <span className="rounded-full bg-warning/15 px-2 py-0.5 text-[10px] font-medium text-warning">
+                                                        Unsupported
+                                                    </span>
+                                                )}
+                                                {hasTarget && onInspectClaimSource && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={e => onInspectClaimSource(item, e.currentTarget)}
+                                                        className="text-[11px] font-medium text-primary hover:underline"
+                                                    >
+                                                        Inspect
+                                                    </button>
+                                                )}
+                                            </div>
+                                        </div>
+                                    </li>
+                                );
+                            })}
+                        </ul>
+                    )}
+                </div>
+            )}
+
+            <div className="flex flex-wrap gap-1.5">
                 {(strategyBadges.length ? strategyBadges : ["Hybrid retrieval", "Citation verification"]).map(item => (
                     <Badge key={item} variant="muted">{item}</Badge>
                 ))}
@@ -1047,8 +1236,6 @@ export function ChatInterface({
     selectedDocumentIds,
     setSelectedDocumentIds,
     providerConfig,
-    baseUrl,
-    apiKey,
     activeStage,
     progress,
     history = [],
@@ -1059,6 +1246,7 @@ export function ChatInterface({
     onDeleteSession,
     onClearHistory,
     scrollRef,
+    composerRef,
     currentSessionId,
     preset = "balanced",
     onPresetChange,
@@ -1066,25 +1254,55 @@ export function ChatInterface({
     onQueryModeChange,
     onSetDocumentTrust,
     trustActionNote,
+    lastQueryError,
+    lastFailedQuestion,
+    onFetchDocumentSpan,
+    onOpenTab,
 }: ChatInterfaceProps) {
+    const internalTextareaRef = useRef<HTMLTextAreaElement>(null);
+    const textareaRef = composerRef ?? internalTextareaRef;
+    const lastCitationTriggerRef = useRef<HTMLElement | null>(null);
+    const streamContainerRef = useRef<HTMLDivElement>(null);
+    const isPinnedToBottomRef = useRef(true);
+
     const [highlightedSourceId, setHighlightedSourceId] = useState<string | null>(null);
-    const [selectedDoc, setSelectedDoc] = useState<DocumentOut | null>(null);
+    const [selectedSourcePreview, setSelectedSourcePreview] = useState<SelectedSourcePreview | null>(null);
+    const [showScopeTray, setShowScopeTray] = useState(false);
+    const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+    const [isCompactViewport, setIsCompactViewport] = useState(() => (typeof window === "undefined" ? false : window.innerWidth < 1024));
     const [showHistory, setShowHistory] = useState(() => (typeof window === "undefined" ? true : window.innerWidth >= 1024));
     const [showSources, setShowSources] = useState(() => (typeof window === "undefined" ? true : window.innerWidth >= 1280));
 
-    useEffect(() => {
-        const wideEnoughForSources = typeof window === "undefined" || window.innerWidth >= 1280;
-        if (queryResult && !showSources && wideEnoughForSources) {
-            setShowSources(true);
-        }
-    }, [queryResult, showSources]);
+    const prevTraceRef = useRef<string | null>(null);
 
     useEffect(() => {
-        if (typeof window === "undefined") {
+        const answerKey = queryResult
+            ? (queryResult.trace_id || (queryResult.answer ? `ans:${queryResult.answer.length > 0 ? "1" : "0"}` : null))
+            : null;
+        if (!answerKey) {
+            prevTraceRef.current = null;
             return;
         }
+        if (answerKey !== prevTraceRef.current) {
+            prevTraceRef.current = answerKey;
+            const wideEnoughForSources = typeof window === "undefined" || window.innerWidth >= 1280;
+            if (wideEnoughForSources) {
+                setShowSources(true);
+            }
+        }
+    }, [queryResult]);
+
+    // Clear stale preview and source highlight when switching sessions or starting a new query.
+    useEffect(() => {
+        setSelectedSourcePreview(null);
+        setHighlightedSourceId(null);
+    }, [currentSessionId, queryResult?.trace_id]);
+
+    useEffect(() => {
+        if (typeof window === "undefined") return;
         const media = window.matchMedia("(max-width: 1023px)");
         const syncPanels = () => {
+            setIsCompactViewport(media.matches);
             if (media.matches) {
                 setShowHistory(false);
                 setShowSources(false);
@@ -1095,41 +1313,188 @@ export function ChatInterface({
         return () => media.removeEventListener("change", syncPanels);
     }, []);
 
+    // Close mobile drawers on Escape (yields when SourceDetailPanel or an aria-modal dialog is open)
     useEffect(() => {
-        const handleKeyDown = (e: KeyboardEvent) => {
-            if ((e.metaKey || e.ctrlKey) && e.key === "k") {
-                e.preventDefault();
-                onNewChat?.();
+        if (!isCompactViewport || (!showHistory && !showSources) || selectedSourcePreview) return;
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (e.key === "Escape") {
+                if (typeof document !== "undefined" && document.querySelector('[aria-modal="true"]')) {
+                    return;
+                }
+                setShowHistory(false);
+                setShowSources(false);
             }
         };
-        window.addEventListener("keydown", handleKeyDown);
-        return () => window.removeEventListener("keydown", handleKeyDown);
-    }, [onNewChat]);
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+    }, [isCompactViewport, showHistory, showSources, selectedSourcePreview]);
 
-    const handleCitationClick = (id: string) => {
+    const handleStreamScroll = useCallback(() => {
+        const el = streamContainerRef.current;
+        if (!el) return;
+        const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        const pinned = distanceFromBottom < 80;
+        isPinnedToBottomRef.current = pinned;
+        setShowJumpToLatest(!pinned && (history.length > 0 || Boolean(queryResult?.answer)));
+    }, [history.length, queryResult?.answer]);
+
+    // Smart bottom-pinned auto-scroll: only scroll when the reader has not scrolled up.
+    useEffect(() => {
+        if (!isPinnedToBottomRef.current) return;
+        const el = streamContainerRef.current;
+        if (el) {
+            el.scrollTop = el.scrollHeight;
+        }
+    }, [history.length, queryResult?.answer]);
+
+    const jumpToLatest = useCallback(() => {
+        const el = streamContainerRef.current;
+        isPinnedToBottomRef.current = true;
+        setShowJumpToLatest(false);
+        if (el && typeof el.scrollTo === "function") {
+            el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+        } else if (el) {
+            el.scrollTop = el.scrollHeight;
+        }
+    }, []);
+
+    // Auto-grow composer textarea
+    useEffect(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.style.height = "auto";
+        el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
+    }, [question, textareaRef]);
+
+    const resolveDocumentForSource = useCallback((source: CitationSource): DocumentOut | undefined => {
+        if (source.document_id) {
+            const byDocId = documents.find(d => d.id === source.document_id);
+            if (byDocId) return byDocId;
+        }
+        const byId = documents.find(d => d.id === source.id);
+        if (byId) return byId;
+        return documents.find(d => d.title === source.title);
+    }, [documents]);
+
+    const openSourcePreview = useCallback((source: CitationSource, trigger?: HTMLElement | null) => {
+        if (trigger) lastCitationTriggerRef.current = trigger;
+        const doc = resolveDocumentForSource(source);
+        if (doc) {
+            setSelectedSourcePreview({
+                doc,
+                startChar: source.start_char,
+                endChar: source.end_char,
+                snippet: source.snippet_preview,
+            });
+            return;
+        }
+        if (onFetchDocumentSpan && (source.document_id || source.id)) {
+            setSelectedSourcePreview({
+                doc: {
+                    id: source.document_id ?? source.id,
+                    title: source.title,
+                    text: "",
+                    metadata: {},
+                    trust_level: source.trust_level,
+                },
+                startChar: source.start_char,
+                endChar: source.end_char,
+                snippet: source.snippet_preview,
+            });
+        }
+    }, [resolveDocumentForSource, onFetchDocumentSpan]);
+
+    const closeSourcePreview = useCallback(() => {
+        setSelectedSourcePreview(null);
+        requestAnimationFrame(() => {
+            lastCitationTriggerRef.current?.focus();
+        });
+    }, []);
+
+    const sourcesForDisplay: CitationSource[] = useMemo(() => {
+        if (!queryResult) return [];
+        if (queryResult.sources && queryResult.sources.length > 0) {
+            return queryResult.sources;
+        }
+        return queryResult.chunks.map((chunk, idx) => ({
+            id: chunk.id,
+            title: chunk.title,
+            snippet_preview: chunk.snippet,
+            citation_number: idx + 1,
+            score: chunk.score,
+            trust_level: chunk.trust_level,
+        }));
+    }, [queryResult]);
+
+    const inspectByTarget = useCallback(
+        (target: { docId?: string; chunkId?: string; title?: string; sourceId?: string }, trigger?: HTMLElement | null) => {
+            if (!showSources) setShowSources(true);
+
+            const matchSource = sourcesForDisplay.find((s, idx) => {
+                const citNum = String(s.citation_number ?? idx + 1);
+                if (target.sourceId && (s.id === target.sourceId || s.chunk_id === target.sourceId || citNum === target.sourceId)) {
+                    return true;
+                }
+                if (target.chunkId && (s.chunk_id === target.chunkId || s.id === target.chunkId)) {
+                    return true;
+                }
+                if (target.docId && (s.document_id === target.docId || s.id === target.docId)) {
+                    return true;
+                }
+                if (target.title && s.title === target.title) {
+                    return true;
+                }
+                return false;
+            });
+
+            if (matchSource) {
+                const citNum = String(matchSource.citation_number ?? sourcesForDisplay.indexOf(matchSource) + 1);
+                setHighlightedSourceId(citNum);
+                openSourcePreview(matchSource, trigger);
+                return;
+            }
+
+            const fallbackDoc =
+                (target.docId ? documents.find(d => d.id === target.docId) : undefined) ??
+                (target.title ? documents.find(d => d.title === target.title) : undefined);
+
+            if (fallbackDoc) {
+                if (trigger) lastCitationTriggerRef.current = trigger;
+                setSelectedSourcePreview({ doc: fallbackDoc });
+            }
+        },
+        [showSources, sourcesForDisplay, openSourcePreview, documents],
+    );
+
+    const handleInspectClaimSource = useCallback(
+        (claim: ClaimVerification, trigger?: HTMLElement | null) => {
+            inspectByTarget(
+                {
+                    sourceId: claim.cited_source_ids?.[0],
+                    docId: claim.cited_doc_ids?.[0],
+                },
+                trigger,
+            );
+        },
+        [inspectByTarget],
+    );
+
+    const handleCitationClick = useCallback((id: string, trigger?: HTMLElement | null) => {
         setHighlightedSourceId(id);
         if (!showSources) setShowSources(true);
 
-        const source = sourcesForDisplay.find(s => String(s.citation_number) === id);
+        const source = sourcesForDisplay.find((s, idx) => String(s.citation_number ?? idx + 1) === id);
         if (source) {
-            const doc = documents.find(d => d.id === source.id || d.title === source.title);
-            if (doc) {
-                setSelectedDoc(doc);
-            }
+            openSourcePreview(source, trigger);
         }
 
         setTimeout(() => {
             const element = document.getElementById(`source-${id}`);
-            if (element) {
+            if (element && typeof element.scrollIntoView === "function") {
                 element.scrollIntoView({ behavior: "smooth", block: "center" });
             }
-        }, 100);
-    };
-
-    const handleDeleteSaved = (e: React.MouseEvent, id: string) => {
-        e.stopPropagation();
-        onDeleteSession?.(id);
-    };
+        }, 80);
+    }, [showSources, sourcesForDisplay, openSourcePreview]);
 
     const liveStages = useMemo(() => ([
         { name: "cache", label: "Cache", icon: Database },
@@ -1149,66 +1514,30 @@ export function ChatInterface({
         { name: "citation_verification", label: "Citation Check", icon: ShieldCheck },
         { name: "reflection", label: "Reflection", icon: Activity },
     ]), []);
+
     const completedStages = useMemo(() => new Set(
         (queryResult?.steps ?? []).map(step => step.name)
     ), [queryResult?.steps]);
-    const displaySteps = useMemo(() => {
-        const steps = queryResult?.steps ?? [];
-        if (!steps.length) {
-            return steps;
-        }
-        const hasGatherer = steps.some(step => step.name === "gatherer");
-        const shouldShowGatherer = Boolean(providerConfig?.gatherer_model) || activeStage === "gatherer" || isQuerying;
-        if (hasGatherer || !shouldShowGatherer) {
-            return steps;
-        }
-        const insertIndex = (() => {
-            const retrievalIndex = steps.findIndex(step => step.name === "retrieval");
-            if (retrievalIndex !== -1) return retrievalIndex;
-            const planningIndex = steps.findIndex(step => step.name === "planning");
-            if (planningIndex !== -1) return planningIndex + 1;
-            return 0;
-        })();
-        const status = activeStage === "gatherer" ? "running" : isQuerying ? "pending" : "skipped";
-        const gathererStep: PipelineStep = {
-            name: "gatherer",
-            status,
-            duration_ms: 0,
-            details: {},
-        };
-        const next = [...steps];
-        next.splice(insertIndex, 0, gathererStep);
-        return next;
-    }, [queryResult?.steps, providerConfig?.gatherer_model, activeStage, isQuerying]);
-    const hasPipeline = Boolean(queryResult?.steps && queryResult.steps.length > 0);
+
     const hasAnswer = Boolean(queryResult?.answer);
-    const sourcesForDisplay = queryResult
-        ? (queryResult.sources && queryResult.sources.length > 0
-            ? queryResult.sources
-            : queryResult.chunks.map((chunk, idx) => ({
-                id: chunk.id,
-                title: chunk.title,
-                snippet_preview: chunk.snippet,
-                citation_number: idx + 1,
-                score: chunk.score,
-                trust_level: chunk.trust_level,
-            })))
-        : [];
     const withheldSources = queryResult?.withheld_sources ?? [];
     const flaggedSources = queryResult?.flagged_sources ?? [];
+    const conflicts = queryResult?.conflicts ?? [];
+    const conflictStep = (queryResult?.steps ?? []).find(step => step.name === "conflict_detection");
+    const stepHasConflicts = Boolean(conflictStep?.details?.has_conflicts);
+    const rawStepCount = Number(conflictStep?.details?.conflict_count ?? 0);
+    const stepConflictCount = stepHasConflicts
+        ? (Number.isFinite(rawStepCount) && rawStepCount > 0 ? rawStepCount : 1)
+        : 0;
+    const hasConflicts = conflicts.length > 0 || stepHasConflicts || stepConflictCount > 0;
     const piiRedacted = queryResult?.metrics?.pii_redacted === true;
     const hasSources = sourcesForDisplay.length > 0;
-    const showPipelineSkeleton = isQuerying && !hasPipeline;
-    const showAnswerSkeleton = isQuerying && !hasAnswer;
     const showSourcesSkeleton = isQuerying && !hasSources;
-    const layoutHasPipeline = hasPipeline || isQuerying;
-    const layoutHasSources = hasSources || isQuerying || hasAnswer; // Keep visible after query completes
-    // Grid columns based on visibility
-    // Default: 250px (History) | 1fr (Chat) | 300px (Sources)
-    const gridTemplate = `
-        ${showHistory ? "260px" : "0px"} 
-        minmax(0, 1fr) 
-        ${showSources && layoutHasSources ? "320px" : "0px"}`;
+    const layoutHasSources = hasSources || isQuerying || hasAnswer;
+
+    const gridTemplate = isCompactViewport
+        ? "minmax(0, 1fr)"
+        : `${showHistory ? "260px" : "0px"} minmax(0, 1fr) ${showSources && layoutHasSources ? "340px" : "0px"}`;
 
     const allSelected = documents.length > 0 && selectedDocumentIds.length === documents.length;
     const providerReady = Boolean(providerConfig?.generator_model || providerConfig?.planner_model || providerConfig?.gatherer_model);
@@ -1216,21 +1545,13 @@ export function ChatInterface({
     const missingDocs = !hasDocs;
     const missingProvider = !providerReady;
 
-    const activeStageCopy: Record<string, string> = {
-        cache: "Checking cache hits...",
-        planning: "Planning queries...",
-        gatherer: "Gathering documents...",
-        retrieval: "Retrieving relevant chunks...",
-        compression: "Compressing context...",
-        generation: "Generating answer...",
-        reflection: "Evaluating answer quality...",
-    };
-
     const toggleAll = () => {
         if (selectedDocumentIds.length === 0) {
             setSelectedDocumentIds(documents.map(doc => doc.id));
+            setShowScopeTray(true);
         } else {
             setSelectedDocumentIds([]);
+            setShowScopeTray(false);
         }
     };
 
@@ -1242,568 +1563,686 @@ export function ChatInterface({
         ));
     };
 
-    return (
-        <div className="flex flex-col h-full gap-4 p-6 overflow-hidden">
-            <div
-                className="flex-1 min-h-0 grid transition-[grid-template-columns] duration-300 ease-in-out gap-0 overflow-hidden rounded-xl border border-border/40 bg-background shadow-sm"
-                style={{ gridTemplateColumns: gridTemplate }}
-            >
-
-                <div className={`flex flex-col border-r border-border/40 bg-muted/20 h-full overflow-hidden transition-all duration-300 ${!showHistory && "opacity-0 invisible w-0 border-none"}`}>
-                    <div className="p-4 border-b border-border/40 flex items-center justify-between">
-                        <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-2">
-                            <History className="h-3.5 w-3.5" /> History
-                        </h3>
-                        <div className="flex items-center gap-1">
-                            {onClearHistory && savedSessions.length > 0 && (
-                                <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    onClick={onClearHistory}
-                                    className="h-7 w-7 text-muted-foreground hover:text-destructive hover:bg-destructive/10"
-                                    title="Clear All History"
-                                >
-                                    <Trash2 className="h-4 w-4" />
-                                </Button>
-                            )}
-                            {onNewChat && (
-                                <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    onClick={onNewChat}
-                                    className="h-7 w-7 text-muted-foreground hover:text-primary hover:bg-primary/10"
-                                    title="New Chat"
-                                >
-                                    <PlusCircle className="h-4 w-4" />
-                                </Button>
-                            )}
-                        </div>
-                    </div>
-                    <div className="flex-1 overflow-y-auto p-2 space-y-1">
-                        <div className="mt-2 mb-2 px-2 text-[10px] uppercase font-bold text-muted-foreground/60 tracking-widest">
-                            Archived
-                        </div>
-
-                        {savedSessions.length === 0 ? (
-                            <div className="p-4 text-xs text-muted-foreground text-center italic opacity-60">
-                                No archived chats
-                            </div>
-                        ) : (
-                            savedSessions.map((session) => {
-                                const isActive = session.id === currentSessionId;
-                                return (
-                                    <div
-                                        key={session.id}
-                                        className={`group flex items-center justify-between p-2.5 rounded-lg border transition-all cursor-pointer ${isActive
-                                            ? "bg-primary/10 border-primary/30 shadow-sm"
-                                            : "bg-transparent border-transparent hover:bg-muted/50 hover:border-border/40 focus-within:bg-muted/50 focus-within:border-border/40"
-                                            }`}
-                                        onClick={() => onLoadSession?.(session)}
-                                        onKeyDown={(e) => {
-                                            if (e.key === "Enter" || e.key === " ") {
-                                                e.preventDefault();
-                                                onLoadSession?.(session);
-                                            }
-                                        }}
-                                        role="button"
-                                        tabIndex={0}
-                                        aria-label={`Load chat session: ${session.title || session.id}`}
-                                    >
-                                        <div className="flex items-center gap-3 min-w-0">
-                                            <MessageSquare className={`h-4 w-4 shrink-0 ${isActive ? "text-primary" : "text-muted-foreground"}`} />
-                                            <div className="min-w-0">
-                                                <div className={`text-sm truncate ${isActive ? "font-semibold text-primary" : "text-foreground/80 font-medium"}`}>
-                                                    {session.title}
-                                                </div>
-                                                <div className="text-[10px] text-muted-foreground mt-0.5">
-                                                    {new Date(session.createdAt).toLocaleDateString()}
-                                                </div>
-                                            </div>
-                                        </div>
-                                        <Button
-                                            variant="ghost"
-                                            size="icon"
-                                            aria-label={`Delete chat session: ${session.title || session.id}`}
-                                            title={`Delete ${session.title || "chat session"}`}
-                                            className={`h-7 w-7 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity hover:bg-destructive/10 hover:text-destructive ${isActive ? "opacity-100 text-primary/60" : ""}`}
-                                            onClick={(e) => {
-                                                e.stopPropagation();
-                                                onDeleteSession?.(session.id);
-                                            }}
-                                        >
-                                            <Trash2 className="h-3.5 w-3.5" />
-                                        </Button>
-                                    </div>
-                                );
-                            })
-                        )}
-                    </div>
+    const historySidebarContent = (
+        <div className="flex h-full flex-col bg-sidebar">
+            <div className="flex items-center justify-between border-b border-border/60 px-4 py-3">
+                <h3 className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+                    <History className="h-3.5 w-3.5" aria-hidden="true" />
+                    History
+                </h3>
+                <div className="flex items-center gap-1">
+                    {onClearHistory && savedSessions.length > 0 && (
+                        <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            onClick={onClearHistory}
+                            className="h-7 w-7 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                            title="Clear all chat history"
+                            aria-label="Clear all chat history"
+                        >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </Button>
+                    )}
+                    {onNewChat && (
+                        <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            onClick={onNewChat}
+                            className="h-7 w-7 text-muted-foreground hover:bg-accent hover:text-primary"
+                            title="New chat"
+                            aria-label="New chat"
+                        >
+                            <PlusCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                        </Button>
+                    )}
+                    {isCompactViewport && (
+                        <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            onClick={() => setShowHistory(false)}
+                            className="h-7 w-7 text-muted-foreground"
+                            aria-label="Close history drawer"
+                        >
+                            <X className="h-4 w-4" aria-hidden="true" />
+                        </Button>
+                    )}
+                </div>
+            </div>
+            <div className="flex-1 space-y-1 overflow-y-auto p-2.5">
+                <div className="px-2 py-1 text-xs font-medium text-muted-foreground">
+                    Sessions
                 </div>
 
-                <div className="flex flex-col h-full relative min-w-0 overflow-hidden bg-background/50">
-                    <div className="absolute top-4 left-4 z-10 transition-opacity duration-300">
-                        {!showHistory && (
-                            <Button variant="ghost" size="icon" onClick={() => setShowHistory(true)} aria-label="Show chat history sidebar" className="h-8 w-8 text-muted-foreground hover:text-foreground">
-                                <PanelLeftOpen className="h-4 w-4" />
-                            </Button>
-                        )}
-                        {showHistory && (
-                            <Button variant="ghost" size="icon" onClick={() => setShowHistory(false)} aria-label="Hide chat history sidebar" className="h-8 w-8 text-muted-foreground hover:text-foreground">
-                                <PanelLeftClose className="h-4 w-4" />
-                            </Button>
-                        )}
+                {savedSessions.length === 0 ? (
+                    <div className="p-4 text-center text-xs text-muted-foreground">
+                        No saved sessions yet.
                     </div>
-                    <div className="flex-1 overflow-y-auto px-4 py-6 scroll-smooth">
-                        <div className="max-w-3xl mx-auto flex flex-col gap-6">
+                ) : (
+                    savedSessions.map((session) => {
+                        const isActive = session.id === currentSessionId;
+                        return (
+                            <div
+                                key={session.id}
+                                className={`group flex items-center gap-1 rounded-lg border p-1 transition-colors ${isActive
+                                    ? "border-primary/30 bg-primary/10"
+                                    : "border-transparent hover:border-border/60 hover:bg-muted/50"
+                                    }`}
+                            >
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        onLoadSession?.(session);
+                                        if (isCompactViewport) setShowHistory(false);
+                                    }}
+                                    aria-label={`Load chat session: ${session.title || session.id}`}
+                                    aria-current={isActive ? "true" : undefined}
+                                    className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md px-2 py-1.5 text-left"
+                                >
+                                    <MessageSquare className={`h-3.5 w-3.5 shrink-0 ${isActive ? "text-primary" : "text-muted-foreground"}`} aria-hidden="true" />
+                                    <div className="min-w-0">
+                                        <div className={`truncate text-sm ${isActive ? "font-semibold text-primary" : "font-medium text-foreground/85"}`}>
+                                            {session.title}
+                                        </div>
+                                        <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                                            {new Date(session.createdAt).toLocaleDateString()}
+                                        </div>
+                                    </div>
+                                </button>
+                                <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon"
+                                    aria-label={`Delete chat session: ${session.title || session.id}`}
+                                    title={`Delete ${session.title || "chat session"}`}
+                                    className={`h-7 w-7 shrink-0 transition-opacity hover:bg-destructive/10 hover:text-destructive ${isActive ? "opacity-80 text-primary/70" : "opacity-60 group-hover:opacity-100 group-focus-within:opacity-100"}`}
+                                    onClick={() => onDeleteSession?.(session.id)}
+                                >
+                                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                </Button>
+                            </div>
+                        );
+                    })
+                )}
+            </div>
+        </div>
+    );
 
-                            <div className="flex flex-col gap-4 mb-4">
-                                {(missingDocs || missingProvider) && (
-                                    <div className="flex flex-col gap-3 rounded-lg border border-border/70 bg-muted/10 p-4">
-                                        <div className="flex items-center justify-between gap-3">
-                                            <div className="flex items-center gap-2">
-                                                <ShieldCheck className="h-4 w-4 text-primary" />
-                                                <p className="text-sm font-semibold text-foreground">Getting ready</p>
-                                            </div>
-                                            <span className="text-xs text-muted-foreground">1-2 minutes</span>
-                                        </div>
-                                        <div className="space-y-2 text-sm">
-                                            <div className="flex items-center gap-2">
-                                                <span className={`h-2 w-2 rounded-full ${missingDocs ? "bg-secondary" : "bg-primary"}`} />
-                                                <span className="text-foreground">{missingDocs ? "Add at least one document" : "Documents detected"}</span>
-                                            </div>
-                                            <div className="flex items-center gap-2">
-                                                <span className={`h-2 w-2 rounded-full ${missingProvider ? "bg-secondary" : "bg-primary"}`} />
-                                                <span className="text-foreground">{missingProvider ? "Select models in Provider Settings" : "Models configured"}</span>
-                                            </div>
-                                        </div>
-                                        <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
-                                            <span className="rounded-full bg-muted px-2 py-1">Planner / Gatherer / Generator</span>
-                                            <span className="rounded-full bg-muted px-2 py-1">Uses selected docs; falls back to all if none chosen</span>
-                                        </div>
-                                        {missingDocs && (
-                                            <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                                                <UploadCloud className="h-4 w-4" />
-                                                <span>Upload PDFs/DOCX/Markdown/TXT to unlock querying.</span>
-                                            </div>
-                                        )}
-                                    </div>
-                                )}
+    const sourcesSidebarContent = (
+        <div className="relative flex h-full flex-col bg-sidebar">
+            <div className="flex items-center justify-between border-b border-border/60 px-4 py-3">
+                <h3 className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+                    <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                    Evidence
+                </h3>
+                <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => setShowSources(false)}
+                    aria-label="Hide sources panel"
+                    className="h-7 w-7"
+                >
+                    {isCompactViewport ? <X className="h-4 w-4" aria-hidden="true" /> : <PanelRightClose className="h-3.5 w-3.5" aria-hidden="true" />}
+                </Button>
+            </div>
 
-                                <div className="grid gap-3 rounded-lg border border-border/60 bg-muted/10 p-4 lg:grid-cols-[minmax(0,1fr)_minmax(280px,0.9fr)]">
-                                    <div className="flex min-w-0 flex-col gap-3">
-                                        <div>
-                                            <p className="text-sm font-semibold text-foreground">Answer Controls</p>
-                                            <p className="mt-1 text-xs text-muted-foreground">
-                                                Tune scope, routing depth, and evidence posture before streaming.
-                                            </p>
-                                        </div>
-                                        <div className="flex flex-wrap items-center gap-2">
-                                            <Badge variant="outline">Trace visible</Badge>
-                                            <Badge variant="outline">Citations required</Badge>
-                                            <Badge variant="outline">Hybrid retrieval</Badge>
+            <div className="flex-1 space-y-4 overflow-y-auto p-4">
+                <WhyAnswerPanel
+                    queryResult={queryResult}
+                    sources={sourcesForDisplay}
+                    queryMode={queryMode}
+                    isQuerying={isQuerying}
+                    activeStage={activeStage}
+                    progress={progress}
+                    onInspectClaimSource={handleInspectClaimSource}
+                />
+
+                {isQuerying && (
+                    <div className="rounded-lg border border-border/70 bg-card p-3.5">
+                        <div className="mb-2.5 flex items-center justify-between text-xs">
+                            <span className="font-medium text-foreground">Pipeline</span>
+                            <span className="rounded-full bg-primary/10 px-2 py-0.5 font-mono text-[11px] text-primary">
+                                {activeStage || "Running"}
+                            </span>
+                        </div>
+                        <div className="space-y-1.5">
+                            {liveStages.map((stage) => {
+                                const isActive = activeStage === stage.name || progress?.stage === stage.name;
+                                const isDone = completedStages.has(stage.name);
+                                return (
+                                    <div key={stage.name} className="flex items-center justify-between text-xs">
+                                        <div className={`flex items-center gap-2 ${isActive ? "font-medium text-primary" : isDone ? "text-foreground/85" : "text-muted-foreground"}`}>
+                                            {isActive ? (
+                                                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                                            ) : isDone ? (
+                                                <CheckCircle2 className="h-3 w-3 text-primary" aria-hidden="true" />
+                                            ) : (
+                                                <span className="mr-1 ml-0.5 h-1.5 w-1.5 rounded-full bg-muted-foreground/30" aria-hidden="true" />
+                                            )}
+                                            {stage.label}
                                         </div>
                                     </div>
-                                    <div className="flex flex-col gap-3">
-                                        <QueryModeToggle
-                                            mode={queryMode}
-                                            onChange={onQueryModeChange ?? (() => undefined)}
-                                            disabled={isQuerying || !onQueryModeChange}
-                                        />
-                                        <PresetSelector
-                                            value={preset}
-                                            onChange={onPresetChange ?? (() => undefined)}
-                                            disabled={isQuerying || !onPresetChange}
-                                            compact
-                                        />
-                                    </div>
+                                );
+                            })}
+                        </div>
+                    </div>
+                )}
+
+                {showSourcesSkeleton ? (
+                    <div className="space-y-3">
+                        <Skeleton className="h-20 w-full" />
+                        <Skeleton className="h-20 w-full" />
+                    </div>
+                ) : !hasSources ? (
+                    <Empty className="min-h-[160px]">
+                        <EmptyHeader>
+                            <EmptyMedia>
+                                <FileSearch data-icon="inline-start" />
+                            </EmptyMedia>
+                            <EmptyTitle>No sources yet</EmptyTitle>
+                            <EmptyDescription>
+                                Ask a question to inspect cited passages, scores, and trust status here.
+                            </EmptyDescription>
+                        </EmptyHeader>
+                    </Empty>
+                ) : (
+                    <SourcesList
+                        sources={sourcesForDisplay}
+                        highlightedSourceId={highlightedSourceId}
+                        onSourceClick={(s, trigger) => openSourcePreview(s, trigger)}
+                    />
+                )}
+
+                {!isQuerying && queryResult?.confidence && (
+                    <div className="pt-1">
+                        <ConfidenceIndicator
+                            confidence={queryResult.confidence.overall}
+                            factors={queryResult.confidence.factors}
+                            hallucinationPass={queryResult.confidence.hallucination_pass}
+                            evidenceContractPass={queryResult.confidence.evidence_contract_pass}
+                            cappedBy={queryResult.confidence.capped_by}
+                            uncapped={queryResult.confidence.uncapped}
+                            reason={queryResult.confidence.reason}
+                        />
+                    </div>
+                )}
+            </div>
+
+            {selectedSourcePreview && (
+                <SourceDetailPanel
+                    preview={selectedSourcePreview}
+                    onClose={closeSourcePreview}
+                    onFetchDocumentSpan={onFetchDocumentSpan}
+                />
+            )}
+        </div>
+    );
+
+    const scopeSummary =
+        selectedDocumentIds.length === 0 || allSelected
+            ? `All docs (${documents.length})`
+            : `${selectedDocumentIds.length} of ${documents.length} docs`;
+
+    return (
+        <TooltipProvider>
+            <div className="flex h-full flex-col overflow-hidden p-3 sm:p-5">
+                <div
+                    className="relative grid min-h-0 flex-1 gap-0 overflow-hidden rounded-xl border border-border/70 bg-background transition-[grid-template-columns] duration-200 ease-[var(--ease-drawer)]"
+                    style={{ gridTemplateColumns: gridTemplate }}
+                >
+                    {!isCompactViewport && (
+                        <div className={`h-full overflow-hidden border-r border-border/60 transition-opacity duration-150 ${!showHistory && "invisible w-0 border-none opacity-0"}`}>
+                            {historySidebarContent}
+                        </div>
+                    )}
+
+                    {/* Center Desk */}
+                    <div className="relative flex h-full min-w-0 flex-col overflow-hidden bg-background">
+                        {/* Sticky Top Controls Toolbar */}
+                        <div className="flex-none border-b border-border/60 bg-card/85 px-3 py-2.5 sm:px-4">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="icon"
+                                        onClick={() => setShowHistory(v => !v)}
+                                        aria-label={showHistory ? "Hide chat history sidebar" : "Show chat history sidebar"}
+                                        className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                                    >
+                                        {showHistory ? <PanelLeftClose className="h-4 w-4" aria-hidden="true" /> : <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />}
+                                    </Button>
+
+                                    <QueryModeToggle
+                                        mode={queryMode}
+                                        onChange={onQueryModeChange ?? (() => undefined)}
+                                        disabled={isQuerying || !onQueryModeChange}
+                                    />
+
+                                    <PresetSelector
+                                        value={preset}
+                                        onChange={onPresetChange ?? (() => undefined)}
+                                        disabled={isQuerying || !onPresetChange}
+                                        compact
+                                    />
                                 </div>
 
-                                <div className="rounded-lg border border-border/60 bg-muted/10 p-4">
+                                <div className="flex items-center gap-1.5">
+                                    <Button
+                                        type="button"
+                                        variant={selectedDocumentIds.length > 0 && !allSelected ? "secondary" : "outline"}
+                                        size="sm"
+                                        onClick={() => setShowScopeTray(v => !v)}
+                                        aria-expanded={showScopeTray}
+                                        className="h-8 gap-1.5 px-2.5 text-xs"
+                                    >
+                                        <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                                        <span className="font-mono">{scopeSummary}</span>
+                                    </Button>
+
+                                    <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="icon"
+                                        onClick={() => setShowSources(v => !v)}
+                                        aria-label={showSources ? "Hide sources panel" : "Show sources panel"}
+                                        className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                                    >
+                                        {showSources ? <PanelRightClose className="h-4 w-4" aria-hidden="true" /> : <PanelRightOpen className="h-4 w-4" aria-hidden="true" />}
+                                    </Button>
+                                </div>
+                            </div>
+
+                            {showScopeTray && (
+                                <div className="mt-2.5 border-t border-border/50 pt-2.5">
                                     <div className="flex items-center justify-between gap-4">
-                                        <div>
-                                            <p className="text-sm font-semibold text-foreground">Query Scope</p>
-                                            <p className="text-xs text-muted-foreground">
-                                                {selectedDocumentIds.length === 0 || allSelected
-                                                    ? "Searching all documents"
-                                                    : `Searching ${selectedDocumentIds.length} selected document(s)`}
-                                            </p>
-                                        </div>
+                                        <p className="text-xs text-muted-foreground">
+                                            {selectedDocumentIds.length === 0 || allSelected
+                                                ? "Searching all indexed documents."
+                                                : `Restricting search to ${selectedDocumentIds.length} selected document${selectedDocumentIds.length === 1 ? "" : "s"}.`}
+                                        </p>
                                         <button
                                             type="button"
                                             onClick={toggleAll}
                                             className="text-xs font-medium text-primary hover:text-foreground"
-                                            title="Switch between all documents and a selected subset."
                                         >
                                             {selectedDocumentIds.length === 0 ? "Select specific" : "Use all"}
                                         </button>
                                     </div>
-                                    {documents.length > 0 && selectedDocumentIds.length > 0 && (
-                                        <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                                            {documents.map(doc => (
-                                                <label
-                                                    key={doc.id}
-                                                    className={`flex items-center gap-2 rounded-md border px-3 py-2 text-xs transition-colors ${selectedDocumentIds.includes(doc.id)
-                                                        ? "border-primary/30 bg-primary/10"
-                                                        : "border-border/60 bg-card"
-                                                        }`}
+                                    {documents.length > 0 && (
+                                        <div className="mt-2 grid max-h-36 gap-1.5 overflow-y-auto sm:grid-cols-2">
+                                            {documents.map(doc => {
+                                                const checked = selectedDocumentIds.includes(doc.id);
+                                                return (
+                                                    <label
+                                                        key={doc.id}
+                                                        className={`flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors ${checked
+                                                            ? "border-primary/40 bg-primary/10 text-foreground"
+                                                            : "border-border/60 bg-background text-muted-foreground hover:text-foreground"
+                                                            }`}
+                                                    >
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={checked}
+                                                            onChange={() => toggleDoc(doc.id)}
+                                                            className="h-3.5 w-3.5 rounded accent-primary"
+                                                        />
+                                                        <span className="truncate">{doc.title}</span>
+                                                    </label>
+                                                );
+                                            })}
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+                        </div>
+
+                        {/* Conversation Stream */}
+                        <div
+                            ref={streamContainerRef}
+                            onScroll={handleStreamScroll}
+                            className="relative flex-1 overflow-y-auto px-4 py-6 sm:px-6"
+                        >
+                            <div className="mx-auto flex max-w-3xl flex-col gap-5">
+                                {(missingDocs || missingProvider) && (
+                                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/25 px-4 py-3 text-xs text-muted-foreground">
+                                        <div className="flex flex-wrap items-center gap-3">
+                                            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                                                <ShieldCheck className="h-4 w-4 text-primary" aria-hidden="true" />
+                                                Before you ask
+                                            </span>
+                                            {missingDocs && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => onOpenTab?.("documents")}
+                                                    className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-card px-2.5 py-1 font-medium text-foreground transition-colors hover:border-primary/40 hover:text-primary"
                                                 >
-                                                    <input
-                                                        type="checkbox"
-                                                        checked={selectedDocumentIds.includes(doc.id)}
-                                                        onChange={() => toggleDoc(doc.id)}
-                                                        className="h-3.5 w-3.5 rounded border-border text-primary focus:ring-primary"
-                                                    />
-                                                    <span className="truncate">{doc.title}</span>
-                                                </label>
+                                                    <UploadCloud className="h-3.5 w-3.5" aria-hidden="true" />
+                                                    Add documents in the Documents tab
+                                                </button>
+                                            )}
+                                            {missingProvider && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => onOpenTab?.("config")}
+                                                    className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-card px-2.5 py-1 font-medium text-foreground transition-colors hover:border-primary/40 hover:text-primary"
+                                                >
+                                                    Select a model in Configuration
+                                                </button>
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
+
+                                {!hasAnswer && history.length === 0 && !isQuerying && (
+                                    <div className="mx-auto flex min-h-[42vh] w-full max-w-2xl flex-col justify-center space-y-7 py-6">
+                                        <div className="space-y-2.5">
+                                            <p className="font-mono text-xs text-muted-foreground">
+                                                {selectedDocumentIds.length || documents.length} documents in scope
+                                            </p>
+                                            <h2 className="font-editorial text-3xl font-medium tracking-tight text-foreground sm:text-4xl">
+                                                Ask your documents.
+                                            </h2>
+                                            <p className="max-w-xl text-sm leading-relaxed text-muted-foreground">
+                                                Every claim links back to a source passage. Click any numbered citation to read the exact excerpt in place.
+                                            </p>
+                                        </div>
+
+                                        <div className="grid w-full gap-2.5 sm:grid-cols-2">
+                                            {[
+                                                {
+                                                    title: "Summarize key architecture",
+                                                    desc: "Summarize the main components and how they connect across these files.",
+                                                    icon: Box,
+                                                },
+                                                {
+                                                    title: "Check open risks",
+                                                    desc: "Find any single points of failure, caveats, or open risks mentioned in the documents.",
+                                                    icon: AlertTriangle,
+                                                },
+                                                {
+                                                    title: "List dates and deadlines",
+                                                    desc: "Pull every date, retention window, and milestone listed in the indexed files.",
+                                                    icon: Activity,
+                                                },
+                                                {
+                                                    title: "Spot conflicting numbers",
+                                                    desc: "Check whether any two documents disagree on dates, limits, or figures.",
+                                                    icon: Scale,
+                                                },
+                                            ].map((suggestion, i) => (
+                                                <button
+                                                    type="button"
+                                                    key={i}
+                                                    onClick={() => {
+                                                        setQuestion(suggestion.desc);
+                                                        requestAnimationFrame(() => textareaRef.current?.focus());
+                                                    }}
+                                                    className="group flex flex-col items-start gap-2 rounded-lg border border-border/70 bg-card p-4 text-left transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] hover:border-primary/40 hover:bg-muted/35 active:scale-[0.98]"
+                                                >
+                                                    <div className="flex w-full items-center justify-between gap-2">
+                                                        <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                                                            <suggestion.icon className="h-4 w-4 text-muted-foreground transition-colors group-hover:text-primary" aria-hidden="true" />
+                                                            {suggestion.title}
+                                                        </div>
+                                                        <ArrowRight className="h-3.5 w-3.5 text-muted-foreground opacity-50 transition-opacity group-hover:text-primary group-hover:opacity-100" aria-hidden="true" />
+                                                    </div>
+                                                    <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                                                        {suggestion.desc}
+                                                    </p>
+                                                </button>
                                             ))}
                                         </div>
-                                    )}
-                                </div>
-
-                            </div>
-
-                            {!hasAnswer && history.length === 0 && !isQuerying && (
-                                <div className="mx-auto flex w-full max-w-3xl flex-col justify-center min-h-[45vh] space-y-8 py-8">
-
-                                    <div className="space-y-3">
-                                        <p className="text-sm text-muted-foreground">
-                                            {selectedDocumentIds.length || documents.length} documents in scope
-                                        </p>
-                                        <h2 className="text-3xl font-semibold tracking-tight text-foreground">
-                                            Ask your documents.
-                                        </h2>
-                                        <p className="max-w-xl text-base leading-7 text-muted-foreground">
-                                            Search your sources, compare details, and inspect the evidence behind an answer.
-                                        </p>
                                     </div>
+                                )}
 
-                                    <div className="grid w-full gap-2 sm:grid-cols-2">
-                                        {[
-                                            {
-                                                title: "Summarize a topic",
-                                                desc: "Summarize the key architectural components of this system.",
-                                                icon: Box
-                                            },
-                                            {
-                                                title: "Find risks",
-                                                desc: "Search for potential single points of failure mentioned in documents.",
-                                                icon: AlertTriangle
-                                            },
-                                            {
-                                                title: "Find dates and deadlines",
-                                                desc: "Provide a breakdown of all dates and timelines found in the corpus.",
-                                                icon: Activity
-                                            },
-                                            {
-                                                title: "Draft a briefing",
-                                                desc: "Give me a brief informed memo in the style of a formal email.",
-                                                icon: HelpCircle
-                                            }
-                                        ].map((suggestion, i) => (
-                                            <button
-                                                key={i}
-                                                onClick={() => setQuestion(suggestion.desc)}
-                                                className="group flex flex-col items-start gap-2 rounded-lg bg-muted/40 p-4 text-left transition-colors hover:bg-muted"
+                                {history.map((turn, idx) => {
+                                    const isLastAssistant = turn.role === "assistant" && idx === history.length - 1;
+                                    const lastUserMessage = [...history.slice(0, idx)].reverse().find(m => m.role === "user");
+                                    return (
+                                        <HistoryItem
+                                            key={idx}
+                                            role={turn.role}
+                                            content={turn.content}
+                                            sources={isLastAssistant ? sourcesForDisplay : undefined}
+                                            notSent={turn.not_sent}
+                                            historyNotSent={turn.history_not_sent}
+                                            onCitationClick={handleCitationClick}
+                                            onRegenerate={isLastAssistant && !isQuerying && lastUserMessage ? () => {
+                                                handleAsk(lastUserMessage.content, true);
+                                            } : undefined}
+                                            onRetryInterrupted={!isQuerying && lastUserMessage ? () => {
+                                                handleAsk(lastUserMessage.content, true);
+                                            } : undefined}
+                                        />
+                                    );
+                                })}
+
+                                {/* Streaming partial answer */}
+                                {isQuerying && queryResult?.answer && (
+                                    <div aria-live="polite" aria-atomic="false">
+                                        <HistoryItem
+                                            role="assistant"
+                                            content={queryResult.answer}
+                                            sources={sourcesForDisplay}
+                                            onCitationClick={handleCitationClick}
+                                        />
+                                    </div>
+                                )}
+
+                                {!isQuerying && lastQueryError && lastFailedQuestion && (
+                                    <Alert variant="destructive">
+                                        <AlertTriangle data-icon="inline-start" />
+                                        <AlertTitle>Answer interrupted</AlertTitle>
+                                        <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
+                                            <span>{lastQueryError}</span>
+                                            <Button
+                                                type="button"
+                                                variant="outline"
+                                                size="sm"
+                                                onClick={() => handleAsk(lastFailedQuestion, true)}
                                             >
-                                                <div className="flex w-full items-center justify-between">
-                                                    <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                                                        <suggestion.icon className="h-4 w-4 text-muted-foreground group-hover:text-primary transition-colors" />
-                                                        {suggestion.title}
-                                                    </div>
-                                                    <ArrowRight className="h-4 w-4 opacity-0 -translate-x-2 transition-all group-hover:opacity-100 group-hover:translate-x-0 text-muted-foreground" />
-                                                </div>
-                                                <p className="text-xs text-muted-foreground line-clamp-2 leading-relaxed">
-                                                    {suggestion.desc}
-                                                </p>
-                                            </button>
-                                        ))}
-                                    </div>
+                                                <RefreshCw className="h-3.5 w-3.5" data-icon="inline-start" />
+                                                Retry
+                                            </Button>
+                                        </AlertDescription>
+                                    </Alert>
+                                )}
 
-                                </div>
-                            )}
-
-                            {history.map((turn, idx) => (
-                                <HistoryItem
-                                    key={idx}
-                                    role={turn.role}
-                                    content={turn.content}
-                                    notSent={turn.not_sent}
-                                    historyNotSent={turn.history_not_sent}
-                                    onCitationClick={handleCitationClick}
-                                    onRegenerate={turn.role === "assistant" && idx === history.length - 1 && !isQuerying ? () => {
-                                        const lastUserMessage = [...history].reverse().find(m => m.role === "user");
-                                        if (lastUserMessage) {
-                                            handleAsk(lastUserMessage.content, true);
-                                        }
-                                    } : undefined}
-                                />
-                            ))}
-
-                            {/* Streaming Result bubble — aria-live for screen reader feedback */}
-                            {isQuerying && queryResult?.answer && (
-                                <div aria-live="polite" aria-atomic="false">
-                                    <HistoryItem
-                                        role="assistant"
-                                        content={queryResult.answer}
+                                {!isQuerying && queryResult && hasConflicts && (
+                                    <ConflictCallout
+                                        conflicts={conflicts}
+                                        stepHasConflicts={stepHasConflicts}
+                                        stepConflictCount={stepConflictCount}
+                                        answerKey={queryResult.trace_id || queryResult.answer.slice(0, 48)}
+                                        onInspectSource={inspectByTarget}
                                     />
-                                </div>
-                            )}
+                                )}
 
-                            {!isQuerying && queryResult && (piiRedacted || withheldSources.length > 0 || flaggedSources.length > 0) && (
-                                <div className="space-y-3">
-                                    {piiRedacted && <RedactionNote />}
-                                    <WithheldSourcesNotice sources={withheldSources} onSetTrust={onSetDocumentTrust} actionNote={trustActionNote} />
-                                    <FlaggedSourcesNote sources={flaggedSources} />
-                                </div>
-                            )}
-
-                            {!isQuerying && queryResult && !hasSources && (
-                                <Alert variant="warning">
-                                    <AlertTriangle data-icon="inline-start" />
-                                    <AlertTitle>No cited evidence returned</AlertTitle>
-                                    <AlertDescription>
-                                        The answer did not include source evidence. Try a narrower question, select specific documents, or seed the demo corpus.
-                                    </AlertDescription>
-                                </Alert>
-                            )}
-
-                            {!isQuerying && queryResult?.confidence?.overall !== undefined && queryResult.confidence.overall < 0.5 && hasSources && (
-                                <Alert variant="warning">
-                                    <ShieldCheck data-icon="inline-start" />
-                                    <AlertTitle>Low confidence answer</AlertTitle>
-                                    <AlertDescription>
-                                        The system found evidence, but confidence is below the normal review threshold. Inspect the citations and trace before using the answer.
-                                    </AlertDescription>
-                                </Alert>
-                            )}
-
-                            {isQuerying && (
-                                <div className="flex items-start gap-3 mt-4">
-                                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 border border-primary/20 text-primary">
-                                        <Sparkles className="h-4 w-4" />
+                                {!isQuerying && queryResult && (piiRedacted || withheldSources.length > 0 || flaggedSources.length > 0) && (
+                                    <div className="space-y-3">
+                                        {piiRedacted && <RedactionNote />}
+                                        <WithheldSourcesNotice sources={withheldSources} onSetTrust={onSetDocumentTrust} actionNote={trustActionNote} />
+                                        <FlaggedSourcesNote sources={flaggedSources} />
                                     </div>
-                                    <div className="flex flex-col gap-2 flex-1">
-                                        <div className="flex items-center gap-2 px-4 py-3 rounded-2xl rounded-tl-none bg-card border border-border/40">
-                                            <div className="flex gap-1">
-                                                <span className="w-2 h-2 bg-primary rounded-full animate-bounce" style={{ animationDelay: '0ms' }} />
-                                                <span className="w-2 h-2 bg-primary rounded-full animate-bounce" style={{ animationDelay: '150ms' }} />
-                                                <span className="w-2 h-2 bg-primary rounded-full animate-bounce" style={{ animationDelay: '300ms' }} />
-                                            </div>
-                                            <span className="text-sm text-muted-foreground ml-2">
-                                                {progress?.message || "Thinking..."}
-                                            </span>
+                                )}
+
+                                {!isQuerying && queryResult && !hasSources && (
+                                    <Alert variant="warning">
+                                        <AlertTriangle data-icon="inline-start" />
+                                        <AlertTitle>No cited evidence returned</AlertTitle>
+                                        <AlertDescription>
+                                            The answer did not include source evidence. Try a narrower question, select specific documents, or add files to the corpus.
+                                        </AlertDescription>
+                                    </Alert>
+                                )}
+
+                                {!isQuerying && queryResult?.confidence?.overall !== undefined && queryResult.confidence.overall < 0.5 && hasSources && (
+                                    <Alert variant="warning">
+                                        <ShieldCheck data-icon="inline-start" />
+                                        <AlertTitle>Low confidence answer</AlertTitle>
+                                        <AlertDescription>
+                                            Evidence was found, but confidence is below the review threshold. Check the cited passages before relying on this answer.
+                                        </AlertDescription>
+                                    </Alert>
+                                )}
+
+                                {/* Shaped skeleton while waiting for first token */}
+                                {isQuerying && !queryResult?.answer && (
+                                    <div className="mt-2 flex items-start gap-3">
+                                        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-primary/20 bg-primary/10 text-primary">
+                                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                                         </div>
-                                        {progress && (
-                                            <div className="px-4 py-2 rounded-lg bg-muted/30 border border-border/20 text-xs space-y-1">
-                                                <div className="flex items-center gap-2">
-                                                    <span className="font-medium text-foreground/80">
-                                                        Stage: {progress.stage?.replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase()) || 'Processing'}
+                                        <div className="flex flex-1 flex-col gap-2.5 rounded-xl rounded-tl-sm border border-border/70 bg-card p-4">
+                                            <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                                                <span className="font-medium text-foreground">
+                                                    {progress?.message || formatStageLabel(activeStage) || "Searching documents..."}
+                                                </span>
+                                                {progress?.elapsed_ms ? (
+                                                    <span className="font-mono tabular-nums">
+                                                        {(progress.elapsed_ms / 1000).toFixed(1)}s
                                                     </span>
-                                                    {progress.elapsed_ms && (
-                                                        <span className="text-muted-foreground">
-                                                            ({(progress.elapsed_ms / 1000).toFixed(1)}s)
-                                                        </span>
-                                                    )}
-                                                </div>
-                                                {progress.detail && (
-                                                    <p className="text-muted-foreground/80">{progress.detail}</p>
-                                                )}
-                                                {progress.progress !== undefined && (
-                                                    <ProgressIndicator value={Math.round(progress.progress * 100)} className="mt-1" />
-                                                )}
+                                                ) : null}
                                             </div>
-                                        )}
+                                            <div className="space-y-2">
+                                                <Skeleton className="h-3.5 w-11/12" />
+                                                <Skeleton className="h-3.5 w-4/5" />
+                                                <Skeleton className="h-3.5 w-2/3" />
+                                            </div>
+                                            {progress?.detail && (
+                                                <p className="text-xs text-muted-foreground">{progress.detail}</p>
+                                            )}
+                                            {typeof progress?.progress === "number" && progress.progress > 0 && (
+                                                <ProgressIndicator value={Math.round(progress.progress * 100)} />
+                                            )}
+                                        </div>
                                     </div>
-                                </div>
-                            )}
+                                )}
 
-                            <div ref={scrollRef} className="h-4 w-full" />
-                        </div>
-                    </div>
-
-                    {/* Standard Input Area (Flex Item, Not Absolute) */}
-                    <div className="flex-none p-4 w-full bg-background border-t border-border/40">
-                        <div className="max-w-3xl mx-auto">
-                            <div className="relative group bg-background rounded-xl shadow-sm border border-border/40 focus-within:border-primary/50 focus-within:ring-1 focus-within:ring-primary/20 transition-all">
-                                <textarea
-                                    aria-label="Ask a grounded question"
-                                    value={question}
-                                    onChange={e => setQuestion(e.target.value)}
-                                    onKeyDown={e => {
-                                        if (e.key === "Enter" && !e.shiftKey) {
-                                            e.preventDefault();
-                                            if (!isQuerying) handleAsk();
-                                        }
-                                    }}
-                                    placeholder="Create a report based on the documents..."
-                                    className="w-full bg-transparent border-0 focus:ring-0 resize-none py-4 pl-4 pr-24 min-h-[50px] max-h-[200px] text-base outline-none scrollbar-hide font-normal leading-relaxed placeholder:text-muted-foreground/50"
-                                    style={{ height: "auto" }}
-                                />
-                                <div className="absolute bottom-2.5 right-3 flex items-center gap-2">
-                                    {isQuerying && onCancel && (
-                                        <Button
-                                            size="sm"
-                                            variant="ghost"
-                                            onClick={onCancel}
-                                            className="h-8 px-3 text-xs flex items-center gap-1.5 text-destructive hover:text-destructive hover:bg-destructive/10"
-                                        >
-                                            <XCircle className="h-3.5 w-3.5" data-icon="inline-start" />
-                                            Cancel
-                                        </Button>
-                                    )}
-                                    <Button
-                                        aria-label={isQuerying ? "Query running" : "Ask grounded question"}
-                                        size="icon"
-                                        disabled={isQuerying || !question.trim()}
-                                        onClick={() => handleAsk()}
-                                        className={`h-8 w-8 transition-all ${question.trim() ? "bg-primary text-primary-foreground shadow-md hover:scale-105 active:scale-95" : "bg-muted text-muted-foreground"}`}
-                                    >
-                                        {isQuerying ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
-                                    </Button>
-                                </div>
+                                <div ref={scrollRef} className="h-4 w-full" />
                             </div>
-                            {!isQuerying && !question.trim() && history.length === 0 && documents.length > 0 && (
-                                <div className="flex flex-wrap gap-2 mt-3">
-                                    <span className="text-[10px] text-muted-foreground/70 w-full mb-1">Try asking:</span>
-                                    {[
-                                        "Summarize the main points",
-                                        "What are the key findings?",
-                                        "Compare the approaches",
-                                        "List important dates"
-                                    ].map((suggestion) => (
-                                        <button
-                                            key={suggestion}
-                                            onClick={() => setQuestion(suggestion)}
-                                            className="text-xs px-3 py-1.5 rounded-full bg-muted/50 text-muted-foreground hover:bg-primary/10 hover:text-primary border border-border/40 hover:border-primary/30 transition-all"
-                                        >
-                                            {suggestion}
-                                        </button>
-                                    ))}
-                                </div>
-                            )}
                         </div>
-                    </div>
-                </div>
 
-                <div className={`flex flex-col border-l border-border/40 bg-muted/10 h-full overflow-hidden transition-all duration-300 ${!showSources && "opacity-0 invisible w-0 border-none"}`}>
-                    <div className="p-4 border-b border-border/40 flex items-center justify-between bg-muted/20">
-                        <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-2">
-                            <FileText className="h-3 w-3" /> Sources
-                        </h3>
-                        <Button variant="ghost" size="icon" onClick={() => setShowSources(false)} aria-label="Hide sources panel" className="h-6 w-6">
-                            <PanelRightClose className="h-3 w-3" />
-                        </Button>
-                    </div>
-
-                    <div className="flex-1 overflow-y-auto p-4 space-y-4">
-                        <WhyAnswerPanel
-                            queryResult={queryResult}
-                            sources={sourcesForDisplay}
-                            queryMode={queryMode}
-                            isQuerying={isQuerying}
-                            activeStage={activeStage}
-                            progress={progress}
-                        />
-
-                        {isQuerying && (
-                            <div className="rounded-lg border border-border/60 bg-background p-3 mb-4 shadow-sm animate-in slide-in-from-top duration-300">
-                                <div className="flex items-center justify-between text-xs mb-3">
-                                    <span className="font-bold text-foreground">Pipeline Execution</span>
-                                    <span className={`px-2 py-0.5 rounded-full ${isQuerying ? "bg-primary/10 text-primary animate-pulse" : "bg-muted text-muted-foreground"}`}>
-                                        {isQuerying ? (activeStage || "Running") : "Complete"}
-                                    </span>
-                                </div>
-                                <div className="space-y-2">
-                                    {(isQuerying ? liveStages : (queryResult?.steps || [])).map((stage: any) => {
-                                        const stepName = isQuerying ? stage.name : stage.name;
-                                        const stepLabel = isQuerying ? stage.label : (stage.name.charAt(0).toUpperCase() + stage.name.slice(1));
-
-                                        const isActive = isQuerying && (activeStage === stepName || progress?.stage === stepName);
-                                        const isDone = !isQuerying || completedStages.has(stepName);
-
-                                        return (
-                                            <div key={stepName} className="flex items-center justify-between text-[11px]">
-                                                <div className={`flex items-center gap-2 ${isActive ? "text-primary font-medium" : isDone ? "text-foreground/80" : "text-muted-foreground"}`}>
-                                                    {isActive ? (
-                                                        <Loader2 className="h-3 w-3 animate-spin" />
-                                                    ) : isDone ? (
-                                                        <CheckCircle2 className="h-3 w-3 text-primary" />
-                                                    ) : (
-                                                        <div className="h-1.5 w-1.5 rounded-full bg-muted-foreground/30 ml-0.5 mr-1" />
-                                                    )}
-                                                    {stepLabel}
-                                                </div>
-                                                {isDone && !isActive && !isQuerying && (
-                                                    <span className="text-[9px] font-mono opacity-60">
-                                                        {queryResult?.steps?.find((s: any) => s.name === stepName)?.duration_ms?.toFixed(0)}ms
-                                                    </span>
-                                                )}
-                                            </div>
-                                        )
-                                    })}
-                                </div>
+                        {showJumpToLatest && (
+                            <div className="pointer-events-none relative z-20 flex justify-center">
+                                <button
+                                    type="button"
+                                    onClick={jumpToLatest}
+                                    className="pointer-events-auto -mt-10 mb-2 inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-foreground shadow-sm transition-colors hover:border-primary/40 hover:text-primary"
+                                >
+                                    <ArrowDown className="size-3.5" aria-hidden="true" />
+                                    Jump to latest
+                                </button>
                             </div>
                         )}
 
-                        {showSourcesSkeleton ? (
-                            <div className="space-y-4">
-                                <SkeletonBlock className="h-24 w-full" />
-                                <SkeletonBlock className="h-24 w-full" />
+                        {/* Composer */}
+                        <div className="flex-none border-t border-border/60 bg-card/60 px-4 py-3.5">
+                            <div className="mx-auto max-w-3xl">
+                                <div className="flex flex-col rounded-xl border border-border/80 bg-card transition-colors focus-within:border-primary/70 focus-within:ring-2 focus-within:ring-ring/25">
+                                    <textarea
+                                        ref={textareaRef}
+                                        rows={1}
+                                        aria-label="Ask a grounded question"
+                                        value={question}
+                                        onChange={e => setQuestion(e.target.value)}
+                                        onKeyDown={e => {
+                                            if (e.key === "Enter" && !e.shiftKey) {
+                                                e.preventDefault();
+                                                if (!isQuerying) handleAsk();
+                                            }
+                                        }}
+                                        placeholder="Ask a question across your documents... (Cmd/Ctrl+K to focus)"
+                                        className="composer-textarea no-scrollbar max-h-[200px] min-h-[44px] w-full resize-none rounded-t-xl border-0 bg-transparent px-4 pt-3 pb-1.5 text-sm leading-relaxed text-foreground focus-visible:outline-none focus-visible:ring-0 placeholder:text-muted-foreground/70"
+                                    />
+                                    <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+                                        <div className="min-w-0">
+                                            {question.length > 7500 && (
+                                                <span
+                                                    data-testid="composer-char-counter"
+                                                    className={`font-mono text-[11px] tabular-nums ${
+                                                        question.length > 10000
+                                                            ? "font-medium text-destructive"
+                                                            : question.length > 9000
+                                                                ? "text-warning"
+                                                                : "text-muted-foreground"
+                                                    }`}
+                                                >
+                                                    {question.length.toLocaleString()} / 10,000
+                                                </span>
+                                            )}
+                                        </div>
+                                        <div className="flex shrink-0 items-center gap-1.5">
+                                            {isQuerying && onCancel && (
+                                                <Button
+                                                    type="button"
+                                                    size="sm"
+                                                    variant="ghost"
+                                                    onClick={onCancel}
+                                                    className="h-8 gap-1.5 px-2.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                                >
+                                                    <XCircle className="h-3.5 w-3.5" data-icon="inline-start" />
+                                                    Cancel
+                                                </Button>
+                                            )}
+                                            <Button
+                                                type="button"
+                                                aria-label={isQuerying ? "Query running" : "Ask grounded question"}
+                                                size="icon"
+                                                disabled={isQuerying || !question.trim()}
+                                                onClick={() => handleAsk()}
+                                                className={`h-8 w-8 ${question.trim() ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground"}`}
+                                            >
+                                                {isQuerying ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
+                                            </Button>
+                                        </div>
+                                    </div>
+                                </div>
                             </div>
-                        ) : !hasSources ? (
-                            <Empty className="min-h-[180px]">
-                                <EmptyHeader>
-                                    <EmptyMedia>
-                                        <FileSearch data-icon="inline-start" />
-                                    </EmptyMedia>
-                                    <EmptyTitle>No sources yet</EmptyTitle>
-                                    <EmptyDescription>
-                                        Ask a question to reveal cited documents, relevance scores, and source previews.
-                                    </EmptyDescription>
-                                </EmptyHeader>
-                            </Empty>
-                        ) : (
-                            <SourcesList
-                                sources={sourcesForDisplay}
-                                highlightedSourceId={highlightedSourceId}
-                                onSourceClick={(s) => {
-                                    const doc = documents.find(d => d.id === s.id || d.title === s.title);
-                                    if (doc) setSelectedDoc(doc);
+                        </div>
+                    </div>
+
+                    {!isCompactViewport && (
+                        <div className={`relative h-full overflow-hidden border-l border-border/60 transition-opacity duration-150 ${!(showSources && layoutHasSources) && "invisible w-0 border-none opacity-0"}`}>
+                            {sourcesSidebarContent}
+                        </div>
+                    )}
+
+                    {/* Mobile/Tablet Slide-Over Drawers */}
+                    {isCompactViewport && (showHistory || showSources) && (
+                        <div className="fixed inset-0 z-50 flex">
+                            <button
+                                type="button"
+                                aria-label="Close panel"
+                                className="fixed inset-0 cursor-default border-0 bg-foreground/20 p-0 backdrop-blur-[1px]"
+                                onClick={() => {
+                                    setShowHistory(false);
+                                    setShowSources(false);
                                 }}
                             />
-                        )}
-
-                        {selectedDoc && (
-                            <SourceDetailPanel
-                                doc={selectedDoc}
-                                onClose={() => setSelectedDoc(null)}
-                            />
-                        )}
-
-                        {!isQuerying && queryResult?.confidence && (
-                            <div className="mt-4">
-                                <ConfidenceIndicator
-                                    confidence={queryResult.confidence.overall}
-                                    factors={queryResult.confidence.factors}
-                                    hallucinationPass={queryResult.confidence.hallucination_pass}
-                                    evidenceContractPass={queryResult.confidence.evidence_contract_pass}
-                                    cappedBy={queryResult.confidence.capped_by}
-                                    uncapped={queryResult.confidence.uncapped}
-                                    reason={queryResult.confidence.reason}
-                                />
-                            </div>
-                        )}
-                    </div>
+                            {showHistory && (
+                                <aside
+                                    aria-label="Chat history"
+                                    className="drawer-surface relative z-10 h-full w-72 max-w-[85vw] border-r border-border bg-sidebar shadow-xl"
+                                >
+                                    {historySidebarContent}
+                                </aside>
+                            )}
+                            {showSources && (
+                                <aside
+                                    aria-label="Evidence panel"
+                                    className="drawer-surface relative z-10 ml-auto h-full w-80 max-w-[90vw] border-l border-border bg-sidebar shadow-xl"
+                                >
+                                    {sourcesSidebarContent}
+                                </aside>
+                            )}
+                        </div>
+                    )}
                 </div>
-
-                {!showSources && (
-                    <div className="absolute top-4 right-4 z-10 hidden xl:block">
-                        <Button variant="ghost" size="icon" onClick={() => setShowSources(true)} aria-label="Show sources panel" className="h-8 w-8 text-muted-foreground hover:text-foreground bg-background/50 backdrop-blur border border-border/20">
-                            <PanelRightOpen className="h-4 w-4" />
-                        </Button>
-                    </div>
-                )}
             </div>
-        </div >
+        </TooltipProvider>
     );
 }

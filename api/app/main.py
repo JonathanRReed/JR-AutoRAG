@@ -25,11 +25,18 @@ from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import __version__
+from .core import ingest as ingest_module
 from .core import retention
+from .core.artifact_builder import get_artifact_builder
+from .core.async_ingest import get_ingest_manager
 from .core.audit import AuditAction, AuditEntry, get_audit_log
-from .core.paths import warn_about_legacy_leftovers
+from .core.decision_logger import get_decision_logger
+from .core.folder_watcher import FolderWatcher, FolderWatcherConfig, set_folder_watcher
+from .core.paths import bind_to_data_dir, warn_about_legacy_leftovers
+from .core.persistence import close_disk_caches
 from .core.providers import close_shared_client
 from .core.security_middleware import (
+    SecurityHeadersMiddleware,
     configure_security,
     get_allowed_origins,
     is_exposed_mode,
@@ -98,6 +105,15 @@ async def lifespan(app: FastAPI):
     retention.resume()
     retention_task = asyncio.create_task(retention.run_periodically(container))
 
+    # Opt-in local folder watcher (loads watcher_config.json overlaid on env defaults).
+    watcher = FolderWatcher(
+        container,
+        FolderWatcherConfig.load(data_dir=getattr(container, "data_dir", None)),
+    )
+    bind_to_data_dir(watcher, getattr(container, "data_dir", None))
+    set_folder_watcher(watcher)
+    await watcher.start()
+
     yield
 
     retention_task.cancel()
@@ -108,9 +124,41 @@ async def lifespan(app: FastAPI):
     # stores it writes to are closed.
     await asyncio.to_thread(retention.stop_and_wait)
 
+    logger.info("Stopping FolderWatcher...")
+    with contextlib.suppress(Exception):
+        await watcher.stop()
+    set_folder_watcher(None)
+
+    ingest_manager = get_ingest_manager()
+    if ingest_manager is not None:
+        with contextlib.suppress(Exception):
+            await ingest_manager.stop()
+
+    logger.info("Stopping ArtifactBuilder...")
+    with contextlib.suppress(Exception):
+        await get_artifact_builder().stop()
+    if container.orchestrator and getattr(container.orchestrator, "_artifact_builder", None) is not None:
+        with contextlib.suppress(Exception):
+            await container.orchestrator._artifact_builder.stop()
+
     logger.info("Shutting down Orchestrator...")
     if container.orchestrator:
         await container.orchestrator.stop()
+
+    logger.info("Draining index executor...")
+    try:
+        barrier = ingest_module._INDEX_EXECUTOR.submit(lambda: None)
+        await asyncio.to_thread(barrier.result, 10.0)
+    except Exception:
+        logger.warning("Could not drain index executor cleanly", exc_info=True)
+
+    logger.info("Flushing decision logger...")
+    with contextlib.suppress(Exception):
+        get_decision_logger().flush()
+
+    logger.info("Closing disk caches...")
+    with contextlib.suppress(Exception):
+        close_disk_caches()
 
     logger.info("Closing HTTP connection pool...")
     await close_shared_client()
@@ -120,6 +168,17 @@ async def lifespan(app: FastAPI):
         action=AuditAction.SYSTEM,
         details={"event": "shutdown"},
     ))
+
+    logger.info("Closing document store...")
+    if hasattr(container.document_store, "close"):
+        with contextlib.suppress(Exception):
+            container.document_store.close()
+
+    demo_tmpdir = getattr(container, "_demo_tmpdir", None)
+    if demo_tmpdir is not None:
+        logger.info("Cleaning up demo temporary directory...")
+        with contextlib.suppress(Exception):
+            demo_tmpdir.cleanup()
 
     logger.info("JR AutoRAG API - Shutdown complete.")
 
@@ -134,17 +193,21 @@ app = FastAPI(
 # Use safe defaults instead of wildcard origins
 allowed_origins = get_allowed_origins()
 
+# Middleware order (Starlette executes LIFO: last added runs first / outermost):
+# SecurityHeaders (outermost) -> CORS -> UnsafeOriginGuard -> ExposedDocsBlocker
+# -> RateLimit -> RequestSizeLimit -> Timeout (innermost) -> Routes.
+configure_security(app, include_security_headers=False)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
     expose_headers=["X-RateLimit-Remaining", "X-RateLimit-Limit", "X-Response-Time"],
 )
 
-# Configure security middleware (rate limiting, request guards, security headers)
-configure_security(app)
+app.add_middleware(SecurityHeadersMiddleware)
 
 # Health endpoints (public, no auth required)
 app.include_router(health.router)

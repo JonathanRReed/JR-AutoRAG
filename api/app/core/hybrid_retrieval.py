@@ -11,14 +11,17 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
 import hashlib
 import json
 import math
 import os
 import re
 import threading
+from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,15 +30,14 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import numpy as np
 
-try:
-    import torch
-    import torch.nn.functional as F
-except ImportError:
-    torch = None
-    F = None
-
-from ..embedding_profiles import (DEFAULT_EMBEDDING_MODEL, EMBEDDING_PROFILES,
-                                 embedding_fingerprint, encode_query, load_profiled_embedder)
+from ..embedding_profiles import (
+    DEFAULT_EMBEDDING_MODEL,
+    EMBEDDING_PROFILES,
+    ProfiledEmbedder,
+    embedding_fingerprint,
+    encode_query,
+    load_profiled_embedder,
+)
 from .cache import get_cache_manager
 from .chunking import Chunk, ChunkingStrategy, get_chunker
 from .documents import Document, DocumentStore
@@ -47,15 +49,61 @@ from .secrets_vault import get_secrets_vault
 if TYPE_CHECKING:
     from sentence_transformers import CrossEncoder, SentenceTransformer
 
-try:
-    from transformers import AutoModel, AutoTokenizer
-except ImportError:
-    AutoTokenizer = AutoModel = None
+# Lazy-loaded heavy ML modules (deferred until ColBERT is explicitly used)
+torch: Any = None
+F: Any = None
+AutoTokenizer: Any = None
+AutoModel: Any = None
+_colbert_imports_lock = threading.Lock()
+_torch_import_attempted = False
+_transformers_import_attempted = False
 
 # Lazy imports for optional dependencies
 _sentence_transformer = None
 _cross_encoder = None
 _bm25_class = None
+
+
+def _ensure_torch_loaded() -> tuple[Any, Any]:
+    """Lazy-load torch and torch.nn.functional once, thread-safely."""
+    global torch, F, _torch_import_attempted
+    if torch is not None and F is not None:
+        return torch, F
+    with _colbert_imports_lock:
+        if torch is not None and F is not None:
+            return torch, F
+        if not _torch_import_attempted:
+            _torch_import_attempted = True
+            try:
+                import torch as _torch
+                import torch.nn.functional as _F
+
+                torch = _torch
+                F = _F
+            except ImportError:
+                pass
+    return torch, F
+
+
+def _ensure_transformers_loaded() -> tuple[Any, Any]:
+    """Lazy-load transformers AutoTokenizer/AutoModel once, thread-safely."""
+    global AutoTokenizer, AutoModel, _transformers_import_attempted
+    if AutoTokenizer is not None and AutoModel is not None:
+        return AutoTokenizer, AutoModel
+    with _colbert_imports_lock:
+        if AutoTokenizer is not None and AutoModel is not None:
+            return AutoTokenizer, AutoModel
+        if not _transformers_import_attempted:
+            _transformers_import_attempted = True
+            try:
+                from transformers import AutoModel as _AutoModel
+                from transformers import AutoTokenizer as _AutoTokenizer
+
+                AutoTokenizer = _AutoTokenizer
+                AutoModel = _AutoModel
+            except ImportError:
+                pass
+    return AutoTokenizer, AutoModel
 
 
 def _get_sentence_transformer():
@@ -113,6 +161,21 @@ class RemoteEmbeddingClient:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._client_lock = threading.Lock()
+        self._client: httpx.Client | None = None
+
+    def _get_client(self) -> httpx.Client:
+        with self._client_lock:
+            if self._client is None or self._client.is_closed:
+                self._client = httpx.Client(timeout=self.timeout)
+            return self._client
+
+    def close(self) -> None:
+        """Close the persistent HTTP client connection pool."""
+        with self._client_lock:
+            if self._client is not None:
+                self._client.close()
+                self._client = None
 
     def encode(
         self, texts, convert_to_numpy: bool = False, show_progress_bar: bool = False
@@ -121,10 +184,10 @@ class RemoteEmbeddingClient:
 
         headers = {"Authorization": f"Bearer {self.api_key}"}
         payload = {"model": self.model, "input": inputs}
-        with httpx.Client(timeout=self.timeout) as client:
-            response = client.post(
-                f"{self.base_url}/embeddings", json=payload, headers=headers
-            )
+        client = self._get_client()
+        response = client.post(
+            f"{self.base_url}/embeddings", json=payload, headers=headers
+        )
         response.raise_for_status()
         data = response.json()
         items = sorted(data.get("data", []), key=lambda item: item.get("index", 0))
@@ -331,6 +394,7 @@ class HybridConfig:
     use_colbert: bool = False
     colbert_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     colbert_top_k: int = 12
+    fusion_mode: str = "rrf"  # "rrf" (default) or "cc_dbsf"
     deployment_profile: str = "local_only"
     backend_map: dict[str, str] = field(default_factory=dict)
     fallback_map: dict[str, list[str]] = field(default_factory=dict)
@@ -376,13 +440,28 @@ class HybridRetrievalEngine:
         self._embeddings: np.ndarray | None = None
         self._bm25 = None
         self._tokenized_corpus: list[list[str]] = []
-        self._last_cache: dict[str, Any] = {}
+        self._sparse_postings: dict[str, list[tuple[int, int]]] = {}
+        self._sparse_doc_lens: list[int] = []
+        self._sparse_postings_key: tuple[int, int, int] | None = None
+        self._title_term_doc_ids: dict[str, list[str]] = {}
+        self._title_term_key: tuple[int, int] | None = None
+        self._heading_term_chunk_indices: dict[str, list[int]] = {}
+        self._heading_term_key: tuple[int, int] | None = None
+        self._last_cache_var: ContextVar[dict[str, Any] | None] = ContextVar(
+            f"hybrid_retrieval_last_cache_{id(self)}", default=None
+        )
         self._cache_manager = get_cache_manager()
         self._colbert_tokenizer = None
         self._colbert_model = None
         self._colbert_failed = False
         self._colbert_device = "cpu"
-        self._last_colbert_stats: dict[str, Any] = {"applied": False}
+        self._colbert_lock = threading.Lock()
+        self._last_colbert_stats_var: ContextVar[dict[str, Any] | None] = ContextVar(
+            f"hybrid_retrieval_last_colbert_stats_{id(self)}", default=None
+        )
+        self._last_literal_phrase_indices_var: ContextVar[set[int] | None] = ContextVar(
+            f"hybrid_retrieval_last_literal_phrases_{id(self)}", default=None
+        )
         self._doc_title_tokens: dict[str, set[str]] = {}
         self._doc_chunk_indices: dict[str, list[int]] = {}
         self._chunk_heading_tokens: dict[int, set[str]] = {}
@@ -402,6 +481,8 @@ class HybridRetrievalEngine:
         self._index_generation = 0
         self._embedding_norms_key: tuple[int, int] | None = None
         self._embedding_norms: np.ndarray | None = None
+        self._mrl_key: tuple[int, int, int] | None = None
+        self._mrl_embeddings: np.ndarray | None = None
         self._index_building = False
         self._index_mutation_depth = 0
 
@@ -413,6 +494,201 @@ class HybridRetrievalEngine:
         self._graph_failed: bool = False
 
         self._init_models()
+
+    @property
+    def _last_cache(self) -> dict[str, Any]:
+        current = self._last_cache_var.get()
+        if current is None:
+            current = {}
+            self._last_cache_var.set(current)
+        return current
+
+    @_last_cache.setter
+    def _last_cache(self, value: dict[str, Any]) -> None:
+        self._last_cache_var.set(dict(value) if isinstance(value, dict) else value)
+
+    @property
+    def _last_colbert_stats(self) -> dict[str, Any]:
+        current = self._last_colbert_stats_var.get()
+        if current is None:
+            current = {"applied": False}
+            self._last_colbert_stats_var.set(current)
+        return current
+
+    @_last_colbert_stats.setter
+    def _last_colbert_stats(self, value: dict[str, Any]) -> None:
+        self._last_colbert_stats_var.set(dict(value) if isinstance(value, dict) else value)
+
+    @property
+    def _last_literal_phrase_indices(self) -> set[int] | None:
+        return self._last_literal_phrase_indices_var.get()
+
+    @_last_literal_phrase_indices.setter
+    def _last_literal_phrase_indices(self, value: set[int] | None) -> None:
+        self._last_literal_phrase_indices_var.set(set(value) if value is not None else None)
+
+    def _expected_embedding_dim(self) -> int | None:
+        """Return known embedding dimension for the active embedder/model, or None."""
+        embedder = self._embedder
+        if isinstance(embedder, ProfiledEmbedder):
+            return int(embedder.profile.dimensions)
+        if embedder is not None:
+            get_dim = getattr(embedder, "get_sentence_embedding_dimension", None)
+            if callable(get_dim):
+                try:
+                    dim = get_dim()
+                    if isinstance(dim, int) and not isinstance(dim, bool) and dim > 0:
+                        return dim
+                except Exception:
+                    pass
+            for attr in ("embedding_dim", "dimensions", "dimension"):
+                val = getattr(embedder, attr, None)
+                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                    return val
+            if not isinstance(embedder, RemoteEmbeddingClient):
+                return None
+        model = self._config.embedding_model
+        if model in EMBEDDING_PROFILES:
+            return int(EMBEDDING_PROFILES[model].dimensions)
+        if model in EmbeddingModelPreset.MODEL_INFO:
+            return int(EmbeddingModelPreset.MODEL_INFO[model]["dimensions"])
+        return None
+
+    def _embedding_namespace(self, prompt_mode: str = "document") -> str:
+        """Compute collision-resistant cache namespace for the active embedding contract."""
+        embedder = self._embedder
+        expected_dim = self._expected_embedding_dim()
+        normalization = "l2" if isinstance(embedder, ProfiledEmbedder) else "model_default"
+        payload = {
+            "embedding_fingerprint": embedding_fingerprint(self._config.embedding_model),
+            "prompt_mode": prompt_mode,
+            "embedding_backend": self._config.backend_map.get("embedding", ""),
+            "deployment_profile": self._config.deployment_profile,
+            "base_url": str(getattr(embedder, "base_url", "") or ""),
+            "expected_dim": expected_dim,
+            "normalization": normalization,
+            "cache_schema": "v1_full_dim",
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _encode_documents_cached(
+        self,
+        texts: list[str],
+        *,
+        batch_size: int = 64,
+        on_batch: Callable[[int, int], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        expected_dim: int | None = None,
+    ) -> np.ndarray | None:
+        """Encode document chunks with batched DiskEmbeddingCache reuse."""
+        if not texts:
+            return np.empty((0, 0), dtype=np.float32)
+        embedder = self._embedder
+        if embedder is None:
+            raise RuntimeError("Embedding model unavailable")
+
+        disk_cache = None
+        if self._persist_path is not None and bool((self._config.embedding_model or "").strip()):
+            try:
+                from .persistence import get_disk_embedding_cache
+
+                disk_cache = get_disk_embedding_cache()
+            except Exception:
+                disk_cache = None
+
+        dim_hint = expected_dim if expected_dim is not None else self._expected_embedding_dim()
+        namespace = self._embedding_namespace(prompt_mode="document")
+
+        cached_map: dict[str, np.ndarray] = {}
+        if disk_cache is not None:
+            try:
+                cached_map = disk_cache.get_many(
+                    texts,
+                    model=namespace,
+                    expected_dim=dim_hint,
+                    track_hits=False,
+                )
+            except Exception:
+                cached_map = {}
+
+        cached_dim: int | None = None
+        if cached_map:
+            cached_dims = {int(vec.shape[0]) for vec in cached_map.values()}
+            if len(cached_dims) != 1:
+                cached_map.clear()
+            else:
+                cached_dim = next(iter(cached_dims))
+
+        unique_misses = list(dict.fromkeys(t for t in texts if t not in cached_map))
+        total_chunks = len(texts)
+        step = max(1, int(batch_size))
+
+        if should_stop is not None and should_stop():
+            return None
+
+        encoded_map: dict[str, np.ndarray] = {}
+        encoded_dim: int | None = None
+
+        def _encode_unique(
+            items: list[str],
+            done_base: int,
+        ) -> bool:
+            nonlocal encoded_dim
+            for start in range(0, len(items), step):
+                if should_stop is not None and should_stop():
+                    return False
+                batch = items[start : start + step]
+                raw = embedder.encode(
+                    batch,
+                    convert_to_numpy=True,
+                    show_progress_bar=False,
+                )
+                arr = np.asarray(raw, dtype=np.float32)
+                if arr.ndim == 1 and len(batch) == 1:
+                    arr = arr.reshape(1, -1)
+                if arr.ndim != 2 or arr.shape[0] != len(batch) or arr.shape[1] == 0:
+                    raise ValueError("Embedding rows do not match batch size")
+                batch_dim = int(arr.shape[1])
+                if encoded_dim is None:
+                    encoded_dim = batch_dim
+                elif batch_dim != encoded_dim:
+                    raise ValueError("Inconsistent embedding dimensions across batches")
+                for text_item, row in zip(batch, arr, strict=True):
+                    encoded_map[text_item] = row
+                if on_batch is not None:
+                    on_batch(min(done_base + start + len(batch), total_chunks), total_chunks)
+            return True
+
+        if unique_misses:
+            hit_chunk_count = sum(1 for t in texts if t in cached_map)
+            if not _encode_unique(unique_misses, hit_chunk_count):
+                return None
+
+            if cached_dim is not None and encoded_dim is not None and cached_dim != encoded_dim:
+                # Cached vectors disagree with the live embedder dimension; re-encode all hits.
+                stale_hits = list(dict.fromkeys(t for t in texts if t in cached_map))
+                cached_map.clear()
+                if not _encode_unique(stale_hits, len(unique_misses)):
+                    return None
+        elif on_batch is not None:
+            on_batch(total_chunks, total_chunks)
+
+        if disk_cache is not None and encoded_map:
+            finite_texts: list[str] = []
+            finite_vecs: list[np.ndarray] = []
+            for text_item, vec in encoded_map.items():
+                if bool(np.isfinite(vec).all()):
+                    finite_texts.append(text_item)
+                    finite_vecs.append(vec)
+            if finite_texts:
+                try:
+                    disk_cache.set_many(finite_texts, finite_vecs, model=namespace)
+                except Exception:
+                    pass
+
+        combined = {**cached_map, **encoded_map}
+        return np.vstack([combined[t] for t in texts]).astype(np.float32, copy=False)
 
     def _init_models(self) -> None:
         """Lazy load heavy models."""
@@ -655,33 +931,126 @@ class HybridRetrievalEngine:
         for idx, (doc_id, _) in enumerate(self._chunks):
             self._doc_chunk_indices.setdefault(doc_id, []).append(idx)
         self._chunk_heading_tokens = {}
-        if not self._trees:
+        if self._trees:
+            chunk_index_map: dict[tuple[str, int], int] = {}
+            for idx, (doc_id, chunk) in enumerate(self._chunks):
+                chunk_index_map[(doc_id, chunk.index)] = idx
+            for doc_id, tree in self._trees.items():
+                for node in tree.nodes.values():
+                    if not node.chunk_ids:
+                        continue
+                    headings = [node.title]
+                    for ancestor in tree.get_ancestors(node.id):
+                        headings.append(ancestor.title)
+                    heading_tokens: set[str] = set()
+                    for heading in headings:
+                        heading_tokens.update(self._tokenize_terms(heading))
+                    if not heading_tokens:
+                        continue
+                    for chunk_id in node.chunk_ids:
+                        try:
+                            chunk_index = int(chunk_id)
+                        except ValueError:
+                            continue
+                        global_idx = chunk_index_map.get((doc_id, chunk_index))
+                        if global_idx is None:
+                            continue
+                        existing = self._chunk_heading_tokens.get(global_idx, set())
+                        self._chunk_heading_tokens[global_idx] = existing | heading_tokens
+
+        title_term_doc_ids: dict[str, list[str]] = {}
+        for doc_id, terms in self._doc_title_tokens.items():
+            for term in terms:
+                title_term_doc_ids.setdefault(term, []).append(doc_id)
+        self._title_term_doc_ids = title_term_doc_ids
+        self._title_term_key = (id(self._doc_title_tokens), len(self._doc_title_tokens))
+
+        heading_term_chunk_indices: dict[str, list[int]] = {}
+        for idx, terms in self._chunk_heading_tokens.items():
+            for term in terms:
+                heading_term_chunk_indices.setdefault(term, []).append(idx)
+        self._heading_term_chunk_indices = heading_term_chunk_indices
+        self._heading_term_key = (
+            id(self._chunk_heading_tokens),
+            len(self._chunk_heading_tokens),
+        )
+
+    @staticmethod
+    def _build_sparse_postings_from_corpus(
+        bm25: Any,
+        tokenized_corpus: list[list[str]],
+    ) -> tuple[dict[str, list[tuple[int, int]]], list[int]]:
+        """Build inverted postings (term -> [(chunk_idx, tf), ...]) and doc lengths."""
+        postings: dict[str, list[tuple[int, int]]] = {}
+        if (
+            bm25 is not None
+            and hasattr(bm25, "doc_freqs")
+            and hasattr(bm25, "doc_len")
+            and len(bm25.doc_freqs) == len(tokenized_corpus)
+            and len(bm25.doc_len) == len(tokenized_corpus)
+        ):
+            for doc_idx, freqs in enumerate(bm25.doc_freqs):
+                for term, tf in freqs.items():
+                    if tf > 0:
+                        postings.setdefault(term, []).append((doc_idx, int(tf)))
+            return postings, [int(dl) for dl in bm25.doc_len]
+
+        doc_lens: list[int] = []
+        for doc_idx, tokens in enumerate(tokenized_corpus):
+            doc_lens.append(len(tokens))
+            for term, tf in Counter(tokens).items():
+                postings.setdefault(term, []).append((doc_idx, int(tf)))
+        return postings, doc_lens
+
+    def _refresh_sparse_postings(self) -> None:
+        """Rebuild inverted postings from current _bm25 / _tokenized_corpus."""
+        if not self._tokenized_corpus:
+            self._sparse_postings = {}
+            self._sparse_doc_lens = []
+            self._sparse_postings_key = None
             return
-        chunk_index_map: dict[tuple[str, int], int] = {}
-        for idx, (doc_id, chunk) in enumerate(self._chunks):
-            chunk_index_map[(doc_id, chunk.index)] = idx
-        for doc_id, tree in self._trees.items():
-            for node in tree.nodes.values():
-                if not node.chunk_ids:
-                    continue
-                headings = [node.title]
-                for ancestor in tree.get_ancestors(node.id):
-                    headings.append(ancestor.title)
-                heading_tokens: set[str] = set()
-                for heading in headings:
-                    heading_tokens.update(self._tokenize_terms(heading))
-                if not heading_tokens:
-                    continue
-                for chunk_id in node.chunk_ids:
-                    try:
-                        chunk_index = int(chunk_id)
-                    except ValueError:
-                        continue
-                    global_idx = chunk_index_map.get((doc_id, chunk_index))
-                    if global_idx is None:
-                        continue
-                    existing = self._chunk_heading_tokens.get(global_idx, set())
-                    self._chunk_heading_tokens[global_idx] = existing | heading_tokens
+        postings, doc_lens = self._build_sparse_postings_from_corpus(
+            self._bm25, self._tokenized_corpus
+        )
+        self._sparse_postings = postings
+        self._sparse_doc_lens = doc_lens
+        self._sparse_postings_key = (
+            id(self._bm25),
+            id(self._tokenized_corpus),
+            len(self._tokenized_corpus),
+        )
+
+    @staticmethod
+    def _can_use_postings_bm25(
+        bm25: Any,
+        tokenized_corpus: list[list[str]],
+        chunks_len: int,
+    ) -> bool:
+        """Check whether bm25 matches standard BM25Okapi and current corpus size."""
+        if bm25 is None:
+            return False
+        if type(bm25).__name__ != "BM25Okapi":
+            return False
+        doc_freqs = getattr(bm25, "doc_freqs", None)
+        doc_len = getattr(bm25, "doc_len", None)
+        idf = getattr(bm25, "idf", None)
+        avgdl = getattr(bm25, "avgdl", None)
+        k1 = getattr(bm25, "k1", None)
+        b = getattr(bm25, "b", None)
+        if (
+            doc_freqs is None
+            or doc_len is None
+            or idf is None
+            or avgdl is None
+            or k1 is None
+            or b is None
+        ):
+            return False
+        return (
+            avgdl > 0
+            and len(doc_freqs) == len(tokenized_corpus) == chunks_len
+            and len(doc_len) == chunks_len
+        )
 
     def _normalize_routing_params(
         self, routing_params: dict[str, Any] | None
@@ -744,13 +1113,24 @@ class HybridRetrievalEngine:
         query_terms: set[str],
         title_boost: float,
         heading_boost: float,
+        *,
+        chunks: list[tuple[str, Chunk]] | None = None,
+        doc_title_tokens: dict[str, set[str]] | None = None,
+        chunk_heading_tokens: dict[int, set[str]] | None = None,
     ) -> float:
         """Compute field-aware boost for title and heading matches."""
         if not query_terms:
             return 0.0
-        doc_id = self._chunks[idx][0] if idx < len(self._chunks) else ""
-        title_terms = self._doc_title_tokens.get(doc_id, set())
-        heading_terms = self._chunk_heading_tokens.get(idx, set())
+        chunk_list = self._chunks if chunks is None else chunks
+        title_map = self._doc_title_tokens if doc_title_tokens is None else doc_title_tokens
+        heading_map = (
+            self._chunk_heading_tokens
+            if chunk_heading_tokens is None
+            else chunk_heading_tokens
+        )
+        doc_id = chunk_list[idx][0] if idx < len(chunk_list) else ""
+        title_terms = title_map.get(doc_id)
+        heading_terms = heading_map.get(idx)
         title_hits = len(query_terms & title_terms) if title_terms else 0
         heading_hits = len(query_terms & heading_terms) if heading_terms else 0
         return (title_hits * title_boost) + (heading_hits * heading_boost)
@@ -798,21 +1178,28 @@ class HybridRetrievalEngine:
         recency_weight: float,
         half_life_days: float,
     ) -> list[tuple[int, float]]:
-        """Apply recency prior to result scores."""
+        """Apply sign-safe recency prior to result scores."""
         if recency_weight <= 0 or half_life_days <= 0:
             return results
         now = datetime.now(UTC)
-        adjusted: list[tuple[int, float]] = []
         with self._index_lock:
-            for idx, score in results:
-                doc_id = self._chunks[idx][0] if idx < len(self._chunks) else ""
-                ts = self._doc_timestamps.get(doc_id)
-                if not ts:
-                    adjusted.append((idx, score))
-                    continue
-                age_days = max(0.0, (now - ts).total_seconds() / 86400.0)
-                decay = math.exp(-math.log(2) * age_days / half_life_days)
-                adjusted.append((idx, score * (1.0 + (recency_weight * decay))))
+            chunks = self._chunks
+            doc_timestamps = dict(self._doc_timestamps)
+        adjusted: list[tuple[int, float]] = []
+        for idx, score in results:
+            doc_id = chunks[idx][0] if idx < len(chunks) else ""
+            ts = doc_timestamps.get(doc_id)
+            if not ts:
+                adjusted.append((idx, score))
+                continue
+            age_days = max(0.0, (now - ts).total_seconds() / 86400.0)
+            decay = math.exp(-math.log(2) * age_days / half_life_days)
+            boost = recency_weight * decay
+            if score == 0.0:
+                boosted = boost * 0.01
+            else:
+                boosted = score + abs(score) * boost
+            adjusted.append((idx, boosted))
         return adjusted
 
     def _apply_diversity_rerank(
@@ -823,8 +1210,10 @@ class HybridRetrievalEngine:
     ) -> list[tuple[int, float]]:
         """Apply MMR (Maximal Marginal Relevance) diversity rerank.
 
-        Uses embedding cosine similarity when available, falls back
-        to token Jaccard similarity for zero-dependency operation.
+        Uses precomputed normalized embedding cosine similarity when available,
+        falling back to token Jaccard similarity only when embeddings are
+        absent (using ``None`` rather than ``-1.0`` as the missing sentinel so
+        valid negative cosine similarities are preserved).
         """
         if diversity <= 0 or len(candidates) <= 1:
             return candidates[:top_k]
@@ -837,78 +1226,109 @@ class HybridRetrievalEngine:
             idx: (score - low) / (high - low) if high > low else 1.0
             for idx, score in pool
         }
-        selected: list[tuple[int, float]] = []
+
+        with self._index_lock:
+            chunks = self._chunks
+            embeddings = self._embeddings
+            cached_norms = (
+                self._embedding_norms
+                if self._embedding_norms_key == (self._index_generation, id(embeddings))
+                else None
+            )
+
+        # Precompute unit-normalized vectors once outside the lock and loop.
+        norm_vecs: dict[int, np.ndarray | None] = {}
+        if embeddings is not None:
+            valid_pool = [idx for idx, _ in pool if 0 <= idx < len(embeddings)]
+            if valid_pool:
+                sub = np.asarray(embeddings[valid_pool], dtype=np.float32)
+                if cached_norms is not None and len(cached_norms) == len(embeddings):
+                    norms = np.asarray(cached_norms[valid_pool], dtype=np.float32)
+                else:
+                    norms = np.linalg.norm(sub, axis=1)
+                for pos, idx in enumerate(valid_pool):
+                    n = float(norms[pos])
+                    if np.isfinite(n) and n > 0.0:
+                        norm_vecs[idx] = sub[pos] / n
+                    else:
+                        norm_vecs[idx] = np.zeros(sub.shape[1], dtype=np.float32)
+
         token_cache: dict[int, set[str]] = {}
 
         def tokens_for(idx: int) -> set[str]:
-            if idx in token_cache:
-                return token_cache[idx]
-            if idx >= len(self._chunks):
+            cached = token_cache.get(idx)
+            if cached is not None:
+                return cached
+            if idx < 0 or idx >= len(chunks):
                 token_cache[idx] = set()
                 return token_cache[idx]
-            _, chunk = self._chunks[idx]
+            _, chunk = chunks[idx]
             token_cache[idx] = set(self._tokenize_terms(chunk.text))
             return token_cache[idx]
 
-        def embedding_sim(idx_a: int, idx_b: int) -> float:
-            """Cosine similarity between chunk embeddings (if available)."""
-            if (
-                self._embeddings is None
-                or idx_a >= len(self._embeddings)
-                or idx_b >= len(self._embeddings)
-            ):
-                return -1.0  # Signal that embeddings are not available
-            a = self._embeddings[idx_a]
-            b = self._embeddings[idx_b]
-            na = float(np.linalg.norm(a))
-            nb = float(np.linalg.norm(b))
-            if na == 0 or nb == 0:
+        def pair_similarity(idx_a: int, idx_b: int) -> float:
+            vec_a = norm_vecs.get(idx_a)
+            vec_b = norm_vecs.get(idx_b)
+            if vec_a is not None and vec_b is not None:
+                return float(np.dot(vec_a, vec_b))
+            toks_a = tokens_for(idx_a)
+            toks_b = tokens_for(idx_b)
+            if not toks_a or not toks_b:
                 return 0.0
-            return float(np.dot(a, b) / (na * nb))
+            union = len(toks_a | toks_b)
+            return len(toks_a & toks_b) / union if union else 0.0
 
-        def max_sim_to_selected(idx: int) -> float:
-            if not selected:
-                return 0.0
-            for sel_idx, _ in selected:
-                emb_sim = embedding_sim(idx, sel_idx)
-                if emb_sim >= 0:
-                    return max(emb_sim, max_sim_to_selected_emb(idx, selected))
-            candidate_tokens = tokens_for(idx)
-            if not candidate_tokens:
-                return 0.0
-            best = 0.0
-            for sel_idx, _ in selected:
-                sel_tokens = tokens_for(sel_idx)
-                if not sel_tokens:
-                    continue
-                overlap = len(candidate_tokens & sel_tokens)
-                union = len(candidate_tokens | sel_tokens)
-                if union:
-                    best = max(best, overlap / union)
-            return best
+        selected: list[tuple[int, float]] = []
+        remaining = list(pool)
+        # Incrementally track max similarity to the selected set: O(k * |pool|).
+        max_sims: dict[int, float | None] = {idx: None for idx, _ in remaining}
+        rel_weight = 1.0 - diversity
 
-        def max_sim_to_selected_emb(idx: int, sel: list[tuple[int, float]]) -> float:
-            best = 0.0
-            for sel_idx, _ in sel:
-                sim = embedding_sim(idx, sel_idx)
-                if sim > best:
-                    best = sim
-            return best
+        while remaining and len(selected) < top_k:
+            best_pos = -1
+            best_score: float | None = None
+            for pos, (idx, _) in enumerate(remaining):
+                sim_val = max_sims[idx]
+                max_sim = 0.0 if sim_val is None else sim_val
+                mmr_score = (rel_weight * relevance[idx]) - (diversity * max_sim)
+                if best_score is None or mmr_score > best_score:
+                    best_score = mmr_score
+                    best_pos = pos
+            if best_pos < 0:
+                break
+            chosen = remaining.pop(best_pos)
+            selected.append(chosen)
+            if not remaining or len(selected) >= top_k:
+                break
 
-        with self._index_lock:
-            while pool and len(selected) < top_k:
-                best = None
-                best_score = None
-                for idx, score in pool:
-                    max_sim = max_sim_to_selected(idx)
-                    mmr_score = ((1 - diversity) * relevance[idx]) - (diversity * max_sim)
-                    if best_score is None or mmr_score > best_score:
-                        best_score = mmr_score
-                        best = (idx, score)
-                if best is None:
-                    break
-                selected.append(best)
-                pool = [c for c in pool if c[0] != best[0]]
+            chosen_idx = chosen[0]
+            chosen_vec = norm_vecs.get(chosen_idx)
+            if chosen_vec is not None:
+                emb_positions: list[int] = []
+                emb_rows: list[np.ndarray] = []
+                fallback_indices: list[int] = []
+                for idx, _ in remaining:
+                    vec = norm_vecs.get(idx)
+                    if vec is not None:
+                        emb_positions.append(idx)
+                        emb_rows.append(vec)
+                    else:
+                        fallback_indices.append(idx)
+                if emb_rows:
+                    sims = np.asarray(emb_rows, dtype=np.float32) @ chosen_vec
+                    for idx, sim_f in zip(emb_positions, sims.tolist(), strict=False):
+                        prev = max_sims[idx]
+                        max_sims[idx] = sim_f if prev is None else max(prev, sim_f)
+                for idx in fallback_indices:
+                    sim_f = pair_similarity(idx, chosen_idx)
+                    prev = max_sims[idx]
+                    max_sims[idx] = sim_f if prev is None else max(prev, sim_f)
+            else:
+                for idx, _ in remaining:
+                    sim_f = pair_similarity(idx, chosen_idx)
+                    prev = max_sims[idx]
+                    max_sims[idx] = sim_f if prev is None else max(prev, sim_f)
+
         return selected
 
     def model_status(self) -> dict[str, bool]:
@@ -1011,6 +1431,13 @@ class HybridRetrievalEngine:
                     print("HybridRetrievalEngine: Cleared disk cache")
                 except Exception as e:
                     print(f"HybridRetrievalEngine: Failed to clear disk cache: {e}")
+            if self._persist_path is not None:
+                try:
+                    from .persistence import get_disk_embedding_cache
+
+                    get_disk_embedding_cache().clear()
+                except Exception as e:
+                    print(f"HybridRetrievalEngine: Failed to clear disk embedding cache: {e}")
 
         with self._index_lock:
             self._reset_index_data()
@@ -1125,33 +1552,27 @@ class HybridRetrievalEngine:
             )
             return
 
-        # Build dense embeddings with batching for progress feedback
+        # Build dense embeddings with batching and disk cache reuse
         if self._embedder:
+            stopped = False
+
+            def _check_build_stopped() -> bool:
+                nonlocal stopped
+                if snapshot_stopped():
+                    stopped = True
+                    return True
+                return False
+
             try:
-                batch_size = 64
-                all_embeddings = []
-                total_chunks = len(corpus_texts)
-
-                for i in range(0, total_chunks, batch_size):
-                    if snapshot_stopped():
-                        return
-                    batch = corpus_texts[i : i + batch_size]
-                    batch_embeddings = self._embedder.encode(
-                        batch,
-                        convert_to_numpy=True,
-                        show_progress_bar=False,
-                    )
-                    all_embeddings.append(batch_embeddings)
-                    emit(
-                        "embedding_chunks",
-                        min(i + batch_size, total_chunks),
-                        total_chunks,
-                    )
-
-                if all_embeddings:
-                    self._embeddings = np.vstack(all_embeddings)
-                else:
-                    self._embeddings = None
+                embeddings = self._encode_documents_cached(
+                    corpus_texts,
+                    batch_size=64,
+                    on_batch=lambda done, total: emit("embedding_chunks", done, total),
+                    should_stop=_check_build_stopped,
+                )
+                if stopped:
+                    return
+                self._embeddings = embeddings
             except Exception as e:
                 print(f"Warning: Embedding failed: {e}")
                 self._embeddings = None
@@ -1170,6 +1591,8 @@ class HybridRetrievalEngine:
                 self._bm25 = None
         elif not self._tokenized_corpus:
             self._bm25 = None
+
+        self._refresh_sparse_postings()
 
         emit("building_sparse_index", 1, 1)
 
@@ -1344,6 +1767,7 @@ class HybridRetrievalEngine:
                             self._bm25 = None
                     else:
                         self._bm25 = None
+                    self._refresh_sparse_postings()
                     self._graph = {}
                     for i, tokens in enumerate(self._tokenized_corpus):
                         for token in set(tokens):
@@ -1409,18 +1833,48 @@ class HybridRetrievalEngine:
                 print("HybridRetrievalEngine: a document was deleted or replaced before embedding; "
                       "the update stopped")
                 return
+            stopped = False
+
+            def _check_incremental_stopped() -> bool:
+                nonlocal stopped
+                current = [doc for doc in self._docs.list() if doc.id in dense_sources]
+                if self._source_hashes(current) != expected_hashes:
+                    with self._index_lock:
+                        self._reset_index_data()
+                    print("HybridRetrievalEngine: a document was deleted or replaced during embedding; "
+                          "the update stopped")
+                    stopped = True
+                    return True
+                return False
+
+            existing_dim = (
+                int(self._embeddings.shape[1])
+                if not replace_dense
+                and self._embeddings is not None
+                and self._embeddings.ndim == 2
+                else None
+            )
             try:
-                batch_embeddings = self._embedder.encode(
+                batch_embeddings = self._encode_documents_cached(
                     dense_texts,
-                    convert_to_numpy=True,
-                    show_progress_bar=False,
+                    batch_size=64,
+                    should_stop=_check_incremental_stopped,
+                    expected_dim=existing_dim,
                 )
+                if stopped:
+                    return
                 with self._index_lock:
-                    if len(batch_embeddings) != len(dense_texts):
+                    if batch_embeddings is None or len(batch_embeddings) != len(dense_texts):
                         raise ValueError("Embedding rows do not match indexed chunks")
                     if replace_dense:
                         self._embeddings = np.array(batch_embeddings)
                     else:
+                        if (
+                            self._embeddings is not None
+                            and self._embeddings.ndim == 2
+                            and batch_embeddings.shape[1] != self._embeddings.shape[1]
+                        ):
+                            raise ValueError("Embedding dimensions do not match existing index")
                         self._embeddings = np.vstack(
                             [self._embeddings, batch_embeddings]
                         )
@@ -1435,19 +1889,30 @@ class HybridRetrievalEngine:
         new_tokenized = [self._tokenize(text) for text in new_texts]
         with self._index_lock:
             start_index = len(self._tokenized_corpus)
-            self._tokenized_corpus.extend(new_tokenized)
+            updated_tokenized = self._tokenized_corpus + new_tokenized
+            self._tokenized_corpus = updated_tokenized
 
         BM25Class = _get_bm25()
         if BM25Class:
             try:
-                bm25 = BM25Class(self._tokenized_corpus)
+                bm25 = BM25Class(updated_tokenized)
             except Exception as e:
                 print(f"Warning: BM25 incremental rebuild failed: {e}")
                 bm25 = None
         else:
             bm25 = None
+        new_postings, new_doc_lens = self._build_sparse_postings_from_corpus(
+            bm25, updated_tokenized
+        )
         with self._index_lock:
             self._bm25 = bm25
+            self._sparse_postings = new_postings
+            self._sparse_doc_lens = new_doc_lens
+            self._sparse_postings_key = (
+                id(bm25),
+                id(updated_tokenized),
+                len(updated_tokenized),
+            )
 
         with self._index_lock:
             if self._tokenized_corpus:
@@ -1492,7 +1957,7 @@ class HybridRetrievalEngine:
                     self.register_doc_hash(doc.id, content_hash)
 
         with self._index_lock:
-            self._chunks.extend(new_chunks)
+            self._chunks = self._chunks + new_chunks
             self._build_field_tokens(self._docs.list())
 
         if self._persist_path and self._chunks:
@@ -1730,6 +2195,25 @@ class HybridRetrievalEngine:
                     if BM25Class:
                         self._bm25 = BM25Class(self._tokenized_corpus)
 
+        if self._tokenized_corpus:
+            postings, doc_lens = self._build_sparse_postings_from_corpus(
+                self._bm25, self._tokenized_corpus
+            )
+            keyword_graph: dict[str, set[int]] = {}
+            for i, tokens in enumerate(self._tokenized_corpus):
+                for token in set(tokens):
+                    if len(token) > 4:
+                        keyword_graph.setdefault(token, set()).add(i)
+            with self._index_lock:
+                self._sparse_postings = postings
+                self._sparse_doc_lens = doc_lens
+                self._sparse_postings_key = (
+                    id(self._bm25),
+                    id(self._tokenized_corpus),
+                    len(self._tokenized_corpus),
+                )
+                self._graph = keyword_graph
+
         if self._config.graph:
             try:
                 graph_data, _ = persistence.load_graph(index_name)
@@ -1800,12 +2284,16 @@ class HybridRetrievalEngine:
         hb = HierarchyBuilder()
         print(f"HybridRetrievalEngine: Rebuilding {len(docs)} trees in parallel...")
 
+        chunks_by_doc: dict[str, list[Chunk]] = {}
+        for did, chunk in self._chunks:
+            chunks_by_doc.setdefault(did, []).append(chunk)
+
         def process_doc(idx_doc):
             idx, doc = idx_doc
             if on_progress:
                 on_progress("building_hierarchy", idx, len(docs))
             tree = hb.build(doc.text, doc.id, doc.title, hash_headings=not is_markdown_upload(doc.metadata))
-            doc_chunks = [c for did, c in self._chunks if did == doc.id]
+            doc_chunks = chunks_by_doc.get(doc.id, [])
             hb.associate_chunks(tree, doc_chunks, doc.text)
             return doc.id, tree
 
@@ -1865,8 +2353,13 @@ class HybridRetrievalEngine:
         self._embeddings = None
         self._embedding_norms = None
         self._embedding_norms_key = None
+        self._mrl_key = None
+        self._mrl_embeddings = None
         self._bm25 = None
         self._tokenized_corpus = []
+        self._sparse_postings = {}
+        self._sparse_doc_lens = []
+        self._sparse_postings_key = None
         self._trees = {}
         self._graph = {}
         self._graph_rag = None
@@ -1877,6 +2370,10 @@ class HybridRetrievalEngine:
         self._doc_title_tokens = {}
         self._doc_chunk_indices = {}
         self._chunk_heading_tokens = {}
+        self._title_term_doc_ids = {}
+        self._title_term_key = None
+        self._heading_term_chunk_indices = {}
+        self._heading_term_key = None
         self._doc_timestamps = {}
 
     def _check_index_generation(self, expected: int | None) -> None:
@@ -1888,7 +2385,7 @@ class HybridRetrievalEngine:
         self, query: str, top_k: int, allowed_indices: set[int] | None = None,
         expected_generation: int | None = None,
     ) -> list[tuple[int, float]]:
-        """Dense vector similarity search."""
+        """Dense vector similarity search with optional two-stage Matryoshka rescoring."""
         with self._index_lock:
             self._check_index_generation(expected_generation)
             embedder = self._embedder
@@ -1896,6 +2393,13 @@ class HybridRetrievalEngine:
             cache_key = self._embedding_cache_key(query)
             norms_key = (self._index_generation, id(embeddings))
             document_norms = self._embedding_norms if self._embedding_norms_key == norms_key else None
+            m_dim = int(self._config.matryoshka_dim or 0)
+            mrl_key = (self._index_generation, id(embeddings), m_dim) if embeddings is not None else None
+            mrl_embeddings = (
+                self._mrl_embeddings
+                if mrl_key is not None and self._mrl_key == mrl_key
+                else None
+            )
         if embedder is None or embeddings is None:
             self._last_cache = {"embedding_cache": "skipped"}
             return []
@@ -1911,6 +2415,86 @@ class HybridRetrievalEngine:
         query_norm = np.linalg.norm(query_embedding)
         if not np.isfinite(query_norm) or query_norm <= 0:
             return []
+
+        if embeddings.ndim == 2 and (
+            query_embedding.ndim != 1 or len(query_embedding) != embeddings.shape[1]
+        ):
+            return []
+
+        num_vecs = len(embeddings)
+        if allowed_indices is None:
+            indices = np.arange(num_vecs, dtype=int)
+        else:
+            indices = np.array(
+                sorted(i for i in allowed_indices if 0 <= i < num_vecs),
+                dtype=int,
+            )
+        if top_k <= 0 or len(indices) == 0:
+            return []
+
+        # Two-stage Matryoshka search: fast prefix shortlist + exact full-dim rescore.
+        if (
+            embeddings.ndim == 2
+            and 0 < m_dim < embeddings.shape[1]
+            and len(query_embedding) >= m_dim
+        ):
+            q_short = np.asarray(query_embedding[:m_dim], dtype=np.float32)
+            q_short_norm = float(np.linalg.norm(q_short))
+            if np.isfinite(q_short_norm) and q_short_norm > 0.0:
+                q_short_unit = q_short / q_short_norm
+                if mrl_embeddings is None:
+                    prefix = np.asarray(embeddings[:, :m_dim], dtype=np.float32)
+                    p_norms = np.linalg.norm(prefix, axis=1, keepdims=True)
+                    mrl_embeddings = np.divide(
+                        prefix,
+                        p_norms,
+                        out=np.zeros_like(prefix, dtype=np.float32),
+                        where=np.isfinite(p_norms) & (p_norms > 0),
+                    )
+                    with self._index_lock:
+                        if (
+                            not self._index_building
+                            and (self._index_generation, id(self._embeddings), m_dim) == mrl_key
+                        ):
+                            self._mrl_key = mrl_key
+                            self._mrl_embeddings = mrl_embeddings
+
+                shortlist_k = min(len(indices), max(top_k * 4, 64))
+                if len(indices) > shortlist_k:
+                    short_scores = mrl_embeddings[indices] @ q_short_unit
+                    short_scores = np.where(np.isfinite(short_scores), short_scores, -np.inf)
+                    part = np.argpartition(-short_scores, shortlist_k - 1)[:shortlist_k]
+                    shortlist_indices = indices[part]
+                else:
+                    shortlist_indices = indices
+
+                cand_vecs = embeddings[shortlist_indices]
+                cand_norms = (
+                    document_norms[shortlist_indices]
+                    if document_norms is not None
+                    else np.linalg.norm(cand_vecs, axis=1)
+                )
+                denom = cand_norms * query_norm
+                cand_sims = np.divide(
+                    cand_vecs @ query_embedding,
+                    denom,
+                    out=np.full(len(shortlist_indices), -np.inf, dtype=np.float64),
+                    where=denom > 0,
+                )
+                finite_mask = np.isfinite(cand_sims)
+                valid_indices = shortlist_indices[finite_mask]
+                valid_sims = cand_sims[finite_mask]
+                if len(valid_indices) == 0:
+                    return []
+                if len(valid_indices) > top_k * 2:
+                    part = np.argpartition(-valid_sims, top_k - 1)[:top_k]
+                    top_idx = valid_indices[part]
+                    top_sim = valid_sims[part]
+                    order = np.lexsort((top_idx, -top_sim))
+                    return [(int(top_idx[i]), float(top_sim[i])) for i in order]
+                order = np.lexsort((valid_indices, -valid_sims))[:top_k]
+                return [(int(valid_indices[i]), float(valid_sims[i])) for i in order]
+
         if document_norms is None:
             document_norms = np.linalg.norm(embeddings, axis=1)
             with self._index_lock:
@@ -1922,9 +2506,17 @@ class HybridRetrievalEngine:
         denominator = document_norms * query_norm
         similarities = np.divide(np.dot(embeddings, query_embedding), denominator,
                                  out=np.full(len(embeddings), -np.inf), where=denominator > 0)
-        indices = np.arange(len(similarities)) if allowed_indices is None else np.array(sorted(allowed_indices), dtype=int)
         indices = indices[np.isfinite(similarities[indices])]
-        top_indices = indices[np.argsort(-similarities[indices], kind="stable")[:top_k]]
+        if len(indices) == 0:
+            return []
+        if len(indices) > top_k * 2:
+            cand_scores = similarities[indices]
+            part = np.argpartition(-cand_scores, top_k - 1)[:top_k]
+            part_indices = indices[part]
+            order = np.lexsort((part_indices, -similarities[part_indices]))
+            top_indices = part_indices[order]
+        else:
+            top_indices = indices[np.argsort(-similarities[indices], kind="stable")[:top_k]]
         return [(int(idx), float(similarities[idx])) for idx in top_indices]
 
     def _embedding_cache_key(self, query: str) -> str:
@@ -1945,64 +2537,242 @@ class HybridRetrievalEngine:
         allowed_indices: set[int] | None = None,
         expected_generation: int | None = None,
     ) -> list[tuple[int, float]]:
-        """BM25 keyword search."""
+        """BM25 keyword search using scoped inverted postings when synced."""
         with self._index_lock:
             self._check_index_generation(expected_generation)
-            if self._bm25 is None:
-                return self._fallback_sparse_search(
-                    query,
-                    top_k,
-                    title_boost=title_boost,
-                    heading_boost=heading_boost,
-                    proximity_weight=proximity_weight,
-                    allowed_indices=allowed_indices,
-                    expected_generation=expected_generation,
-                )
+            bm25 = self._bm25
+            chunks = self._chunks
+            tokenized_corpus = self._tokenized_corpus
+            doc_title_tokens = self._doc_title_tokens
+            doc_chunk_indices = self._doc_chunk_indices
+            chunk_heading_tokens = self._chunk_heading_tokens
 
-            query_tokens = self._tokenize(query)
-            scores = self._bm25.get_scores(query_tokens)
-            query_terms = {t for t in self._tokenize_terms(query) if len(t) > 2}
-            # Field and proximity scores must participate in candidate
-            # selection, rather than being added after a global top-k cutoff.
-            # BM25 already scores the whole corpus. Only expand its positive
-            # candidates for fields/proximity that can actually change a rank;
-            # avoid Python scoring and passage tokenization for every zero-hit
-            # chunk, while retaining title-only and below-cutoff matches.
-            indices = set(np.flatnonzero(np.asarray(scores) > 0).tolist())
-            if title_boost > 0:
-                for doc_id, terms in self._doc_title_tokens.items():
-                    if not query_terms.isdisjoint(terms):
-                        indices.update(self._doc_chunk_indices.get(doc_id, []))
-            if heading_boost > 0:
-                indices.update(idx for idx, terms in self._chunk_heading_tokens.items()
-                               if not query_terms.isdisjoint(terms))
+            postings_key = (id(bm25), id(tokenized_corpus), len(tokenized_corpus))
+            if (
+                bm25 is not None
+                and self._can_use_postings_bm25(bm25, tokenized_corpus, len(chunks))
+            ):
+                if self._sparse_postings_key != postings_key:
+                    self._sparse_postings, self._sparse_doc_lens = (
+                        self._build_sparse_postings_from_corpus(bm25, tokenized_corpus)
+                    )
+                    self._sparse_postings_key = postings_key
+                postings = self._sparse_postings
+                doc_lens = self._sparse_doc_lens
+                use_postings = True
+            else:
+                postings = None
+                doc_lens = None
+                use_postings = False
+
+            title_key = (id(doc_title_tokens), len(doc_title_tokens))
+            if title_boost > 0 and doc_title_tokens:
+                if self._title_term_key != title_key:
+                    tt_map: dict[str, list[str]] = {}
+                    for did, terms in doc_title_tokens.items():
+                        for term in terms:
+                            tt_map.setdefault(term, []).append(did)
+                    self._title_term_doc_ids = tt_map
+                    self._title_term_key = title_key
+                title_term_doc_ids = self._title_term_doc_ids
+            else:
+                title_term_doc_ids = {}
+
+            heading_key = (id(chunk_heading_tokens), len(chunk_heading_tokens))
+            if heading_boost > 0 and chunk_heading_tokens:
+                if self._heading_term_key != heading_key:
+                    ht_map: dict[str, list[int]] = {}
+                    for cidx, terms in chunk_heading_tokens.items():
+                        for term in terms:
+                            ht_map.setdefault(term, []).append(cidx)
+                    self._heading_term_chunk_indices = ht_map
+                    self._heading_term_key = heading_key
+                heading_term_chunk_indices = self._heading_term_chunk_indices
+            else:
+                heading_term_chunk_indices = {}
+
+        if bm25 is None:
+            return self._fallback_sparse_search(
+                query,
+                top_k,
+                title_boost=title_boost,
+                heading_boost=heading_boost,
+                proximity_weight=proximity_weight,
+                allowed_indices=allowed_indices,
+                expected_generation=expected_generation,
+            )
+
+        if top_k <= 0:
+            return []
+
+        query_tokens = self._tokenize(query)
+        query_terms = {t for t in self._tokenize_terms(query) if len(t) > 2}
+
+        if use_postings and postings is not None and doc_lens is not None:
+            idf_map = bm25.idf
+            k1 = float(bm25.k1)
+            b = float(bm25.b)
+            avgdl = float(bm25.avgdl)
+            k1_plus_1 = k1 + 1.0
+            k1_one_minus_b = k1 * (1.0 - b)
+            k1_b_over_avgdl = k1 * b / avgdl
+            doc_freqs = bm25.doc_freqs
+
+            bm25_scores: dict[int, float] = {}
+            q_counts = Counter(query_tokens)
+            for term, q_mult in q_counts.items():
+                idf = idf_map.get(term) or 0.0
+                if idf == 0.0:
+                    continue
+                posting_list = postings.get(term)
+                if not posting_list:
+                    continue
+                weight = float(idf) * q_mult
+                if (
+                    allowed_indices is not None
+                    and len(allowed_indices) * 4 < len(posting_list)
+                ):
+                    num_docs = len(doc_freqs)
+                    for doc_idx in allowed_indices:
+                        if 0 <= doc_idx < num_docs:
+                            tf = doc_freqs[doc_idx].get(term) or 0
+                            if tf:
+                                dl = doc_lens[doc_idx]
+                                denom = tf + k1_one_minus_b + k1_b_over_avgdl * dl
+                                bm25_scores[doc_idx] = (
+                                    bm25_scores.get(doc_idx, 0.0)
+                                    + weight * (tf * k1_plus_1 / denom)
+                                )
+                elif allowed_indices is not None:
+                    for doc_idx, tf in posting_list:
+                        if doc_idx in allowed_indices:
+                            dl = doc_lens[doc_idx]
+                            denom = tf + k1_one_minus_b + k1_b_over_avgdl * dl
+                            bm25_scores[doc_idx] = (
+                                bm25_scores.get(doc_idx, 0.0)
+                                + weight * (tf * k1_plus_1 / denom)
+                            )
+                else:
+                    for doc_idx, tf in posting_list:
+                        dl = doc_lens[doc_idx]
+                        denom = tf + k1_one_minus_b + k1_b_over_avgdl * dl
+                        bm25_scores[doc_idx] = (
+                            bm25_scores.get(doc_idx, 0.0)
+                            + weight * (tf * k1_plus_1 / denom)
+                        )
+
+            indices = {doc_idx for doc_idx, s in bm25_scores.items() if s > 0.0}
+            if title_boost > 0 and query_terms and title_term_doc_ids and doc_chunk_indices:
+                for term in query_terms:
+                    doc_ids = title_term_doc_ids.get(term)
+                    if doc_ids:
+                        for doc_id in doc_ids:
+                            chunk_idxs = doc_chunk_indices.get(doc_id)
+                            if chunk_idxs:
+                                indices.update(chunk_idxs)
+            if heading_boost > 0 and query_terms and heading_term_chunk_indices:
+                for term in query_terms:
+                    cidxs = heading_term_chunk_indices.get(term)
+                    if cidxs:
+                        indices.update(cidxs)
             if proximity_weight > 0 and len(query_terms) > 1:
-                term_records = getattr(self._bm25, "doc_freqs", self._tokenized_corpus)
-                candidates = range(len(scores)) if allowed_indices is None else allowed_indices
-                indices.update(idx for idx in candidates if idx not in indices
-                               and all(term in term_records[idx] for term in query_terms))
+                # Chunks containing all query_terms must appear in every term's postings.
+                term_postings = [postings.get(t) for t in query_terms]
+                if all(term_postings):
+                    term_postings.sort(key=len)
+                    common = {doc_idx for doc_idx, _ in term_postings[0]}
+                    if allowed_indices is not None:
+                        common.intersection_update(allowed_indices)
+                    for plist in term_postings[1:]:
+                        if not common:
+                            break
+                        common.intersection_update(doc_idx for doc_idx, _ in plist)
+                    indices.update(common)
             if allowed_indices is not None:
                 indices.intersection_update(allowed_indices)
+
             adjusted: list[tuple[int, float]] = []
+            chunks_len = len(chunks)
             for idx in sorted(indices):
-                base_score = float(scores[idx])
+                base_score = bm25_scores.get(idx, 0.0)
                 base_score += self._field_boost(
-                    int(idx),
+                    idx,
                     query_terms,
                     title_boost=title_boost,
                     heading_boost=heading_boost,
+                    chunks=chunks,
+                    doc_title_tokens=doc_title_tokens,
+                    chunk_heading_tokens=chunk_heading_tokens,
                 )
-                if proximity_weight > 0 and query_terms:
-                    chunk_idx = int(idx)
-                    if chunk_idx < len(self._chunks):
-                        chunk_terms = self._tokenized_corpus[chunk_idx]
-                        base_score += proximity_weight * self._term_proximity(
-                            query_terms, chunk_terms
-                        )
+                if proximity_weight > 0 and query_terms and idx < chunks_len:
+                    base_score += proximity_weight * self._term_proximity(
+                        query_terms, tokenized_corpus[idx]
+                    )
                 if base_score > 0:
-                    adjusted.append((int(idx), base_score))
+                    adjusted.append((idx, base_score))
             adjusted.sort(key=lambda item: (-item[1], item[0]))
             return adjusted[:top_k]
+
+        # Graceful fallback for custom/mocked bm25 or unsynced corpus lengths.
+        scores = bm25.get_scores(query_tokens)
+        indices = set(np.flatnonzero(np.asarray(scores) > 0).tolist())
+        if title_boost > 0 and query_terms:
+            if title_term_doc_ids and doc_chunk_indices:
+                for term in query_terms:
+                    for doc_id in title_term_doc_ids.get(term, ()):
+                        indices.update(doc_chunk_indices.get(doc_id, ()))
+            else:
+                for doc_id, terms in doc_title_tokens.items():
+                    if not query_terms.isdisjoint(terms):
+                        indices.update(doc_chunk_indices.get(doc_id, []))
+        if heading_boost > 0 and query_terms:
+            if heading_term_chunk_indices:
+                for term in query_terms:
+                    indices.update(heading_term_chunk_indices.get(term, ()))
+            else:
+                indices.update(
+                    idx
+                    for idx, terms in chunk_heading_tokens.items()
+                    if not query_terms.isdisjoint(terms)
+                )
+        if proximity_weight > 0 and len(query_terms) > 1:
+            term_records = getattr(bm25, "doc_freqs", tokenized_corpus)
+            candidates = (
+                range(len(scores)) if allowed_indices is None else allowed_indices
+            )
+            indices.update(
+                idx
+                for idx in candidates
+                if idx not in indices
+                and idx < len(term_records)
+                and all(term in term_records[idx] for term in query_terms)
+            )
+        if allowed_indices is not None:
+            indices.intersection_update(allowed_indices)
+        adjusted = []
+        chunks_len = len(chunks)
+        for idx in sorted(indices):
+            base_score = float(scores[idx])
+            base_score += self._field_boost(
+                int(idx),
+                query_terms,
+                title_boost=title_boost,
+                heading_boost=heading_boost,
+                chunks=chunks,
+                doc_title_tokens=doc_title_tokens,
+                chunk_heading_tokens=chunk_heading_tokens,
+            )
+            if proximity_weight > 0 and query_terms:
+                chunk_idx = int(idx)
+                if chunk_idx < chunks_len and chunk_idx < len(tokenized_corpus):
+                    chunk_terms = tokenized_corpus[chunk_idx]
+                    base_score += proximity_weight * self._term_proximity(
+                        query_terms, chunk_terms
+                    )
+            if base_score > 0:
+                adjusted.append((int(idx), base_score))
+        adjusted.sort(key=lambda item: (-item[1], item[0]))
+        return adjusted[:top_k]
 
     def _fallback_sparse_search(
         self,
@@ -2017,34 +2787,42 @@ class HybridRetrievalEngine:
         """Fallback sparse search using token overlap when BM25 isn't available."""
         with self._index_lock:
             self._check_index_generation(expected_generation)
-            if not self._tokenized_corpus:
-                return []
-            query_terms = {t for t in self._tokenize_terms(query) if len(t) > 2}
-            query_tokens = set(self._tokenize(query))
-            if not query_tokens:
-                return []
-            scores = []
-            for idx, tokens in enumerate(self._tokenized_corpus):
-                if allowed_indices is not None and idx not in allowed_indices:
-                    continue
-                overlap = query_tokens.intersection(tokens)
-                base_score = float(len(overlap))
-                base_score += self._field_boost(
-                        idx,
-                        query_terms,
-                        title_boost=title_boost,
-                        heading_boost=heading_boost,
+            tokenized_corpus = self._tokenized_corpus
+            chunks = self._chunks
+            doc_title_tokens = self._doc_title_tokens
+            chunk_heading_tokens = self._chunk_heading_tokens
+        if not tokenized_corpus or top_k <= 0:
+            return []
+        query_terms = {t for t in self._tokenize_terms(query) if len(t) > 2}
+        query_tokens = set(self._tokenize(query))
+        if not query_tokens:
+            return []
+        scores = []
+        chunks_len = len(chunks)
+        for idx, tokens in enumerate(tokenized_corpus):
+            if allowed_indices is not None and idx not in allowed_indices:
+                continue
+            overlap = query_tokens.intersection(tokens)
+            base_score = float(len(overlap))
+            base_score += self._field_boost(
+                idx,
+                query_terms,
+                title_boost=title_boost,
+                heading_boost=heading_boost,
+                chunks=chunks,
+                doc_title_tokens=doc_title_tokens,
+                chunk_heading_tokens=chunk_heading_tokens,
+            )
+            if base_score > 0:
+                if proximity_weight > 0 and query_terms and idx < chunks_len:
+                    base_score += proximity_weight * self._term_proximity(
+                        query_terms, tokens
                     )
-                if base_score > 0:
-                    if proximity_weight > 0 and query_terms and idx < len(self._chunks):
-                        base_score += proximity_weight * self._term_proximity(
-                            query_terms, tokens
-                        )
-                    scores.append((idx, base_score))
-            if not scores:
-                return []
-            scores.sort(key=lambda x: x[1], reverse=True)
-            return scores[:top_k]
+                scores.append((idx, base_score))
+        if not scores:
+            return []
+        scores.sort(key=lambda x: x[1], reverse=True)
+        return scores[:top_k]
 
     def set_source_screener(self, source_screener: Any) -> None:
         """Screener used before index-time graph extraction sends chunks to a model."""
@@ -2085,32 +2863,111 @@ class HybridRetrievalEngine:
         """Literal grep-style scoring for exact phrase/token matches."""
         with self._index_lock:
             self._check_index_generation(expected_generation)
-            if not self._chunks:
-                return [], 0
-            cleaned = query.strip().lower()
-            if not cleaned:
-                return [], 0
-            tokens = [t for t in self._tokenize(cleaned) if len(t) > 2]
-            phrase_pattern = re.compile(r"(?<!\w)" + re.escape(cleaned) + r"(?!\w)")
-            scores: list[tuple[int, float]] = []
-            for idx, (_, chunk) in enumerate(self._chunks):
-                if allowed_indices is not None and idx not in allowed_indices:
+            chunks = self._chunks
+            tokenized_corpus = self._tokenized_corpus
+            bm25 = self._bm25
+            chunks_len = len(chunks)
+            postings_synced = (
+                chunks_len > 0
+                and len(tokenized_corpus) == chunks_len
+            )
+            if postings_synced:
+                postings_key = (id(bm25), id(tokenized_corpus), len(tokenized_corpus))
+                if self._sparse_postings_key != postings_key:
+                    self._sparse_postings, self._sparse_doc_lens = (
+                        self._build_sparse_postings_from_corpus(bm25, tokenized_corpus)
+                    )
+                    self._sparse_postings_key = postings_key
+                postings = self._sparse_postings
+            else:
+                postings = None
+
+        if not chunks or top_k <= 0:
+            self._last_literal_phrase_indices = set()
+            return [], 0
+        cleaned = query.strip().lower()
+        if not cleaned:
+            self._last_literal_phrase_indices = set()
+            return [], 0
+
+        all_tokens = self._tokenize(cleaned)
+        tokens = [t for t in all_tokens if len(t) > 2]
+        phrase_pattern = re.compile(r"(?<!\w)" + re.escape(cleaned) + r"(?!\w)")
+        scores: list[tuple[int, float]] = []
+        exact_phrase_indices: set[int] = set()
+
+        if postings is not None and tokens:
+            # Postings-prefiltered path: any chunk with a phrase match or token
+            # match must appear in the union of postings for `tokens`.
+            token_hit_counts: dict[int, int] = {}
+            for token in tokens:
+                posting_list = postings.get(token)
+                if not posting_list:
                     continue
+                if allowed_indices is not None:
+                    for doc_idx, _ in posting_list:
+                        if doc_idx in allowed_indices:
+                            token_hit_counts[doc_idx] = token_hit_counts.get(doc_idx, 0) + 1
+                else:
+                    for doc_idx, _ in posting_list:
+                        token_hit_counts[doc_idx] = token_hit_counts.get(doc_idx, 0) + 1
+
+            for idx in sorted(token_hit_counts):
+                text = chunks[idx][1].text.lower()
+                score = float(token_hit_counts[idx])
+                phrase_hits = len(phrase_pattern.findall(text)) if cleaned in text else 0
+                if phrase_hits:
+                    exact_phrase_indices.add(idx)
+                    score += 5.0 + phrase_hits
+                if score > 0:
+                    scores.append((idx, score))
+        elif postings is not None and all_tokens:
+            # Short-token / symbol query (e.g. "c++", "a.b"): only exact phrase
+            # matches can score, and every such chunk must contain all ASCII tokens.
+            unique_tokens = list(dict.fromkeys(all_tokens))
+            term_postings = [postings.get(t) for t in unique_tokens]
+            if all(term_postings):
+                term_postings.sort(key=len)
+                candidates = {doc_idx for doc_idx, _ in term_postings[0]}
+                if allowed_indices is not None:
+                    candidates.intersection_update(allowed_indices)
+                for plist in term_postings[1:]:
+                    if not candidates:
+                        break
+                    candidates.intersection_update(doc_idx for doc_idx, _ in plist)
+                for idx in sorted(candidates):
+                    text = chunks[idx][1].text.lower()
+                    phrase_hits = len(phrase_pattern.findall(text)) if cleaned in text else 0
+                    if phrase_hits:
+                        exact_phrase_indices.add(idx)
+                        scores.append((idx, 5.0 + phrase_hits))
+        else:
+            # Non-ASCII / punctuation-only query or unsynced postings: full scan fallback.
+            candidate_iter = (
+                range(len(chunks))
+                if allowed_indices is None
+                else sorted(i for i in allowed_indices if 0 <= i < len(chunks))
+            )
+            for idx in candidate_iter:
+                _, chunk = chunks[idx]
                 text = chunk.text.lower()
                 score = 0.0
                 # A literal substring is required before its word boundaries can match.
                 phrase_hits = len(phrase_pattern.findall(text)) if cleaned in text else 0
                 if phrase_hits:
+                    exact_phrase_indices.add(idx)
                     score += 5.0 + phrase_hits
-                if tokens:
-                    chunk_tokens = set(self._tokenized_corpus[idx])
+                if tokens and idx < len(tokenized_corpus):
+                    chunk_tokens = set(tokenized_corpus[idx])
                     score += sum(1.0 for token in tokens if token in chunk_tokens)
                 if score > 0:
                     scores.append((idx, score))
-            if not scores:
-                return [], 0
-            scores.sort(key=lambda x: x[1], reverse=True)
-            return scores[:top_k], len(scores)
+
+        self._last_literal_phrase_indices = exact_phrase_indices
+        if not scores:
+            return [], 0
+        scores.sort(key=lambda x: x[1], reverse=True)
+        return scores[:top_k], len(scores)
 
     def _reciprocal_rank_fusion(
         self,
@@ -2133,6 +2990,96 @@ class HybridRetrievalEngine:
 
         sorted_results = sorted(scores.items(), key=lambda x: x[1], reverse=True)
         return sorted_results
+
+    def _dbsf_fusion(
+        self,
+        result_lists: list[list[tuple[int, float]]],
+        weights: list[float] | None = None,
+    ) -> list[tuple[int, float]]:
+        """Distribution-Based Score Fusion (3-sigma normalization + convex combination)."""
+        scores: dict[int, float] = {}
+        weight_list = weights or [1.0] * len(result_lists)
+        for results, weight in zip(result_lists, weight_list, strict=False):
+            if not results or weight <= 0:
+                continue
+            raw = np.array([s for _, s in results], dtype=np.float64)
+            mean = float(np.mean(raw))
+            std = float(np.std(raw))
+            if std > 1e-12:
+                low = mean - 3.0 * std
+                span = 6.0 * std
+                normalized = np.clip((raw - low) / span, 0.0, 1.0)
+            elif len(results) == 1:
+                normalized = np.ones(1, dtype=np.float64)
+            else:
+                normalized = np.full(len(results), 0.5, dtype=np.float64)
+            for (idx, _), norm_val in zip(results, normalized.tolist(), strict=False):
+                scores[idx] = scores.get(idx, 0.0) + float(weight) * float(norm_val)
+
+        return sorted(scores.items(), key=lambda x: (-x[1], x[0]))
+
+    def _apply_dominance_guard(
+        self,
+        fused: list[tuple[int, float]],
+        literal_results: list[tuple[int, float]],
+        literal_weight: float,
+        exact_phrase_indices: set[int] | None = None,
+    ) -> list[tuple[int, float]]:
+        """Protect a unique dominant exact-phrase/identifier literal match from fusion tax."""
+        if not fused or not literal_results or literal_weight <= 0:
+            return fused
+        exact_idx, top_lit = literal_results[0]
+        if exact_phrase_indices is not None:
+            # Only boost when a single chunk explicitly matched the exact phrase/identifier
+            # (never on 6+ word non-phrase bag-of-words token overlap).
+            if len(exact_phrase_indices) != 1 or exact_idx not in exact_phrase_indices:
+                return fused
+        else:
+            # Legacy fallback when called directly without explicit phrase indices.
+            if top_lit < 6.0:
+                return fused
+            if len(literal_results) > 1:
+                second_lit = literal_results[1][1]
+                if second_lit >= 6.0 or top_lit < second_lit * 1.5:
+                    return fused
+        if fused[0][0] == exact_idx:
+            return fused
+        top_fused_score = fused[0][1]
+        boost_target = top_fused_score + max(abs(top_fused_score) * 0.05, 1e-6)
+        updated: list[tuple[int, float]] = []
+        found = False
+        for idx, score in fused:
+            if idx == exact_idx:
+                updated.append((idx, max(score, boost_target)))
+                found = True
+            else:
+                updated.append((idx, score))
+        if not found:
+            updated.append((exact_idx, boost_target))
+        updated.sort(key=lambda x: (-x[1], x[0]))
+        return updated
+
+    def _fetch_documents_by_id(self, doc_ids: set[str]) -> dict[str, Document]:
+        """Fetch only the documents referenced by candidate results.
+
+        Uses targeted ``DocumentStore.get(doc_id)`` lookups instead of copying
+        the full corpus via ``list()`` on every query, while staying compatible
+        with custom stores or test hooks that directly override ``list`` on the
+        store instance.
+        """
+        if not doc_ids:
+            return {}
+        docs_dict = getattr(self._docs, "__dict__", None)
+        if not callable(getattr(self._docs, "get", None)) or (
+            isinstance(docs_dict, dict) and ("list" in docs_dict or "get" in docs_dict)
+        ):
+            return {doc.id: doc for doc in self._docs.list() if doc.id in doc_ids}
+        fetched: dict[str, Document] = {}
+        for doc_id in doc_ids:
+            doc = self._docs.get(doc_id)
+            if doc is not None:
+                fetched[doc_id] = doc
+        return fetched
 
     def _rerank(
         self, query: str, candidates: list[tuple[int, float]], top_k: int,
@@ -2175,11 +3122,13 @@ class HybridRetrievalEngine:
         candidates: list[tuple[int, float]],
         top_k: int,
         expected_generation: int | None = None,
+        enabled: bool | None = None,
     ) -> list[tuple[int, float]]:
         """Apply lightweight ColBERT-style late interaction reranking."""
-        if not candidates or not self._config.use_colbert:
+        use_colbert = self._config.use_colbert if enabled is None else bool(enabled)
+        if not candidates or not use_colbert:
             return candidates[:top_k]
-        if not self._ensure_colbert_ready():
+        if not self._ensure_colbert_ready(force=use_colbert):
             return candidates[:top_k]
         try:
             query_embed = self._encode_colbert(query)
@@ -2196,14 +3145,46 @@ class HybridRetrievalEngine:
                 for idx, _ in candidates[:limit]
                 if idx < len(self._chunks)
             ]
-        for idx, text in chunk_texts:
+
+        if not chunk_texts:
+            return candidates[:top_k]
+
+        batched_embeddings = None
+        torch_mod, f_mod = _ensure_torch_loaded()
+        if (
+            self._colbert_tokenizer is not None
+            and self._colbert_model is not None
+            and torch_mod is not None
+            and f_mod is not None
+        ):
             try:
-                chunk_embed = self._encode_colbert(text)
-                score = self._colbert_similarity(query_embed, chunk_embed)
-                scored.append((idx, score))
+                batched_embeddings = self._encode_colbert_batch(
+                    [text for _, text in chunk_texts]
+                )
             except Exception as exc:
-                print(f"Warning: ColBERT chunk encoding failed: {type(exc).__name__}")
-                continue
+                print(
+                    f"Warning: ColBERT batched encoding failed, falling back: {type(exc).__name__}"
+                )
+                batched_embeddings = None
+
+        if batched_embeddings is not None and len(batched_embeddings) == len(chunk_texts):
+            for (idx, _), chunk_embed in zip(chunk_texts, batched_embeddings, strict=True):
+                try:
+                    score = self._colbert_similarity(query_embed, chunk_embed)
+                    scored.append((idx, score))
+                except Exception as exc:
+                    print(f"Warning: ColBERT similarity failed: {type(exc).__name__}")
+                    continue
+        else:
+            for idx, text in chunk_texts:
+                try:
+                    chunk_embed = self._encode_colbert(text)
+                    score = self._colbert_similarity(query_embed, chunk_embed)
+                    scored.append((idx, score))
+                except Exception as exc:
+                    print(f"Warning: ColBERT chunk encoding failed: {type(exc).__name__}")
+                    continue
+
         if not scored:
             return candidates[:top_k]
         scored.sort(key=lambda x: x[1], reverse=True)
@@ -2229,40 +3210,52 @@ class HybridRetrievalEngine:
         }
         return refined[:top_k]
 
-    def _ensure_colbert_ready(self) -> bool:
-        """Lazy-load ColBERT model/tokenizer if enabled."""
-        if not self._config.use_colbert or self._colbert_failed:
+    def _ensure_colbert_ready(self, force: bool = False) -> bool:
+        """Lazy-load ColBERT model/tokenizer if enabled (thread-safe)."""
+        if (not self._config.use_colbert and not force) or self._colbert_failed:
             return False
         if self._colbert_model is not None and self._colbert_tokenizer is not None:
-            return True
-        if AutoTokenizer is None or AutoModel is None or torch is None or F is None:
-            self._colbert_failed = True
-            print("Warning: transformers/torch not available. ColBERT disabled.")
-            return False
-        try:
-            self._colbert_tokenizer = AutoTokenizer.from_pretrained(
-                self._config.colbert_model
-            )
-            self._colbert_model = AutoModel.from_pretrained(self._config.colbert_model)
-            self._colbert_model.eval()
-            if torch.cuda.is_available():
-                self._colbert_device = "cuda"
-                self._colbert_model.to(self._colbert_device)
-            return True
-        except Exception as exc:
-            print(
-                f"Warning: Failed to load ColBERT model '{self._config.colbert_model}': {exc}"
-            )
-            self._colbert_failed = True
-            return False
+            torch_mod, f_mod = _ensure_torch_loaded()
+            return torch_mod is not None and f_mod is not None
+        with self._colbert_lock:
+            if (not self._config.use_colbert and not force) or self._colbert_failed:
+                return False
+            if self._colbert_model is not None and self._colbert_tokenizer is not None:
+                torch_mod, f_mod = _ensure_torch_loaded()
+                return torch_mod is not None and f_mod is not None
+            torch_mod, f_mod = _ensure_torch_loaded()
+            tok_cls, model_cls = _ensure_transformers_loaded()
+            if tok_cls is None or model_cls is None or torch_mod is None or f_mod is None:
+                self._colbert_failed = True
+                print("Warning: transformers/torch not available. ColBERT disabled.")
+                return False
+            try:
+                tokenizer = tok_cls.from_pretrained(self._config.colbert_model)
+                model = model_cls.from_pretrained(self._config.colbert_model)
+                model.eval()
+                device = "cpu"
+                if torch_mod.cuda.is_available():
+                    device = "cuda"
+                    model.to(device)
+                self._colbert_device = device
+                self._colbert_tokenizer = tokenizer
+                self._colbert_model = model
+                return True
+            except Exception as exc:
+                print(
+                    f"Warning: Failed to load ColBERT model '{self._config.colbert_model}': {exc}"
+                )
+                self._colbert_failed = True
+                return False
 
     def _encode_colbert(self, text: str):
         """Encode text into token embeddings for ColBERT scoring."""
+        torch_mod, f_mod = _ensure_torch_loaded()
         if (
             self._colbert_tokenizer is None
             or self._colbert_model is None
-            or torch is None
-            or F is None
+            or torch_mod is None
+            or f_mod is None
         ):
             raise RuntimeError("ColBERT model not available")
         inputs = self._colbert_tokenizer(
@@ -2272,20 +3265,53 @@ class HybridRetrievalEngine:
             max_length=256,
         )
         inputs = {k: v.to(self._colbert_device) for k, v in inputs.items()}
-        with torch.no_grad():
+        with torch_mod.no_grad():
             outputs = self._colbert_model(**inputs)
         token_embeddings = outputs.last_hidden_state.squeeze(0)
         mask = inputs["attention_mask"].squeeze(0).bool()
         valid_embeddings = token_embeddings[mask]
-        normalized = F.normalize(valid_embeddings, p=2, dim=-1)
+        normalized = f_mod.normalize(valid_embeddings, p=2, dim=-1)
         return normalized
+
+    def _encode_colbert_batch(self, texts: list[str]) -> list[Any]:
+        """Batch-encode candidate passages in a single padded forward pass."""
+        torch_mod, f_mod = _ensure_torch_loaded()
+        if (
+            self._colbert_tokenizer is None
+            or self._colbert_model is None
+            or torch_mod is None
+            or f_mod is None
+        ):
+            raise RuntimeError("ColBERT model not available")
+        if not texts:
+            return []
+        inputs = self._colbert_tokenizer(
+            texts,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=256,
+        )
+        inputs = {k: v.to(self._colbert_device) for k, v in inputs.items()}
+        with torch_mod.no_grad():
+            outputs = self._colbert_model(**inputs)
+        hidden = outputs.last_hidden_state
+        attention_mask = inputs["attention_mask"].bool()
+        embeddings: list[Any] = []
+        for i in range(len(texts)):
+            valid = hidden[i][attention_mask[i]]
+            embeddings.append(f_mod.normalize(valid, p=2, dim=-1))
+        return embeddings
 
     def _colbert_similarity(self, query_embed, passage_embed) -> float:
         """Compute ColBERT-style MaxSim similarity."""
+        torch_mod, _ = _ensure_torch_loaded()
+        if torch_mod is None:
+            raise RuntimeError("ColBERT model not available")
         if query_embed.shape[0] == 0 or passage_embed.shape[0] == 0:
             return -1.0
-        scores = torch.matmul(query_embed, passage_embed.T)
-        max_scores, _ = torch.max(scores, dim=1)
+        scores = torch_mod.matmul(query_embed, passage_embed.T)
+        max_scores, _ = torch_mod.max(scores, dim=1)
         return float(max_scores.mean().item())
 
     def set_precision_mode(self, enable_colbert: bool) -> None:
@@ -2390,7 +3416,14 @@ class HybridRetrievalEngine:
 
         async def run_dense():
             emit("Semantic search (dense)...", 0.1)
-            return await loop.run_in_executor(None, self._dense_search, text, rerank_k, allowed_indices, generation)
+
+            def _dense_in_context():
+                self._last_cache = {}
+                res = self._dense_search(text, rerank_k, allowed_indices, generation)
+                return res, dict(self._last_cache)
+
+            dense_ctx = contextvars.copy_context()
+            return await loop.run_in_executor(None, dense_ctx.run, _dense_in_context)
 
         async def run_sparse():
             emit("Keyword search (sparse)...", 0.3)
@@ -2408,23 +3441,30 @@ class HybridRetrievalEngine:
 
         async def run_literal():
             emit("Literal search...", 0.4)
-            return await loop.run_in_executor(
-                None, self._literal_search, text, rerank_k, allowed_indices, generation
-            )
+
+            def _literal_in_context():
+                self._last_literal_phrase_indices = None
+                res, hits = self._literal_search(text, rerank_k, allowed_indices, generation)
+                return res, hits, self._last_literal_phrase_indices
+
+            literal_ctx = contextvars.copy_context()
+            return await loop.run_in_executor(None, literal_ctx.run, _literal_in_context)
 
         dense_task = asyncio.create_task(run_dense())
         sparse_task = asyncio.create_task(run_sparse())
         literal_task = asyncio.create_task(run_literal())
 
         (
-            dense_results,
+            (dense_results, dense_cache),
             sparse_results,
-            (literal_results, literal_hits),
+            (literal_results, literal_hits, exact_phrase_indices),
         ) = await asyncio.gather(dense_task, sparse_task, literal_task)
         self._check_index_generation(generation)
         if self._docs.get_revision() != source_revision:
             raise _IndexChangedDuringQuery("Source documents changed during retrieval")
 
+        if dense_cache:
+            self._last_cache.update(dense_cache)
         if literal_hits:
             self._last_cache["literal_hits"] = literal_hits
 
@@ -2433,6 +3473,9 @@ class HybridRetrievalEngine:
             return []
 
         emit("Fusing results...", 0.5)
+        fusion_mode = str(
+            params_with_query.get("fusion_mode") or self._config.fusion_mode or "rrf"
+        ).lower()
         result_lists = [
             lst for lst in (dense_results, sparse_results, literal_results) if lst
         ]
@@ -2445,13 +3488,33 @@ class HybridRetrievalEngine:
                     weights.append(overrides["sparse_weight"])
                 else:
                     weights.append(overrides["literal_weight"])
-            fused = self._reciprocal_rank_fusion(result_lists, weights=weights)
+            if fusion_mode in ("cc_dbsf", "dbsf"):
+                fused = self._dbsf_fusion(result_lists, weights=weights)
+            else:
+                fused = self._reciprocal_rank_fusion(result_lists, weights=weights)
+            fused = self._apply_dominance_guard(
+                fused,
+                literal_results,
+                overrides["literal_weight"],
+                exact_phrase_indices=exact_phrase_indices,
+            )
         else:
             fused = result_lists[0]
         fused = fused[:rerank_k]
 
+        use_reranking = (
+            bool(params_with_query["use_reranking"])
+            if params_with_query.get("use_reranking") is not None
+            else self._config.use_reranking
+        )
+        use_colbert = (
+            bool(params_with_query["use_colbert"])
+            if params_with_query.get("use_colbert") is not None
+            else self._config.use_colbert
+        )
+
         # Rerank if enabled (Slowest step, run in executor)
-        if self._config.use_reranking and self._reranker:
+        if use_reranking and self._reranker:
             emit("Reranking candidates...", 0.6)
             final_results = await loop.run_in_executor(
                 None, self._rerank, text, fused, rerank_k, generation
@@ -2464,11 +3527,29 @@ class HybridRetrievalEngine:
             "candidates": len(final_results),
             "scored": 0,
         }
-        if self._config.use_colbert:
+        if use_colbert:
             emit("Applying ColBERT rerank...", 0.8)
-            final_results = await loop.run_in_executor(
-                None, self._apply_colbert_rerank, text, final_results, rerank_k, generation
+
+            def _colbert_in_context():
+                self._last_colbert_stats = {
+                    "applied": False,
+                    "candidates": len(final_results),
+                    "scored": 0,
+                }
+                res = self._apply_colbert_rerank(
+                    text,
+                    final_results,
+                    rerank_k,
+                    generation,
+                    True,
+                )
+                return res, dict(self._last_colbert_stats)
+
+            colbert_ctx = contextvars.copy_context()
+            final_results, colbert_stats = await loop.run_in_executor(
+                None, colbert_ctx.run, _colbert_in_context
             )
+            self._last_colbert_stats = colbert_stats
 
         emit("Finalizing results...", 0.9)
         final_results = self._apply_recency_boost(
@@ -2485,7 +3566,14 @@ class HybridRetrievalEngine:
             overrides["diversity"],
         )
 
-        id_to_doc = {doc.id: doc for doc in self._docs.list()}
+        with self._index_lock:
+            self._check_index_generation(generation)
+            needed_doc_ids = {
+                self._chunks[idx][0]
+                for idx, _ in final_results
+                if 0 <= idx < len(self._chunks)
+            }
+        id_to_doc = self._fetch_documents_by_id(needed_doc_ids)
         results: list[RetrievalResult] = []
 
         with self._index_lock:

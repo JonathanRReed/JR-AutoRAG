@@ -12,6 +12,8 @@ to be understood and matched independently.
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
+from collections import OrderedDict
 import hashlib
 import re
 from dataclasses import dataclass, field
@@ -68,6 +70,7 @@ class EnrichmentConfig:
     fallback_to_heuristic: bool = True
 
     max_concurrent_enrichments: int = 8
+    max_cache_size: int = 2048
 
 
 class ContextualEnricher:
@@ -98,7 +101,9 @@ Summary:"""
     def __init__(self, config: EnrichmentConfig | None = None) -> None:
         """Initialize enricher with configuration."""
         self.config = config or EnrichmentConfig()
-        self._cache: dict[str, str] = {}  # Content hash -> summary
+        self._max_cache_size = max(1, int(self.config.max_cache_size))
+        self._cache: OrderedDict[str, str] = OrderedDict()  # Content hash -> summary (LRU)
+        self._last_heading_doc: tuple[str, bool, list[int], list[str]] | None = None
 
     def extract_document_title(
         self,
@@ -131,29 +136,55 @@ Summary:"""
 
         return "Untitled Document"
 
+    def _index_headings(
+        self,
+        document_text: str,
+        hash_headings: bool = True,
+    ) -> tuple[list[int], list[str]]:
+        """Pre-index all heading end offsets and titles once per document."""
+        pattern = (
+            r'^#+\s+(.+?)$|^([A-Z][A-Z\s]{5,})$'
+            if hash_headings
+            else r'^()([A-Z][A-Z\s]{5,})$'
+        )
+        ends: list[int] = []
+        titles: list[str] = []
+        for match in re.finditer(pattern, document_text, re.MULTILINE):
+            ends.append(match.end())
+            titles.append((match.group(1) or match.group(2)).strip())
+        return ends, titles
+
     def extract_section_header(
         self,
         chunk_text: str,
         document_text: str,
         chunk_start: int,
         hash_headings: bool = True,
+        heading_index: tuple[list[int], list[str]] | None = None,
     ) -> str:
-        """Find the section header for a chunk.
+        """Find the section header for a chunk via binary search over pre-indexed headings.
 
         Looks backwards from chunk position to find the nearest heading.
         ``hash_headings`` is False for the text of a Markdown upload, as in
         ``extract_document_title``.
         """
-        preceding_text = document_text[:chunk_start]
+        if chunk_start <= 0 or not document_text:
+            return ""
+        if heading_index is None:
+            cached = self._last_heading_doc
+            if cached is not None and cached[0] == document_text and cached[1] == hash_headings:
+                ends, titles = cached[2], cached[3]
+            else:
+                ends, titles = self._index_headings(
+                    document_text, hash_headings=hash_headings
+                )
+                self._last_heading_doc = (document_text, hash_headings, ends, titles)
+        else:
+            ends, titles = heading_index
 
-        # Find all headings (markdown or all-caps lines)
-        pattern = r'^#+\s+(.+?)$|^([A-Z][A-Z\s]{5,})$' if hash_headings else r'^()([A-Z][A-Z\s]{5,})$'
-        headings = list(re.finditer(pattern, preceding_text, re.MULTILINE))
-
-        if headings:
-            last_heading = headings[-1]
-            return (last_heading.group(1) or last_heading.group(2)).strip()
-
+        pos = bisect_right(ends, chunk_start) - 1
+        if pos >= 0:
+            return titles[pos]
         return ""
 
     async def generate_chunk_summary(
@@ -167,6 +198,7 @@ Summary:"""
         """
         content_hash = hashlib.sha256(chunk_text.encode()).hexdigest()
         if content_hash in self._cache:
+            self._cache.move_to_end(content_hash)
             return self._cache[content_hash]
 
         summary = ""
@@ -185,6 +217,9 @@ Summary:"""
             summary = self._heuristic_summary(chunk_text)
 
         self._cache[content_hash] = summary
+        self._cache.move_to_end(content_hash)
+        while len(self._cache) > self._max_cache_size:
+            self._cache.popitem(last=False)
         return summary
 
     def _heuristic_summary(self, chunk_text: str) -> str:
@@ -262,6 +297,7 @@ Summary:"""
         document_summary: str = "",
         provider: LLMProvider | None = None,
         hash_headings: bool = True,
+        heading_index: tuple[list[int], list[str]] | None = None,
     ) -> EnrichedChunk:
         """Enrich a single chunk with contextual information.
 
@@ -278,7 +314,11 @@ Summary:"""
             EnrichedChunk with context added
         """
         section_header = self.extract_section_header(
-            chunk.text, document_text, chunk.start_char, hash_headings=hash_headings
+            chunk.text,
+            document_text,
+            chunk.start_char,
+            hash_headings=hash_headings,
+            heading_index=heading_index,
         )
 
         chunk_summary = ""
@@ -338,6 +378,7 @@ Summary:"""
             List of EnrichedChunks
         """
         document_title = self.extract_document_title(document_text, filename, hash_headings=hash_headings)
+        heading_index = self._index_headings(document_text, hash_headings=hash_headings)
 
         max_concurrent = max(1, self.config.max_concurrent_enrichments)
         enriched: list[EnrichedChunk] = []
@@ -354,6 +395,7 @@ Summary:"""
                     document_summary=document_summary,
                     provider=provider,
                     hash_headings=hash_headings,
+                    heading_index=heading_index,
                 )
                 for i, chunk in enumerate(batch)
             ]
@@ -364,6 +406,7 @@ Summary:"""
     def clear_cache(self) -> None:
         """Clear the summary cache."""
         self._cache.clear()
+        self._last_heading_doc = None
 
     def enrich_chunks_sync(
         self,
@@ -381,11 +424,16 @@ Summary:"""
         enrich_chunks() can be called separately for LLM-quality summaries.
         """
         document_title = self.extract_document_title(document_text, filename, hash_headings=hash_headings)
+        heading_index = self._index_headings(document_text, hash_headings=hash_headings)
         enriched: list[EnrichedChunk] = []
 
         for i, chunk in enumerate(chunks):
             section_header = self.extract_section_header(
-                chunk.text, document_text, chunk.start_char, hash_headings=hash_headings
+                chunk.text,
+                document_text,
+                chunk.start_char,
+                hash_headings=hash_headings,
+                heading_index=heading_index,
             )
             chunk_summary = ""
             if self.config.add_chunk_summary:

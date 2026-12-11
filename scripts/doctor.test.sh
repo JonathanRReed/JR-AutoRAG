@@ -109,3 +109,74 @@ security = checks["security_posture"]
 assert security["status"] == "fail"
 assert "exposed" in security["message"].lower()
 PY
+
+# Case-insensitive AUTORAG_EXPOSE=TRUE without auth must also fail.
+exposed_upper_json="${TMP_DIR}/doctor-exposed-upper.json"
+JR_DOCTOR_SKIP_PROVIDERS=1 \
+  AUTORAG_EXPOSE=TRUE \
+  AUTORAG_AUTH_ENABLED=FALSE \
+  run_doctor "${exposed_upper_json}" --json
+if [[ "${DOCTOR_EXIT}" -ne 1 ]]; then
+  printf 'doctor exited %s for AUTORAG_EXPOSE=TRUE without auth; expected 1\n' "${DOCTOR_EXIT}" >&2
+  exit 1
+fi
+python3 - "${exposed_upper_json}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    payload = json.load(handle)
+checks = {item["id"]: item for item in payload["checks"]}
+assert checks["security_posture"]["status"] == "fail"
+PY
+
+# Nested non-existent JR_DATA_DIR walks up to nearest writable ancestor and does not hard-fail api_data_dir.
+nested_data_json="${TMP_DIR}/doctor-nested-data.json"
+JR_DOCTOR_SKIP_PROVIDERS=1 \
+  JR_DATA_DIR="${TMP_DIR}/nested/a/b/data" \
+  run_doctor "${nested_data_json}" --json
+exit_matches_report "${nested_data_json}"
+python3 - "${nested_data_json}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    payload = json.load(handle)
+checks = {item["id"]: item for item in payload["checks"]}
+assert checks["data_dir"]["status"] == "pass", checks["data_dir"]
+assert checks["api_data_dir"]["status"] == "pass", checks["api_data_dir"]
+assert "watch_dirs" not in checks
+PY
+
+# Optional AUTORAG_WATCH_DIRS check passes for existing dir and warns for missing dir.
+watch_ok_dir="${TMP_DIR}/watch-ok"
+mkdir -p "${watch_ok_dir}"
+watch_ok_json="${TMP_DIR}/doctor-watch-ok.json"
+JR_DOCTOR_SKIP_PROVIDERS=1 \
+  AUTORAG_WATCH_DIRS="${watch_ok_dir}" \
+  run_doctor "${watch_ok_json}" --json
+exit_matches_report "${watch_ok_json}"
+python3 - "${watch_ok_json}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    payload = json.load(handle)
+checks = {item["id"]: item for item in payload["checks"]}
+assert checks["watch_dirs"]["status"] == "pass", checks["watch_dirs"]
+PY
+
+watch_missing_json="${TMP_DIR}/doctor-watch-missing.json"
+JR_DOCTOR_SKIP_PROVIDERS=1 \
+  AUTORAG_WATCH_DIRS="${TMP_DIR}/does-not-exist" \
+  run_doctor "${watch_missing_json}" --json
+exit_matches_report "${watch_missing_json}"
+python3 - "${watch_missing_json}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    payload = json.load(handle)
+checks = {item["id"]: item for item in payload["checks"]}
+assert checks["watch_dirs"]["status"] == "warn", checks["watch_dirs"]
+PY

@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import builtins
+import contextlib
 import json
+import logging
 import os
 import tempfile
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import RLock
 from typing import Any
 
 from .paths import data_path
 from .pii_detector import PIIValueMemory, redact_payload
+
+logger = logging.getLogger("autorag.telemetry")
+
+DEFAULT_MAX_TRACES = 5000
 
 
 @dataclass
@@ -126,15 +133,45 @@ def _aware(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
+def _resolve_max_traces(max_traces: int | None) -> int:
+    if max_traces is not None:
+        return max(1, int(max_traces))
+    raw = os.environ.get("AUTORAG_MAX_TRACES", str(DEFAULT_MAX_TRACES))
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_MAX_TRACES
+
+
 class TelemetryStore:
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(self, path: Path | None = None, *, max_traces: int | None = None) -> None:
         self._path = Path(path or data_path("traces.json"))
         self._lock = RLock()
+        self._max_traces = _resolve_max_traces(max_traces)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._traces: list[Trace] = []
         if self._path.exists():
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            self._traces = [self._decode(item) for item in raw]
+            try:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+                if not isinstance(raw, list):
+                    raise ValueError("traces.json must contain a JSON array")
+                loaded = [self._decode(item) for item in raw]
+                if len(loaded) > self._max_traces:
+                    loaded = loaded[-self._max_traces:]
+                self._traces = loaded
+            except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
+                backup = self._path.with_name(
+                    f"{self._path.stem}.corrupt.{int(time.time())}{self._path.suffix}"
+                )
+                with contextlib.suppress(OSError):
+                    os.replace(self._path, backup)
+                logger.warning(
+                    "Corrupt telemetry store %s quarantined to %s; starting empty: %s",
+                    self._path,
+                    backup,
+                    exc,
+                )
+                self._traces = []
 
     def _decode_step(self, data: dict[str, Any]) -> PipelineStep:
         return PipelineStep(
@@ -223,6 +260,8 @@ class TelemetryStore:
                 steps=safe_steps,
             )
             self._traces.append(trace)
+            if len(self._traces) > self._max_traces:
+                self._traces = self._traces[-self._max_traces:]
             self._persist()
             return trace
 
@@ -300,16 +339,17 @@ class TelemetryStore:
         """Calculate queries per hour over last 24h."""
         if len(self._traces) < 2:
             return 0.0
-        sorted_traces = sorted(self._traces, key=lambda t: t.started_at)
-        first = sorted_traces[0].started_at
-        last = sorted_traces[-1].started_at
-
-        # Calculate timespan in hours
-        hours = (last - first).total_seconds() / 3600
-        return len(self._traces) / max(hours, 0.01)
+        now = datetime.now(UTC)
+        cutoff = now - timedelta(hours=24)
+        recent = [_aware(t.started_at) for t in self._traces if _aware(t.started_at) >= cutoff]
+        if len(recent) < 2:
+            return 0.0
+        recent.sort()
+        hours = (recent[-1] - recent[0]).total_seconds() / 3600.0
+        return len(recent) / max(hours, 0.01)
 
     def _calculate_quality_distribution(self) -> dict:
-        """Distribution of answer quality ratings."""
+        """Distribution of answer quality ratings (caller holds self._lock)."""
         dist = {"high": 0, "medium": 0, "low": 0, "insufficient": 0, "unknown": 0}
         for t in self._traces:
             quality = t.metrics.get("quality_rating", "unknown")
@@ -319,8 +359,13 @@ class TelemetryStore:
                 dist["unknown"] += 1
         return dist
 
+    def get_quality_distribution(self) -> dict[str, int]:
+        """Thread-safe distribution of answer quality ratings."""
+        with self._lock:
+            return self._calculate_quality_distribution()
+
     def _calculate_rerank_usage(self) -> float:
-        """Percentage of queries using reranking or advanced retrieval."""
+        """Percentage of queries using reranking or advanced retrieval (caller holds self._lock)."""
         advanced_count = 0
         for t in self._traces:
             used_rerank = False
@@ -331,6 +376,11 @@ class TelemetryStore:
             if used_rerank:
                 advanced_count += 1
         return advanced_count / len(self._traces) if self._traces else 0.0
+
+    def get_rerank_usage(self) -> float:
+        """Thread-safe percentage of queries using reranking or advanced retrieval."""
+        with self._lock:
+            return self._calculate_rerank_usage()
 
     def get_stage_latency_breakdown(self) -> dict[str, float]:
         """Get average latency per pipeline stage.

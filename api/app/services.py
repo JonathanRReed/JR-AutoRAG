@@ -58,6 +58,8 @@ def _build_retrieval_config(cfg: AppConfig) -> HybridConfig:
         heading_boost=getattr(cfg.retrieval, "heading_boost", 0.4),
         proximity_weight=getattr(cfg.retrieval, "proximity_weight", 0.5),
         diversity=getattr(cfg.retrieval, "diversity", 0.0),
+        matryoshka_dim=getattr(cfg.retrieval, "matryoshka_dim", 0),
+        fusion_mode=getattr(cfg.retrieval, "fusion_mode", "rrf"),
         deployment_profile=cfg.deployment_profile.value,
         backend_map={key: backend.backend_id for key, backend in cfg.backends.items()},
         fallback_map={key: fallback.order for key, fallback in cfg.fallbacks.items()},
@@ -143,6 +145,7 @@ class ServiceContainer:
             document_store=self.document_store,
         )
         self.orchestrator.rebuild(cfg)
+        self.ingest.set_on_index_updated(self.orchestrator.sync_derived_from_retriever)
 
         # Register orchestrator in global state for traces.py access
         from .state import set_orchestrator
@@ -249,6 +252,7 @@ class ServiceContainer:
             top_k=cfg.retrieval.top_n,
             two_stage_enabled=getattr(cfg.retrieval, "bq_two_stage", False),
             stage1_candidates=getattr(cfg.retrieval, "bq_stage1_candidates", 50),
+            bq_hybrid_shortlist=getattr(cfg.retrieval, "bq_hybrid_shortlist", False),
             fallback_enabled=getattr(cfg.retrieval, "bq_fallback_enabled", True),
             fallback_distance_threshold=getattr(cfg.retrieval, "bq_fallback_threshold", 500.0),
             milvus_config=milvus_config,

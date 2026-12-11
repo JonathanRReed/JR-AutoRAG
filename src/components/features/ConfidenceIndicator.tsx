@@ -32,42 +32,56 @@ const CONFIDENCE_LEVELS: Record<ConfidenceLevel, {
     label: string;
     color: string;
     bgColor: string;
+    borderColor: string;
+    barColor: string;
     Icon: typeof Shield;
 }> = {
     high: {
         label: "High Confidence",
         color: "text-primary",
         bgColor: "bg-primary/10",
+        borderColor: "border-primary/25",
+        barColor: "bg-primary",
         Icon: ShieldCheck,
     },
     medium: {
         label: "Medium Confidence",
         color: "text-muted-foreground",
         bgColor: "bg-muted",
+        borderColor: "border-border/80",
+        barColor: "bg-secondary",
         Icon: Shield,
     },
     low: {
         label: "Low Confidence",
         color: "text-destructive",
         bgColor: "bg-destructive/10",
+        borderColor: "border-destructive/30",
+        barColor: "bg-destructive",
         Icon: ShieldAlert,
     },
     abstained: {
         label: "Insufficient Evidence",
         color: "text-primary",
         bgColor: "bg-primary/10",
+        borderColor: "border-primary/25",
+        barColor: "bg-primary",
         Icon: ShieldX,
     },
     no_generator: {
         label: "No Model Answer",
         color: "text-destructive",
         bgColor: "bg-destructive/10",
+        borderColor: "border-destructive/30",
+        barColor: "bg-destructive",
         Icon: ShieldX,
     },
     unknown: {
         label: "Unknown",
         color: "text-muted-foreground",
         bgColor: "bg-muted",
+        borderColor: "border-border/70",
+        barColor: "bg-muted-foreground",
         Icon: ShieldQuestion,
     },
 };
@@ -127,121 +141,122 @@ export function ConfidenceIndicator({
     if (compact) {
         return (
             <div
-                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-full text-xs font-medium ${config.bgColor} ${config.color}`}
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium tabular-nums ${config.bgColor} ${config.color}`}
                 title={abstained ? `${config.label}: ${abstentionReason || "Insufficient evidence"}` : `${config.label}: ${percentage}%`}
             >
-                <Icon className="h-3.5 w-3.5" />
+                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{abstained ? "Abstained" : `${percentage}%`}</span>
             </div>
         );
     }
 
     return (
-        <div className={`rounded-xl border border-border/40 p-4 bg-background/50 backdrop-blur-sm shadow-sm transition-all hover:border-border/60 ${config.color.replace('text-', 'border-').replace('500', '200')}/20`}>
-            <div className="flex items-center justify-between gap-3 mb-3">
+        <div className={`rounded-xl border ${config.borderColor} bg-card p-4 shadow-xs transition-colors`}>
+            <div className="mb-3 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
-                    <div className={`p-1.5 rounded-lg ${config.bgColor}`}>
-                        <Icon className={`h-4 w-4 ${config.color}`} />
+                    <div className={`rounded-lg p-1.5 ${config.bgColor}`}>
+                        <Icon className={`h-4 w-4 ${config.color}`} aria-hidden="true" />
                     </div>
-                    <span className="text-sm font-medium text-foreground/90">
+                    <span className="text-sm font-medium text-foreground">
                         {config.label}
                     </span>
                 </div>
-                <span className={`text-lg font-bold ${config.color} tabular-nums tracking-tight`}>
+                <span className={`font-mono text-lg font-semibold tabular-nums tracking-tight ${config.color}`}>
                     {abstained ? "N/A" : `${percentage}%`}
                 </span>
             </div>
 
             {(capLine || reason) && (
-                <div className="-mt-1 mb-3 space-y-1 text-xs text-muted-foreground" data-testid="confidence-caps">
+                <div className="-mt-1 mb-3 space-y-1 text-xs leading-relaxed text-muted-foreground" data-testid="confidence-caps">
                     {capLine && <p>{capLine}</p>}
-                    {reason && <p className="text-foreground/80">{reason}</p>}
+                    {reason && <p className="text-foreground/85">{reason}</p>}
                 </div>
             )}
 
             {abstained && abstentionReason && (
-                <div className="flex items-start gap-2 p-3 mb-4 rounded-lg bg-primary/5 border border-primary/20">
-                    <AlertTriangle className="h-4 w-4 text-primary mt-0.5 flex-shrink-0" />
-                    <p className="text-xs text-primary">
+                <div className="mb-4 flex items-start gap-2 rounded-lg border border-primary/20 bg-primary/5 p-3">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+                    <p className="text-xs leading-relaxed text-primary">
                         {abstentionReason}
                     </p>
                 </div>
             )}
 
             {!abstained && (
-                <div className="h-1.5 bg-muted/40 rounded-full overflow-hidden mb-4">
+                <div className="mb-4 h-1.5 overflow-hidden rounded-full bg-muted">
                     <div
-                        className={`h-full rounded-full transition-all duration-1000 ease-out ${config.color.replace('text-', 'bg-')}`}
+                        className={`h-full rounded-full transition-[width] duration-200 ease-[var(--ease-out)] ${config.barColor}`}
                         style={{ width: `${percentage}%` }}
                     />
                 </div>
             )}
 
-            <div className="flex flex-wrap gap-2 mb-4">
-                {typeof hallucinationPass === "boolean" && (
-                    <div
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[10px] font-medium border ${hallucinationPass
-                            ? "bg-primary/5 text-primary border-primary/20"
-                            : "bg-destructive/5 text-destructive border-destructive/20"
-                            }`}
-                    >
-                        {hallucinationPass ? <ShieldCheck className="h-3 w-3" /> : <ShieldAlert className="h-3 w-3" />}
-                        Hallucination Check
-                        <span className="sr-only">{hallucinationPass ? "passed" : "failed"}</span>
-                    </div>
-                )}
-                {typeof evidenceContractPass === "boolean" && (
-                    <div
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[10px] font-medium border ${evidenceContractPass
-                            ? "bg-primary/5 text-primary border-primary/20"
-                            : "bg-destructive/5 text-destructive border-destructive/20"
-                            }`}
-                    >
-                        {evidenceContractPass ? <ShieldCheck className="h-3 w-3" /> : <ShieldAlert className="h-3 w-3" />}
-                        Evidence Contract
-                        <span className="sr-only">{evidenceContractPass ? "passed" : "failed"}</span>
-                    </div>
-                )}
-                {abstained && (
-                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[10px] font-medium border bg-primary/5 text-primary border-primary/20">
-                        <ShieldX className="h-3 w-3" />
-                        Abstained
-                    </div>
-                )}
-            </div>
+            {(typeof hallucinationPass === "boolean" || typeof evidenceContractPass === "boolean" || abstained) && (
+                <div className="mb-4 flex flex-wrap gap-2">
+                    {typeof hallucinationPass === "boolean" && (
+                        <div
+                            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium ${hallucinationPass
+                                ? "border-primary/20 bg-primary/5 text-primary"
+                                : "border-destructive/25 bg-destructive/5 text-destructive"
+                                }`}
+                        >
+                            {hallucinationPass ? <ShieldCheck className="h-3 w-3" aria-hidden="true" /> : <ShieldAlert className="h-3 w-3" aria-hidden="true" />}
+                            Hallucination Check
+                            <span className="sr-only">{hallucinationPass ? "passed" : "failed"}</span>
+                        </div>
+                    )}
+                    {typeof evidenceContractPass === "boolean" && (
+                        <div
+                            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium ${evidenceContractPass
+                                ? "border-primary/20 bg-primary/5 text-primary"
+                                : "border-destructive/25 bg-destructive/5 text-destructive"
+                                }`}
+                        >
+                            {evidenceContractPass ? <ShieldCheck className="h-3 w-3" aria-hidden="true" /> : <ShieldAlert className="h-3 w-3" aria-hidden="true" />}
+                            Evidence Contract
+                            <span className="sr-only">{evidenceContractPass ? "passed" : "failed"}</span>
+                        </div>
+                    )}
+                    {abstained && (
+                        <div className="inline-flex items-center gap-1.5 rounded-md border border-primary/20 bg-primary/5 px-2.5 py-1 text-[11px] font-medium text-primary">
+                            <ShieldX className="h-3 w-3" aria-hidden="true" />
+                            Abstained
+                        </div>
+                    )}
+                </div>
+            )}
 
             {factors && Object.keys(factors).length > 0 && (
-                <div className="space-y-2 pt-3 border-t border-border/40">
-                    <div className="flex items-center gap-1.5 text-[10px] font-medium text-muted-foreground uppercase tracking-wider">
-                        <Info className="h-3 w-3 opacity-70" />
-                        <span>{abstained ? "Evidence Quality" : "Confidence Factors"}</span>
+                <div className="space-y-2 border-t border-border/60 pt-3">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                        <Info className="h-3.5 w-3.5 opacity-70" aria-hidden="true" />
+                        <span>{abstained ? "Evidence quality" : "Confidence factors"}</span>
                     </div>
                     <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
                         {[
-                            ['Retrieval', factors.retrieval],
-                            ['Generation', factors.generation],
-                            ['Citations', factors.citation],
-                            ['Evidence', factors.evidence],
-                            ['Coverage', factors.coverage]
+                            ["Retrieval", factors.retrieval],
+                            ["Generation", factors.generation],
+                            ["Citations", factors.citation],
+                            ["Evidence", factors.evidence],
+                            ["Coverage", factors.coverage],
                         ].map(([label, value]) => {
-                            // Clamp value to 0-1 range to prevent negative or >100% display
                             const clampedValue = value !== undefined ? Math.max(0, Math.min(1, Number(value))) : undefined;
                             return (
                                 clampedValue !== undefined && (
-                                    <div key={String(label)} className="flex justify-between items-center group">
-                                        <span className="text-muted-foreground group-hover:text-foreground transition-colors">{label}</span>
+                                    <div key={String(label)} className="group flex items-center justify-between">
+                                        <span className="text-muted-foreground transition-colors group-hover:text-foreground">{label}</span>
                                         <div className="flex items-center gap-2">
-                                            <div className="w-12 h-1 bg-muted/40 rounded-full overflow-hidden">
+                                            <div className="h-1 w-12 overflow-hidden rounded-full bg-muted">
                                                 <div
-                                                    className={`h-full rounded-full transition-all duration-500 ${clampedValue > 0.7 ? 'bg-primary/70' : clampedValue > 0.4 ? 'bg-secondary' : 'bg-destructive/70'}`}
+                                                    className={`h-full rounded-full transition-[width] duration-200 ease-[var(--ease-out)] ${clampedValue > 0.7 ? "bg-primary/80" : clampedValue > 0.4 ? "bg-secondary" : "bg-destructive/80"}`}
                                                     style={{ width: `${clampedValue * 100}%` }}
                                                 />
                                             </div>
-                                            <span className="font-mono font-medium text-foreground/80 tabular-nums">{Math.round(clampedValue * 100)}%</span>
+                                            <span className="font-mono font-medium tabular-nums text-foreground/85">{Math.round(clampedValue * 100)}%</span>
                                         </div>
                                     </div>
                                 )
-                            )
+                            );
                         })}
                     </div>
                 </div>

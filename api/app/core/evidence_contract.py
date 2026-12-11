@@ -69,6 +69,14 @@ class EvidenceContract:
         'of', 'in', 'on', 'at', 'by', 'with', 'from', 'as', 'into', 'through',
     }
 
+    _SENTENCE_SPLIT_RE = re.compile(r'(?<=[.!?])\s+')
+    _WORD_RE = re.compile(r'\b[a-z]+\b')
+    _NUMBER_RE = re.compile(r"(?<!\w)[+-]?\d+(?:[,.]\d+)*(?:%)?")
+    _NEGATION_RE = re.compile(
+        r"\b(?:not|no|never|without|cannot|can't|won't|isn't|aren't|doesn't|didn't)\b",
+        re.IGNORECASE,
+    )
+
     def __init__(self, min_coverage: float = 0.7, min_overlap: float = 0.3):
         """Initialize evidence contract.
 
@@ -79,11 +87,39 @@ class EvidenceContract:
         self.min_coverage = min_coverage
         self.min_overlap = min_overlap
         self._patterns = [re.compile(p, re.IGNORECASE) for p in self.CLAIM_PATTERNS]
+        self._citation_verifier = CitationVerifier()
 
     def _tokenize(self, text: str) -> set[str]:
         """Tokenize and filter stopwords."""
-        words = re.findall(r'\b[a-z]+\b', text.lower())
+        words = self._WORD_RE.findall(text.lower())
         return {w for w in words if w not in self.STOPWORDS and len(w) > 2}
+
+    def _extract_numbers(self, text: str) -> set[str]:
+        return set(self._NUMBER_RE.findall(text))
+
+    def _is_negated(self, text: str) -> bool:
+        return bool(self._NEGATION_RE.search(text))
+
+    def _index_chunks(
+        self,
+        chunks: list[EvidenceChunk],
+    ) -> dict[str, list[tuple[str, set[str], set[str], bool]]]:
+        """Pre-tokenize chunk sentences once per verify_answer call."""
+        indexed: dict[str, list[tuple[str, set[str], set[str], bool]]] = {}
+        for chunk in chunks:
+            entries: list[tuple[str, set[str], set[str], bool]] = []
+            for sentence in self._SENTENCE_SPLIT_RE.split(chunk.snippet):
+                sent_terms = self._tokenize(sentence)
+                if not sent_terms:
+                    continue
+                entries.append((
+                    sentence.strip(),
+                    sent_terms,
+                    self._extract_numbers(sentence),
+                    self._is_negated(sentence),
+                ))
+            indexed[chunk.id] = entries
+        return indexed
 
     def extract_claims(self, text: str) -> list[str]:
         """Extract factual claims from generated text.
@@ -95,7 +131,7 @@ class EvidenceContract:
             List of extracted claim sentences
         """
         claims = []
-        sentences = re.split(r'(?<=[.!?])\s+', text)
+        sentences = self._SENTENCE_SPLIT_RE.split(text)
 
         for sentence in sentences:
             sentence = sentence.strip()
@@ -109,6 +145,41 @@ class EvidenceContract:
                     break
 
         return list(dict.fromkeys(claims))
+
+    def _find_supporting_span_indexed(
+        self,
+        claim: str,
+        chunks: list[EvidenceChunk],
+        chunk_index: dict[str, list[tuple[str, set[str], set[str], bool]]],
+        citations: list[tuple[str, str]] | None = None,
+    ) -> tuple[str | None, str | None, float]:
+        clean_claim = claim
+        extracted = citations if citations is not None else self._citation_verifier.extract_citations(claim)
+        for _, marker in extracted:
+            clean_claim = clean_claim.replace(marker, "")
+        claim_terms = self._tokenize(clean_claim)
+        if not claim_terms:
+            return (None, None, 0.0)
+
+        claim_numbers = self._extract_numbers(clean_claim)
+        claim_negated = self._is_negated(clean_claim)
+        best_match: tuple[str | None, str | None, float] = (None, None, 0.0)
+
+        for chunk in chunks:
+            for sentence_text, sent_terms, sent_numbers, sent_negated in chunk_index.get(chunk.id, ()):
+                # Lexical overlap alone cannot establish entailment. Reject
+                # obvious numerical and polarity mismatches conservatively.
+                if not claim_numbers.issubset(sent_numbers):
+                    continue
+                if claim_negated != sent_negated:
+                    continue
+                # This score is a lexical heuristic, not a probability of truth.
+                overlap = len(claim_terms & sent_terms) / len(claim_terms | sent_terms)
+
+                if overlap > best_match[2] and overlap > self.min_overlap:
+                    best_match = (sentence_text, chunk.id, overlap)
+
+        return best_match
 
     def find_supporting_span(
         self,
@@ -124,42 +195,8 @@ class EvidenceContract:
         Returns:
             Tuple of (supporting_span, chunk_id, confidence)
         """
-        clean_claim = claim
-        for _, marker in CitationVerifier().extract_citations(claim):
-            clean_claim = clean_claim.replace(marker, "")
-        claim_terms = self._tokenize(clean_claim)
-        if not claim_terms:
-            return (None, None, 0.0)
-
-        def numbers(text):
-            return set(re.findall(r"(?<!\w)[+-]?\d+(?:[,.]\d+)*(?:%)?", text))
-        negation = r"\b(?:not|no|never|without|cannot|can't|won't|isn't|aren't|doesn't|didn't)\b"
-        claim_numbers = numbers(clean_claim)
-        claim_negated = bool(re.search(negation, clean_claim, re.I))
-        best_match = (None, None, 0.0)
-
-        for chunk in chunks:
-            snippet = chunk.snippet
-            sentences = re.split(r'(?<=[.!?])\s+', snippet)
-
-            for sentence in sentences:
-                sent_terms = self._tokenize(sentence)
-                if not sent_terms:
-                    continue
-
-                # Lexical overlap alone cannot establish entailment. Reject
-                # obvious numerical and polarity mismatches conservatively.
-                if not claim_numbers.issubset(numbers(sentence)):
-                    continue
-                if claim_negated != bool(re.search(negation, sentence, re.I)):
-                    continue
-                # This score is a lexical heuristic, not a probability of truth.
-                overlap = len(claim_terms & sent_terms) / len(claim_terms | sent_terms)
-
-                if overlap > best_match[2] and overlap > self.min_overlap:
-                    best_match = (sentence.strip(), chunk.id, overlap)
-
-        return best_match
+        chunk_index = self._index_chunks(chunks)
+        return self._find_supporting_span_indexed(claim, chunks, chunk_index)
 
     def verify_answer(
         self,
@@ -179,15 +216,18 @@ class EvidenceContract:
         verified: list[ClaimVerification] = []
         unsupported: list[str] = []
 
+        valid_ids = self._citation_verifier.get_valid_chunk_ids(chunks)
+        chunk_index = self._index_chunks(chunks)
+
         for claim in claims:
-            verifier = CitationVerifier()
-            citations = verifier.extract_citations(claim)
-            valid_ids = verifier.get_valid_chunk_ids(chunks)
+            citations = self._citation_verifier.extract_citations(claim)
             valid_citations = all(value in valid_ids for value, _ in citations)
             cited_ids = {valid_ids[value] for value, _ in citations if value in valid_ids}
             candidate_chunks = ([chunk for chunk in chunks if chunk.id in cited_ids]
                                 if citations else chunks)
-            span, chunk_id, confidence = self.find_supporting_span(claim, candidate_chunks)
+            span, chunk_id, confidence = self._find_supporting_span_indexed(
+                claim, candidate_chunks, chunk_index, citations=citations
+            )
             is_supported = valid_citations and span is not None and confidence > 0.35
 
             verification = ClaimVerification(

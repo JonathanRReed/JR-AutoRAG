@@ -111,7 +111,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 output = Path(sys.argv[1])
@@ -149,7 +149,7 @@ def advisory_count(payload: dict[str, object]) -> int:
 
 manifest = {
     "schema_version": "jr_autorag_supply_chain_v1",
-    "generated_at": datetime.now(UTC).isoformat(),
+    "generated_at": datetime.now(timezone.utc).isoformat(),
     "audit_level": audit_level,
     "python": {
         "sbom_format": python_sbom.get("bomFormat"),

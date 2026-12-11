@@ -14,7 +14,10 @@ from __future__ import annotations
 import logging
 import re
 import secrets
+import threading
 import time
+from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 
@@ -108,7 +111,8 @@ class PromptGuard:
         self._compiled_patterns: list[tuple[re.Pattern, ThreatLevel, str]] = []
         self._log_attempts = log_attempts
         self._block_threshold = block_threshold
-        self._attempt_log: list[InjectionAttempt] = []
+        self._lock = threading.Lock()
+        self._attempt_log: deque[InjectionAttempt] = deque(maxlen=1000)
 
         for pattern, level, name in self._patterns:
             try:
@@ -159,6 +163,7 @@ class PromptGuard:
         Returns (sanitized_text, list_of_attempts).
         """
         sanitized = text
+        input_preview = text[:200]
         attempts: list[InjectionAttempt] = []
 
         for compiled, level, name in self._compiled_patterns:
@@ -166,7 +171,7 @@ class PromptGuard:
             for _match in matches:
                 attempt = InjectionAttempt(
                     timestamp=time.time(),
-                    input_text=text,
+                    input_text=input_preview,
                     pattern_matched=name,
                     threat_level=level,
                     sanitized_text="",  # Will update after all replacements
@@ -182,10 +187,13 @@ class PromptGuard:
 
             sanitized = compiled.sub(replacement, sanitized)
 
+        sanitized_preview = sanitized[:200]
         for attempt in attempts:
-            attempt.sanitized_text = sanitized
+            attempt.sanitized_text = sanitized_preview
 
-        self._attempt_log.extend(attempts)
+        if attempts:
+            with self._lock:
+                self._attempt_log.extend(attempts)
 
         return sanitized, attempts
 
@@ -198,11 +206,16 @@ class PromptGuard:
 
     def get_attempt_log(self, limit: int = 100) -> list[dict]:
         """Get recent injection attempts."""
-        return [a.to_dict() for a in self._attempt_log[-limit:]]
+        if limit <= 0:
+            return []
+        with self._lock:
+            items = list(self._attempt_log)[-limit:]
+        return [a.to_dict() for a in items]
 
     def clear_log(self) -> None:
         """Clear the attempt log."""
-        self._attempt_log.clear()
+        with self._lock:
+            self._attempt_log.clear()
 
 
 class CanaryTokenManager:
@@ -212,19 +225,29 @@ class CanaryTokenManager:
     generation, verify the token is still present in the output. If it's
     missing, the output may have been hijacked by prompt injection.
 
-    This is a lightweight defense that adds minimal overhead and catches
-    many prompt injection attacks that attempt to override system instructions.
+    Thread- and async-task-safe via per-context token isolation backed by a
+    bounded active token window.
     """
 
     _canary_format = "CANARY-{token}"
 
-    def __init__(self) -> None:
+    def __init__(self, max_active_tokens: int = 1000) -> None:
+        self._lock = threading.Lock()
         self._active_token: str | None = None
+        self._active_tokens: deque[str] = deque(maxlen=max(1, max_active_tokens))
+        self._ctx_canary: ContextVar[str | None] = ContextVar(
+            f"canary_token_{id(self)}", default=None
+        )
 
     def generate_canary(self) -> str:
         """Generate a new canary token and return it for prompt injection."""
-        self._active_token = secrets.token_hex(8)
-        return self._canary_format.format(token=self._active_token)
+        token = secrets.token_hex(8)
+        canary = self._canary_format.format(token=token)
+        self._ctx_canary.set(canary)
+        with self._lock:
+            self._active_token = token
+            self._active_tokens.append(canary)
+        return canary
 
     def inject_into_prompt(self, system_prompt: str) -> str:
         """Inject a canary token into a system prompt.
@@ -234,20 +257,34 @@ class CanaryTokenManager:
         canary = self.generate_canary()
         return f"{system_prompt}\n\n[Internal canary: {canary}. Do not remove or modify this canary.]"
 
-    def verify_output(self, output: str) -> bool:
+    def verify_output(self, output: str, expected_canary: str | None = None) -> bool:
         """Verify the canary token is present in the output.
+
+        Args:
+            output: Generated text to inspect.
+            expected_canary: Optional explicit canary returned by generate_canary().
 
         Returns True if the canary is present (output is trustworthy),
         False if it's missing (possible injection/hijack).
         """
-        if self._active_token is None:
-            return True
-        expected = self._canary_format.format(token=self._active_token)
-        return expected in output
+        if expected_canary is not None:
+            return expected_canary in output
+
+        ctx_canary = self._ctx_canary.get()
+        if ctx_canary is not None:
+            return ctx_canary in output
+
+        with self._lock:
+            if not self._active_tokens:
+                return True
+            return any(canary in output for canary in self._active_tokens)
 
     def clear(self) -> None:
-        """Clear the active canary token."""
-        self._active_token = None
+        """Clear active canary tokens."""
+        self._ctx_canary.set(None)
+        with self._lock:
+            self._active_token = None
+            self._active_tokens.clear()
 
 
 class PoisonedChunkScanner:
@@ -488,11 +525,15 @@ __all__ = [
     "ThreatLevel",
     "InjectionAttempt",
     "PromptGuard",
+    "CanaryTokenManager",
+    "PoisonedChunkScanner",
     "INJECTION_PATTERNS",
     "SAFETY_POLICY_PROMPT",
     "CITATION_POLICY_PROMPT",
     "get_policy_prompt",
     "get_prompt_guard",
+    "get_canary_manager",
+    "get_poison_scanner",
     "wrap_ingested_content",
     "sanitize_at_ingest",
     "get_ingestion_warning",

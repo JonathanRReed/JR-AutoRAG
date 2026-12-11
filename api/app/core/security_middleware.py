@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import os
 import time
+from collections import deque
 from collections.abc import Callable
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -52,6 +53,11 @@ ROUTE_SCOPES = {
     "/api/cache/rebuild": "admin",
     "/api/metrics/presets/clear": "admin",
     "/monitoring/cache/clear": "admin",
+    "/monitoring/watchers/scan": "admin",
+    "/monitoring/watchers/dirs": "admin",
+    "/monitoring/watchers/config": "admin",
+    "/monitoring/watchers": "read",
+    "/monitoring/stream": "read",
     "/rag/audit": "admin",
     "/retention": "admin",
     "/query": "read",
@@ -64,7 +70,6 @@ ROUTE_SCOPES = {
     "/install": "read",
     "/onboarding": "read",
     "/monitoring": "read",
-    "/api/traces": "read",
     "/api/artifacts": "read",
     "/api/cache": "read",
     "/api/metrics": "read",
@@ -81,6 +86,8 @@ ROUTE_TIMEOUTS = {
     "/query/stream": 300,
     "/documents/upload": 600,
     "/evaluation/run": 900,
+    "/monitoring/watchers/scan": 300,
+    "/monitoring/stream": 300,
     "default": 60,
 }
 
@@ -106,6 +113,8 @@ def _resolve_required_scope(path: str, method: str) -> str | None:
     read_methods = {"GET", "HEAD", "OPTIONS"}
     method = method.upper()
     if path.startswith("/monitoring/traces") or path.startswith("/api/traces"):
+        return "admin"
+    if path.startswith("/monitoring/watchers") and method not in read_methods:
         return "admin"
     if path in {"/query/traces", "/query/cancel"}:
         return "admin"
@@ -237,37 +246,49 @@ async def verify_api_key(
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """Middleware that enforces rate limiting per client."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, limiter=None) -> None:
         super().__init__(app)
-        self.limiter = get_rate_limiter()
+        self._limiter = limiter
+
+    @property
+    def limiter(self):
+        return self._limiter if self._limiter is not None else get_rate_limiter()
+
+    @limiter.setter
+    def limiter(self, value) -> None:
+        self._limiter = value
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         if request.url.path in {"/healthz", "/readyz"} or request.method == "OPTIONS":
             return await call_next(request)
 
         api_key = request.headers.get("X-API-Key", "")
-        if api_key:
-            # Use hash of API key instead of plaintext prefix for rate limiting
+        auth = get_auth()
+        if api_key and auth.require_auth() and auth.verify(api_key, required_scope=None):
+            # Only key on a verified, enabled API key; otherwise prevent
+            # unverified random X-API-Key headers from bypassing IP rate limits.
             rate_key = f"key:{hashlib.sha256(api_key.encode()).hexdigest()[:16]}"
         else:
             client_ip = request.client.host if request.client else "unknown"
             rate_key = f"ip:{client_ip}"
 
-        if not self.limiter.allow(rate_key):
-            wait_time = self.limiter.get_wait_time(rate_key)
+        limiter = self.limiter
+        if not limiter.allow(rate_key):
+            wait_time = limiter.get_wait_time(rate_key)
             return Response(
                 content=f"Rate limit exceeded. Retry after {wait_time:.1f} seconds.",
                 status_code=429,
                 headers={
                     "Retry-After": str(int(wait_time) + 1),
                     "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Limit": str(limiter._requests_per_minute),
                 },
             )
 
         response = await call_next(request)
-        remaining = self.limiter.get_remaining(rate_key)
+        remaining = limiter.get_remaining(rate_key)
         response.headers["X-RateLimit-Remaining"] = str(remaining)
-        response.headers["X-RateLimit-Limit"] = str(self.limiter._requests_per_minute)
+        response.headers["X-RateLimit-Limit"] = str(limiter._requests_per_minute)
 
         return response
 
@@ -284,8 +305,27 @@ class ExposedDocsBlockerMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+class _RequestTooLargeError(Exception):
+    """Internal signal raised when a streamed request exceeds MAX_REQUEST_SIZE."""
+
+
+def _contains_too_large_error(exc: BaseException) -> bool:
+    if isinstance(exc, _RequestTooLargeError):
+        return True
+    if isinstance(exc, BaseExceptionGroup):
+        return any(_contains_too_large_error(sub) for sub in exc.exceptions)
+    return False
+
+
 class RequestSizeLimitMiddleware:
-    """Enforce the body limit against declared and actually received bytes."""
+    """Enforce the body limit against declared and actually received bytes.
+
+    Uses a bounded prefix pre-read (up to ``min(MAX_REQUEST_SIZE, 64 KiB)``) so
+    small/oversized-prefix payloads are rejected before invoking downstream,
+    followed by zero-buffer streaming byte counting for larger uploads.
+    """
+
+    PREREAD_LIMIT_BYTES = 64 * 1024
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -300,43 +340,89 @@ class RequestSizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        headers = {key.lower(): value for key, value in scope.get("headers", [])}
-        declared_length = headers.get(b"content-length")
-        if declared_length is not None:
-            try:
-                declared_size = int(declared_length)
-            except ValueError:
-                await Response(content="Invalid Content-Length header.", status_code=400)(scope, receive, send)
+        max_request_size = MAX_REQUEST_SIZE
+
+        # Smuggling-safe Content-Length inspection: examine every header occurrence.
+        content_length_values = [
+            value for key, value in scope.get("headers", []) if key.lower() == b"content-length"
+        ]
+        if content_length_values:
+            parsed_lengths: list[int] = []
+            for raw_value in content_length_values:
+                stripped = raw_value.strip()
+                if not stripped or not stripped.isdigit():
+                    await Response(
+                        content="Invalid Content-Length header.", status_code=400
+                    )(scope, receive, send)
+                    return
+                parsed_lengths.append(int(stripped))
+            if len(set(parsed_lengths)) > 1:
+                await Response(
+                    content="Conflicting Content-Length headers.", status_code=400
+                )(scope, receive, send)
                 return
-            if declared_size < 0:
-                await Response(content="Invalid Content-Length header.", status_code=400)(scope, receive, send)
-                return
-            if declared_size > MAX_REQUEST_SIZE:
+            if parsed_lengths[0] > max_request_size:
                 await self._reject(scope, receive, send)
                 return
 
-        buffered: list[Message] = []
+        preread_limit = min(max_request_size, self.PREREAD_LIMIT_BYTES)
+        preread: deque[Message] = deque()
         received_size = 0
         while True:
             message = await receive()
-            buffered.append(message)
-            if message["type"] == "http.disconnect":
+            preread.append(message)
+            msg_type = message["type"]
+            if msg_type == "http.disconnect":
                 break
-            if message["type"] != "http.request":
+            if msg_type != "http.request":
                 continue
             received_size += len(message.get("body", b""))
-            if received_size > MAX_REQUEST_SIZE:
+            if received_size > max_request_size:
                 await self._reject(scope, receive, send)
                 return
             if not message.get("more_body", False):
                 break
+            if received_size >= preread_limit and preread_limit < max_request_size:
+                break
 
-        async def replay_receive() -> Message:
-            if buffered:
-                return buffered.pop(0)
-            return await receive()
+        response_started = False
+        limit_exceeded = False
 
-        await self.app(scope, replay_receive, send)
+        async def counting_receive() -> Message:
+            nonlocal received_size, limit_exceeded
+            if preread:
+                return preread.popleft()
+            message = await receive()
+            if message["type"] == "http.request":
+                received_size += len(message.get("body", b""))
+                if received_size > max_request_size:
+                    limit_exceeded = True
+                    raise _RequestTooLargeError
+            return message
+
+        async def guarded_send(message: Message) -> None:
+            nonlocal response_started
+            if limit_exceeded:
+                raise _RequestTooLargeError
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, counting_receive, guarded_send)
+        except _RequestTooLargeError:
+            if not response_started:
+                await self._reject(scope, receive, send)
+            return
+        except Exception as exc:
+            if limit_exceeded and (_contains_too_large_error(exc) or not response_started):
+                if not response_started:
+                    await self._reject(scope, receive, send)
+                return
+            raise
+
+        if limit_exceeded and not response_started:
+            await self._reject(scope, receive, send)
 
     @staticmethod
     async def _reject(scope: Scope, receive: Receive, send: Send) -> None:
@@ -405,6 +491,8 @@ class TimeoutMiddleware(BaseHTTPMiddleware):
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     """Middleware that adds security headers to responses."""
 
+    _DOCS_CSP_EXEMPT_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc"})
+
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         response = await call_next(request)
 
@@ -412,27 +500,40 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["X-XSS-Protection"] = "1; mode=block"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
 
-        if not request.url.path.startswith("/docs"):
+        if not (request.url.path in self._DOCS_CSP_EXEMPT_PATHS and not is_exposed_mode()):
             response.headers["Content-Security-Policy"] = "default-src 'none'"
 
         return response
 
 
-def configure_security(app: FastAPI, *, strict: bool = False) -> None:
+def configure_security(
+    app: FastAPI,
+    *,
+    strict: bool = False,
+    include_security_headers: bool = True,
+) -> None:
     """Configure all security middleware for the application.
 
     Args:
         app: FastAPI application instance
         strict: If True, enable stricter security (for production)
+        include_security_headers: If True, add SecurityHeadersMiddleware outermost
+            here. Set False when the caller adds CORSMiddleware and then adds
+            SecurityHeadersMiddleware outermost itself.
     """
-    # Add middleware in reverse order (last added runs first)
-    app.add_middleware(SecurityHeadersMiddleware)
+    # Starlette executes middleware in LIFO order (last added is outermost).
+    # Innermost -> outermost:
+    # Timeout -> RequestSizeLimit -> RateLimit -> ExposedDocsBlocker -> UnsafeOriginGuard
+    # (-> CORSMiddleware in main.py) -> SecurityHeadersMiddleware (outermost).
     app.add_middleware(TimeoutMiddleware)
     app.add_middleware(RequestSizeLimitMiddleware)
     app.add_middleware(RateLimitMiddleware)
     app.add_middleware(ExposedDocsBlockerMiddleware)
     app.add_middleware(UnsafeOriginGuardMiddleware)
+    if include_security_headers:
+        app.add_middleware(SecurityHeadersMiddleware)
 
     auth = get_auth()
     rate_limiter = get_rate_limiter()

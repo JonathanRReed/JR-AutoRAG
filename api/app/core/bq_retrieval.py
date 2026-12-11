@@ -12,6 +12,9 @@ from __future__ import annotations
 
 from ..embedding_profiles import encode_query, embedding_fingerprint
 
+import asyncio
+import concurrent.futures
+import inspect
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -135,6 +138,7 @@ class BQRetrievalConfig:
 
     two_stage_enabled: bool = False
     stage1_candidates: int = 50  # Binary search returns top N
+    bq_hybrid_shortlist: bool = False
 
     fallback_enabled: bool = True
     fallback_distance_threshold: float = 500.0  # Hamming distance threshold
@@ -153,6 +157,7 @@ class BQRetrievalConfig:
             "top_k": self.top_k,
             "two_stage_enabled": self.two_stage_enabled,
             "stage1_candidates": self.stage1_candidates,
+            "bq_hybrid_shortlist": self.bq_hybrid_shortlist,
             "fallback_enabled": self.fallback_enabled,
             "fallback_distance_threshold": self.fallback_distance_threshold,
             "fallback_min_results": self.fallback_min_results,
@@ -454,7 +459,36 @@ class BQRetrievalService:
 
         search_start = time.perf_counter()
 
-        results = self._float32_engine.retrieve(query, k=k)
+        doc_ids: list[str] | None = None
+        if filters:
+            raw_doc_ids = filters.get("document_ids") or filters.get("doc_id")
+            if isinstance(raw_doc_ids, str):
+                doc_ids = [raw_doc_ids]
+            elif isinstance(raw_doc_ids, (list, tuple, set)):
+                doc_ids = [str(d) for d in raw_doc_ids]
+
+        if hasattr(self._float32_engine, "query") and callable(
+            self._float32_engine.query
+        ):
+            query_call = self._float32_engine.query(
+                query, top_k=k, document_ids=doc_ids
+            )
+            if inspect.isawaitable(query_call):
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    results = asyncio.run(query_call)
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        results = pool.submit(asyncio.run, query_call).result()
+            else:
+                results = query_call
+        elif hasattr(self._float32_engine, "retrieve") and callable(
+            self._float32_engine.retrieve
+        ):
+            results = self._float32_engine.retrieve(query, k=k)
+        else:
+            raise RuntimeError("Float32 engine has no query or retrieve method")
 
         timings.t_milvus_search_ms = (time.perf_counter() - search_start) * 1000
 
@@ -647,8 +681,11 @@ class BQRetrievalService:
             self._milvus_store.clear()
             self._milvus_initialized = False
 
-        if (mode is None or mode == RetrievalModeV2.FLOAT32) and self._float32_engine and hasattr(self._float32_engine, 'clear'):
-            self._float32_engine.clear()
+        if (mode is None or mode == RetrievalModeV2.FLOAT32) and self._float32_engine:
+            if hasattr(self._float32_engine, "clear"):
+                self._float32_engine.clear()
+            elif hasattr(self._float32_engine, "clear_cache"):
+                self._float32_engine.clear_cache()
 
 
 def get_bq_retrieval_service(

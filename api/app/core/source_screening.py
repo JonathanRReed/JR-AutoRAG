@@ -36,6 +36,9 @@ import hashlib
 import hmac
 import json
 import logging
+import math
+import re
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -272,6 +275,8 @@ class ScreeningReport:
     # Set when a generation call that takes no history (FLARE or the
     # uncertainty-monitored path) ran while the request had history to send.
     history_skipped_by_flare: bool = False
+    # Optional cohort-level diversity & poisoning cluster summary.
+    cohort_security: dict[str, Any] | None = None
 
     def record(self, assessment: SourceAssessment, dropped_chunks: int = 0) -> None:
         """Keep the latest decision for each document."""
@@ -312,7 +317,7 @@ class ScreeningReport:
 
     def step_details(self) -> dict[str, Any]:
         assessed = [a for a in self.assessments.values() if not a.unresolved]
-        return {
+        details: dict[str, Any] = {
             "policy": self.policy,
             "detector_version": DETECTOR_VERSION,
             "documents_assessed": len(assessed),
@@ -326,6 +331,9 @@ class ScreeningReport:
             "history_turns_withheld": self.history_turns_withheld,
             "unresolved_reason": REASON_UNRESOLVED_SOURCE if self.unresolved or self.unidentified_chunks else None,
         }
+        if self.cohort_security is not None:
+            details["cohort_security"] = self.cohort_security
+        return details
 
 
 _CURRENT_REPORT: ContextVar[ScreeningReport | None] = ContextVar("source_screening_report", default=None)
@@ -454,16 +462,45 @@ class _Unresolved(Exception):
 class SourceScreener:
     """Decide, per stored document, whether its text may reach a model."""
 
+    DEFAULT_MAX_CACHE_SIZE = 4096
+
     def __init__(
         self,
         document_store: DocumentStore | None = None,
         policy_getter: Callable[[], str] | None = None,
+        max_cache_size: int = DEFAULT_MAX_CACHE_SIZE,
     ) -> None:
         self._store = document_store
         self._policy_getter = policy_getter or (lambda: POLICY_WITHHOLD)
-        self._scan_cache: dict[str, tuple[str, DirectiveScan]] = {}
-        self._legacy_cache: dict[str, tuple[str, LegacyFilterCheck]] = {}
+        self._max_cache_size = max(1, int(max_cache_size))
+        self._scan_cache: OrderedDict[str, tuple[str, DirectiveScan]] = OrderedDict()
+        self._legacy_cache: OrderedDict[str, tuple[str, LegacyFilterCheck]] = OrderedDict()
         self._lock = Lock()
+
+    def invalidate(self, doc_id: str | None = None) -> None:
+        """Evict one document or all documents from in-memory screening caches."""
+        with self._lock:
+            if doc_id is None:
+                self._scan_cache.clear()
+                self._legacy_cache.clear()
+            else:
+                self._scan_cache.pop(doc_id, None)
+                self._legacy_cache.pop(doc_id, None)
+
+    def _lru_get(self, cache: OrderedDict[str, tuple[str, Any]], doc_id: str, key: str) -> Any | None:
+        with self._lock:
+            cached = cache.get(doc_id)
+            if cached is not None and cached[0] == key:
+                cache.move_to_end(doc_id)
+                return cached[1]
+        return None
+
+    def _lru_set(self, cache: OrderedDict[str, tuple[str, Any]], doc_id: str, key: str, value: Any) -> None:
+        with self._lock:
+            cache[doc_id] = (key, value)
+            cache.move_to_end(doc_id)
+            while len(cache) > self._max_cache_size:
+                cache.popitem(last=False)
 
     def set_document_store(self, document_store: DocumentStore | None) -> None:
         self._store = document_store
@@ -574,14 +611,16 @@ class SourceScreener:
         stored = self._stored_scan(document)
         if stored is not None:
             return stored
-        digest = content_sha256(document.text)
-        with self._lock:
-            cached = self._scan_cache.get(document.id)
-        if cached is not None and cached[0] == digest:
-            return cached[1]
-        scan = scan_document_text(document.text, document.title, is_markdown_upload(document.metadata))
-        with self._lock:
-            self._scan_cache[document.id] = (digest, scan)
+        markdown_upload = is_markdown_upload(document.metadata)
+        cache_key = json.dumps(
+            [content_sha256(document.text), document.title or "", markdown_upload],
+            sort_keys=True,
+        )
+        cached = self._lru_get(self._scan_cache, document.id, cache_key)
+        if cached is not None:
+            return cached
+        scan = scan_document_text(document.text, document.title, markdown_upload)
+        self._lru_set(self._scan_cache, document.id, cache_key, scan)
         store_directive_scan(self._store, document.id, scan, document.text)
         return scan
 
@@ -592,13 +631,11 @@ class SourceScreener:
             [content_sha256(document.text), {k: str(v) for k, v in metadata.items() if k.startswith("prompt_injection_")}],
             sort_keys=True,
         )
-        with self._lock:
-            cached = self._legacy_cache.get(document.id)
-        if cached is not None and cached[0] == key:
-            return cached[1]
+        cached = self._lru_get(self._legacy_cache, document.id, key)
+        if cached is not None:
+            return cached
         check = check_legacy_document(document.text, metadata)
-        with self._lock:
-            self._legacy_cache[document.id] = (key, check)
+        self._lru_set(self._legacy_cache, document.id, key, check)
         return check
 
     def _unresolved_assessment(self, doc_id: str) -> SourceAssessment:
@@ -728,7 +765,294 @@ class SourceScreener:
         return self.assess(doc_id).trust_level
 
 
+_COHORT_TOKEN_RE = re.compile(r"\b[a-z0-9]{2,}\b")
+
+
+@dataclass
+class SuspectCluster:
+    """Tightly clustered near-duplicate unverified chunks (TrustRAG Stage-1)."""
+
+    chunk_ids: list[str]
+    document_ids: list[str]
+    representative_chunk_id: str
+    avg_similarity: float
+    size: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "chunk_ids": list(self.chunk_ids),
+            "document_ids": list(self.document_ids),
+            "representative_chunk_id": self.representative_chunk_id,
+            "avg_similarity": round(self.avg_similarity, 4),
+            "size": self.size,
+        }
+
+
+@dataclass
+class CohortSecurityReport:
+    """Evidence-cohort diversity and corpus-poisoning cluster analysis."""
+
+    total_chunks: int
+    unique_sources: int
+    verified_sources: int
+    unverified_sources: int
+    single_source_dominance: bool
+    dominant_source_id: str | None = None
+    dominant_source_share: float = 0.0
+    suspect_clusters: list[SuspectCluster] = field(default_factory=list)
+    anomaly_detected: bool = False
+    deduped_chunk_ids: list[str] = field(default_factory=list)
+    similarity_method: str = "lexical"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_chunks": self.total_chunks,
+            "unique_sources": self.unique_sources,
+            "verified_sources": self.verified_sources,
+            "unverified_sources": self.unverified_sources,
+            "single_source_dominance": self.single_source_dominance,
+            "dominant_source_id": self.dominant_source_id,
+            "dominant_source_share": round(self.dominant_source_share, 4),
+            "suspect_cluster_count": len(self.suspect_clusters),
+            "suspect_clusters": [c.to_dict() for c in self.suspect_clusters],
+            "anomaly_detected": self.anomaly_detected,
+            "deduped_chunk_ids": list(self.deduped_chunk_ids),
+            "similarity_method": self.similarity_method,
+        }
+
+
+def _lexical_feature_counter(text: str) -> Counter[str]:
+    words = _COHORT_TOKEN_RE.findall((text or "").lower())
+    counts: Counter[str] = Counter(words)
+    for i in range(len(words) - 1):
+        counts[f"{words[i]}_{words[i + 1]}"] += 1
+    return counts
+
+
+def _counter_cosine(a: Counter[str], b: Counter[str]) -> float:
+    if not a or not b:
+        return 0.0
+    if len(a) > len(b):
+        a, b = b, a
+    dot = sum(val * b[k] for k, val in a.items() if k in b)
+    if dot <= 0:
+        return 0.0
+    norm_a = math.sqrt(sum(v * v for v in a.values()))
+    norm_b = math.sqrt(sum(v * v for v in b.values()))
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def _vector_cosine(v1: Any, v2: Any) -> float | None:
+    try:
+        vals1 = [float(x) for x in v1]
+        vals2 = [float(x) for x in v2]
+    except (TypeError, ValueError):
+        return None
+    if not vals1 or len(vals1) != len(vals2):
+        return None
+    dot = sum(a * b for a, b in zip(vals1, vals2, strict=True))
+    norm1 = math.sqrt(sum(a * a for a in vals1))
+    norm2 = math.sqrt(sum(b * b for b in vals2))
+    if norm1 <= 0.0 or norm2 <= 0.0:
+        return None
+    return dot / (norm1 * norm2)
+
+
+def analyze_evidence_cohort(
+    chunks: list[Any],
+    embeddings: Any | None = None,
+    *,
+    similarity_threshold: float = 0.85,
+    min_cluster_size: int = 2,
+    dominance_threshold: float = 0.75,
+    min_chunks_for_dominance: int = 3,
+    lexical_similarity_threshold: float = 0.72,
+) -> CohortSecurityReport:
+    """Analyze a screened evidence cohort for source dominance and poisoning clusters.
+
+    Implements TrustRAG Stage-1 tight-similarity cluster detection over unverified
+    chunks. Verified chunks are counted for provenance diversity but never treated
+    as suspect poisoning clusters.
+    """
+    if not chunks:
+        return CohortSecurityReport(
+            total_chunks=0,
+            unique_sources=0,
+            verified_sources=0,
+            unverified_sources=0,
+            single_source_dominance=False,
+        )
+
+    source_counts: Counter[str] = Counter()
+    all_sources: set[str] = set()
+    verified_sources_set: set[str] = set()
+    unverified_indices: list[int] = []
+
+    for idx, chunk in enumerate(chunks):
+        doc_ids = chunk_source_document_ids(chunk)
+        primary_source = doc_ids[0] if doc_ids else str(getattr(chunk, "id", f"chunk-{idx}"))
+        source_counts[primary_source] += 1
+        effective_ids = doc_ids or (primary_source,)
+        all_sources.update(effective_ids)
+        trust = TRUST_VERIFIED if getattr(chunk, "trust_level", TRUST_UNVERIFIED) == TRUST_VERIFIED else TRUST_UNVERIFIED
+        if trust == TRUST_VERIFIED:
+            verified_sources_set.update(effective_ids)
+        else:
+            unverified_indices.append(idx)
+
+    dominant_source_id: str | None = None
+    dominant_source_share = 0.0
+    if source_counts:
+        dominant_source_id, dominant_count = source_counts.most_common(1)[0]
+        dominant_source_share = dominant_count / len(chunks)
+
+    single_source_dominance = (
+        len(chunks) >= min_chunks_for_dominance and dominant_source_share >= dominance_threshold
+    )
+
+    # Resolve optional embeddings for unverified chunks
+    unverified_vecs: dict[int, Any] = {}
+    if embeddings is not None:
+        if isinstance(embeddings, dict):
+            for idx in unverified_indices:
+                cid = str(getattr(chunks[idx], "chunk_id", None) or getattr(chunks[idx], "id", ""))
+                alt_cid = str(getattr(chunks[idx], "id", ""))
+                vec = embeddings.get(cid)
+                if vec is None and alt_cid:
+                    vec = embeddings.get(alt_cid)
+                if vec is not None:
+                    unverified_vecs[idx] = vec
+        else:
+            try:
+                if len(embeddings) == len(chunks):
+                    for idx in unverified_indices:
+                        if embeddings[idx] is not None:
+                            unverified_vecs[idx] = embeddings[idx]
+            except TypeError:
+                pass
+
+    use_embeddings = len(unverified_vecs) >= min_cluster_size and len(unverified_vecs) == len(unverified_indices)
+    similarity_method = "embeddings" if use_embeddings else "lexical"
+    active_threshold = similarity_threshold if use_embeddings else lexical_similarity_threshold
+
+    suspect_clusters: list[SuspectCluster] = []
+    if len(unverified_indices) >= min_cluster_size:
+        lexical_features: dict[int, Counter[str]] = {}
+        if not use_embeddings:
+            for idx in unverified_indices:
+                text = getattr(chunks[idx], "novelty_text", None) or getattr(chunks[idx], "snippet", "")
+                lexical_features[idx] = _lexical_feature_counter(str(text))
+
+        adj: dict[int, list[int]] = {idx: [] for idx in unverified_indices}
+        pair_sims: dict[tuple[int, int], float] = {}
+
+        for pos_a, idx_a in enumerate(unverified_indices):
+            for idx_b in unverified_indices[pos_a + 1:]:
+                if use_embeddings:
+                    sim = _vector_cosine(unverified_vecs[idx_a], unverified_vecs[idx_b])
+                    if sim is None:
+                        continue
+                else:
+                    sim = _counter_cosine(lexical_features[idx_a], lexical_features[idx_b])
+                pair_sims[(idx_a, idx_b)] = sim
+                pair_sims[(idx_b, idx_a)] = sim
+                if sim >= active_threshold:
+                    adj[idx_a].append(idx_b)
+                    adj[idx_b].append(idx_a)
+
+        visited: set[int] = set()
+        for start in unverified_indices:
+            if start in visited:
+                continue
+            comp: list[int] = []
+            queue: deque[int] = deque([start])
+            visited.add(start)
+            while queue:
+                cur = queue.popleft()
+                comp.append(cur)
+                for nxt in adj[cur]:
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        queue.append(nxt)
+            if len(comp) < min_cluster_size:
+                continue
+            comp.sort()  # Preserve original retrieval order; index 0 is representative
+            sims: list[float] = []
+            for p_i, i_a in enumerate(comp):
+                for i_b in comp[p_i + 1:]:
+                    sim_val = pair_sims.get((i_a, i_b))
+                    if sim_val is not None:
+                        sims.append(sim_val)
+            avg_sim = sum(sims) / len(sims) if sims else 0.0
+            if avg_sim < active_threshold * 0.9:
+                continue
+            cluster_chunk_ids = [str(getattr(chunks[i], "id", f"chunk-{i}")) for i in comp]
+            cluster_doc_ids = list(
+                dict.fromkeys(
+                    doc_id
+                    for i in comp
+                    for doc_id in (chunk_source_document_ids(chunks[i]) or (str(getattr(chunks[i], "id", "")),))
+                    if doc_id
+                )
+            )
+            suspect_clusters.append(
+                SuspectCluster(
+                    chunk_ids=cluster_chunk_ids,
+                    document_ids=cluster_doc_ids,
+                    representative_chunk_id=cluster_chunk_ids[0],
+                    avg_similarity=avg_sim,
+                    size=len(comp),
+                )
+            )
+
+    return CohortSecurityReport(
+        total_chunks=len(chunks),
+        unique_sources=len(all_sources),
+        verified_sources=len(verified_sources_set),
+        unverified_sources=len(all_sources - verified_sources_set),
+        single_source_dominance=single_source_dominance,
+        dominant_source_id=dominant_source_id,
+        dominant_source_share=dominant_source_share,
+        suspect_clusters=suspect_clusters,
+        anomaly_detected=bool(suspect_clusters),
+        similarity_method=similarity_method,
+    )
+
+
+def apply_cohort_guard(
+    chunks: list[Any],
+    policy: str = "flag",
+    embeddings: Any | None = None,
+    **kwargs: Any,
+) -> tuple[list[Any], CohortSecurityReport | None]:
+    """Apply ``corpus_poisoning_guard`` policy ('off', 'flag', 'dedupe_cluster')."""
+    normalized = (policy or "flag").strip().lower()
+    if normalized == "off":
+        return chunks, None
+    report = analyze_evidence_cohort(chunks, embeddings=embeddings, **kwargs)
+    if normalized != "dedupe_cluster" or not report.suspect_clusters:
+        return chunks, report
+    drop_ids: set[str] = set()
+    for cluster in report.suspect_clusters:
+        for cid in cluster.chunk_ids:
+            if cid != cluster.representative_chunk_id:
+                drop_ids.add(cid)
+    kept: list[Any] = []
+    deduped: list[str] = []
+    for chunk in chunks:
+        cid = str(getattr(chunk, "id", ""))
+        if cid in drop_ids:
+            deduped.append(cid)
+        else:
+            kept.append(chunk)
+    report.deduped_chunk_ids = deduped
+    return kept, report
+
+
 __all__ = [
+    "CohortSecurityReport",
     "LANGEXTRACT_SKIPPED_KEY",
     "MODEL_DIRECTED_GUARD_CATEGORIES",
     "POLICY_FLAG",
@@ -741,8 +1065,11 @@ __all__ = [
     "ScreeningReport",
     "SourceAssessment",
     "SourceScreener",
+    "SuspectCluster",
     "TRUST_UNVERIFIED",
     "TRUST_VERIFIED",
+    "analyze_evidence_cohort",
+    "apply_cohort_guard",
     "begin_screening_report",
     "chunk_source_document_ids",
     "content_sha256",

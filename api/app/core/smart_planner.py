@@ -556,13 +556,16 @@ class SmartPlanner:
             'diversity': strategy.get('diversity', defaults.diversity),
             'iterative': strategy.get('iterative', False),
             'max_hops': strategy.get('max_hops', 1),
-            'sparse_weight': strategy.get('sparse_weight', defaults.sparse_weight),
             'title_boost': strategy.get('title_boost', defaults.title_boost),
             'heading_boost': strategy.get('heading_boost', defaults.heading_boost),
             'proximity_weight': strategy.get('proximity_weight', defaults.proximity_weight),
             'recency_weight': defaults.recency_weight,
             'recency_half_life_days': defaults.recency_half_life_days,
         }
+        # Only include sparse_weight when the strategy explicitly overrides it
+        # so AutoHybridWeights in HybridRetrievalEngine is not bypassed.
+        if 'sparse_weight' in strategy:
+            params['sparse_weight'] = strategy['sparse_weight']
 
         if complexity > 0.7:
             params['dense_k'] = min(40, int(params['dense_k'] * 1.3))
@@ -687,23 +690,27 @@ Be concise, deterministic, and follow the format exactly.""",
             complexity_score=complexity,
         )
 
-    def plan(self, query: str) -> RetrievalPlan:
+    def plan(self, query: str, corpus_size: int = 0) -> RetrievalPlan:
         """Create a retrieval plan for the given query (sync)."""
         analysis = self.analyze_query(query)
-        return self._build_plan(query, analysis)
+        return self._build_plan(query, analysis, corpus_size=corpus_size)
 
-    async def plan_async(self, query: str) -> RetrievalPlan:
+    async def plan_async(self, query: str, corpus_size: int = 0) -> RetrievalPlan:
         """Create a retrieval plan using LLM if available (async)."""
         analysis = await self.analyze_query_llm(query)
         if not analysis:
             analysis = self.analyze_query(query)
 
-        return self._build_plan(query, analysis)
+        return self._build_plan(query, analysis, corpus_size=corpus_size)
 
-    def _build_plan(self, query: str, analysis: QueryAnalysis) -> RetrievalPlan:
+    def _build_plan(self, query: str, analysis: QueryAnalysis, corpus_size: int = 0) -> RetrievalPlan:
         """Build retrieval plan from analysis."""
         defaults = self._config.retrieval
-        params = self._get_retrieval_params(analysis.query_type, analysis.complexity_score)
+        params = self._get_retrieval_params(
+            analysis.query_type,
+            analysis.complexity_score,
+            corpus_size=corpus_size,
+        )
 
         # The question always leads the plan, whatever the analysis returned.
         queries = _merge_queries(query, analysis.sub_queries, 1 + MAX_PLANNER_SUB_QUERIES)

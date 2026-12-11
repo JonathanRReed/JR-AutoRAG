@@ -82,10 +82,8 @@ class DocumentStore:
         self._legacy_json_path = Path(legacy_json_path) if legacy_json_path else None
         self._lock = RLock()
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self._path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn: sqlite3.Connection | None = None
+        self._open_conn()
         self._ensure_schema()
         self._last_refresh = self._get_last_mutation()
         if self._is_empty():
@@ -96,7 +94,22 @@ class DocumentStore:
         self._load_all()
         self._last_refresh = self._get_last_mutation()
 
+    def _open_conn(self) -> sqlite3.Connection:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self._path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn = conn
+        return conn
+
+    def _ensure_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            return self._open_conn()
+        return self._conn
+
     def _ensure_schema(self) -> None:
+        self._ensure_conn()
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS documents (
@@ -188,15 +201,17 @@ class DocumentStore:
         return row is None or row["count"] == 0
 
     def _get_last_mutation(self) -> float:
-        cursor = self._conn.execute("SELECT value FROM meta WHERE key = 'last_mutation'")
+        conn = self._ensure_conn()
+        cursor = conn.execute("SELECT value FROM meta WHERE key = 'last_mutation'")
         row = cursor.fetchone()
         if row is None:
             return 0.0
         return float(row["value"])
 
     def _touch_mutation(self) -> None:
+        conn = self._ensure_conn()
         value = time.time()
-        self._conn.execute(
+        conn.execute(
             """
             INSERT INTO meta (key, value)
             VALUES ('last_mutation', ?)
@@ -204,11 +219,12 @@ class DocumentStore:
             """,
             (value,),
         )
-        self._conn.commit()
+        conn.commit()
         self._last_refresh = value
 
     def _refresh_if_needed(self) -> None:
         with self._lock:
+            self._ensure_conn()
             current = self._get_last_mutation()
             if current > self._last_refresh:
                 self._load_all()
@@ -750,3 +766,12 @@ class DocumentStore:
             self._touch_mutation()
             self._docs[doc_id] = Document(id=doc_id, title=row["title"], text=row["text"], metadata=metadata)
         return True
+
+    def close(self) -> None:
+        """Checkpoint WAL and close the SQLite connection cleanly."""
+        with self._lock:
+            if self._conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                self._conn.close()
+                self._conn = None  # type: ignore[assignment]
