@@ -4,7 +4,9 @@ Import documents, ask questions about them, and inspect the citations and retrie
 
 Normal use keeps documents and indexes in local storage. Demo mode uses a disposable corpus. Neither a successful demo nor a running model establishes client readiness.
 
-See the [SciFact comparison](docs/scifact-2026-12-14.md) for the retrieval results, baseline scores and reproduction steps.
+In the [December 14 SciFact comparison](docs/scifact-2026-12-14.md), hybrid retrieval led three standalone methods on 300 questions and 5,183 documents. The updated engine matched the previous revision on all three aggregate scores. The test measured retrieval only.
+
+[Jonathan R. Reed](https://jonathanrreed.com/about/) · [JR AutoRAG case study](https://jonathanrreed.com/projects/jr-autorag/)
 
 ## Start locally
 
