@@ -29,6 +29,9 @@ from typing import Any, cast
 
 from ..schemas.config import RETRIEVAL_PRESETS, AppConfig, ClientDataPolicy
 from .abstention import AbstentionResult, get_abstention_rules
+from . import semantic_evidence
+from .table_evidence import table_evidence
+from .research import follow_references, follow_up_query
 from .adaptive_gate import AdaptiveGate, GateDecision
 from .answer_confidence import build_confidence_block, recap_cached_result
 from .artifact_builder import ArtifactStatus, get_artifact_builder
@@ -85,6 +88,7 @@ from .providers import LLMProvider, ProviderError, ProviderFactory
 from .query_mode import QueryMode, build_no_evidence_answer
 from .ragas_eval import InvocationEvaluator, RAGASEvaluator
 from .reflection import SelfReflector
+from .hybrid_retrieval import EmbeddingModelPreset
 from .retrieval import HybridRetrievalEngine, RetrievalEngine
 
 from .retrieval_evaluator import RetrievalEvaluator, RetrievalVerdict
@@ -1565,6 +1569,8 @@ class Orchestrator:
         provider = config.provider if config else None
         report = current_screening_report()
         payload = {
+            "comparison_refill_version": 3,
+            "nli": semantic_evidence.model_revision(),
             "document_ids": document_ids or [],
             "cache_scope": cache_scope or "",
             # Answers depend on what screening allowed: an entry written under
@@ -1712,7 +1718,7 @@ class Orchestrator:
                 query,
                 document_ids=document_ids,
                 on_step=on_step,
-                on_token=redactor.token_sink(on_token),
+                on_token=None if semantic_evidence.model_path() else redactor.token_sink(on_token),
                 on_stage=redactor.stage_sink(on_stage),
                 on_progress=redactor.progress_sink(on_progress),
                 history=history,
@@ -1736,6 +1742,8 @@ class Orchestrator:
             _REQUEST_DELETE_GENERATION.reset(delete_generation)
         redactor.end_token_stream()
         result = redactor.result(result)
+        if on_token and semantic_evidence.model_path():
+            on_token(result["answer"])
         if history_note.get("left_out"):
             # Screening changed after the history was accepted, and the
             # generation call sent none of it.
@@ -1930,6 +1938,18 @@ class Orchestrator:
             on_token(answer)
         total_duration_ms = sum(s.duration_ms for s in pipeline_steps)
         recorded_query = redactor.text(query)
+        # Record only the redacted question and the public refusal. A trust
+        # change can leave no admissible passages for a follow-up.
+        if conversation_id and self._memory is not None and not self._screening_changed_during_request():
+            self._memory.record_exchange(
+                conversation_id=conversation_id,
+                screening_revision=self._request_screening_revision(),
+                user_query=recorded_query,
+                answer=answer,
+                metadata={"chunks_used": [], "sources_count": 0, "query_type": "sources_withheld"},
+            )
+            if self._screening_changed_during_request():
+                self._forget_after_screening_change()
         metrics = {
             "chunks": 0,
             "coverage": 0.0,
@@ -2357,11 +2377,25 @@ class Orchestrator:
                 plan = plan_fn(query)
             planner_mode = "heuristic"
 
+        # Follow-up context is only for a local retrieval call. Keep the
+        # planner, gate, quality checks and trace previews on the current turn.
+        contextual_query = query
+        if (history and not getattr(cfg_retrieval, "flare_generation", False)
+                and not self._screening_changed_during_request()
+                and not EmbeddingModelPreset.get_info(getattr(cfg_retrieval, "embedding_model", "")).get("requires_api")):
+            contextual_query = follow_up_query(query, history)
         query_type = getattr(plan, 'query_type', 'factual')
         decomposed = getattr(plan, 'decomposed', False)
+        # Only small comparison scopes can afford a search per missing document.
+        comparison_ids = list(dict.fromkeys(document_ids or []))
+        if not (2 <= len(comparison_ids) <= 4 and (
+            query_type == QueryType.COMPARATIVE or learned_route.features.comparison_signal
+        )):
+            comparison_ids = []
 
         planning_details: dict[str, Any] = {
             "num_steps": len(plan.steps),
+            "follow_up": contextual_query != query,
             "target_tokens": plan.target_tokens,
             "coverage_target": plan.coverage_target,
             "queries": [s.query for s in plan.steps],
@@ -2583,6 +2617,8 @@ class Orchestrator:
 
         cfg_use_hyde = bool(getattr(cfg_retrieval, "use_hyde", False))
         hyde_allowed, hyde_gate_reason = self._should_use_hyde(query, query_type)
+        if contextual_query != query:
+            hyde_allowed, hyde_gate_reason = False, "follow_up"
         hyde_enhanced_query = query
         hyde_applied = False
         hyde_details: dict[str, Any] = {"enabled": cfg_use_hyde}
@@ -2668,6 +2704,9 @@ class Orchestrator:
                     query_preview = f"refined query ({len(step_query.split())} words)"
                 else:
                     query_preview = redactor.clip(step_query, 50, "...")
+                search_text = step_query
+                if idx == 0 and _iteration == 0 and contextual_query != query and not self._screening_changed_during_request():
+                    search_text = contextual_query
                 sub_start = time.perf_counter()
 
                 emit_progress(
@@ -2678,7 +2717,7 @@ class Orchestrator:
                 )
 
                 step_evidence = await self._gatherer.gather(
-                    step_query,
+                    search_text,
                     top_k=step.dense_k,
                     document_ids=document_ids,
                     routing_params=routing_params,
@@ -2727,6 +2766,18 @@ class Orchestrator:
                     sub_query_info["refined_query_words"] = len(step_query.split())
                 gatherer_details["sub_queries"].append(sub_query_info)
                 iteration_details["sub_queries"].append(sub_query_info)
+
+            if iteration == 0 and comparison_ids:
+                represented = {c.doc_id for c in iteration_chunks if c.snippet.strip()}
+                missing = [doc_id for doc_id in comparison_ids if doc_id not in represented]
+                iteration_details["comparison_searches"] = len(missing)
+                for doc_id in missing:
+                    # Keep the original question and run normal source screening.
+                    # Each result retains its rank within this document.
+                    extra = await self._gatherer.gather(
+                        query, top_k=2, document_ids=[doc_id], routing_params=routing_params,
+                    )
+                    iteration_chunks.extend(c for c in extra.chunks if c.doc_id == doc_id)
 
             # Registered before the evaluator trims chunks to their most
             # relevant sentences, which can cut a value off from its context.
@@ -3035,6 +3086,17 @@ class Orchestrator:
                 redactor=redactor,
             )
 
+        if contextual_query != query and self._screening_changed_during_request():
+            contextual_query = query
+        references = await asyncio.to_thread(
+            follow_references, contextual_query, chunks, self._document_store, document_ids,
+            self._source_screener, lambda: trace_id in self._cancelled_traces,
+        )
+        retrieval_details["references_opened"] = len(references)
+        if references:
+            redactor.register_chunks(references)
+            chunks = order_by_trust([*chunks[:1], *references, *chunks[1:]])
+
         # Bounded Local Span Bridge (zero-LLM find-in-doc pass) when coverage is
         # below target or query is multi-hop/comparative/locator/has missing identifiers.
         span_bridge_added = 0
@@ -3096,6 +3158,12 @@ class Orchestrator:
             if extra_context:
                 # Aggregation sorts by retrieval rank; put verified sources first again.
                 chunks = order_by_trust(aggregate_evidence(chunks + extra_context))
+
+        rows = table_evidence(contextual_query, chunks, self._document_store, self._source_screener, document_ids)
+        retrieval_details["table_spans"] = len(rows)
+        if rows:
+            redactor.register_chunks(rows)
+            chunks = order_by_trust([*rows, *chunks])
 
         # Adjacent-span auto-merge right before cohort poisoning guard and compression.
         adjacent_chunks_merged = 0
@@ -4047,56 +4115,6 @@ For each question:
 
         record_step(self._make_step("reflection", reflection_start, reflection_start_time, reflection_details))
 
-        # Log comprehensive answer quality metrics (SOTA enhancement)
-        # We calculate these before retry to capture the initial attempt quality
-        ragas_metrics = self._ragas_evaluator.evaluate(query, answer, chunks)
-        invocation_metrics = self._invocation_evaluator.evaluate(
-            query=query,
-            answer=answer,
-            did_retrieve=True,
-            chunks_used=len(chunks),
-            answer_quality=ragas_metrics.overall_score,
-        )
-
-        decision_log.log_answer_quality(
-            query=query,
-            answer_length=len(answer),
-            chunks_used=len(chunks),
-            faithfulness=ragas_metrics.faithfulness,
-            answer_relevance=ragas_metrics.answer_relevance,
-            context_precision=ragas_metrics.context_precision,
-            context_recall=ragas_metrics.context_recall,
-            overall_score=ragas_metrics.overall_score,
-            reflection_quality=reflection_result.quality.value if reflection_result else "unknown",
-            should_retry=reflection_result.should_retry if reflection_result else False,
-        )
-
-        decision_log.update_outcome(
-            query=query,
-            outcome_quality=ragas_metrics.overall_score,
-            request_id=trace_id,
-        )
-
-        if learned_route and hasattr(self._learned_router, "record_outcome"):
-            try:
-                current_duration_ms = sum(s.duration_ms for s in pipeline_steps)
-                success = ragas_metrics.overall_score >= 0.65
-                self._learned_router.record_outcome(
-                    RoutingOutcome(
-                        # Saved to disk with the routing history.
-                        query=redactor.text(query),
-                        features=learned_route.features,
-                        decision=learned_route.decision,
-                        success=success,
-                        answer_quality=ragas_metrics.overall_score,
-                        latency_ms=current_duration_ms,
-                        chunks_used=len(chunks),
-                    )
-                )
-            except Exception:
-                # Training signal is best-effort and should not block responses
-                pass
-
         if reflection_result.should_retry and self._provider is not None:
             retry_top_k = max(6, int(plan.steps[0].dense_k * 1.5)) if plan.steps else 6
             if on_stage:
@@ -4183,6 +4201,74 @@ For each question:
                 context_used=context,
             )
 
+        semantic_status = "disabled"
+        if semantic_evidence.model_path() and no_generator_reason is None:
+            started = time.perf_counter()
+            started_at = datetime.now(UTC)
+            checks = list(getattr(latest_firewall_result, "claim_verifications", []))
+            try:
+                verdict = await asyncio.to_thread(semantic_evidence.verify_claims, checks, chunks)
+                semantic_status = "passed" if verdict["passed"] else "insufficient"
+            except Exception:
+                verdict = {"passed": False, "claims": len(checks), "unavailable": True}
+                semantic_status = "unavailable"
+            if not verdict["passed"]:
+                firewall_passed = False
+                if effective_query_mode == QueryMode.GROUNDED:
+                    answer = ("I couldn't verify this answer because the local evidence model is unavailable."
+                              if semantic_status == "unavailable" else
+                              "I couldn't verify every claim against the cited passages. Review the sources or narrow the question.")
+            record_step(self._make_step("semantic_verification", started, started_at, verdict))
+
+        # Score the answer that will be returned, including any replacement after reflection.
+        ragas_metrics = self._ragas_evaluator.evaluate(query, answer, chunks)
+        invocation_metrics = self._invocation_evaluator.evaluate(
+            query=query,
+            answer=answer,
+            did_retrieve=True,
+            chunks_used=len(chunks),
+            answer_quality=ragas_metrics.overall_score,
+        )
+
+        decision_log.log_answer_quality(
+            query=query,
+            answer_length=len(answer),
+            chunks_used=len(chunks),
+            faithfulness=ragas_metrics.faithfulness,
+            answer_relevance=ragas_metrics.answer_relevance,
+            context_precision=ragas_metrics.context_precision,
+            context_recall=ragas_metrics.context_recall,
+            overall_score=ragas_metrics.overall_score,
+            reflection_quality=reflection_result.quality.value if reflection_result else "unknown",
+            should_retry=reflection_result.should_retry if reflection_result else False,
+        )
+
+        decision_log.update_outcome(
+            query=query,
+            outcome_quality=ragas_metrics.overall_score,
+            request_id=trace_id,
+        )
+
+        if learned_route and hasattr(self._learned_router, "record_outcome"):
+            try:
+                current_duration_ms = sum(s.duration_ms for s in pipeline_steps)
+                success = ragas_metrics.overall_score >= 0.65
+                self._learned_router.record_outcome(
+                    RoutingOutcome(
+                        # Saved to disk with the routing history.
+                        query=redactor.text(query),
+                        features=learned_route.features,
+                        decision=learned_route.decision,
+                        success=success,
+                        answer_quality=ragas_metrics.overall_score,
+                        latency_ms=current_duration_ms,
+                        chunks_used=len(chunks),
+                    )
+                )
+            except Exception:
+                # Training signal is best-effort and should not block responses
+                pass
+
         # Source screening summary. The notice names no document content.
         screening_report = current_screening_report() or ScreeningReport()
         # Before the answer, memory, trace and cache are redacted below.
@@ -4222,6 +4308,13 @@ For each question:
                 citation["chunk_id"] = matched_chunk.chunk_id or matched_chunk.id
                 citation["start_char"] = matched_chunk.start_char
                 citation["end_char"] = matched_chunk.end_char
+        comparison_metrics = {}
+        if comparison_ids:
+            returned_ids = {doc_id for source in citations for doc_id in source["source_document_ids"]}
+            comparison_metrics = {
+                "comparison_documents": len(comparison_ids),
+                "comparison_sources": len(returned_ids.intersection(comparison_ids)),
+            }
         citations = redactor.payload(citations)
         conflicts_out = redactor.payload([
             sc.to_dict() for sc in getattr(conflict_result, "structured_conflicts", [])
@@ -4327,6 +4420,11 @@ For each question:
             "claim_verifications": claim_verifications_out,
             "trace_id": trace.id,
             "metrics": {
+                **comparison_metrics,
+                "follow_up": contextual_query != query,
+                "references_opened": len(references),
+                "table_spans": len(rows),
+                "semantic_verification": semantic_status,
                 "chunks": len(chunks),
                 "context_chunks": len(chunks),
                 "coverage": coverage,
@@ -4410,6 +4508,9 @@ For each question:
             result["metrics"]["cache_write_skipped"] = "screening_changed"
             return result
 
+        if semantic_status == "unavailable":
+            result["metrics"]["cache_write_skipped"] = "verification_unavailable"
+            return result
         cacheable = {**result, "steps": [s for s in result["steps"] if s["name"] != "cache"]}
 
         # P0.3: Store to disk cache for persistence across sessions

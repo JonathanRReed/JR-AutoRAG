@@ -3,28 +3,17 @@ import { ScopedActivity } from "./lib/scoped-activity";
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
-  ArrowRight,
   BarChart3,
-  Check,
-  Command,
-  Copy,
   Database,
   FileCheck2,
   FileText,
-  FolderSync,
-  Home,
-  MessageSquare,
-  Moon,
-  Plug,
   Search,
   Settings,
-  ShieldCheck,
-  Sun,
-  TerminalSquare,
   Trash2,
-  Trophy,
 } from "lucide-react";
 
+import { WorkspaceNav, destinations, initialView, tools, type WorkspaceView as TabId } from "@/components/features/WorkspaceNav";
+import { isSearchable } from "@/components/features/DocumentScope";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -350,19 +339,6 @@ const formatDateTime = (value?: string) => {
   return date.toLocaleString();
 };
 
-type TabId = "home" | "config" | "documents" | "query" | "quality" | "metrics";
-
-const tabs: { id: TabId; label: string; icon: typeof Settings }[] = [
-  { id: "home", label: "Home", icon: Home },
-  { id: "config", label: "Configuration", icon: Settings },
-  { id: "documents", label: "Documents", icon: FileText },
-  { id: "query", label: "Query", icon: MessageSquare },
-  { id: "quality", label: "Quality", icon: Trophy },
-  { id: "metrics", label: "Metrics", icon: BarChart3 },
-];
-
-const validTabs = tabs.map(tab => tab.id);
-
 export function App() {
   const { toast } = useToast();
   // Applied connection: every request uses these. The inputs edit the draft
@@ -423,7 +399,6 @@ export function App() {
   });
   const [lastQueryError, setLastQueryError] = useState<string | null>(null);
   const [lastFailedQuestion, setLastFailedQuestion] = useState<string | null>(null);
-  const [showMobileConnection, setShowMobileConnection] = useState(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
   const [readerDocumentId, setReaderDocumentId] = useState<string | null>(null);
@@ -431,9 +406,9 @@ export function App() {
   const [highlightedDocumentId, setHighlightedDocumentId] = useState<string | null>(null);
   const [copiedDoctorCmd, setCopiedDoctorCmd] = useState(false);
   const doctorCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const apiUrlInputRef = useRef<HTMLInputElement>(null);
   const [queryResult, setQueryResult] = useState<QueryResponse | null>(null);
   // The connection that produced queryResult. null when it is unknown (a restored session).
+  const [correction, setCorrection] = useState<{ question: string; document_id: string; expected_answer_points?: string[] } | null>(null);
   const [queryResultScope, setQueryResultScope] = useState<ConnectionScope | null>(null);
   const [chatHistory, setChatHistory] = useState<ChatTurn[]>(() => {
     return readStoredJson("chatHistory", []);
@@ -497,18 +472,10 @@ export function App() {
   const [isClearingCache, setIsClearingCache] = useState(false);
   const [onboarding, setOnboarding] = useState<OnboardingState | null>(null);
   const [isSeedingDemo, setIsSeedingDemo] = useState(false);
-  const [onboardingMode, setOnboardingMode] = useState<"guided" | "advanced">("guided");
   const [ingestSync, setIngestSync] = useState(true);
   const [langextractProfileOverride, setLangextractProfileOverride] = useState("__global__");
   const [langextractPromptOverride, setLangextractPromptOverride] = useState("");
-  const [activeTab, setActiveTab] = useState<TabId>(() => {
-    if (typeof window === "undefined") return "home";
-    const saved = localStorage.getItem("activeTab");
-    if (saved && validTabs.includes(saved as TabId)) {
-      return saved as TabId;
-    }
-    return "home";
-  });
+  const [activeTab, setActiveTab] = useState<TabId>(initialView);
   const [visitedTabs, setVisitedTabs] = useState<Set<TabId>>(() => new Set([activeTab]));
 
   useEffect(() => {
@@ -1220,6 +1187,7 @@ export function App() {
       setConfig(null);
       setPiiRequiredDraft(null);
       setDocuments([]);
+      setCorrection(null);
       setTraces([]);
       setCacheStats(null);
       setSecurityPosture(null);
@@ -1542,7 +1510,7 @@ export function App() {
 
     try {
       // Use currentQuestion instead of state 'question'
-      const useFilter = selectedDocumentIds.length > 0 && selectedDocumentIds.length < documents.length;
+      const useFilter = selectedDocumentIds.length > 0;
 
       // Earlier turns only: the server adds the question itself, so a trailing
       // copy of it here would reach the model twice. Each answer goes back with
@@ -1832,14 +1800,20 @@ export function App() {
     }
   };
 
-  const handleNewChat = () => {
+  const startChat = (draft = "") => {
     setChatHistory([]);
     setQueryResult(null);
     setQueryResultScope(null);
     setCurrentSessionId(null);
     setActiveStage(null);
     setProgress(null);
-    setQuestion("");
+    setQuestion(draft);
+    setLastQueryError(null);
+    setLastFailedQuestion(null);
+  };
+
+  const handleNewChat = () => {
+    startChat();
     toast({ title: "New chat started", variant: "info" });
   };
 
@@ -2154,36 +2128,14 @@ export function App() {
     );
   };
 
-  const docsReady = documents.length > 0;
+  const indexedDocuments = documents.filter(isSearchable);
+  const indexedCount = indexedDocuments.length;
+  const docsReady = indexedCount > 0;
   const modelsReady = Boolean(config?.provider?.planner_model && config?.provider?.generator_model);
   const apiReady = isConnected;
   const securityLevel = securityPosture?.level ?? "needs_attention";
   const securityReady = securityLevel === "client_ready" || securityLevel === "local_only";
   const securityLabel = securityLevel.replace("_", " ");
-  const securityBlockers = securityPosture?.checks.filter(check => check.status === "fail").length ?? 0;
-  const readyChecks = [
-    { label: "API", ready: apiReady, detail: apiReady ? "FastAPI reachable" : "Connect local API" },
-    {
-      label: "Models",
-      ready: modelsReady,
-      detail: modelsReady ? "Planner and generator selected" : "Choose local or routed models",
-    },
-    {
-      label: "Corpus",
-      ready: docsReady,
-      detail: docsReady ? `${documents.length} document${documents.length === 1 ? "" : "s"} indexed` : "Ingest client documents",
-    },
-    {
-      label: "Security",
-      ready: securityReady,
-      detail: securityPosture?.summary ?? "Load security posture",
-    },
-  ];
-  const readyCount = readyChecks.filter(check => check.ready).length;
-  const readyPercent = Math.round((readyCount / readyChecks.length) * 100);
-  const providerName = config?.provider?.name || "No provider selected";
-  const retrievalMode = activePreset.replace("_", " ");
-  const demoMode = onboarding?.demo_mode ?? false;
   const readerDocument = readerDocumentId ? documents.find(doc => doc.id === readerDocumentId) ?? null : null;
 
   const handlePresetChange = async (newPreset: PresetLevel) => {
@@ -2208,397 +2160,87 @@ export function App() {
       (doc.metadata?.source ?? "").toLowerCase().includes(docSearchQuery.trim().toLowerCase())
     )
     : documents;
-  const showHeaderFreshnessPill = Boolean(
-    liveWatchers && (liveWatchers.enabled || liveWatchers.dead_letter_count > 0),
-  );
 
+  const showSettings = activeTab === "config" || activeTab === "home" || activeTab === "metrics";
   return (
-    <div className="flex h-screen w-full max-w-full flex-col overflow-hidden bg-background transition-colors duration-200">
-      <div className="sr-only" role="status" aria-live="polite">
-        {status}
-      </div>
-
-      <header className="relative z-50 w-full max-w-full flex-none border-b border-border/70 bg-background/95">
-        <div className="mx-auto grid w-full min-w-0 max-w-[1600px] grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-3 py-2.5 sm:px-4 lg:grid-cols-[auto_minmax(0,1fr)_auto_auto] lg:gap-2 xl:gap-3">
-          <div className="flex min-w-0 items-center gap-2">
-            <img
-              src="/HWC-Icon.png"
-              alt="JR AutoRAG"
-              className="size-8 shrink-0 rounded-md border border-border/60 object-cover"
-            />
-            <div className="min-w-0">
-              <h1 className="truncate font-editorial text-lg font-medium leading-tight tracking-tight text-foreground sm:text-xl">
-                JR AutoRAG
-              </h1>
-              <p className="hidden truncate text-[11px] text-muted-foreground 2xl:block">Research workbench</p>
-            </div>
-          </div>
-
-          {/* Top Navigation: ARIA tablist with roving tabindex + arrow keys */}
-          <nav
-            className="no-scrollbar col-span-2 row-start-2 flex min-w-0 max-w-full items-center gap-0.5 overflow-x-auto lg:col-span-1 lg:col-start-2 lg:row-start-1 xl:gap-1"
-            role="tablist"
-            aria-label="Main navigation"
-            onKeyDown={(e) => {
-              if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
-                e.preventDefault();
-                const currentIndex = tabs.findIndex(t => t.id === activeTab);
-                const direction = e.key === "ArrowRight" ? 1 : -1;
-                const nextIndex = (currentIndex + direction + tabs.length) % tabs.length;
-                const nextTab = tabs[nextIndex];
-                if (nextTab) {
-                  setActiveTab(nextTab.id);
-                  requestAnimationFrame(() => {
-                    const btn = document.querySelector<HTMLButtonElement>(`[data-tab-id="${nextTab.id}"]`);
-                    btn?.focus();
-                  });
-                }
-              }
-            }}
-          >
-            {tabs.map(tab => {
-              const Icon = tab.icon;
-              const isActive = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  id={`tab-${tab.id}`}
-                  data-tab-id={tab.id}
-                  onClick={() => setActiveTab(tab.id)}
-                  role="tab"
-                  aria-selected={isActive}
-                  aria-controls={`tabpanel-${tab.id}`}
-                  aria-label={tab.label}
-                  title={tab.label}
-                  tabIndex={isActive ? 0 : -1}
-                  className={`flex min-h-9 shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] font-medium transition-colors ${isActive
-                    ? "bg-accent text-accent-foreground"
-                    : "text-muted-foreground hover:bg-muted/70 hover:text-foreground"
-                    }`}
-                >
-                  <Icon className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span className="inline">{tab.label}</span>
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Connection form: direct grid child so mobile expand spans full row cleanly while staying mounted in DOM */}
-          <form
-            className={`${showMobileConnection ? "col-span-2 row-start-3 flex min-w-0 flex-wrap border-t border-border/60 pt-2.5" : "hidden"} items-center gap-1.5 lg:col-span-1 lg:col-start-3 lg:row-start-1 lg:flex lg:flex-nowrap lg:border-t-0 lg:pt-0`}
-            onSubmit={(event) => {
-              event.preventDefault();
-              void handleTestConnection();
-            }}
-          >
-            <Input
-              ref={apiUrlInputRef}
-              className="w-36 font-mono text-xs xl:w-40 2xl:w-44"
-              type="url"
-              autoComplete="url"
-              required
-              value={draftBaseUrl}
-              onChange={e => handleDraftBaseUrlChange(e.target.value)}
-              placeholder="API URL"
-              aria-label="API base URL"
-            />
-            <Input
-              className={`${showMobileConnection ? "block w-40 max-w-full" : "hidden 2xl:block w-36"} font-mono text-xs`}
-              value={draftApiKey}
-              onChange={e => {
-                cancelPendingConnect();
-                setDraftApiKey(e.target.value);
-              }}
-              type="password"
-              autoComplete="off"
-              placeholder="X-API-Key (session)"
-              aria-label="API key"
-            />
-            <Button size="sm" variant="outline" type="submit" disabled={isTestingConnection} className="shrink-0">
-              {isTestingConnection ? "Connecting" : apiReady ? "Connected" : "Connect"}
-            </Button>
-          </form>
-
-          <div className="col-start-2 row-start-1 flex min-w-0 shrink-0 items-center justify-end gap-1.5 lg:col-start-4 xl:gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="hidden h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground sm:inline-flex"
-              onClick={() => setIsCommandPaletteOpen(true)}
-              aria-label="Open command palette"
-            >
-              <Command className="size-3.5" aria-hidden="true" />
-              <span>Jump</span>
-              <kbd className="rounded bg-muted px-1 py-0.5 font-mono text-[10px]">⌘J</kbd>
-            </Button>
-
-            {showHeaderFreshnessPill && liveWatchers && (
-              <button
-                type="button"
-                onClick={() => setActiveTab("documents")}
-                className={`hidden items-center gap-1.5 rounded-full border px-2 py-1 text-xs font-medium transition-colors 2xl:inline-flex ${
-                  liveWatchers.dead_letter_count > 0
-                    ? "border-warning/40 bg-warning/10 text-warning"
-                    : "border-border/70 bg-muted/40 text-muted-foreground hover:text-foreground"
-                }`}
-                title="Open watched folders in Documents"
-              >
-                <FolderSync className="size-3.5" aria-hidden="true" />
-                <span className="font-mono tabular-nums">
-                  {liveWatchers.dead_letter_count > 0
-                    ? `${liveWatchers.dead_letter_count} failed`
-                    : `Watching ${liveWatchers.watch_dirs.length}`}
-                </span>
-              </button>
+    <div className="flex h-dvh min-w-0 flex-col overflow-hidden bg-background md:flex-row">
+      <div className="sr-only" role="status" aria-live="polite">{status}</div>
+      <WorkspaceNav view={activeTab} navigate={setActiveTab} files={documents} read={setReaderDocumentId}
+        connected={apiReady} provider={config?.provider?.name || "No provider selected"} dark={isDarkMode} theme={() => setIsDarkMode(v => !v)}
+        commands={() => setIsCommandPaletteOpen(true)} shortcuts={() => setIsShortcutsModalOpen(true)} />
+      <main className="min-h-0 min-w-0 flex-1">
+        <div className="mx-auto flex h-full max-w-[1600px] flex-col">
+          <div key="workspace" className={activeTab === "query" ? "h-full overflow-hidden" : "min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-4 md:p-7"}>
+            {showSettings && (
+              <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b pb-3">
+                <nav aria-label="Advanced views" className="flex gap-1">
+                  {[destinations[3], ...tools].map(({ id, label }) => (
+                    <Button key={id} id={`advanced-${id}`} size="sm" variant={activeTab === id ? "secondary" : "ghost"}
+                      aria-current={activeTab === id ? "page" : undefined} onClick={() => setActiveTab(id)}>{label}</Button>
+                  ))}
+                </nav>
+                <div className="flex gap-2 md:hidden">
+                  <Button variant="outline" size="sm" onClick={() => setIsDarkMode(v => !v)}>{isDarkMode ? "Light mode" : "Dark mode"}</Button>
+                  <Button variant="outline" size="sm" onClick={() => setIsCommandPaletteOpen(true)}>Commands</Button>
+                </div>
+              </div>
             )}
-
-            <Button
-              type="button"
-              variant={showMobileConnection ? "secondary" : "outline"}
-              size="sm"
-              className="h-8 gap-1.5 px-2 text-xs lg:hidden"
-              onClick={() => setShowMobileConnection(v => !v)}
-              aria-expanded={showMobileConnection}
-              aria-label="Toggle API connection settings"
-            >
-              <Plug className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{apiReady ? "Connected" : "API"}</span>
-            </Button>
-
-            <div
-              className="hidden items-center gap-1.5 rounded-full border border-border/60 bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground xl:flex 2xl:gap-2 2xl:px-3"
-              aria-label={`Readiness: API ${apiReady ? "ready" : "needs attention"}, models ${modelsReady ? "ready" : "needs attention"}, knowledge ${docsReady ? "ready" : "needs attention"}, security ${securityReady ? "ready" : "needs attention"}`}
-            >
-              {readyChecks.map(check => (
-                <div key={check.label} className="flex items-center gap-1.5">
-                  <span className={`h-1.5 w-1.5 rounded-full ${check.ready ? "bg-primary" : "bg-muted-foreground/40"}`} aria-hidden="true" />
-                  <span className="hidden font-medium 2xl:inline">{check.label === "Corpus" ? "Knowledge" : check.label}</span>
-                </div>
-              ))}
-              <span className="pl-0.5 font-mono text-[11px] font-medium tabular-nums text-foreground 2xl:hidden">
-                {readyCount}/{readyChecks.length}
-              </span>
-            </div>
-
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => setIsDarkMode(!isDarkMode)}
-              className="h-8 w-8 shrink-0 text-foreground"
-              aria-label={isDarkMode ? "Switch to light mode" : "Switch to dark mode"}
-            >
-              {isDarkMode ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
-            </Button>
-          </div>
-        </div>
-      </header>
-
-      <main className="mx-auto min-h-0 min-w-0 w-full max-w-[1600px] flex-1 overflow-x-hidden">
-        <div className="flex h-full min-w-0 max-w-full flex-col">
-          <div className={`min-w-0 max-w-full flex-1 bg-background ${activeTab === "query" ? "overflow-hidden p-0" : "overflow-y-auto overflow-x-hidden p-4 sm:p-6"}`}>
-            {/* HOME TAB */}
-            <div id="tabpanel-home" role="tabpanel" aria-labelledby="tab-home" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "home" ? "hidden" : ""}`}>
+            <section aria-label="API connection" hidden={activeTab !== "config"} className="mb-7">
+              <h2 className="mb-4 font-editorial text-2xl">API connection</h2>
+              <form className="grid items-end gap-3 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_auto]" onSubmit={event => {
+                event.preventDefault();
+                void handleTestConnection();
+              }}>
+                <label className="grid gap-1.5 text-sm">Server address
+                  <Input type="url" autoComplete="url" required value={draftBaseUrl} aria-label="API base URL"
+                    onChange={e => handleDraftBaseUrlChange(e.target.value)} />
+                </label>
+                <label className="grid gap-1.5 text-sm">API key
+                  <Input type="password" autoComplete="off" aria-label="API key" value={draftApiKey}
+                    onChange={e => { cancelPendingConnect(); setDraftApiKey(e.target.value); }} />
+                </label>
+                <Button type="submit" disabled={isTestingConnection}>
+                  {isTestingConnection ? "Connecting" : apiReady ? "Connected" : "Connect"}
+                </Button>
+              </form>
+              <p className="sr-only" aria-label={`Readiness: API ${apiReady ? "ready" : "needs attention"}, models ${modelsReady ? "ready" : "needs attention"}, knowledge ${docsReady ? "ready" : "needs attention"}, security ${securityReady ? "ready" : "needs attention"}`}>{status}</p>
+            </section>
+            <section id="tabpanel-home" aria-labelledby="advanced-home" hidden={activeTab !== "home"}>
               {visitedTabs.has("home") && (
-              <ErrorBoundary region="Home">
-                <div className="mx-auto flex min-w-0 max-w-[1440px] flex-col gap-6">
-                  {/* Zone 1: Editorial Hero + Unified Horizontal Readiness Bar */}
-                  <section className="min-w-0 max-w-full overflow-hidden rounded-xl border border-border/70 bg-card p-5 sm:p-8">
-                    <div className="flex min-w-0 flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
-                      <div className="min-w-0 max-w-2xl">
-                        <div className="mb-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-primary">
-                          <ShieldCheck className="size-4 shrink-0" aria-hidden="true" />
-                          <span>{demoMode ? "Walkthrough workspace" : "Local-first research desk"}</span>
-                        </div>
-                        <h2 className="break-words font-editorial text-2xl font-medium tracking-tight text-foreground sm:text-4xl">
-                          Ask questions across your local documents.
-                        </h2>
-                        <p className="mt-3 max-w-xl text-sm leading-relaxed text-muted-foreground">
-                          Index PDFs, notes, and handbooks on your own machine, stream grounded answers, and inspect every cited passage in place.
-                        </p>
-                      </div>
-
-                      <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-                        <Button onClick={() => setActiveTab("query")}>
-                          <MessageSquare className="size-4" data-icon="inline-start" />
-                          Open Query
-                        </Button>
-                        <Button variant="outline" onClick={() => setActiveTab("documents")}>
-                          <FileText className="size-4" data-icon="inline-start" />
-                          Add documents
-                        </Button>
-                        <Button variant="ghost" onClick={() => setActiveTab("config")}>
-                          <Settings className="size-4" data-icon="inline-start" />
-                          Configure
+                <ErrorBoundary region="Setup">
+                  <div className="grid gap-10 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
+                    <Suspense fallback={<LoadingSpinner message="Loading setup…" />}>
+                      <OnboardingFlow onboarding={onboarding} apiReady={apiReady} docsReady={docsReady}
+                        modelsReady={modelsReady} securityReady={securityReady} isSeedingDemo={isSeedingDemo}
+                        onSeedDemo={handleSeedDemo} onOpenTab={setActiveTab} onAskExample={handleAskExample} />
+                    </Suspense>
+                    <section className="min-w-0 space-y-4">
+                      <h2 className="font-editorial text-2xl">Installation report</h2>
+                      <dl className="divide-y border-y text-sm">
+                        {[["Provider", config?.provider?.name || "Unconfigured"], ["Preset", activePreset.replace("_", " ")],
+                          ["Documents", indexedCount], ["Traces", traces.length], ["Security", securityPosture ? securityLabel : "Unknown"]].map(([key, value]) => (
+                          <div key={key} className="flex justify-between gap-4 py-3"><dt>{key}</dt><dd className="truncate">{value}</dd></div>
+                        ))}
+                      </dl>
+                      <div className="flex flex-wrap gap-2">
+                        <Button variant="outline" size="sm" onClick={handleCopyDoctorCommand}>{copiedDoctorCmd ? "Copied" : "Copy bun run doctor"}</Button>
+                        <Button size="sm" onClick={downloadInstallReport} disabled={!apiReady || isExportingInstallReport}>
+                          {isExportingInstallReport ? "Exporting…" : "Export report"}
                         </Button>
                       </div>
-                    </div>
-
-                    {/* Unified Horizontal Readiness Strip */}
-                    <div className="mt-6 border-t border-border/60 pt-5">
-                      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <span className="font-medium text-muted-foreground">Workspace readiness</span>
-                        <span className="font-mono font-semibold tabular-nums text-foreground">{readyPercent}%</span>
-                      </div>
-                      <div className="mb-4 h-1.5 overflow-hidden rounded-full bg-muted">
-                        <div
-                          className="h-full rounded-full bg-primary transition-[width] duration-200 ease-[var(--ease-out)]"
-                          style={{ width: `${readyPercent}%` }}
-                        />
-                      </div>
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                        {readyChecks.map(check => {
-                          const handleCheckClick = () => {
-                            if (check.label === "API") {
-                              setShowMobileConnection(true);
-                              requestAnimationFrame(() => apiUrlInputRef.current?.focus());
-                            } else if (check.label === "Corpus") {
-                              setActiveTab("documents");
-                            } else {
-                              setActiveTab("config");
-                            }
-                          };
-                          return (
-                            <button
-                              type="button"
-                              key={check.label}
-                              onClick={handleCheckClick}
-                              className="flex min-w-0 items-start justify-between gap-3 rounded-lg border border-border/60 bg-muted/20 px-3.5 py-2.5 text-left transition-colors hover:border-primary/40 hover:bg-muted/35"
-                            >
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2">
-                                  <span className={`h-2 w-2 shrink-0 rounded-full ${check.ready ? "bg-primary" : "bg-muted-foreground/40"}`} aria-hidden="true" />
-                                  <span className="text-xs font-medium text-foreground">
-                                    {check.label === "Corpus" ? "Documents" : check.label}
-                                  </span>
-                                </div>
-                                <p className="mt-1 truncate text-xs text-muted-foreground">{check.detail}</p>
-                              </div>
-                              <span className={`shrink-0 text-[11px] font-medium ${check.ready ? "text-primary" : "text-muted-foreground"}`}>
-                                {check.ready ? "Ready" : "Pending"}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </section>
-
-                  {/* Zone 2: Asymmetric 2-Column Workspace */}
-                  <section className="grid min-w-0 max-w-full grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1fr)_380px]">
-                    <div className="min-w-0 max-w-full">
-                      <Suspense fallback={<LoadingSpinner message="Loading onboarding..." />}>
-                        <OnboardingFlow
-                          onboarding={onboarding}
-                          apiReady={apiReady}
-                          docsReady={docsReady}
-                          modelsReady={modelsReady}
-                          readyPercent={readyPercent}
-                          isSeedingDemo={isSeedingDemo}
-                          activeMode={onboardingMode}
-                          onModeChange={setOnboardingMode}
-                          onSeedDemo={handleSeedDemo}
-                          onOpenTab={setActiveTab}
-                          onAskExample={handleAskExample}
-                        />
-                      </Suspense>
-                    </div>
-
-                    <div className="flex min-w-0 max-w-full flex-col gap-5">
-                      {/* Unified Runtime, Security & Handoff Card */}
-                      <div className="min-w-0 rounded-xl border border-border/70 bg-card p-5">
-                        <div className="mb-4 flex items-center gap-2.5">
-                          <TerminalSquare className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                          <div className="min-w-0">
-                            <h3 className="font-editorial text-lg font-medium text-foreground">Runtime &amp; Handoff</h3>
-                            <p className="text-xs text-muted-foreground">Active local configuration and export checks.</p>
-                          </div>
-                        </div>
-
-                        <dl className="grid gap-2.5 text-sm">
-                          <div className="flex items-center justify-between gap-3">
-                            <dt className="text-muted-foreground">Provider</dt>
-                            <dd className="max-w-[210px] truncate font-medium text-foreground">{providerName}</dd>
-                          </div>
-                          <div className="flex items-center justify-between gap-3">
-                            <dt className="text-muted-foreground">Preset</dt>
-                            <dd className="font-medium capitalize text-foreground">{retrievalMode}</dd>
-                          </div>
-                          <div className="flex items-center justify-between gap-3">
-                            <dt className="text-muted-foreground">Documents</dt>
-                            <dd className="font-mono tabular-nums text-foreground">{documents.length}</dd>
-                          </div>
-                          <div className="flex items-center justify-between gap-3">
-                            <dt className="text-muted-foreground">Traces</dt>
-                            <dd className="font-mono tabular-nums text-foreground">{traces.length}</dd>
-                          </div>
-                        </dl>
-
-                        <div className="my-4 border-t border-border/60 pt-4">
-                          <div className="mb-2.5 flex items-center justify-between gap-2 text-xs">
-                            <span className="font-medium text-foreground">Security posture</span>
-                            <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium capitalize ${securityReady ? "bg-primary/10 text-primary" : "bg-destructive/10 text-destructive"}`}>
-                              {securityLabel}
-                            </span>
-                          </div>
-                          <div className="flex items-center justify-between text-xs text-muted-foreground">
-                            <span>Blocking checks</span>
-                            <span className="font-mono tabular-nums text-foreground">{securityBlockers}</span>
-                          </div>
-                        </div>
-
-                        <div className="space-y-2 border-t border-border/60 pt-4 text-xs">
-                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/50 bg-muted/20 px-3 py-2">
-                            <span className="text-muted-foreground">Install doctor</span>
-                            <button
-                              type="button"
-                              onClick={() => void handleCopyDoctorCommand()}
-                              aria-label={copiedDoctorCmd ? "Copied bun run doctor" : "Copy bun run doctor command"}
-                              className="inline-flex items-center gap-1.5 rounded bg-muted px-2 py-0.5 font-mono text-foreground transition-colors hover:bg-muted/80"
-                            >
-                              <span>bun run doctor</span>
-                              {copiedDoctorCmd ? (
-                                <span className="inline-flex items-center gap-1 font-sans text-[11px] font-medium text-primary">
-                                  <Check className="size-3" aria-hidden="true" />
-                                  Copied
-                                </span>
-                              ) : (
-                                <Copy className="size-3 text-muted-foreground" aria-hidden="true" />
-                              )}
-                            </button>
-                          </div>
-                          <div className="grid grid-cols-2 gap-2 pt-1">
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              onClick={() => void downloadInstallReport()}
-                              disabled={!apiReady || isExportingInstallReport}
-                            >
-                              {isExportingInstallReport ? "Exporting..." : "Export Report"}
-                            </Button>
-                            <Button variant="ghost" size="sm" onClick={() => setActiveTab("quality")}>
-                              Quality
-                              <ArrowRight className="size-3.5" data-icon="inline-end" />
-                            </Button>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  </section>
-                </div>
-              </ErrorBoundary>
+                    </section>
+                  </div>
+                </ErrorBoundary>
               )}
-            </div>
+            </section>
 
             {/* CONFIGURATION TAB */}
-            <div id="tabpanel-config" role="tabpanel" aria-labelledby="tab-config" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "config" ? "hidden" : ""}`}>
+            <div id="tabpanel-config" role="region" aria-labelledby="tab-config" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "config" ? "hidden" : ""}`}>
               {visitedTabs.has("config") && (
               <ErrorBoundary region="Configuration">
                 <div className="mx-auto min-w-0 max-w-[1440px] space-y-6">
                   <div>
-                    <h2 className="font-editorial text-2xl font-medium tracking-tight text-foreground">System Configuration</h2>
-                    <p className="text-sm text-muted-foreground">Connect model providers, pick a retrieval preset, and manage data policy.</p>
+                    <h2 className="font-editorial text-2xl font-medium tracking-tight text-foreground">Models and retrieval</h2>
                   </div>
 
                   <div className="grid min-w-0 grid-cols-1 gap-6">
@@ -2725,14 +2367,13 @@ export function App() {
             </div>
 
             {/* DOCUMENTS TAB */}
-            <div id="tabpanel-documents" role="tabpanel" aria-labelledby="tab-documents" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "documents" ? "hidden" : ""}`}>
+            <div id="tabpanel-documents" role="region" aria-labelledby="tab-documents" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "documents" ? "hidden" : ""}`}>
               {visitedTabs.has("documents") && (
               <ErrorBoundary region="Documents">
                 <div className="mx-auto flex min-w-0 max-w-[1440px] flex-col space-y-6">
                   <div className="flex flex-wrap items-end justify-between gap-3">
                     <div className="min-w-0">
-                      <h2 className="font-editorial text-2xl font-medium tracking-tight text-foreground">Documents</h2>
-                      <p className="text-sm text-muted-foreground">Upload files, paste text, and manage trust levels for your local corpus.</p>
+                      <h2 className="font-editorial text-2xl font-medium tracking-tight text-foreground">Library</h2>
                     </div>
                     {liveWatchers && (
                       <div className="inline-flex items-center gap-2 rounded-full border border-border/70 bg-card px-3 py-1 text-xs text-muted-foreground">
@@ -2859,7 +2500,7 @@ export function App() {
                                 <div
                                   key={doc.id}
                                   id={`document-row-${doc.id}`}
-                                  className={`group flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-background px-3.5 py-3 transition-colors ${
+                                  className={`group flex flex-col items-stretch gap-3 rounded-lg border bg-background px-3.5 py-3 xl:flex-row xl:items-center xl:justify-between transition-colors ${
                                     isHighlighted
                                       ? "border-primary ring-1 ring-primary/35"
                                       : "border-border/60 hover:border-primary/40"
@@ -2875,7 +2516,7 @@ export function App() {
                                     </button>
                                     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                                       <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{doc.metadata?.source || "text"}</span>
-                                      <span>{formatDateTime(doc.created_at)}</span>
+                                      {doc.created_at && <span>{formatDateTime(doc.created_at)}</span>}
                                       <span className="font-mono tabular-nums">{doc.chunk_count ?? 0} chunks</span>
                                       {doc.trust_level && <TrustLabel level={doc.trust_level} />}
                                     </div>
@@ -2939,7 +2580,7 @@ export function App() {
             </div>
 
             {/* QUERY TAB */}
-            <div id="tabpanel-query" role="tabpanel" aria-labelledby="tab-query" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "query" ? "hidden" : ""}`}>
+            <div id="tabpanel-query" role="region" aria-labelledby="tab-query" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "query" ? "hidden" : ""}`}>
               {visitedTabs.has("query") && (
               <ErrorBoundary region="Query">
                 <Suspense fallback={<LoadingSpinner message="Loading chat interface..." />}>
@@ -2970,11 +2611,24 @@ export function App() {
                     preset={activePreset}
                     queryMode={queryMode}
                     onQueryModeChange={setQueryMode}
+                    onCorrectSource={answerTrustAllowed ? (question, document_id, fact) => {
+                      setCorrection({ question, document_id, expected_answer_points: fact ? [fact] : undefined });
+                      setActiveTab("quality");
+                    } : undefined}
                     onSetDocumentTrust={answerTrustAllowed ? handleSetDocumentTrustFromAnswer : undefined}
                     trustActionNote={answerTrustAllowed ? undefined : "This answer came from another connection or a saved session. Ask again to change its sources."}
                     onPresetChange={handlePresetChange}
                     lastQueryError={lastQueryError}
                     lastFailedQuestion={lastFailedQuestion}
+                    onReadPage={answerTrustAllowed ? async (id, start, end, signal) => {
+                      const scope = currentScope();
+                      if (scope !== queryResultScope) return null;
+                      const path = `/documents/${encodeURIComponent(id)}/page?start_char=${start}&end_char=${end}`;
+                      const response = await scopedFetch(scope, path, { signal });
+                      if (!response.ok || !isCurrentScope(scope)) return null;
+                      const page = await response.json();
+                      return isCurrentScope(scope) && typeof page?.image_base64 === "string" ? page : null;
+                    } : undefined}
                     onFetchDocumentSpan={handleFetchDocumentSpan}
                     onOpenTab={tab => setActiveTab(tab)}
                   />
@@ -2984,12 +2638,13 @@ export function App() {
             </div>
 
             {/* QUALITY TAB */}
-            <div id="tabpanel-quality" role="tabpanel" aria-labelledby="tab-quality" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "quality" ? "hidden" : ""}`}>
+            <div id="tabpanel-quality" role="region" aria-labelledby="tab-quality" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "quality" ? "hidden" : ""}`}>
               {visitedTabs.has("quality") && (
               <ErrorBoundary region="Quality">
                 <div className="mx-auto min-w-0 max-w-[1400px]">
                   <Suspense fallback={<LoadingSpinner message="Loading quality cockpit..." />}>
                     <QualityCockpit
+                      correction={correction}
                       key={currentScope().generation}
                       documents={documents}
                       buildUrl={buildUrl}
@@ -3003,7 +2658,7 @@ export function App() {
             </div>
 
             {/* METRICS TAB */}
-            <div id="tabpanel-metrics" role="tabpanel" aria-labelledby="tab-metrics" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "metrics" ? "hidden" : ""}`}>
+            <div id="tabpanel-metrics" role="region" aria-labelledby="advanced-metrics" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "metrics" ? "hidden" : ""}`}>
               {visitedTabs.has("metrics") && (
               <ErrorBoundary region="Metrics">
                 <div className="mx-auto min-w-0 max-w-5xl space-y-6">
@@ -3086,6 +2741,7 @@ export function App() {
       {readerDocument && (
         <Suspense fallback={null}>
           <DocumentReaderDrawer
+            key={currentScope().generation}
             document={readerDocument}
             baseUrl={baseUrl}
             apiKey={apiKey}

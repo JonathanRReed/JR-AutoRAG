@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, FileText, Loader2, MessageSquare, ShieldCheck, X } from "lucide-react";
 
+import { PageSearch } from "./PageSearch";
 import { Button } from "@/components/ui/button";
 import { TrustLabel } from "@/components/features/TrustLabel";
 import { buildApiUrl } from "@/lib/api-url";
@@ -235,6 +236,8 @@ export function DocumentReaderDrawer({
                 )}
 
                 <div className="flex-1 overflow-y-auto px-6 py-5">
+                    {(/\.pdf$/i.test(doc.metadata?.filename || doc.title) || doc.metadata?.content_type === "application/pdf") &&
+                        <PageSearch key={doc.id} id={doc.id} baseUrl={baseUrl} apiKey={apiKey} />}
                     {doc.text ? (
                         <article className="mx-auto max-w-[68ch] whitespace-pre-wrap break-words font-editorial text-[15px] leading-[1.75] text-foreground/95">
                             {doc.text}

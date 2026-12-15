@@ -11,15 +11,15 @@ export interface ShortcutsModalProps {
 const FOCUSABLE_SELECTOR =
     'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-const SHORTCUTS: ReadonlyArray<{ keys: string; description: string }> = [
-    { keys: "Cmd/Ctrl+J", description: "Open the command palette" },
-    { keys: "Cmd/Ctrl+K", description: "Jump to Query and focus the question box" },
-    { keys: "Enter / Shift+Enter", description: "Send a question or add a new line" },
-    { keys: "D / Cmd+Shift+D", description: "Switch between dark and light theme" },
-    { keys: "Left/Right", description: "Move across top navigation tabs when focused" },
-    { keys: "Esc", description: "Close the open drawer, preview, or dialog" },
-    { keys: "?", description: "Show this keyboard shortcuts list" },
-];
+const shortcutGroups = [
+    { title: "Questions", entries: [
+        ["Focus the composer", "Cmd/Ctrl+K"], ["Send", "Enter"], ["New line", "Shift+Enter"],
+    ] },
+    { title: "Workspace", entries: [
+        ["Find a file or command", "Cmd/Ctrl+J"], ["Move between views", "↑ ↓ ← →"],
+        ["First or last view", "Home / End"], ["Change theme", "D"], ["Close a panel", "Esc"], ["Show shortcuts", "?"],
+    ] },
+] as const;
 
 export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
     const dialogRef = useRef<HTMLDivElement>(null);
@@ -88,7 +88,7 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
                 role="dialog"
                 aria-modal="true"
                 aria-label="Keyboard shortcuts"
-                className="w-full max-w-md overflow-hidden rounded-xl border border-border bg-card shadow-lg"
+                className="max-h-[85dvh] w-full max-w-md overflow-y-auto rounded-2xl border bg-card shadow-xl"
             >
                 <div className="flex items-center justify-between gap-3 border-b border-border/70 px-4 py-3.5">
                     <div className="flex items-center gap-2">
@@ -108,21 +108,19 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
                     </Button>
                 </div>
 
-                <ul className="divide-y divide-border/50 px-4 py-2">
-                    {SHORTCUTS.map(item => (
-                        <li key={item.keys} className="flex items-center justify-between gap-4 py-2.5 text-xs">
-                            <span className="text-foreground/90">{item.description}</span>
-                            <kbd className="shrink-0 rounded border border-border/70 bg-muted px-2 py-0.5 font-mono text-[11px] text-foreground">
-                                {item.keys}
-                            </kbd>
-                        </li>
-                    ))}
-                </ul>
-
-                <div className="flex items-center justify-between border-t border-border/70 bg-muted/25 px-4 py-2 text-[11px] text-muted-foreground">
-                    <span>Single-key shortcuts pause while typing or inside a dialog.</span>
-                    <kbd className="rounded border border-border/70 bg-card px-1.5 py-0.5 font-mono">Esc</kbd>
-                </div>
+                {shortcutGroups.map(group => (
+                    <section key={group.title} className="px-5 py-3">
+                        <h3 className="mb-2 text-xs font-medium text-muted-foreground">{group.title}</h3>
+                        <dl className="divide-y divide-border/60">
+                            {group.entries.map(([action, keys]) => (
+                                <div key={action} className="flex items-center justify-between gap-2 py-2 text-sm">
+                                    <dt>{action}</dt>
+                                    <dd><kbd className="whitespace-nowrap rounded-md border bg-muted px-2 py-1 font-mono text-xs">{keys}</kbd></dd>
+                                </div>
+                            ))}
+                        </dl>
+                    </section>
+                ))}
             </div>
         </div>
     );

@@ -193,3 +193,67 @@ async def test_permanently_unavailable_binary_mode_keeps_answer_cache(tmp_path, 
     assert "October 11" in repeated["answer"]
     assert engine.get_corpus_version() == version
     assert "cache_write_skipped" not in first["metrics"]
+
+
+@pytest.mark.asyncio
+async def test_comparison_recovers_missing_document_without_widening_scope(tmp_path, monkeypatch):
+    pipeline, docs = answer_pipeline(tmp_path, monkeypatch, [
+        ("Old", "Orion retention period is 30 days."),
+        ("New", "Orion retention period is 90 days."),
+        ("Excluded", "Orion retention period is 120 days."),
+    ])
+    selected = [docs[0].id, docs[1].id]
+    gather = pipeline._gatherer.gather
+    requests = []
+
+    async def skewed_search(query, **kwargs):
+        scope = kwargs["document_ids"]
+        requests.append(scope)
+        # Simulate a top-k list dominated by one document.
+        if scope == selected:
+            kwargs["document_ids"] = selected[:1]
+        return await gather(query, **kwargs)
+
+    monkeypatch.setattr(pipeline._gatherer, "gather", skewed_search)
+    result = await pipeline.answer("Compare Orion retention periods in days.", document_ids=selected)
+    assert requests.count(selected[1:]) == 1
+    assert all(scope in (selected, selected[1:]) for scope in requests)
+    assert "30 days" in result["answer"] and "90 days" in result["answer"]
+    assert "120 days" not in result["answer"]
+    assert result["metrics"]["comparison_documents"] == 2
+    assert result["metrics"]["comparison_sources"] == 2
+
+
+@pytest.mark.asyncio
+async def test_comparison_counts_only_returned_documents(tmp_path, monkeypatch):
+    pipeline, docs = answer_pipeline(tmp_path, monkeypatch, [
+        ("Old", "Orion retention period is 30 days."),
+        ("Unrelated", "Cartography describes maps."),
+    ])
+    selected = [doc.id for doc in docs]
+    result = await pipeline.answer("Compare Orion retention periods in days.", document_ids=selected)
+    assert result["metrics"]["comparison_documents"] == 2
+    assert result["metrics"]["comparison_sources"] == 1
+    assert "Cartography" not in result["answer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("count", "question"), [
+    (2, "What is the Orion retention period?"),
+    (5, "Compare Orion retention periods in days."),
+])
+async def test_comparison_refill_skips_factual_and_large_scopes(tmp_path, monkeypatch, count, question):
+    pipeline, docs = answer_pipeline(tmp_path, monkeypatch, [
+        (f"Revision {i}", f"Orion retention period is {30 + i} days.") for i in range(count)
+    ])
+    selected = [doc.id for doc in docs]
+    gather = pipeline._gatherer.gather
+
+    async def search(query, **kwargs):
+        assert kwargs["document_ids"] == selected
+        kwargs["document_ids"] = selected[:1]
+        return await gather(query, **kwargs)
+
+    monkeypatch.setattr(pipeline._gatherer, "gather", search)
+    result = await pipeline.answer(question, document_ids=selected)
+    assert "comparison_documents" not in result["metrics"]

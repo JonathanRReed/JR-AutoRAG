@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import re
 import time
 from collections import deque
 from collections.abc import Callable
@@ -86,6 +87,8 @@ ROUTE_TIMEOUTS = {
     "/query/stream": 300,
     "/documents/upload": 600,
     "/evaluation/run": 900,
+    "/experiments/pipeline": 300,
+    "/experiments": 130,
     "/monitoring/watchers/scan": 300,
     "/monitoring/stream": 300,
     "default": 60,
@@ -118,6 +121,8 @@ def _resolve_required_scope(path: str, method: str) -> str | None:
         return "admin"
     if path in {"/query/traces", "/query/cancel"}:
         return "admin"
+    if method == "POST" and re.fullmatch(r"/documents/[^/]+/page-search", path):
+        return "read"
     if path.startswith("/documents"):
         return "read" if method in read_methods else "write"
     if path == "/install/report":

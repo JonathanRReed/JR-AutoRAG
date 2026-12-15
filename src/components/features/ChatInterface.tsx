@@ -3,6 +3,7 @@ import {
     Activity,
     AlertTriangle,
     ArrowDown,
+    ArrowUp,
     Box,
     Brain,
     Check,
@@ -47,6 +48,8 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
+import { DocumentScope, comparisonPrompt, isSearchable } from "./DocumentScope";
+import { OriginalPage, type ReadPage } from "./OriginalPage";
 import { PresetSelector } from "./PresetSelector";
 import { ConfidenceIndicator } from "./ConfidenceIndicator";
 import { QueryModeToggle } from "./QueryModeToggle";
@@ -79,6 +82,7 @@ interface ProgressData {
 type CitationSource = {
     id: string;
     document_id?: string;
+    source_document_ids?: string[];
     chunk_id?: string;
     title: string;
     snippet_preview?: string;
@@ -94,6 +98,7 @@ interface SelectedSourcePreview {
     startChar?: number;
     endChar?: number;
     snippet?: string;
+    exactDocument?: boolean;
 }
 
 interface ChatInterfaceProps {
@@ -128,12 +133,14 @@ interface ChatInterfaceProps {
     trustActionNote?: string;
     lastQueryError?: string | null;
     lastFailedQuestion?: string | null;
+    onReadPage?: ReadPage;
     onFetchDocumentSpan?: (
         documentId: string,
         startChar: number,
         endChar: number,
         contextChars: number,
     ) => Promise<DocumentSpanResponse | null>;
+    onCorrectSource?: (question: string, documentId: string, fact: string) => void;
     onOpenTab?: (tab: "documents" | "config") => void;
 }
 
@@ -612,10 +619,12 @@ function ConflictCallout({
 function SourceDetailPanel({
     preview,
     onClose,
+    onReadPage,
     onFetchDocumentSpan,
 }: {
     preview: SelectedSourcePreview;
     onClose: () => void;
+    onReadPage?: ReadPage;
     onFetchDocumentSpan?: (
         documentId: string,
         startChar: number,
@@ -650,6 +659,7 @@ function SourceDetailPanel({
         typeof endChar === "number" &&
         startChar >= 0 &&
         endChar > startChar;
+    const isPdf = /\.pdf$/i.test(doc.metadata?.filename || doc.title) || doc.metadata?.content_type === "application/pdf";
     const hasLocalValidSpan = hasSpanCoords && endChar <= localText.length;
     const needsRemoteSpan = Boolean(
         onFetchDocumentSpan &&
@@ -859,6 +869,10 @@ function SourceDetailPanel({
                 </div>
             </div>
             <div className="flex-1 overflow-y-auto p-5 font-editorial">
+                {hasSpanCoords && preview.exactDocument && isPdf && onReadPage && (
+                    <OriginalPage key={JSON.stringify([doc.id, startChar, endChar])} id={doc.id}
+                        start={startChar} end={endChar} read={onReadPage} />
+                )}
                 {isLoadingSpan && !remoteSpan && !hasLocalValidSpan ? (
                     <div className="space-y-2.5 font-sans">
                         <Skeleton className="h-3.5 w-11/12" />
@@ -1193,7 +1207,8 @@ function WhyAnswerPanel({
                                                         Invalid citation
                                                     </span>
                                                 )}
-                                                {item.status === "unsupported" && (
+                                                {item.semantic_verdict && <span className="font-medium capitalize">{item.semantic_verdict}</span>}
+                                                {!item.semantic_verdict && item.status === "unsupported" && (
                                                     <span className="rounded-full bg-warning/15 px-2 py-0.5 text-[10px] font-medium text-warning">
                                                         Unsupported
                                                     </span>
@@ -1256,7 +1271,9 @@ export function ChatInterface({
     trustActionNote,
     lastQueryError,
     lastFailedQuestion,
+    onReadPage,
     onFetchDocumentSpan,
+    onCorrectSource,
     onOpenTab,
 }: ChatInterfaceProps) {
     const internalTextareaRef = useRef<HTMLTextAreaElement>(null);
@@ -1268,9 +1285,11 @@ export function ChatInterface({
     const [highlightedSourceId, setHighlightedSourceId] = useState<string | null>(null);
     const [selectedSourcePreview, setSelectedSourcePreview] = useState<SelectedSourcePreview | null>(null);
     const [showScopeTray, setShowScopeTray] = useState(false);
+    const [showOptions, setShowOptions] = useState(false);
+    const correctionRef = useRef<HTMLInputElement>(null);
     const [showJumpToLatest, setShowJumpToLatest] = useState(false);
     const [isCompactViewport, setIsCompactViewport] = useState(() => (typeof window === "undefined" ? false : window.innerWidth < 1024));
-    const [showHistory, setShowHistory] = useState(() => (typeof window === "undefined" ? true : window.innerWidth >= 1024));
+    const [showHistory, setShowHistory] = useState(false);
     const [showSources, setShowSources] = useState(() => (typeof window === "undefined" ? true : window.innerWidth >= 1280));
 
     const prevTraceRef = useRef<string | null>(null);
@@ -1382,6 +1401,7 @@ export function ChatInterface({
         if (doc) {
             setSelectedSourcePreview({
                 doc,
+                exactDocument: source.document_id === doc.id || source.id === doc.id,
                 startChar: source.start_char,
                 endChar: source.end_char,
                 snippet: source.snippet_preview,
@@ -1414,7 +1434,8 @@ export function ChatInterface({
     const sourcesForDisplay: CitationSource[] = useMemo(() => {
         if (!queryResult) return [];
         if (queryResult.sources && queryResult.sources.length > 0) {
-            return queryResult.sources;
+            return queryResult.sources.map((source: CitationSource) => source.document_id || source.source_document_ids?.length !== 1
+                ? source : { ...source, document_id: source.source_document_ids[0] });
         }
         return queryResult.chunks.map((chunk, idx) => ({
             id: chunk.id,
@@ -1539,29 +1560,12 @@ export function ChatInterface({
         ? "minmax(0, 1fr)"
         : `${showHistory ? "260px" : "0px"} minmax(0, 1fr) ${showSources && layoutHasSources ? "340px" : "0px"}`;
 
-    const allSelected = documents.length > 0 && selectedDocumentIds.length === documents.length;
-    const providerReady = Boolean(providerConfig?.generator_model || providerConfig?.planner_model || providerConfig?.gatherer_model);
-    const hasDocs = documents.length > 0;
-    const missingDocs = !hasDocs;
-    const missingProvider = !providerReady;
-
-    const toggleAll = () => {
-        if (selectedDocumentIds.length === 0) {
-            setSelectedDocumentIds(documents.map(doc => doc.id));
-            setShowScopeTray(true);
-        } else {
-            setSelectedDocumentIds([]);
-            setShowScopeTray(false);
-        }
-    };
-
-    const toggleDoc = (docId: string) => {
-        setSelectedDocumentIds(prev => (
-            prev.includes(docId)
-                ? prev.filter(id => id !== docId)
-                : [...prev, docId]
-        ));
-    };
+    const readyDocs = documents.filter(isSearchable);
+    const inScope = selectedDocumentIds.length
+        ? readyDocs.filter(doc => selectedDocumentIds.includes(doc.id))
+        : readyDocs;
+    const comparisonTotal = Number(queryResult?.metrics?.comparison_documents);
+    const comparisonSources = Number(queryResult?.metrics?.comparison_sources);
 
     const historySidebarContent = (
         <div className="flex h-full flex-col bg-sidebar">
@@ -1774,6 +1778,7 @@ export function ChatInterface({
             {selectedSourcePreview && (
                 <SourceDetailPanel
                     preview={selectedSourcePreview}
+                    onReadPage={onReadPage}
                     onClose={closeSourcePreview}
                     onFetchDocumentSpan={onFetchDocumentSpan}
                 />
@@ -1781,16 +1786,89 @@ export function ChatInterface({
         </div>
     );
 
-    const scopeSummary =
-        selectedDocumentIds.length === 0 || allSelected
-            ? `All docs (${documents.length})`
-            : `${selectedDocumentIds.length} of ${documents.length} docs`;
+    const scopeSummary = selectedDocumentIds.length
+        ? `${selectedDocumentIds.length} selected`
+        : `All docs (${readyDocs.length})`;
+
+    const lastQuestion = history.findLast(turn => turn.role === "user")?.content;
+    const emptyChat = !hasAnswer && !history.length && !isQuerying;
+    const composer = (
+        <div className="flex-none px-3 py-3 sm:px-5 sm:pb-5">
+            <div className="mx-auto max-w-3xl">
+                <div className="flex flex-col rounded-2xl border border-border bg-card shadow-sm transition-colors focus-within:border-primary/70 focus-within:ring-2 focus-within:ring-ring/25">
+                    <textarea
+                        ref={textareaRef}
+                        rows={1}
+                        aria-label="Ask a grounded question"
+                        value={question}
+                        onChange={e => setQuestion(e.target.value)}
+                        onKeyDown={e => {
+                            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                                e.preventDefault();
+                                if (!isQuerying) handleAsk();
+                            }
+                        }}
+                        placeholder="Ask a question…"
+                        className="composer-textarea no-scrollbar max-h-[200px] min-h-[44px] w-full resize-none rounded-t-xl border-0 bg-transparent px-4 pt-3 pb-1.5 text-base leading-relaxed text-foreground focus-visible:outline-none focus-visible:ring-0 placeholder:text-muted-foreground/70"
+                    />
+                    <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+                        <div className="min-w-0">
+                            {question.length <= 7500 && (
+                                <Button type="button" size="sm" variant="ghost" className="max-w-full gap-2 rounded-full bg-muted px-3 text-xs"
+                                    aria-expanded={showScopeTray} onClick={() => { setShowOptions(false); setShowScopeTray(v => !v); }}>
+                                    <FileText className="size-4" /><span className="truncate">{scopeSummary}</span><ChevronDown className="size-3" />
+                                </Button>
+                            )}
+                            {question.length > 7500 && (
+                                <span
+                                    data-testid="composer-char-counter"
+                                    className={`font-mono text-[11px] tabular-nums ${
+                                        question.length > 10000
+                                            ? "font-medium text-destructive"
+                                            : question.length > 9000
+                                                ? "text-warning"
+                                                : "text-muted-foreground"
+                                    }`}
+                                >
+                                    {question.length.toLocaleString()} / 10,000
+                                </span>
+                            )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                            {isQuerying && onCancel && (
+                                <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="ghost"
+                                    onClick={onCancel}
+                                    className="h-8 gap-1.5 px-2.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                >
+                                    <XCircle className="h-3.5 w-3.5" data-icon="inline-start" />
+                                    Cancel
+                                </Button>
+                            )}
+                            <Button
+                                type="button"
+                                aria-label={isQuerying ? "Query running" : "Ask grounded question"}
+                                size="icon"
+                                disabled={isQuerying || !question.trim()}
+                                onClick={() => handleAsk()}
+                                className={`h-8 w-8 ${question.trim() ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground"}`}
+                            >
+                                {isQuerying ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUp className="size-4" />}
+                            </Button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    );
 
     return (
         <TooltipProvider>
-            <div className="flex h-full flex-col overflow-hidden p-3 sm:p-5">
+            <div className="flex h-full flex-col overflow-hidden">
                 <div
-                    className="relative grid min-h-0 flex-1 gap-0 overflow-hidden rounded-xl border border-border/70 bg-background transition-[grid-template-columns] duration-200 ease-[var(--ease-drawer)]"
+                    className="relative grid min-h-0 flex-1 gap-0 overflow-hidden bg-background transition-[grid-template-columns] duration-200 ease-[var(--ease-drawer)]"
                     style={{ gridTemplateColumns: gridTemplate }}
                 >
                     {!isCompactViewport && (
@@ -1800,202 +1878,96 @@ export function ChatInterface({
                     )}
 
                     {/* Center Desk */}
-                    <div className="relative flex h-full min-w-0 flex-col overflow-hidden bg-background">
-                        {/* Sticky Top Controls Toolbar */}
-                        <div className="flex-none border-b border-border/60 bg-card/85 px-3 py-2.5 sm:px-4">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex flex-wrap items-center gap-2">
-                                    <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon"
-                                        onClick={() => setShowHistory(v => !v)}
-                                        aria-label={showHistory ? "Hide chat history sidebar" : "Show chat history sidebar"}
-                                        className="h-8 w-8 text-muted-foreground hover:text-foreground"
-                                    >
-                                        {showHistory ? <PanelLeftClose className="h-4 w-4" aria-hidden="true" /> : <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />}
-                                    </Button>
-
-                                    <QueryModeToggle
-                                        mode={queryMode}
-                                        onChange={onQueryModeChange ?? (() => undefined)}
-                                        disabled={isQuerying || !onQueryModeChange}
-                                    />
-
-                                    <PresetSelector
-                                        value={preset}
-                                        onChange={onPresetChange ?? (() => undefined)}
-                                        disabled={isQuerying || !onPresetChange}
-                                        compact
-                                    />
-                                </div>
-
-                                <div className="flex items-center gap-1.5">
-                                    <Button
-                                        type="button"
-                                        variant={selectedDocumentIds.length > 0 && !allSelected ? "secondary" : "outline"}
-                                        size="sm"
-                                        onClick={() => setShowScopeTray(v => !v)}
-                                        aria-expanded={showScopeTray}
-                                        className="h-8 gap-1.5 px-2.5 text-xs"
-                                    >
-                                        <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-                                        <span className="font-mono">{scopeSummary}</span>
-                                    </Button>
-
-                                    <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon"
-                                        onClick={() => setShowSources(v => !v)}
-                                        aria-label={showSources ? "Hide sources panel" : "Show sources panel"}
-                                        className="h-8 w-8 text-muted-foreground hover:text-foreground"
-                                    >
-                                        {showSources ? <PanelRightClose className="h-4 w-4" aria-hidden="true" /> : <PanelRightOpen className="h-4 w-4" aria-hidden="true" />}
-                                    </Button>
+                    <div className="relative flex h-full min-w-0 flex-col overflow-hidden bg-background" onKeyDown={e => { if (e.key === "Escape") { setShowOptions(false); setShowScopeTray(false); } }}>
+                        <div className="flex min-h-12 items-center gap-1 border-b border-border/60 px-2 sm:px-4">
+                            <Button type="button" variant="ghost" size="icon" onClick={() => setShowHistory(v => !v)}
+                                aria-label={showHistory ? "Hide chat history sidebar" : "Show chat history sidebar"} aria-expanded={showHistory}>
+                                {showHistory ? <PanelLeftClose /> : <History />}
+                            </Button>
+                            {onNewChat && <Button type="button" size="sm" variant="ghost" aria-label="New chat" onClick={onNewChat} disabled={isQuerying}>
+                                <PlusCircle /><span className="hidden sm:inline">New chat</span>
+                            </Button>}
+                            <Button type="button" variant="ghost" size="sm" className="ml-auto text-xs" aria-expanded={showOptions}
+                                onClick={() => { setShowScopeTray(false); setShowOptions(v => !v); }}>
+                                <SlidersHorizontal />{queryMode === "grounded" ? "Grounded" : "Open"}<ChevronDown />
+                            </Button>
+                            {layoutHasSources && <Button type="button" variant="ghost" size="icon"
+                                onClick={() => setShowSources(v => !v)} aria-label={showSources ? "Hide sources panel" : "Show sources panel"}>
+                                {showSources ? <PanelRightClose /> : <PanelRightOpen />}
+                            </Button>}
+                        </div>
+                        {showOptions && (
+                            <div className="flex flex-wrap items-center justify-center gap-3 border-b p-3">
+                                <QueryModeToggle mode={queryMode} onChange={onQueryModeChange ?? (() => undefined)}
+                                    disabled={isQuerying || !onQueryModeChange} />
+                                <PresetSelector value={preset} onChange={onPresetChange ?? (() => undefined)}
+                                    disabled={isQuerying || !onPresetChange} compact />
+                            </div>
+                        )}
+                        {showScopeTray && (
+                            <div className="max-h-[35%] overflow-auto border-b bg-card p-3">
+                                <div className="mx-auto max-w-3xl">
+                                    <DocumentScope documents={documents} selected={selectedDocumentIds}
+                                        onChange={setSelectedDocumentIds} disabled={isQuerying} />
+                                    <div className="mt-2 flex justify-between">
+                                        <Button variant="ghost" size="sm" onClick={() => onOpenTab?.("documents")}>Add documents</Button>
+                                        <Button size="sm" onClick={() => setShowScopeTray(false)}>Done</Button>
+                                    </div>
                                 </div>
                             </div>
-
-                            {showScopeTray && (
-                                <div className="mt-2.5 border-t border-border/50 pt-2.5">
-                                    <div className="flex items-center justify-between gap-4">
-                                        <p className="text-xs text-muted-foreground">
-                                            {selectedDocumentIds.length === 0 || allSelected
-                                                ? "Searching all indexed documents."
-                                                : `Restricting search to ${selectedDocumentIds.length} selected document${selectedDocumentIds.length === 1 ? "" : "s"}.`}
-                                        </p>
-                                        <button
-                                            type="button"
-                                            onClick={toggleAll}
-                                            className="text-xs font-medium text-primary hover:text-foreground"
-                                        >
-                                            {selectedDocumentIds.length === 0 ? "Select specific" : "Use all"}
-                                        </button>
-                                    </div>
-                                    {documents.length > 0 && (
-                                        <div className="mt-2 grid max-h-36 gap-1.5 overflow-y-auto sm:grid-cols-2">
-                                            {documents.map(doc => {
-                                                const checked = selectedDocumentIds.includes(doc.id);
-                                                return (
-                                                    <label
-                                                        key={doc.id}
-                                                        className={`flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors ${checked
-                                                            ? "border-primary/40 bg-primary/10 text-foreground"
-                                                            : "border-border/60 bg-background text-muted-foreground hover:text-foreground"
-                                                            }`}
-                                                    >
-                                                        <input
-                                                            type="checkbox"
-                                                            checked={checked}
-                                                            onChange={() => toggleDoc(doc.id)}
-                                                            className="h-3.5 w-3.5 rounded accent-primary"
-                                                        />
-                                                        <span className="truncate">{doc.title}</span>
-                                                    </label>
-                                                );
-                                            })}
-                                        </div>
-                                    )}
-                                </div>
-                            )}
-                        </div>
-
+                        )}
                         {/* Conversation Stream */}
                         <div
                             ref={streamContainerRef}
                             onScroll={handleStreamScroll}
-                            className="relative flex-1 overflow-y-auto px-4 py-6 sm:px-6"
+                            className={`relative flex-1 overflow-y-auto px-4 py-6 sm:px-6 ${emptyChat ? "flex flex-col" : ""}`}
                         >
-                            <div className="mx-auto flex max-w-3xl flex-col gap-5">
-                                {(missingDocs || missingProvider) && (
-                                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/25 px-4 py-3 text-xs text-muted-foreground">
-                                        <div className="flex flex-wrap items-center gap-3">
-                                            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-                                                <ShieldCheck className="h-4 w-4 text-primary" aria-hidden="true" />
-                                                Before you ask
-                                            </span>
-                                            {missingDocs && (
-                                                <button
-                                                    type="button"
-                                                    onClick={() => onOpenTab?.("documents")}
-                                                    className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-card px-2.5 py-1 font-medium text-foreground transition-colors hover:border-primary/40 hover:text-primary"
-                                                >
-                                                    <UploadCloud className="h-3.5 w-3.5" aria-hidden="true" />
-                                                    Add documents in the Documents tab
-                                                </button>
-                                            )}
-                                            {missingProvider && (
-                                                <button
-                                                    type="button"
-                                                    onClick={() => onOpenTab?.("config")}
-                                                    className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-card px-2.5 py-1 font-medium text-foreground transition-colors hover:border-primary/40 hover:text-primary"
-                                                >
-                                                    Select a model in Configuration
-                                                </button>
-                                            )}
-                                        </div>
-                                    </div>
-                                )}
-
-                                {!hasAnswer && history.length === 0 && !isQuerying && (
-                                    <div className="mx-auto flex min-h-[42vh] w-full max-w-2xl flex-col justify-center space-y-7 py-6">
-                                        <div className="space-y-2.5">
-                                            <p className="font-mono text-xs text-muted-foreground">
-                                                {selectedDocumentIds.length || documents.length} documents in scope
-                                            </p>
-                                            <h2 className="font-editorial text-3xl font-medium tracking-tight text-foreground sm:text-4xl">
-                                                Ask your documents.
-                                            </h2>
-                                            <p className="max-w-xl text-sm leading-relaxed text-muted-foreground">
-                                                Every claim links back to a source passage. Click any numbered citation to read the exact excerpt in place.
-                                            </p>
-                                        </div>
-
-                                        <div className="grid w-full gap-2.5 sm:grid-cols-2">
-                                            {[
-                                                {
-                                                    title: "Summarize key architecture",
-                                                    desc: "Summarize the main components and how they connect across these files.",
-                                                    icon: Box,
-                                                },
-                                                {
-                                                    title: "Check open risks",
-                                                    desc: "Find any single points of failure, caveats, or open risks mentioned in the documents.",
-                                                    icon: AlertTriangle,
-                                                },
-                                                {
-                                                    title: "List dates and deadlines",
-                                                    desc: "Pull every date, retention window, and milestone listed in the indexed files.",
-                                                    icon: Activity,
-                                                },
-                                                {
-                                                    title: "Spot conflicting numbers",
-                                                    desc: "Check whether any two documents disagree on dates, limits, or figures.",
-                                                    icon: Scale,
-                                                },
-                                            ].map((suggestion, i) => (
-                                                <button
-                                                    type="button"
-                                                    key={i}
-                                                    onClick={() => {
-                                                        setQuestion(suggestion.desc);
-                                                        requestAnimationFrame(() => textareaRef.current?.focus());
-                                                    }}
-                                                    className="group flex flex-col items-start gap-2 rounded-lg border border-border/70 bg-card p-4 text-left transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] hover:border-primary/40 hover:bg-muted/35 active:scale-[0.98]"
-                                                >
-                                                    <div className="flex w-full items-center justify-between gap-2">
-                                                        <div className="flex items-center gap-2 text-sm font-medium text-foreground">
-                                                            <suggestion.icon className="h-4 w-4 text-muted-foreground transition-colors group-hover:text-primary" aria-hidden="true" />
-                                                            {suggestion.title}
-                                                        </div>
-                                                        <ArrowRight className="h-3.5 w-3.5 text-muted-foreground opacity-50 transition-opacity group-hover:text-primary group-hover:opacity-100" aria-hidden="true" />
-                                                    </div>
-                                                    <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-                                                        {suggestion.desc}
-                                                    </p>
-                                                </button>
-                                            ))}
-                                        </div>
+                            <div className={`mx-auto flex w-full max-w-3xl flex-col gap-5 ${emptyChat ? "my-auto" : ""}`}>
+                                {emptyChat && (
+                                    <div className="mx-auto flex w-full max-w-xl flex-col justify-center gap-5 py-5">
+                                        <h2 className="break-words font-editorial text-3xl font-medium tracking-tight sm:text-4xl">
+                                            {!inScope.length ? "Add a document to search" : question.trim() && selectedDocumentIds.length ? "Selected documents" : inScope.length === 1 ? inScope[0]?.title : "Ask your documents"}
+                                        </h2>
+                                        {!inScope.length ? (
+                                            <Button className="self-start" onClick={() => onOpenTab?.("documents")}>
+                                                <UploadCloud data-icon="inline-start" /> Add documents
+                                            </Button>
+                                        ) : question.trim() && selectedDocumentIds.length > 0 ? (
+                                            <ul className="divide-y divide-border/70 border-y border-border/70">
+                                                {inScope.map(doc => (
+                                                    <li key={doc.id} className="flex items-center gap-3 py-3 text-sm">
+                                                        <FileText className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                                                        <span className="break-all">{doc.title}</span>
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        ) : (
+                                            <div className="divide-y divide-border/70 border-y border-border/70">
+                                                {[
+                                                    { label: "Summarize", icon: FileText, prompt: "Summarize the main points and cite the supporting passages." },
+                                                    ...(inScope.length > 1 ? [{ label: "Compare documents", icon: Scale, prompt: comparisonPrompt }] : []),
+                                                    { label: "Find deadlines", icon: Activity, prompt: "List the dates and deadlines in chronological order." },
+                                                ].map(({ icon: Icon, prompt, label }) => (
+                                                    <button key={prompt} type="button" className="group flex w-full items-center gap-3 py-3 text-left text-sm hover:text-primary"
+                                                        onClick={() => {
+                                                            if (prompt === comparisonPrompt && !selectedDocumentIds.length && inScope.length <= 4) {
+                                                                setSelectedDocumentIds(inScope.map(doc => doc.id));
+                                                            }
+                                                            setQuestion(prompt);
+                                                            requestAnimationFrame(() => textareaRef.current?.focus());
+                                                        }}>
+                                                        <Icon className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                                                        <span className="flex-1">{label}</span>
+                                                        <ArrowRight className="size-4 shrink-0 text-muted-foreground group-hover:text-primary" aria-hidden="true" />
+                                                    </button>
+                                                ))}
+                                            </div>
+                                        )}
+                                        {!providerConfig?.generator_model && inScope.length > 0 && (
+                                            <button type="button" className="self-start text-sm text-primary hover:underline" onClick={() => onOpenTab?.("config")}>
+                                                Choose a model for generated answers
+                                            </button>
+                                        )}
                                     </div>
                                 )}
 
@@ -2049,6 +2021,32 @@ export function ChatInterface({
                                                 Retry
                                             </Button>
                                         </AlertDescription>
+                                    </Alert>
+                                )}
+
+                                {!isQuerying && hasAnswer && lastQuestion && onCorrectSource && readyDocs.length >= 2 && (
+                                    <details key={queryResult?.trace_id} className="text-sm">
+                                        <summary className="cursor-pointer font-medium text-primary">Correct a source</summary>
+                                        <label className="mt-3 grid gap-1.5">
+                                            Corrected fact (optional)
+                                            <input ref={correctionRef} maxLength={500} className="rounded-md border bg-card px-3 py-2" />
+                                        </label>
+                                        <div className="mt-2 max-h-48 divide-y overflow-auto rounded-lg border bg-card">
+                                            {readyDocs.map(doc => <button type="button" key={doc.id}
+                                                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-muted"
+                                                onClick={() => onCorrectSource(lastQuestion, doc.id, correctionRef.current?.value.trim() ?? "")}>
+                                                <span className="truncate">{doc.title}</span><span className="shrink-0 text-xs text-primary">Use in Optimize</span>
+                                            </button>)}
+                                        </div>
+                                    </details>
+                                )}
+                                {!isQuerying && comparisonTotal > 0 && Number.isFinite(comparisonSources) && (
+                                    <Alert variant={comparisonSources < comparisonTotal ? "warning" : "default"}>
+                                        <Scale data-icon="inline-start" />
+                                        <AlertTitle>Sources returned for {comparisonSources} of {comparisonTotal} documents</AlertTitle>
+                                        {comparisonSources < comparisonTotal && (
+                                            <AlertDescription>Some documents have no supporting passage in this answer. Check them separately before drawing a conclusion.</AlertDescription>
+                                        )}
                                     </Alert>
                                 )}
 
@@ -2139,70 +2137,8 @@ export function ChatInterface({
                             </div>
                         )}
 
-                        {/* Composer */}
-                        <div className="flex-none border-t border-border/60 bg-card/60 px-4 py-3.5">
-                            <div className="mx-auto max-w-3xl">
-                                <div className="flex flex-col rounded-xl border border-border/80 bg-card transition-colors focus-within:border-primary/70 focus-within:ring-2 focus-within:ring-ring/25">
-                                    <textarea
-                                        ref={textareaRef}
-                                        rows={1}
-                                        aria-label="Ask a grounded question"
-                                        value={question}
-                                        onChange={e => setQuestion(e.target.value)}
-                                        onKeyDown={e => {
-                                            if (e.key === "Enter" && !e.shiftKey) {
-                                                e.preventDefault();
-                                                if (!isQuerying) handleAsk();
-                                            }
-                                        }}
-                                        placeholder="Ask a question across your documents... (Cmd/Ctrl+K to focus)"
-                                        className="composer-textarea no-scrollbar max-h-[200px] min-h-[44px] w-full resize-none rounded-t-xl border-0 bg-transparent px-4 pt-3 pb-1.5 text-sm leading-relaxed text-foreground focus-visible:outline-none focus-visible:ring-0 placeholder:text-muted-foreground/70"
-                                    />
-                                    <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
-                                        <div className="min-w-0">
-                                            {question.length > 7500 && (
-                                                <span
-                                                    data-testid="composer-char-counter"
-                                                    className={`font-mono text-[11px] tabular-nums ${
-                                                        question.length > 10000
-                                                            ? "font-medium text-destructive"
-                                                            : question.length > 9000
-                                                                ? "text-warning"
-                                                                : "text-muted-foreground"
-                                                    }`}
-                                                >
-                                                    {question.length.toLocaleString()} / 10,000
-                                                </span>
-                                            )}
-                                        </div>
-                                        <div className="flex shrink-0 items-center gap-1.5">
-                                            {isQuerying && onCancel && (
-                                                <Button
-                                                    type="button"
-                                                    size="sm"
-                                                    variant="ghost"
-                                                    onClick={onCancel}
-                                                    className="h-8 gap-1.5 px-2.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
-                                                >
-                                                    <XCircle className="h-3.5 w-3.5" data-icon="inline-start" />
-                                                    Cancel
-                                                </Button>
-                                            )}
-                                            <Button
-                                                type="button"
-                                                aria-label={isQuerying ? "Query running" : "Ask grounded question"}
-                                                size="icon"
-                                                disabled={isQuerying || !question.trim()}
-                                                onClick={() => handleAsk()}
-                                                className={`h-8 w-8 ${question.trim() ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground"}`}
-                                            >
-                                                {isQuerying ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
-                                            </Button>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
+                        {composer}
+
                     </div>
 
                     {!isCompactViewport && (

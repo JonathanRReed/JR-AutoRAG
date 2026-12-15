@@ -445,3 +445,16 @@ async def test_top_k_larger_than_rerank_pool_is_honored(make_engine):
 async def test_nonpositive_top_k_returns_no_evidence(make_engine, top_k):
     engine, _ = make_engine([(f"Orion {i}", f"Orion launch notice {i}.", {}) for i in range(3)])
     assert await engine.query("Orion launch", top_k=top_k) == []
+
+
+@pytest.mark.asyncio
+async def test_question_stopwords_cannot_vote_twice_against_semantic_hits(make_engine, monkeypatch):
+    docs = [(f"Noise {i}", f"The results are on the desk in room {i}.", {}) for i in range(7)]
+    engine, sources = make_engine([*docs, ("Relevant", "La biblioteca abre los domingos.", {})])
+    monkeypatch.setattr(engine, "_dense_search", lambda *_: [(7, 0.85), (1, 0.44)])
+    query = "What are the library opening hours on Sunday?"
+    results = await engine.query(query, top_k=5)
+    assert results[0].source_document_id == sources[-1].id
+    assert not engine._fallback_sparse_search(query, 5)
+    assert engine._literal_search("the", 5)[0]
+    assert engine._literal_search("the results are on the desk", 5)[0]

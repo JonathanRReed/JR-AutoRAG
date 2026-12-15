@@ -869,6 +869,20 @@ class HybridRetrievalEngine:
         """
         return [t for t in re.findall(r"[a-z0-9]+", text.lower()) if t]
 
+    _QUESTION_FILLERS = frozenset(
+        "a an the is are was were do does did what when where how which who why of on in to for and".split()
+    )
+
+    def _lexical_query_tokens(self, query: str) -> list[str]:
+        # BM25 and literal overlap each get a vote. Avoid rewarding the same
+        # function words twice, but preserve short and quoted lookups.
+        tokens = self._tokenize(query)
+        if len(tokens) < 4 or '"' in query or not (
+            query.rstrip().endswith("?") or tokens[0] in AutoHybridWeights.QUESTION_WORDS
+        ):
+            return tokens
+        return [token for token in tokens if token not in self._QUESTION_FILLERS] or tokens
+
     def _tokenize_terms(self, text: str) -> list[str]:
         """Tokenize text into alphanumeric terms for scoring boosts."""
         return [t for t in re.findall(r"[a-z0-9]+", text.lower()) if t]
@@ -2605,8 +2619,8 @@ class HybridRetrievalEngine:
         if top_k <= 0:
             return []
 
-        query_tokens = self._tokenize(query)
-        query_terms = {t for t in self._tokenize_terms(query) if len(t) > 2}
+        query_tokens = self._lexical_query_tokens(query)
+        query_terms = {t for t in query_tokens if len(t) > 2}
 
         if use_postings and postings is not None and doc_lens is not None:
             idf_map = bm25.idf
@@ -2793,8 +2807,8 @@ class HybridRetrievalEngine:
             chunk_heading_tokens = self._chunk_heading_tokens
         if not tokenized_corpus or top_k <= 0:
             return []
-        query_terms = {t for t in self._tokenize_terms(query) if len(t) > 2}
-        query_tokens = set(self._tokenize(query))
+        query_tokens = set(self._lexical_query_tokens(query))
+        query_terms = {t for t in query_tokens if len(t) > 2}
         if not query_tokens:
             return []
         scores = []
@@ -2890,7 +2904,7 @@ class HybridRetrievalEngine:
             self._last_literal_phrase_indices = set()
             return [], 0
 
-        all_tokens = self._tokenize(cleaned)
+        all_tokens = self._lexical_query_tokens(cleaned)
         tokens = [t for t in all_tokens if len(t) > 2]
         phrase_pattern = re.compile(r"(?<!\w)" + re.escape(cleaned) + r"(?!\w)")
         scores: list[tuple[int, float]] = []

@@ -14,7 +14,7 @@ import hashlib
 import math
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -349,7 +349,7 @@ class EvalRunStore:
         golden_set = audit.get("golden_set")
         safe_golden_set = {}
         if isinstance(golden_set, dict):
-            for key in ("name", "case_count", "tag_counts", "fingerprint"):
+            for key in ("name", "case_count", "source_label_count", "tag_counts", "fingerprint"):
                 if key in golden_set:
                     safe_golden_set[key] = golden_set[key]
         safe = {}
@@ -366,7 +366,7 @@ def compute_recall_at_k(
 ) -> float:
     """Compute recall@k: fraction of expected sources retrieved."""
     if not expected_ids:
-        return 1.0  # No expected sources = perfect recall
+        return 0.0  # Unlabeled cases are excluded from the aggregate.
     hits = sum(1 for eid in expected_ids if eid in retrieved_ids)
     return hits / len(expected_ids)
 
@@ -377,7 +377,7 @@ def compute_mrr(
 ) -> float:
     """Compute Mean Reciprocal Rank."""
     if not expected_ids:
-        return 1.0
+        return 0.0
     for rank, rid in enumerate(retrieved_ids, 1):
         if rid in expected_ids:
             return 1.0 / rank
@@ -390,14 +390,16 @@ def compute_ndcg(
 ) -> float:
     """Compute Normalized Discounted Cumulative Gain."""
     if not expected_ids:
-        return 1.0
+        return 0.0
 
     dcg = 0.0
+    remaining = set(expected_ids)
+    idcg = sum(1.0 / math.log2(i + 2) for i in range(len(remaining)))
     for rank, rid in enumerate(retrieved_ids, 1):
-        if rid in expected_ids:
+        if rid in remaining:
+            remaining.remove(rid)
             dcg += 1.0 / math.log2(rank + 1)
 
-    idcg = sum(1.0 / math.log2(i + 2) for i in range(len(expected_ids)))
 
     return dcg / idcg if idcg > 0 else 0.0
 
@@ -426,9 +428,9 @@ def compute_citation_coverage(
     import re
     citations = re.findall(r'\[(\d+)\]', answer)
     if num_sources == 0:
-        return 1.0 if not citations else 0.0
-    unique_citations = len({int(c) for c in citations if c.isdigit()})
-    return min(unique_citations / num_sources, 1.0)
+        return 0.0
+    valid = {str(i) for i in range(1, num_sources + 1)}
+    return len(valid.intersection(citations)) / num_sources
 
 
 def compute_refusal_accuracy(answer: str, tags: list[str]) -> float:
@@ -492,11 +494,18 @@ class GoldenSetEvaluator:
         set_name: str,
         on_progress: callable | None = None,
         max_concurrent: int = 5,
+        demo_reference: str | None = None,
     ) -> EvalRunResult:
         """Run evaluation on a golden set."""
         test_cases = self.golden_store.get_set(set_name)
         if not test_cases:
             raise ValueError(f"Golden set '{set_name}' not found or empty")
+
+        if demo_reference and not any(case.expected_source_ids for case in test_cases):
+            from .eval_gates import BUILTIN_DATASETS
+
+            if test_cases == BUILTIN_DATASETS["client_readiness"]:
+                test_cases = [replace(case, expected_source_ids=[demo_reference]) for case in test_cases]
 
         run_id = str(uuid.uuid4())[:12]
         start_time = time.perf_counter()
@@ -516,9 +525,14 @@ class GoldenSetEvaluator:
 
             case_duration = (time.perf_counter() - case_start) * 1000
 
-            retrieved_ids = [
-                s.get("id", "") for s in response.get("sources", [])
-            ]
+            # Labels may name a stored document or an exact chunk. A passage
+            # can earn at most one hit, including when several share a parent.
+            retrieved_ids = []
+            for source in response.get("sources", []):
+                source_id = source.get("id", "")
+                parents = source.get("source_document_ids") or []
+                parent = source.get("document_id") or (parents[0] if len(parents) == 1 else None)
+                retrieved_ids.append(source_id if source_id in case.expected_source_ids else parent or source_id)
 
             retrieval_metrics = RetrievalMetrics(
                 recall_at_k=compute_recall_at_k(retrieved_ids, case.expected_source_ids),
@@ -540,8 +554,10 @@ class GoldenSetEvaluator:
                     case.tags,
                 ),
                 # Prefer explicit top-level metrics, then production RAGAS scores.
-                faithfulness=_nested_metric(response.get("metrics", {}), ["faithfulness"])
-                or _nested_metric(response.get("metrics", {}), ["ragas", "faithfulness"]),
+                faithfulness=_nested_metric(
+                    response.get("metrics", {}), ["faithfulness"],
+                    default=_nested_metric(response.get("metrics", {}), ["ragas", "faithfulness"]),
+                ),
                 coherence=_nested_metric(response.get("metrics", {}), ["coherence"])
                 or _nested_metric(response.get("metrics", {}), ["ragas", "overall_score"]),
             )
@@ -570,10 +586,15 @@ class GoldenSetEvaluator:
             )
 
         n = len(individual_results)
+        labeled = [r.retrieval_metrics for case, r in zip(test_cases, individual_results, strict=True)
+                   if case.expected_source_ids]
+        # The numeric API uses zero for unavailable measurements. Keep the
+        # denominator in the report so the UI can distinguish missing labels.
+        denominator = max(1, len(labeled))
         agg_retrieval = RetrievalMetrics(
-            recall_at_k=sum(r.retrieval_metrics.recall_at_k for r in individual_results) / n,
-            mrr=sum(r.retrieval_metrics.mrr for r in individual_results) / n,
-            ndcg=sum(r.retrieval_metrics.ndcg for r in individual_results) / n,
+            recall_at_k=sum(r.recall_at_k for r in labeled) / denominator,
+            mrr=sum(r.mrr for r in labeled) / denominator,
+            ndcg=sum(r.ndcg for r in labeled) / denominator,
             citation_coverage=sum(r.retrieval_metrics.citation_coverage for r in individual_results) / n,
         )
         agg_answer = AnswerMetrics(
@@ -638,6 +659,7 @@ class GoldenSetEvaluator:
             "golden_set": {
                 "name": set_name,
                 "case_count": len(test_cases),
+                "source_label_count": sum(bool(case.expected_source_ids) for case in test_cases),
                 "case_ids": [case.id for case in test_cases],
                 "case_tags": {case.id: case.tags for case in test_cases},
                 "tag_counts": dict(sorted(tag_counts.items())),

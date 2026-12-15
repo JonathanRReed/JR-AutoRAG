@@ -8,6 +8,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
+from ..core.documents import content_sha256
+from ..core.onboarding import get_sample_documents
+from ..core.prompt_guard import sanitize_at_ingest
 from ..core.golden_eval import (
     EvalRunStore,
     GoldenSetEvaluator,
@@ -188,6 +191,23 @@ async def delete_golden_set(set_name: str):
     return {"deleted": set_name}
 
 
+def _demo_reference(container: ServiceContainer) -> str | None:
+    """Bind the shipped fixture at run time so reseeding cannot leave stale IDs."""
+    documents = container.document_store.list()
+    if not documents or any(doc.metadata.get("demo_corpus") != "true" for doc in documents):
+        return None
+    reference = next(item for item in get_sample_documents() if "client-readiness" in item["tags"])
+    # Ingestion hashes the sanitized input before adding contextual headers.
+    text, _ = sanitize_at_ingest(reference["content"], source=f"document:{reference['title']}", wrap_delimiters=False)
+    for doc in documents:
+        if doc.title != reference["title"] or doc.metadata.get("content_hash") != content_sha256(text):
+            continue
+        trust = container.document_store.get_trust(doc.id)
+        if trust and trust.trust_level == "verified" and trust.content_sha256 == content_sha256(doc.text):
+            return doc.id
+    return None
+
+
 @router.post("/batch/{set_name}", response_model=EvalRunResultSchema)
 async def run_batch_evaluation(
     set_name: str,
@@ -201,6 +221,7 @@ async def run_batch_evaluation(
         result = await evaluator.run_batch(
             orchestrator=container.orchestrator,
             set_name=set_name,
+            demo_reference=_demo_reference(container) if set_name == "client_readiness" else None,
         )
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))

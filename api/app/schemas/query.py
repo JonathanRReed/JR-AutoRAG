@@ -130,6 +130,7 @@ class ClaimVerificationOut(BaseModel):
 
     claim: str
     status: Literal["supported", "unsupported", "invalid_citation"]
+    semantic_verdict: Literal["supported", "insufficient", "contradicted", "conflicting"] | None = None
     cited_source_ids: list[str] = Field(default_factory=list)
     cited_doc_ids: list[str] = Field(default_factory=list)
     term_overlap: float

@@ -443,6 +443,7 @@ async def test_trust_change_in_one_worker_clears_memory_in_the_others(tmp_path, 
 
     assert SIBLING_MARKER not in provider_b.all_text()
     assert [turn.content for turn in memory_b.get_turns("conv-1")][0] == "And what about the kiosk?"
+    assert all(SIBLING_MARKER not in turn.content for turn in memory_b.get_turns("conv-1"))
 
 
 def test_conversation_memory_clears_when_the_screening_revision_moves():
@@ -787,3 +788,16 @@ async def test_flare_added_passages_are_numbered_after_the_shown_sources(tmp_pat
 
     missing = real_verify(f"The renewal limit is five weeks [{added + 1}].", chunks)
     assert not missing.all_valid
+
+
+@pytest.mark.asyncio
+async def test_unavailable_nli_withholds_unverified_draft_and_skips_cache(tmp_path, monkeypatch):
+    pipeline, provider, _ = build_pipeline(tmp_path, monkeypatch, [("desk", "Service desk", ORDINARY_TEXT)])
+    monkeypatch.setenv("AUTORAG_NLI_MODEL_PATH", str(tmp_path / "missing"))
+    monkeypatch.setattr("app.core.semantic_evidence.verify_claims", lambda *args: 1 / 0)
+    emitted = []
+    result = await ask(pipeline, on_token=emitted.append)
+    assert emitted == [result["answer"]]
+    assert "unavailable" in result["answer"]
+    assert result["metrics"]["cache_write_skipped"] == "verification_unavailable"
+    assert result["confidence"]["overall"] <= 0.4

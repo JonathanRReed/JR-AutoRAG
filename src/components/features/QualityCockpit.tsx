@@ -1,8 +1,11 @@
 import { useRequestOwner } from "@/lib/use-request-owner";
 import type { RequestOwner } from "@/lib/request-owner";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Activity, ArrowUpRight, Beaker, Check, Copy, Download, FileCheck2, FileSearch, RefreshCw, ShieldCheck, Trophy } from "lucide-react";
+import { Check, Copy, Download, FileCheck2, FileSearch, RefreshCw, ShieldCheck, Trophy } from "lucide-react";
 
+import { isSearchable } from "./DocumentScope";
+import type { PipelineSettings, PipelineReportData } from "./PipelineReport";
+import { SearchOptimizer } from "./SearchOptimizer";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -12,15 +15,27 @@ import type {
   DocumentPreview,
   EvalRunSummary,
   ExperimentRun,
+  SearchExample,
   QualityRecommendations,
 } from "@/types";
 
 type QualityCockpitProps = {
+  correction?: Omit<SearchExample, "validation"> | null;
   documents: DocumentOut[];
   buildUrl: (path: string) => string;
   buildHeaders: (extra?: HeadersInit) => Headers;
   onPresetPromoted: () => void;
 };
+
+type BenchmarkCase = {
+  id: string;
+  question: string;
+  expected_source_ids: string[];
+  expected_answer_points: string[];
+  tags: string[];
+};
+
+const sourceLabelCount = (run?: EvalRunSummary) => asRecord(run?.audit?.golden_set).source_label_count;
 
 const FETCH_TIMEOUT_MS = 15_000;
 
@@ -33,6 +48,9 @@ const CLIENT_READINESS_REQUIRED_TAGS = [
   "abstention",
   "binary-retrieval",
   "agentic-retrieval",
+  "poisoned-document",
+  "knowledge-extraction",
+  "graph-retrieval",
 ] as const;
 
 const CLIENT_READINESS_METRIC_THRESHOLDS = {
@@ -40,6 +58,7 @@ const CLIENT_READINESS_METRIC_THRESHOLDS = {
   "Citation": 0.85,
   "Faithfulness": 0.9,
   "Completeness": 0.7,
+  "Refusal": 0.95,
 } as const;
 
 const readJson = async <T,>(response: Response, operation: ReturnType<RequestOwner["start"]>): Promise<T> => {
@@ -62,7 +81,7 @@ const auditString = (run: EvalRunSummary | undefined, section: string, key: stri
   return typeof item === "string" ? item : "";
 };
 
-export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetPromoted }: QualityCockpitProps) {
+export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, onPresetPromoted }: QualityCockpitProps) {
   const requests = useRequestOwner(buildUrl(""), buildHeaders().get("X-API-Key") ?? "");
   const [recommendations, setRecommendations] = useState<QualityRecommendations | null>(null);
   const [experiments, setExperiments] = useState<ExperimentRun[]>([]);
@@ -71,6 +90,7 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
   const [selectedDocumentId, setSelectedDocumentId] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [isRunningExperiment, setIsRunningExperiment] = useState(false);
+  const [labels, setLabels] = useState<BenchmarkCase[] | null>(null);
   const [isRunningClientReadiness, setIsRunningClientReadiness] = useState(false);
   const [downloadingReportId, setDownloadingReportId] = useState("");
   const [copiedShaKey, setCopiedShaKey] = useState<string | null>(null);
@@ -171,27 +191,61 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
     }
   };
 
-  const runExperiment = async () => {
-    const operation = requests.start();
-    const timeoutId = setTimeout(() => operation.abort(), FETCH_TIMEOUT_MS * 2);
+  const comparePipeline = async (input: PipelineSettings & { examples: SearchExample[] }) => {
+    const operation = requests.start("pipeline");
+    try {
+      const response = await operation.fetch(buildUrl("/experiments/pipeline"), {
+        method: "POST", headers: buildHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(input),
+      });
+      if (!response.ok) {
+        const error = await operation.json<{ detail?: unknown }>(response);
+        throw new Error(typeof error.detail === "string" ? error.detail : "Check the examples and local model names.");
+      }
+      return await operation.json<PipelineReportData>(response);
+    } finally {
+      operation.finish();
+    }
+  };
+
+  const generate = async () => {
+    const operation = requests.start("drafts");
+    try {
+      const response = await operation.fetch(buildUrl("/experiments/drafts"), { method: "POST", headers: buildHeaders() });
+      return await readJson<(SearchExample & { reference: string })[]>(response, operation);
+    } finally {
+      operation.finish();
+    }
+  };
+
+  const updateRanking = async (action: { examples: SearchExample[] } | { id: string; change: "promote" | "rollback" }) => {
+    const operation = requests.start("ranking");
+    const timeoutId = setTimeout(() => {
+      if (operation.current()) {
+        setError("The ranking request timed out. Refresh to check its status.");
+        setIsRunningExperiment(false);
+        operation.abort();
+      }
+    }, 130_000);
     setIsRunningExperiment(true);
     setError("");
     try {
-      const run = await operation.fetch(buildUrl("/experiments"), {
+      const compare = "examples" in action;
+      const response = await operation.fetch(buildUrl(compare ? "/experiments" : `/experiments/${action.id}/${action.change}`), {
         method: "POST",
-        headers: buildHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({
-          name: "Local quality advisory",
-          description: "Parser, retrieval, OCR, graph, and RAPTOR advisory sweep",
-          questions: ["What is this corpus about?", "Which sources support the answer?"],
-        }),
-      }).then((response) => readJson<ExperimentRun>(response, operation));
+        headers: buildHeaders(compare ? { "Content-Type": "application/json" } : undefined),
+        body: compare ? JSON.stringify(action) : undefined,
+      });
+      if (!response.ok) {
+        const error = await operation.json<{ detail?: unknown }>(response);
+        throw new Error(typeof error.detail === "string" ? error.detail : "Could not compare rankings. Check the questions and source files.");
+      }
+      const result = compare ? await operation.json<ExperimentRun>(response) : (await operation.json<{ run: ExperimentRun }>(response)).run;
       if (!operation.current()) return;
-      setExperiments((current) => [run, ...current.filter((item) => item.id !== run.id)]);
-      await refresh();
+      setExperiments(current => [result, ...current.filter(item => item.id !== result.id)]);
+      if (!compare) onPresetPromoted();
     } catch (caught) {
-      if (!operation.current()) return;
-      setError(toMessage(caught));
+      if (operation.current()) setError(toMessage(caught));
     } finally {
       clearTimeout(timeoutId);
       if (operation.current()) setIsRunningExperiment(false);
@@ -199,9 +253,14 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
     }
   };
 
-  const runClientReadinessBenchmark = async () => {
+  const runClientReadinessBenchmark = async (editLabels = false) => {
     const operation = requests.start();
-    const timeoutId = setTimeout(() => operation.abort(), FETCH_TIMEOUT_MS * 2);
+    const timeoutId = setTimeout(() => {
+      if (!operation.current()) return;
+      setIsRunningClientReadiness(false);
+      setError("The benchmark request timed out. Refresh to check for results.");
+      operation.abort();
+    }, 120_000);
     setIsRunningClientReadiness(true);
     setError("");
     try {
@@ -209,6 +268,21 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
         method: "POST",
         headers: buildHeaders(),
       }).then((response) => readJson<unknown>(response, operation));
+      if (editLabels) {
+        const cases = await operation.fetch(buildUrl("/evaluation/golden-sets/client_readiness"), {
+          headers: buildHeaders(),
+        }).then(response => readJson<BenchmarkCase[]>(response, operation));
+        if (operation.current()) setLabels(cases);
+        return;
+      }
+      if (labels) {
+        await operation.fetch(buildUrl("/evaluation/golden-sets"), {
+          method: "POST",
+          headers: buildHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ name: "client_readiness", cases: labels }),
+        }).then(response => readJson<unknown>(response, operation));
+        if (operation.current()) setLabels(null);
+      }
       const run = await operation.fetch(buildUrl("/evaluation/batch/client_readiness"), {
         method: "POST",
         headers: buildHeaders(),
@@ -222,26 +296,6 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
     } finally {
       clearTimeout(timeoutId);
       if (operation.current()) setIsRunningClientReadiness(false);
-      operation.finish();
-    }
-  };
-
-  const promoteExperiment = async (runId: string) => {
-    const operation = requests.start();
-    const timeoutId = setTimeout(() => operation.abort(), FETCH_TIMEOUT_MS);
-    setError("");
-    try {
-      await operation.fetch(buildUrl(`/experiments/${runId}/promote`), {
-        method: "POST",
-        headers: buildHeaders(),
-      }).then((response) => readJson<unknown>(response, operation));
-      await refresh();
-      if (operation.current()) onPresetPromoted();
-    } catch (caught) {
-      if (!operation.current()) return;
-      setError(toMessage(caught));
-    } finally {
-      clearTimeout(timeoutId);
       operation.finish();
     }
   };
@@ -285,9 +339,6 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
     }
   }, [documents, selectedDocumentId]);
 
-  const latestExperiment = experiments[0];
-  const faithfulness = latestExperiment?.metrics.find((metric) => metric.name === "faithfulness")?.value ?? 0;
-  const contextPrecision = latestExperiment?.metrics.find((metric) => metric.name === "context_precision")?.value ?? 0;
   const latestEval = evalRuns[0];
   const clientReadinessEval = evalRuns.find((run) => run.golden_set_name === "client_readiness");
   const clientReadinessTagCounts = useMemo(() => {
@@ -302,12 +353,13 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
     "Citation": clientReadinessEval?.retrieval_metrics.citation_coverage ?? 0,
     "Faithfulness": clientReadinessEval?.answer_metrics.faithfulness ?? 0,
     "Completeness": clientReadinessEval?.answer_metrics.completeness ?? 0,
+    "Refusal": clientReadinessEval?.answer_metrics.refusal_accuracy ?? 0,
   };
   const failedClientReadinessMetrics = Object.entries(CLIENT_READINESS_METRIC_THRESHOLDS).filter(
     ([name, threshold]) => clientReadinessMetrics[name as keyof typeof CLIENT_READINESS_METRIC_THRESHOLDS] < threshold,
   );
   const clientReadinessReady =
-    Boolean(clientReadinessEval?.report_sha256) &&
+    Boolean(clientReadinessEval?.report_sha256) && Number(sourceLabelCount(clientReadinessEval)) > 0 &&
     missingClientReadinessTags.length === 0 &&
     failedClientReadinessMetrics.length === 0;
   const latestCorpusFingerprint = auditString(latestEval, "corpus", "fingerprint");
@@ -319,22 +371,15 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
     <section className="flex flex-col gap-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h2 className="font-editorial text-2xl font-medium tracking-tight text-foreground">Quality Cockpit</h2>
-          <p className="text-sm text-muted-foreground">
-            Inspect parser output, run golden benchmarks, and compare local experiments.
-          </p>
+          <h2 className="font-editorial text-2xl font-medium tracking-tight text-foreground">Optimize</h2>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="sr-only" role="status" aria-live="polite">
-            {isLoading ? "Refreshing quality data" : isRunningExperiment ? "Running quality advisory" : ""}
+            {isLoading ? "Refreshing quality data" : isRunningExperiment ? "Comparing search rankings" : ""}
           </span>
-          <Button variant="outline" size="sm" onClick={refresh} disabled={isLoading}>
+          <Button variant="outline" size="sm" onClick={refresh} disabled={isLoading || isRunningExperiment}>
             <RefreshCw className={isLoading ? "animate-spin" : ""} data-icon="inline-start" />
             {isLoading ? "Refreshing" : "Refresh"}
-          </Button>
-          <Button size="sm" onClick={runExperiment} disabled={isRunningExperiment}>
-            <Beaker data-icon="inline-start" />
-            {isRunningExperiment ? "Running" : "Run Advisory"}
           </Button>
         </div>
       </div>
@@ -345,27 +390,17 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
         </div>
       )}
 
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+      <SearchOptimizer comparePipeline={comparePipeline} correction={correction} generate={generate} documents={documents} runs={experiments} busy={isRunningExperiment || isLoading}
+        run={examples => void updateRanking({ examples })}
+        apply={(id, change) => void updateRanking({ id, change })} />
+
+      <div className="grid gap-4 md:grid-cols-2">
         <StatCard
           title="Corpus"
           value={corpusDocumentCount}
           subtitle={`${lowConfidenceCount} low confidence`}
           icon={<FileSearch className="h-4 w-4" />}
           trend={lowConfidenceCount > 0 ? "down" : "neutral"}
-        />
-        <StatCard
-          title="Faithfulness"
-          value={formatScore(faithfulness)}
-          subtitle={latestExperiment?.winning_preset ? `Preset ${latestExperiment.winning_preset}` : "No run yet"}
-          icon={<ShieldCheck className="h-4 w-4" />}
-          trend={faithfulness > 0.75 ? "up" : "neutral"}
-        />
-        <StatCard
-          title="Context Precision"
-          value={formatScore(contextPrecision)}
-          subtitle={`${experiments.length} ${experiments.length === 1 ? "experiment run" : "experiment runs"}`}
-          icon={<Activity className="h-4 w-4" />}
-          trend={contextPrecision > 0.75 ? "up" : "neutral"}
         />
         <StatCard
           title="Eval Runs"
@@ -469,7 +504,7 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={isRunningClientReadiness}
+                    disabled={isRunningClientReadiness || Boolean(labels)}
                     onClick={() => void runClientReadinessBenchmark()}
                   >
                     <ShieldCheck data-icon="inline-start" />
@@ -524,19 +559,54 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
                     {clientReadinessReady ? "ready" : clientReadinessEval ? "needs rerun" : "not run"}
                   </StatusBadge>
                 </div>
+                {labels ? (
+                  <fieldset className="mt-4 space-y-4" disabled={isRunningClientReadiness}>
+                    <legend className="text-sm font-medium">Expected files</legend>
+                    {labels.map((item, index) => (
+                      <details key={item.id} className="border-b pb-3 text-sm">
+                        <summary className="cursor-pointer">{item.question} ({item.expected_source_ids.length})</summary>
+                        <div className="mt-2 max-h-40 overflow-y-auto">
+                          {documents.filter(isSearchable).map(doc => (
+                            <label key={doc.id} className="flex items-center gap-2 py-1.5">
+                              <input type="checkbox" checked={item.expected_source_ids.includes(doc.id)} onChange={event => {
+                                const ids = event.target.checked ? [...item.expected_source_ids, doc.id]
+                                  : item.expected_source_ids.filter(id => id !== doc.id);
+                                setLabels(labels.map((row, i) => i === index ? { ...row, expected_source_ids: ids } : row));
+                              }} />
+                              <span className="truncate">{doc.title}</span>
+                            </label>
+                          ))}
+                        </div>
+                        {item.expected_source_ids.length > 0 && <button className="text-xs text-primary"
+                          onClick={() => setLabels(labels.map((row, i) => i === index ? { ...row, expected_source_ids: [] } : row))}>
+                          Clear files
+                        </button>}
+                      </details>
+                    ))}
+                    <div className="flex flex-wrap gap-2">
+                      <Button size="sm" onClick={() => void runClientReadinessBenchmark()}>Save files and run</Button>
+                      <Button size="sm" variant="ghost" onClick={() => setLabels(null)}>Cancel</Button>
+                    </div>
+                  </fieldset>
+                ) : (
+                  <Button size="sm" variant="outline" className="mt-3" disabled={isRunningClientReadiness || !documents.some(isSearchable)}
+                    onClick={() => void runClientReadinessBenchmark(true)}>Choose expected files</Button>
+                )}
                 {clientReadinessEval ? (
                   <div className="mt-3 grid gap-2 sm:grid-cols-2">
                     {Object.entries(clientReadinessMetrics).map(([name, value]) => (
                       <div key={name} className="flex items-center justify-between gap-3 rounded-md border border-border/50 px-3 py-2">
                         <span className="text-xs text-muted-foreground">{name}</span>
-                        <span className="font-mono text-xs font-semibold tabular-nums">{formatScore(value)}</span>
+                        <span className="font-mono text-xs font-semibold tabular-nums">{name === "Recall" && !sourceLabelCount(clientReadinessEval) ? "Unscored" : formatScore(value)}</span>
                       </div>
                     ))}
                   </div>
                 ) : null}
                 {!clientReadinessReady ? (
                   <div className="mt-3 text-xs text-muted-foreground">
-                    {missingClientReadinessTags.length > 0
+                    {clientReadinessEval && !sourceLabelCount(clientReadinessEval)
+                      ? "Choose expected files to measure retrieval recall."
+                      : missingClientReadinessTags.length > 0
                       ? `Missing coverage: ${missingClientReadinessTags.join(", ")}`
                       : failedClientReadinessMetrics.length > 0
                         ? `Below gate: ${failedClientReadinessMetrics.map(([name]) => name).join(", ")}`
@@ -591,7 +661,7 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 bg-background p-3">
                       <span className="text-sm text-muted-foreground">Recall</span>
-                      <span className="font-mono text-sm font-semibold tabular-nums">{formatScore(latestEval.retrieval_metrics.recall_at_k)}</span>
+                      <span className="font-mono text-sm font-semibold tabular-nums">{sourceLabelCount(latestEval) ? formatScore(latestEval.retrieval_metrics.recall_at_k) : "Unscored"}</span>
                     </div>
                     <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 bg-background p-3">
                       <span className="text-sm text-muted-foreground">Faithfulness</span>
@@ -627,44 +697,6 @@ export function QualityCockpit({ documents, buildUrl, buildHeaders, onPresetProm
             </CardContent>
           </Card>
 
-          <Card className="border-border/70">
-            <CardHeader>
-              <CardTitle className="font-editorial text-lg font-medium">Experiment Leaderboard</CardTitle>
-              <CardDescription>Promote a winning preset once its scores look solid.</CardDescription>
-            </CardHeader>
-            <CardContent className="flex flex-col gap-3">
-              {experiments.length === 0 ? (
-                <EmptyState icon={<Beaker />} title="No experiment runs" description="Run a local quality advisory to record your first comparison." />
-              ) : (
-                experiments.slice(0, 6).map((run) => {
-                  const score = run.metrics.find((metric) => metric.name === "faithfulness")?.value ?? 0;
-                  return (
-                    <div key={run.id} className="rounded-lg border border-border/60 bg-background p-3.5">
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-medium">{run.config.name}</div>
-                          <div className="font-mono text-xs text-muted-foreground">{run.created_at}</div>
-                        </div>
-                        <Button variant="outline" size="sm" onClick={() => void promoteExperiment(run.id)}>
-                          <ArrowUpRight data-icon="inline-start" />
-                          Promote
-                        </Button>
-                      </div>
-                      <div className="mt-3 flex items-center gap-3">
-                        <div className="min-w-20 font-mono text-sm font-medium tabular-nums">{formatScore(score)}</div>
-                        <div className="flex-1">
-                          <ProgressBar value={score * 100} showValue={false} size="sm" />
-                        </div>
-                        <StatusBadge status={run.promoted_at ? "success" : "neutral"}>
-                          {run.promoted_at ? "promoted" : run.winning_preset ?? "balanced"}
-                        </StatusBadge>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </CardContent>
-          </Card>
         </div>
       </div>
     </section>

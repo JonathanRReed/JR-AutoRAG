@@ -528,6 +528,10 @@ def test_demo_seed_supports_client_readiness_benchmark(client: TestClient) -> No
     run = client.post("/evaluation/batch/client_readiness")
     assert run.status_code == 200
     run_body = run.json()
+    assert run_body["audit"]["golden_set"]["source_label_count"] == 9
+    # A later real corpus must not inherit this run's demo labels.
+    stored = client.get("/evaluation/golden-sets/client_readiness").json()
+    assert not any(case["expected_source_ids"] for case in stored)
     assert run_body["retrieval_metrics"]["recall_at_k"] >= 0.70
     assert run_body["retrieval_metrics"]["citation_coverage"] >= 0.85
     assert run_body["answer_metrics"]["faithfulness"] >= 0.90

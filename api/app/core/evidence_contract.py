@@ -72,6 +72,12 @@ class EvidenceContract:
     _SENTENCE_SPLIT_RE = re.compile(r'(?<=[.!?])\s+')
     _WORD_RE = re.compile(r'\b[a-z]+\b')
     _NUMBER_RE = re.compile(r"(?<!\w)[+-]?\d+(?:[,.]\d+)*(?:%)?")
+    _QUANTITY_RE = re.compile(
+        r"(?<!\w)(?P<currency>[$€£¥])?\s*(?P<number>[+-]?\d+(?:[,.]\d+)*)"
+        r"\s*(?P<unit>%|(?:business\s+|calendar\s+)?(?:second|minute|hour|day|week|month|year)s?\b"
+        r"|(?:percent|usd|eur|gbp|dollars?|euros?|kg|mg|km|cm|gb|mb|tb)\b)?",
+        re.IGNORECASE,
+    )
     _NEGATION_RE = re.compile(
         r"\b(?:not|no|never|without|cannot|can't|won't|isn't|aren't|doesn't|didn't)\b",
         re.IGNORECASE,
@@ -95,7 +101,17 @@ class EvidenceContract:
         return {w for w in words if w not in self.STOPWORDS and len(w) > 2}
 
     def _extract_numbers(self, text: str) -> set[str]:
-        return set(self._NUMBER_RE.findall(text))
+        numbers = set(self._NUMBER_RE.findall(text))
+        # Keep the number on its own for claims that omit units, and require
+        # explicit units and currencies to accompany the same value.
+        for match in self._QUANTITY_RE.finditer(text):
+            number = match["number"]
+            if match["currency"]:
+                numbers.add(match["currency"] + number)
+            if match["unit"]:
+                unit = " ".join(match["unit"].lower().split())
+                numbers.add(number + ":" + unit)
+        return numbers
 
     def _is_negated(self, text: str) -> bool:
         return bool(self._NEGATION_RE.search(text))
@@ -140,7 +156,7 @@ class EvidenceContract:
             if sentence.lower().startswith(('sources:', 'references:', '##')):
                 continue
             for pattern in self._patterns:
-                if pattern.search(sentence):
+                if pattern.search(sentence if sentence.endswith((".", "!", "?")) else sentence + "."):
                     claims.append(sentence)
                     break
 

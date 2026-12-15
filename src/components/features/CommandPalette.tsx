@@ -1,25 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-    BarChart3,
     Download,
     FileText,
     FolderSync,
-    Home,
     Keyboard,
-    MessageSquare,
     Moon,
     PlusCircle,
     Search,
-    Settings,
     Sliders,
     Sun,
-    Trophy,
     X,
 } from "lucide-react";
 
 import { PRESET_DEFINITIONS, type DocumentOut, type PresetLevel } from "@/types";
 
-export type CommandTabId = "home" | "config" | "documents" | "query" | "quality" | "metrics";
+import { destinations, tools, type WorkspaceView } from "./WorkspaceNav";
+
+export type CommandTabId = WorkspaceView;
 
 export interface CommandPaletteProps {
     open: boolean;
@@ -161,62 +158,12 @@ export function CommandPalette({
     }, [open, onClose]);
 
     const allItems = useMemo<PaletteItem[]>(() => {
-        const navItems: PaletteItem[] = [
-            {
-                id: "nav-home",
-                group: "Navigate",
-                label: "Home",
-                detail: "Overview and readiness",
-                icon: <Home className="size-4" aria-hidden="true" />,
-                badge: activeTab === "home" ? "Current" : undefined,
-                onSelect: () => onSelectTab("home"),
-            },
-            {
-                id: "nav-config",
-                group: "Navigate",
-                label: "Configuration",
-                detail: "Models, presets, and data policy",
-                icon: <Settings className="size-4" aria-hidden="true" />,
-                badge: activeTab === "config" ? "Current" : undefined,
-                onSelect: () => onSelectTab("config"),
-            },
-            {
-                id: "nav-documents",
-                group: "Navigate",
-                label: "Documents",
-                detail: "Upload files, watched folders, and trust",
-                icon: <FileText className="size-4" aria-hidden="true" />,
-                badge: activeTab === "documents" ? "Current" : undefined,
-                onSelect: () => onSelectTab("documents"),
-            },
-            {
-                id: "nav-query",
-                group: "Navigate",
-                label: "Query",
-                detail: "Ask grounded questions across your corpus",
-                icon: <MessageSquare className="size-4" aria-hidden="true" />,
-                badge: activeTab === "query" ? "Current" : undefined,
-                onSelect: () => onSelectTab("query"),
-            },
-            {
-                id: "nav-quality",
-                group: "Navigate",
-                label: "Quality",
-                detail: "Extraction previews and golden evaluations",
-                icon: <Trophy className="size-4" aria-hidden="true" />,
-                badge: activeTab === "quality" ? "Current" : undefined,
-                onSelect: () => onSelectTab("quality"),
-            },
-            {
-                id: "nav-metrics",
-                group: "Navigate",
-                label: "Metrics",
-                detail: "Index status, cache stats, and trace log",
-                icon: <BarChart3 className="size-4" aria-hidden="true" />,
-                badge: activeTab === "metrics" ? "Current" : undefined,
-                onSelect: () => onSelectTab("metrics"),
-            },
-        ];
+        const navItems: PaletteItem[] = [...destinations, ...tools].map(({ id, label, icon: Icon, keywords }) => ({
+            id: `nav-${id}`, group: "Navigate", label, keywords,
+            icon: <Icon className="size-4" aria-hidden />,
+            badge: activeTab === id ? "Current" : undefined,
+            onSelect: () => onSelectTab(id),
+        }));
 
         const actionItems: PaletteItem[] = [
             {
@@ -230,8 +177,8 @@ export function CommandPalette({
             {
                 id: "act-focus-composer",
                 group: "Actions",
-                label: "Focus question box",
-                detail: "Jump straight to the Query composer",
+                label: "Write a question",
+                keywords: "compose write ask",
                 badge: "Cmd+K",
                 icon: <Search className="size-4" aria-hidden="true" />,
                 onSelect: onFocusComposer,
@@ -443,7 +390,7 @@ export function CommandPalette({
 
     return (
         <div
-            className="fixed inset-0 z-[100] flex items-start justify-center bg-foreground/25 px-4 pt-[12vh]"
+            className="fixed inset-0 z-[100] flex items-start justify-center bg-black/40 px-3 pt-[10dvh] backdrop-blur-sm"
             onMouseDown={e => {
                 if (e.target === e.currentTarget) {
                     onClose();
@@ -455,7 +402,7 @@ export function CommandPalette({
                 role="dialog"
                 aria-modal="true"
                 aria-label="Command palette"
-                className="w-full max-w-lg overflow-hidden rounded-xl border border-border bg-card shadow-lg"
+                className="w-full max-w-xl overflow-hidden rounded-2xl border bg-card shadow-2xl"
                 onKeyDown={handleKeyDown}
             >
                 <div className="flex items-center gap-2.5 border-b border-border/70 px-3.5 py-2.5">
@@ -471,8 +418,8 @@ export function CommandPalette({
                         aria-label="Jump to tab, action, preset, or document"
                         value={query}
                         onChange={e => setQuery(e.target.value)}
-                        placeholder="Jump to a tab, action, preset, or document..."
-                        className="h-8 flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none"
+                        placeholder="Find a document or command"
+                        className="h-10 min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none"
                     />
                     {query && (
                         <button
@@ -487,16 +434,14 @@ export function CommandPalette({
                             <X className="size-3.5" aria-hidden="true" />
                         </button>
                     )}
-                    <kbd className="hidden rounded border border-border/70 bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground sm:inline">
-                        Esc
-                    </kbd>
+                    <button type="button" aria-label="Close command palette" onClick={onClose} className="rounded-md px-2 py-1 text-xs hover:bg-muted">Close</button>
                 </div>
 
                 <div
                     id="command-palette-listbox"
                     role="listbox"
                     aria-label="Commands"
-                    className="max-h-[360px] overflow-y-auto p-2"
+                    className="max-h-[min(55dvh,460px)] overflow-y-auto p-2"
                 >
                     {orderedFlat.length === 0 ? (
                         <div className="px-4 py-8 text-center">
@@ -517,7 +462,7 @@ export function CommandPalette({
                     ) : (
                         grouped.map(section => (
                             <div key={section.group} className="mb-2 last:mb-0">
-                                <div className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+                                <div className="px-3 pb-1 pt-2 text-xs font-medium text-muted-foreground">
                                     {section.group}
                                 </div>
                                 <div className="space-y-0.5">
@@ -566,7 +511,7 @@ export function CommandPalette({
                 </div>
 
                 <div className="flex items-center justify-between border-t border-border/70 bg-muted/25 px-3.5 py-2 text-[11px] text-muted-foreground">
-                    <span>Arrow keys to move, Enter to run</span>
+                    <span>↑ ↓ Navigate　↵ Select</span>
                     <span className="font-mono">Cmd/Ctrl+J</span>
                 </div>
             </div>

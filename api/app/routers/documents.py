@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from starlette.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field
 
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
@@ -421,6 +422,81 @@ def get_document_span(
         trust_level=trust_level,
         pii_redacted=pii_redacted,
     )
+
+
+@router.get("/{document_id}/page")
+def get_document_page(
+    document_id: str,
+    request: Request,
+    start_char: int = Query(..., ge=0),
+    end_char: int = Query(..., ge=0),
+    container: ServiceContainer = Depends(get_container),
+):
+    from ..core.pdf_evidence import render_pdf_evidence
+
+    if not 0 <= start_char < end_char or end_char - start_char > 4000:
+        raise HTTPException(422, "Citation range is invalid or too large")
+    return _read_pdf(document_id, request, container,
+                     lambda data, text: render_pdf_evidence(data, text, start_char, end_char))
+
+
+class PageSearch(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+    first_page: int = Field(default=1, ge=1)
+
+
+@router.post("/{document_id}/page-search")
+def page_search(document_id: str, payload: PageSearch, request: Request,
+                container: ServiceContainer = Depends(get_container)):
+    from ..core.page_search import search_pages
+
+    if not payload.question.strip():
+        raise HTTPException(422, "Enter a search term")
+    return _read_pdf(document_id, request, container,
+                     lambda data, _: search_pages(data, payload.question.strip(), payload.first_page))
+
+
+def _read_pdf(document_id, request, container, render):
+    from starlette.responses import JSONResponse
+
+    from ..core.pdf_evidence import PDFEvidenceUnavailable
+    from ..core.source_screening import SourceScreener
+
+    store = container.document_store
+
+    def check_policy():
+        _ensure_document_read_access(document_id, request)
+        cfg = container.config_store.read()
+        orchestrator = getattr(container, "orchestrator", None)
+        active = bool(cfg.data_policy.pii_redaction_required)
+        if orchestrator is not None and hasattr(orchestrator, "pii_redaction_state"):
+            active = active or bool(orchestrator.pii_redaction_state().active)
+        else:
+            active = active or bool(pii_redaction_state(active).active)
+        if active:
+            raise HTTPException(status_code=403, detail="Original PDF pages are unavailable while redaction is active")
+        assessment = SourceScreener(
+            store, policy_getter=lambda: cfg.retrieval.untrusted_directive_policy,
+        ).assess(document_id)
+        if assessment.withheld or assessment.unresolved:
+            raise HTTPException(status_code=403, detail="Source policy withholds this document")
+
+    doc = store.get(document_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    check_policy()
+    content = store.get_original_pdf(document_id, doc.text)
+    if content is None:
+        raise HTTPException(status_code=404, detail="Original PDF is unavailable; upload the PDF again")
+    revision = store.get_revision()
+    try:
+        payload = render(content, doc.text)
+    except PDFEvidenceUnavailable as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    check_policy()
+    if store.get_revision() != revision or store.get_original_pdf(document_id, doc.text) != content:
+        raise HTTPException(status_code=409, detail="Source changed during page rendering; retry the citation")
+    return JSONResponse({"document_id": document_id, **payload}, headers={"Cache-Control": "no-store"})
 
 
 @router.put("/{document_id}/trust", response_model=DocumentTrustOut)

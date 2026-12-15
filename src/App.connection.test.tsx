@@ -53,7 +53,7 @@ const GOOD_KEY = "synthetic-good-key";
 const WRONG_KEY = "synthetic-wrong-key";
 const READ_KEY = "synthetic-read-only-key";
 
-type Logged = { origin: string; path: string; key: string | null; signal?: AbortSignal };
+type Logged = { method: string; origin: string; path: string; key: string | null; signal?: AbortSignal };
 // A gate holds every request to its path until the test settles it. Like a real
 // fetch, the fake refuses a request whose signal is already aborted. It ignores
 // an abort that happens mid-flight on purpose, so a late response still arrives
@@ -276,7 +276,7 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const providerKey = new Headers(init?.headers).get("x-openrouter-key");
   if (providerKey) providerCredentialLog.push({origin:url.origin,key:providerKey});
   const signal = init?.signal ?? undefined;
-  log.push({ origin: url.origin, path: url.pathname, key, signal });
+  log.push({ method: (init?.method ?? "GET").toUpperCase(), origin: url.origin, path: url.pathname, key, signal });
   // The UI server answers every unmatched path with index.html (src/index.ts "/*").
   if (url.origin === UI_ORIGIN) return new Response("<!doctype html>", { status: 200, headers: { "Content-Type": "text/html" } });
   const server = url.origin === ORIGIN_A ? serverA : url.origin === ORIGIN_B ? serverB : undefined;
@@ -462,11 +462,8 @@ const mount = async () => {
 
 const input = (label: string) => container.querySelector(`input[aria-label="${label}"]`) as HTMLInputElement;
 const connectButton = () => input("API base URL").form!.querySelector('button[type="submit"]') as HTMLButtonElement;
-const shown = (label: string) => {
-  const dt = [...container.querySelectorAll("dt")].find(node => node.textContent === label);
-  return dt?.nextElementSibling?.textContent ?? null;
-};
-const providerShown = () => shown("Provider");
+const providerShown = () => container.querySelector('[aria-label="Current provider"]')?.textContent;
+const documentCount = () => container.querySelector('[aria-label="Document count"]')?.textContent;
 
 const type = async (label: string, value: string) => {
   const element = input(label);
@@ -573,6 +570,7 @@ afterAll(async () => {
 
 
 const openTab = async (label: string) => {
+  if ((label === "Metrics" || label === "Setup") && !container.querySelector('nav[aria-label="Advanced views"]')) await openTab("Settings");
   const button = [...container.querySelectorAll("button")].find(
     node => node.getAttribute("aria-label") === label || node.textContent?.trim() === label,
   ) as HTMLButtonElement | undefined;
@@ -586,7 +584,7 @@ const openTab = async (label: string) => {
 };
 
 const askQuestion = async (question: string) => {
-  await openTab("Query");
+  await openTab("Ask");
   const area = container.querySelector('textarea[aria-label="Ask a grounded question"]') as HTMLTextAreaElement;
   if (!area) throw new Error("question textarea missing");
   const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
@@ -959,7 +957,7 @@ describe("Status ordering", () => {
     serverA.docs = [{ id: "doc-1", title: "Synthetic admin-era doc", text: "", metadata: {} }];
     await mount();
     expect(providerShown()).toBe("Provider A");
-    expect(shown("Documents")).toBe("1");
+    expect(documentCount()).toBe("1");
 
     await type("API key", READ_KEY);
     await clickConnect();
@@ -970,7 +968,7 @@ describe("Status ordering", () => {
     expect(log.some(entry => entry.path === "/documents" && entry.key === READ_KEY)).toBe(true);
     expect(providerShown()).toBe("No provider selected");
     // Read-scoped /documents must not be discarded when admin /config returns 403.
-    expect(shown("Documents")).toBe("1");
+    expect(documentCount()).toBe("1");
   });
 
   test("a URL without http:// or https:// is refused, not reported as connected", async () => {
@@ -994,7 +992,7 @@ describe("Posture probe contract", () => {
     serverA.docs = [{ id: "doc-1", title: "Synthetic doc", text: "", metadata: {} }];
     await mount();
     expect(providerShown()).toBe("Provider A");
-    expect(shown("Documents")).toBe("1");
+    expect(documentCount()).toBe("1");
 
     await type("API base URL", UI_ORIGIN);
     await type("API key", "synthetic-ui-key");
@@ -1005,7 +1003,7 @@ describe("Posture probe contract", () => {
     ]);
     expect(connectButton().textContent).toBe("Connected");
     expect(providerShown()).toBe("Provider A");
-    expect(shown("Documents")).toBe("1");
+    expect(documentCount()).toBe("1");
     expect(sessionStorage.getItem("jr-autorag-api-key")).toBe(GOOD_KEY);
     expect(sessionStorage.getItem("jr-autorag-api-key-origin")).toBe(ORIGIN_A);
   });
@@ -1082,7 +1080,7 @@ describe("Connection check timeout", () => {
     expect(connectButton().textContent).toBe("Connected");
     expect(toasts()).toEqual([`Connect failed: ${ORIGIN_B} timed out. Still using ${ORIGIN_A}.`]);
     expect(providerShown()).toBe("Provider A");
-    expect(shown("Documents")).toBe("1");
+    expect(documentCount()).toBe("1");
     expect(log.filter(entry => entry.origin === ORIGIN_B).every(entry => entry.signal?.aborted === true)).toBe(true);
   });
 });
@@ -1133,7 +1131,7 @@ describe("Connection check body-stream and abort-ignoring deadline", () => {
 
     expect(toasts()).toEqual([`Connect failed: ${ORIGIN_B} timed out. Still using ${ORIGIN_A}.`]);
     expect(providerShown()).toBe("Provider A");
-    expect(shown("Documents")).toBe("1");
+    expect(documentCount()).toBe("1");
     expect(sessionStorage.getItem("jr-autorag-api-key-origin")).toBe(ORIGIN_A);
     expect(connectButton().textContent).toBe("Connected");
   });
@@ -1182,7 +1180,7 @@ describe("Status ownership and permission-scoped refresh", () => {
     serverA.docs = [{ id: "doc-a", title: "Doc A", text: "", metadata: {} }];
     serverB.docs = [{ id: "doc-b", title: "Doc B", text: "", metadata: {} }];
     await mount();
-    expect(shown("Documents")).toBe("1");
+    expect(documentCount()).toBe("1");
 
     const stream = deferred();
     serverA.streamGate = stream.promise;
@@ -1194,7 +1192,7 @@ describe("Status ownership and permission-scoped refresh", () => {
     await clickConnect();
     expect(connectButton().textContent).toBe("Connected");
     expect(providerShown()).toBe("Provider B");
-    expect(shown("Documents")).toBe("1");
+    expect(documentCount()).toBe("1");
 
     serverA.streamEvents = [
       { type: "stage", data: { name: "answering" } },
@@ -1215,7 +1213,7 @@ describe("Status ownership and permission-scoped refresh", () => {
 
     expect(connectButton().textContent).toBe("Connected");
     expect(providerShown()).toBe("Provider B");
-    expect(shown("Documents")).toBe("1");
+    expect(documentCount()).toBe("1");
     expect(container.textContent).not.toContain("stale answer from origin A");
     // refreshAll from the stale stream must not push origin A admin config back.
     expect(providerShown()).not.toBe("Provider A");
@@ -1232,21 +1230,21 @@ describe("Status ownership and permission-scoped refresh", () => {
     serverA.ignoreGateAbort = { "/config": true };
     await mount();
     // Documents settle independently while admin config is held.
-    expect(shown("Documents")).toBe("1");
+    expect(documentCount()).toBe("1");
     expect(providerShown()).toBe("No provider selected");
 
     await type("API key", READ_KEY);
     await clickConnect();
     expect(connectButton().textContent).toBe("Connected");
     expect(providerShown()).toBe("No provider selected");
-    expect(shown("Documents")).toBe("1");
+    expect(documentCount()).toBe("1");
 
     serverA.provider = "Stale Admin Provider";
     await release(staleConfig);
     await settle();
 
     expect(providerShown()).toBe("No provider selected");
-    expect(shown("Documents")).toBe("1");
+    expect(documentCount()).toBe("1");
     expect(connectButton().textContent).toBe("Connected");
   });
 
@@ -1579,13 +1577,13 @@ describe("Operation identity across a connection switch", () => {
     await clickConnect();
     expect(connectButton().textContent).toBe("Connected");
     expect(providerShown()).toBe("Provider B");
-    expect(shown("Documents")).toBe("2");
+    expect(documentCount()).toBe("2");
   };
 
   type Snapshot = { toasts: string[]; status: number; requests: number };
   const snapshot = (): Snapshot => ({ toasts: toasts(), status: statusLog.length, requests: log.length });
   const expectBUntouchedSince = (before: Snapshot) => {
-    expect(shown("Documents")).toBe("2");
+    expect(documentCount()).toBe("2");
     expect(providerShown()).toBe("Provider B");
     expect(connectButton().textContent).toBe("Connected");
     expect(toasts()).toEqual(before.toasts);
@@ -1599,13 +1597,13 @@ describe("Operation identity across a connection switch", () => {
     serverA.docs = docs;
     serverB.docs = docsB();
     await mount();
-    await openTab("Documents");
-    expect(shown("Documents")).toBe("1");
+    await openTab("Library");
+    expect(documentCount()).toBe("1");
   };
 
   test("provider credentials entered for A are not reused on B", async () => {
     await setup();
-    await openTab("Configuration");
+    await openTab("Settings");
     await openTab("OpenRouter");
     await type("OpenRouter API key", "synthetic-provider-key-for-a");
     await switchToB();
@@ -1616,7 +1614,7 @@ describe("Operation identity across a connection switch", () => {
 
   test("a same-connection retry allows the quality run to continue on A", async () => {
     await setup();
-    await openTab("Quality");
+    await openTab("Optimize");
     const hold = deferred();
     serverA.gates["/evaluation/golden-sets/builtins"] = hold.promise;
     const button = [...container.querySelectorAll("#tabpanel-quality button")].find(node => node.textContent?.trim() === "Run Client Readiness") as HTMLButtonElement;
@@ -1629,7 +1627,7 @@ describe("Operation identity across a connection switch", () => {
 
   test("an old quality run cannot enqueue its next write after switching to B", async () => {
     await setup();
-    await openTab("Quality");
+    await openTab("Optimize");
     const hold = deferred();
     serverA.gates["/evaluation/golden-sets/builtins"] = hold.promise;
     serverA.ignoreGateAbort = { "/evaluation/golden-sets/builtins": true };
@@ -1647,7 +1645,7 @@ describe("Operation identity across a connection switch", () => {
     serverA.gates["/config/recommendations"] = hold.promise;
     serverA.ignoreGateAbort = { "/config/recommendations": true };
     await setup();
-    await openTab("Quality");
+    await openTab("Optimize");
     await switchToB();
     await release(hold);
     expect(container.querySelector("#tabpanel-quality")?.textContent).not.toContain("99");
@@ -1672,7 +1670,7 @@ describe("Operation identity across a connection switch", () => {
     serverA.gates["/providers/openrouter/status"] = hold.promise;
     serverA.ignoreGateAbort = { "/providers/openrouter/status": true };
     await setup();
-    await openTab("Configuration");
+    await openTab("Settings");
     await switchToB();
     const mark = log.length;
     await release(hold);
@@ -1681,7 +1679,7 @@ describe("Operation identity across a connection switch", () => {
 
   test("a late save on A cannot clear B's pending save indicator", async () => {
     await setup();
-    await openTab("Configuration");
+    await openTab("Settings");
     const saveButton = () => [...container.querySelectorAll("button")].find(
       node => /^(Save Configuration|Saving\.\.\.)$/.test(node.textContent?.trim() ?? ""),
     ) as HTMLButtonElement;
@@ -1785,7 +1783,7 @@ describe("Operation identity across a connection switch", () => {
     serverA.gates["/providers/local"] = scan.promise;
     serverA.ignoreGateAbort = { "/providers/local": true };
     await mount();
-    await openTab("Configuration");
+    await openTab("Settings");
     expect(log.some(entry => entry.origin === ORIGIN_A && entry.path === "/providers/local")).toBe(true);
 
     await switchToB();
@@ -1797,7 +1795,7 @@ describe("Operation identity across a connection switch", () => {
     expect(container.textContent).not.toContain("Ollama on A");
     expect(statusLog.slice(before.status)).toEqual([]);
     expect(toasts()).toEqual(before.toasts);
-    expect(shown("Documents")).toBe("2");
+    expect(documentCount()).toBe("2");
   });
 
   test("a same-connection delete still refreshes through A and announces the result", async () => {
@@ -1806,7 +1804,7 @@ describe("Operation identity across a connection switch", () => {
     await clickDocumentsButton("Delete");
     await settle();
 
-    expect(shown("Documents")).toBe("0");
+    expect(documentCount()).toBe("0");
     expect(toasts()).toContain("Document deleted: Doc A");
     expect(statusLog).toContain("Deleted Doc A");
     expect(statusLog[statusLog.length - 1]).toBe("API data loaded");
@@ -1909,7 +1907,7 @@ describe("Operation identity across a connection switch", () => {
     expect(noticeButton("Mark verified")).toBeDefined();
 
     await switchToB();
-    await openTab("Query");
+    await openTab("Ask");
     const mark = log.length;
 
     // The answer is still on screen, but its document id belongs to A.
@@ -1933,7 +1931,7 @@ describe("Operation identity across a connection switch", () => {
     await clickDocumentsButton("Ingest Text");
     await settle();
 
-    expect(shown("Documents")).toBe("2");
+    expect(documentCount()).toBe("2");
     expect(toasts()).toContain("Ingest queued: Getting Started");
     expect(statusLog).toContain("Getting Started ready");
   });
@@ -2019,11 +2017,11 @@ describe("Operation identity across a connection switch", () => {
 });
 
 
-test("main navigation tabs label their corresponding panels", async () => {
+test("main navigation buttons label their corresponding panels", async () => {
   await mount();
   const navigation = container.querySelector('[aria-label="Main navigation"]')!;
-  for (const tab of navigation.querySelectorAll('[role="tab"]')) {
-    expect(tab.id).toBe(`tab-${tab.getAttribute("data-tab-id")}`);
+  for (const tab of navigation.querySelectorAll("button")) {
+    expect(tab.id).toBe(`tab-${tab.getAttribute("aria-controls")!.replace("tabpanel-", "")}`);
     const panel = container.querySelector(`#${tab.getAttribute("aria-controls")}`)!;
     expect(panel.getAttribute("aria-labelledby")).toBe(tab.id);
   }
@@ -2038,7 +2036,7 @@ describe("PII redaction control", () => {
   const open = async () => {
     storeSessionKey(GOOD_KEY);
     await mount();
-    await openTab("Configuration");
+    await openTab("Settings");
   };
 
   test("turning redaction off is saved through Save Configuration and the rest of the policy is kept", async () => {
@@ -2476,4 +2474,75 @@ describe("An answer given without the earlier turns says so (issue #213)", () =>
     const saved = JSON.parse(localStorage.getItem("chatHistory") ?? "[]");
     expect(saved[3]).toEqual({ role: "assistant", content: "second answer", screening_proof: "proof-second answer" });
   });
+});
+
+test("Ask comparison keeps both explicit IDs and reports incomplete source coverage", async () => {
+  storeSessionKey(GOOD_KEY);
+  serverA.docs = ["Old", "New"].map(title => ({ id: title, title, text: "", metadata: { processing_status: "ready" } }));
+  serverA.queryBodies = [];
+  serverA.streamEvents = [{ type: "result", data: {
+    answer: "Only one source", chunks: [], sources: [{ id: "Old-1", title: "Old", document_id: "Old" }],
+    trace_id: "compare", metrics: { comparison_documents: 2, comparison_sources: 1 }, steps: [],
+  } }];
+  await mount();
+  await openTab("All docs (2)");
+  const boxes = container.querySelectorAll<HTMLInputElement>('#tabpanel-query fieldset input[type="checkbox"]');
+  expect(boxes.length).toBe(2);
+  for (const box of boxes) await act(async () => { box.click(); });
+  await openTab("Done");
+  await openTab("Compare documents");
+  const area = container.querySelector("textarea[aria-label='Ask a grounded question']") as HTMLTextAreaElement;
+  expect(area.value).toStartWith("Compare");
+  expect(serverA.queryBodies).toHaveLength(0);
+  await askQuestion("Compare retention policies");
+  expect(serverA.queryBodies[0]?.document_ids).toEqual(["Old", "New"]);
+  expect(container.textContent).toContain("Sources returned for 1 of 2 documents");
+});
+
+
+test("Ask is the default with four primary destinations and advanced tools in Settings", async () => {
+  await mount();
+  expect(localStorage.getItem("activeTab")).toBe("query");
+  const nav = container.querySelector('nav[aria-label="Main navigation"]')!;
+  const buttons = [...nav.querySelectorAll("button")];
+  expect(buttons.map(button => button.getAttribute("aria-label"))).toEqual(["Ask", "Library", "Optimize", "Settings"]);
+  expect(buttons[0]!.getAttribute("aria-current")).toBe("page");
+  expect(input("API base URL").closest("section")!.hidden).toBe(true);
+  await act(async () => {
+    buttons[0]!.focus();
+    buttons[0]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+  });
+  expect(document.activeElement).toBe(buttons[1]!);
+  await act(async () => { buttons[1]!.click(); });
+  expect(localStorage.getItem("activeTab")).toBe("documents");
+  await openTab("Settings");
+  expect(input("API base URL").closest("section")!.hidden).toBe(false);
+  expect(container.querySelector('nav[aria-label="Advanced views"]')!.textContent).toContain("Metrics");
+  await openTab("Setup");
+  expect(localStorage.getItem("activeTab")).toBe("home");
+  await openTab("Metrics");
+  expect(localStorage.getItem("activeTab")).toBe("metrics");
+  const collapse = container.querySelector('button[aria-label="Collapse sidebar"]') as HTMLButtonElement;
+  await act(async () => { collapse.click(); });
+  expect(container.querySelector('button[aria-label="Expand sidebar"]')!.getAttribute("aria-expanded")).toBe("false");
+});
+
+test("correcting an answer adds a draft in Optimize without running an experiment", async () => {
+  storeSessionKey(GOOD_KEY);
+  serverA.docs = ["Old", "New"].map(title => ({ id: title, title, text: "", metadata: { processing_status: "ready" } }));
+  await mount();
+  await askQuestion("Which supplier changed terms?");
+  const correction = [...container.querySelectorAll("#tabpanel-query details button")].find(
+    button => button.textContent?.includes("New") && button.textContent?.includes("Use in Optimize"),
+  ) as HTMLButtonElement;
+  expect(correction).toBeTruthy();
+  const fact = container.querySelector("details input[maxlength='500']") as HTMLInputElement;
+  fact.value = "30 days";
+  await act(async () => { correction.click(); });
+  await settle();
+  await settle();
+  expect(input("Tuning question 1").value).toBe("Which supplier changed terms?");
+  expect(input("Tuning expected answer 1").value).toBe("30 days");
+  expect((container.querySelector('select[aria-label="Tuning source 1"]') as HTMLSelectElement).value).toBe("New");
+  expect(log.some(entry => entry.path === "/experiments" && entry.method === "POST")).toBe(false);
 });

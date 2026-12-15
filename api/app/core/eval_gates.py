@@ -13,7 +13,7 @@ requiring minimum quality scores before considering a build "green".
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -492,6 +492,10 @@ def install_builtin_datasets(store: GoldenSetStore | None = None) -> int:
     installed = 0
     for name, cases in BUILTIN_DATASETS.items():
         existing = store.get_set(name)
+        # Preserve corpus-specific labels only for unchanged built-in questions.
+        labels = {(case.id, case.question): case.expected_source_ids for case in existing if case.expected_source_ids}
+        cases = [replace(case, expected_source_ids=case.expected_source_ids or labels.get((case.id, case.question), []))
+                 for case in cases]
         existing_payload = [case.to_dict() for case in existing]
         builtin_payload = [case.to_dict() for case in cases]
         if existing_payload != builtin_payload:

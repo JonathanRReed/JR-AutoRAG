@@ -4,6 +4,8 @@ Import documents, ask questions about them, and inspect the citations and retrie
 
 Normal use keeps documents and indexes in local storage. Demo mode uses a disposable corpus. Neither a successful demo nor a running model establishes client readiness.
 
+See the [SciFact comparison](docs/scifact-2026-12-14.md) for the retrieval results, baseline scores and reproduction steps.
+
 ## Start locally
 
 Requires Bun 1.4+, Python 3.11+, and uv 0.12+.
@@ -36,9 +38,57 @@ PORT=3001 BUN_PUBLIC_BROWSER_API_BASE_URL=http://127.0.0.1:8000 bun --hot src/in
 
 ## Ask a document question
 
-In Configuration, apply a provider and select planner, gatherer, and generator models. In Documents, upload a PDF, DOCX, Markdown, or text file, or paste text. Wait for ready status, then ask a grounded question in Query. Inspect its citations, source list, trace, and quality checks.
+Open **Library** to import a PDF, DOCX, Markdown or text file, or paste text. When indexing finishes, open **Ask**. Select files in the question box, type your question and press Enter. Click a citation to read the passage. **Settings** contains the API address, credentials, provider and model controls. Setup and Metrics are under Settings.
+
+For short follow-ups, retrieval can use the previous user question from accepted chat history. Research questions can follow up to two named references to policies, sections or appendices inside the authorized collection. The search scans at most 64 documents and one million characters. Ambiguous references are skipped. For pipe-delimited or tab-separated tables, search can return the matching row with the original header.
 
 Without a configured provider, the app returns a retrieved-context summary rather than a generated answer, and reports its confidence as 0. Uploading or deleting documents rebuilds retrieval indexes. PDF parsing falls back to OCR when needed; Word files use a temporary parsing path.
+
+## Compare documents
+
+In **Ask**, choose two to four indexed documents using the file selector, then choose **Compare documents**. Review the question before sending it. If the first search misses a selected document, JR AutoRAG searches that document once for up to two passages. Larger selections use the regular retrieval plan.
+
+The source count shows how many documents appear in the returned sources. It does not establish that the answer covered every difference. Open the citations to check the passages.
+
+## Optimize search
+
+With at least two indexed documents, open **Optimize**. Choose **Generate questions** to draft examples from screened, redacted documents. Review each reference passage and edit the questions. To correct an answer, choose **Correct a source** under it, optionally enter a corrected fact, then select the expected file. This adds a tuning example to the current form. It does not train a model or send feedback automatically. Enter two or more tuning questions and two or more separate validation questions. Pick the file that should answer each one. Use **Compare rankings** to test the collection. The search covers the full index, even if you selected files for chat.
+
+You can also import 4 to 50 examples as JSON. Match each file by its unique title or by `document_id`. This example uses fictional file names.
+
+```json
+[
+  {"question": "When does the contract renew?", "document_title": "Contract.pdf"},
+  {"question": "Who approves refunds?", "document_title": "Returns.pdf"},
+  {"question": "How much notice is required?", "document_title": "Contract.pdf", "validation": true},
+  {"question": "Which purchases are excluded?", "document_title": "Returns.pdf", "validation": true}
+]
+```
+
+If no row specifies `validation`, the last third of the questions, at least two, become the validation set. **Save questions** downloads the questions and file IDs. Experiment history stores ranks and settings without the question text.
+
+The optimizer tries reciprocal rank fusion and distribution-based score fusion on the current index. With dense retrieval available it also tests different starting weights for semantic and keyword matches. It uses standard hybrid search with local embeddings and skips generation. Binary retrieval and remote embedding models are unsupported.
+
+The score for each question is the position of the first passage from the expected file. A miss means that none of the first five passages came from that file. The optimizer picks one candidate by mean reciprocal rank on the tuning questions, then checks it against the baseline on the validation questions. **Apply ranking** requires at least one improvement and no regressions in each set. **Undo ranking change** restores the previous fusion method and weights if they still match the applied change.
+
+Four questions can catch a regression. Use a larger independent test set to assess general quality. File rank alone cannot establish that a passage answers the question or that a generated answer is correct.
+
+### Pipeline experiments
+
+Choose a pipeline budget in Optimize to compare disposable indexes. Fast, Balanced and Highest accuracy allow up to 3, 5 and 7 configurations respectively. Supply 4 to 20 questions and, optionally, short expected facts. Use representative validation questions that you wrote independently of the generated examples.
+
+Experiments accept up to 100 screened files and 500,000 characters. They compare recursive chunk sizes, retrieval depth, keyword and semantic weighting, and token overlap reranking. They can compare up to two cached embedding models and two locally installed Ollama generators. Generation requires an Ollama provider on a loopback IP. Without one, the experiment scores extracted text. Expected facts use word overlap. The isolated reference uses TF-IDF and differs from live retrieval. Review pipeline results manually. Only ranking experiments can change live settings.
+
+### Original PDF pages and optional local models
+
+New uploads retain original PDFs up to 20 MiB in the document database. Larger PDFs still go through text ingestion. Replacing or deleting a document removes its stored PDF. The default redaction policy blocks original page images because they can contain personal data. Text citations remain available.
+
+With page access permitted, choose **Show original PDF page** on a citation. Highlighting requires Poppler and a unique whole-word match on one page of an unencrypted PDF of up to 100 pages. Open a PDF in Library to search its pages in groups of 12. The reader returns up to three matches. Page search uses extracted text and optionally CLIP. A visual match alone does not verify an answer.
+
+The following optional settings take local model directories containing safetensors weights and tokenizer files. Neither setting downloads weights. Install the ML dependencies first.
+
+- `AUTORAG_CLIP_MODEL_PATH` enables text and image ranking in PDF page search. Tested with `wkcn/TinyCLIP-ViT-8M-16-Text-3M-YFCC15M` at `a2a8c6eaa2549ad66eb7c31b85022bf58273a26c`.
+- `AUTORAG_NLI_MODEL_PATH` adds local entailment checks. Tested with `cross-encoder/nli-deberta-v3-xsmall` at `a150876415327c80daeff35ca6f68f5ed8cf5c24`. The verifier checks up to 16 claims and four cited passages per claim. It holds generated text until verification finishes. Grounded answers that fail verification are withheld. A failed lexical check cannot become a pass through inference. The model can still make mistakes.
 
 ## What an answer tells you
 
@@ -69,7 +119,7 @@ Embeddings power semantic retrieval: the encoder turns source chunks and queries
 into comparable vectors. They are separate from the chat/generation model and
 run locally through the optional ML runtime installed by `bun run api:sync`.
 
-New configurations use the pinned EmbeddingGemma 2 text profile. Configuration also offers
+New configurations use the pinned EmbeddingGemma 2 text profile. Settings also offers
 Harrier 0.6B as an alternative and Qwen3 Embedding 4B for higher-memory
 machines. These are curated options, not a guarantee of best quality on every
 corpus. Existing saved model selections, including legacy BGE, are preserved.
@@ -94,7 +144,7 @@ for sources, local diagnostics, and the checks still required before release.
 JR_DEMO_MODE=1 bun run dev:all
 ```
 
-On Home, open Sample corpus for walkthroughs and select Load Demo Corpus, ask an example question, and inspect citations and Why this answer. Quality contains recommendations and experiments.
+Go to **Settings**, then **Setup** and select **Load samples**. Choose an example question and inspect its citations in Ask.
 
 Without an explicit data directory, demo storage is temporary and disposable after exit. Demo mode also relaxes local rate limits unless `AUTORAG_RATE_LIMIT_ENABLED` is set explicitly. Do not use it as a production configuration.
 
@@ -165,6 +215,8 @@ Version 0.3.2 closes the four limits 0.3.1 left open as issues. An index rebuild
 | `GET /providers/local` | Discover Ollama and LM Studio |
 | `POST /documents/upload`, `POST /documents/text` | Import files or text |
 | `GET /documents`, `DELETE /documents/{id}` | List documents with their trust level, or delete one |
+| `GET /documents/{id}/page`, `POST /documents/{id}/page-search` | Highlight a citation or search original pages when policy permits |
+| `POST /experiments/drafts`, `POST /experiments/pipeline` | Generate review questions or compare disposable pipelines |
 | `GET /documents/{id}/span` | Read a character slice from a stored document for citation inspection |
 | `PUT /documents/{id}/trust` | Mark a document `verified` or `unverified` |
 | `POST /query`, `POST /query/stream` | Ask a question |
@@ -172,6 +224,8 @@ Version 0.3.2 closes the four limits 0.3.1 left open as issues. An index rebuild
 | `GET /onboarding` | Onboarding and example prompts |
 | `POST /onboarding/demo/seed`, `DELETE /onboarding/demo` | Add or remove demo documents |
 | `GET /config/recommendations`, `GET /experiments` | Quality recommendations and experiments |
+| `POST /experiments` | Compare search rankings using an `examples` array of questions, document IDs and validation flags. Legacy advisory requests no longer qualify |
+| `POST /experiments/{id}/promote`, `POST /experiments/{id}/rollback` | Apply or undo measured ranking settings. Admin scope |
 | `GET /evaluation/runs` | Evaluation history |
 | `DELETE /evaluation/runs/{run_id}` | Remove one evaluation run and its report. Admin scope |
 | `GET /query/traces` | Stored traces, redacted when the policy requires it. Logged as an export |
@@ -223,7 +277,11 @@ Run `bun run doctor` after changing machines, ports, OCR tools, authentication, 
 
 For deployment, build and serve `dist/`, put FastAPI behind HTTPS, set the browser API origin, enable `AUTORAG_AUTH_ENABLED`, supply `AUTORAG_API_KEYS`, and allow only exact frontend origins. Persist the data directory.
 
-Run the Client Readiness benchmark in Quality, or use `POST /evaluation/golden-sets/builtins` followed by `POST /evaluation/batch/client_readiness`. Then collect and validate the evidence:
+In Optimize, select **Choose expected files**, label the benchmark questions against the installed corpus, and choose **Save files and run**. The API equivalent is to install the built-ins, set `expected_source_ids` on the matching cases via `POST /evaluation/golden-sets`, then call `POST /evaluation/batch/client_readiness`.
+
+Only questions with expected sources count toward recall, MRR and nDCG. With no labels the UI shows unscored and the numeric API returns zero. The audit records the number of labeled questions in `golden_set.source_label_count`. The demo uses its verified reference document for that run only. Faithfulness checks lexical support in source passages, including numbers, common units and negation. It cannot prove semantic correctness.
+
+Collect and validate the evidence with these commands.
 
 ```bash
 bun run doctor -- --json
@@ -241,7 +299,7 @@ The handoff gate requires valid hashes, all required artifacts, ready installati
 | --- | --- |
 | UI cannot reach API | Port 8000 and `BUN_PUBLIC_BROWSER_API_BASE_URL` |
 | No providers | Start Ollama or LM Studio, then rescan |
-| Context summary instead of an answer | Apply a provider in Configuration |
+| Context summary instead of an answer | Apply a provider in Settings |
 | Scanned PDF has no text | Install Poppler and Tesseract, then restart the API |
 | CORS error on another local port | Add the exact origin to `AUTORAG_ALLOWED_ORIGINS` |
 | Rate limits during a demo | Use demo mode or adjust the local test limit |

@@ -667,7 +667,7 @@ describe("Product feel & trust-first citation inspection", () => {
         await settle();
 
         const firstOption = container.querySelector('[role="option"][aria-selected="true"]');
-        expect(firstOption?.textContent).toContain("Query");
+        expect(firstOption?.textContent).toContain("Ask");
 
         await act(async () => {
             reopenedInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
@@ -1049,7 +1049,8 @@ describe("Product feel & trust-first citation inspection", () => {
         expect(dialog).not.toBeNull();
         expect(dialog.textContent).toContain("Cmd/Ctrl+J");
         expect(dialog.textContent).toContain("Cmd/Ctrl+K");
-        expect(dialog.textContent).toContain("Enter / Shift+Enter");
+        expect(dialog.textContent).toContain("SendEnter");
+        expect(dialog.textContent).toContain("New lineShift+Enter");
         expect(dialog.textContent).toContain("?");
 
         await act(async () => {
@@ -1131,4 +1132,68 @@ describe("Product feel & trust-first citation inspection", () => {
         expect(container.querySelector("#corpusPoisoningGuard")).not.toBeNull();
         expect(container.querySelector("#bqHybridShortlist")).not.toBeNull();
     });
+});
+
+describe("Search optimizer", () => {
+    const documents = ["old", "new"].map(id => ({ id, title: id + ".pdf", text: "", metadata: {} }));
+    const base = {
+        id: "run-1", config: { name: "search" }, created_at: "2026-01-01", status: "completed",
+        metrics: [], config_snapshot: { dense_enabled: true }, traces: [],
+    };
+    const measured = {
+        ...base, eligible: true, finalist: 1,
+        trials: [
+            { ranking: { fusion_mode: "rrf" as const, dense_weight: 0.6, sparse_weight: 0.4 },
+              tuning_ranks: [3, null], validation_ranks: [1, 3], duration_ms: 5 },
+            { ranking: { fusion_mode: "cc_dbsf" as const, dense_weight: 0.75, sparse_weight: 0.25 },
+              tuning_ranks: [2, 3], validation_ranks: [1, 2], duration_ms: 5 },
+        ],
+    };
+
+    test("legacy advice never offers a change", async () => {
+        const { SearchOptimizer } = await import("./SearchOptimizer");
+        await render(createElement(SearchOptimizer, {
+            documents, runs: [{ ...base, winning_preset: "ultra_accurate" }], busy: false,
+            run: () => {}, apply: () => {},
+        }));
+        expect(container.textContent).toContain("No measured ranking");
+        expect(container.textContent).not.toContain("Apply ranking");
+        expect(container.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
+    });
+
+    for (const promoted of [false, true]) {
+        test(promoted ? "undo targets the applied run" : "shows measured ranks before changing settings", async () => {
+            const { SearchOptimizer } = await import("./SearchOptimizer");
+            const actions: string[] = [];
+            await render(createElement(SearchOptimizer, {
+                documents, runs: [{ ...measured, promoted_at: promoted ? "2026-01-02" : null }], busy: false,
+                run: () => {}, apply: (id, action) => actions.push(id + "/" + action),
+            }));
+            expect(container.textContent).toContain("Miss");
+            expect(container.textContent).toContain("DBSF");
+            expect(actions).toHaveLength(0);
+            const button = [...container.querySelectorAll("button")].find(b =>
+                b.textContent?.trim() === (promoted ? "Undo ranking change" : "Apply ranking"));
+            await act(async () => { button!.click(); });
+            expect(actions).toEqual([promoted ? "run-1/rollback" : "run-1/promote"]);
+        });
+    }
+});
+
+test("PDF preview stays opt-in and falls back to text when the page is unavailable", async () => {
+    const { OriginalPage } = await import("./OriginalPage");
+    let calls = 0;
+    await render(createElement(OriginalPage, {
+        id: "doc", start: 1, end: 12,
+        read: async (id, start, end) => {
+            expect([id, start, end]).toEqual(["doc", 1, 12]);
+            calls++;
+            return calls === 1 ? null : { page_number: 3, image_base64: "YWJj" };
+        },
+    }));
+    expect(calls).toBe(0);
+    await act(async () => container.querySelector("button")!.click());
+    expect(container.textContent).toContain("unavailable");
+    await act(async () => container.querySelector("button")!.click());
+    expect(container.querySelector("img")?.alt).toContain("page 3");
 });

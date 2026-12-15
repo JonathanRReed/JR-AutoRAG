@@ -251,3 +251,43 @@ def test_default_eval_stores_use_jr_data_dir(tmp_path: Path, monkeypatch: pytest
 
     assert golden_store._path == tmp_path / "golden_sets.json"
     assert run_store._path == tmp_path / "eval_runs.json"
+
+
+@pytest.mark.asyncio
+async def test_only_labeled_sources_count_and_repeated_passages_cannot_inflate_ranking(tmp_path):
+    class Answers:
+        async def answer(self, question):
+            return {
+                "answer": "A claim [999].",
+                "sources": [{"id": f"a-{i}", "source_document_ids": ["a"]} for i in range(3)],
+                "metrics": {"faithfulness": 0, "ragas": {"faithfulness": 1}},
+            }
+
+    store = GoldenSetStore(tmp_path / "questions.json")
+    store.create_set("labels", [
+        GoldenTestCase(question="Hit", expected_source_ids=["a"]),
+        GoldenTestCase(question="Miss", expected_source_ids=["b"]),
+        GoldenTestCase(question="Unlabeled"),
+    ])
+    result = await GoldenSetEvaluator(store, EvalRunStore(tmp_path / "runs.json")).run_batch(Answers(), "labels")
+    assert result.audit["golden_set"]["source_label_count"] == 2
+    assert result.retrieval_metrics.recall_at_k == result.retrieval_metrics.ndcg == result.retrieval_metrics.mrr == 0.5
+    assert result.retrieval_metrics.citation_coverage == result.answer_metrics.faithfulness == 0
+    store.create_set("empty-labels", [GoldenTestCase(question="Unknown")])
+    result = await GoldenSetEvaluator(store, EvalRunStore(tmp_path / "runs.json")).run_batch(Answers(), "empty-labels")
+    assert result.retrieval_metrics.recall_at_k == 0
+
+
+def test_builtin_refresh_keeps_only_labels_for_matching_questions(tmp_path):
+    from dataclasses import replace
+
+    store = GoldenSetStore(tmp_path / "sets.json")
+    first, second = BUILTIN_DATASETS["client_readiness"][:2]
+    store.create_set("client_readiness", [
+        replace(first, expected_source_ids=["a"]),
+        replace(second, question="Old prompt", expected_source_ids=["b"]),
+    ])
+    install_builtin_datasets(store)
+    updated = store.get_set("client_readiness")
+    assert updated[0].expected_source_ids == ["a"]
+    assert updated[1].expected_source_ids == []

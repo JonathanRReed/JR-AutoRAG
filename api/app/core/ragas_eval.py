@@ -16,6 +16,8 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from .evidence_contract import EvidenceContract
+
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
 
@@ -101,72 +103,23 @@ class RAGASEvaluator:
         words = re.findall(r'\b[a-z]+\b', text.lower())
         return {w for w in words if w not in self.STOPWORDS and len(w) > 2}
 
-    def _extract_sentences(self, text: str) -> list[str]:
-        """Extract sentences from text."""
-        sentences = re.split(r'(?<=[.!?])\s+', text)
-        return [s.strip() for s in sentences if len(s.split()) >= 4]
-
-    def _extract_claims(self, answer: str) -> list[str]:
-        """Extract factual claims from answer."""
-        sentences = self._extract_sentences(answer)
-        claims = []
-
-        claim_patterns = [
-            r'\b(is|are|was|were|has|have|will|can)\b',
-            r'\d+',
-            r'\b(because|therefore|thus|since)\b',
-        ]
-
-        for sentence in sentences:
-            if sentence.lower().startswith(('note:', 'sources:', '##', '[', 'references')):
-                continue
-            if any(re.search(p, sentence, re.I) for p in claim_patterns):
-                claims.append(sentence)
-
-        return claims
-
     def evaluate_faithfulness(
         self,
         answer: str,
         chunks: list[EvidenceChunk],
     ) -> tuple[float, dict]:
-        """Evaluate if answer claims are supported by context.
-
-        Returns:
-            Tuple of (score, details)
-        """
-        claims = self._extract_claims(answer)
-        if not claims:
-            return 1.0, {"claims": 0, "supported": 0}
-
-        context_text = " ".join(c.snippet.lower() for c in chunks)
-        context_terms = self._tokenize(context_text)
-
-        supported_count = 0
-        claim_details = []
-
-        for claim in claims:
-            claim_terms = self._tokenize(claim)
-            if not claim_terms:
-                continue
-
-            overlap = len(claim_terms & context_terms) / len(claim_terms)
-
-            has_citation = bool(re.search(r'\[\d+\]|\(Doc:|ChunkID:', claim))
-
-            is_supported = overlap > 0.4 or has_citation
-            if is_supported:
-                supported_count += 1
-
-            claim_details.append({
-                "claim": claim[:80] + "..." if len(claim) > 80 else claim,
-                "overlap": round(overlap, 3),
-                "has_citation": has_citation,
-                "supported": is_supported,
-            })
-
-        score = supported_count / len(claims) if claims else 1.0
-        return score, {"claims": len(claims), "supported": supported_count, "details": claim_details[:5]}
+        """Lexical support in the cited passages. No checkable claims earn no credit."""
+        result = EvidenceContract().verify_answer(answer, chunks)
+        claims = result.verified_claims
+        return result.coverage_ratio, {
+            "method": "lexical_evidence_contract",
+            "claims": len(claims),
+            "supported": sum(claim.supported for claim in claims),
+            "details": [
+                {"claim": claim.claim[:80], "supported": claim.supported, "overlap": round(claim.confidence, 3)}
+                for claim in claims[:5]
+            ],
+        }
 
     def evaluate_answer_relevance(
         self,

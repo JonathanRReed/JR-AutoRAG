@@ -145,6 +145,7 @@ class IngestPipeline:
         langextract_profile_override: str | None = None,
         langextract_prompt_override: str | None = None,
         on_duplicate: str = "reject",
+        original_pdf: bytes | None = None,
     ) -> IngestResult:
         """Ingest text with content hash tracking for change detection."""
         meta = self._prepare_metadata(metadata)
@@ -220,7 +221,7 @@ class IngestPipeline:
         # as stored is scanned too. The stored result is the union: phrase
         # filtering can remove what the first scan found.
         directive_scan = combine_scans(directive_scan, scan_document_text(combined, title, markdown_upload))
-        doc = self._store.add(title=title, text=combined, metadata=meta, on_duplicate=on_duplicate)
+        doc = self._store.add(title=title, text=combined, metadata=meta, on_duplicate=on_duplicate, original_pdf=original_pdf)
         store_directive_scan(self._store, doc.id, directive_scan, combined)
 
         self._persist_langextract_artifact(doc.id, title, langextract_result, doc)
@@ -278,6 +279,8 @@ class IngestPipeline:
         langextract_prompt_override: str | None = None,
         on_duplicate: str = "reject",
     ) -> IngestResult:
+        from .pdf_evidence import MAX_PDF_BYTES
+
         meta = {**(metadata or {})}
         meta.setdefault("filename", title)
         meta.setdefault("original_filename", meta["filename"])
@@ -334,6 +337,7 @@ class IngestPipeline:
             langextract_profile_override=langextract_profile_override,
             langextract_prompt_override=langextract_prompt_override,
             on_duplicate=on_duplicate,
+            original_pdf=content if content.startswith(b"%PDF-") and len(content) <= MAX_PDF_BYTES else None,
         )
 
     def ingest_incremental(

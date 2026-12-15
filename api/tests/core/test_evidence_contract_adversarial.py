@@ -38,3 +38,16 @@ def test_claim_extraction_is_stable_and_keeps_citation_prefixed_claims():
     claims = contract.extract_claims("[1] The annual price is $100. The product is available. The annual price is $100.")
     assert claims[0].startswith("[1]")
     assert "The product is available." in claims
+
+
+def test_quantities_keep_units_currency_and_unpunctuated_claims():
+    contract = EvidenceContract()
+    chunks = evidence("The retention period is 30 days. The annual subscription price is $100.")
+    assert contract.verify_answer("The retention period is 30 days [1]", chunks).pass_threshold
+    for claim in (
+        "The retention period is 30 years [1].",
+        "The retention period is 30 business days [1].",
+        "The annual subscription price is €100 [1].",
+        "The annual subscription price is 100 percent [1].",
+    ):
+        assert contract.verify_answer(claim, chunks).unsupported_claims

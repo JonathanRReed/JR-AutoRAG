@@ -100,6 +100,7 @@ class DocumentStore:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA secure_delete=ON")
         self._conn = conn
         return conn
 
@@ -189,6 +190,12 @@ class DocumentStore:
                 updated_at REAL NOT NULL
             )
             """
+        )
+        self._conn.execute(
+            """CREATE TABLE IF NOT EXISTS document_pdfs (
+                doc_id TEXT PRIMARY KEY, text_sha256 TEXT NOT NULL,
+                pdf_sha256 TEXT NOT NULL, content BLOB NOT NULL
+            )"""
         )
         self._conn.commit()
 
@@ -321,7 +328,7 @@ class DocumentStore:
             if row["title_normalized"]:
                 self._title_index[row["title_normalized"]] = doc.id
 
-    def _write_doc(self, doc: Document) -> None:
+    def _write_doc(self, doc: Document, *, replace_pdf: bool = False, original_pdf: bytes | None = None) -> None:
         normalized = self._normalize_title(doc.title)
         metadata_json = json.dumps(doc.metadata)
         updated_at = time.time()
@@ -340,6 +347,15 @@ class DocumentStore:
             """,
             (doc.id, doc.title, normalized, doc.text, metadata_json, updated_at, updated_at),
         )
+        self._conn.execute(
+            "DELETE FROM document_pdfs WHERE doc_id = ? AND (text_sha256 != ? OR ?)",
+            (doc.id, content_sha256(doc.text), replace_pdf),
+        )
+        if original_pdf is not None:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO document_pdfs VALUES (?, ?, ?, ?)",
+                (doc.id, content_sha256(doc.text), hashlib.sha256(original_pdf).hexdigest(), original_pdf),
+            )
         # A trust decision covers the text it was made for. When the text
         # changes the record is deleted in the same transaction, so restoring
         # the earlier text later does not restore the earlier decision.
@@ -358,6 +374,7 @@ class DocumentStore:
         text: str,
         metadata: dict[str, str] | None = None,
         on_duplicate: str = "reject",
+        original_pdf: bytes | None = None,
     ) -> Document:
         normalized = self._normalize_title(title)
         if not normalized:
@@ -377,7 +394,7 @@ class DocumentStore:
             meta["updated_at"] = now
             doc = Document(id=doc_id, title=title, text=text, metadata=meta)
             try:
-                self._write_doc(doc)
+                self._write_doc(doc, replace_pdf=True, original_pdf=original_pdf)
             except sqlite3.IntegrityError:
                 if on_duplicate == "reject":
                     raise
@@ -386,7 +403,7 @@ class DocumentStore:
                 if not existing_id:
                     raise
                 doc.id = existing_id
-                self._write_doc(doc)
+                self._write_doc(doc, replace_pdf=True, original_pdf=original_pdf)
             self._docs[doc.id] = doc
             self._title_index[normalized] = doc.id
             return doc
@@ -448,6 +465,7 @@ class DocumentStore:
             self._conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
             self._conn.execute("DELETE FROM document_trust WHERE doc_id = ?", (doc_id,))
             self._conn.execute("DELETE FROM document_scans WHERE doc_id = ?", (doc_id,))
+            self._conn.execute("DELETE FROM document_pdfs WHERE doc_id = ?", (doc_id,))
             self._advance_screening_revision_in_transaction()
             self._conn.commit()
             # The delete has committed: drop it here too, so the caller cleans up after it.
@@ -458,6 +476,20 @@ class DocumentStore:
             del self._docs[doc_id]
             if normalized in self._title_index:
                 del self._title_index[normalized]
+
+    def get_original_pdf(self, doc_id: str, expected_text: str) -> bytes | None:
+        """Read only bytes bound to the current stored text and their original digest."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT p.* FROM document_pdfs p JOIN documents d ON d.id = p.doc_id "
+                "WHERE p.doc_id = ? AND d.text = ?", (doc_id, expected_text),
+            ).fetchone()
+            if row is None or row["text_sha256"] != content_sha256(expected_text):
+                return None
+            content = bytes(row["content"])
+            if hashlib.sha256(content).hexdigest() != row["pdf_sha256"]:
+                return None
+            return content
 
     def stored_before(self, cutoff: float) -> list[tuple[str, str, float]]:
         """Documents whose text was stored before ``cutoff``: (id, title, text_stored_at), oldest first."""
@@ -493,6 +525,7 @@ class DocumentStore:
                 if deleted:
                     self._conn.execute("DELETE FROM document_trust WHERE doc_id = ?", (doc_id,))
                     self._conn.execute("DELETE FROM document_scans WHERE doc_id = ?", (doc_id,))
+                    self._conn.execute("DELETE FROM document_pdfs WHERE doc_id = ?", (doc_id,))
                     self._advance_screening_revision_in_transaction()
                     if before_commit is not None:
                         before_commit()
@@ -517,6 +550,7 @@ class DocumentStore:
             self._conn.execute("DELETE FROM documents")
             self._conn.execute("DELETE FROM document_trust")
             self._conn.execute("DELETE FROM document_scans")
+            self._conn.execute("DELETE FROM document_pdfs")
             self._advance_screening_revision_in_transaction()
             self._conn.commit()
             # As in delete(): the rows are gone, so the caller must get to clean up after them.

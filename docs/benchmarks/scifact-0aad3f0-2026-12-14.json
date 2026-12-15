@@ -1,0 +1,48 @@
+{
+  "documents": 5183,
+  "test_queries": 300,
+  "means": {
+    "tfidf": {
+      "recall@10": 0.7135,
+      "mrr@10": 0.543739,
+      "ndcg@10": 0.577966
+    },
+    "bm25": {
+      "recall@10": 0.774,
+      "mrr@10": 0.618615,
+      "ndcg@10": 0.651893
+    },
+    "dense": {
+      "recall@10": 0.783333,
+      "mrr@10": 0.604725,
+      "ndcg@10": 0.645082
+    },
+    "hybrid": {
+      "recall@10": 0.815167,
+      "mrr@10": 0.645968,
+      "ndcg@10": 0.683156
+    }
+  },
+  "hybrid_minus_baseline_ndcg_paired_bootstrap_95": {
+    "tfidf": [
+      0.065859,
+      0.144241
+    ],
+    "bm25": [
+      0.003489,
+      0.058813
+    ],
+    "dense": [
+      0.010859,
+      0.066162
+    ]
+  },
+  "sha256": {
+    "corpus.jsonl": "f4a47c54e01f9dfe7f0cbbcae0e1df17c5a90d6553f3a9d5b1ba32184545b3d8",
+    "queries.jsonl": "d893cb3883e50906995d70ac86650b034f6231ca2cc4ba93ca75e0fa36b78686",
+    "test.tsv": "0864bb985e0ca2367ba217977e72004d549054b2b06666ed9d4825ac7c21284c",
+    "model.safetensors": "53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db",
+    "hybrid_retrieval.py": "eada5da0d10d41251cf4d2b9990fbddb846a657b1558f74eb91ab76ffa8584e8",
+    "scifact-benchmark.py": "6a9f70621e808f7d916453dfb3fbd419d3e4b7d703ada056b006b3ee52c65bed"
+  }
+}

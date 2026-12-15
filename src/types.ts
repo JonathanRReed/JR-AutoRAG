@@ -346,7 +346,20 @@ export type ExperimentConfig = {
     questions?: string[];
 };
 
+export type SearchExample = { expected_answer_points?: string[]; question: string; document_id: string; validation: boolean };
+
+export type RankingTrial = {
+    ranking: { fusion_mode: "rrf" | "cc_dbsf"; dense_weight: number; sparse_weight: number };
+    tuning_ranks: (number | null)[];
+    validation_ranks: (number | null)[];
+    duration_ms: number;
+};
+
 export type ExperimentRun = {
+    trials?: RankingTrial[];
+    eligible?: boolean;
+    finalist?: number | null;
+    rolled_back_at?: string | null;
     id: string;
     config: ExperimentConfig;
     status: string;
@@ -504,6 +517,7 @@ export type ConflictPair = {
 };
 
 export type ClaimVerification = {
+    semantic_verdict?: "supported" | "insufficient" | "contradicted" | "conflicting" | null;
     claim: string;
     status: "supported" | "unsupported" | "invalid_citation";
     cited_source_ids: string[];
