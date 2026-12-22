@@ -20,11 +20,15 @@ HALLUCINATION_FAIL_CAP = 0.4
 # A failed evidence contract means too few claims are backed by quoted
 # evidence. The answer may still be partly right, so it reads "medium" at most.
 EVIDENCE_CONTRACT_FAIL_CAP = 0.7
+# A hallucination check that crashed leaves the answer unverified, so it reads
+# "medium" at most, like a failed evidence contract.
+HALLUCINATION_ERROR_CAP = 0.7
 # Score used when no reflection result exists.
 DEFAULT_REFLECTION_CONFIDENCE = 0.5
 
 CAPPED_BY_HALLUCINATION = "hallucination_check"
 CAPPED_BY_EVIDENCE_CONTRACT = "evidence_contract"
+CAPPED_BY_HALLUCINATION_ERROR = "hallucination_check_error"
 CAPPED_BY_NO_GENERATOR = "no_generator"
 
 
@@ -33,8 +37,10 @@ def cap_confidence(
     *,
     hallucination_pass: bool | None,
     evidence_contract_pass: bool | None,
+    hallucination_check_error: bool = False,
 ) -> tuple[float, list[str]]:
-    """Cap ``score`` by failed checks. A check that did not run (None) caps nothing.
+    """Cap ``score`` by failed checks. A check that did not run (None) caps nothing,
+    unless it was meant to run and crashed (``hallucination_check_error``).
 
     Returns the capped score and the names of the checks that lowered it.
     """
@@ -43,6 +49,9 @@ def cap_confidence(
     if hallucination_pass is False and capped > HALLUCINATION_FAIL_CAP:
         capped = HALLUCINATION_FAIL_CAP
         capped_by.append(CAPPED_BY_HALLUCINATION)
+    elif hallucination_pass is None and hallucination_check_error and capped > HALLUCINATION_ERROR_CAP:
+        capped = HALLUCINATION_ERROR_CAP
+        capped_by.append(CAPPED_BY_HALLUCINATION_ERROR)
     if evidence_contract_pass is False and capped > EVIDENCE_CONTRACT_FAIL_CAP:
         capped = EVIDENCE_CONTRACT_FAIL_CAP
         capped_by.append(CAPPED_BY_EVIDENCE_CONTRACT)
@@ -54,6 +63,7 @@ def build_confidence_block(
     reflection_confidence: float | None,
     factors: dict[str, Any],
     hallucination_pass: bool | None = None,
+    hallucination_check_error: bool = False,
     evidence_contract_pass: bool | None = None,
     no_generator_reason: str | None = None,
     extra: dict[str, Any] | None = None,
@@ -73,6 +83,7 @@ def build_confidence_block(
         uncapped,
         hallucination_pass=hallucination_pass,
         evidence_contract_pass=evidence_contract_pass,
+        hallucination_check_error=hallucination_check_error,
     )
     block: dict[str, Any] = {}
     if no_generator_reason is not None:

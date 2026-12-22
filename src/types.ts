@@ -448,7 +448,7 @@ export type ScreenedSource = {
     matched_spans: string[];
 };
 
-export type ConfidenceCap = "hallucination_check" | "evidence_contract" | "no_generator";
+export type ConfidenceCap = "hallucination_check" | "hallucination_check_error" | "evidence_contract" | "no_generator";
 
 export type PipelineStep = {
     name: string;

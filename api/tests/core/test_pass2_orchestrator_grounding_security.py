@@ -375,8 +375,13 @@ class TestPass1BugFixes:
         result = await orchestrator.answer("When are refunds processed?")
         assert captured_scales == ["rrf"]
         assert fw_calls["n"] == 2
-        # Contract-retry firewall error did not crash the request and updated firewall_details
-        assert result["metrics"]["firewall_pass_rate"] == 1.0
+        # Contract-retry firewall error did not crash the request, and the trace
+        # reports no result for the crashed check instead of a pass
+        assert result["metrics"]["firewall_pass_rate"] is None
+        assert "verification_contract_retry_1" in {
+            s["name"] for s in result["steps"] if s["status"] == "failed"
+        }
+        assert result["confidence"]["hallucination_pass"] is None
         assert result["claim_verifications"] == []
 
     @pytest.mark.asyncio

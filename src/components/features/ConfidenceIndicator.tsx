@@ -89,6 +89,7 @@ const CONFIDENCE_LEVELS: Record<ConfidenceLevel, {
 const CAP_NAMES: Record<string, string> = {
     hallucination_check: "the hallucination check",
     evidence_contract: "the evidence contract",
+    hallucination_check_error: "a hallucination check that failed to run",
 };
 
 function joinNames(names: string[]): string {
