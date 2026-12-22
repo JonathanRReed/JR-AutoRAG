@@ -6,6 +6,7 @@ import pytest
 
 from app.core.answer_confidence import (
     EVIDENCE_CONTRACT_FAIL_CAP,
+    HALLUCINATION_ERROR_CAP,
     HALLUCINATION_FAIL_CAP,
     build_confidence_block,
     cap_confidence,
@@ -52,6 +53,15 @@ def test_cap_confidence_matrix(hallucination_pass, contract_pass, expected, expe
     )
     assert overall == expected
     assert capped_by == expected_capped_by
+
+
+def test_crashed_hallucination_check_caps_to_medium():
+    overall, capped_by = cap_confidence(
+        1.0, hallucination_pass=None, evidence_contract_pass=None, hallucination_check_error=True,
+    )
+    assert overall == HALLUCINATION_ERROR_CAP
+    assert MEDIUM_BAND <= overall < HIGH_BAND
+    assert capped_by == ["hallucination_check_error"]
 
 
 def test_cap_does_not_raise_a_low_score():
@@ -234,3 +244,32 @@ async def test_no_provider_fallback_reports_zero(tmp_path, monkeypatch):
     assert confidence["capped_by"][-1] == "no_generator"
     assert confidence["reason"]
     assert result["metrics"]["answer_confidence"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_crashed_hallucination_check_is_no_result_not_a_pass(tmp_path, monkeypatch):
+    pipeline = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=False)
+    pipeline._provider = FakeProvider()
+
+    def crashing_firewall(answer, chunks, query):
+        raise RuntimeError("firewall unavailable")
+
+    def perfect_reflection(answer, query, chunks, context_used):
+        return SimpleNamespace(
+            quality=SimpleNamespace(value="excellent"), confidence=1.0,
+            issues=[], suggestions=[], should_retry=False,
+        )
+
+    monkeypatch.setattr(pipeline._hallucination_firewall, "verify", crashing_firewall)
+    monkeypatch.setattr(pipeline._reflector, "reflect", perfect_reflection)
+
+    result = await pipeline.answer("How do I get a refund approved?")
+
+    assert result["metrics"]["firewall_pass_rate"] is None
+    verification = [s for s in result["steps"] if s["name"] == "verification"]
+    assert verification and verification[0]["status"] == "failed"
+    assert verification[0]["details"]["pass_rate"] is None
+    confidence = result["confidence"]
+    assert confidence["hallucination_pass"] is None
+    assert confidence["capped_by"] == ["hallucination_check_error"]
+    assert confidence["overall"] == HALLUCINATION_ERROR_CAP

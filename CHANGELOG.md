@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### A hallucination check that crashes no longer counts as a pass
+
+When the hallucination firewall raised an error, the answer still went out, which is right, but the trace and `metrics.firewall_pass_rate` reported a pass rate of 1.0, the same as a clean pass. Now:
+
+- **No result instead of a pass.** `firewall_pass_rate` is `null`, and the trace has a `verification` step (or the retry step that crashed) with status `failed` and `pass_rate` `null`. The telemetry average already skips `null` rates.
+- **Confidence reads "medium" at most.** A crashed check leaves the answer unverified, so `confidence.overall` is capped at 0.7 and `capped_by` names `hallucination_check_error`. The console says the score was lowered by "a hallucination check that failed to run". A check that is turned off still caps nothing.
+- **The commented-out corrective retry is gone.** It stays off because it caused 20-minute delays; a short comment says so.
+
 ### Uploading a Markdown file keeps its text and removes only the markup
 
 ([#220](https://github.com/JonathanRReed/JR-AutoRAG/issues/220), fixed in [#222](https://github.com/JonathanRReed/JR-AutoRAG/pull/222))

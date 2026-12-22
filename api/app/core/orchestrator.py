@@ -3875,11 +3875,22 @@ For each question:
                 on_stage(stage_label)
             firewall_start_time = datetime.now(UTC)
             firewall_start = time.perf_counter()
-            firewall_result = self._hallucination_firewall.verify(
-                answer=answer_text,
-                chunks=chunk_list,
-                query=query,
-            )
+            try:
+                firewall_result = self._hallucination_firewall.verify(
+                    answer=answer_text,
+                    chunks=chunk_list,
+                    query=query,
+                )
+            except Exception as exc:
+                # Record the crash so the trace shows no result instead of a pass.
+                record_step(self._make_step(
+                    step_name,
+                    firewall_start,
+                    firewall_start_time,
+                    {"pass_rate": None, "error": redactor.error(exc)},
+                    status="failed",
+                ))
+                raise
             firewall_details = {
                 "verified_claims": firewall_result.verified_claims,
                 "total_claims": firewall_result.total_claims,
@@ -3897,30 +3908,20 @@ For each question:
         # Step 4.5: Hallucination Firewall (SOTA enhancement)
         # Wrapped in try/except to ensure responses always complete
         firewall_passed: bool | None = None
+        firewall_errored = False
         latest_firewall_result: FirewallResult | None = None
         try:
             answer, firewall_details, latest_firewall_result = run_firewall_step("verification", answer, chunks)
         except Exception as fw_err:
             print(f"Hallucination firewall error (non-blocking): {redactor.error(fw_err)}")
-            firewall_details = {"pass_rate": 1.0, "skipped": True, "error": str(fw_err)}
+            firewall_details = {"pass_rate": None, "skipped": True, "error": str(fw_err)}
+            firewall_errored = True
         else:
             firewall_passed = firewall_details.get("meets_threshold", True)
+            firewall_errored = False
 
-        # Step 4.5b: Firewall-driven corrective retry is DISABLED to improve response times
-        # The retry mechanism was causing 20+ minute delays. If pass rate is low, we now
-        # simply return the response with a warning rather than retrying.
-        firewall_pass_rate = firewall_details.get("pass_rate", 1.0)
-
-        # DISABLED: The retry mechanism below was causing 20+ minute delays.
-        # When pass rate is low, we now simply return the response rather than retrying.
-        # Users can always regenerate manually if needed.
-        #
-        # if (
-        #     firewall_pass_rate < 0.6
-        #     and provider is not None
-        #     and chunks
-        # ):
-        #     ... (retry logic disabled for performance)
+        # No corrective retry after a low firewall pass rate: it caused 20+ minute
+        # delays. The answer is returned with its pass rate and capped confidence.
 
         contract_result = None
         contract_checks = 0
@@ -4006,13 +4007,15 @@ For each question:
                     )
                 except Exception as fw_err:
                     print(f"Hallucination firewall contract-retry error (non-blocking): {redactor.error(fw_err)}")
-                    firewall_details = {"pass_rate": 1.0, "skipped": True, "error": str(fw_err)}
+                    firewall_details = {"pass_rate": None, "skipped": True, "error": str(fw_err)}
+                    firewall_errored = True
                     firewall_passed = None
                     latest_firewall_result = None
                 else:
                     # The retry replaced the answer, so its firewall result is the one that counts.
                     firewall_details = retry_firewall_details
                     firewall_passed = retry_firewall_details.get("meets_threshold", True)
+                    firewall_errored = False
                     latest_firewall_result = retry_firewall_result
                 if contract_retries >= max_evidence_contract_retries:
                     break
@@ -4053,11 +4056,13 @@ For each question:
                         )
                     except Exception as fw_err:
                         print(f"Hallucination firewall post-repair error (non-blocking): {redactor.error(fw_err)}")
-                        firewall_details = {"pass_rate": 1.0, "skipped": True, "error": str(fw_err)}
+                        firewall_details = {"pass_rate": None, "skipped": True, "error": str(fw_err)}
+                        firewall_errored = True
                         firewall_passed = None
                         latest_firewall_result = None
                     else:
                         firewall_passed = firewall_details.get("meets_threshold", True)
+                        firewall_errored = False
                         firewall_pass_rate = firewall_details.get("pass_rate", 1.0)
             except TimeoutError:
                 citation_details["repair_error"] = "Citation repair timed out"
@@ -4169,11 +4174,13 @@ For each question:
                 )
             except Exception as fw_err:
                 print(f"Hallucination firewall retry error (non-blocking): {redactor.error(fw_err)}")
-                firewall_details = {"pass_rate": 1.0, "skipped": True, "error": str(fw_err)}
+                firewall_details = {"pass_rate": None, "skipped": True, "error": str(fw_err)}
+                firewall_errored = True
                 firewall_passed = None
                 latest_firewall_result = None
             else:
                 firewall_passed = firewall_details.get("meets_threshold", True)
+                firewall_errored = False
 
             if enforce_evidence_contract:
                 rc_start_time = datetime.now(UTC)
@@ -4349,6 +4356,7 @@ For each question:
                 "citation": citation_result.pass_rate if citation_result else 0.5,
             },
             hallucination_pass=firewall_passed,
+            hallucination_check_error=firewall_errored,
             evidence_contract_pass=contract_passed,
             no_generator_reason=no_generator_reason,
         )
