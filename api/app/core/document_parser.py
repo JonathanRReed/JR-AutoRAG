@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 
-from .archive_safety import validate_docx_archive
+from .archive_safety import validate_docx_archive, validate_pptx_archive, validate_xlsx_archive
 
 ParsedBlockType = Literal["text", "heading", "table", "image", "ocr", "metadata"]
 
@@ -170,6 +170,10 @@ class DoclingDocumentParser:
         suffix = _infer_suffix(metadata)
         if suffix == ".docx":
             validate_docx_archive(content)
+        elif suffix == ".xlsx":
+            validate_xlsx_archive(content)
+        elif suffix == ".pptx":
+            validate_pptx_archive(content)
         try:
             from docling.document_converter import DocumentConverter
         except Exception as exc:
