@@ -1,0 +1,193 @@
+"""Plain text rules for the exam: exact spans, answers, numbers and look-alikes. No model."""
+
+from __future__ import annotations
+
+import re
+import zlib
+from collections.abc import Iterable
+
+from ..chunking import RecursiveChunker
+
+Span = tuple[int, int]
+
+_WORD = re.compile(r"\w+(?:['’]\w+)?")
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+_SENTENCE = re.compile(r"\S.*?(?:[.!?](?=\s)|\n|$)", re.S)
+_ENDING = re.compile(r"(?:ing|ies|ed|es|ly|s)$")
+_STOP = frozenset(
+    "a an and are as at be been being but by can could did do does for from had has have he her his how i if in into "
+    "is it its may might more most much many not of on or our shall she should so some such than that the their them "
+    "then there these they this those to under was we were what when where which while who whom whose why will with "
+    "would you your".split()
+)
+# Words that only make sense to someone who is looking at the passage.
+_POINTS_AT_PASSAGE = re.compile(
+    r"\b(?:th(?:e|is|ese|ose)|above|following|given|provided)\s+(?:\w+\s+)?"
+    r"(?:passages?|texts?|documents?|articles?|excerpts?|authors?|papers?|study|studies|tables?|figures?|sections?|"
+    r"paragraphs?|abstracts?|agreement|report|sentences?)\b"
+    r"|\baccording to (?:it|this|them)\b|\b(?:mentioned|described|listed|shown|stated) (?:above|below|here)\b",
+    re.I,
+)
+_STARTS_WITH_POINTER = re.compile(
+    r"^(?:(?:and|but|so)\b|(?:what|who|when|where|why|how|which)\s+(?:is|was|were|are|did|does|do|has|had)\s+"
+    r"(?:it|he|she|they|this|that|these|those)\b)",
+    re.I,
+)
+
+_ASKING = re.compile(
+    r"(?:who|whom|whose|what|when|where|which|why|how|is|are|was|were|do|does|did|can|could|has|have|had|will|would|should)\b",
+    re.I,
+)
+
+SKETCH_SIZE = 64
+_SKETCH_CHARS = 200_000
+
+
+def words(text: str) -> list[str]:
+    return [w.replace("’", "'").removesuffix("'s") for w in _WORD.findall(text.casefold())]
+
+
+def stem(word: str) -> str:
+    cut = _ENDING.sub("", word)
+    return cut if len(cut) >= 4 else word
+
+
+def content_words(text: str) -> set[str]:
+    """The words that carry the subject, with common endings cut."""
+    return {stem(w) for w in words(text) if w not in _STOP and (len(w) > 1 or w.isdigit())}
+
+
+def numbers(text: str) -> set[str]:
+    return {n.replace(",", "").rstrip(".") for n in _NUMBER.findall(text)}
+
+
+def share(part: Iterable[str], whole: Iterable[str]) -> float:
+    """How much of ``part`` also appears in ``whole``. 0 when there is nothing to find."""
+    part = set(part)
+    return len(part & set(whole)) / len(part) if part else 0.0
+
+
+def sentences(text: str) -> list[Span]:
+    spans = []
+    for match in _SENTENCE.finditer(text):
+        end = match.start() + len(match.group().rstrip())
+        if end > match.start():
+            spans.append((match.start(), end))
+    return spans
+
+
+def find_quote(text: str, quote: str) -> Span | None:
+    """Where ``quote`` stands in ``text``, allowing only different spacing and quote marks."""
+    quote = quote.strip().strip("\"“”")
+    if not quote:
+        return None
+    start = text.find(quote)
+    if start >= 0:
+        return start, start + len(quote)
+    pattern = r"\s+".join(re.escape(piece) for piece in quote.split())
+    pattern = re.sub(r"['’‘]", "['’‘]", pattern)
+    pattern = re.sub(r"[\"“”]", "[\"“”]", pattern)
+    match = re.search(pattern, text)
+    return match.span() if match else None
+
+
+def nearest(text: str, quote: str, near: int) -> Span | None:
+    """The exact copy of ``quote`` closest to ``near``."""
+    starts = []
+    at = text.find(quote) if quote else -1
+    while at >= 0:
+        starts.append(at)
+        at = text.find(quote, at + 1)
+    if not starts:
+        return None
+    best = min(starts, key=lambda s: abs(s - near))
+    return best, best + len(quote)
+
+
+def has_answer(text: str, answer: str) -> bool:
+    """The answer's words stand together in the text, and all its numbers are there."""
+    wanted = [w for w in words(answer) if w not in {"a", "an", "the"}]
+    if not wanted or not numbers(answer) <= numbers(text):
+        return False
+    present = [w for w in words(text) if w not in {"a", "an", "the"}]
+    size = len(wanted)
+    return any(present[i : i + size] == wanted for i in range(len(present) - size + 1))
+
+
+def same_answer(expected: str, given: str) -> bool | None:
+    """Whether two short answers agree. None when words alone cannot tell."""
+    if not given.strip():
+        return False
+    if numbers(expected) - numbers(given):
+        return False
+    if has_answer(given, expected) or has_answer(expected, given):
+        return True
+    left, right = content_words(expected), content_words(given)
+    if not left or not right:
+        return None
+    overlap = 2 * len(left & right) / (len(left) + len(right))
+    if overlap >= 0.6:
+        return True
+    return False if overlap == 0 else None
+
+
+def stands_alone(question: str) -> bool:
+    """A reader who has not seen the passage can tell what is being asked."""
+    return (
+        len(content_words(question)) >= 2
+        and not _POINTS_AT_PASSAGE.search(question)
+        and not _STARTS_WITH_POINTER.search(question)
+    )
+
+
+def asks(text: str) -> bool:
+    """It is worded as a question, not as a statement or an order."""
+    return text.rstrip().endswith("?") or bool(_ASKING.match(text))
+
+
+def same_question(a: str, b: str) -> bool:
+    left, right = content_words(a), content_words(b)
+    if not left or not right:
+        return words(a) == words(b)
+    return len(left & right) / len(left | right) >= 0.85
+
+
+def sketch(text: str) -> frozenset[int]:
+    """A small fingerprint of a text: its lowest-numbered five-word runs."""
+    tokens = words(text[:_SKETCH_CHARS])
+    runs = {zlib.crc32(" ".join(tokens[i : i + 5]).encode()) for i in range(max(1, len(tokens) - 4))}
+    return frozenset(sorted(runs)[:SKETCH_SIZE])
+
+
+def alike(a: frozenset[int], b: frozenset[int]) -> bool:
+    """Whether two sketches come from nearly the same text."""
+    lowest = sorted(a | b)[:SKETCH_SIZE]
+    return bool(lowest) and len(a & b & set(lowest)) / len(lowest) >= 0.7
+
+
+class Originals:
+    """Remembers the texts it has seen and turns near-copies away."""
+
+    def __init__(self) -> None:
+        self._kept: list[frozenset[int]] = []
+        self._holding: dict[int, list[int]] = {}
+
+    def add(self, text: str) -> bool:
+        """Remember this text. False when it is a near-copy of an earlier one."""
+        new = sketch(text)
+        if any(alike(new, self._kept[i]) for i in {i for value in new for i in self._holding.get(value, ())}):
+            return False
+        for value in new:
+            self._holding.setdefault(value, []).append(len(self._kept))
+        self._kept.append(new)
+        return True
+
+
+def passages(text: str, size: int = 900) -> list[Span]:
+    """Pieces of a document worth asking about: prose, not menus, tables or page furniture."""
+    kept = []
+    for chunk in RecursiveChunker(target_size=size, overlap=0).chunk(text):
+        letters = sum(c.isalpha() or c.isspace() for c in chunk.text)
+        if len(chunk.text) >= 120 and letters / len(chunk.text) >= 0.75 and len(content_words(chunk.text)) >= 12:
+            kept.append((chunk.start_char, chunk.end_char))
+    return kept
