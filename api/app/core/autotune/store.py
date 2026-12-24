@@ -1,9 +1,11 @@
-"""The exam on disk: questions, the exact text spans that answer them, and past results.
+"""The exam on disk: questions, the exact words that answer them, and past results.
+
+A question is tied to a document id and quoted words, never to a chunk or a
+position: those change whenever the text is cut or stored another way.
 
 Quotes, questions and answers come from the user's documents, so they live and
-die with them: deleting a document deletes every question written from it, and
-text that is replaced takes its quotes along. Runs hold ids, positions and
-numbers, never text.
+die with them: deleting a document deletes every question written from it.
+Runs hold ids, positions and numbers, never text.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .spans import nearest
+from .spans import Span
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -38,9 +40,8 @@ CREATE TABLE IF NOT EXISTS questions (
 );
 CREATE INDEX IF NOT EXISTS questions_by_fact ON questions(fact_id);
 CREATE TABLE IF NOT EXISTS gold (
-    fact_id TEXT NOT NULL, part INTEGER NOT NULL, document_id TEXT NOT NULL, content_sha256 TEXT NOT NULL,
-    start INTEGER NOT NULL, end INTEGER NOT NULL, quote TEXT NOT NULL, found_by TEXT NOT NULL,
-    PRIMARY KEY (fact_id, part, document_id, start, end)
+    fact_id TEXT NOT NULL, part INTEGER NOT NULL, document_id TEXT NOT NULL, quote TEXT NOT NULL,
+    found_by TEXT NOT NULL, PRIMARY KEY (fact_id, part, document_id, quote)
 );
 CREATE TABLE IF NOT EXISTS ruled_out (
     fact_id TEXT NOT NULL, document_id TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
@@ -59,15 +60,14 @@ CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 @dataclass(frozen=True)
 class Gold:
-    """One place in the documents that answers a question, or one part of it."""
+    """Words in a document that answer a question, or one part of it."""
 
     part: int
     document_id: str
-    content_sha256: str
-    start: int
-    end: int
     quote: str
     found_by: str = "writer"
+    # Where the words stand in the text as it is now. Looked up for each run and never stored.
+    spans: tuple[Span, ...] = field(default=(), compare=False)
 
 
 @dataclass
@@ -79,7 +79,7 @@ class Question:
     split: str  # practice, sealed
     answerable: bool = True
     source: str = "machine"  # machine, approved, user
-    status: str = "active"  # active, unchecked, dropped, retired
+    status: str = "active"  # active, needs_checking, dropped, retired
     reason: str = ""
     overlap: float = 0.0
     # The document the wording came from. Empty only for a question the user typed without one.
@@ -119,7 +119,9 @@ class Changes:
     added: list[str] = field(default_factory=list)
     replaced: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
-    retired: int = 0
+    # Questions deleted with their document, set aside because their words are gone, and kept in changed documents.
+    deleted: int = 0
+    set_aside: int = 0
     kept: int = 0
 
     def __bool__(self) -> bool:
@@ -192,7 +194,7 @@ class ExamStore:
             gold: dict[str, list[Gold]] = {}
             for g in self._rows("SELECT * FROM gold ORDER BY part, rowid"):
                 gold.setdefault(g["fact_id"], []).append(
-                    Gold(g["part"], g["document_id"], g["content_sha256"], g["start"], g["end"], g["quote"], g["found_by"])
+                    Gold(g["part"], g["document_id"], g["quote"], g["found_by"])
                 )
         return [
             Question(**{
@@ -210,14 +212,14 @@ class ExamStore:
     def save(self, questions: Iterable[Question]) -> int:
         """Insert or replace questions, and add their gold spans to what is known.
 
-        A question whose document was deleted or replaced while it was being
-        written is not saved: a delete must not be undone by work in progress.
+        A question whose document was deleted while it was being written is
+        not saved: a delete must not be undone by work in progress.
         """
         saved = 0
         with self.writing() as conn:
-            stored = {r["document_id"]: r["content_sha256"] for r in conn.execute("SELECT * FROM documents")}
+            stored = self.document_ids()
             for q in questions:
-                if not q.documents <= set(stored) or any(g.content_sha256 != stored[g.document_id] for g in q.gold):
+                if not q.documents <= stored:
                     continue
                 saved += 1
                 conn.execute(
@@ -230,11 +232,15 @@ class ExamStore:
     def add_gold(self, fact_id: str, gold: Iterable[Gold]) -> None:
         with self.writing() as conn:
             conn.executemany(
-                "INSERT OR IGNORE INTO gold SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM documents "
-                "WHERE document_id = ? AND content_sha256 = ?) AND EXISTS (SELECT 1 FROM questions WHERE fact_id = ?)",
-                [(fact_id, g.part, g.document_id, g.content_sha256, g.start, g.end, g.quote, g.found_by,
-                  g.document_id, g.content_sha256, fact_id) for g in gold],
+                "INSERT OR IGNORE INTO gold SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM documents "
+                "WHERE document_id = ?) AND EXISTS (SELECT 1 FROM questions WHERE fact_id = ?)",
+                [(fact_id, g.part, g.document_id, g.quote, g.found_by, g.document_id, fact_id) for g in gold],
             )
+
+    def drop_gold(self, fact_id: str, gold: Gold) -> None:
+        with self.writing() as conn:
+            conn.execute("DELETE FROM gold WHERE fact_id = ? AND part = ? AND document_id = ? AND quote = ?",
+                         (fact_id, gold.part, gold.document_id, gold.quote))
 
     def mark(self, question_id: str, status: str, reason: str) -> None:
         with self.writing() as conn:
@@ -323,74 +329,35 @@ class ExamStore:
     def document_ids(self) -> set[str]:
         return {r["document_id"] for r in self._rows("SELECT document_id FROM documents")}
 
-    def follow(self, texts: dict[str, tuple[str, str]], busy: Iterable[str] = ()) -> Changes:
+    def follow(self, digests: dict[str, str], busy: Iterable[str] = ()) -> Changes:
         """Move the exam to the documents as they are now.
 
-        ``texts`` maps each usable document id to its hash and text. A document
-        that is not in it was deleted, or is withheld, and goes the same way.
-        ``busy`` documents are still being processed and are left for later.
+        ``digests`` maps each usable document id to the hash of its text. A
+        document that is not in it was deleted, or is withheld, and goes the
+        same way. ``busy`` documents are still being processed and wait.
         """
         changes = Changes()
         with self.writing() as conn:
             known = {r["document_id"]: r["content_sha256"] for r in conn.execute("SELECT * FROM documents")}
-            changes.removed = [d for d in known if d not in texts and d not in set(busy)]
+            changes.removed = [d for d in known if d not in digests and d not in set(busy)]
             if changes.removed:
-                before = self._count(conn)
-                self.forget(changes.removed)
-                changes.retired += before - self._count(conn)
-            for document_id, (digest, text) in texts.items():
+                changes.deleted = self.forget(changes.removed)
+            for document_id, digest in digests.items():
                 if document_id not in known:
                     changes.added.append(document_id)
                     conn.execute("INSERT INTO documents VALUES (?, ?, NULL)", (document_id, digest))
                 elif known[document_id] != digest:
                     changes.replaced.append(document_id)
-                    kept, retired = self._replace(conn, document_id, digest, text)
-                    changes.kept += kept
-                    changes.retired += retired
-        if changes.removed or changes.replaced:
+                    conn.execute("UPDATE documents SET content_sha256 = ? WHERE document_id = ?", (digest, document_id))
+                    for table in ("passages", "ruled_out"):  # Both go by position in the old text.
+                        conn.execute(f"DELETE FROM {table} WHERE document_id = ?", (document_id,))
+                    # The new text may answer what it did not answer before.
+                    conn.execute(
+                        "UPDATE questions SET status = 'needs_checking' WHERE status = 'active' AND answerable = 0 "
+                        "AND held_out = 0 AND origin_document_id = ?", (document_id,))
+        if changes.removed:
             self._flush()
         return changes
-
-    @staticmethod
-    def _count(conn: sqlite3.Connection) -> int:
-        return conn.execute("SELECT COUNT(*) FROM questions WHERE status = 'active'").fetchone()[0]
-
-    def _replace(self, conn: sqlite3.Connection, document_id: str, digest: str, text: str) -> tuple[int, int]:
-        conn.execute("UPDATE documents SET content_sha256 = ? WHERE document_id = ?", (digest, document_id))
-        conn.execute("DELETE FROM passages WHERE document_id = ?", (document_id,))
-        conn.execute("DELETE FROM ruled_out WHERE document_id = ?", (document_id,))
-        touched = set()
-        for g in conn.execute("SELECT rowid, * FROM gold WHERE document_id = ?", (document_id,)).fetchall():
-            touched.add(g["fact_id"])
-            conn.execute("DELETE FROM gold WHERE rowid = ?", (g["rowid"],))
-            place = nearest(text, g["quote"], g["start"])
-            if place is not None:
-                conn.execute(
-                    "INSERT OR IGNORE INTO gold VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (g["fact_id"], g["part"], document_id, digest, *place, g["quote"], g["found_by"]),
-                )
-        kept = retired = 0
-        rows = conn.execute(
-            "SELECT id, fact_id, style, answerable, held_out FROM questions WHERE status IN ('active', 'unchecked') "
-            "AND (origin_document_id = ? OR fact_id IN (SELECT value FROM json_each(?)))",
-            (document_id, json.dumps(sorted(touched))),
-        ).fetchall()
-        for q in rows:
-            if not q["answerable"] and not q["held_out"]:
-                # The new text may answer it. It sits out until that is checked.
-                conn.execute("UPDATE questions SET status = 'unchecked' WHERE id = ?", (q["id"],))
-                continue
-            parts = conn.execute("SELECT COUNT(DISTINCT part) FROM gold WHERE fact_id = ?", (q["fact_id"],)).fetchone()[0]
-            needed = 2 if q["style"] == "two_passage" else 1
-            if parts >= needed:
-                kept += 1
-                continue
-            retired += 1
-            conn.execute(
-                "UPDATE questions SET status = 'retired', answer = '', "
-                "reason = 'The text it was written from changed.' WHERE id = ?", (q["id"],))
-            conn.execute("DELETE FROM gold WHERE fact_id = ?", (q["fact_id"],))
-        return kept, retired
 
     def forget(self, document_ids: Iterable[str] | None = None) -> int:
         """Delete every question, quote and passage that came from these documents. None means all of them."""
@@ -406,7 +373,7 @@ class ExamStore:
                         conn.execute(f"DELETE FROM {table} WHERE document_id = ?", (document_id,))
                 # A question survives only while every part of its answer still has a source.
                 conn.execute(
-                    "DELETE FROM questions WHERE answerable = 1 AND status IN ('active', 'unchecked') AND "
+                    "DELETE FROM questions WHERE answerable = 1 AND "
                     "(SELECT COUNT(DISTINCT part) FROM gold WHERE gold.fact_id = questions.fact_id) "
                     "< CASE style WHEN 'two_passage' THEN 2 ELSE 1 END"
                 )

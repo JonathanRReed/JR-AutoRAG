@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import zlib
 from collections.abc import Iterable
+from functools import lru_cache
 
 from ..chunking import RecursiveChunker
 
@@ -38,6 +39,10 @@ _ASKING = re.compile(
     r"(?:who|whom|whose|what|when|where|which|why|how|is|are|was|were|do|does|did|can|could|has|have|had|will|would|should)\b",
     re.I,
 )
+
+# What ingestion writes before each piece of a document. None of it is the user's text.
+_ADDED_HEADER = re.compile(
+    r"(?:\A|(?<=\n\n))(?:(?:Document|Section|Context): .{0,900}?\n---\n|\[Document: [^\n]*\]\n)", re.S)
 
 SKETCH_SIZE = 64
 _SKETCH_CHARS = 200_000
@@ -76,32 +81,37 @@ def sentences(text: str) -> list[Span]:
     return spans
 
 
-def find_quote(text: str, quote: str) -> Span | None:
-    """Where ``quote`` stands in ``text``, allowing only different spacing and quote marks."""
-    quote = quote.strip().strip("\"“”")
-    if not quote:
-        return None
-    start = text.find(quote)
-    if start >= 0:
-        return start, start + len(quote)
-    pattern = r"\s+".join(re.escape(piece) for piece in quote.split())
+@lru_cache(maxsize=256)
+def own_words(text: str) -> str:
+    """The document's own text, with the headers ingestion puts before each piece blanked out.
+
+    Blanked, not cut, so every position still matches the stored text.
+    """
+    return _ADDED_HEADER.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+
+
+@lru_cache(maxsize=4096)
+def find_all(text: str, quote: str) -> tuple[Span, ...]:
+    """Every place ``quote`` stands in ``text``, allowing only different spacing and quote marks.
+
+    Pieces of a document overlap where they were cut, so one sentence can stand in the text twice.
+    """
+    pattern = r"\s+".join(re.escape(piece) for piece in quote.strip().strip("\"“”").split())
+    if not pattern:
+        return ()
     pattern = re.sub(r"['’‘]", "['’‘]", pattern)
     pattern = re.sub(r"[\"“”]", "[\"“”]", pattern)
-    match = re.search(pattern, text)
-    return match.span() if match else None
+    return tuple(match.span() for match in re.finditer(pattern, text))
 
 
-def nearest(text: str, quote: str, near: int) -> Span | None:
-    """The exact copy of ``quote`` closest to ``near``."""
-    starts = []
-    at = text.find(quote) if quote else -1
-    while at >= 0:
-        starts.append(at)
-        at = text.find(quote, at + 1)
-    if not starts:
-        return None
-    best = min(starts, key=lambda s: abs(s - near))
-    return best, best + len(quote)
+def forget_texts() -> None:
+    """Drop the texts the two lookups above keep in memory."""
+    own_words.cache_clear()
+    find_all.cache_clear()
+
+
+def find_quote(text: str, quote: str) -> Span | None:
+    return next(iter(find_all(text, quote)), None)
 
 
 def has_answer(text: str, answer: str) -> bool:

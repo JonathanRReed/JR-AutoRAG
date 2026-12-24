@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -15,6 +16,8 @@ from ..providers import LLMProvider, ProviderError
 from .job import ExamError, Job
 
 CALL_SECONDS = 120.0
+# Where a header was blanked out. Quotes are matched whatever the spacing, so closing the gap is safe.
+_GAP = re.compile(r"\s{4,}")
 CONTEXT_TOKENS = 8192
 
 
@@ -55,7 +58,7 @@ class LocalModel:
         boundary = new_boundary()
         block = render_evidence_block(
             [
-                {"number": n, "chunk_id": n, "title": p.title, "trust_level": p.trust, "body": p.text}
+                {"number": n, "chunk_id": n, "title": p.title, "trust_level": p.trust, "body": _GAP.sub("\n\n", p.text)}
                 for n, p in enumerate(passages, 1)
             ],
             boundary,

@@ -6,7 +6,7 @@ import random
 from collections.abc import Callable
 
 import pytest
-from exam_world import FakeModel, fill, finish
+from exam_world import FakeModel, fill, finish, wait
 
 from app.core.autotune import exam as exam_module
 from app.core.autotune import setups
@@ -27,15 +27,13 @@ def scripted(container, model, monkeypatch):
     container.exam._follow(container.exam.sources())
     for i, document_id in enumerate(ids):
         text = container.document_store.get(document_id).text
-        source = container.exam.sources()[document_id] if i == 0 else None
-        digest = source.digest if source else container.exam._digest_of(document_id)
         quote = text[: text.index(".") + 1]
         name, person = quote.split()[1], quote.split()[-1].rstrip(".")
         side = "practice" if i % 5 < 2 else "sealed"
         store.save([
             Question(id=f"q{i}-{n}", text=f"Which engineer completed the {name} version {n}?", style="natural", answer=person,
                      fact_id=f"f{i}-{n}", split=side, origin_document_id=document_id, writer="fake",
-                     gold=[Gold(0, document_id, digest, 0, len(quote), quote)])
+                     gold=[Gold(0, document_id, quote)])
             for n in range(3)
         ] + [
             Question(id=f"r{i}", text=f"What did the {name} cost to paint?", style="unanswerable", answer="",
@@ -57,7 +55,7 @@ def scripted(container, model, monkeypatch):
             rank = script["place"](self.id, q) if q.answerable else 0
             if 0 < rank <= depth:
                 g = q.gold[0]
-                miss[rank - 1] = Passage(g.document_id, "", g.start, g.end, g.quote)
+                miss[rank - 1] = Passage(g.document_id, "", 0, len(g.quote), g.quote)
             return miss[:depth]
 
     monkeypatch.setattr(setups.Bench, "searcher", lambda self, setup, job: Scripted(setup))
@@ -208,8 +206,7 @@ def test_a_stopped_run_keeps_its_choice_and_its_use(scripted, monkeypatch):
 
     monkeypatch.setattr(exam, "_false_answers", pulled_plug)
     job = exam.tune()
-    while job.running:
-        pass
+    wait(job)
     assert job.status == "cancelled" and len(exam.store.get("sealed_uses")) == 1
     monkeypatch.setattr(exam, "_false_answers", real)
     script["place"] = lambda setup, q: pytest.fail("finished searches must be read back, not repeated") if q.answerable else 0
@@ -223,8 +220,7 @@ def test_the_same_comparison_cannot_be_repeated_for_another_look(scripted):
     script["place"] = lambda setup, q: 1 if setup == "deeper" else 2
     tune(container)
     job = container.exam.tune()
-    while job.running:
-        pass
+    wait(job)
     assert job.status == "failed" and "Nothing has changed" in job.message
     assert len(container.exam.store.get("sealed_uses")) == 1
 

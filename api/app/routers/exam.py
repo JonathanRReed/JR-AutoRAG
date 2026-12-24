@@ -80,8 +80,9 @@ def _question(q: Question, container: ServiceContainer) -> QuestionView:
     hide = container.orchestrator.redact_for_policy
     titles = {d: doc.title for d in q.documents if (doc := container.document_store.get(d)) is not None}
     places = [
-        Place(document_id=g.document_id, title=hide(titles.get(g.document_id, "")), start=g.start, end=g.end,
-              quote=hide(g.quote), part=g.part, found_by=g.found_by)
+        Place(document_id=g.document_id, title=hide(titles.get(g.document_id, "")), quote=hide(g.quote), part=g.part,
+              found_by=g.found_by, found=bool(g.spans), start=g.spans[0][0] if g.spans else None,
+              end=g.spans[0][1] if g.spans else None)
         for g in q.gold
     ]
     text, answer = hide(q.text), hide(q.answer)
@@ -205,7 +206,7 @@ def cancel_job(exam: Exam = Depends(get_exam)) -> JobView | None:
 
 @router.get("/questions", response_model=QuestionPage)
 def list_questions(
-    status: Literal["active", "unchecked", "dropped", "retired", "any"] = "active",
+    status: Literal["active", "needs_checking", "dropped", "retired", "any"] = "active",
     split: Literal["practice", "sealed"] | None = None,
     style: str | None = None,
     source: Literal["machine", "approved", "user"] | None = None,
@@ -216,7 +217,7 @@ def list_questions(
     container: ServiceContainer = Depends(get_container),
 ) -> QuestionPage:
     chosen = [
-        q for q in exam.store.questions(status=None if status == "any" else status)
+        q for q in exam.questions(status=None if status == "any" else status)
         if (split is None or q.split == split) and (style is None or q.style == style)
         and (source is None or q.source == source) and (document_id is None or document_id in q.documents)
     ]

@@ -5,13 +5,12 @@ from __future__ import annotations
 import time
 
 import pytest
-from exam_world import FakeModel, add, fill, finish, made_up, use_provider
+from exam_world import FakeModel, add, fill, finish, made_up, use_provider, wait
 
 from app.core.autotune import setups
 from app.core.autotune.job import ExamError, Job
 from app.core.autotune.setups import Bench, Setup, candidates, with_setup
 from app.core.autotune.store import Question
-from app.core.documents import content_sha256
 from app.core.hybrid_retrieval import HybridRetrievalEngine
 
 FILLER = " Local records describe the weather that winter, the price of timber and the long wait for permits."
@@ -25,14 +24,14 @@ def built(container, model):
 
 
 def test_a_built_exam_holds_exact_places_refusals_and_a_split_by_document(built, model: FakeModel):
-    questions = built.exam.store.questions()
+    questions = built.exam.questions()
     answerable = [q for q in questions if q.answerable]
     refusals = [q for q in questions if not q.answerable]
     assert len(questions) >= 60 and 0.2 <= len(refusals) / len(questions) <= 0.3
     for q in answerable:
         for g in q.gold:
-            text = built.document_store.get(g.document_id).text
-            assert text[g.start : g.end] == g.quote and q.answer in g.quote and g.content_sha256 == content_sha256(text)
+            assert q.answer in g.quote and all(
+                built.document_store.get(g.document_id).text[a:b] == g.quote for a, b in g.spans) and g.spans
     sides: dict[str, set[str]] = {}
     for q in questions:
         for document_id in q.documents:
@@ -123,7 +122,7 @@ def test_only_affected_questions_are_searched_again_and_losses_are_named(built, 
     built.retrieval_engine.build()
     changed = store.run(finish(built.exam.check()).run_id)
     assert 0 < changed["asked_again"] < len(store.questions())
-    assert changed["documents"]["replaced"] == 1 and changed["documents"]["questions_retired"] == 0
+    assert changed["documents"]["replaced"] == 1 and changed["documents"]["questions_set_aside"] == 0
 
     real = built.exam._search_for
 
@@ -140,7 +139,7 @@ async def _yes() -> bool:
     return True
 
 
-def test_changed_text_retires_its_questions_and_new_text_gets_a_few(built):
+def test_changed_text_sets_its_questions_aside_and_new_text_gets_a_few(built):
     store = built.exam.store
     q = next(q for q in store.questions() if q.answerable)
     doc = built.document_store.get(q.origin_document_id)
@@ -149,9 +148,54 @@ def test_changed_text_retires_its_questions_and_new_text_gets_a_few(built):
     built.retrieval_engine.build()
     before = len(store.questions())
     run = store.run(finish(built.exam.check(write_new=True)).run_id)
-    assert store.question(q.id).status == "retired"
-    assert run["documents"]["questions_retired"] >= 1 and 1 <= run["documents"]["questions_written"] <= 12
+    assert store.question(q.id).status == "needs_checking"
+    assert run["documents"]["questions_set_aside"] >= 1 and 1 <= run["documents"]["questions_written"] <= 12
     assert len(store.questions()) > before - 6
+
+
+def test_questions_survive_the_text_being_stored_another_way(container, model: FakeModel):
+    """Today ingestion joins pieces with added headers. A question must outlive the move to the original text."""
+    originals = {add(container, f"Record {n}", made_up(n)): made_up(n) for n in range(8)}
+    assert any("Context: " in container.document_store.get(i).text for i in originals), "ingestion no longer adds headers"
+    finish(container.exam.build(20))
+    exam = container.exam
+    before = exam.questions()
+    assert before and not any("Key topics" in m["content"] or "Section: " in m["content"] for p in model.prompts for m in p)
+    assert not any("---" in g.quote or "Context:" in g.quote for q in before for g in q.gold)
+
+    for document_id, text in originals.items():
+        doc = container.document_store.get(document_id)
+        doc.text = text
+        container.document_store.upsert(doc)
+    container.retrieval_engine.build()
+    run = exam.store.run(finish(exam.check(use_model=False)).run_id)
+    after = {q.id: q for q in exam.questions()}
+    assert {q.id for q in before if q.answerable} <= set(after)
+    assert all(originals[g.document_id][a:b].split() == g.quote.split() for q in after.values() for g in q.gold for a, b in g.spans)
+    assert run["documents"]["questions_set_aside"] == 0
+
+
+def test_a_question_whose_words_are_gone_waits_and_can_be_pointed_at_new_ones(built):
+    exam, store = built.exam, built.exam.store
+    q = next(q for q in exam.questions() if q.answerable and not q.held_out)
+    doc = built.document_store.get(q.origin_document_id)
+    original, new = doc.text, "In the end it was Varga who completed the work, two years late."
+
+    def store_text(text):
+        doc.text = text
+        built.document_store.upsert(doc)
+        built.retrieval_engine.build()
+        exam._follow(exam.sources())
+
+    store_text(original.replace(q.gold[0].quote, new))
+    waiting = store.question(q.id)
+    assert waiting.status == "needs_checking" and "no longer in the document" in waiting.reason
+    assert waiting.gold[0].quote == q.gold[0].quote, "the user needs to see what is gone"
+    store_text(original)
+    assert store.question(q.id).status == "active"
+    store_text(original.replace(q.gold[0].quote, new))
+    fixed = exam.edit_question(q.id, answer="Varga", quote=new)
+    assert (fixed.status, fixed.gold[0].quote, bool(fixed.gold[0].spans)) == ("active", new, True)
 
 
 def test_changes_are_picked_up_on_their_own_without_a_model(built, model: FakeModel, monkeypatch):
@@ -184,8 +228,7 @@ def test_stopping_keeps_what_was_finished_and_building_again_goes_on(container, 
 
     monkeypatch.setattr(model, "reply", stop_after_ten)
     job = exam.build(60)
-    while job.running:
-        time.sleep(0.005)
+    wait(job)
     kept = {q.id for q in exam.store.questions()}
     assert job.status == "cancelled" and 0 < len(kept) < 60 and len(model.prompts) <= 11
     finish(exam.build(60))
@@ -205,8 +248,7 @@ def test_time_limits_hold_and_only_one_job_runs(container, model, monkeypatch):
     job = container.exam.build(20, minutes=0.3 / 60)
     with pytest.raises(ExamError, match="already busy"):
         container.exam.build(20)
-    while job.running:
-        time.sleep(0.01)
+    wait(job)
     assert job.status == "out_of_time" and time.monotonic() - started < 5
 
 

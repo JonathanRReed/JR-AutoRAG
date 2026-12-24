@@ -1,4 +1,4 @@
-"""Questions follow their documents: moved, retired, or deleted with every word that was quoted."""
+"""Questions follow their documents, down to deleting every word that was quoted."""
 
 from __future__ import annotations
 
@@ -8,21 +8,19 @@ import pytest
 
 from app.core.autotune.store import ExamStore, Gold, Question
 
-TEXT = "Intro line.\n\nThe Varholt bridge was completed in 1931 by the engineer Brandt. It is still in use."
 QUOTE = "The Varholt bridge was completed in 1931 by the engineer Brandt."
 
 
 @pytest.fixture()
 def store(tmp_path: Path):
     store = ExamStore(tmp_path / "exam.db")
-    store.follow({"a": ("h1", TEXT), "b": ("h1", TEXT)})
+    store.follow({"a": "h1", "b": "h1"})
     yield store
     store.close()
 
 
-def gold(document_id="a", digest="h1", part=0, found_by="writer") -> Gold:
-    start = TEXT.index(QUOTE)
-    return Gold(part, document_id, digest, start, start + len(QUOTE), QUOTE, found_by)
+def gold(document_id="a", part=0, found_by="writer") -> Gold:
+    return Gold(part, document_id, QUOTE, found_by)
 
 
 def question(**changes) -> Question:
@@ -31,42 +29,31 @@ def question(**changes) -> Question:
     return Question(**{**values, **changes})
 
 
-def test_a_moved_quote_is_found_again_and_a_changed_one_retires_every_wording(store: ExamStore):
-    store.save([question(id="one"), question(id="two", style="keyword", text="Varholt bridge engineer")])
-    moved = "A new first paragraph.\n\n" + TEXT
-    changes = store.follow({"a": ("h2", moved), "b": ("h1", TEXT)})
-    assert (changes.kept, changes.retired, changes.replaced) == (2, 0, ["a"])
-    span = store.question("one").gold[0]
-    assert moved[span.start : span.end] == QUOTE and span.content_sha256 == "h2"
-
-    changes = store.follow({"a": ("h3", moved.replace("Brandt", "Dvorak")), "b": ("h1", TEXT)})
-    assert changes.retired == 2 and store.questions() == []
-    gone = store.question("one")
-    assert (gone.status, gone.answer, gone.gold) == ("retired", "", [])
+def test_a_question_is_tied_to_words_and_a_document_and_to_no_position(store: ExamStore):
+    columns = {row["name"] for row in store._rows("PRAGMA table_info(gold)")}
+    assert columns == {"fact_id", "part", "document_id", "quote", "found_by"}
 
 
-def test_a_question_survives_when_another_document_still_answers_it(store: ExamStore):
-    store.save([question(id="q")])
-    store.add_gold("f", [gold("b", found_by="rules")])
-    store.follow({"a": ("h2", "Nothing here any more."), "b": ("h1", TEXT)})
-    assert [g.document_id for g in store.question("q").gold] == ["b"]
-
-
-def test_a_question_that_needs_two_passages_goes_when_one_is_gone(store: ExamStore):
+def test_a_question_that_needs_two_passages_goes_when_one_document_goes(store: ExamStore):
     store.save([question(id="q", style="two_passage", gold=[gold(), gold("b", part=1)])])
-    store.follow({"a": ("h1", TEXT), "b": ("h2", "Nothing here any more.")})
-    assert store.question("q").status == "retired"
+    changes = store.follow({"a": "h1"})
+    assert (changes.removed, changes.deleted) == (["b"], 1) and store.questions(status=None) == []
 
 
 def test_an_unanswerable_question_sits_out_when_its_document_changes(store: ExamStore):
     store.save([question(id="q", answerable=False, answer="", gold=[], text="What did it cost?")])
-    store.follow({"a": ("h2", TEXT + " It cost 4 million."), "b": ("h1", TEXT)})
-    assert store.question("q").status == "unchecked"
+    store.follow({"a": "h2", "b": "h1"})
+    assert store.question("q").status == "needs_checking"
+
+
+def test_a_document_that_is_still_being_processed_is_left_for_later(store: ExamStore):
+    store.save([question(id="q")])
+    assert store.follow({"b": "h1"}, busy=["a"]).removed == [] and store.question("q")
 
 
 def test_deleting_a_document_leaves_no_trace_of_its_words_on_disk(tmp_path: Path):
     store = ExamStore(tmp_path / "exam.db")
-    store.follow({"a": ("h1", TEXT), "b": ("h1", TEXT)})
+    store.follow({"a": "h1", "b": "h1"})
     store.save([question(id="q")])
     store.add_gold("f", [gold("b", found_by="rules")])
     store.plan_passages([("a", 0, 50)])
@@ -103,7 +90,7 @@ def test_wordings_of_one_fact_and_both_ends_of_a_pair_stay_on_one_side(store: Ex
 
 def test_about_sixty_percent_of_documents_are_sealed(tmp_path: Path):
     store = ExamStore(tmp_path / "exam.db")
-    store.follow({f"d{i}": ("h", "text") for i in range(100)})
+    store.follow({f"d{i}": "h" for i in range(100)})
     sides = [store.side([f"d{i}"]) for i in range(100)]
     assert sides.count("sealed") == 60
     store.close()

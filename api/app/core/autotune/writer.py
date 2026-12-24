@@ -39,7 +39,7 @@ MAX_PER_DOCUMENT = 10
 
 @dataclass(frozen=True)
 class Source:
-    """One document the exam may use."""
+    """One document the exam may use. ``text`` is its own words, without the headers ingestion adds."""
 
     id: str
     title: str
@@ -144,7 +144,7 @@ async def write(job: Job, model: LocalModel, source: Source, place: tuple[str, i
     quote = text[slice(*span)]
     if not answer or not has_answer(quote, answer):
         return Draft([], missing, "The answer is not in the quote.")
-    gold = Gold(0, source.id, source.digest, start + span[0], start + span[1], quote)
+    gold = Gold(0, source.id, quote)
     questions, why = _kept_wordings(reply, ("natural", "reworded", "keyword"), answer, quote)
     if questions:
         questions, why = await _round_trip(job, model, source, quote, answer, questions)
@@ -248,7 +248,7 @@ def linked_pairs(facts: Sequence[Question], sources: dict[str, Source]) -> list[
         if not 2 <= len(held) <= 4:
             continue
         a, b = held[0], held[1]
-        if a.split != b.split or a.gold[0].start == b.gold[0].start or {a.fact_id, b.fact_id} & used:
+        if a.split != b.split or a.gold[0].quote == b.gold[0].quote or {a.fact_id, b.fact_id} & used:
             continue
         if a.gold[0].document_id not in sources or b.gold[0].document_id not in sources:
             continue
@@ -263,7 +263,7 @@ async def write_pair(
     """A question that needs both quotes. Kept only if both together answer it and neither does alone."""
     golds = [a.gold[0], b.gold[0]]
     shown = [
-        Passage(g.document_id, sources[g.document_id].title, g.start, g.end, g.quote, sources[g.document_id].trust)
+        Passage(g.document_id, sources[g.document_id].title, 0, len(g.quote), g.quote, sources[g.document_id].trust)
         for g in golds
     ]
     reply = await model.ask(
@@ -291,7 +291,7 @@ async def write_pair(
         return None
     return Question(
         text=wording, style="two_passage", answer=answer, fact_id=uuid.uuid4().hex, split=a.split,
-        gold=[Gold(i, g.document_id, g.content_sha256, g.start, g.end, g.quote) for i, g in enumerate(golds)],
+        gold=[Gold(i, g.document_id, g.quote) for i, g in enumerate(golds)],
         overlap=round(share(content_words(wording), content_words(" ".join(g.quote for g in golds))), 3),
         origin_document_id=a.origin_document_id, writer=model.name,
     )
@@ -310,7 +310,7 @@ def pattern_questions(store: Any, sources: dict[str, Source], limit: int) -> lis
         quote = source.text[slice(*span)]
         questions.append(Question(
             text=draft["question"], style="natural", answer=quote, fact_id=uuid.uuid4().hex, split="",
-            gold=[Gold(0, source.id, source.digest, *span, quote)],
+            gold=[Gold(0, source.id, quote)],
             overlap=round(share(content_words(draft["question"]), content_words(quote)), 3),
             origin_document_id=source.id, writer="patterns",
         ))

@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 Style = Literal["keyword", "natural", "reworded", "two_passage", "unanswerable"]
 Origin = Literal["machine", "approved", "user"]
-Status = Literal["active", "unchecked", "dropped", "retired"]
+Status = Literal["active", "needs_checking", "dropped", "retired"]
 QuestionText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=1000)]
 
 
@@ -40,6 +40,7 @@ class NewQuestion(_Request):
 class QuestionEdit(_Request):
     text: QuestionText | None = None
     answer: str | None = Field(default=None, max_length=1000)
+    quote: str | None = Field(default=None, max_length=4000, description="Point the question at these words instead.")
     approved: bool | None = None
     dropped: bool | None = None
 
@@ -66,13 +67,14 @@ class JobView(BaseModel):
 
 
 class Place(BaseModel):
-    """Text that answers a question, by character position in the stored document."""
+    """Words in a document that answer a question."""
 
     document_id: str
     title: str
-    start: int
-    end: int
     quote: str
+    found: bool = Field(description="The words still stand in the document.")
+    start: int | None = Field(description="Where they stand first in the stored text now. Not kept, it can move.")
+    end: int | None
     part: int = Field(description="0 for most questions. A two-passage question needs one place from part 0 and one from 1.")
     found_by: Literal["writer", "user", "rules", "model"]
 
@@ -109,7 +111,7 @@ class Counts(BaseModel):
     documents: int
     by_style: dict[str, int]
     by_source: dict[str, int]
-    not_in_use: dict[str, int] = Field(description="Dropped, retired and unchecked questions.")
+    not_in_use: dict[str, int] = Field(description="Questions that were dropped, retired or need checking.")
 
 
 class SealedState(BaseModel):
@@ -224,7 +226,8 @@ class DocumentChanges(BaseModel):
     added: int
     replaced: int
     removed: int
-    questions_retired: int
+    questions_deleted: int
+    questions_set_aside: int = Field(description="Their quoted words are gone, so they need checking.")
     questions_kept: int
     questions_written: int
 

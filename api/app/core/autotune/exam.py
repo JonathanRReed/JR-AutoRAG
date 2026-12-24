@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 
 from ...schemas.config import AppConfig
@@ -24,7 +24,7 @@ from .judge import Decider, model_decider, rule_on
 from .model import LocalModel, Passage, local_model
 from .scoring import FOUND_WITHIN, clusters, found, pool, score
 from .setups import DEPTH, Bench, Searcher, Setup, candidates, milliseconds, ready_for_exam, ready_to_tune, with_setup
-from .spans import content_words, find_quote, has_answer, same_answer, sentences, share
+from .spans import content_words, find_all, find_quote, forget_texts, has_answer, own_words, same_answer, sentences, share
 from .stats import (
     ALPHA,
     CHEAPER_MARGIN,
@@ -153,24 +153,57 @@ class Exam:
             # It is a poor thing to write questions from, so it stays out here unless someone verified it.
             if verdict.withheld or verdict.unresolved or (verdict.assistant_directed and verdict.trust_level != "verified"):
                 continue
-            usable[doc.id] = Source(doc.id, doc.title, doc.text, content_sha256(doc.text), verdict.trust_level)
+            usable[doc.id] = Source(doc.id, doc.title, own_words(doc.text), content_sha256(doc.text), verdict.trust_level)
         return usable
 
     def _follow(self, sources: dict[str, Source]) -> None:
-        busy = [d.id for d in self._container.document_store.list() if not _is_ready(d)]
-        self._note(self.store.follow({s.id: (s.digest, s.text) for s in sources.values()}, busy))
+        busy = {d.id for d in self._container.document_store.list() if not _is_ready(d)}
+        changes = self.store.follow({s.id: s.digest for s in sources.values()}, busy)
+        self._find_words(changes, busy)
+        self._note(changes)
         self.forget_deleted()  # One may have been deleted since ``sources`` was read.
+
+    def _find_words(self, changes: Changes, busy: set[str]) -> None:
+        """Set aside each question whose quoted words are gone, and take back those whose words returned."""
+        for q in self.questions(status=None):
+            if not q.answerable or q.status not in ("active", "needs_checking") or q.documents & busy:
+                continue
+            # A lost copy elsewhere is no loss while the words the question was written from still stand.
+            for g in q.gold:
+                if not g.spans and g.found_by not in ("writer", "user"):
+                    self.store.drop_gold(q.fact_id, g)
+            if all(any(g.spans for g in part) for part in q.parts):
+                changes.kept += bool(q.documents & set(changes.replaced))
+                if q.status == "needs_checking":
+                    self.store.mark(q.id, "active", "")
+            elif q.status == "active":
+                changes.set_aside += 1
+                self.store.mark(q.id, "needs_checking", "The words it was written from are no longer in the document.")
+
+    def questions(self, **which: Any) -> list[Question]:
+        """Stored questions, with their quoted words looked up in the documents as they are now."""
+        questions = self.store.questions(**which)
+        for q in questions:
+            q.gold = [self._located(g) for g in q.gold]
+        return questions
+
+    def _text(self, document_id: str) -> str:
+        doc = self._container.document_store.get(document_id)
+        return own_words(doc.text) if doc else ""
+
+    def _located(self, gold: Gold) -> Gold:
+        return replace(gold, spans=find_all(self._text(gold.document_id), gold.quote))
 
     def _note(self, changes: Changes) -> None:
         """Add to what the next check has to report."""
-        if not changes and not changes.retired:
+        if not changes and not changes.set_aside:
             return
         with self.store.writing():
             waiting = Changes(**self.store.get("changes", {}))
             for name in ("added", "replaced", "removed"):
                 setattr(waiting, name, sorted({*getattr(waiting, name), *getattr(changes, name)}))
-            waiting.retired += changes.retired
-            waiting.kept += changes.kept
+            for name in ("deleted", "set_aside", "kept"):
+                setattr(waiting, name, getattr(waiting, name) + getattr(changes, name))
             self.store.set("changes", asdict(waiting))
 
     def forget_deleted(self) -> int:
@@ -179,7 +212,8 @@ class Exam:
         if not gone:
             return 0
         removed = self.store.forget(gone)
-        self._note(Changes(removed=sorted(gone), retired=removed))
+        forget_texts()
+        self._note(Changes(removed=sorted(gone), deleted=removed))
         self.documents_changed()
         return removed
 
@@ -223,15 +257,15 @@ class Exam:
         model, why_not = self._model(self._container.config_store.read())
         return (model.name if model else None), why_not
 
-    def _digest_of(self, document_id: str) -> str | None:
-        doc = self._container.document_store.get(document_id)
-        return content_sha256(doc.text) if doc else None
-
     def _model(self, config: AppConfig, wanted: bool = True) -> tuple[LocalModel | None, str]:
         return local_model(self._container, config) if wanted else (None, "The model was not used.")
 
     async def _search_for(self, searcher: Searcher, question: Question, depth: int = DEPTH, **routing: Any) -> list[Passage]:
-        return await searcher.search(question.text, depth, self._visible_to(question), **routing)
+        return self._own(await searcher.search(question.text, depth, self._visible_to(question), **routing))
+
+    def _own(self, hits: Iterable[Passage]) -> list[Passage]:
+        """The same passages with the words the document's author wrote and nothing added."""
+        return [replace(hit, text=self._text(hit.document_id)[hit.start : hit.end]) for hit in hits]
 
     def _visible_to(self, question: Question) -> list[str] | None:
         if not question.held_out:
@@ -252,13 +286,12 @@ class Exam:
             {"dense_weight": 0.0, "sparse_weight": 1.0, "use_reranking": False},
             {"dense_weight": 1.0, "sparse_weight": 0.0, "literal_weight": 0.0, "use_reranking": False},
         ):
-            for hit in (await searcher.search(question.text, 4, within, **routing))[:4]:
+            for hit in self._own(await searcher.search(question.text, 4, within, **routing))[:4]:
                 seen.setdefault((hit.document_id, hit.start, hit.end), hit)
         passages = list(seen.values())[:8]
         rulings = await rule_on(job, question.text, question.answer, passages, decider)
         gold = [
-            Gold(0, p.document_id, self._digest_of(p.document_id) or "", p.start + r.span[0], p.start + r.span[1],
-                 p.text[slice(*r.span)], r.by)
+            self._located(Gold(0, p.document_id, p.text[slice(*r.span)], r.by))
             for p, r in zip(passages, rulings, strict=True) if r is not None and r.supports and r.span is not None
         ]
         if gold:
@@ -427,7 +460,7 @@ class Exam:
         question.split = side or "practice"
         if not self.store.save([question]):
             raise ExamError("That document changed just now. Try again.")
-        return question
+        return self.questions(ids=[question.id])[0]
 
     @staticmethod
     def _locate(sources: dict[str, Source], document_id: str | None, quote: str, answer: str, text: str) -> Gold:
@@ -443,10 +476,10 @@ class Exam:
                 raise ExamError("The answer is not in that document word for word. Add the sentence that states it.")
             asked = content_words(text)
             span = max(holding, key=lambda s: share(asked, content_words(source.text[slice(*s)])))
-        return Gold(0, source.id, source.digest, *span, source.text[slice(*span)], "user")
+        return Gold(0, source.id, source.text[slice(*span)], "user")
 
     def edit_question(self, question_id: str, *, text: str | None = None, answer: str | None = None,
-                      approved: bool | None = None, dropped: bool | None = None) -> Question:
+                      quote: str | None = None, approved: bool | None = None, dropped: bool | None = None) -> Question:
         q = self.store.question(question_id)
         if q is None:
             raise KeyError(question_id)
@@ -455,21 +488,28 @@ class Exam:
         if text is not None and " ".join(text.split()) != q.text:
             q.text = " ".join(text.split())
             approved = True if approved is None else approved
-        if answer is not None and answer.strip() != q.answer:
-            if q.answerable and not answer.strip():
-                raise ExamError("A question that can be answered needs an answer.")
-            if q.answerable:
-                # Siblings share their gold spans, and those were judged against the old answer.
-                fact_id, own = uuid.uuid4().hex, [g for g in q.gold if g.found_by in ("writer", "user")]
-                q.fact_id, q.gold, q.answer = fact_id, own, answer.strip()
-                approved = True if approved is None else approved
+        new_answer = answer is not None and answer.strip() != q.answer
+        if q.answerable and (new_answer or quote):
+            if new_answer:
+                q.answer = (answer or "").strip()
+                if not q.answer:
+                    raise ExamError("A question that can be answered needs an answer.")
+            # Other wordings share these quotes, and copies elsewhere were judged against the old answer.
+            q.fact_id, q.gold = uuid.uuid4().hex, [g for g in q.gold if g.found_by in ("writer", "user")]
+            if quote:
+                if q.style == "two_passage":
+                    raise ExamError("This question rests on two quotes. Delete it and add a new one instead.")
+                q.gold = [self._locate(self.sources(), q.origin_document_id, quote, q.answer, q.text)]
+            approved = True if approved is None else approved
+            if q.status == "needs_checking" and all(self._located(g).spans for g in q.gold):
+                q.status, q.reason = "active", ""
         if approved is not None and q.source != "user":
             q.source = "approved" if approved else "machine"
         if dropped is not None:
             q.status, q.reason = ("dropped", "You removed it.") if dropped else ("active", "")
         if not self.store.save([q]):
             raise ExamError("Its document changed just now. Try again.")
-        return self.store.question(q.id) or q
+        return self.questions(ids=[q.id])[0]
 
     # --- taking the exam ---
 
@@ -506,7 +546,7 @@ class Exam:
         for document_id, start, end in positions:
             doc = self._container.document_store.get(document_id)
             # A document that is gone keeps its place in the list, so the others keep their rank.
-            result.append(Passage(document_id, doc.title if doc else "", start, end, doc.text[start:end] if doc else ""))
+            result.append(Passage(document_id, doc.title if doc else "", start, end, self._text(document_id)[start:end]))
         return result
 
     async def _check(self, job: Job, answers: bool, write_new: bool, use_model: bool, trigger: str) -> str:
@@ -529,7 +569,7 @@ class Exam:
             wanted = min(NEW_TEXT_LIMIT, NEW_TEXT_PASSAGES * len(changed))
             await self._write_until(job, model, searcher, sources, 0, only=changed, passages=wanted)
 
-        questions = self.store.questions()
+        questions = self.questions()
         answerable = [q for q in questions if q.answerable]
         config_key = _digest(config.retrieval.model_dump())
         last = next((r for r in self.store.runs() if r["kind"] == "check" and r["status"] == "finished"), None)
@@ -549,7 +589,7 @@ class Exam:
             else:
                 asked_again.add(q.id)
                 hits[q.id] = await self._search_for(searcher, q)
-        pooled = await pool(job, self.store, answerable, [hits], decider, self._digest_of)
+        pooled = await pool(job, self.store, answerable, [hits], decider, self._located)
 
         outcomes: dict[str, str] = {}
         if answers and model is not None:
@@ -571,7 +611,8 @@ class Exam:
                 compared_with=last["id"] if last else None, now_found=worked, now_missed=broke,
                 asked_again=len(asked_again), undecided=pooled.undecided,
                 documents={"added": len(changes.added), "replaced": len(changes.replaced), "removed": len(changes.removed),
-                           "questions_retired": changes.retired, "questions_kept": changes.kept,
+                           "questions_deleted": changes.deleted, "questions_set_aside": changes.set_aside,
+                           "questions_kept": changes.kept,
                            "questions_written": sum(q.id not in before_writing for q in questions)},
                 results=self._tally(questions, hits, outcomes),
             )
@@ -583,7 +624,7 @@ class Exam:
     async def _recheck_refusals(self, job: Job, searcher: Searcher, decider: Decider | None, changed: list[str]) -> None:
         """New text may answer a question that had no answer. Look only where the text is new."""
         for q in self.store.questions(status=None):
-            if q.answerable or q.status not in ("active", "unchecked"):
+            if q.answerable or q.status not in ("active", "needs_checking"):
                 continue
             visible = [d for d in changed if not (q.held_out and d == q.origin_document_id)]
             if q.status == "active" and not visible:
@@ -592,7 +633,7 @@ class Exam:
             within = visible if q.status == "active" else self._visible_to(q)
             answered = await self._answered_elsewhere(job, searcher, q, decider, within)
             if answered is None:
-                q.status, q.reason = "unchecked", "New text may answer it. It sits out until a model can check."
+                q.status, q.reason = "needs_checking", "New text may answer it. It sits out until a model can check."
             elif answered:
                 q.status, q.reason = "retired", "Your documents now answer it."
             else:
@@ -695,7 +736,7 @@ class Exam:
         self._follow(sources)
         if len(self.store.get("sealed_uses", [])) >= SEALED_USES:
             self.store.retire_sealed()  # The last comparison stopped before it could do this.
-        questions = [q for q in self.store.questions() if q.documents <= set(sources)]
+        questions = [q for q in self.questions() if q.documents <= set(sources)]
         sealed = [q for q in questions if q.split == "sealed"]
         sealed_documents = {d for q in sealed for d in q.written_from}
         # Strict even after a sealed set has retired: no document with sealed questions helps to choose.
@@ -720,7 +761,7 @@ class Exam:
         for number, setup in enumerate(ordered, 1):
             tried[setup.id] = await self._hits(
                 job, run["id"], setup, bench, practice, f"Trying setup {number} of {len(ordered)}: {setup.label}")
-        pooled = await pool(job, self.store, practice, list(tried.values()), decider, self._digest_of)
+        pooled = await pool(job, self.store, practice, list(tried.values()), decider, self._located)
         scores = {s.id: [score(q, tried[s.id][q.id]) for q in practice] for s in setups}
         if run.get("frozen"):
             # A stopped run already chose, and may have opened the sealed questions since. It keeps its choice.
@@ -808,7 +849,7 @@ class Exam:
                 self.store.set("sealed_uses", uses)
         pair = (current, challenger)
         hits = {s.id: await self._hits(job, run["id"], s, bench, answerable, f"Sealed questions: {s.label}") for s in pair}
-        pooled = await pool(job, self.store, answerable, list(hits.values()), decider, self._digest_of)
+        pooled = await pool(job, self.store, answerable, list(hits.values()), decider, self._located)
         run["undecided"] += pooled.undecided
         scores = {s.id: [score(q, hits[s.id][q.id]) for q in answerable] for s in pair}
         result = compare(scores["current"], scores[challenger.id], clusters(answerable), alpha=ALPHA / SEALED_USES)

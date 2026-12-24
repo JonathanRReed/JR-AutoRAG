@@ -151,7 +151,11 @@ def client(container: ServiceContainer) -> Iterator[TestClient]:
 
 
 def add(container: ServiceContainer, title: str, text: str) -> str:
-    return container.ingest.ingest_text(title, text).document_id
+    from app.core import ingest
+
+    document_id = container.ingest.ingest_text(title, text).document_id
+    ingest._INDEX_EXECUTOR.submit(lambda: None).result(30)  # Indexing runs in the background. Let it finish.
+    return document_id
 
 
 def fill(container: ServiceContainer, documents: int, facts: int = 3) -> list[str]:
@@ -166,11 +170,17 @@ def fill(container: ServiceContainer, documents: int, facts: int = 3) -> list[st
     return ids
 
 
-def finish(job: Any, seconds: float = 60) -> Any:
-    """Wait for a job and insist that it ended well."""
+def wait(job: Any, seconds: float = 60) -> Any:
+    """Wait for a job to end, however it ends, but never for longer than ``seconds``."""
     until = time.monotonic() + seconds
     while job.running and time.monotonic() < until:
         time.sleep(0.01)
     assert not job.running, f"still at: {job.stage}"
+    return job
+
+
+def finish(job: Any, seconds: float = 60) -> Any:
+    """Wait for a job and insist that it ended well."""
+    wait(job, seconds)
     assert job.status == "finished", job.message
     return job

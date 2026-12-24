@@ -18,8 +18,11 @@ def covers(passage: Passage, gold: Gold) -> bool:
     """The passage holds at least half of the answering text, or is itself mostly made of it."""
     if passage.document_id != gold.document_id:
         return False
-    shared = min(passage.end, gold.end) - max(passage.start, gold.start)
-    return shared > 0 and 2 * shared >= min(gold.end - gold.start, passage.end - passage.start)
+    for start, end in gold.spans:
+        shared = min(passage.end, end) - max(passage.start, start)
+        if shared > 0 and 2 * shared >= min(end - start, passage.end - passage.start):
+            return True
+    return False
 
 
 def ranks(parts: Sequence[Sequence[Gold]], hits: Sequence[Passage]) -> list[int | None]:
@@ -53,13 +56,14 @@ async def pool(
     questions: Iterable[Question],
     found_by_setup: Sequence[dict[str, list[Passage]]],
     decider: Decider | None,
-    digest_of: Callable[[str], str | None],
+    locate: Callable[[Gold], Gold],
 ) -> Pooled:
     """Judge what the setups found and keep every supporting passage as gold.
 
     Only passages ranked above a setup's first known gold are judged. Nothing
     below it can change that setup's score, so the rest would be wasted calls.
-    The questions' ``gold`` lists are updated in place.
+    ``locate`` finds a quote in the current text. The questions' ``gold`` lists
+    are updated in place.
     """
     summary = Pooled()
     facts: dict[str, list[Question]] = {}
@@ -88,13 +92,10 @@ async def pool(
         new_gold, refused = [], []
         for passage, ruling in zip(passages, rulings, strict=True):
             summary.judged += 1
-            digest = digest_of(passage.document_id)
-            if ruling is None or digest is None:
+            if ruling is None:
                 summary.undecided += 1
             elif ruling.supports and ruling.span is not None:
-                start, end = ruling.span
-                new_gold.append(Gold(0, passage.document_id, digest, passage.start + start, passage.start + end,
-                                     passage.text[start:end], ruling.by))
+                new_gold.append(locate(Gold(0, passage.document_id, passage.text[slice(*ruling.span)], ruling.by)))
             else:
                 refused.append((passage.document_id, passage.start, passage.end, ruling.by))
         with store.writing():
