@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Spreadsheets, slide decks, emails and web pages are now read
+
+Uploading a `.xlsx`, `.pptx` or `.eml` file used to store the placeholder `(Binary content: .xlsx)`, and `.html` and `.htm` files were rejected by the upload picker. All four formats are now read locally into indexed text, and each document's metadata records a JSON list of short plain notes under `read_notes` for anything that was skipped or hidden.
+
+- **Spreadsheets (`.xlsx`).** Read with `openpyxl` in read-only mode using cached formula values. Each sheet starts with `Sheet: NAME` followed by rows joined with ` | `. Dates use ISO format, whole numbers drop `.0`, and empty rows are skipped. Hidden sheets are read and noted (`Sheet X is hidden`), along with empty sheets, formulas with no saved value, and row, column or cell caps.
+- **Presentations (`.pptx`).** Read with `python-pptx`. Each slide starts with `Slide N: TITLE`, followed by text boxes, group shapes, table rows joined with ` | `, and speaker notes under `Notes:`. Picture-only and blank slides are noted.
+- **Emails (`.eml`).** Read with Python's `email` package. Keeps `From`, `To`, `Cc`, `Date` and `Subject`, then prefers the `text/plain` body or falls back to converting `text/html`. Handles quoted-printable, base64 and legacy or odd character sets. Attachments are listed by name in `read_notes` and are not read.
+- **Web pages (`.html`, `.htm`).** Read with Python's `html.parser` with no network requests. Keeps the title, headings, paragraphs, list items and table rows, drops `script`, `style`, `noscript`, `template` and comments, decodes HTML entities and honours declared character sets. Skipped images are noted.
+- **Safety and screening.** Archive validation in `archive_safety.py` now covers `.xlsx` and `.pptx` with the same member, size, compression-ratio and XML entity-declaration limits as `.docx`. Broken, encrypted or password-protected files raise a clear error instead of storing an empty document or placeholder. Extracted text passes through the same chunking, planted-instruction screening and PII redaction as other formats.
+- **Accepted file lists.** The console upload picker and the local folder watcher now accept `.xlsx`, `.pptx`, `.eml`, `.html` and `.htm`.
+
 ### A failed model request is no longer saved as the answer
 
 When the model could not be reached, the text "Provider request failed; check server logs for details." was treated as an answer. It was cached, so the same question kept returning it after the model was back, and it was scored, retried and added to the conversation. Now:
