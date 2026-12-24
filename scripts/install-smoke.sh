@@ -125,8 +125,6 @@ API_PID="$!"
   exec env -i \
     PATH="${PATH}" \
     HOME="${HOME}" \
-    BUN_PUBLIC_API_BASE_URL="http://127.0.0.1:${API_PORT}" \
-    VITE_API_BASE_URL="http://127.0.0.1:${API_PORT}" \
     BUN_PUBLIC_BROWSER_API_BASE_URL="http://127.0.0.1:${API_PORT}" \
     VITE_BROWSER_API_BASE_URL="http://127.0.0.1:${API_PORT}" \
     PORT="${WEB_PORT}" \
@@ -144,15 +142,41 @@ for _ in {1..80}; do
   fi
   api_code="$(curl -sS -o "${TMP_DIR}/api-health.json" -w '%{http_code}' "http://127.0.0.1:${API_PORT}/healthz" 2>/dev/null || true)"
   web_code="$(curl -sS -o "${TMP_DIR}/web.html" -w '%{http_code}' "http://127.0.0.1:${WEB_PORT}/" 2>/dev/null || true)"
-  proxy_body="$(curl -sS "http://127.0.0.1:${WEB_PORT}/api/install-smoke?check=proxy" 2>/dev/null || true)"
-  if [[ "${api_code}" == "200" && "${web_code}" == "200" && "${proxy_body}" == *'"ok": true'* && "${proxy_body}" == *'/api/install-smoke?check=proxy'* ]]; then
-    printf 'install_smoke=pass api=%s web=%s proxy=%s\n' "${api_code}" "${web_code}" "${proxy_body}"
-    exit 0
+  if [[ "${api_code}" == "200" && "${web_code}" == "200" ]]; then
+    # The web server passes nothing on to the API, and answers only this computer.
+    passed_on="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${WEB_PORT}/api/install-smoke" 2>/dev/null || true)"
+    elsewhere="$(python3 - "${WEB_PORT}" <<'PY'
+import socket
+import sys
+
+# Which address of this computer do others see? Connecting UDP sends nothing.
+probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    probe.connect(("192.0.2.1", 9))
+    address = probe.getsockname()[0]
+except OSError:
+    address = "127.0.0.1"
+if address.startswith("127."):
+    print("no-network")
+else:
+    try:
+        socket.create_connection((address, int(sys.argv[1])), timeout=2).close()
+        print("open")
+    except OSError:
+        print("closed")
+PY
+)"
+    if [[ "${passed_on}" == "404" && "${elsewhere}" != "open" ]]; then
+      printf 'install_smoke=pass api=%s web=%s api_through_web=%s other_computers=%s\n' "${api_code}" "${web_code}" "${passed_on}" "${elsewhere}"
+      exit 0
+    fi
+    printf 'Install smoke failed. The web server must refuse API addresses and other computers. api_through_web=%s other_computers=%s\n' "${passed_on}" "${elsewhere}" >&2
+    exit 1
   fi
   sleep 0.25
 done
 
-printf 'Install smoke failed. api=%s web=%s proxy=%s\n' "${api_code:-none}" "${web_code:-none}" "${proxy_body:-none}" >&2
+printf 'Install smoke failed. api=%s web=%s\n' "${api_code:-none}" "${web_code:-none}" >&2
 printf 'Web server log:\n' >&2
 tail -n 80 "${TMP_DIR}/web.log" >&2 || true
 exit 1
