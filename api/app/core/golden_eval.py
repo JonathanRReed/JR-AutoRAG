@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 import asyncio
 
+from .answer_confidence import CAPPED_BY_NO_GENERATOR
 from .config_snapshot import get_tool_versions
 from .paths import data_path
 from .telemetry import is_provider_error_answer
@@ -175,6 +176,21 @@ def unanswered_count(audit: dict[str, Any]) -> int:
     if answered is None:
         return 0
     return max(0, cases - int(answered))
+
+
+def _response_answered(response: dict[str, Any]) -> bool:
+    """True when a model produced a non-empty answer for this question."""
+    answer = response.get("answer")
+    if not isinstance(answer, str) or not answer.strip():
+        return False
+    if is_provider_error_answer(answer):
+        return False
+    confidence = response.get("confidence")
+    if isinstance(confidence, dict):
+        capped_by = confidence.get("capped_by")
+        if isinstance(capped_by, list) and CAPPED_BY_NO_GENERATOR in capped_by:
+            return False
+    return True
 
 
 def _saved_result_answered(item: TestCaseResult | dict[str, Any]) -> bool:
@@ -615,7 +631,7 @@ class GoldenSetEvaluator:
                 answer_metrics=answer_metrics,
                 duration_ms=case_duration,
                 trace_id=response.get("trace_id", ""),
-                answered=not is_provider_error_answer(response.get("answer")),
+                answered=_response_answered(response),
             )
 
             completed_count += 1

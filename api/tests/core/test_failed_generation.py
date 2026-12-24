@@ -156,3 +156,17 @@ async def test_flare_raises_without_the_cause(tmp_path):
             query="q", initial_context="c", provider=Provider(RuntimeError("SECRET_DETAIL")), retriever=None,
         )
     assert "SECRET_DETAIL" not in str(caught.value)
+
+
+async def test_empty_model_answer_stays_empty_and_is_not_cached(tmp_path, monkeypatch):
+    pipeline = Pipeline(tmp_path, monkeypatch)
+    empty = await pipeline.ask(Provider(""))
+
+    assert empty["answer"] == ""
+    assert empty["metrics"]["cache_write_skipped"] == "empty_answer"
+    assert pipeline.cached() == []
+
+    # Asking again when the model answers returns the real answer, not a cached "".
+    answered = await pipeline.ask(Provider(ANSWER))
+    assert answered["answer"].strip().startswith(ANSWER)
+    assert not answered.get("from_cache")

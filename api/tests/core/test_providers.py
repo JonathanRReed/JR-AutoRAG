@@ -2,7 +2,14 @@ import pytest
 import respx
 import httpx
 
-from app.core.providers import ProviderFactory, OllamaProvider, LMStudioProvider
+from app.core.providers import (
+    CloudProvider,
+    LMStudioProvider,
+    OllamaProvider,
+    OpenRouterProvider,
+    ProviderError,
+    ProviderFactory,
+)
 
 
 @pytest.fixture
@@ -105,3 +112,56 @@ def test_get_default_provider_custom_urls(factory, monkeypatch):
     assert isinstance(provider, LMStudioProvider)
     assert provider.base_url == custom_lmstudio
     assert provider.default_model == "custom-model"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "url", "payload"),
+    [
+        (LMStudioProvider("http://localhost:1234", "m"), "http://localhost:1234/v1/chat/completions", {}),
+        (LMStudioProvider("http://localhost:1234", "m"), "http://localhost:1234/v1/chat/completions", {"choices": []}),
+        (CloudProvider("https://example.invalid", "m"), "https://example.invalid/v1/chat/completions", {"choices": [{"message": {}}]}),
+        (OpenRouterProvider(api_key="k", default_model="m", base_url="https://openrouter.ai/api/v1"), "https://openrouter.ai/api/v1/chat/completions", {"choices": []}),
+        (OllamaProvider("http://localhost:11434", "m"), "http://localhost:11434/api/chat", {}),
+        (OllamaProvider("http://localhost:11434", "m"), "http://localhost:11434/api/chat", {"message": {}}),
+    ],
+)
+@respx.mock
+async def test_chat_without_reply_fields_raises_provider_error(provider, url, payload):
+    respx.post(url).mock(return_value=httpx.Response(200, json=payload))
+    with pytest.raises(ProviderError):
+        await provider.chat([{"role": "user", "content": "hi"}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "url", "payload"),
+    [
+        (LMStudioProvider("http://localhost:1234", "m"), "http://localhost:1234/v1/completions", {"choices": []}),
+        (CloudProvider("https://example.invalid", "m"), "https://example.invalid/v1/completions", {}),
+        (OllamaProvider("http://localhost:11434", "m"), "http://localhost:11434/api/generate", {}),
+    ],
+)
+@respx.mock
+async def test_complete_without_reply_fields_raises_provider_error(provider, url, payload):
+    respx.post(url).mock(return_value=httpx.Response(200, json=payload))
+    with pytest.raises(ProviderError):
+        await provider.complete("hi")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_genuine_empty_reply_returns_empty_string():
+    respx.post("http://localhost:1234/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": ""}}]})
+    )
+    respx.post("http://localhost:11434/api/chat").mock(
+        return_value=httpx.Response(200, json={"message": {"role": "assistant", "content": ""}})
+    )
+    respx.post("http://localhost:11434/api/generate").mock(
+        return_value=httpx.Response(200, json={"response": ""})
+    )
+
+    assert await LMStudioProvider("http://localhost:1234", "m").chat([{"role": "user", "content": "hi"}]) == ""
+    assert await OllamaProvider("http://localhost:11434", "m").chat([{"role": "user", "content": "hi"}]) == ""
+    assert await OllamaProvider("http://localhost:11434", "m").complete("hi") == ""

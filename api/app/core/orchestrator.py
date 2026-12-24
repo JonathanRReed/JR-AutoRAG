@@ -4298,6 +4298,7 @@ For each question:
         # Before the answer, memory, trace and cache are redacted below.
         self._register_screened_sources(redactor, screening_report)
         record_step(self._source_screening_step(screening_report))
+        answer_is_empty = not answer.strip()
         if screening_report.anything_withheld:
             notice = f"\n\n{screening_report.notice()}"
             answer = f"{answer}{notice}"
@@ -4535,6 +4536,9 @@ For each question:
 
         if generation_failed:
             result["metrics"]["cache_write_skipped"] = "generation_failed"
+            return result
+        if answer_is_empty:
+            result["metrics"]["cache_write_skipped"] = "empty_answer"
             return result
         if semantic_status == "unavailable":
             result["metrics"]["cache_write_skipped"] = "verification_unavailable"

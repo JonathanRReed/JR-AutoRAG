@@ -459,3 +459,38 @@ async def test_comparing_older_saved_run_infers_unanswered_from_saved_results_or
     assert unknown["not_compared"] is None
     assert unknown["answer"]["faithfulness"] is not None
     assert unknown["retrieval"]["citation_coverage"] is not None
+
+
+@pytest.mark.asyncio
+async def test_blank_reply_and_no_generator_fallback_count_as_not_answered(tmp_path):
+    class BlankAndNoGenerator:
+        async def answer(self, question):
+            if question == "one":
+                return {
+                    "answer": "   \n",
+                    "sources": [{"id": "a-1", "source_document_ids": ["a"]}],
+                    "metrics": {"faithfulness": 0.9, "coherence": 0.9},
+                }
+            return {
+                "answer": "(No provider configured.) Context summary:\nThe notice period is 60 days [1].",
+                "sources": [{"id": "a-1", "source_document_ids": ["a"]}],
+                "confidence": {
+                    "overall": 0.0,
+                    "capped_by": ["no_generator"],
+                    "reason": "No provider configured; the answer is a context summary, not a generated answer.",
+                },
+                "metrics": {"faithfulness": 0.9, "coherence": 0.9},
+            }
+
+    store, runs = GoldenSetStore(tmp_path / "questions.json"), EvalRunStore(tmp_path / "runs.json")
+    _notice_period_set(store)
+    gates = GatedEvaluator(EvalThresholds.lenient(), store, runs)
+
+    gated = await gates.evaluate_with_gates(BlankAndNoGenerator(), "notice")
+    result = gated.eval_result
+    assert [r.answered for r in result.individual_results] == [False, False]
+    assert result.audit["golden_set"]["answered_count"] == 0
+    assert unanswered_count(result.audit) == 2
+    assert result.retrieval_metrics.recall_at_k == 1.0
+    assert "questions_answered" in gated.failed_gates
+    assert not gated.all_passed
