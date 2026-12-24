@@ -124,6 +124,9 @@ def test_a_read_only_key_asks_only_about_documents_open_to_it(keys, monkeypatch,
     with pytest.raises(HTTPException) as refused:
         scope_of("guest", ["secret"])
     assert refused.value.status_code == 403
+    # When it may read them all they are still named, so one added meanwhile is not searched.
+    store.set(DocumentACL.create_public("secret", "owner-id"))
+    assert scope_of("guest") == ["secret", "open"]
 
 
 def _entry(**changes) -> dict:
@@ -175,3 +178,12 @@ def test_a_new_data_folder_and_a_good_file_still_load(tmp_path) -> None:
     again = ACLStore(path)
     assert again.get("doc").can_read("owner-id")
     assert not again.get("doc").can_read("guest-id")
+
+
+def test_the_access_file_is_on_the_disk_before_it_replaces_the_old_one(tmp_path, monkeypatch) -> None:
+    steps = []
+    fsync, replace = document_acl.os.fsync, document_acl.os.replace
+    monkeypatch.setattr(document_acl.os, "fsync", lambda fd: (steps.append("fsync"), fsync(fd)))
+    monkeypatch.setattr(document_acl.os, "replace", lambda a, b: (steps.append("replace"), replace(a, b)))
+    ACLStore(tmp_path / "document_acls.json").set(DocumentACL.create_private("doc", "ann"))
+    assert steps == ["fsync", "replace"]

@@ -98,6 +98,10 @@ describe("the production web server", () => {
     }
   });
 
+  test("the printed address is one a browser can open", () => {
+    expect(printedAddress({ hostname: "::1", port: 3000 })).toBe("http://[::1]:3000/");
+  });
+
   test("it answers only this computer unless WEB_HOST names another address", async () => {
     const saved = process.env.WEB_HOST;
     const hostFor = async (value?: string) => {

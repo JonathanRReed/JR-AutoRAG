@@ -103,7 +103,12 @@ class ServiceContainer:
         from .core.document_acl import get_acl_enforcer, resolve_acl_defaults
         auth_enabled = get_auth().require_auth()
         default_public, _ = resolve_acl_defaults(auth_enabled)
-        get_acl_enforcer(default_public=default_public)
+        enforcer = get_acl_enforcer(default_public=default_public)
+        if auth_enabled and default_public and not enforcer.store.exists() and self.document_store.list():
+            logger.warning(
+                "Keys are required, but there is no access file (document_acls.json), so every key can read every "
+                "document already here. If there was one, put it back and restart."
+            )
 
         retrieval_config = _build_retrieval_config(cfg)
 

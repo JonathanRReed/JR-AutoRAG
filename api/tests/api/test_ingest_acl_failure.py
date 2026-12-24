@@ -1,4 +1,4 @@
-"""A document whose ACL could not be saved is not left stored without one.
+"""A document is never stored without its ACL, also when the ACL can't be saved.
 
 With auth on and the default AUTORAG_ACL_DEFAULT_PUBLIC, a row with no ACL
 reads as public.
@@ -118,3 +118,37 @@ def test_a_replaced_document_whose_acl_failed_is_kept(env, monkeypatch) -> None:
 
     assert resp.status_code == 400
     assert container.document_store.get(doc_id) is not None
+
+
+def test_the_access_rule_is_there_before_the_document_is(env, monkeypatch) -> None:
+    client, container = env
+    ann, _ = _keys(monkeypatch)
+    rules = []
+    write = container.document_store._write_doc
+
+    def recording(doc, **kwargs):
+        rules.append((doc.title, document_acl.get_acl_store().get(doc.id)))
+        write(doc, **kwargs)
+
+    monkeypatch.setattr(container.document_store, "_write_doc", recording)
+    headers = {"X-API-Key": ann}
+    text = client.post("/documents/text", json={"title": "Typed", "text": "Salary notes.", "sync": True}, headers=headers)
+    upload = client.post(
+        "/documents/upload", data={"title": "Uploaded", "sync": "true"},
+        files={"file": ("notes.txt", b"Salary notes.", "text/plain")}, headers=headers,
+    )
+    assert (text.status_code, upload.status_code) == (200, 200)
+    assert {title for title, _ in rules} == {"Typed", "Uploaded"}
+    for title, rule in rules:
+        assert rule is not None and not rule.is_public, title
+
+
+def test_a_start_with_keys_and_documents_but_no_access_file_says_so(env, monkeypatch, tmp_path, caplog) -> None:
+    client, container = env
+    client.post("/documents/text", json={"title": "Memo", "text": "First text.", "sync": True})
+    _keys(monkeypatch)
+    ServiceContainer(base_path=tmp_path / "data")
+    assert "no access file" not in caplog.text
+    document_acl.get_acl_store()._path.unlink()
+    ServiceContainer(base_path=tmp_path / "data")
+    assert "every key can read every document already here" in caplog.text

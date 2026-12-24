@@ -206,9 +206,9 @@ class ACLStore:
     def _save(self, acls: dict[str, DocumentACL]) -> None:
         """Save ACLs to disk.
 
-        Written to a temporary file and renamed over the old one. A reader, or
-        a restart after a failed write, never sees a truncated file, which
-        would stop the service.
+        Written to a temporary file, flushed to the disk and renamed over the
+        old one. A reader, or a restart after a failed write or a power cut,
+        never sees a truncated file, which would stop the service.
         """
         self._path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self._path.parent, prefix=".document_acls-", suffix=".json")
@@ -219,10 +219,16 @@ class ACLStore:
                     f,
                     indent=2,
                 )
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, self._path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
+
+    def exists(self) -> bool:
+        """Whether any rule was ever saved."""
+        return self._path.exists()
 
     def get(self, document_id: str) -> DocumentACL | None:
         """Get ACL for a document."""
