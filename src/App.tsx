@@ -1434,10 +1434,12 @@ export function App() {
   const handleIngest = async () => {
     const scope = currentScope();
     const finishActivity = activities.begin(scope, setIsIngesting);
+    const submittedTitle = ingestTitle;
+    const submittedText = ingestText;
     try {
       const payload: Record<string, unknown> = {
-        title: ingestTitle,
-        text: ingestText,
+        title: submittedTitle,
+        text: submittedText,
         sync: ingestSync,
         ocr_policy: config?.ingest?.ocr?.policy,
       };
@@ -1455,7 +1457,8 @@ export function App() {
       });
       if (!isCurrentScope(scope)) return;
       setStatus(`Processing ${result.title}...`);
-      setIngestText("");
+      setIngestTitle(current => (current === submittedTitle ? "" : current));
+      setIngestText(current => (current === submittedText ? "" : current));
       await waitForDocumentReady(scope, result.document_id, result.title);
       if (!isCurrentScope(scope)) return;
       toast({ title: "Ingest queued", description: result.title, variant: "success" });
@@ -2068,8 +2071,6 @@ export function App() {
       const result: IngestResponse = await resp.json();
       if (!isCurrentScope(scope)) throw new StaleConnectionError();
       setStatus(`Processing ${file.name}...`);
-      setIngestTitle("");
-      setIngestText("");
       return result;
     } catch (error) {
       if (!isCurrentScope(scope)) throw error;
