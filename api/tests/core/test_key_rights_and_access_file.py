@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from fastapi.routing import APIRoute
 
 from app.core import document_acl
 from app.core.auth import APIKeyAuth
@@ -95,11 +94,11 @@ READ_ONLY_KEY_REACHES = {
 
 def test_a_read_only_key_reaches_only_the_listed_routes() -> None:
     reached = {
-        f"{method} {route.path}"
-        for route in app.routes
-        if isinstance(route, APIRoute) and route.path not in PUBLIC_PATHS
-        for method in route.methods
-        if _resolve_required_scope(route.path, method) == "read"
+        f"{method.upper()} {path}"
+        for path, operations in app.openapi()["paths"].items()
+        if path not in PUBLIC_PATHS
+        for method in operations
+        if _resolve_required_scope(path, method) == "read"
     }
     assert reached == READ_ONLY_KEY_REACHES
 
