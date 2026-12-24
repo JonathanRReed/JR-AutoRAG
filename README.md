@@ -277,7 +277,7 @@ The container smoke builds both images, imports the API, checks `/healthz` and `
 
 Run `bun run doctor` after changing machines, ports, OCR tools, authentication, or model runtimes. It checks dependencies, imports, ports, writable storage, authentication settings, and local providers. It exits 1 when a check fails, so a script that runs it stops there. Fix failed checks before installation.
 
-For deployment, build and serve `dist/`, put FastAPI behind HTTPS, set the browser API origin, enable `AUTORAG_AUTH_ENABLED`, supply `AUTORAG_API_KEYS`, and allow only exact frontend origins. Persist the data directory.
+For deployment, run `bun start`, or run `bun run build` and serve `dist/` from any static host. Put FastAPI behind HTTPS, set the browser API origin, enable `AUTORAG_AUTH_ENABLED`, supply `AUTORAG_API_KEYS`, and allow only exact frontend origins. Persist the data directory.
 
 In Optimize, select **Choose expected files**, label the benchmark questions against the installed corpus, and choose **Save files and run**. The API equivalent is to install the built-ins, set `expected_source_ids` on the matching cases via `POST /evaluation/golden-sets`, then call `POST /evaluation/batch/client_readiness`.
 

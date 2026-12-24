@@ -21,7 +21,7 @@
     "api:sync": "uv sync --project api --all-groups --extra ml",
     "api:test": "cd api && uv run pytest",
     "api:lint": "cd api && uv run ruff check app tests",
-    "start": "NODE_ENV=production bun src/index.ts",
+    "start": "NODE_ENV=production bun src/serve.ts",
     "doctor": "bash ./scripts/doctor.sh",
     "doctor:test": "env -i PATH=\"$PATH\" HOME=\"$HOME\" bash ./scripts/doctor.test.sh",
     "container:smoke": "bash ./scripts/container-build-smoke.sh",
