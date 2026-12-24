@@ -1,20 +1,17 @@
 // Development server with hot reloading. `bun start` runs src/serve.ts.
 import { serve } from "bun";
 import index from "./index.html";
-import { proxyApiRequest } from "./lib/api-proxy";
+import { printedAddress, webHost } from "./web-host";
+
+// The browser talks to the API itself. This server never passes a request on.
+const notHere = () => new Response("Not found", { status: 404 });
 
 const server = serve({
+  hostname: webHost(),
   idleTimeout: 255,
   routes: {
-    // Do not expose bare FastAPI routes through the web server. The UI should
-    // call the configured browser API origin directly instead.
-    "/__api/*": () => new Response("API proxy disabled", { status: 404 }),
-
-    // Preserve the legacy /api proxy only for backend routes that already live
-    // under FastAPI's /api prefix, such as /api/artifacts/status. Bare backend
-    // routes must be reached through the configured browser API origin instead
-    // of being exposed through the web server.
-    "/api/*": (req) => proxyApiRequest(req, ""),
+    "/api/*": notHere,
+    "/__api/*": notHere,
 
     // Every other address serves the console.
     "/*": index,
@@ -24,4 +21,4 @@ const server = serve({
   development: { hmr: true, console: true },
 });
 
-console.log(`Server running at ${server.url}`);
+console.log(`Server running at ${printedAddress(server)}`);
