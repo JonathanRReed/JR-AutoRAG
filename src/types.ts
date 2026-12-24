@@ -17,7 +17,7 @@ export type ProviderProfile = {
     provider: ProviderConfig;
 };
 
-export type DeploymentProfile = "local_only" | "hybrid" | "cloud_accelerated";
+export type DeploymentProfile = "local_only" | "client_safe" | "hybrid" | "cloud_accelerated";
 export type BackendMode = "local" | "hybrid" | "cloud";
 export type CapabilityClass = "low" | "medium" | "high";
 export type SubsystemType =

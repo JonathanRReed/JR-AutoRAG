@@ -54,7 +54,7 @@ from app.core.smart_planner import PlanStep, QueryType, RetrievalPlan, SmartPlan
 from app.core.source_screening import SourceScreener
 from app.core.telemetry import PUBLIC_PROVIDER_ERROR_MESSAGE, TelemetryStore
 from app.core.uncertainty_monitor import UncertaintyMonitor
-from app.schemas.config import AppConfig, OCRSettings, RetrievalDefaults
+from app.schemas.config import AppConfig, OCRSettings, ProviderConfig, RetrievalDefaults
 from app.schemas.query import QueryResponse
 
 
@@ -921,7 +921,8 @@ class TestProvidersFlareIngestOcrScreening:
             VisionModelOCRProvider, "read_page",
             lambda self, image: ocr_mod.OCRPage("Words from the picture", 0.8, "vision_model", "vision_model:llava"),
         )
-        router = OCRRouter(OCRSettings(policy="vision_model"), vision_max_pages=4)
+        here = ProviderConfig(name="Ollama", base_url="http://127.0.0.1:11434")
+        router = OCRRouter(OCRSettings(policy="vision_model"), provider_config=here, vision_max_pages=4)
         pages = router.read(b"%PDF", [PdfPage(n, picture_pixels=4_000_000) for n in range(1, 7)])
         assert [page.state for page in pages] == ["ocr"] * 4 + ["unread"] * 2
 

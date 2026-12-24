@@ -168,7 +168,8 @@ def test_a_reader_that_is_away_is_not_asked_again(monkeypatch):
     monkeypatch.setattr(ocr, "_render_page", lambda content, number: Mock())
     monkeypatch.setattr(ocr.VisionModelOCRProvider, "available", lambda self: True)
     monkeypatch.setattr(ocr.VisionModelOCRProvider, "read_page", away)
-    router = ocr.OCRRouter(ocr.OCRSettings(policy="vision_model"))
+    here = ProviderConfig(name="Ollama", base_url="http://127.0.0.1:11434")
+    router = ocr.OCRRouter(ocr.OCRSettings(policy="vision_model"), provider_config=here)
     pages = router.read(b"%PDF", [PdfPage(n, picture_pixels=2_000_000) for n in range(1, 6)])
     assert len(calls) == 1
     assert {page.state for page in pages} == {"unread"}
