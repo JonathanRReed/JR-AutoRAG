@@ -35,6 +35,7 @@ _NUMBERED_HEADING = re.compile(
 )
 _SENTENCE_END = (".", "!", "?", ":", ";", '"', "”", ")")
 _PAGE_MARK = "[PAGE_BREAK]"  # The chunker writes this where a page ends. The document does not hold it.
+_MAX_SEARCH_AHEAD = 200_000
 
 
 def _numbered_headings(document_text: str, hash_headings: bool) -> list[re.Match[str]]:
@@ -62,12 +63,13 @@ def locate_chunks(document_text: str, chunk_texts: list[str]) -> list[tuple[int,
     words: list[str] = []
     length = 0
     for match in re.finditer(r"\S+", document_text):
-        if match.group() == _PAGE_MARK:
+        word = match.group()
+        if word == _PAGE_MARK:
             continue
         starts.append(match.start())
         packed_starts.append(length)
-        words.append(match.group())
-        length += len(match.group())
+        words.append(word)
+        length += len(word)
     packed = "".join(words)
 
     def original(offset: int) -> int:
@@ -76,16 +78,28 @@ def locate_chunks(document_text: str, chunk_texts: list[str]) -> list[tuple[int,
 
     spans: list[tuple[int, int] | None] = []
     after = 0
-    previous = ""
+    prev_end = 0
+    missed = 0
     for text in chunk_texts:
         needle = "".join(word for word in text.split() if word != _PAGE_MARK)
-        # A chunk may start where the one before it did, when that one was short enough to be repeated whole.
-        found = packed.find(needle, after + (needle == previous)) if needle else -1
-        if found < 0:
+        if not needle:
             spans.append(None)
             continue
+        limit = prev_end + _MAX_SEARCH_AHEAD + 2 * missed + len(needle)
+        # A chunk may start where the one before it did, when that one was short enough to be repeated whole.
+        found = packed.find(needle, after, limit)
+        if found >= 0 and found + len(needle) <= prev_end:
+            later = packed.find(needle, prev_end - len(needle) + 1, limit)
+            if later >= 0:
+                found = later
+        if found < 0:
+            spans.append(None)
+            missed += len(needle)
+            continue
         spans.append((original(found), original(found + len(needle) - 1) + 1))
-        after, previous = found, needle
+        after = found
+        prev_end = found + len(needle)
+        missed = 0
     return spans
 
 

@@ -1,5 +1,6 @@
 import asyncio
 import re
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -144,3 +145,48 @@ def test_a_passage_that_is_not_in_the_document_gets_no_section() -> None:
     headings = ContextualEnricher()._index_headings(text)
     names = [ContextualEnricher.extract_section_header(*(place or (-1, -1)), headings) for place in places]
     assert names == ["Chapter 1", "Chapter 2", "", "Chapter 2"]
+
+
+def test_locate_chunks_skips_copy_inside_previous_chunk_when_later_copy_exists() -> None:
+    text = "Chapter 1\n\nAlpha beta gamma delta.\n\nChapter 2\n\nbeta gamma\n\nChapter 3\n\nEpsilon."
+    places = locate_chunks(text, ["Alpha beta gamma delta.", "beta gamma"])
+    assert places[0] is not None and places[1] is not None
+    assert places[1][0] > places[0][1], "should match the later copy in Chapter 2, not inside chunk 0"
+    assert text[slice(*places[1])] == "beta gamma"
+
+    # Also when the copy inside the previous chunk appears twice inside it, still find the copy after it.
+    repeated = "Chapter 1\n\nfoo bar foo.\n\nChapter 2\n\nfoo.\n"
+    rep_places = locate_chunks(repeated, ["foo bar foo.", "foo"])
+    assert rep_places[0] is not None and rep_places[1] is not None
+    assert rep_places[1][0] > rep_places[0][1]
+
+    # When no later copy exists, fall back to the copy inside the previous chunk.
+    only_once = "Chapter 1\n\nAlpha beta gamma delta.\n\nChapter 2\n\nEpsilon."
+    fallback = locate_chunks(only_once, ["Alpha beta gamma delta.", "beta gamma"])
+    assert fallback[0] is not None and fallback[1] is not None
+    assert fallback[0][0] <= fallback[1][0] and fallback[1][1] <= fallback[0][1]
+    assert only_once[slice(*fallback[1])] == "beta gamma"
+
+
+def test_locate_chunks_bounds_search_for_many_missing_chunks_in_large_text() -> None:
+    # 5 MB document with 5,000 missing chunks must finish well under 2 seconds.
+    unit = "The quick brown fox jumps over the lazy dog. "
+    big_text = (unit * (5_000_000 // len(unit) + 1))[:5_000_000]
+    missing_chunks = [f"The quick brown fox jumps #{i}!" for i in range(5_000)]
+
+    started = time.perf_counter()
+    places = locate_chunks(big_text, missing_chunks)
+    elapsed = time.perf_counter() - started
+
+    assert places == [None] * 5_000
+    assert elapsed < 2.0, f"5,000 missing chunks in 5 MB took {elapsed:.2f}s"
+
+    # A chunk beyond 200,000 characters ahead with no missed chunks is not found,
+    # while missed chunks widen the lookahead by twice their length.
+    filler = "x " * 120_000  # 120,000 packed chars
+    far_text = f"Start here.\n\n{filler}{filler}\n\nTarget phrase."
+    assert locate_chunks(far_text, ["Start here.", "Target phrase."])[1] is None
+    # Missing chunk of 30,000 packed chars widens lookahead by 60,000 (total 260,000 > 240,000).
+    missed = "m" * 30_000
+    found = locate_chunks(far_text, ["Start here.", missed, "Target phrase."])
+    assert found[2] is not None and far_text[slice(*found[2])] == "Target phrase."
