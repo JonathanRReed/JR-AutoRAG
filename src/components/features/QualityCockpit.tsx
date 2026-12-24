@@ -1,7 +1,7 @@
 import { useRequestOwner } from "@/lib/use-request-owner";
 import type { RequestOwner } from "@/lib/request-owner";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, Download, FileCheck2, FileSearch, RefreshCw, ShieldCheck, Trophy } from "lucide-react";
+import { AlertTriangle, Check, Copy, Download, FileCheck2, FileSearch, RefreshCw, ShieldCheck, Trophy } from "lucide-react";
 
 import { isSearchable } from "./DocumentScope";
 import type { PipelineSettings, PipelineReportData } from "./PipelineReport";
@@ -472,6 +472,14 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
                         </div>
                       </div>
                     </div>
+                    {preview.warnings.length > 0 && (
+                      <div role="alert" className="rounded-lg border border-warning/30 bg-warning/5 px-3.5 py-2.5 text-xs text-warning">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                          <span>{preview.warnings.join(" ")}</span>
+                        </div>
+                      </div>
+                    )}
                     <div className="max-h-[360px] overflow-auto rounded-lg border border-border/60">
                       {preview.blocks.slice(0, 16).map((block, index) => (
                         <div key={`${block.type}-${index}`} className="border-b border-border/40 p-3 last:border-b-0">
