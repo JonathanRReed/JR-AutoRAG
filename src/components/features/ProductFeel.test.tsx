@@ -1062,7 +1062,7 @@ describe("Product feel & trust-first citation inspection", () => {
         expect(document.activeElement).toBe(trigger);
     });
 
-    test("AdvancedRAGSettings surfaces all 5 Pass 2 frontier controls and shows non-default summary pills", async () => {
+    test("AdvancedRAGSettings surfaces the 4 Pass 2 frontier controls and shows non-default summary pills", async () => {
         const baseRetrieval = {
             hybrid: true,
             dense_k: 10,
@@ -1085,7 +1085,6 @@ describe("Product feel & trust-first citation inspection", () => {
             preset_id: "balanced",
             fusion_mode: "cc_dbsf" as const,
             bq_hybrid_shortlist: true,
-            thinking_outline_mode: "async" as const,
             datamark_unverified_evidence: true,
             corpus_poisoning_guard: "dedupe_cluster" as const,
         };
@@ -1112,7 +1111,6 @@ describe("Product feel & trust-first citation inspection", () => {
 
         // Collapsed summary pills surface non-default frontier controls
         expect(container.textContent).toContain("Fusion CC/DBSF");
-        expect(container.textContent).toContain("Outline async");
         expect(container.textContent).toContain("Datamark on");
         expect(container.textContent).toContain("Poison guard dedupe");
         expect(container.textContent).toContain("BQ shortlist");
@@ -1125,9 +1123,8 @@ describe("Product feel & trust-first citation inspection", () => {
         });
         await settle();
 
-        expect(container.textContent).toContain("Ranking, outline, and evidence guards");
+        expect(container.textContent).toContain("Ranking and evidence guards");
         expect(container.querySelector("#fusionMode")).not.toBeNull();
-        expect(container.querySelector("#thinkingOutlineMode")).not.toBeNull();
         expect(container.querySelector("#datamarkUnverified")).not.toBeNull();
         expect(container.querySelector("#corpusPoisoningGuard")).not.toBeNull();
         expect(container.querySelector("#bqHybridShortlist")).not.toBeNull();

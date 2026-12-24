@@ -100,8 +100,6 @@ export type RetrievalDefaults = {
     chunk_size: number;
     chunk_overlap: number;
     planner_mode: "simple" | "smart";
-    enforce_evidence_contract?: boolean;
-    multi_resolution?: boolean;
     recency_weight?: number;
     recency_half_life_days?: number;
     title_boost?: number;
@@ -110,7 +108,6 @@ export type RetrievalDefaults = {
     diversity?: number;
     use_hyde?: boolean;
     abstain_when_unverified?: boolean;
-    self_rag_critic?: boolean;
     // v2 Binary Quantization settings
     retrieval_mode?: "float32" | "binary";
     bq_enabled?: boolean;
@@ -137,7 +134,6 @@ export type RetrievalDefaults = {
     // Pass 2 frontier retrieval and safety controls
     fusion_mode?: "rrf" | "cc_dbsf";
     bq_hybrid_shortlist?: boolean;
-    thinking_outline_mode?: "off" | "async" | "sync";
     datamark_unverified_evidence?: boolean;
     corpus_poisoning_guard?: "off" | "flag" | "dedupe_cluster";
 };
@@ -447,7 +443,8 @@ export type ScreenedSource = {
     matched_spans: string[];
 };
 
-export type ConfidenceCap = "hallucination_check" | "hallucination_check_error" | "evidence_contract" | "no_generator";
+// What the check after an answer found when it compared the answer with its sources.
+export type AnswerSupport = "supported" | "partly_supported" | "not_supported" | "not_checked";
 
 export type PipelineStep = {
     name: string;
@@ -636,20 +633,15 @@ export type QueryResponse = {
     metrics: Record<string, number | string | boolean>;
     steps: PipelineStep[];
     confidence?: {
+        // One fixed value per word below, kept for older clients. Not a probability.
         overall: number;
-        factors?: {
-            retrieval?: number;
-            generation?: number;
-            citation?: number;
-        };
+        // Missing on answers saved by earlier versions.
+        support?: AnswerSupport;
+        reason?: string;
+        statements_checked?: number;
+        statements_supported?: number;
         // null means the check did not run.
         hallucination_pass?: boolean | null;
-        evidence_contract_pass?: boolean | null;
-        // Checks that lowered `overall` below `uncapped`.
-        capped_by?: Array<ConfidenceCap | string>;
-        uncapped?: number;
-        // Present when no model produced the answer.
-        reason?: string;
     };
     withheld_sources?: ScreenedSource[];
     flagged_sources?: ScreenedSource[];
@@ -662,7 +654,6 @@ export type QueryResponse = {
     // Why, when history_sent is false.
     history_not_sent_reason?: HistoryNotSentReason | null;
     trace_bundle_available?: boolean;
-    needs_clarification?: boolean;
     // 3.0: New grounding and cache fields
     grounding?: GroundingInfo;
     from_cache?: boolean;
@@ -814,18 +805,18 @@ export const PRESET_DEFINITIONS: PresetInfo[] = [
         level: "balanced",
         name: "Balanced",
         description: "Speed and accuracy",
-        features: ["Reranking", "Multi-resolution"],
+        features: ["Reranking"],
     },
     {
         level: "thorough",
         name: "Thorough",
         description: "Deep research",
-        features: ["RAPTOR", "Iterative"],
+        features: ["RAPTOR"],
     },
     {
         level: "ultra_accurate",
         name: "Ultra Accurate",
         description: "Maximum accuracy",
-        features: ["Full verification stack", "Evidence contract", "GraphRAG"],
+        features: ["RAPTOR", "GraphRAG"],
     },
 ];

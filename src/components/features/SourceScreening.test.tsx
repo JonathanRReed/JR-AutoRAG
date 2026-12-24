@@ -244,7 +244,7 @@ const baseResult = (): QueryResponse => ({
     trace_id: "trace-1",
     metrics: { duration_ms: 120 },
     steps: [],
-    confidence: { overall: 0.9, factors: { retrieval: 0.9 }, hallucination_pass: true, evidence_contract_pass: true },
+    confidence: { overall: 0.9, hallucination_pass: true },
 });
 
 const renderChat = (queryResult: QueryResponse, extra: Record<string, unknown> = {}) =>
@@ -267,12 +267,12 @@ const renderChat = (queryResult: QueryResponse, extra: Record<string, unknown> =
 describe("chat answer with screening fields", () => {
     test("a response without any of the new fields renders as before", async () => {
         await renderChat(baseResult(), { onSetDocumentTrust: fakeTransport(200).onSetTrust });
-        for (const id of ["withheld-sources", "flagged-sources", "redaction-note", "confidence-caps"]) {
+        for (const id of ["withheld-sources", "flagged-sources", "redaction-note", "answer-support"]) {
             expect(container.querySelector(`[data-testid="${id}"]`)).toBeNull();
         }
         expect(container.querySelector("[data-trust]")).toBeNull();
         expect(container.querySelector('[aria-label^="Source 1"]')!.getAttribute("aria-label")).toBe("Source 1: Policy");
-        expect(container.textContent).toContain("High Confidence");
+        expect(container.textContent).not.toContain("90%");
         expect(container.textContent).not.toContain("Mark verified");
     });
 
@@ -325,82 +325,36 @@ describe("chat answer with screening fields", () => {
         }
     });
 
-    test("capped confidence is threaded through to the indicator", async () => {
+    test("an answer its sources do not back is kept and marked, in words", async () => {
         const result = baseResult();
         result.confidence = {
             overall: 0.4,
-            factors: {},
+            support: "not_supported",
+            reason: "The sources do not say this. Check them before you rely on the answer.",
             hallucination_pass: false,
-            evidence_contract_pass: null,
-            capped_by: ["hallucination_check"],
-            uncapped: 0.86,
         };
         await renderChat(result);
-        expect(container.querySelector('[data-testid="confidence-caps"]')!.textContent).toBe(
-            "Lowered from 86% by the hallucination check.",
+        expect(container.textContent).toContain(result.answer.replace(" [1].", ""));
+        expect(container.querySelector('[data-support="not_supported"]')!.textContent).toBe(
+            "Not supported by its sourcesThe sources do not say this. Check them before you rely on the answer.",
         );
+        expect(container.querySelector('[role="alert"]')!.textContent).toContain("Not supported by its sources");
+        expect(container.textContent).not.toContain("40%");
     });
 });
 
-describe("confidence indicator", () => {
-    test("names every check that lowered the score", async () => {
-        await render(createElement(ConfidenceIndicator, {
-            confidence: 0.4,
-            hallucinationPass: false,
-            evidenceContractPass: false,
-            cappedBy: ["hallucination_check", "evidence_contract"],
-            uncapped: 0.92,
-        }));
-        expect(container.querySelector('[data-testid="confidence-caps"]')!.textContent).toBe(
-            "Lowered from 92% by the hallucination check and the evidence contract.",
-        );
-        expect(container.textContent).toContain("Low Confidence");
+describe("answer support", () => {
+    test.each([
+        ["supported", "Supported by its sources"],
+        ["partly_supported", "Partly supported"],
+        ["not_checked", "Not checked"],
+    ] as const)("%s is said in words and never as a percentage", async (support, label) => {
+        await render(createElement(ConfidenceIndicator, { confidence: { overall: 0.7, support, reason: "Why." } }));
+        expect(container.querySelector(`[data-support="${support}"]`)!.textContent).toBe(`${label}Why.`);
     });
 
-    test("a failed evidence contract reads as failed, like a failed hallucination check", async () => {
-        await render(createElement(ConfidenceIndicator, {
-            confidence: 0.7,
-            hallucinationPass: false,
-            evidenceContractPass: false,
-        }));
-        const chips = [...container.querySelectorAll("div")].filter(node =>
-            node.children.length > 0 && /^(Hallucination Check|Evidence Contract)(passed|failed)$/.test(node.textContent ?? ""),
-        );
-        expect(chips.map(chip => chip.textContent)).toEqual(["Hallucination Checkfailed", "Evidence Contractfailed"]);
-        for (const chip of chips) {
-            expect(chip.className).toContain("text-destructive");
-        }
-    });
-
-    test("a check that did not run (null) shows no chip", async () => {
-        await render(createElement(ConfidenceIndicator, {
-            confidence: 0.85,
-            hallucinationPass: null,
-            evidenceContractPass: null,
-            cappedBy: [],
-            uncapped: 0.85,
-        }));
-        expect(container.textContent).not.toContain("Hallucination Check");
-        expect(container.textContent).not.toContain("Evidence Contract");
-        expect(container.querySelector('[data-testid="confidence-caps"]')).toBeNull();
-    });
-
-    test("a score of 0 with no_generator says no model answered instead of Unknown", async () => {
-        await render(createElement(ConfidenceIndicator, {
-            confidence: 0,
-            cappedBy: ["no_generator"],
-            uncapped: 0.5,
-            reason: "No generator model is configured, so this answer is a fallback message.",
-        }));
-        expect(container.textContent).not.toContain("Unknown");
-        expect(container.textContent).toContain("No Model Answer");
-        const caps = container.querySelector('[data-testid="confidence-caps"]')!;
-        expect(caps.textContent).toContain("Set to 0% from 50% because no model produced this answer.");
-        expect(caps.textContent).toContain("No generator model is configured");
-    });
-
-    test("an older response without caps still renders a 0 score as Unknown", async () => {
-        await render(createElement(ConfidenceIndicator, { confidence: 0 }));
-        expect(container.textContent).toContain("Unknown");
+    test("an answer saved by an earlier version shows no rating", async () => {
+        await render(createElement(ConfidenceIndicator, { confidence: { overall: 1 } }));
+        expect(container.textContent).toBe("");
     });
 });
