@@ -126,6 +126,7 @@ const DEFAULT_DATA_POLICY = {
   managed_cloud_hosting_allowed: false,
   external_model_calls_allowed: false,
   pii_redaction_required: true,
+  show_original_pages: null as boolean | null,
   document_retention_days: 30,
   trace_retention_days: 14,
   report_export_mode: "redacted_by_default",
@@ -144,6 +145,24 @@ const redactionFor = (server: Server) => {
       : "not required by data_policy and AUTORAG_PII_REDACT is not set";
   return { required, env_enabled: envEnabled, active: required || envEnabled || Boolean(server.redactActiveAnyway), reason };
 };
+// Same resolution as api/app/core/local_first.py original_pages_state.
+const originalPagesFor = (server: Server) => {
+  const raw = dataPolicyFor(server).show_original_pages;
+  const setting = typeof raw === "boolean" ? raw : null;
+  const authRequired = server.key !== null;
+  const forcedOff = Boolean(server.redactEnv);
+  const allowed = forcedOff ? false : setting !== null ? setting : !authRequired;
+  const reason = forcedOff
+    ? "Original PDF pages are unavailable because AUTORAG_PII_REDACT is set on the server."
+    : setting === false
+      ? "Original PDF pages are turned off in settings."
+      : setting === true
+        ? "Original PDF pages are turned on in settings."
+        : authRequired
+          ? "Original PDF pages are off until enabled in settings because this server requires API keys."
+          : "Original PDF pages are on by default on a local server.";
+  return { allowed, setting, auth_required: authRequired, forced_off: forcedOff, reason };
+};
 
 const postureFor = (server: Server) =>
   server.postureBody ?? {
@@ -157,6 +176,7 @@ const postureFor = (server: Server) =>
       allowed_origin_count: 1,
       wildcard_cors: false,
       docs_public: true,
+      original_pages_allowed: originalPagesFor(server).allowed,
     },
     checks: [],
     recommendations: [],
@@ -224,11 +244,16 @@ const protectedBody = (path: string, server: Server) => {
   if (path === "/config") return { ...configFor(server.provider), data_policy: dataPolicyFor(server) };
   if (path === "/config/policy") {
     const pii = redactionFor(server);
+    const pages = originalPagesFor(server);
     return {
       deployment_profile: "local_only",
       data_policy: dataPolicyFor(server),
-      guardrails: { pii_redaction_required: pii.required, pii_redaction_active: pii.active },
-      ...(server.policyWithoutRedactionState ? {} : { pii_redaction: pii }),
+      guardrails: {
+        pii_redaction_required: pii.required,
+        pii_redaction_active: pii.active,
+        show_original_pages: pages.allowed,
+      },
+      ...(server.policyWithoutRedactionState ? {} : { pii_redaction: pii, original_pages: pages }),
       backends: {},
       fallbacks: {},
     };
@@ -2545,4 +2570,195 @@ test("correcting an answer adds a draft in Optimize without running an experimen
   expect(input("Tuning expected answer 1").value).toBe("30 days");
   expect((container.querySelector('select[aria-label="Tuning source 1"]') as HTMLSelectElement).value).toBe("New");
   expect(log.some(entry => entry.path === "/experiments" && entry.method === "POST")).toBe(false);
+});
+
+describe("Show original pages control", () => {
+  const pagesBox = () => container.querySelector("#showOriginalPages") as HTMLInputElement | null;
+  const pagesRow = () => pagesBox()?.closest("[data-show-original-pages]") ?? null;
+  const saveButton = () => [...container.querySelectorAll("button")].find(
+    node => node.textContent?.trim() === "Save Configuration",
+  ) as HTMLButtonElement;
+
+  test("local server starts checked with redaction on, saves False on Save Configuration, and hides page buttons when off", async () => {
+    serverA.key = null;
+    serverA.docs = [{
+      id: "pdf-1",
+      title: "Clinic.pdf",
+      text: "The clinic opens weekdays at eight.",
+      metadata: { filename: "Clinic.pdf", content_type: "application/pdf", processing_status: "ready" },
+    }];
+    serverA.streamEvents = [{
+      type: "result",
+      data: {
+        answer: "Opens at eight [1].",
+        chunks: [],
+        sources: [{
+          id: "c1",
+          document_id: "pdf-1",
+          title: "Clinic.pdf",
+          snippet_preview: "The clinic opens weekdays at eight.",
+          citation_number: 1,
+          start_char: 0,
+          end_char: 16,
+        }],
+        trace_id: "trace-pdf",
+        metrics: {},
+        steps: [],
+      },
+    }];
+    await mount();
+    // With pages on by default, both citation preview and Library reader offer page controls.
+    await openTab("Ask");
+    await askQuestion("When does it open?");
+    const citationOnBtn = container.querySelector('button[aria-label^="Citation 1"]') as HTMLButtonElement;
+    await act(async () => { citationOnBtn.click(); });
+    await settle();
+    expect(container.textContent).toContain("Show original PDF page");
+    const closePreview = container.querySelector('button[aria-label="Close document preview"]') as HTMLButtonElement;
+    await act(async () => { closePreview.click(); });
+    await settle();
+
+    await openTab("Library");
+    const openReaderOn = container.querySelector('button[aria-label="Preview Clinic.pdf"]') as HTMLButtonElement;
+    expect(openReaderOn).not.toBeNull();
+    await act(async () => { openReaderOn.click(); });
+    await settle();
+    expect(container.querySelector('[role="dialog"][aria-label="Document reader: Clinic.pdf"]')).not.toBeNull();
+    expect(container.querySelector('input[aria-label="Find PDF pages"]')).not.toBeNull();
+    const closeReaderOn = container.querySelector('button[aria-label="Close document reader"]') as HTMLButtonElement;
+    await act(async () => { closeReaderOn.click(); });
+    await settle();
+
+    // Uncheck and save in Settings.
+    await openTab("Settings");
+    const box = pagesBox();
+    expect(box).not.toBeNull();
+    expect(container.querySelector('label[for="showOriginalPages"]')?.textContent).toBe("Show original pages");
+    expect(box!.checked).toBe(true);
+    expect(box!.disabled).toBe(false);
+    expect(pagesRow()?.textContent).toContain("Shows the PDF page an answer came from. Personal details are not hidden on it.");
+    expect(pagesRow()?.textContent).not.toContain("other people can read from this server");
+
+    await act(async () => { box!.click(); });
+    await settle();
+    expect(pagesBox()!.checked).toBe(false);
+    expect(pagesRow()?.textContent).toContain("Off once saved.");
+    expect(serverA.configPuts ?? []).toEqual([]);
+
+    await act(async () => { saveButton().click(); });
+    await settle();
+    const puts = serverA.configPuts ?? [];
+    expect(puts.length).toBe(1);
+    expect((puts[0]!.data_policy as Record<string, unknown>).show_original_pages).toBe(false);
+    expect(pagesBox()!.checked).toBe(false);
+
+    // With pages off, neither citation preview nor Library reader offers page buttons.
+    await openTab("Ask");
+    const citationOffBtn = container.querySelector('button[aria-label^="Citation 1"]') as HTMLButtonElement;
+    await act(async () => { citationOffBtn.click(); });
+    await settle();
+    expect(container.querySelector('[role="dialog"][aria-label="Source preview: Clinic.pdf"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("Show original PDF page");
+
+    await openTab("Library");
+    const openReaderOff = container.querySelector('button[aria-label="Preview Clinic.pdf"]') as HTMLButtonElement;
+    expect(openReaderOff).not.toBeNull();
+    await act(async () => { openReaderOff.click(); });
+    await settle();
+    expect(container.querySelector('[role="dialog"][aria-label="Document reader: Clinic.pdf"]')).not.toBeNull();
+    expect(container.querySelector('input[aria-label="Find PDF pages"]')).toBeNull();
+    expect(container.textContent).not.toContain("Find pages");
+  });
+
+  test("unticking and ticking again saves nothing, so a setting nobody chose stays that way", async () => {
+    serverA.key = null;
+    await mount();
+    await openTab("Settings");
+    await act(async () => { pagesBox()!.click(); });
+    await settle();
+    expect(pagesBox()!.checked).toBe(false);
+    await act(async () => { pagesBox()!.click(); });
+    await settle();
+    expect(pagesBox()!.checked).toBe(true);
+
+    await act(async () => { saveButton().click(); });
+    await settle();
+    const puts = serverA.configPuts ?? [];
+    expect(puts.length).toBe(1);
+    expect((puts[0]!.data_policy as Record<string, unknown>).show_original_pages).toBeNull();
+  });
+
+  test("page buttons go away when the server starts asking for a key", async () => {
+    serverA.key = null;
+    serverA.docs = [{
+      id: "pdf-1",
+      title: "Clinic.pdf",
+      text: "The clinic opens weekdays at eight.",
+      metadata: { filename: "Clinic.pdf", content_type: "application/pdf", processing_status: "ready" },
+    }];
+    await mount();
+    await openTab("Library");
+    const openReader = async () => {
+      const open = container.querySelector('button[aria-label="Preview Clinic.pdf"]') as HTMLButtonElement;
+      await act(async () => { open.click(); });
+      await settle();
+    };
+    await openReader();
+    expect(container.querySelector('input[aria-label="Find PDF pages"]')).not.toBeNull();
+    const close = container.querySelector('button[aria-label="Close document reader"]') as HTMLButtonElement;
+    await act(async () => { close.click(); });
+    await settle();
+
+    // No key in the console: the setting and the security report both answer 401 now.
+    serverA.key = GOOD_KEY;
+    await openTab("Settings");
+    const reset = [...container.querySelectorAll("button")].find(
+      node => node.textContent?.trim() === "Reset",
+    ) as HTMLButtonElement;
+    await act(async () => { reset.click(); });
+    await settle();
+
+    await openTab("Library");
+    await openReader();
+    expect(container.querySelector('[role="dialog"][aria-label="Document reader: Clinic.pdf"]')).not.toBeNull();
+    expect(container.querySelector('input[aria-label="Find PDF pages"]')).toBeNull();
+  });
+
+  test("API-key server starts unchecked with extra warning, and checking + saving turns it on", async () => {
+    storeSessionKey(GOOD_KEY);
+    await mount();
+    await openTab("Settings");
+
+    const box = pagesBox();
+    expect(box).not.toBeNull();
+    expect(box!.checked).toBe(false);
+    expect(box!.disabled).toBe(false);
+    expect(pagesRow()?.textContent).toContain("Off until you turn it on, because other people can read from this server.");
+
+    await act(async () => { box!.click(); });
+    await settle();
+    expect(pagesBox()!.checked).toBe(true);
+    expect(pagesRow()?.textContent).toContain("On once saved.");
+
+    await act(async () => { saveButton().click(); });
+    await settle();
+    const puts = serverA.configPuts ?? [];
+    expect(puts.length).toBe(1);
+    expect((puts[0]!.data_policy as Record<string, unknown>).show_original_pages).toBe(true);
+    expect(pagesBox()!.checked).toBe(true);
+  });
+
+  test("AUTORAG_PII_REDACT locks the Show original pages checkbox off and explains why", async () => {
+    storeSessionKey(GOOD_KEY);
+    serverA.dataPolicy = { ...DEFAULT_DATA_POLICY, show_original_pages: true };
+    serverA.redactEnv = true;
+    await mount();
+    await openTab("Settings");
+
+    const box = pagesBox();
+    expect(box).not.toBeNull();
+    expect(box!.checked).toBe(false);
+    expect(box!.disabled).toBe(true);
+    expect(pagesRow()?.textContent).toContain("AUTORAG_PII_REDACT");
+  });
 });
