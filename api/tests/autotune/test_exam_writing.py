@@ -151,6 +151,7 @@ def test_headers_added_at_ingestion_are_blanked_and_nothing_else_moves():
     assert len(own) == len(stored) and "Key topics" not in own and "Document:" not in own
     assert own.endswith("Section: my own heading, with no line below.")
     assert [own[a:b] for a, b in find_all(own, FACT)] == [FACT, FACT]
+    assert not find_all(own, f"{FACT} {FACT}"), "a quote may not reach across an added header"
     assert own_words("[Document: Bridges] [Date: 2026-01-01]\n" + FACT).strip() == FACT
 
 

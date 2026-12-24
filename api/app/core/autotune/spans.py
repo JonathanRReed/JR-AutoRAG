@@ -96,7 +96,8 @@ def find_all(text: str, quote: str) -> tuple[Span, ...]:
 
     Pieces of a document overlap where they were cut, so one sentence can stand in the text twice.
     """
-    pattern = r"\s+".join(re.escape(piece) for piece in quote.strip().strip("\"“”").split())
+    # A longer gap is a blanked header. Words on both sides of one are not a sentence of the document.
+    pattern = r"\s{1,12}".join(re.escape(piece) for piece in quote.strip().strip("\"“”").split())
     if not pattern:
         return ()
     pattern = re.sub(r"['’‘]", "['’‘]", pattern)
