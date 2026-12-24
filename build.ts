@@ -1,171 +1,24 @@
 #!/usr/bin/env bun
-import plugin from "bun-plugin-tailwind";
-import { existsSync } from "fs";
-import { copyFile, rm } from "fs/promises";
-import path from "path";
+// Writes the console to dist/ for any static host: bun run build [--outdir <folder>]
+import { mkdir, rm } from "node:fs/promises";
+import path from "node:path";
+import { parseArgs } from "node:util";
+import { buildConsole } from "./src/bundle";
 
-if (process.argv.includes("--help") || process.argv.includes("-h")) {
-  console.log(`
-Bun Build Script
-
-Usage: bun ./build.ts [options]
-
-Common Options:
-  --outdir <path>          Output directory (default: "dist")
-  --minify                 Enable minification (or --minify.whitespace, --minify.syntax, etc)
-  --sourcemap <type>      Sourcemap type: none|linked|inline|external
-  --target <target>        Build target: browser|bun|node
-  --format <format>        Output format: esm|cjs|iife
-  --splitting              Enable code splitting
-  --packages <type>        Package handling: bundle|external
-  --public-path <path>     Public path for assets
-  --env <mode>             Environment handling: inline|disable|prefix*
-  --conditions <list>      Package.json export conditions (comma separated)
-  --external <list>        External packages (comma separated)
-  --banner <text>          Add banner text to output
-  --footer <text>          Add footer text to output
-  --define <obj>           Define global constants (e.g. --define.VERSION=1.0.0)
-  --help, -h               Show this help message
-
-Example:
-  bun ./build.ts --outdir=dist --minify --sourcemap=linked --external=react,react-dom
-`);
-  process.exit(0);
-}
-
-const toCamelCase = (str: string): string => str.replace(/-([a-z])/g, (_, char: string) => char.toUpperCase());
-
-const parseValue = (value: string): any => {
-  if (value === "true") return true;
-  if (value === "false") return false;
-
-  if (/^\d+$/.test(value)) return parseInt(value, 10);
-  if (/^\d*\.\d+$/.test(value)) return parseFloat(value);
-
-  if (value.includes(",")) return value.split(",").map(v => v.trim());
-
-  return value;
-};
-
-function parseArgs(): Record<string, unknown> {
-  const config: Record<string, unknown> = {};
-  const args = process.argv.slice(2);
-
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === undefined) continue;
-    if (!arg.startsWith("--")) continue;
-
-    if (arg.startsWith("--no-")) {
-      const key = toCamelCase(arg.slice(5));
-      config[key] = false;
-      continue;
-    }
-
-    if (!arg.includes("=") && (i === args.length - 1 || args[i + 1]?.startsWith("--"))) {
-      const key = toCamelCase(arg.slice(2));
-      config[key] = true;
-      continue;
-    }
-
-    let key: string;
-    let value: string;
-
-    if (arg.includes("=")) {
-      [key, value] = arg.slice(2).split("=", 2) as [string, string];
-    } else {
-      key = arg.slice(2);
-      value = args[++i] ?? "";
-    }
-
-    key = toCamelCase(key);
-
-    if (key.includes(".")) {
-      const [parentKey, childKey] = key.split(".", 2);
-      if (parentKey && childKey) {
-        const existing = config[parentKey];
-        const nested = (typeof existing === "object" && existing !== null ? existing : {}) as Record<string, unknown>;
-        nested[childKey] = parseValue(value);
-        config[parentKey] = nested;
-      }
-    } else {
-      config[key] = parseValue(value);
-    }
-  }
-
-  return config;
-}
-
-const formatFileSize = (bytes: number): string => {
-  const units = ["B", "KB", "MB", "GB"];
-  let size = bytes;
-  let unitIndex = 0;
-
-  while (size >= 1024 && unitIndex < units.length - 1) {
-    size /= 1024;
-    unitIndex++;
-  }
-
-  return `${size.toFixed(2)} ${units[unitIndex]}`;
-};
-
-console.log("\nStarting build process...\n");
-
-const cliConfig = parseArgs();
-const outdir = typeof cliConfig.outdir === "string" ? cliConfig.outdir : path.join(process.cwd(), "dist");
-
-if (existsSync(outdir)) {
-  console.log(`Cleaning previous build at ${outdir}`);
-  await rm(outdir, { recursive: true, force: true });
+const { values } = parseArgs({ args: Bun.argv.slice(2), options: { outdir: { type: "string", default: "dist" } } });
+const outdir = path.resolve(values.outdir);
+if (path.relative(import.meta.dir, outdir) === "" || import.meta.dir.startsWith(outdir + path.sep)) {
+  throw new Error(`Refusing to clear ${outdir}: it holds the project itself`);
 }
 
 const start = performance.now();
-
-const entrypoints = [...new Bun.Glob("**.html").scanSync("src")]
-  .map(a => path.resolve("src", a))
-  .filter(dir => !dir.includes("node_modules"));
-console.log(`Found ${entrypoints.length} HTML ${entrypoints.length === 1 ? "file" : "files"} to process\n`);
-
-const result = await Bun.build({
-  entrypoints,
-  outdir,
-  plugins: [plugin],
-  minify: true,
-  splitting: true,
-  target: "browser",
-  sourcemap: "external",
-  env: "BUN_PUBLIC_*",
-  define: {
-    "process.env.NODE_ENV": JSON.stringify("production"),
-  },
-  ...(cliConfig as Partial<Bun.BuildConfig>),
-});
-
-if (!result.success) {
-  console.error("Build failed:");
-  for (const log of result.logs) {
-    console.error(log);
-  }
-  process.exit(1);
-}
-
-const staticAssets = ["HWC-Icon.png"];
-for (const asset of staticAssets) {
-  const sourcePath = path.resolve("src", asset);
-  if (existsSync(sourcePath)) {
-    await copyFile(sourcePath, path.join(outdir, asset));
-  }
-}
-
-const end = performance.now();
-
-const outputTable = result.outputs.map(output => ({
-  File: path.relative(process.cwd(), output.path),
-  Type: output.kind,
-  Size: formatFileSize(output.size),
-}));
-
-console.table(outputTable);
-const buildTime = (end - start).toFixed(2);
-
-console.log(`\nBuild completed in ${buildTime}ms\n`);
+const files = await buildConsole({ sourcemap: "external" });
+await rm(outdir, { recursive: true, force: true });
+await mkdir(outdir, { recursive: true });
+await Promise.all(files.map(file => Bun.write(path.join(outdir, file.name), file.bytes)));
+console.table(files.filter(file => file.kind !== "sourcemap").map(file => ({
+  File: file.name,
+  Type: file.kind,
+  KB: Number((file.bytes.length / 1000).toFixed(1)),
+})));
+console.log(`Built in ${Math.round(performance.now() - start)} ms`);

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Opening the console contacts nobody else
+
+- **Answers no longer load pictures.** An answer that names one shows "Picture not loaded" and its description. The page also carries a content policy that accepts pictures, fonts and scripts only from the console itself, both under `bun start` and when `dist/` is served by another host.
+- **A link that leaves the console names its site**, as in "the policy (example.com)", because the words of a link can say anything.
+- **A missing page part no longer takes the chat down.** If the server was rebuilt while a tab was open, answers appear as plain text with a note to reload, and each new answer tries again.
+- **The fonts are part of the app.** Every page load used to ask Google for them.
+- **The first visit is 230 KB, down from 1,165 KB.** `bun start` now builds the console once, sends it compressed, loads the Markdown reader with the first answer, and lets the browser keep files whose content has not changed. Both figures are every byte Chromium received until the page was quiet, fonts included, with no API running, the same in three runs each.
+- **`bun start` runs `src/serve.ts`.** `src/index.ts` is the development server only. A missing file is now a 404 instead of the page.
+- **`bun run build` takes only `--outdir`.** It passed any other flag straight to Bun, and nothing used that.
+
 ### Tests no longer load the real search models
 
 On a computer that has the models, every API test that builds the app loaded about 3 GB, and a full test run could fill the memory. CI never showed it, because CI has no models. Now the tests run without them everywhere, as in CI, and a run that still passes 2 GB stops and names the test. Set `JR_TEST_REAL_MODELS=1` to test with the real models.
