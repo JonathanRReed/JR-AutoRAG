@@ -29,6 +29,7 @@ class SecurityPostureSettings(BaseModel):
     docs_public: bool
     pii_redaction_required: bool | None = None
     pii_redaction_active: bool | None = None
+    original_pages_allowed: bool | None = None
 
 
 class SecurityPostureResponse(BaseModel):

@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 from ..schemas.security import SecurityPostureCheck, SecurityPostureResponse, SecurityPostureSettings
 from .auth import APIKeyAuth, get_auth
+from .local_first import OriginalPagesState
 from .pii_detector import PII_REDACT_ENV, PIIRedactionState
 from .prompt_guard import INJECTION_PATTERNS
 from .security_middleware import get_allowed_origins, is_exposed_mode
@@ -122,6 +123,7 @@ def build_security_posture(
     pii_redaction: PIIRedactionState | None = None,
     retention: dict[str, Any] | None = None,
     deployment_profile: str | None = None,
+    original_pages: OriginalPagesState | None = None,
 ) -> SecurityPostureResponse:
     """Return a redacted operator-facing security posture report."""
     auth_enabled = _truthy("AUTORAG_AUTH_ENABLED")
@@ -292,6 +294,7 @@ def build_security_posture(
             docs_public=docs_public,
             pii_redaction_required=pii_redaction.required if pii_redaction else None,
             pii_redaction_active=pii_redaction.active if pii_redaction else None,
+            original_pages_allowed=original_pages.allowed if original_pages else None,
         ),
         checks=checks,
         recommendations=recommendations,
