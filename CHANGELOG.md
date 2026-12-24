@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### A failed model request is no longer saved as the answer
+
+When the model could not be reached, the text "Provider request failed; check server logs for details." was treated as an answer. It was cached, so the same question kept returning it after the model was back, and it was scored, retried and added to the conversation. Now:
+
+- **It is shown once and kept nowhere.** The text is not cached and not added to conversation memory. Ask again when the model is back and you get an answer. The trace still records the failed request.
+- **Its confidence is 0.** With the default settings it used to read 0.4. The console says that no model answered.
+- **A model that is down is asked once.** The checks after the answer no longer trigger more requests to it.
+- **A good draft survives.** If a second attempt to improve an answer fails, the first draft is returned with its own check results.
+- **Error texts saved by earlier versions are cleaned up.** One found in the answer cache is deleted and the question is answered again. One in a chat saved in the browser stays visible there, but is no longer sent to the model as an earlier answer.
+
 ### Bun 1.5 and TypeScript 7.1
 
 The console now runs, builds and tests on Bun 1.5.0, and is checked with TypeScript 7.1.2. The package manager pin, the web container and its digest, CI, the lock file and `bun run doctor` all name the same release. An older Bun gets a warning from `doctor`, not a failure.

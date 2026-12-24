@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .paths import bind_to_data_dir, data_path, is_stale
+from .telemetry import is_provider_error_answer
 from .persistence_validation import (
     INVALID_DATA_ERRORS,
     decode_json,
@@ -699,6 +700,21 @@ class DiskQueryCache(DiskCacheBase):
                     hit=False,
                     key=key,
                     reason="invalid_data",
+                    corpus_version=corpus_version,
+                    retrieval_mode=retrieval_mode,
+                    preset_id=preset_id,
+                    scope_key=scope_key or "",
+                )
+                return None
+
+            if is_provider_error_answer(result.get("answer")):
+                conn.execute("DELETE FROM query_cache WHERE key = ?", (key,))
+                conn.commit()
+                self._approx_count = max(0, self._approx_count - 1)
+                self._last_event = CacheEvent(
+                    hit=False,
+                    key=key,
+                    reason="provider_error",
                     corpus_version=corpus_version,
                     retrieval_mode=retrieval_mode,
                     preset_id=preset_id,
