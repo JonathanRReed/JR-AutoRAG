@@ -19,7 +19,7 @@ Original PDF pages used to be blocked whenever personal-detail redaction was on,
 - **The fonts are part of the app.** Every page load used to ask Google for them.
 - **The first visit is 230 KB, down from 1,165 KB.** `bun start` now builds the console once, sends it compressed, loads the Markdown reader with the first answer, and lets the browser keep files whose content has not changed. Both figures are every byte Chromium received until the page was quiet, fonts included, with no API running, the same in three runs each.
 - **`bun start` runs `src/serve.ts`.** `src/index.ts` is the development server only. A missing file is now a 404 instead of the page.
-- **`bun run build` takes only `--outdir`.** It passed any other flag straight to Bun, and nothing used that.
+- **`bun run build` takes only `--outdir`.** It passed any other flag straight to Bun, and nothing used that. It empties that folder first, so it now refuses one that holds anything other than an earlier build. `--outdir src` used to delete `src`.
 
 ### Tests no longer load the real search models
 
