@@ -73,6 +73,11 @@ export function AdvancedRAGSettings({
     const langExtractMaxChars = [4000, 8000, 12000, 16000, 24000];
     const langExtractMaxFacts = [50, 100, 150, 200, 300, 500];
     const embeddingModels = [
+        // Light models: int8 on ONNX Runtime, no PyTorch.
+        "hotchpotch/bekko-embedding-v1-a8m",
+        "hotchpotch/bekko-embedding-v1-a25m",
+        "ibm-granite/granite-embedding-97m-multilingual-r2",
+        // These need the optional ML packages (bun run api:sync:ml).
         "google/embeddinggemma-2",
         "microsoft/harrier-oss-v1-0.6b",
         "Qwen/Qwen3-Embedding-4B",
@@ -89,6 +94,10 @@ export function AdvancedRAGSettings({
         "BAAI/bge-m3",
     ];
     const rerankerModels = [
+        // Light models: int8 on ONNX Runtime, no PyTorch. English only.
+        "cross-encoder/ettin-reranker-17m-v1",
+        "cross-encoder/ettin-reranker-32m-v1",
+        // These need the optional ML packages (bun run api:sync:ml).
         "cross-encoder/ms-marco-MiniLM-L-6-v2",
         "cross-encoder/ms-marco-MiniLM-L-12-v2",
         "cross-encoder/ms-marco-TinyBERT-L-2-v2",

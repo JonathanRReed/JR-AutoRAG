@@ -8,6 +8,8 @@ services:
       - "127.0.0.1:8000:8000"
     environment:
       JR_DATA_DIR: /data
+      # On the volume, so a downloaded search model outlives the container.
+      JR_MODEL_DIR: /data/models
       AUTORAG_EXPOSE: "true"
       AUTORAG_AUTH_ENABLED: "true"
       AUTORAG_API_KEYS: ${AUTORAG_API_KEYS:?Set AUTORAG_API_KEYS before starting the exposed API}

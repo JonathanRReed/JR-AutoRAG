@@ -88,7 +88,7 @@ from .providers import LLMProvider, ProviderError, ProviderFactory
 from .query_mode import QueryMode, build_no_evidence_answer
 from .ragas_eval import InvocationEvaluator, RAGASEvaluator
 from .reflection import SelfReflector
-from .hybrid_retrieval import EmbeddingModelPreset
+from .hybrid_retrieval import MODEL_MESSAGES, EmbeddingModelPreset
 from .retrieval import HybridRetrievalEngine, RetrievalEngine
 
 from .retrieval_evaluator import RetrievalEvaluator, RetrievalVerdict
@@ -5190,8 +5190,9 @@ Be helpful, accurate, and concise."""
         embedding = model_status.get("embedding_model", {}) if isinstance(model_status, dict) else {}
         embedding_state = embedding.get("status", "unknown") if isinstance(embedding, dict) else "unknown"
         checks["embedding_model"] = {
-            "status": "warn" if embedding_state in {"failed", "unknown"} else "ok",
-            "message": None if embedding_state not in {"failed", "unknown"} else "Embedding model is not ready; sparse retrieval may still work",
+            "status": "ok" if embedding_state in {"ready", "pending"} else "warn",
+            "message": MODEL_MESSAGES["embedding_model"].get(
+                embedding_state, "Embedding model is not ready; sparse retrieval may still work" if embedding_state == "unknown" else None),
             "details": {
                 "state": embedding_state,
                 "model": embedding.get("name") if isinstance(embedding, dict) else config.get("embedding_model"),
@@ -5203,10 +5204,11 @@ Be helpful, accurate, and concise."""
         reranker_state = reranker.get("status", "disabled") if isinstance(reranker, dict) else "disabled"
         use_reranking = bool(config.get("use_reranking", False))
         checks["reranker_model"] = {
-            "status": "warn" if use_reranking and reranker_state in {"failed", "unknown"} else "ok",
+            "status": "warn" if use_reranking and reranker_state not in {"ready", "pending", "disabled"} else "ok",
             "message": (
-                "Reranker is enabled but not ready"
-                if use_reranking and reranker_state in {"failed", "unknown"}
+                MODEL_MESSAGES["reranker_model"].get(
+                    reranker_state, "Reranker is enabled but not ready" if reranker_state == "unknown" else None)
+                if use_reranking
                 else None
             ),
             "details": {

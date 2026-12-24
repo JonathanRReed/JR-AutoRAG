@@ -159,7 +159,7 @@ class LangExtractEnricher:
             from langextract.factory import ModelConfig
         except Exception as exc:  # pragma: no cover - import-path dependent
             result["status"] = "skipped_dependency_unavailable"
-            result["error"] = f"langextract unavailable: {exc}"
+            result["error"] = f"langextract unavailable: {exc}. Install it with: uv sync --project api --inexact --extra langextract"
             return result
 
         bounded_text = text[: max(1, max_chars)]

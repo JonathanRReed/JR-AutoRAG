@@ -6,6 +6,7 @@ from ..core import retention
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
+from .. import model_store
 from ..embedding_profiles import EMBEDDING_PROFILES
 from ..core.providers import ProviderError, discover_models
 from ..schemas.config import (
@@ -28,7 +29,16 @@ def _model_revision(model_id: str) -> dict[str, str]:
     return {"revision": profile.revision} if profile else {}
 
 
+# One download at a time. Read by /config/models/download/progress.
+_progress: dict[str, object] = {}
+
+
 def _check_model_cached(model_id: str) -> tuple[str, str | None]:
+    light = model_store.LIGHT_MODELS.get(model_id)
+    if light is not None:
+        if model_store.installed(model_id):
+            return "installed", None
+        return "missing", f"Not on this computer. The download is {light.size / 1e6:.0f} MB."
     try:
         from huggingface_hub import scan_cache_dir, snapshot_download
     except Exception as exc:
@@ -49,6 +59,17 @@ def _check_model_cached(model_id: str) -> tuple[str, str | None]:
 
 
 def _download_model(model_id: str) -> None:
+    if model_id in model_store.LIGHT_MODELS:
+        def report(done: int, total: int) -> None:
+            _progress.update(model=model_id, done_bytes=done, total_bytes=total, finished=False)
+
+        try:
+            model_store.fetch(model_id, report)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        finally:
+            _progress["finished"] = True
+        return
     try:
         from huggingface_hub import snapshot_download
     except Exception as exc:
@@ -60,6 +81,9 @@ def _download_model(model_id: str) -> None:
 
 
 def _delete_model_cache(model_id: str) -> None:
+    if model_id in model_store.LIGHT_MODELS:
+        model_store.remove(model_id)
+        return
     try:
         from huggingface_hub import scan_cache_dir
     except Exception as exc:
@@ -86,7 +110,8 @@ def _resolve_managed_model(payload: ModelDownloadRequest, container: ServiceCont
         if kind == "embedding"
         else cfg.retrieval.reranker_model
     )
-    if model != expected_model:
+    # The light models are a fixed, pinned list, and one must be here before it can be chosen.
+    if model != expected_model and model not in model_store.LIGHT_MODELS:
         raise HTTPException(
             status_code=403,
             detail=f"{kind} model management is limited to the configured model",
@@ -284,7 +309,16 @@ def download_model(
 ):
     model = _resolve_managed_model(payload, container)
     _download_model(model)
+    # Search has been using keywords only. Load the new model and add the vectors.
+    container.retrieval_engine.start_loading(
+        retry=True, on_index_changed=container.orchestrator.sync_derived_from_retriever)
     return {"status": "ok", "model": model}
+
+
+@router.get("/models/download/progress")
+def download_progress() -> dict[str, object]:
+    """How far the current or last download of a light model is, in bytes."""
+    return dict(_progress)
 
 
 @router.post("/models/delete")

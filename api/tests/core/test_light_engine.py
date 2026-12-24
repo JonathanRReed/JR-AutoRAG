@@ -1,0 +1,290 @@
+"""Light models: background loading, int8 vectors, compact files. Needs no weights."""
+import asyncio
+import gc
+import hashlib
+import json
+import threading
+import time
+
+import numpy as np
+import pytest
+
+from app import embedding_profiles, model_store
+from app.core import hybrid_retrieval
+from app.core.bq_hybrid_retrieval import BQHybridRetrievalEngine
+from app.core.documents import DocumentStore
+from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
+from app.core.persistence import IndexPersistence, close_disk_caches
+
+MODELS = [m.model_id for m in model_store.LIGHT_MODELS.values() if m.dimensions]
+MODEL, OTHER_MODEL = MODELS[0], MODELS[1]
+TEXTS = [
+    "The lighthouse keeper repaired the lamp. It burned all night over the bay.",
+    "Bread rises because yeast makes gas. A warm kitchen speeds this up.",
+    "The treaty ended the war. Both sides signed it in spring.",
+]
+
+
+def vector(text: str, salt: str = "") -> np.ndarray:
+    seed = int.from_bytes(hashlib.sha256((salt + text).encode()).digest()[:4], "big")
+    row = np.random.default_rng(seed).standard_normal(384).astype(np.float32)
+    return row / np.linalg.norm(row)
+
+
+class FakeNetwork:
+    """Stands in for OnnxEmbedder. ``gate`` lets a test hold an encode call."""
+
+    def __init__(self, salt=""):
+        self.salt, self.calls, self.gate, self.entered = salt, 0, None, threading.Event()
+
+    def encode(self, texts, *, prompt="", **_):
+        self.calls += 1
+        self.entered.set()
+        if self.gate is not None:
+            assert self.gate.wait(10)
+        return np.stack([vector(t, self.salt) for t in texts])
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    monkeypatch.setenv("JR_DATA_DIR", str(tmp_path))
+    network = FakeNetwork()
+    monkeypatch.setattr(embedding_profiles, "load_embedder", lambda model_id: network)
+    store = DocumentStore(tmp_path / "docs.db")
+    documents = [store.add(title=f"Doc {i}", text=text) for i, text in enumerate(TEXTS)]
+    yield store, documents, network, monkeypatch
+    store.close()
+    close_disk_caches()
+
+
+def make(store, tmp_path, model=MODEL, load_models=False, cls=HybridRetrievalEngine):
+    return cls(store, HybridConfig(embedding_model=model, use_reranking=False),
+               persist_path=tmp_path / "indexes", load_models=load_models)
+
+
+def ask(engine, question, **kwargs):
+    return asyncio.run(engine.query(question, **kwargs))
+
+
+def assert_rows_match_passages(engine):
+    """Each stored row belongs to the passage at the same place."""
+    assert engine._embeddings.dtype == np.int8
+    assert len(engine._embeddings) == len(engine._chunks)
+    for row, (_, chunk) in zip(engine._embeddings, engine._chunks, strict=True):
+        cosine = row / np.linalg.norm(row.astype(np.float32)) @ vector(chunk.text)
+        assert cosine > 0.999
+
+
+def test_int8_rows_keep_the_ranking_of_float_vectors():
+    rows = np.stack([vector(str(i)) for i in range(5000)])
+    small, question = embedding_profiles.to_int8(rows), vector("question")
+    found = hybrid_retrieval._dot_rows(small, question) / hybrid_retrieval._row_norms(small)
+    exact = rows @ question
+    assert np.abs(found - exact).max() < 0.002
+    assert len(set(np.argsort(-found)[:20]) & set(np.argsort(-exact)[:20])) >= 19
+
+
+def test_search_answers_by_keywords_while_the_model_loads(world, tmp_path):
+    store, _, network, monkeypatch = world
+    release = threading.Event()
+    monkeypatch.setattr(embedding_profiles, "load_embedder", lambda model_id: release.wait(10) and network)
+    engine = make(store, tmp_path)
+    changes = []
+    engine.build()
+    engine.start_loading(on_index_changed=lambda: changes.append(1))
+    assert ask(engine, "yeast bread")[0].source_document_id == store.list()[1].id
+    assert engine.get_model_status()["embedding_model"]["status"] == "loading"
+    before = engine.get_corpus_version()
+    release.set()
+    assert engine.wait_for_models(10)
+    assert_rows_match_passages(engine)
+    assert changes == [1]
+    assert engine.get_model_status()["embedding_model"]["status"] == "ready"
+    assert engine.get_corpus_version() != before  # answers saved while loading are not reused
+    assert ask(engine, "yeast bread")[0].retrieval_method == "hybrid"
+
+
+def test_documents_can_change_while_vectors_are_made(world, tmp_path):
+    store, documents, network, _ = world
+    engine = make(store, tmp_path)
+    engine.build()
+    network.gate = threading.Event()
+    engine.start_loading()
+    assert network.entered.wait(10)
+    added = store.add(title="New", text="Glaciers carve valleys. The ice moves slowly downhill.")
+    engine.index_documents([added])
+    assert ask(engine, "glaciers carve")[0].source_document_id == added.id
+    network.gate.set()
+    assert engine.wait_for_models(10)
+    assert {doc_id for doc_id, _ in engine._chunks} == {d.id for d in documents} | {added.id}
+    assert_rows_match_passages(engine)
+    # What was saved is the new state, not the one encoding began with.
+    again = make(store, tmp_path)
+    assert again.load_index()
+    assert len(again._chunks) == len(engine._chunks)
+
+
+def test_missing_weights_say_so_and_recover_after_a_download(world, tmp_path):
+    store, _, network, monkeypatch = world
+
+    def missing(model_id):
+        raise model_store.ModelMissing("not here")
+
+    monkeypatch.setattr(embedding_profiles, "load_embedder", missing)
+    engine = make(store, tmp_path)
+    engine.start_loading(build=True)
+    assert engine.wait_for_models(10)
+    assert engine.get_model_status()["embedding_model"]["status"] == "missing"
+    assert ask(engine, "treaty war")[0].source_document_id == store.list()[2].id
+    monkeypatch.setattr(embedding_profiles, "load_embedder", lambda model_id: network)
+    engine.start_loading(retry=True)
+    assert engine.wait_for_models(10)
+    assert_rows_match_passages(engine)
+
+
+def test_a_new_model_never_reads_the_old_models_vectors(world, tmp_path):
+    store, _, network, monkeypatch = world
+    make(store, tmp_path, load_models=True).build()
+    changed = make(store, tmp_path, model=OTHER_MODEL)
+    assert not changed.load_index()
+    monkeypatch.setattr(embedding_profiles, "load_embedder", lambda model_id: FakeNetwork("other"))
+    changed.start_loading(build=True)
+    assert changed.wait_for_models(10)
+    row = changed._embeddings[0].astype(np.float32)
+    text = changed._chunks[0][1].text
+    assert row / np.linalg.norm(row) @ vector(text, "other") > 0.999
+
+
+def test_a_restart_reuses_saved_vectors_without_the_model(world, tmp_path):
+    store, _, network, _ = world
+    engine = make(store, tmp_path, load_models=True)
+    engine.build()
+    calls = network.calls
+    again = make(store, tmp_path)
+    assert again.load_index()
+    assert again._chunks == engine._chunks
+    np.testing.assert_array_equal(again._embeddings, engine._embeddings)
+    again.build()  # e.g. after a delete: unchanged passages come from the cache
+    assert network.calls == calls
+
+
+def test_saved_passages_are_places_not_text_and_reject_changed_text(world, tmp_path):
+    store, documents, _, _ = world
+    engine = make(store, tmp_path, load_models=True)
+    engine.build()
+    names = {path.name for path in (tmp_path / "indexes").iterdir()}
+    assert "default_tokenized.json" not in names  # the keyword index is built, not stored
+    assert b"lighthouse keeper" not in (tmp_path / "indexes" / "default_chunks.json").read_bytes()
+    files = IndexPersistence(tmp_path / "indexes")
+    sources = {d.id: d.text for d in documents}
+    assert files.load_dense_index("default", sources)[1] == engine._chunks
+    assert files.load_dense_index("default") == (None, None, None)
+    sources[documents[0].id] = sources[documents[0].id].replace("lamp", "door")
+    assert files.load_dense_index("default", sources) == (None, None, None)
+
+
+@pytest.mark.parametrize("change", [
+    lambda d: d["spans"][0].__setitem__(0, 99),
+    lambda d: d["spans"][0].__setitem__(3, 10**6),
+    lambda d: d["spans"].pop(),
+    lambda d: d.update(documents=["x"]),
+    lambda d: d.pop("text_sha256"),
+])
+def test_damaged_span_files_are_a_miss(world, tmp_path, change):
+    store, documents, _, _ = world
+    make(store, tmp_path, load_models=True).build()
+    path = tmp_path / "indexes" / "default_chunks.json"
+    data = json.loads(path.read_text())
+    change(data)
+    path.write_text(json.dumps(data))
+    sources = {d.id: d.text for d in documents}
+    assert IndexPersistence(tmp_path / "indexes").load_dense_index("default", sources) == (None, None, None)
+
+
+def test_index_saved_by_an_older_version_still_loads(world, tmp_path):
+    """Older versions wrote float32 rows, full passage text and the keyword index."""
+    store, _, _, monkeypatch = world
+    engine = make(store, tmp_path, model="")
+    engine._embedder = FakeNetwork()
+    engine.build()
+    files = IndexPersistence(tmp_path / "indexes")
+    metadata = files.load_dense_index("default", {d.id: d.text for d in store.list()})[2]
+    files.save_dense_index("default", engine._embeddings, engine._chunks, metadata)
+    files.save_sparse_index("default", engine._bm25, engine._tokenized_corpus, metadata)
+    old = make(store, tmp_path, model="")
+    assert old.load_index()
+    assert old._embeddings.dtype == np.float32
+    assert old._chunks == engine._chunks
+    assert ask(old, "yeast bread")
+
+
+def test_binary_index_is_built_when_vectors_arrive_late(world, tmp_path):
+    store, _, _, _ = world
+    engine = BQHybridRetrievalEngine(store, HybridConfig(embedding_model=MODEL, use_reranking=False),
+                                     bq_enabled=True, persist_path=None, load_models=False)
+    engine.build()
+    assert not engine._bq_ready
+    engine.start_loading()
+    assert engine.wait_for_models(10)
+    assert engine._bq_ready
+
+
+def test_light_fingerprints_follow_the_files():
+    prints = {embedding_profiles.embedding_fingerprint(model) for model in MODELS}
+    assert len(prints) == len(MODELS)
+    # Saved indexes of the earlier models depend on these exact values.
+    assert embedding_profiles.embedding_fingerprint("google/embeddinggemma-2").startswith("a5090e0ba23fba2a")
+
+
+def test_models_never_load_side_by_side_and_discarded_engines_load_nothing(world, tmp_path):
+    """Overlapping loads, one per service container, once filled the memory of a whole machine."""
+    store, _, network, monkeypatch = world
+    lock, first, release = threading.Lock(), threading.Event(), threading.Event()
+    loads, now, most = [], 0, 0
+
+    def load(model_id):
+        nonlocal now, most
+        with lock:
+            now += 1
+            most = max(most, now)
+            loads.append(model_id)
+        first.set()
+        assert release.wait(10)
+        with lock:
+            now -= 1
+        return network
+
+    monkeypatch.setattr(embedding_profiles, "load_embedder", load)
+    engines = [make(store, tmp_path) for _ in range(4)]
+    engines[0].start_loading()
+    assert first.wait(10)
+    for engine in engines[1:]:
+        engine.start_loading()
+    closed, kept = engines[1], engines[2]
+    closed.close(seconds=0)
+    waiting = engines[3]._loader
+    del engine, engines[3]
+    gc.collect()
+    release.set()
+    waiting.join(10)
+    for engine in (engines[0], closed, kept):
+        assert engine.wait_for_models(10)
+    assert most == 1
+    assert len(loads) == 2  # the first and the kept engine, not the closed or the discarded one
+    assert closed._embedder is None
+
+
+def test_closing_stops_encoding(world, tmp_path):
+    store, _, network, _ = world
+    engine = make(store, tmp_path)
+    engine.build()
+    network.gate = threading.Event()
+    engine.start_loading()
+    assert network.entered.wait(10)
+    engine.close(seconds=0)
+    network.gate.set()
+    began = time.monotonic()
+    assert engine.wait_for_models(10)
+    assert time.monotonic() - began < 5
+    engine.start_loading()
+    assert not engine.loading()

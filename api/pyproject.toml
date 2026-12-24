@@ -12,15 +12,15 @@ dependencies = [
   "pydantic==2.14.4",
   "httpx==0.29.0",
   "numpy==2.4.6",
-  "scikit-learn==1.9.1",
   "python-multipart==0.0.34",
   "pypdf==7.2.0",
   "python-docx==1.2.0",
   "pdf2image==1.17.1",
   "pytesseract==0.3.13",
   "rank-bm25>=0.2.2",
-  "langextract[openai]>=1.1.1",
   "huggingface-hub==1.33.0",
+  "onnxruntime>=1.23,<2 ; platform_machine != 'x86_64' or sys_platform != 'darwin'",
+  "tokenizers>=0.22,<1",
 ]
 
 [project.urls]
@@ -29,6 +29,9 @@ Source = "https://github.com/JonathanRReed/JR-AutoRAG"
 Issues = "https://github.com/JonathanRReed/JR-AutoRAG/issues"
 
 [project.optional-dependencies]
+langextract = [
+  "langextract[openai]>=1.1.1",
+]
 ml = [
   "docling>=2.48.0",
   "sentence-transformers[image]>=6.1.0,<7",

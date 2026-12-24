@@ -21,7 +21,11 @@ bun run dev:all
 
 Open the console at `http://localhost:3000`; the API uses `http://localhost:8000`. Ollama normally uses port `11434`, and LM Studio uses `1234`.
 
-`api:sync` includes ML extras for Docling and local embeddings. Scanned PDFs also need Tesseract and Poppler:
+`api:sync` installs the core packages, which include the runtime for the light search models. `bun run api:sync:ml` adds PyTorch, Docling and Sentence Transformers for layout-aware document parsing and the larger models. Neither command removes packages you already have.
+
+Nothing downloads a search model until you ask. `bun run models:get` fetches the ones your settings use; the Download button in Settings does the same. Until a model is there, search uses keywords only, and `/readyz` says so. The API answers while models load.
+
+Scanned PDFs also need Tesseract and Poppler:
 
 ```bash
 # macOS
@@ -119,17 +123,22 @@ preserving query-local retrieval scores for diagnostics.
 
 Embeddings power semantic retrieval: the encoder turns source chunks and queries
 into comparable vectors. They are separate from the chat/generation model and
-run locally through the optional ML runtime installed by `bun run api:sync`.
+run locally. The light models (Bekko a8m and a25m, Granite 97M, and the Ettin
+rerankers, which are English only) are int8 files for ONNX Runtime and need no
+PyTorch. Their files are pinned by revision, size and SHA-256, a broken download
+continues where it stopped, and they work offline afterwards. They are kept in
+`~/.cache/jr-autorag/models` (`%LOCALAPPDATA%\jr-autorag\models` on Windows), or
+in `JR_MODEL_DIR`. All other models need `bun run api:sync:ml`.
 
 New configurations use the pinned EmbeddingGemma 2 text profile. Settings also offers
 Harrier 0.6B as an alternative and Qwen3 Embedding 4B for higher-memory
 machines. These are curated options, not a guarantee of best quality on every
 corpus. Existing saved model selections, including legacy BGE, are preserved.
 Switching models requires rebuilding vectors; source documents are retained.
-The three profiles pin revisions, query/document prompts, dimensions, and
+Built-in profiles pin revisions, query/document prompts, dimensions, and
 normalization so incompatible vectors cannot share an index or cache.
 
-Built-in profiles use FP32 and automatic device selection. Set
+The larger built-in profiles use FP32 and automatic device selection. Set
 `AUTORAG_EMBEDDING_DEVICE=cpu` to force CPU. Qwen4B needs substantial memory
 (roughly 16 GB for FP32 weights alone, plus runtime/index overhead) and has not
 been inference-tested on this development machine. EmbeddingGemma 2 is text-only

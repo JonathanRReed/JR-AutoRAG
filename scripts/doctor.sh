@@ -152,11 +152,11 @@ check_api_dependencies() {
   if (cd "${API_DIR}" && "${py}" - <<'PY' >/dev/null 2>&1
 import importlib
 
-for module in ("fastapi", "pydantic", "httpx", "numpy", "sklearn"):
+for module in ("fastapi", "pydantic", "httpx", "numpy", "tokenizers"):
     importlib.import_module(module)
 PY
   ); then
-    add_check "api_dependencies" "pass" "Core API dependencies import successfully" "Checked FastAPI, Pydantic, httpx, NumPy, and scikit-learn."
+    add_check "api_dependencies" "pass" "Core API dependencies import successfully" "Checked FastAPI, Pydantic, httpx, NumPy, and tokenizers."
   else
     add_check "api_dependencies" "fail" "Core API dependencies are missing" "Run uv sync --project api --all-groups."
   fi

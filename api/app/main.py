@@ -169,6 +169,12 @@ async def lifespan(app: FastAPI):
         details={"event": "shutdown"},
     ))
 
+    logger.info("Stopping model loading and dropping the engine...")
+    try:
+        await asyncio.to_thread(container.close)
+    except Exception:
+        logger.warning("Could not close the service container cleanly", exc_info=True)
+
     logger.info("Closing document store...")
     if hasattr(container.document_store, "close"):
         with contextlib.suppress(Exception):
