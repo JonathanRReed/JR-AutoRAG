@@ -13,21 +13,9 @@ from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
 from app.core.providers import ProviderFactory
-from app.core.retrieval_evaluator import RetrievalEvaluator, RetrievalVerdict
 from app.core.smart_planner import PlanStep, RetrievalPlan
 from app.core.telemetry import TelemetryStore
 from app.schemas.config import AppConfig, RetrievalDefaults
-
-
-def test_heuristic_verdict_does_not_use_raw_retrieval_scores():
-    evaluator = RetrievalEvaluator()
-    results = [evaluator.evaluate_heuristic("Orion launch date", [
-        EvidenceChunk("a", "A", "Orion launch.", score),
-    ]) for score in [0.02, 1.0, 10.0, -100.0]]
-    assert len({result.verdict for result in results}) == 1
-    assert len({result.confidence for result in results}) == 1
-    assert results[0].verdict == RetrievalVerdict.AMBIGUOUS
-    assert results[0].confidence == pytest.approx(0.4 * (2 / 3) + 0.3)
 
 
 def test_compression_uses_text_relevance_and_stable_evidence_order():

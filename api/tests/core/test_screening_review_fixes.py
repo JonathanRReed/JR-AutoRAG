@@ -31,7 +31,6 @@ from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
 from app.core.providers import ProviderFactory
-from app.core.retrieval_evaluator import RetrievalEvaluator
 from app.core.source_screening import (
     SourceScreener,
     begin_screening_report,
@@ -421,13 +420,6 @@ async def test_citation_repair_frames_sources():
     )
     _assert_framed(provider.calls)
     assert result.verified_answer
-
-
-@pytest.mark.asyncio
-async def test_retrieval_evaluator_frames_context():
-    provider = _Recorder("VERDICT: CORRECT\nCONFIDENCE: 0.9\nREASONING: ok\nRELEVANT_PARTS: none\nSUGGESTED_QUERY: none")
-    await RetrievalEvaluator().evaluate_llm(QUESTION, _chunks(), provider)
-    _assert_framed(provider.calls)
 
 
 @pytest.mark.asyncio

@@ -58,7 +58,6 @@ from app.core.providers import (
     get_client,
     get_shared_client,
 )
-from app.core.retrieval_evaluator import RetrievalVerdict
 from app.core.source_screening import (
     analyze_evidence_cohort,
     apply_cohort_guard,
@@ -232,8 +231,6 @@ class TestPass1BugFixes:
         rules_relaxed = AbstentionRules(AbstentionConfig(enabled=True, abstain_on_low_coverage=False))
         res_relaxed = rules_relaxed.check(
             chunks=chunks,
-            retrieval_verdict=RetrievalVerdict.LOW_COVERAGE,
-            verdict_confidence=0.9,
             coverage_ratio=0.05,
             plan_coverage_ratio=0.05,
             score_scale="rrf",
