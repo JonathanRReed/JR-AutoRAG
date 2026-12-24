@@ -645,3 +645,182 @@ def test_garbled_or_failed_page_with_no_usable_ocr_is_unread_not_picture():
 
     failed_noise = settle(PdfPage(1, "", failed=True), "i | ~ rn", 0.2)
     assert failed_noise.state == "unread"
+
+
+def test_pdftotext_is_tried_when_pypdf_cannot_open_file(monkeypatch):
+    from app.core import ingest as ingest_mod
+
+    class BrokenReader:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("corrupt xref")
+
+    monkeypatch.setattr(ingest_mod, "PdfReader", BrokenReader)
+    monkeypatch.setattr(ingest_mod, "_count_pages", lambda source, timeout=None: 2)
+    pipeline = IngestPipeline(Mock(), Mock())
+    monkeypatch.setattr(
+        pipeline,
+        "_extract_pdf_text_pdftotext",
+        lambda content: "Recovered page one text\fRecovered page two text\f",
+    )
+    pages = pipeline._extract_pdf_pages(b"%PDF-1.4 broken")
+    assert [(p.number, p.text, p.engine, p.failed) for p in pages] == [
+        (1, "Recovered page one text", "pdftotext", False),
+        (2, "Recovered page two text", "pdftotext", False),
+    ]
+
+
+def test_pdftotext_matches_only_when_counts_agree_and_falls_back_to_single_page(monkeypatch):
+    from app.core import ingest as ingest_mod
+
+    pipeline = IngestPipeline(Mock(), Mock())
+    monkeypatch.setattr(
+        ingest_mod,
+        "read_pdf_pages",
+        lambda reader_cls, content: [PdfPage(1, "", failed=True), PdfPage(2, COVER)],
+    )
+    # 3 chunks after stripping one trailing \f != 2 pages -> must ask for page 1 only with -f 1 -l 1.
+    monkeypatch.setattr(
+        pipeline,
+        "_extract_pdf_text_pdftotext",
+        lambda content: "Part A\fPart B\fPage two\f",
+    )
+    single_calls: list[int] = []
+
+    def fake_single(content, page_number, *, timeout=None):
+        single_calls.append(page_number)
+        return "Full single-page text for page one\f"
+
+    monkeypatch.setattr(pipeline, "_extract_pdf_page_pdftotext", fake_single)
+    pages = pipeline._extract_pdf_pages(b"%PDF-1.4")
+    assert single_calls == [1]
+    assert pages[0].text == "Full single-page text for page one"
+    assert pages[0].engine == "pdftotext"
+    assert pages[0].failed is False
+    assert pages[1].text == COVER
+
+    # Trailing empty page ("Page one\f\f") removes ONE trailing \f -> 2 pages -> matches directly.
+    monkeypatch.setattr(
+        ingest_mod,
+        "read_pdf_pages",
+        lambda reader_cls, content: [PdfPage(1, "", failed=True), PdfPage(2, "")],
+    )
+    monkeypatch.setattr(pipeline, "_extract_pdf_text_pdftotext", lambda content: "Page one text\f\f")
+    single_calls.clear()
+    pages2 = pipeline._extract_pdf_pages(b"%PDF-1.4")
+    assert single_calls == []
+    assert pages2[0].text == "Page one text"
+    assert pages2[1].text == ""
+
+
+def test_docling_does_not_hide_unread_pages(tmp_path):
+    from app.core.document_parser import ParsedPage, ParserResult, build_preview_from_document_metadata
+    from app.core.documents import DocumentStore
+
+    content = pdf(("typed", COVER), ("scan", "The mooring fee is 340 euros"))
+    store = DocumentStore(tmp_path / "documents.db")
+    try:
+        pipeline = IngestPipeline(store, Mock())
+
+        # Case 1: Docling returns only the cover plus <!-- image --> -> must NOT replace or hide unread page 2.
+        pipeline._parser_router.parse = lambda c, m: ParserResult(
+            provider="docling",
+            engine="docling.DocumentConverter",
+            text=f"{COVER}\n<!-- image -->",
+            pages=[ParsedPage(1, text=f"{COVER}\n<!-- image -->")],
+            confidence=0.95,
+        )
+        r1 = pipeline.ingest_file("doc1.pdf", content, {"ocr_policy": "off"}, sync=True)
+        d1 = store.get(r1.document_id)
+        assert d1.metadata["pages_unread"] == "2"
+        assert float(d1.metadata["parser_confidence"]) < 0.5
+        p1 = build_preview_from_document_metadata(d1.metadata, d1.text)
+        assert p1["warnings"] == ["Page 2 of 2 holds text that was not read. Answers cannot use it."]
+        assert p1["page_count"] == 2
+
+        # Case 2: Docling has more text, but does NOT report reading page 2 -> keep pages_unread & warning.
+        pipeline._parser_router.parse = lambda c, m: ParserResult(
+            provider="docling",
+            engine="docling.DocumentConverter",
+            text=f"{COVER}\nAdditional text extracted from the document body.",
+            pages=[ParsedPage(1, text=f"{COVER}\nAdditional text extracted from the document body.")],
+            confidence=0.95,
+        )
+        r2 = pipeline.ingest_file("doc2.pdf", content, {"ocr_policy": "off"}, sync=True)
+        d2 = store.get(r2.document_id)
+        assert "Additional text extracted" in d2.text
+        assert d2.metadata["pages_unread"] == "2"
+        p2 = build_preview_from_document_metadata(d2.metadata, d2.text)
+        assert "Page 2 of 2 holds text that was not read. Answers cannot use it." in p2["warnings"]
+        assert p2["page_count"] == 2
+
+        # Case 3: Docling reports reading page 2 -> clears pages_unread and warning.
+        pipeline._parser_router.parse = lambda c, m: ParserResult(
+            provider="docling",
+            engine="docling.DocumentConverter",
+            text=f"{COVER}\n\nThe mooring fee is 340 euros",
+            pages=[ParsedPage(1, text=COVER), ParsedPage(2, text="The mooring fee is 340 euros")],
+            confidence=0.95,
+        )
+        r3 = pipeline.ingest_file("doc3.pdf", content, {"ocr_policy": "off"}, sync=True)
+        d3 = store.get(r3.document_id)
+        assert "pages_unread" not in d3.metadata
+        p3 = build_preview_from_document_metadata(d3.metadata, d3.text)
+        assert p3["warnings"] == []
+        assert p3["page_count"] == 2
+    finally:
+        store.close()
+
+
+def test_ingest_file_parser_exception_keeps_reading_warnings_and_page_count(tmp_path):
+    from app.core.document_parser import build_preview_from_document_metadata
+    from app.core.documents import DocumentStore
+
+    content = pdf(("typed", COVER), ("scan", "The fee"), ("typed", COVER))
+    store = DocumentStore(tmp_path / "documents.db")
+    try:
+        pipeline = IngestPipeline(store, Mock())
+        pipeline._parser_router.parse = Mock(side_effect=RuntimeError("parser boom"))
+        result = pipeline.ingest_file("broken-parser.pdf", content, {"ocr_policy": "off"}, sync=True)
+        doc = store.get(result.document_id)
+        preview = build_preview_from_document_metadata(doc.metadata, doc.text)
+        assert preview["warnings"] == ["Page 2 of 3 holds text that was not read. Answers cannot use it."]
+        assert preview["page_count"] == 3
+        assert doc.metadata["parser_page_count"] == "3"
+    finally:
+        store.close()
+
+
+def test_unopenable_pdf_and_multipage_preview_page_count(tmp_path):
+    from app.core.document_parser import build_preview_from_document_metadata
+    from app.core.documents import DocumentStore
+
+    writer = PdfWriter()
+    typed_page(writer, COVER)
+    writer.encrypt("secret")
+    encrypted = io.BytesIO()
+    writer.write(encrypted)
+
+    store = DocumentStore(tmp_path / "documents.db")
+    try:
+        pipeline = IngestPipeline(store, Mock())
+        pipeline._parser_router._prefer_docling = False
+
+        for name, raw in (("locked.pdf", encrypted.getvalue()), ("damaged.pdf", b"%PDF-1.4\nnot valid")):
+            res = pipeline.ingest_file(name, raw, {"ocr_policy": "off"}, sync=True)
+            doc = store.get(res.document_id)
+            preview = build_preview_from_document_metadata(doc.metadata, doc.text)
+            assert doc.metadata["extraction_method"] == "pdf_failed"
+            assert doc.metadata["pages_total"] == "0"
+            assert preview["page_count"] == 0
+            assert preview["warnings"] == [
+                "This PDF could not be read. It may be damaged or protected with a password."
+            ]
+
+        five_pages = pdf(*[("typed", f"Page {i} text. " + COVER) for i in range(1, 6)])
+        res5 = pipeline.ingest_file("five.pdf", five_pages, {"ocr_policy": "off"}, sync=True)
+        doc5 = store.get(res5.document_id)
+        preview5 = build_preview_from_document_metadata(doc5.metadata, doc5.text)
+        assert preview5["page_count"] == 5
+        assert doc5.metadata["parser_page_count"] == "5"
+    finally:
+        store.close()

@@ -54,6 +54,7 @@ class ParserResult:
     used_ocr: bool = False
     warnings: list[str] = field(default_factory=list)
     raw_metadata: dict[str, object] = field(default_factory=dict)
+    page_count: int | None = None
 
     def preview_payload(self, max_blocks: int = 80) -> dict[str, object]:
         pages = [
@@ -66,13 +67,14 @@ class ParserResult:
             }
             for page in self.pages[:20]
         ]
+        page_count = self.page_count if self.page_count is not None else len(self.pages)
         return {
             "parser_provider": self.provider,
             "parser_engine": self.engine,
             "confidence": self.confidence,
             "used_ocr": self.used_ocr,
             "warnings": self.warnings,
-            "page_count": len(self.pages),
+            "page_count": page_count,
             "block_count": len(self.blocks),
             "blocks": [asdict(block) for block in self.blocks[:max_blocks]],
             "pages": pages,
@@ -196,6 +198,8 @@ class DoclingDocumentParser:
         confidence = 0.95 if text.strip() else 0.0
         if status and "success" not in status.lower():
             confidence = min(confidence, 0.5)
+        docling_pages = raw_metadata.get("pages") if isinstance(raw_metadata, dict) else None
+        page_count = len(docling_pages) if isinstance(docling_pages, (dict, list)) and docling_pages else None
         return ParserResult(
             provider=self.name,
             engine="docling.DocumentConverter",
@@ -206,6 +210,7 @@ class DoclingDocumentParser:
             used_ocr=any(block.type == "ocr" for block in blocks),
             warnings=warnings,
             raw_metadata={"status": status, "docling": raw_metadata},
+            page_count=page_count,
         )
 
 
@@ -290,6 +295,10 @@ def parser_result_to_metadata(
             }
         )
         result.raw_metadata = merged
+        if result.page_count is None:
+            pages_total = extraction_metadata.get("pages_total", "")
+            if pages_total.isdigit():
+                result.page_count = int(pages_total)
     payload = result.preview_payload()
     block_types = sorted({block.type for block in result.blocks})
     headings = [block.text for block in result.blocks if block.type == "heading"][:20]
@@ -297,7 +306,7 @@ def parser_result_to_metadata(
         "parser_provider": result.provider,
         "parser_engine": result.engine,
         "parser_confidence": f"{result.confidence:.3f}",
-        "parser_page_count": str(len(result.pages)),
+        "parser_page_count": str(payload["page_count"]),
         "parser_block_count": str(len(result.blocks)),
         "parser_block_types": ",".join(block_types),
         "parser_headings_json": json.dumps(headings),
@@ -315,10 +324,17 @@ def build_preview_from_document_metadata(metadata: dict[str, str], text: str) ->
                 return payload
         except Exception:
             pass
-    return parser_result_from_text(
+    result = parser_result_from_text(
         text=text,
         provider=metadata.get("parser_provider", "native"),
         engine=metadata.get("parser_engine", "stored-text"),
         confidence=float(metadata.get("parser_confidence", "0.75") or 0.75),
         used_ocr=metadata.get("parser_used_ocr", "").lower() == "true",
-    ).preview_payload()
+    )
+    pages_total = metadata.get("pages_total", "")
+    if pages_total.isdigit():
+        result.page_count = int(pages_total)
+    from .pdf_pages import reading_warnings
+
+    result.warnings = reading_warnings(metadata)
+    return result.preview_payload()

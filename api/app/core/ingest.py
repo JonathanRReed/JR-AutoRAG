@@ -38,8 +38,19 @@ from .document_parser import DocumentParserRouter, parser_result_from_text, pars
 from .langextract_enricher import LangExtractEnricher
 from .local_first import LocalFirstRegistry
 from .markdown_text import is_markdown_upload, strip_markdown, without_markup_characters
-from .ocr import OCRRouter
-from .pdf_pages import PdfPage, read_pdf_pages, reading_confidence, reading_report, reading_warnings, text_score
+from .ocr import OCRRouter, PAGE_TIMEOUT_SECONDS, _count_pages, active_pdf_session, pdf_read_session
+from .pdf_pages import (
+    PdfPage,
+    is_garbled,
+    page_ranges,
+    parse_page_ranges,
+    read_pdf_pages,
+    readable_characters,
+    reading_confidence,
+    reading_report,
+    reading_warnings,
+    text_score,
+)
 from .prompt_guard import ThreatLevel, sanitize_at_ingest
 from .retrieval import RetrievalEngine
 from .source_screening import (
@@ -87,6 +98,21 @@ _INDEX_LOCK = Lock()
 _LANGEXTRACT_SYNTHETIC_BEGIN = "[[LANGEXTRACT_SYNTHETIC_FACTS_BEGIN]]"
 _LANGEXTRACT_SYNTHETIC_END = "[[LANGEXTRACT_SYNTHETIC_FACTS_END]]"
 logger = logging.getLogger(__name__)
+
+
+def _split_pdftotext_pages(raw: str) -> list[str]:
+    """Split pdftotext output into pages after removing at most one trailing form feed."""
+    if not raw:
+        return []
+    if raw.endswith("\f"):
+        raw = raw[:-1]
+    return raw.split("\f")
+
+
+def _strip_one_form_feed(raw: str) -> str:
+    if raw.endswith("\f"):
+        raw = raw[:-1]
+    return raw.strip("\n")
 
 
 @dataclass
@@ -293,16 +319,49 @@ class IngestPipeline:
             extraction_confidence = self._metadata_float(extraction_metadata, "extraction_confidence")
             try:
                 parser_result = self._parser_router.parse(content, meta)
+                has_unread = bool(extraction_metadata.get("pages_unread")) or (
+                    extraction_metadata.get("extraction_method") == "pdf_failed"
+                )
+                docling_clean = re.sub(r"<!--.*?-->", "", parser_result.text, flags=re.DOTALL)
+                docling_readable = 0 if is_garbled(docling_clean) else readable_characters(docling_clean)
+                our_readable = (
+                    0
+                    if extraction_metadata.get("extraction_method") == "pdf_failed"
+                    else readable_characters(text)
+                )
+                docling_has_more = docling_readable > our_readable
                 if (
                     parser_result.provider == "docling"
                     and parser_result.text.strip()
                     and parser_result.confidence >= extraction_confidence
+                    and (not has_unread or docling_has_more)
                 ):
                     text = parser_result.text
                     preview_result = parser_result
-                    # These describe the text that Docling's has just replaced.
+                    unread_numbers = parse_page_ranges(extraction_metadata.get("pages_unread", ""))
+                    docling_read_pages = {
+                        page.number
+                        for page in parser_result.pages
+                        if not is_garbled(page.text)
+                        and readable_characters(re.sub(r"<!--.*?-->", "", page.text, flags=re.DOTALL)) > 0
+                    }
+                    still_unread = sorted(unread_numbers - docling_read_pages)
                     for key in ("pages_ocr", "pages_unread", "pages_without_words", "pages_blank"):
                         meta.pop(key, None)
+                    if still_unread:
+                        meta["pages_unread"] = page_ranges(still_unread)
+                        total_str = meta.get("pages_total", "")
+                        if total_str.isdigit() and int(total_str) > 0:
+                            total = int(total_str)
+                            preview_result.confidence = min(
+                                preview_result.confidence,
+                                max(0.0, (total - len(still_unread)) / total),
+                            )
+                        for warning in reading_warnings(meta):
+                            if warning not in preview_result.warnings:
+                                preview_result.warnings.append(warning)
+                    elif meta.get("extraction_method") == "pdf_failed":
+                        meta["extraction_method"] = f"{parser_result.provider}_text"
                     if is_markdown_upload(meta):
                         # The stored text is the parser's from here on, not the
                         # Markdown extractor's, so its "#" lines are headings.
@@ -311,7 +370,7 @@ class IngestPipeline:
                     preview_result = parser_result_from_text(
                         text=text,
                         hash_headings=not is_markdown_upload(extraction_metadata),
-                        provider=parser_result.provider,
+                        provider="native" if parser_result.provider == "docling" else parser_result.provider,
                         engine=extraction_metadata.get("extraction_engine", parser_result.engine),
                         # The fallback parser never reads the file's format, so
                         # its own confidence says nothing about this text.
@@ -320,7 +379,12 @@ class IngestPipeline:
                         raw_metadata={"parser_warning": ",".join(parser_result.warnings)},
                     )
                     preview_result.warnings = reading_warnings(extraction_metadata)
-                meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
+                pages_total = meta.get("pages_total", "")
+                if pages_total.isdigit():
+                    total_int = int(pages_total)
+                    if total_int > 0 or preview_result.provider != "docling" or not docling_has_more:
+                        preview_result.page_count = total_int
+                meta.update(parser_result_to_metadata(preview_result, meta))
             except Exception as exc:
                 meta["parser_provider"] = meta.get("parser_provider", "native")
                 meta["parser_warning"] = str(exc)
@@ -333,7 +397,11 @@ class IngestPipeline:
                     used_ocr=str(extraction_metadata.get("ocr_used", "")).lower() == "true",
                     raw_metadata={"parser_warning": str(exc)},
                 )
-                meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
+                preview_result.warnings = reading_warnings(extraction_metadata)
+                pages_total = meta.get("pages_total", "")
+                if pages_total.isdigit():
+                    preview_result.page_count = int(pages_total)
+                meta.update(parser_result_to_metadata(preview_result, meta))
         return self.ingest_text(
             title=title,
             text=text,
@@ -756,7 +824,9 @@ class IngestPipeline:
             vision_model=self._read_vision_model(),
             vision_max_pages=self._read_vision_max_pages(),
         )
-        pages = router.read(content, self._extract_pdf_pages(content))
+        with pdf_read_session(content):
+            pages = self._extract_pdf_pages(content)
+            pages = router.read(content, pages)
 
         text = "\n".join(page.text for page in pages)
         engines = list(dict.fromkeys(page.engine for page in pages if page.text.strip()))
@@ -787,43 +857,110 @@ class IngestPipeline:
 
     def _extract_pdf_pages(self, content: bytes) -> list[PdfPage]:
         """Each page's text layer, from whichever reader gets more of it."""
-        pages = read_pdf_pages(_get_pdf_reader(), content)
-        weak = [page for page in pages if page.failed or text_score(page.text) < 0.5]
-        if weak:
-            # pdftotext ends every page with a form feed.
-            others = self._extract_pdf_text_pdftotext(content).split("\f")
-            if len(others) > len(pages):
-                for page in weak:
-                    other = others[page.number - 1]
-                    if text_score(other) > text_score(page.text):
-                        page.text, page.engine, page.failed = other.strip("\n"), "pdftotext", False
-        return pages
+        with pdf_read_session(content) as session:
+            pages = read_pdf_pages(_get_pdf_reader(), content)
+            if not pages:
+                # pypdf could not open the file: still try pdftotext before OCR.
+                others = _split_pdftotext_pages(self._extract_pdf_text_pdftotext(content))
+                count = _count_pages(session.temp_pdf.path, timeout=session.page_timeout_remaining())
+                if others and (count == 0 or len(others) == count):
+                    result: list[PdfPage] = []
+                    for number, raw_page in enumerate(others, 1):
+                        cleaned = raw_page.strip("\n")
+                        if cleaned and not is_garbled(cleaned):
+                            result.append(PdfPage(number, text=cleaned, engine="pdftotext", failed=False))
+                        else:
+                            result.append(PdfPage(number, text=cleaned, engine="pdftotext", failed=True))
+                    return result
+                if count > 0:
+                    pages = [PdfPage(number, failed=True) for number in range(1, count + 1)]
+                    self._fill_weak_pages_with_pdftotext_single(content, pages, session)
+                    return pages
+                return []
+
+            weak = [page for page in pages if page.failed or text_score(page.text) < 0.5]
+            if weak:
+                others = _split_pdftotext_pages(self._extract_pdf_text_pdftotext(content))
+                if len(others) == len(pages):
+                    for page in weak:
+                        other = others[page.number - 1]
+                        if text_score(other) > text_score(page.text):
+                            page.text, page.engine, page.failed = other.strip("\n"), "pdftotext", False
+                elif others:
+                    # Page counts disagreed (for example, an embedded form feed): ask per weak page.
+                    self._fill_weak_pages_with_pdftotext_single(content, weak, session)
+            return pages
+
+    def _fill_weak_pages_with_pdftotext_single(
+        self,
+        content: bytes,
+        weak_pages: list[PdfPage],
+        session: Any,
+    ) -> None:
+        for page in weak_pages:
+            remaining = session.page_timeout_remaining()
+            if remaining <= 0:
+                break
+            other = _strip_one_form_feed(
+                self._extract_pdf_page_pdftotext(content, page.number, timeout=remaining)
+            )
+            if text_score(other) > text_score(page.text):
+                page.text, page.engine, page.failed = other, "pdftotext", False
 
     def _extract_markdown(self, content: bytes) -> str:
         return strip_markdown(content.decode("utf-8", errors="ignore"))
 
     def _extract_pdf_text_pdftotext(self, content: bytes) -> str:
         """Fallback PDF extraction using pdftotext if installed."""
+        return self._run_pdftotext(content)
+
+    def _extract_pdf_page_pdftotext(
+        self,
+        content: bytes,
+        page_number: int,
+        *,
+        timeout: float | None = None,
+    ) -> str:
+        """Extract one page with pdftotext -f N -l N."""
+        return self._run_pdftotext(content, page_number=page_number, timeout=timeout)
+
+    def _run_pdftotext(
+        self,
+        content: bytes,
+        *,
+        page_number: int | None = None,
+        timeout: float | None = None,
+    ) -> str:
         try:
             pdftotext_bin = shutil.which("pdftotext")
             if not pdftotext_bin:
                 return ""
-            with tempfile.TemporaryDirectory() as tmpdir:
-                pdf_path = Path(tmpdir) / "input.pdf"
-                txt_path = Path(tmpdir) / "output.txt"
-                pdf_path.write_bytes(content)
-                result = subprocess.run(
-                    [pdftotext_bin, "-enc", "UTF-8", str(pdf_path), str(txt_path)],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if result.returncode != 0:
-                    return ""
-                if not txt_path.exists():
-                    return ""
-                return txt_path.read_text(encoding="utf-8", errors="ignore")
+            session = active_pdf_session()
+            effective_timeout = (
+                timeout
+                if timeout is not None
+                else (session.page_timeout_remaining() if session is not None else PAGE_TIMEOUT_SECONDS)
+            )
+            if effective_timeout <= 0:
+                return ""
+            with pdf_read_session(content) as active:
+                pdf_path = active.temp_pdf.path
+                with tempfile.TemporaryDirectory(prefix="jr-pdftotext-") as tmpdir:
+                    txt_path = Path(tmpdir) / "output.txt"
+                    cmd = [pdftotext_bin, "-enc", "UTF-8"]
+                    if page_number is not None:
+                        cmd.extend(["-f", str(page_number), "-l", str(page_number)])
+                    cmd.extend([str(pdf_path), str(txt_path)])
+                    result = subprocess.run(
+                        cmd,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=effective_timeout,
+                    )
+                    if result.returncode != 0 or not txt_path.exists():
+                        return ""
+                    return txt_path.read_text(encoding="utf-8", errors="ignore")
         except Exception:
             return ""
 
