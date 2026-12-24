@@ -39,6 +39,7 @@ from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
 from app.core.providers import (
+    ProviderError,
     CloudProvider,
     LMStudioProvider,
     ProviderFactory,
@@ -813,11 +814,11 @@ class TestProvidersFlareIngestOcrScreening:
             async def chat(self, messages, **kwargs):
                 raise RuntimeError("INTERNAL_SECRET_STACK_DETAIL_12345")
 
-        err_res = await flare.generate_with_flare(
-            query="q", initial_context="c", provider=FailingProvider(), retriever=DummyRetriever()
-        )
-        assert err_res.answer == PUBLIC_PROVIDER_ERROR_MESSAGE
-        assert "INTERNAL_SECRET_STACK_DETAIL_12345" not in err_res.answer
+        with pytest.raises(ProviderError) as caught:
+            await flare.generate_with_flare(
+                query="q", initial_context="c", provider=FailingProvider(), retriever=DummyRetriever()
+            )
+        assert str(caught.value) == PUBLIC_PROVIDER_ERROR_MESSAGE
 
     def test_ingest_docx_extracts_paragraphs_and_tables_and_skips_pdftotext_on_high_conf(self, tmp_path, monkeypatch):
         store = DocumentStore(tmp_path / "docs.db")

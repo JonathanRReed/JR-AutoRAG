@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### Opening the console contacts nobody else
+
+- **Answers no longer load pictures.** An answer that names one shows "Picture not loaded" and its description. The page also carries a content policy that accepts pictures, fonts and scripts only from the console itself, both under `bun start` and when `dist/` is served by another host.
+- **A link that leaves the console names its site**, as in "the policy (example.com)", because the words of a link can say anything.
+- **A missing page part no longer takes the chat down.** If the server was rebuilt while a tab was open, answers appear as plain text with a note to reload, and each new answer tries again.
+- **The fonts are part of the app.** Every page load used to ask Google for them.
+- **The first visit is 230 KB, down from 1,165 KB.** `bun start` now builds the console once, sends it compressed, loads the Markdown reader with the first answer, and lets the browser keep files whose content has not changed. Both figures are every byte Chromium received until the page was quiet, fonts included, with no API running, the same in three runs each.
+- **`bun start` runs `src/serve.ts`.** `src/index.ts` is the development server only. A missing file is now a 404 instead of the page.
+- **`bun run build` takes only `--outdir`.** It passed any other flag straight to Bun, and nothing used that. It empties that folder first, so it now refuses one that holds anything other than an earlier build. `--outdir src` used to delete `src`.
+
+### Tests no longer load the real search models
+
+On a computer that has the models, every API test that builds the app loaded about 3 GB, and a full test run could fill the memory. CI never showed it, because CI has no models. Now the tests run without them everywhere, as in CI, and a run that still passes 2 GB stops and names the test. Set `JR_TEST_REAL_MODELS=1` to test with the real models.
+
+### A failed model request is no longer saved as the answer
+
+When the model could not be reached, the text "Provider request failed; check server logs for details." was treated as an answer. It was cached, so the same question kept returning it after the model was back, and it was scored, retried and added to the conversation. Now:
+
+- **It is shown once and kept nowhere.** The text is not cached and not added to conversation memory. Ask again when the model is back and you get an answer. The trace still records the failed request.
+- **Its confidence is 0.** With the default settings it used to read 0.4. The console says that no model answered.
+- **A model that is down is asked once.** The checks after the answer no longer trigger more requests to it.
+- **A good draft survives.** If a second attempt to improve an answer fails, the first draft is returned with its own check results.
+- **Error texts saved by earlier versions are cleaned up.** One found in the answer cache is deleted and the question is answered again. One in a chat saved in the browser stays visible there, but is no longer sent to the model as an earlier answer.
+
+### Bun 1.5 and TypeScript 7.1
+
+The console now runs, builds and tests on Bun 1.5.0, and is checked with TypeScript 7.1.2. The package manager pin, the web container and its digest, CI, the lock file and `bun run doctor` all name the same release. An older Bun gets a warning from `doctor`, not a failure.
+
 ### An exam written from your own documents
 
 `/exam` builds a test from the stored documents with the local model, checks what search can and cannot find, compares up to eight search setups and applies one when asked. The console does not show it yet.

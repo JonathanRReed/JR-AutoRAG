@@ -49,6 +49,17 @@ class Trace:
 
 PUBLIC_PROVIDER_ERROR_MESSAGE = "Provider request failed; check server logs for details."
 
+
+def is_provider_error_answer(answer: Any) -> bool:
+    """True for the text shown when the model could not answer.
+
+    It is not an answer: it is never cached, remembered or sent back to a model.
+    Version 0.3.2 and older did cache it, so saved answers are checked too. A
+    screening notice may follow the text.
+    """
+    return isinstance(answer, str) and answer.startswith(PUBLIC_PROVIDER_ERROR_MESSAGE)
+
+
 # Recorded in place of the answer of a request that a document delete overtook.
 ANSWER_NOT_KEPT = "Not kept: a document was deleted while this answer was being written."
 
