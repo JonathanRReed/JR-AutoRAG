@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends
 
 from ..core import retention
 from ..core.install_report import build_install_report
+from ..core.local_first import current_original_pages_state
 from ..core.security_posture import build_security_posture
 from ..routers.evaluation import get_eval_run_store
 from ..schemas.health import ReadinessResponse
@@ -19,8 +20,10 @@ router = APIRouter(prefix="/install", tags=["install"])
 async def get_install_report(container: ServiceContainer = Depends(get_container)) -> InstallReportResponse:
     """Return a redacted client handoff report for the current local install."""
     readiness = ReadinessResponse.model_validate(container.orchestrator.get_readiness_status())
+    pii_redaction = container.orchestrator.pii_redaction_state()
     security = build_security_posture(
-        pii_redaction=container.orchestrator.pii_redaction_state(),
+        pii_redaction=pii_redaction,
+        original_pages=current_original_pages_state(container),
         retention=retention.status(container),
         deployment_profile=container.config_store.read().deployment_profile.value,
     )
