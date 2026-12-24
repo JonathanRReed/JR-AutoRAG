@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .hybrid_retrieval import HybridRetrievalEngine
     from .providers import LLMProvider
+from .providers import ProviderError
 from .telemetry import PUBLIC_PROVIDER_ERROR_MESSAGE
 from .uncertainty_monitor import (
     UNCERTAINTY_PATTERNS,
@@ -221,12 +222,7 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                 full_response = await provider.chat(messages)
             except Exception as exc:
                 logger.warning("FLARE generation failed: %s", type(exc).__name__)
-                return FLAREResult(
-                    answer=PUBLIC_PROVIDER_ERROR_MESSAGE,
-                    steps=[],
-                    total_retrievals=0,
-                    total_chunks_used=0,
-                )
+                raise ProviderError(PUBLIC_PROVIDER_ERROR_MESSAGE) from exc
 
             sentences = self._split_sentences(full_response)
             context_tokens = tokenize_evidence_terms(current_context)
