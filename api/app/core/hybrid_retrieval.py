@@ -813,7 +813,11 @@ class HybridRetrievalEngine:
                 raise _ReconfigurationRejected("Index-affecting changes require rebuilding the index")
             self._config = config
 
-            if previous.embedding_model != config.embedding_model:
+            # A hosted model holds a copy of the API key, which may have been changed or removed.
+            if (
+                previous.embedding_model != config.embedding_model
+                or EmbeddingModelPreset.get_info(config.embedding_model).get("requires_api")
+            ):
                 self._embedder = None
                 self._embedder_failed = False
             if (

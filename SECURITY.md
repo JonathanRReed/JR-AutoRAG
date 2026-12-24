@@ -92,7 +92,7 @@ Never store API keys (OpenAI, Anthropic, etc.) in plain configuration files.
    export AUTORAG_VAULT_KEY="your-encryption-passphrase"
    ```
 
-A key typed in the console goes to the keychain or the vault, or it is not saved at all: when both fail, the save is refused and the message says so. Versions up to 0.3.2 wrote the key to `config.json` in that case. Such a key moves to secure storage at the next start where that works. Until then the log names it.
+A key typed in the console goes to the keychain, or to the vault on a computer without one. If that fails, the save is refused and the message says so. Versions up to 0.3.2 wrote the key to `config.json` in that case. Such a key moves to secure storage at the next start where that works. Until then the log names it.
 
 **Removing a key.** Settings lists the saved provider keys by name, each with a Remove button (`DELETE /config/provider-keys/{name}`, admin scope). A key set as an environment variable is removed where it was set. With the keychain, only keys for the providers above and for providers in the saved configuration are listed, because a keychain can't be searched by app. Remove others in the keychain itself, under the service name `jr-autorag`.
 

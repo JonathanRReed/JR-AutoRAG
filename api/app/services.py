@@ -178,62 +178,88 @@ class ServiceContainer:
 
         vault = get_secrets_vault()
 
-        # Keys an older version left in config.json. At start (no ``existing``)
-        # every key in the file is one of those.
-        on_disk = {
-            _infer_secret_key_name(provider.name, str(provider.base_url)): (provider.api_key or "").strip()
-            for provider in _providers(existing or cfg)
-            if (provider.api_key or "").strip()
-        }
+        def keys_in(config: AppConfig) -> Iterator[tuple[str, ProviderConfig, str]]:
+            for provider in _providers(config):
+                if key := (provider.api_key or "").strip():
+                    yield _infer_secret_key_name(provider.name, str(provider.base_url)), provider, key
 
-        def sanitize_provider(provider):
+        # Keys an older version left in config.json, the active provider's first.
+        # At start (no ``existing``) every key in the file is one of those.
+        left_over: dict[str, list[str]] = {}
+        for name, _, key in keys_in(existing or cfg):
+            if key not in left_over.setdefault(name, []):
+                left_over[name].append(key)
+
+        typed: set[str] = set()
+        for name, provider, key in keys_in(cfg):
+            if name in typed or key in left_over.get(name, ()):
+                continue
+            try:
+                vault.set(name, key)
+            except Exception as exc:
+                raise ProviderKeyNotSavedError(provider.name, name) from exc
+            typed.add(name)
+
+        # The rest move to secure storage, unless a new key has just replaced them.
+        kept_in_file: set[str] = set()
+        for name, keys in left_over.items():
+            if name in typed:
+                continue
+            try:
+                vault.set(name, keys[0])
+            except Exception as exc:
+                kept_in_file.add(name)
+                logger.warning(
+                    "%s is still in config.json as plain text: secure storage failed (%s).", name, type(exc).__name__,
+                )
+            else:
+                if len(keys) > 1:
+                    logger.warning("config.json held %d different keys for %s. Only the first was kept.", len(keys), name)
+
+        def without_stored_key(provider: ProviderConfig | None) -> ProviderConfig | None:
             if provider is None:
                 return None
-            key_name = _infer_secret_key_name(provider.name, str(provider.base_url))
-            left_over = on_disk.get(key_name)
-            key = (provider.api_key or "").strip() or left_over
-            if key:
-                try:
-                    vault.set(key_name, key)
-                except Exception as exc:
-                    if key != left_over:
-                        raise ProviderKeyNotSavedError(provider.name, key_name) from exc
-                    # It is in the file already. Dropping it would lose it.
-                    logger.warning(
-                        "The key for %s is still in config.json as plain text: secure storage failed (%s).",
-                        provider.name, type(exc).__name__,
-                    )
-                    return provider.model_copy(update={"api_key": key})
-            return provider.model_copy(update={"api_key": None})
+            name = _infer_secret_key_name(provider.name, str(provider.base_url))
+            key = (provider.api_key or "").strip() or left_over[name][0] if name in kept_in_file else None
+            return provider.model_copy(update={"api_key": key})
 
-        sanitized_provider = sanitize_provider(cfg.provider)
-        sanitized_profiles = [
-            profile.model_copy(update={"provider": sanitize_provider(profile.provider)})
-            for profile in cfg.provider_profiles
-        ]
-
-        return cfg.model_copy(
-            update={"provider": sanitized_provider, "provider_profiles": sanitized_profiles}
-        )
+        return cfg.model_copy(update={
+            "provider": without_stored_key(cfg.provider),
+            "provider_profiles": [
+                profile.model_copy(update={"provider": without_stored_key(profile.provider)})
+                for profile in cfg.provider_profiles
+            ],
+        })
 
     def prepare_config_for_storage(self, cfg: AppConfig) -> AppConfig:
         """Store any secrets in vault and redact them from config."""
         current = self.config_store.read()
-        return self._sanitize_config(cfg, existing=current)
+        sanitized = self._sanitize_config(cfg, existing=current)
+        chosen, before = (
+            provider and (provider.name, str(provider.base_url)) for provider in (sanitized.provider, current.provider)
+        )
+        if chosen and chosen != before:
+            # Say so now, not at the first question. Other settings can still be saved after a key was removed.
+            ProviderFactory().build(sanitized.provider).require_key()
+        return sanitized
 
     def provider_keys(self) -> list[dict[str, Any]]:
         """Names of the provider keys in use or saved here, never their values."""
+        from .core.hybrid_retrieval import EmbeddingModelPreset
         from .core.providers import _infer_secret_key_name
         from .core.secrets_vault import get_secrets_vault
 
         vault = get_secrets_vault()
         used_by: dict[str, set[str]] = {}
         in_config: set[str] = set()
-        for provider in _providers(self.config_store.read()):
+        cfg = self.config_store.read()
+        for provider in _providers(cfg):
             name = _infer_secret_key_name(provider.name, str(provider.base_url))
             used_by.setdefault(name, set()).add(provider.name)
             if provider.api_key:
                 in_config.add(name)
+        if EmbeddingModelPreset.get_info(cfg.retrieval.embedding_model).get("requires_api"):
+            used_by.setdefault("OPENAI_API_KEY", set()).add("OpenAI search model")
         rows = [
             {
                 "name": name,

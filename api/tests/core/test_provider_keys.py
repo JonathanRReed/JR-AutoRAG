@@ -1,5 +1,6 @@
 """Provider keys: stored securely or refused, and removable."""
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -8,7 +9,9 @@ from fastapi.testclient import TestClient
 
 from app.core import secrets_vault
 from app.core.config_store import ConfigStore
-from app.core.providers import _infer_secret_key_name, resolve_provider_api_key
+from app.core.documents import DocumentStore
+from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
+from app.core.providers import ProviderError, ProviderFactory, _infer_secret_key_name
 from app.core.secrets_vault import EncryptedVaultBackend, SecretsVault
 from app.routers import audit_trail
 from app.routers import config as config_routes
@@ -17,6 +20,7 @@ from app.services import ServiceContainer, get_container
 
 OPENAI = {"name": "OpenAI", "base_url": "https://api.openai.com/v1"}
 HOUSE = {"name": "House", "base_url": "https://models.example.org/v1"}
+OLLAMA_CLOUD = {"name": "Ollama Cloud", "base_url": "https://ollama.com"}
 HOUSE_KEY = _infer_secret_key_name(**HOUSE)
 
 
@@ -39,7 +43,7 @@ def keys(tmp_path, monkeypatch):
 
     def apply_config(cfg, persist=None):
         # What the real one does with a key: build the provider from the config, then save.
-        container.running = resolve_provider_api_key(cfg.provider.name, str(cfg.provider.base_url), cfg.provider.api_key)
+        container.running = ProviderFactory().build(cfg.provider)
         return persist() if persist else cfg
 
     container.apply_config = apply_config
@@ -101,7 +105,7 @@ def test_a_key_left_in_the_file_by_an_older_version_survives_and_moves(keys, mon
         assert keys.container._sanitize_config(old).provider.api_key == "sk-old"
         assert keys.save(OPENAI).status_code == 200
         assert "sk-old" in keys.file()
-        assert "sk-old" not in caplog.text and "OpenAI" in caplog.text
+        assert "sk-old" not in caplog.text and "OPENAI_API_KEY" in caplog.text
         # A new one is still refused.
         assert keys.save({**OPENAI, "api_key": "sk-new"}).status_code == 400
         assert "sk-new" not in keys.file()
@@ -123,14 +127,14 @@ def test_a_saved_key_is_listed_by_name_and_can_be_removed(keys):
     listed = keys.client.get("/config/provider-keys")
     assert listed.json() == [{"name": HOUSE_KEY, "used_by": ["House"], "saved": True, "from_environment": False}]
     assert "house-secret" not in listed.text
-    assert keys.container.running == "house-secret"
+    assert keys.container.running.api_key == "house-secret"
 
     # An empty field means "unchanged", not "delete".
     assert keys.save({**HOUSE, "api_key": ""}).status_code == 200
     assert keys.vault.get(HOUSE_KEY) == "house-secret"
 
     assert keys.client.delete(f"/config/provider-keys/{HOUSE_KEY}").json() == []
-    assert keys.container.running is None
+    assert keys.container.running.api_key is None
     assert EncryptedVaultBackend(vault_path=keys.path / "secrets.vault").get(HOUSE_KEY) is None
     assert keys.records[-1] == {"source": "remove_provider_key", "key_name": HOUSE_KEY}
     assert keys.client.delete(f"/config/provider-keys/{HOUSE_KEY}").status_code == 404
@@ -166,3 +170,80 @@ def test_a_key_the_keychain_will_not_let_go_is_reported(keys, monkeypatch):
     assert response.status_code == 500
     assert "could not be removed" in response.json()["detail"]
     assert "stuck" not in response.text
+
+
+def with_profile(active_key, profile_key):
+    """What an older version could leave in config.json: two keys for one address."""
+    return AppConfig(
+        deployment_profile=DeploymentProfile.CLOUD_ACCELERATED,
+        provider=ProviderConfig(**OPENAI, api_key=active_key),
+        provider_profiles=[ProviderProfile(name="work", provider=ProviderConfig(**OPENAI, api_key=profile_key))],
+    )
+
+
+def test_removing_the_ollama_cloud_key_leaves_an_app_that_runs_and_starts(keys):
+    assert keys.save({**OLLAMA_CLOUD, "api_key": "oc-secret"}).status_code == 200
+    assert keys.client.delete("/config/provider-keys/OLLAMA_API_KEY").json() == []
+    assert keys.container.running.api_key is None
+    # The next start builds this same provider. It may only fail when it is asked something.
+    provider = ProviderFactory().build(keys.container.config_store.read().provider)
+    with pytest.raises(ProviderError, match="requires an API key"):
+        asyncio.run(provider.chat([{"role": "user", "content": "hi"}]))
+    # Another setting can still be saved.
+    assert keys.save(OLLAMA_CLOUD, retrieval={"top_k": 7}).status_code == 200
+
+
+def test_choosing_ollama_cloud_without_a_key_is_still_refused_at_once(keys):
+    before = keys.file()
+    response = keys.save(OLLAMA_CLOUD)
+    assert response.status_code == 400
+    assert "requires an API key" in response.json()["detail"]
+    assert keys.file() == before
+
+
+def test_two_old_keys_for_one_address_do_not_stop_the_start(keys, monkeypatch, caplog):
+    old = with_profile("sk-active", "sk-profile")
+    with monkeypatch.context() as broken:
+        broken.setattr(keys.vault, "_vault", None)
+        kept = keys.container._sanitize_config(old)
+        assert kept.model_dump() == old.model_dump()
+    moved = keys.container._sanitize_config(old)
+    assert (moved.provider.api_key, moved.provider_profiles[0].provider.api_key) == (None, None)
+    assert keys.vault.get("OPENAI_API_KEY") == "sk-active"
+    assert "2 different keys for OPENAI_API_KEY" in caplog.text and "sk-" not in caplog.text
+
+
+def test_an_old_key_never_replaces_the_one_just_typed(keys):
+    old = with_profile("sk-old", "sk-old")
+    keys.container.config_store.write(old)
+    profiles = [{"name": "work", "provider": OPENAI}]
+    assert keys.save({**OPENAI, "api_key": "sk-new"}, provider_profiles=profiles).status_code == 200
+    assert keys.vault.get("OPENAI_API_KEY") == "sk-new"
+    assert "sk-" not in keys.file()
+
+
+def test_an_old_key_is_kept_when_another_provider_is_chosen(keys):
+    keys.container.config_store.write(with_profile("sk-old", "sk-old"))
+    assert keys.save({**HOUSE, "api_key": "house-secret"}).status_code == 200
+    assert keys.vault.get("OPENAI_API_KEY") == "sk-old"
+    assert "sk-old" not in keys.file()
+
+
+def test_search_lets_go_of_a_removed_openai_key(keys, monkeypatch, tmp_path):
+    monkeypatch.setattr("app.core.hybrid_retrieval.get_secrets_vault", lambda: keys.vault)
+    keys.vault.set("OPENAI_API_KEY", "sk-first")
+    config = HybridConfig(embedding_model="text-embedding-3-large", use_reranking=False)
+    engine = HybridRetrievalEngine(DocumentStore(tmp_path / "documents.db"), config, persist_path=tmp_path / "indexes")
+    engine._init_models()
+    assert engine._embedder.api_key == "sk-first"
+    keys.vault.set("OPENAI_API_KEY", "sk-second")
+    engine.reconfigure(config)
+    assert engine._embedder.api_key == "sk-second"
+    keys.vault.delete("OPENAI_API_KEY")
+    engine.reconfigure(config)
+    assert engine._embedder is None
+
+    cfg = AppConfig(retrieval={"embedding_model": "text-embedding-3-large"})
+    keys.container.config_store.write(cfg)
+    keys.vault.set("OPENAI_API_KEY", "sk-third")
+    assert keys.client.get("/config/provider-keys").json()[0]["used_by"] == ["OpenAI search model"]
