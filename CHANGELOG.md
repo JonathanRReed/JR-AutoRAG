@@ -25,6 +25,8 @@ Original PDF pages used to be blocked whenever personal-detail redaction was on,
 
 On a computer that has the models, every API test that builds the app loaded about 3 GB, and a full test run could fill the memory. CI never showed it, because CI has no models. Now the tests run without them everywhere, as in CI, and a run that still passes 2 GB stops and names the test. Set `JR_TEST_REAL_MODELS=1` to test with the real models.
 
+Tests also can't reach Ollama or LM Studio on the computer they run on. A test that built a knowledge graph used to find a real model there and call it.
+
 ### A failed model request is no longer saved as the answer
 
 When the model could not be reached, the text "Provider request failed; check server logs for details." was treated as an answer. It was cached, so the same question kept returning it after the model was back, and it was scored, retried and added to the conversation. Now:
