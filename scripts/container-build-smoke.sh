@@ -6,6 +6,7 @@ API_IMAGE="${API_IMAGE:-jr-autorag-api:local}"
 WEB_IMAGE="${WEB_IMAGE:-jr-autorag-web:local}"
 API_PORT="${API_PORT:-8017}"
 WEB_PORT="${WEB_PORT:-3017}"
+SKIP_BUILD="${JR_CONTAINER_SMOKE_SKIP_BUILD:-0}"
 API_CONTAINER="jr-autorag-api-smoke-$$"
 WEB_CONTAINER="jr-autorag-web-smoke-$$"
 NETWORK_NAME="jr-autorag-smoke-$$"
@@ -46,7 +47,11 @@ need docker
 need curl
 need python3
 
-docker build -t "${API_IMAGE}" "${ROOT_DIR}/api"
+if [[ "${SKIP_BUILD}" != "1" ]]; then
+  docker build -t "${API_IMAGE}" "${ROOT_DIR}/api"
+else
+  docker image inspect "${API_IMAGE}" >/dev/null
+fi
 docker run --rm "${API_IMAGE}" python -c "from app.main import app; print('api_container_import=pass')"
 docker network create "${NETWORK_NAME}" >/dev/null
 docker run -d --rm --network "${NETWORK_NAME}" --name "${API_CONTAINER}" -p "127.0.0.1:${API_PORT}:8000" "${API_IMAGE}" >/dev/null
@@ -69,7 +74,11 @@ if ready.get("ready") is not True:
     raise SystemExit(f"unexpected readyz response: {ready}")
 PY
 
-docker build -t "${WEB_IMAGE}" -f "${ROOT_DIR}/Dockerfile.web" "${ROOT_DIR}"
+if [[ "${SKIP_BUILD}" != "1" ]]; then
+  docker build -t "${WEB_IMAGE}" -f "${ROOT_DIR}/Dockerfile.web" "${ROOT_DIR}"
+else
+  docker image inspect "${WEB_IMAGE}" >/dev/null
+fi
 docker run -d --rm \
   --network "${NETWORK_NAME}" \
   --name "${WEB_CONTAINER}" \
