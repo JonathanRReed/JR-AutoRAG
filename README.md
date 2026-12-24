@@ -10,7 +10,7 @@ In the [December 14 SciFact comparison](docs/scifact-2026-12-14.md), hybrid retr
 
 ## Start locally
 
-Requires Bun 1.4+, Python 3.11+, and uv 0.12+.
+Requires Bun 1.5+, Python 3.11+, and uv 0.12+.
 
 ```bash
 bun install

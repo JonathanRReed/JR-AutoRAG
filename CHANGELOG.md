@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Bun 1.5 and TypeScript 7.1
+
+The console now runs, builds and tests on Bun 1.5.0, and is checked with TypeScript 7.1.2. The package manager pin, the web container and its digest, CI, the lock file and `bun run doctor` all name the same release. An older Bun gets a warning from `doctor`, not a failure.
+
 ### A hallucination check that crashes no longer counts as a pass
 
 When the hallucination firewall raised an error, the answer still went out, which is right, but the trace and `metrics.firewall_pass_rate` reported a pass rate of 1.0, the same as a clean pass. Now:
