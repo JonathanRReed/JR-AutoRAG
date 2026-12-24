@@ -167,6 +167,7 @@ class ServiceContainer:
         if state.get_orchestrator() is self.orchestrator:
             state.set_orchestrator(None)
         forget_corpus_health_checker()
+        self.orchestrator.release_artifact_builder()
         for name in ("retrieval_engine", "gatherer", "ingest", "orchestrator"):
             del self.__dict__[name]
         engine.close(seconds)

@@ -16,7 +16,9 @@ from fastapi.testclient import TestClient
 
 from app import model_store, services, state
 from app.core import hybrid_retrieval
+from app.core.artifact_builder import get_artifact_builder
 from app.core.hybrid_retrieval import HybridConfig
+from app.core.source_screening import POLICY_WITHHOLD
 from app.embedding_profiles import DEFAULT_EMBEDDING_MODEL
 
 LOADER = "autorag-model-loader"
@@ -104,6 +106,8 @@ def test_closed_containers_leave_no_loader_engine_or_model(slow, tmp_path):
     assert [ref() for ref in engines] == [None] * 5
     assert slow.in_use() == []
     assert state.get_orchestrator() is None
+    # The shared artifact builder held the last engine through its screener. It must still screen.
+    assert get_artifact_builder()._source_screener.policy() == POLICY_WITHHOLD
 
 
 def test_containers_closed_during_a_load_stop_before_the_next_one(slow, tmp_path):

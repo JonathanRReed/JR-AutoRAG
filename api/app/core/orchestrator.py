@@ -828,6 +828,14 @@ class Orchestrator:
                 self._graph_scope_document_ids = None
             self._sync_artifact_status()
 
+    def release_artifact_builder(self) -> None:
+        """Cut the link from the process-wide artifact builder back to this orchestrator.
+
+        The builder keeps a screener with the strictest policy: without one, a build would screen nothing.
+        """
+        if getattr(self._artifact_builder, "_source_screener", None) is self._source_screener:
+            self._artifact_builder.set_source_screener(SourceScreener(self._document_store))
+
     def set_planner(self, planner: Planner) -> None:
         self._planner = planner
 
