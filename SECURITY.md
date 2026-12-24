@@ -32,7 +32,9 @@ JR AutoRAG uses API key authentication with SHA-256 hashing. Keys are never stor
 
 **Environment Variables:**
 - `AUTORAG_AUTH_ENABLED`: Set to `true` to enable authentication
-- `AUTORAG_API_KEYS`: Comma-separated list of valid API keys
+- `AUTORAG_API_KEYS`: Comma-separated keys with all rights
+- `AUTORAG_WRITE_KEYS`: Comma-separated keys that can ask questions and add documents
+- `AUTORAG_READ_KEYS`: Comma-separated keys that can only read and ask questions
 
 **Using API Keys:**
 
@@ -50,17 +52,23 @@ api_key = secrets.token_urlsafe(32)
 print(api_key)  # e.g., "Ak7_xP9m2Lq..."
 ```
 
-### Role-Based Access Control (RBAC)
+### What each key may do
 
-API keys have associated scopes that control access:
+The setting a key is listed in decides its rights:
 
-| Scope | Access |
-|-------|--------|
-| `read` | Query/monitoring/read-only endpoints |
-| `write` | Document ingest/update/delete and write actions |
-| `admin` | Config/admin/ragfuzz/cache/artifact build controls |
+| Setting | The key can |
+|---------|-------------|
+| `AUTORAG_READ_KEYS` | ask questions, list and read the documents open to it, see totals such as query counts |
+| `AUTORAG_WRITE_KEYS` | also add documents, and replace or delete the ones it owns |
+| `AUTORAG_API_KEYS` | do everything: read every document, change settings, start evaluations, clear caches, see traces and logs |
 
-By default, keys from `AUTORAG_API_KEYS` have all scopes.
+A key listed in more than one setting gets the smallest of those rights, and the log says so. The console's settings pages need a key with all rights.
+
+**Which documents a key can read.** Each document has an owner, the key that added it. While keys are required, a new document is readable by its owner and by keys with all rights. Set `AUTORAG_ACL_NEW_DOC_PUBLIC=true` to let every key read new documents. Documents added while no key was required are readable by every key, and so is a document without an access rule, unless `AUTORAG_ACL_DEFAULT_PUBLIC=false`.
+
+**When you upgrade.** Keys in `AUTORAG_API_KEYS` keep working and keep all rights, as in every version so far. Nothing is narrowed for you. If you gave such a key to someone who should not have all rights, move it to `AUTORAG_READ_KEYS` or `AUTORAG_WRITE_KEYS` and restart the API. The key itself stays the same, so it still owns the documents it added.
+
+**The access file.** The rules are in `document_acls.json` in the data directory. If that file is damaged or can't be read, the API does not start, names the file and leaves it as it is. Repair it or put back a copy from a backup.
 
 ## Secrets Management
 

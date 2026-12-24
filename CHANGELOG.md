@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Keys with fewer rights, and an access file that fails closed
+
+- **You can give out a key that is not an administrator.** Keys in the new settings `AUTORAG_READ_KEYS` and `AUTORAG_WRITE_KEYS` can read and ask, or also add documents. They see only the documents open to them. **On upgrade:** keys in `AUTORAG_API_KEYS` keep working and keep all rights, so move a key to one of the new settings if its holder should have less. `SECURITY.md` lists what each kind can do.
+- **Pages that show text, titles or folder names from every document need a key with all rights:** the graph and tree data, the corpus report, the watched folders, the detailed health report with its live stream, and the questions inside a test set.
+- **A damaged access file stops the API from starting.** The message names the file, which stays as it is, so you can repair it or put back a copy.
+
 ### Opening the console contacts nobody else
 
 - **Answers no longer load pictures.** An answer that names one shows "Picture not loaded" and its description. The page also carries a content policy that accepts pictures, fonts and scripts only from the console itself, both under `bun start` and when `dist/` is served by another host.

@@ -763,9 +763,9 @@ def test_watcher_endpoints_scopes_and_sse_stream(isolated_env, tmp_path: Path) -
     client, container, _, _ = isolated_env
 
     # Route scopes match contract
-    assert _resolve_required_scope("/monitoring/watchers", "GET") == "read"
+    assert _resolve_required_scope("/monitoring/watchers", "GET") == "admin"
     assert _resolve_required_scope("/monitoring/watchers/scan", "POST") == "admin"
-    assert _resolve_required_scope("/monitoring/stream", "GET") == "read"
+    assert _resolve_required_scope("/monitoring/stream", "GET") == "admin"
 
     watch_dir = tmp_path / "watch_api"
     watch_dir.mkdir()
