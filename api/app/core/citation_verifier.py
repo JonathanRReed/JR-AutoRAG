@@ -1,27 +1,17 @@
-"""Deterministic citation verification and repair.
+"""Check that citations point at passages the model was shown.
 
-Implements Guarantee G1: Every citation must map to a retrieved chunk ID
-that was actually in the model's context window, or the system returns "unknown".
-
-Key capabilities:
-- Parse [Source: N], [N], (Doc: X), ChunkID: X citation patterns
-- Match citations to actual retrieved chunk IDs
-- Constrained repair: rewrite with valid citations or mark unverifiable
-- Export verification results for trace bundles
+Reads [Source: N], [N], (Doc: X) and ChunkID: X. A citation of anything else is
+reported; the answer is not changed.
 """
 
 from __future__ import annotations
 
-import asyncio
 import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .evidence_framing import evidence_rule, new_boundary, render_chunk_block
-
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
-    from .providers import LLMProvider
 
 
 @dataclass
@@ -42,14 +32,12 @@ class VerificationResult:
     all_valid: bool
     citation_checks: list[CitationCheck] = field(default_factory=list)
     pass_rate: float = 0.0
-    repair_attempts: int = 0
     final_pass: bool = False
 
     def to_trace_dict(self) -> dict[str, Any]:
         """Export for trace bundle (E1 requirement)."""
         return {
             "citation_check_pass_rate": round(self.pass_rate, 3),
-            "repair_attempts": self.repair_attempts,
             "final_pass": self.final_pass,
             "total_citations": len(self.citation_checks),
             "valid_citations": sum(1 for c in self.citation_checks if c.valid),
@@ -64,14 +52,13 @@ class VerificationResult:
 
 
 class CitationVerifier:
-    """Verify and repair citations against retrieved chunk IDs.
+    """Verify citations against retrieved chunk IDs.
 
     Implements G1: Deterministic citation validity guarantee.
 
     Key features:
     - Parse multiple citation formats: [Source: N], [N], (Doc: X), ChunkID: X
     - Verify citations map to actually-retrieved chunk IDs
-    - Constrained repair: rewrite using only valid chunks or mark unverifiable
     - Unit-testable: fake citations are always rejected
     """
 
@@ -83,36 +70,8 @@ class CitationVerifier:
         r'ChunkID:\s*([^\s\]\)]+)',
     ]
 
-    REPAIR_PROMPT = """The following answer contains citations that do not match the provided source documents.
-
-## Retrieved Sources (use ONLY these source numbers for citations)
-{chunk_list}
-
-## Answer with invalid citations
-{answer}
-
-## Invalid citation IDs found
-{invalid_ids}
-
-## Instructions
-Rewrite the answer using ONLY the valid chunk IDs listed above.
-For each claim that cannot be supported by any chunk, do one of:
-1. Remove the unsupported claim entirely
-2. Replace it with: "This information could not be verified from the provided sources."
-
-Keep all correctly cited information intact.
-Output ONLY the corrected answer text, nothing else."""
-
-    def __init__(self, max_repair_attempts: int = 2, repair_timeout: float = 30.0) -> None:
-        """Initialize citation verifier.
-
-        Args:
-            max_repair_attempts: Max LLM repair attempts before giving up
-            repair_timeout: Timeout in seconds for each repair attempt
-        """
+    def __init__(self) -> None:
         self._patterns = [re.compile(p) for p in self.CITATION_PATTERNS]
-        self._max_repair_attempts = max_repair_attempts
-        self._repair_timeout = repair_timeout
 
     def extract_citations(self, text: str) -> list[tuple[str, str]]:
         """Extract all citation IDs and their full match text from answer.
@@ -180,148 +139,8 @@ Output ONLY the corrected answer text, nothing else."""
             all_valid=all(c.valid for c in checks) if checks else True,
             citation_checks=checks,
             pass_rate=pass_rate,
-            repair_attempts=0,
             final_pass=pass_rate >= 1.0,
         )
-
-    async def verify_and_repair(
-        self,
-        answer: str,
-        chunks: list[EvidenceChunk],
-        provider: LLMProvider,
-        *,
-        datamark_unverified: bool = False,
-    ) -> VerificationResult:
-        """Verify citations and attempt LLM-based repair if invalid.
-
-        Args:
-            answer: Generated answer to verify
-            chunks: Source evidence chunks
-            provider: LLM provider for repair attempts
-            datamark_unverified: Whether to Spotlighting-datamark unverified chunks
-
-        Returns:
-            VerificationResult with repaired answer if needed
-        """
-        result = self.verify(answer, chunks)
-
-        if result.all_valid:
-            result.final_pass = True
-            return result
-
-        current_answer = answer
-        for attempt in range(self._max_repair_attempts):
-            result.repair_attempts = attempt + 1
-
-            # Sources go inside the same delimited evidence block as the
-            # generator's, with the same rule, because the repaired text
-            # replaces the answer.
-            boundary = new_boundary()
-            chunk_list = render_chunk_block(
-                chunks,
-                boundary,
-                max_chars=400,
-                datamark_unverified=datamark_unverified,
-            )
-
-            invalid_ids = [c.citation_id for c in result.citation_checks if not c.valid]
-
-            prompt = self.REPAIR_PROMPT.format(
-                chunk_list=chunk_list,
-                answer=current_answer,
-                invalid_ids=", ".join(invalid_ids),
-            )
-
-            try:
-                repaired = await asyncio.wait_for(
-                    provider.chat([
-                        {
-                            "role": "system",
-                            "content": "You are a citation repair assistant. Fix invalid citations. "
-                            + evidence_rule(boundary, datamark_unverified=datamark_unverified),
-                        },
-                        {"role": "user", "content": prompt},
-                    ]),
-                    timeout=self._repair_timeout,
-                )
-
-                new_result = self.verify(repaired.strip(), chunks)
-                new_result.repair_attempts = attempt + 1
-
-                if new_result.all_valid:
-                    new_result.verified_answer = repaired.strip()
-                    new_result.final_pass = True
-                    return new_result
-
-                current_answer = repaired.strip()
-                result = new_result
-
-            except Exception as e:
-                result.citation_checks.append(CitationCheck(
-                    citation_id="repair_error",
-                    original_text="",
-                    valid=False,
-                    reason=f"Repair failed: {str(e)}",
-                ))
-                break
-
-        result.verified_answer = self._mark_unverified(current_answer, result.citation_checks)
-        result.final_pass = False
-        return result
-
-    def _mark_unverified(
-        self,
-        answer: str,
-        checks: list[CitationCheck],
-    ) -> str:
-        """Mark answer with warning about unverified citations."""
-        invalid_ids = [c.citation_id for c in checks if not c.valid]
-        if not invalid_ids:
-            return answer
-
-        warning = (
-            f"[Note: Some citations could not be verified against source documents. "
-            f"Unverified citation IDs: {', '.join(invalid_ids)}]\n\n"
-        )
-        return warning + answer
-
-    def verify_strict(
-        self,
-        answer: str,
-        chunks: list[EvidenceChunk],
-    ) -> tuple[str, VerificationResult]:
-        """Strict verification: remove sentences with invalid citations.
-
-        Returns:
-            Tuple of (cleaned_answer, verification_result)
-        """
-        result = self.verify(answer, chunks)
-
-        if result.all_valid:
-            result.final_pass = True
-            return answer, result
-
-        invalid_texts = {c.original_text for c in result.citation_checks if not c.valid}
-
-        sentences = re.split(r'(?<=[.!?])\s+', answer)
-        kept_sentences = []
-        removed_count = 0
-
-        for sentence in sentences:
-            has_invalid = any(inv in sentence for inv in invalid_texts)
-            if has_invalid:
-                removed_count += 1
-            else:
-                kept_sentences.append(sentence)
-
-        cleaned = " ".join(kept_sentences)
-
-        if removed_count > 0:
-            cleaned += f"\n\n[Note: {removed_count} sentence(s) removed due to unverifiable citations.]"
-
-        result.verified_answer = cleaned
-        result.final_pass = len(kept_sentences) > 0
-        return cleaned, result
 
 
 __all__ = [

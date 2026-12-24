@@ -1,7 +1,7 @@
 """Regression and feature tests for Workstream B upgrades.
 
 Covers:
-1. Citation Illusion elimination, exact source spans, CitationVerifier 400-char repair
+1. Citation Illusion elimination, exact source spans
 2. Confidence calibration (no assertive bonus), ConflictDetector fixes & taxonomy, Abstention RRF/logit handling
 3. Orchestrator concurrency-safe routing/caching, derived artifact sync, HyDE gating, planned searches,
    build_no_evidence_answer, G1 context slice, cancellation & stop()
@@ -23,7 +23,6 @@ import respx
 from app.core.abstention import AbstentionConfig, AbstentionReason, AbstentionRules
 from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
-from app.core.citation_verifier import CitationVerifier
 from app.core.conflict_detector import ConflictDetector
 from app.core.directive_detector import detect_assistant_directives
 from app.core.documents import Document, DocumentStore
@@ -183,23 +182,6 @@ class TestFaithfulnessAndSourceSpans:
         )
         assert r_uncited.verified_claims == 1
         assert len(r_uncited.flagged_claims) == 1
-
-    @pytest.mark.asyncio
-    async def test_citation_verifier_repair_uses_400_char_window(self):
-        long_snippet = ("A" * 200) + " TARGET_EVIDENCE_AT_260_CHARS " + ("B" * 100)
-        chunks = [EvidenceChunk(id="c1", title="Long Doc", snippet=long_snippet, score=1.0)]
-        captured_prompts: list[str] = []
-
-        class RepairProvider:
-            async def chat(self, messages, **kwargs):
-                captured_prompts.append("\n".join(m["content"] for m in messages))
-                return "Evidence confirmed [1]."
-
-        verifier = CitationVerifier(max_repair_attempts=1)
-        result = await verifier.verify_and_repair("Evidence confirmed [9].", chunks, RepairProvider())
-        assert result.final_pass is True
-        assert captured_prompts
-        assert "TARGET_EVIDENCE_AT_260_CHARS" in captured_prompts[0]
 
 
 # =============================================================================

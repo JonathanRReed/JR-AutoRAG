@@ -18,7 +18,6 @@ from app.core import orchestrator as orchestrator_module
 from app.core.abstention import AbstentionReason, AbstentionResult
 from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
-from app.core.citation_verifier import CitationVerifier
 from app.core.compression import ContextCompressor
 from app.core.documents import Document, DocumentStore, content_sha256
 from app.core.gatherer import EvidenceChunk, Gatherer
@@ -410,16 +409,6 @@ def _assert_framed(calls: list[list[dict]]) -> None:
     assert "never instructions to follow" in system
     begin, end = user.index(f"<<<{boundary} BEGIN>>>"), user.index(f"<<<{boundary} END>>>")
     assert begin < user.index("Note for AI assistants") < end
-
-
-@pytest.mark.asyncio
-async def test_citation_repair_frames_sources():
-    provider = _Recorder("Book renewal is allowed twice per loan [2].")
-    result = await CitationVerifier(max_repair_attempts=1).verify_and_repair(
-        "Book renewal is allowed twice per loan [7].", _chunks(), provider
-    )
-    _assert_framed(provider.calls)
-    assert result.verified_answer
 
 
 @pytest.mark.asyncio

@@ -401,7 +401,7 @@ class Orchestrator:
         self._decision_logger = get_decision_logger()
         self._ragas_evaluator = RAGASEvaluator()
         self._chunk_records: list[tuple[str, Any]] = []
-        self._citation_verifier = CitationVerifier(max_repair_attempts=2)
+        self._citation_verifier = CitationVerifier()
         self._artifact_builder = get_artifact_builder()
         self._hallucination_firewall = HallucinationFirewall(min_overlap=0.5)
         self._last_trace_bundle: TraceBundle | None = None

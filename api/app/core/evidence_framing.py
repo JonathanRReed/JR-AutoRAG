@@ -132,32 +132,6 @@ def render_evidence_block(
     return "\n".join(lines)
 
 
-def render_chunk_block(
-    chunks: Iterable[Any],
-    boundary: str,
-    max_chars: int,
-    *,
-    datamark_unverified: bool = False,
-    marker: str = DATAMARK_CHAR,
-) -> str:
-    """Render evidence chunks, numbered from 1 in the given order, as one block."""
-    return render_evidence_block(
-        [
-            {
-                "number": number,
-                "chunk_id": getattr(chunk, "id", None) or getattr(chunk, "chunk_id", ""),
-                "title": getattr(chunk, "title", ""),
-                "trust_level": getattr(chunk, "trust_level", "unverified"),
-                "body": str(getattr(chunk, "snippet", chunk))[:max_chars],
-            }
-            for number, chunk in enumerate(chunks, 1)
-        ],
-        boundary,
-        datamark_unverified=datamark_unverified,
-        marker=marker,
-    )
-
-
 def plain_evidence_text(
     block: str,
     boundary: str,
@@ -226,7 +200,6 @@ __all__ = [
     "new_boundary",
     "order_by_trust",
     "plain_evidence_text",
-    "render_chunk_block",
     "render_evidence_block",
     "undatamark_text",
 ]
