@@ -190,3 +190,31 @@ def test_locate_chunks_bounds_search_for_many_missing_chunks_in_large_text() -> 
     missed = "m" * 30_000
     found = locate_chunks(far_text, ["Start here.", missed, "Target phrase."])
     assert found[2] is not None and far_text[slice(*found[2])] == "Target phrase."
+
+
+def test_fixed_chunker_overlap_does_not_split_page_break_marker(tmp_path) -> None:
+    config = SimpleNamespace(retrieval=SimpleNamespace(chunk_size=240, chunking_strategy="fixed", chunk_overlap=30))
+    pipeline = IngestPipeline(DocumentStore(tmp_path / "documents.db"), SimpleNamespace(), data_dir=tmp_path)
+    pipeline._read_config = lambda: config
+
+    # Place a form feed so the 30-char overlap lands in the middle of "[PAGE_BREAK]"
+    # (23 chars of after_break + 2 chars of "\n\n" = 25 chars after the marker).
+    page_one = "Alpha word. " * 15  # 180 chars
+    after_break = "Tail words on page two."  # 23 chars
+    next_page = "Beta word. " * 20
+    for text in (
+        f"Chapter 1\n\n{page_one}\f{after_break}\n\n{next_page}",
+        f"Chapter 1\n\n{page_one}\f{after_break}\n\nNEXT SECTION\n\n{'Beta word. ' * 10}",
+    ):
+        chunks = pipeline._chunk(text)
+        assert len(chunks) >= 2
+        for chunk in chunks:
+            # Remove valid whole markers; no fragment of [PAGE_BREAK] may remain.
+            cleaned = chunk.replace("[PAGE_BREAK]", "")
+            assert "PAGE_BREAK" not in cleaned
+            assert "BREAK]" not in cleaned
+            assert "[PAGE_" not in cleaned
+            assert not cleaned.startswith("]")
+        # Every chunk must still be locatable in the original document text.
+        places = locate_chunks(text, chunks)
+        assert all(place is not None for place in places), (chunks, places)

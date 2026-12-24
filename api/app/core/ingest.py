@@ -927,7 +927,7 @@ class IngestPipeline:
             candidate = f"{current}\n\n{section}".strip() if current else section
             if current and len(candidate) > target:
                 chunks.append(current.strip())
-                current = current[-overlap:].strip()
+                current = self._overlap_tail(current, overlap)
                 candidate = f"{current}\n\n{section}".strip() if current else section
             if len(section) > target * 1.25:
                 paragraphs = [p.strip() for p in section.split("\n\n") if p.strip()]
@@ -935,13 +935,25 @@ class IngestPipeline:
                     candidate = f"{current}\n\n{para}".strip() if current else para
                     if current and len(candidate) > target:
                         chunks.append(current.strip())
-                        current = current[-overlap:].strip()
+                        current = self._overlap_tail(current, overlap)
                     current = f"{current}\n\n{para}".strip() if current else para
             else:
                 current = candidate
         if current.strip():
             chunks.append(current.strip())
         return chunks or [text.strip()]
+
+    @staticmethod
+    def _overlap_tail(text: str, overlap: int) -> str:
+        """Take trailing overlap characters without cutting a [PAGE_BREAK] marker in half."""
+        if overlap <= 0:
+            return ""
+        start = max(0, len(text) - overlap)
+        marker = "[PAGE_BREAK]"
+        hit = text.find(marker, max(0, start - len(marker) + 1), start + len(marker) - 1)
+        if hit != -1 and hit < start < hit + len(marker):
+            start = hit + len(marker)
+        return text[start:].strip()
 
     def _estimate_text_confidence(self, text: str) -> float:
         stripped = text.strip()
