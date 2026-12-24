@@ -44,6 +44,9 @@ _ROMAN_PAGE = re.compile(
     r"^(?=[ivxlcdm]+$)m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$",
     re.IGNORECASE,
 )
+# "Chapter 2 ........ 12": a contents line without a title.
+_CONTENTS_LINE = re.compile(r"^[ \t]*\w+[ \t]+[\dIVXLCDM.]+[ \t]*[.…·•]{3,}[ \t]*\w*[ \t\r]*$", re.MULTILINE)
+_LEADER_TO_PAGE = re.compile(r"(?:[.…·•][ \t]?){3,}[ \t]*[\divxlcdm]+$", re.IGNORECASE)
 _DOT_LEADER_OR_PAGE = re.compile(r"^[.…·•]*(?:\d+(?:[–-]\d+)?)?[.…·•]*$")
 
 
@@ -51,13 +54,17 @@ def _is_valid_heading_match(match: re.Match[str]) -> bool:
     """Check heading rules that depend on groups (single-letter kinds and sentence titles)."""
     if match["letter"] and match["kind"].lower() not in _LETTER_KINDS:
         return False
+    if len(match["num"]) > 1 and match["num"].isalpha() and not _ROMAN_PAGE.fullmatch(match["num"]):
+        return False  # "Section LLC", "Paper LLM"
     subtitle = (match["sep_title"] or match["space_title"] or "").strip()
+    if _LEADER_TO_PAGE.search(subtitle):
+        return False  # "Chapter 1. Intro ...... 3" is a line of the contents.
     return not (subtitle.endswith(".") and len(subtitle.split()) > 4)
 
 
 def _is_toc_gap(gap: str) -> bool:
     """True when text between numbered headings holds only space, dot leaders or page numbers."""
-    for token in gap.split():
+    for token in _CONTENTS_LINE.sub("", gap).split():
         if _DOT_LEADER_OR_PAGE.fullmatch(token):
             continue
         if _ROMAN_PAGE.fullmatch(token.strip(".…·•")):
@@ -66,13 +73,33 @@ def _is_toc_gap(gap: str) -> bool:
     return True
 
 
-def _numbered_headings(document_text: str, hash_headings: bool) -> list[re.Match[str]]:
-    """Numbered headings, skipping wrapped sentences, tables of contents and one-off 'X No. N' lines."""
+def _with_repeated_kind(matches: list[re.Match[str]]) -> list[re.Match[str]]:
+    """Drop "X No. 5" lines unless there are at least two different numbers with the same X."""
+    numbers: dict[str, set[str]] = {}
+    for match in matches:
+        if match["general"]:
+            numbers.setdefault(_same(match["general"]), set()).add(match["num"].upper())
+    return [match for match in matches if not match["general"] or len(numbers[_same(match["general"])]) >= 2]
+
+
+def _same(name: str) -> str:
+    """A name as compared with another: neither spacing nor capitals count."""
+    return " ".join(name.split()).casefold()
+
+
+def _numbered_headings(document_text: str, hash_headings: bool) -> tuple[list[re.Match[str]], set[int]]:
+    """Numbered headings, and where the lines start that only look like one.
+
+    Those are wrapped sentences, tables of contents and one-off 'X No. N' lines.
+    """
     candidates: list[re.Match[str]] = []
+    rejected: set[int] = set()
     prev_end = -2
     for match in _NUMBERED_HEADING.finditer(document_text):
         if match["mark"] and not hash_headings:
             continue
+        if not match["mark"]:
+            rejected.add(match.start())  # Until it passes every check below.
         if not _is_valid_heading_match(match):
             continue
         next_start = match.end() + 1
@@ -91,34 +118,25 @@ def _numbered_headings(document_text: str, hash_headings: bool) -> list[re.Match
             or _is_toc_gap(before)
         ):
             candidates.append(match)
+            rejected.discard(match.start())
             prev_end = match.end()
 
-    # A run of three or more numbered headings with no other text between them
-    # is a table of contents or list, not headings. Ignore the whole run.
-    found: list[re.Match[str]] = []
-    run: list[re.Match[str]] = []
-    for match in candidates:
-        if run and not _is_toc_gap(document_text[run[-1].end() : match.start()]):
-            if len(run) < 3:
-                found.extend(run)
-            run = []
-        run.append(match)
-    if len(run) < 3:
-        found.extend(run)
-
-    # The general form "X No. 5" counts only when the document has at least two
-    # different numbers with the same X.
-    general_numbers: dict[str, set[str]] = {}
-    for match in found:
-        if match["general"]:
-            key = " ".join(match["general"].split()).casefold()
-            general_numbers.setdefault(key, set()).add(match["num"].upper())
-    return [
-        match
-        for match in found
-        if not match["general"]
-        or len(general_numbers[" ".join(match["general"].split()).casefold()]) >= 2
-    ]
+    # Three or more numbered headings with no other text between them are a
+    # table of contents or a list, not headings. Where the first one comes
+    # again, the contents end and the document itself begins.
+    runs: list[list[re.Match[str]]] = []
+    for match in _with_repeated_kind(candidates):
+        run = runs[-1] if runs else []
+        if (
+            not run
+            or not _is_toc_gap(document_text[run[-1].end() : match.start()])
+            or (_same(match["kind"]), match["num"].upper()) == (_same(run[0]["kind"]), run[0]["num"].upper())
+        ):
+            runs.append([match])
+        else:
+            run.append(match)
+    rejected.update(match.start() for run in runs if len(run) >= 3 for match in run)
+    return _with_repeated_kind([match for run in runs if len(run) < 3 for match in run]), rejected
 
 
 def locate_chunks(document_text: str, chunk_texts: list[str]) -> list[tuple[int, int] | None]:
@@ -155,7 +173,7 @@ def locate_chunks(document_text: str, chunk_texts: list[str]) -> list[tuple[int,
         if not needle:
             spans.append(None)
             continue
-        limit = prev_end + _MAX_SEARCH_AHEAD + 2 * missed + len(needle)
+        limit = prev_end + min(_MAX_SEARCH_AHEAD + 2 * missed, 3 * _MAX_SEARCH_AHEAD) + len(needle)
         # A chunk may start where the one before it did, when that one was short enough to be repeated whole.
         found = packed.find(needle, after, limit)
         if found >= 0 and found + len(needle) <= prev_end:
@@ -168,7 +186,7 @@ def locate_chunks(document_text: str, chunk_texts: list[str]) -> list[tuple[int,
             continue
         spans.append((original(found), original(found + len(needle) - 1) + 1))
         after = found
-        prev_end = found + len(needle)
+        prev_end = max(prev_end, found + len(needle))
         missed = 0
     return spans
 
@@ -273,7 +291,7 @@ Summary:"""
         still starts with "# " is a comment inside a code block.
         """
         title = ""
-        heading_match = re.search(r'^#[ \t]+(.+?)\r?$', document_text, re.MULTILINE) if hash_headings else None
+        heading_match = re.search(r'^#[ \t]+(\S[^\r\n]*)\r?$', document_text, re.MULTILINE) if hash_headings else None
         if heading_match:
             title = heading_match.group(1).strip()
         else:
@@ -293,8 +311,8 @@ Summary:"""
             part is not None
             and _is_valid_heading_match(part)
             and any(
-                other["kind"].lower() == part["kind"].lower() and other["title"] != part["title"]
-                for other in _numbered_headings(document_text, hash_headings)
+                _same(other["kind"]) == _same(part["kind"]) and _same(other["title"]) != _same(part["title"])
+                for other in _numbered_headings(document_text, hash_headings)[0]
             )
         )
 
@@ -310,18 +328,23 @@ Summary:"""
         heading is named after both: "FEDERALIST No. 51 > MADISON".
         """
         pattern = (
-            r'^#+[ \t]+(.+?)\r?$|^([A-Z][A-Z \t]{4,}[A-Z])[ \t]*\r?$'
+            r'^#+[ \t]+(\S[^\r\n]*)\r?$|^([A-Z][A-Z \t]{4,}[A-Z])[ \t]*\r?$'
             if hash_headings
             else r'^()([A-Z][A-Z \t]{4,}[A-Z])[ \t]*\r?$'
         )
-        numbered = {match.start(): match["title"].strip() for match in _numbered_headings(document_text, hash_headings)}
-        plain = {match.start(): match for match in re.finditer(pattern, document_text, re.MULTILINE)}
+        found, rejected = _numbered_headings(document_text, hash_headings)
+        numbered = {match.start(): match["title"].strip() for match in found}
+        plain = {
+            match.start(): match
+            for match in re.finditer(pattern, document_text, re.MULTILINE)
+            if match.start() not in rejected
+        }
         starts: list[int] = []
         titles: list[str] = []
         part = ""
         for start in sorted({*numbered, *plain}):
             if start in numbered:
-                if part and " ".join(numbered[start].split()).casefold() == " ".join(part.split()).casefold():
+                if part and _same(numbered[start]) == _same(part):
                     continue
                 title = part = numbered[start]
             elif plain[start].group(1):

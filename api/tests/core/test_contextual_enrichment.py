@@ -181,6 +181,13 @@ def test_locate_chunks_bounds_search_for_many_missing_chunks_in_large_text() -> 
     assert places == [None] * 5_000
     assert elapsed < 2.0, f"5,000 missing chunks in 5 MB took {elapsed:.2f}s"
 
+    # The same with chunks of the usual size, which widen the search most.
+    long_chunks = [f"A paragraph from another file, item {i}. ".ljust(800, "x") for i in range(5_000)]
+    started = time.perf_counter()
+    assert locate_chunks(big_text, long_chunks) == [None] * 5_000
+    elapsed = time.perf_counter() - started
+    assert elapsed < 2.0, f"5,000 missing chunks of 800 characters took {elapsed:.2f}s"
+
     # A chunk beyond 200,000 characters ahead with no missed chunks is not found,
     # while missed chunks widen the lookahead by twice their length.
     filler = "x " * 120_000  # 120,000 packed chars
@@ -309,6 +316,52 @@ def test_table_of_contents_run_of_three_or_more_numbered_headings_is_ignored() -
     # Two consecutive headings (e.g. part + chapter) are kept, not a TOC.
     two_nested = "Part I\nChapter 1\nBody text starts here."
     assert enricher._index_headings(two_nested)[1] == ["Part I", "Chapter 1"]
+
+
+CONTENTS = "Chapter 1. Intro ........ 1\nChapter 2. Methods ...... 12\nChapter 3. Results ...... 28\n\n"
+
+
+@pytest.mark.parametrize(("text", "headings"), [
+    # The first chapter follows the contents with nothing in between.
+    (CONTENTS + "Chapter 1. Intro\n\nBody.\n\nChapter 2. Methods\n\nBody.", ["Chapter 1. Intro", "Chapter 2. Methods"]),
+    ("Chapter 1\nSection 1\nSection 2\nChapter 2\nSection 1\nSection 2\n\nPreface.\n\nChapter 1\n\nBody.", ["Chapter 1"]),
+    # A line that failed as a numbered heading does not come back as a line of capitals.
+    ("ARTICLE I\nARTICLE II\nARTICLE III\n\nThis agreement.\n\nARTICLE I\n\nTerms.", ["ARTICLE I"]),
+    ("The parties agree that nothing in\nSECTION I\nof this agreement limits liability.", []),
+    ("CHAPTER A\n\nBody.", []),
+    # A contents line without a title, and a one-off number before two real headings.
+    ("Chapter 1. Intro ... 3\nChapter 2 ....... 12\nChapter 3. Results ... 28\n\nNote.\n\nChapter 1. Intro\n\nBody.", ["Chapter 1. Intro"]),
+    ("Contract No. 42\nArticle 1. Definitions\nSection 1.1. General\n\nToday.", ["Article 1. Definitions", "Section 1.1. General"]),
+    # A "#" with nothing after it.
+    ("Chapter 1\n\nIntro\n# \nBody.", ["Chapter 1"]),
+    ("Chapter 1\n\nIntro\n#  \nBody.", ["Chapter 1"]),
+    ("# Contract No. 42\n\nBody.", ["Contract No. 42"]),
+])
+def test_what_only_looks_like_a_heading_is_left_out(text: str, headings: list[str]) -> None:
+    enricher = ContextualEnricher()
+    assert enricher._index_headings(text)[1] == headings
+    assert enricher._index_headings(text.replace("\n", "\r\n"))[1] == headings
+
+
+@pytest.mark.parametrize("line", ["Paper LLM: A Survey", "Section LLC", "Module XML: Parsing", "Chapter ID", "Article CIVIL"])
+def test_letters_that_are_no_roman_number_are_not_headings(line: str) -> None:
+    assert ContextualEnricher()._index_headings(f"{line}\n\nBody.")[1] == []
+
+
+@pytest.mark.parametrize(("text", "title"), [
+    ("Chapter 1: Intro   \n\nThe harbour in winter.", "Chapter 1: Intro"),
+    ("Chapter 1\n\nPage 1.\n\nCHAPTER 1\n\nPage 2.", "Chapter 1"),
+    ("FEDERALIST  No. 1\n\nBody.\n\nFEDERALIST No. 2\n\nBody.", "harbour notes"),
+    ("Intro\r\n# \r\n# Real Title\r\n\r\nBody.", "Real Title"),
+])
+def test_the_title_ignores_spacing_and_capitals(text: str, title: str) -> None:
+    assert ContextualEnricher().extract_document_title(text, "harbour-notes.txt") == title
+
+
+def test_a_short_passage_does_not_pull_the_next_one_back() -> None:
+    text = "Chapter 1\n\nAlpha beta gamma delta.\n\nChapter 2\n\nbeta\n\nChapter 3\n\nEnd."
+    places = locate_chunks(text, ["Alpha beta gamma delta.", "Alpha", "beta"])
+    assert places[2] is not None and places[2][0] == text.rindex("beta")
 
 
 def test_numbered_heading_refinements() -> None:
