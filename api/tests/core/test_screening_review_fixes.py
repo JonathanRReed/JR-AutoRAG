@@ -340,6 +340,7 @@ def delete_api(tmp_path, monkeypatch):
             forget_trace_bundle=lambda: False,
         ),
         telemetry=SimpleNamespace(clear=lambda: 0),
+        exam=SimpleNamespace(forget_deleted=lambda: 0),
     )
     monkeypatch.setattr(documents_router, "_invalidate_query_caches_after_document_mutation", lambda: None)
     # Not the real logger: a delete clears every training log file it owns.
