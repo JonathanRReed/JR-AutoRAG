@@ -23,7 +23,7 @@ from ..core.documents import (
     TrustRecord,
     content_sha256,
 )
-from ..core.local_first import original_pages_state
+from ..core.local_first import current_original_pages_state
 from ..core.persistence import get_disk_query_cache
 from ..core.pii_detector import (
     PIIMatch,
@@ -465,31 +465,27 @@ def _read_pdf(document_id, request, container, render):
 
     store = container.document_store
 
-    def check_policy():
-        _ensure_document_read_access(document_id, request)
-        cfg = container.config_store.read()
-        orchestrator = getattr(container, "orchestrator", None)
-        if orchestrator is not None and hasattr(orchestrator, "pii_redaction_state"):
-            pii_env_enabled = bool(getattr(orchestrator.pii_redaction_state(), "env_enabled", False))
-        else:
-            pii_env_enabled = bool(getattr(pii_redaction_state(False), "env_enabled", False))
-        pages = original_pages_state(
-            getattr(cfg.data_policy, "show_original_pages", None),
-            auth_required=bool(get_auth().require_auth()),
-            pii_env_enabled=pii_env_enabled,
-        )
+    def check_allowed():
+        pages = current_original_pages_state(container)
         if not pages.allowed:
             raise HTTPException(status_code=403, detail=pages.reason)
+        _ensure_document_read_access(document_id, request)
+
+    def check_source():
+        cfg = container.config_store.read()
         assessment = SourceScreener(
             store, policy_getter=lambda: cfg.retrieval.untrusted_directive_policy,
         ).assess(document_id)
         if assessment.withheld or assessment.unresolved:
             raise HTTPException(status_code=403, detail="Source policy withholds this document")
 
+    # Before the lookup: while pages are off, the answer must not tell whether
+    # the document exists.
+    check_allowed()
     doc = store.get(document_id)
     if doc is None:
         raise HTTPException(status_code=404, detail="Document not found")
-    check_policy()
+    check_source()
     content = store.get_original_pdf(document_id, doc.text)
     if content is None:
         raise HTTPException(status_code=404, detail="Original PDF is unavailable; upload the PDF again")
@@ -498,7 +494,8 @@ def _read_pdf(document_id, request, container, render):
         payload = render(content, doc.text)
     except PDFEvidenceUnavailable as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    check_policy()
+    check_allowed()
+    check_source()
     if store.get_revision() != revision or store.get_original_pdf(document_id, doc.text) != content:
         raise HTTPException(status_code=409, detail="Source changed during page rendering; retry the citation")
     return JSONResponse({"document_id": document_id, **payload}, headers={"Cache-Control": "no-store"})

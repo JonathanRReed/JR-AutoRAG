@@ -20,6 +20,7 @@ from app.core.pdf_evidence import PDFEvidenceUnavailable, render_pdf_evidence
 from app.core.pii_detector import pii_redaction_state
 from app.routers import audit_trail
 from app.routers import config as config_routes
+from app.routers import security as security_routes
 from app.routers import documents as routes
 from app.schemas.config import AppConfig
 from app.services import get_container
@@ -132,6 +133,7 @@ def page_api(tmp_path, monkeypatch):
     app = FastAPI()
     app.include_router(routes.router)
     app.include_router(config_routes.router, prefix="/config")
+    app.include_router(security_routes.router)
     app.dependency_overrides[get_container] = lambda: container
     with TestClient(app) as client:
         yield client, store, doc, cfg_store, auth
@@ -261,6 +263,56 @@ def test_toggle_during_running_app_takes_effect_immediately_and_deletes_nothing(
     assert client.get(page_url).status_code == 200
     assert client.post(search_url, json={"question": "clinic"}).status_code == 200
     assert store.get(doc.id) is not None
+
+
+def test_a_client_that_leaves_the_setting_out_does_not_turn_pages_on(page_api):
+    client, _, doc, cfg_store, _ = page_api
+    page = f"/documents/{doc.id}/page?start_char=4&end_char=10"
+    current = client.get("/config").json()
+    current["data_policy"]["show_original_pages"] = False
+    assert client.put("/config", json=current).status_code == 200
+
+    older = client.get("/config").json()
+    del older["data_policy"]["show_original_pages"]
+    oldest = {key: value for key, value in older.items() if key != "data_policy"}
+    for body in (older, oldest):
+        assert client.put("/config", json=body).json()["data_policy"]["show_original_pages"] is False
+        assert client.get(page).status_code == 403
+
+    # Null is a choice too: back to "not chosen".
+    current["data_policy"]["show_original_pages"] = None
+    assert client.put("/config", json=current).status_code == 200
+    assert cfg_store.read().data_policy.show_original_pages is None
+
+
+@pytest.mark.parametrize("forced", [False, True])
+def test_pages_off_does_not_tell_whether_a_document_exists(page_api, monkeypatch, forced):
+    client, _, doc, cfg_store, _ = page_api
+    if forced:
+        monkeypatch.setenv("AUTORAG_PII_REDACT", "true")
+    else:
+        cfg = cfg_store.read()
+        cfg.data_policy.show_original_pages = False
+        cfg_store.write(cfg)
+    answers = [
+        (response.status_code, response.json())
+        for document_id in (doc.id, "no-such-document")
+        for response in (
+            client.get(f"/documents/{document_id}/page?start_char=4&end_char=10"),
+            client.post(f"/documents/{document_id}/page-search", json={"question": "clinic"}),
+        )
+    ]
+    assert answers[0][0] == 403
+    assert all(answer == answers[0] for answer in answers)
+
+
+def test_security_report_reads_the_same_saved_setting_as_the_page_route(page_api):
+    client, _, _, cfg_store, _ = page_api
+    assert client.get("/security/posture").json()["settings"]["original_pages_allowed"] is True
+    cfg = cfg_store.read()
+    cfg.data_policy.show_original_pages = False
+    cfg_store.write(cfg)  # by another process: this one's policy registry has not heard of it
+    assert client.get("/security/posture").json()["settings"]["original_pages_allowed"] is False
 
 
 def test_api_keys_required_unset_refuses_and_true_allows(page_api, monkeypatch):

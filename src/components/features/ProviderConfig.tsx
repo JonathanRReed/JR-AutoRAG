@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { InlineHint } from "@/components/ui/shared";
+import { savedOriginalPages } from "@/lib/original-pages";
 import { Settings2 } from "lucide-react";
 import type {
   AppConfig,
@@ -211,14 +212,7 @@ export function ProviderConfig({
     config?.data_policy !== undefined &&
     piiRequiredDraft !== null &&
     piiRequiredDraft !== config.data_policy.pii_redaction_required;
-  const effectiveSavedPages =
-    config?.data_policy?.show_original_pages === true
-      ? true
-      : config?.data_policy?.show_original_pages === false
-        ? false
-        : originalPages
-          ? !originalPages.auth_required
-          : false;
+  const effectiveSavedPages = savedOriginalPages(config, originalPages);
   const pagesDirty =
     config?.data_policy !== undefined &&
     showOriginalPagesDraft !== null &&

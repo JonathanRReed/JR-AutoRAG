@@ -21,6 +21,7 @@ import { useToast } from "@/components/ui/toast";
 import { LoadingSpinner } from "@/components/ui/loading";
 import { buildApiUrl, normalizeApiBaseUrl, resolveDefaultApiBaseUrl } from "@/lib/api-url";
 import { requestDocumentTrust, type TrustUpdateResult } from "@/lib/document-trust";
+import { savedOriginalPages } from "@/lib/original-pages";
 import { useMonitoringStream } from "@/lib/use-monitoring-stream";
 import { TrustLabel } from "@/components/features/TrustLabel";
 
@@ -897,6 +898,7 @@ export function App() {
       path: string,
       label: string,
       onSuccess: (value: T) => void,
+      onFailure?: () => void,
     ) => {
       const result = await loadOne<T>(path);
       if (!isCurrent()) return;
@@ -906,6 +908,7 @@ export function App() {
           return;
         }
         failures.push(`${label} (${toMessage(result.error)})`);
+        onFailure?.();
         return;
       }
       onSuccess(result.value);
@@ -930,9 +933,17 @@ export function App() {
       apply<CacheStats>("/monitoring/cache", "cache", value => {
         setCacheStats(value);
       }),
-      apply<SecurityPostureResponse>("/security/posture", "security posture", value => {
-        if (postureRead === latestPostureRead.current) setSecurityPosture(value);
-      }),
+      apply<SecurityPostureResponse>(
+        "/security/posture",
+        "security posture",
+        value => {
+          if (postureRead === latestPostureRead.current) setSecurityPosture(value);
+        },
+        // It also says whether original pages may be shown. Unknown means no.
+        () => {
+          if (postureRead === latestPostureRead.current) setSecurityPosture(null);
+        },
+      ),
     ]);
 
     if (!isCurrent() || sawAbort) return;
@@ -2096,7 +2107,8 @@ export function App() {
   };
 
   const updateShowOriginalPages = (value: boolean) => {
-    setShowOriginalPagesDraft(value);
+    // Back to what is saved is no change: a setting nobody chose stays that way.
+    setShowOriginalPagesDraft(value === savedOriginalPages(config, originalPages) ? null : value);
   };
 
   // Once the server says redaction is forced on, the boxes are locked. Drop

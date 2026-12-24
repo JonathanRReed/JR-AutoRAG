@@ -2670,6 +2670,60 @@ describe("Show original pages control", () => {
     expect(container.textContent).not.toContain("Find pages");
   });
 
+  test("unticking and ticking again saves nothing, so a setting nobody chose stays that way", async () => {
+    serverA.key = null;
+    await mount();
+    await openTab("Settings");
+    await act(async () => { pagesBox()!.click(); });
+    await settle();
+    expect(pagesBox()!.checked).toBe(false);
+    await act(async () => { pagesBox()!.click(); });
+    await settle();
+    expect(pagesBox()!.checked).toBe(true);
+
+    await act(async () => { saveButton().click(); });
+    await settle();
+    const puts = serverA.configPuts ?? [];
+    expect(puts.length).toBe(1);
+    expect((puts[0]!.data_policy as Record<string, unknown>).show_original_pages).toBeNull();
+  });
+
+  test("page buttons go away when the server starts asking for a key", async () => {
+    serverA.key = null;
+    serverA.docs = [{
+      id: "pdf-1",
+      title: "Clinic.pdf",
+      text: "The clinic opens weekdays at eight.",
+      metadata: { filename: "Clinic.pdf", content_type: "application/pdf", processing_status: "ready" },
+    }];
+    await mount();
+    await openTab("Library");
+    const openReader = async () => {
+      const open = container.querySelector('button[aria-label="Preview Clinic.pdf"]') as HTMLButtonElement;
+      await act(async () => { open.click(); });
+      await settle();
+    };
+    await openReader();
+    expect(container.querySelector('input[aria-label="Find PDF pages"]')).not.toBeNull();
+    const close = container.querySelector('button[aria-label="Close document reader"]') as HTMLButtonElement;
+    await act(async () => { close.click(); });
+    await settle();
+
+    // No key in the console: the setting and the security report both answer 401 now.
+    serverA.key = GOOD_KEY;
+    await openTab("Settings");
+    const reset = [...container.querySelectorAll("button")].find(
+      node => node.textContent?.trim() === "Reset",
+    ) as HTMLButtonElement;
+    await act(async () => { reset.click(); });
+    await settle();
+
+    await openTab("Library");
+    await openReader();
+    expect(container.querySelector('[role="dialog"][aria-label="Document reader: Clinic.pdf"]')).not.toBeNull();
+    expect(container.querySelector('input[aria-label="Find PDF pages"]')).toBeNull();
+  });
+
   test("API-key server starts unchecked with extra warning, and checking + saving turns it on", async () => {
     storeSessionKey(GOOD_KEY);
     await mount();

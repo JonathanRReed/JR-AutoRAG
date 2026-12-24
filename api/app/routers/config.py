@@ -6,7 +6,7 @@ from ..core import retention
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
-from ..core.local_first import original_pages_state
+from ..core.local_first import current_original_pages_state
 from ..embedding_profiles import EMBEDDING_PROFILES
 from ..core.providers import ProviderError, discover_models
 from ..schemas.config import (
@@ -109,6 +109,10 @@ def update_config(
 ):
     try:
         before = container.config_store.read()
+        # A client that doesn't know this setting leaves it out. That must not
+        # turn pages back on; only an explicit null means "not chosen".
+        if "data_policy" not in cfg.model_fields_set or "show_original_pages" not in cfg.data_policy.model_fields_set:
+            cfg.data_policy.show_original_pages = before.data_policy.show_original_pages
         if active_profile and cfg.provider_profiles:
             profile = next((p for p in cfg.provider_profiles if p.name == active_profile), None)
             if not profile:
@@ -172,14 +176,9 @@ def local_first_policy(container: ServiceContainer = Depends(get_container)):
     # Redaction state comes from the orchestrator, which is what answers
     # queries, not from the registry, which a failed update can leave ahead.
     pii_redaction = container.orchestrator.pii_redaction_state()
-    cfg = container.config_store.read()
     return container.local_first.describe(
         pii_redaction=pii_redaction,
-        original_pages=original_pages_state(
-            cfg.data_policy.show_original_pages,
-            auth_required=bool(get_auth().require_auth()),
-            pii_env_enabled=pii_redaction.env_enabled,
-        ),
+        original_pages=current_original_pages_state(container),
         retention=retention.status(container),
     )
 

@@ -107,6 +107,22 @@ class BackendResolution:
         return list(self.fallback.order)
 
 
+def current_original_pages_state(container) -> OriginalPagesState:
+    """The one answer every route gives: from the saved settings, read now."""
+    policy = getattr(container.config_store.read(), "data_policy", None)
+    orchestrator = getattr(container, "orchestrator", None)
+    redaction = (
+        orchestrator.pii_redaction_state()
+        if hasattr(orchestrator, "pii_redaction_state")
+        else pii_redaction_state(False)
+    )
+    return original_pages_state(
+        getattr(policy, "show_original_pages", None),
+        auth_required=bool(get_auth().require_auth()),
+        pii_env_enabled=bool(getattr(redaction, "env_enabled", False)),
+    )
+
+
 class LocalFirstRegistry:
     """Resolves configured backends and validates local-only constraints."""
 
