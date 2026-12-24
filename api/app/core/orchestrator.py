@@ -61,7 +61,7 @@ from .pii_detector import (
     redact_text,
 )
 from .planner import Planner, PlanStep
-from .providers import LLMProvider, ProviderError, ProviderFactory
+from .providers import LLMProvider, OllamaProvider, ProviderError, ProviderFactory
 from .query_mode import QueryMode, build_no_evidence_answer
 from .ragas_eval import RAGASEvaluator
 from .research import follow_references, follow_up_query
@@ -558,6 +558,8 @@ class Orchestrator:
         self._planner.rebuild(config)
         if provider is not None:
             self._provider = provider
+        if type(self._provider) is OllamaProvider:
+            self._provider.context_window = config.retrieval.max_context_tokens
         if hasattr(self._planner, "set_provider"):
             self._planner.set_provider(self._provider)
 

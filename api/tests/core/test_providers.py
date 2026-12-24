@@ -1,8 +1,11 @@
+import json
+
 import pytest
 import respx
 import httpx
 
 from app.core.providers import ProviderFactory, OllamaProvider, LMStudioProvider
+from app.schemas.config import ProviderConfig
 
 
 @pytest.fixture
@@ -105,3 +108,31 @@ def test_get_default_provider_custom_urls(factory, monkeypatch):
     assert isinstance(provider, LMStudioProvider)
     assert provider.base_url == custom_lmstudio
     assert provider.default_model == "custom-model"
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_ollama_is_told_a_window_that_holds_the_prompt():
+    """Without num_ctx Ollama drops the start of a long prompt and says nothing."""
+    chat = respx.post("http://localhost:11434/api/chat").mock(
+        return_value=httpx.Response(200, json={"message": {"content": "ok"}})
+    )
+    provider = OllamaProvider("http://localhost:11434", "m")
+
+    async def window(text, **kwargs):
+        await provider.chat([{"role": "user", "content": text}], **kwargs)
+        return json.loads(chat.calls.last.request.content).get("options", {}).get("num_ctx")
+
+    assert await window("hello") is None, "left to the server when no size is set"
+    provider.context_window = 4096
+    assert await window("hello") == 4096
+    assert await window("word " * 4000) == 8192
+    assert await window("\u6587" * 6000) == 8192, "a Chinese letter is about one token"
+    assert await window("hello", num_ctx=2048) == 2048
+
+
+def test_ollama_writes_answers_with_the_generator_model(factory):
+    provider = factory.build(ProviderConfig(
+        name="ollama", base_url="http://localhost:11434", planner_model="small", generator_model="large",
+    ))
+    assert provider.default_model == "large"

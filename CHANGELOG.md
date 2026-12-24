@@ -24,6 +24,8 @@ The confidence percentage looked measured and was not. Each statement is still c
 ### The model reads whole passages, and all of them
 
 - **Whole passages in reading order.** Passages of one document follow each other as they do in the document, near copies are dropped, and none is cut in the middle. If they do not fit the evidence size you set, the lowest ranked are left out and the trace lists them.
+- **Ollama is told how much it has to read.** It cuts off the start of a long prompt without an error, and the start holds the rules and the best passages. The app now sends the window size: your "Model window" setting, or more when a prompt needs it.
+- **Ollama uses the generator model you chose.** Answers were written by the planner model whenever the two differed.
 
 ### Follow-up questions work, and lists stay lists
 

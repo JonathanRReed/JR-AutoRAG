@@ -440,8 +440,16 @@ def _select_local_chat_model(models: list[str]) -> str | None:
     return candidates[0] if candidates else None
 
 
+CONTEXT_STEP = 4096
+
+
 class OllamaProvider(_HTTPProvider):
     """Provider for local Ollama instances."""
+
+    # Tokens the model may read and write in one request. Ollama cuts off the
+    # start of a longer prompt without an error, so it is told the size. None
+    # leaves it to the server.
+    context_window: int | None = None
 
     def __init__(self, base_url: str, default_model: str | None = None, api_key: str | None = None) -> None:
         super().__init__(base_url, default_model)
@@ -455,6 +463,18 @@ class OllamaProvider(_HTTPProvider):
                 "X-Ollama-Key": self.api_key,
             }
         return None
+
+    def _controls(self, kwargs: dict[str, Any], text: Iterable[Any]) -> dict[str, Any]:
+        """Generation controls, with a window that holds the prompt and room for the answer.
+
+        Sizes go up in steps, because Ollama reloads the model when the size changes.
+        """
+        if self.context_window and kwargs.get("num_ctx") is None:
+            # Bytes, not letters: one Chinese letter is about a token, three English ones are.
+            needed = sum(len(str(part).encode()) for part in text) // 3 + 1024
+            steps = -(-max(self.context_window, needed) // CONTEXT_STEP)
+            kwargs = {**kwargs, "num_ctx": steps * CONTEXT_STEP}
+        return _ollama_generation_controls(kwargs)
 
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
@@ -472,22 +492,24 @@ class OllamaProvider(_HTTPProvider):
 
     async def chat(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> str:
         model = kwargs.get("model") or self.default_model or "qwen3.5:4b"
+        messages = list(messages)
         payload = {
             "model": model,
-            "messages": list(messages),
+            "messages": messages,
             "stream": False,
-            **_ollama_generation_controls(kwargs),
+            **self._controls(kwargs, (message.get("content") or "" for message in messages)),
         }
         data = await self._post("/api/chat", payload)
         return (data.get("message") or {}).get("content") or ""
 
     async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any):
         model = kwargs.get("model") or self.default_model or "qwen3.5:4b"
+        messages = list(messages)
         payload = {
             "model": model,
-            "messages": list(messages),
+            "messages": messages,
             "stream": True,
-            **_ollama_generation_controls(kwargs),
+            **self._controls(kwargs, (message.get("content") or "" for message in messages)),
         }
         url = f"{self.base_url}/api/chat"
         headers = self._get_headers()
@@ -521,7 +543,7 @@ class OllamaProvider(_HTTPProvider):
     async def complete(self, prompt: str, **kwargs: Any) -> str:
         model = kwargs.get("model") or self.default_model or "qwen3.5:4b"
         payload = {"model": model, "prompt": prompt, "stream": False,
-                   **_ollama_generation_controls(kwargs)}
+                   **self._controls(kwargs, [prompt])}
         data = await self._post("/api/generate", payload)
         return data.get("response") or ""
 
@@ -773,11 +795,11 @@ class ProviderFactory:
         if "ollama.com" in base_url or "ollama_cloud" in name or "ollama cloud" in name:
             return OllamaCloudProvider(
                 api_key=resolved_key,
-                default_model=cfg.planner_model or cfg.generator_model,
+                default_model=cfg.generator_model or cfg.planner_model,
                 base_url=str(cfg.base_url),
             )
         if "ollama" in name:
-            return OllamaProvider(str(cfg.base_url), cfg.planner_model or cfg.generator_model, resolved_key)
+            return OllamaProvider(str(cfg.base_url), cfg.generator_model or cfg.planner_model, resolved_key)
         if "lm" in name or "studio" in name:
             return LMStudioProvider(str(cfg.base_url), cfg.generator_model)
         if "openrouter" in name:
