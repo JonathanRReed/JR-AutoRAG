@@ -19,8 +19,10 @@ router = APIRouter(prefix="/install", tags=["install"])
 async def get_install_report(container: ServiceContainer = Depends(get_container)) -> InstallReportResponse:
     """Return a redacted client handoff report for the current local install."""
     readiness = ReadinessResponse.model_validate(container.orchestrator.get_readiness_status())
+    pii_redaction = container.orchestrator.pii_redaction_state()
     security = build_security_posture(
-        pii_redaction=container.orchestrator.pii_redaction_state(),
+        pii_redaction=pii_redaction,
+        original_pages=container.local_first.original_pages_state(pii_redaction=pii_redaction),
         retention=retention.status(container),
         deployment_profile=container.config_store.read().deployment_profile.value,
     )

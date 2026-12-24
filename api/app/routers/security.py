@@ -17,8 +17,10 @@ async def get_security_posture(
     container: ServiceContainer = Depends(get_container),
 ) -> SecurityPostureResponse:
     """Return redacted install security posture for operators."""
+    pii_redaction = container.orchestrator.pii_redaction_state()
     return build_security_posture(
-        pii_redaction=container.orchestrator.pii_redaction_state(),
+        pii_redaction=pii_redaction,
+        original_pages=container.local_first.original_pages_state(pii_redaction=pii_redaction),
         retention=retention.status(container),
         deployment_profile=container.config_store.read().deployment_profile.value,
     )

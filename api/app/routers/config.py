@@ -6,6 +6,7 @@ from ..core import retention
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
+from ..core.local_first import original_pages_state
 from ..embedding_profiles import EMBEDDING_PROFILES
 from ..core.providers import ProviderError, discover_models
 from ..schemas.config import (
@@ -170,8 +171,15 @@ def model_status(payload: ModelStatusRequest, container: ServiceContainer = Depe
 def local_first_policy(container: ServiceContainer = Depends(get_container)):
     # Redaction state comes from the orchestrator, which is what answers
     # queries, not from the registry, which a failed update can leave ahead.
+    pii_redaction = container.orchestrator.pii_redaction_state()
+    cfg = container.config_store.read()
     return container.local_first.describe(
-        pii_redaction=container.orchestrator.pii_redaction_state(),
+        pii_redaction=pii_redaction,
+        original_pages=original_pages_state(
+            cfg.data_policy.show_original_pages,
+            auth_required=bool(get_auth().require_auth()),
+            pii_env_enabled=pii_redaction.env_enabled,
+        ),
         retention=retention.status(container),
     )
 

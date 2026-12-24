@@ -23,6 +23,7 @@ from ..core.documents import (
     TrustRecord,
     content_sha256,
 )
+from ..core.local_first import original_pages_state
 from ..core.persistence import get_disk_query_cache
 from ..core.pii_detector import (
     PIIMatch,
@@ -468,13 +469,17 @@ def _read_pdf(document_id, request, container, render):
         _ensure_document_read_access(document_id, request)
         cfg = container.config_store.read()
         orchestrator = getattr(container, "orchestrator", None)
-        active = bool(cfg.data_policy.pii_redaction_required)
         if orchestrator is not None and hasattr(orchestrator, "pii_redaction_state"):
-            active = active or bool(orchestrator.pii_redaction_state().active)
+            pii_env_enabled = bool(getattr(orchestrator.pii_redaction_state(), "env_enabled", False))
         else:
-            active = active or bool(pii_redaction_state(active).active)
-        if active:
-            raise HTTPException(status_code=403, detail="Original PDF pages are unavailable while redaction is active")
+            pii_env_enabled = bool(getattr(pii_redaction_state(False), "env_enabled", False))
+        pages = original_pages_state(
+            getattr(cfg.data_policy, "show_original_pages", None),
+            auth_required=bool(get_auth().require_auth()),
+            pii_env_enabled=pii_env_enabled,
+        )
+        if not pages.allowed:
+            raise HTTPException(status_code=403, detail=pages.reason)
         assessment = SourceScreener(
             store, policy_getter=lambda: cfg.retrieval.untrusted_directive_policy,
         ).assess(document_id)
