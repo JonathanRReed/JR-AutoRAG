@@ -66,6 +66,7 @@ import type {
   OCRPolicy,
   DemoSeedResponse,
   OnboardingState,
+  OriginalPagesState,
   PIIRedactionState,
   TrustLevel,
 } from "@/types";
@@ -382,11 +383,13 @@ export function App() {
   const [securityPosture, setSecurityPosture] = useState<SecurityPostureResponse | null>(null);
   // What the server is running, from GET /config/policy. null when unknown.
   const [piiRedaction, setPiiRedaction] = useState<PIIRedactionState | null>(null);
-  // An unsaved change to the redaction checkbox. null when there is none. It
-  // is kept out of the config draft, which every save sends: only the provider
-  // settings' Save Configuration sends it, so applying a provider or saving
-  // another panel cannot turn redaction off as a side effect.
+  const [originalPages, setOriginalPages] = useState<OriginalPagesState | null>(null);
+  // An unsaved change to the redaction or original-pages checkbox. null when
+  // there is none. Kept out of the config draft, which every save sends: only
+  // the provider settings' Save Configuration sends them, so applying a
+  // provider or saving another panel cannot change them as a side effect.
   const [piiRequiredDraft, setPiiRequiredDraft] = useState<boolean | null>(null);
+  const [showOriginalPagesDraft, setShowOriginalPagesDraft] = useState<boolean | null>(null);
   const latestPolicyRead = useRef(0);
   // Advanced on each successful config save. A GET /config that started before
   // the latest one holds an older config, and the next save would send it back.
@@ -848,14 +851,19 @@ export function App() {
     const read = ++latestPolicyRead.current;
     const isCurrent = () => !signal?.aborted && isCurrentScope(scope) && read === latestPolicyRead.current;
     try {
-      const policy = await fetchJson<{ pii_redaction?: PIIRedactionState }>(scope, "/config/policy", { signal });
+      const policy = await fetchJson<{
+        pii_redaction?: PIIRedactionState;
+        original_pages?: OriginalPagesState;
+      }>(scope, "/config/policy", { signal });
       if (!isCurrent()) return;
-      // A lock the server puts on the control stays until a read that
+      // A lock the server puts on the controls stays until a read that
       // reports the running state says otherwise.
       setPiiRedaction(previous => policy.pii_redaction ?? (previous?.env_enabled ? previous : null));
+      setOriginalPages(previous => policy.original_pages ?? (previous?.forced_off ? previous : null));
     } catch {
       if (!isCurrent()) return;
       setPiiRedaction(previous => (previous?.env_enabled ? previous : null));
+      setOriginalPages(previous => (previous?.forced_off ? previous : null));
     }
   };
 
@@ -1186,12 +1194,14 @@ export function App() {
       discardActiveQuery();
       setConfig(null);
       setPiiRequiredDraft(null);
+      setShowOriginalPagesDraft(null);
       setDocuments([]);
       setCorrection(null);
       setTraces([]);
       setCacheStats(null);
       setSecurityPosture(null);
       setPiiRedaction(null);
+      setOriginalPages(null);
       setOnboarding(null);
       setLocalProviders([]);
       setLocalSelections({});
@@ -1253,6 +1263,7 @@ export function App() {
       // A server-side override does not change with a save, so the lock it
       // puts on the control stays until a fresh read says otherwise.
       setPiiRedaction(previous => (previous?.env_enabled ? previous : null));
+      setOriginalPages(previous => (previous?.forced_off ? previous : null));
       void refreshPiiRedaction(scope);
       const postureRead = ++latestPostureRead.current;
       setSecurityPosture(null);
@@ -1289,26 +1300,37 @@ export function App() {
     }
   };
 
-  // Save Configuration in the provider settings: the one save that sends an
-  // unsaved redaction change.
+  // Save Configuration in the provider settings: the one save that sends
+  // unsaved redaction and original-pages changes.
   const handleSaveProviderConfig = async (): Promise<boolean> => {
     if (!config) {
       return false;
     }
-    // Not while the server forces redaction on: the box is locked then, and
-    // an edit made before that was known must not be saved from behind it.
+    // Not while the server forces redaction on: the boxes are locked then, and
+    // an edit made before that was known must not be saved from behind them.
     const draft = piiRedaction?.env_enabled ? null : piiRequiredDraft;
+    const pagesDraft =
+      originalPages?.forced_off || piiRedaction?.env_enabled ? null : showOriginalPagesDraft;
     const scope = currentScope();
+    const nextDataPolicy =
+      config.data_policy && (draft !== null || pagesDraft !== null)
+        ? {
+            ...config.data_policy,
+            ...(draft !== null ? { pii_redaction_required: draft } : {}),
+            ...(pagesDraft !== null ? { show_original_pages: pagesDraft } : {}),
+          }
+        : null;
     try {
       await persistConfigIn(
         scope,
-        draft !== null && config.data_policy
-          ? { ...config, data_policy: { ...config.data_policy, pii_redaction_required: draft } }
-          : config,
+        nextDataPolicy ? { ...config, data_policy: nextDataPolicy } : config,
       );
-      // Saved on this connection. Clear the edit that was sent, and keep a
+      // Saved on this connection. Clear the edits that were sent, and keep a
       // newer one, or one made on another connection since.
-      if (isCurrentScope(scope)) setPiiRequiredDraft(current => (current === draft ? null : current));
+      if (isCurrentScope(scope)) {
+        setPiiRequiredDraft(current => (current === draft ? null : current));
+        setShowOriginalPagesDraft(current => (current === pagesDraft ? null : current));
+      }
       return true;
     } catch {
       return false;
@@ -2073,11 +2095,19 @@ export function App() {
     setPiiRequiredDraft(value);
   };
 
-  // Once the server says redaction is forced on, the box is locked. Drop an
-  // edit made before that was known.
+  const updateShowOriginalPages = (value: boolean) => {
+    setShowOriginalPagesDraft(value);
+  };
+
+  // Once the server says redaction is forced on, the boxes are locked. Drop
+  // edits made before that was known.
   useEffect(() => {
     if (piiRedaction?.env_enabled) setPiiRequiredDraft(null);
   }, [piiRedaction?.env_enabled]);
+
+  useEffect(() => {
+    if (originalPages?.forced_off || piiRedaction?.env_enabled) setShowOriginalPagesDraft(null);
+  }, [originalPages?.forced_off, piiRedaction?.env_enabled]);
 
   const updateIngestOcrPolicy = (value: OCRPolicy) => {
     setConfig(cfg =>
@@ -2136,6 +2166,8 @@ export function App() {
   const securityLevel = securityPosture?.level ?? "needs_attention";
   const securityReady = securityLevel === "client_ready" || securityLevel === "local_only";
   const securityLabel = securityLevel.replace("_", " ");
+  const originalPagesAllowed =
+    originalPages?.allowed ?? securityPosture?.settings?.original_pages_allowed ?? false;
   const readerDocument = readerDocumentId ? documents.find(doc => doc.id === readerDocumentId) ?? null : null;
 
   const handlePresetChange = async (newPreset: PresetLevel) => {
@@ -2273,6 +2305,9 @@ export function App() {
                         piiRedaction={piiRedaction}
                         piiRequiredDraft={piiRequiredDraft}
                         updatePiiRedactionRequired={updatePiiRedactionRequired}
+                        originalPages={originalPages}
+                        showOriginalPagesDraft={showOriginalPagesDraft}
+                        updateShowOriginalPages={updateShowOriginalPages}
                         updateBackend={updateBackend}
                         handleSaveConfig={handleSaveProviderConfig}
                         modelOptions={modelOptions}
@@ -2285,6 +2320,7 @@ export function App() {
                         setNewProfileName={setNewProfileName}
                         refreshAll={() => {
                           setPiiRequiredDraft(null);
+                          setShowOriginalPagesDraft(null);
                           void refreshAll(currentScope());
                         }}
                       />
@@ -2620,7 +2656,7 @@ export function App() {
                     onPresetChange={handlePresetChange}
                     lastQueryError={lastQueryError}
                     lastFailedQuestion={lastFailedQuestion}
-                    onReadPage={answerTrustAllowed ? async (id, start, end, signal) => {
+                    onReadPage={answerTrustAllowed && originalPagesAllowed ? async (id, start, end, signal) => {
                       const scope = currentScope();
                       if (scope !== queryResultScope) return null;
                       const path = `/documents/${encodeURIComponent(id)}/page?start_char=${start}&end_char=${end}`;
@@ -2748,6 +2784,7 @@ export function App() {
             onClose={() => setReaderDocumentId(null)}
             onToggleTrust={doc => void handleToggleDocumentTrust(doc)}
             isTrustPending={trustPendingId === readerDocument.id}
+            showOriginalPages={originalPagesAllowed}
             onAskAboutDocument={doc => {
               setSelectedDocumentIds([doc.id]);
               setReaderDocumentId(null);

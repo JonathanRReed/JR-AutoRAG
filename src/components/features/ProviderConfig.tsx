@@ -9,6 +9,7 @@ import { Settings2 } from "lucide-react";
 import type {
   AppConfig,
   DeploymentProfile,
+  OriginalPagesState,
   PIIRedactionState,
   ProviderConfig as ProviderConfigType,
   SubsystemBackendConfig,
@@ -22,6 +23,9 @@ interface ProviderConfigProps {
   // An unsaved change to the checkbox, or null. Sent only by Save Configuration here.
   piiRequiredDraft: boolean | null;
   updatePiiRedactionRequired: (value: boolean) => void;
+  originalPages: OriginalPagesState | null;
+  showOriginalPagesDraft: boolean | null;
+  updateShowOriginalPages: (value: boolean) => void;
   updateBackend: (subsystem: string, patch: Partial<SubsystemBackendConfig>) => void;
   selectedProfile: string;
   handleSelectProfile: (name: string) => void;
@@ -100,6 +104,70 @@ function PiiRedactionSetting({
   );
 }
 
+function ShowOriginalPagesSetting({
+  saved,
+  draft,
+  running,
+  piiForced,
+  onChange,
+}: {
+  saved: boolean | null | undefined;
+  draft: boolean | null;
+  running: OriginalPagesState | null;
+  piiForced: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  const forcedOff = running?.forced_off === true || piiForced;
+  const authRequired = running?.auth_required === true;
+  const effectiveSaved =
+    saved === true ? true : saved === false ? false : running ? !running.auth_required : false;
+  const enabled = forcedOff ? false : (draft ?? effectiveSaved);
+  const unknown = "The console could not read whether the server allows original pages.";
+  let state: React.ReactNode = null;
+  if (forcedOff) {
+    state = (
+      <>
+        Off: <code className="font-mono">AUTORAG_PII_REDACT</code> is set on the server, so original pages cannot be shown.
+      </>
+    );
+  } else if (!running) {
+    state = unknown;
+  } else if (draft !== null && draft !== effectiveSaved) {
+    state = draft ? "On once saved." : "Off once saved.";
+  } else if (!running.allowed && (!authRequired || saved === false)) {
+    state = "Off.";
+  }
+
+  return (
+    <div
+      data-show-original-pages
+      className="flex items-start justify-between gap-4 rounded-lg border border-border/70 bg-muted/15 p-4"
+    >
+      <div className="space-y-1">
+        <Label htmlFor="showOriginalPages" className="text-sm font-medium text-foreground">
+          Show original pages
+        </Label>
+        <p id="showOriginalPagesHelp" className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
+          Shows the PDF page an answer came from. Personal details are not hidden on it.
+          {authRequired && " Off until you turn it on, because other people can read from this server."}
+        </p>
+        <p id="showOriginalPagesState" aria-live="polite" className="text-xs font-medium text-foreground empty:hidden">
+          {state}
+        </p>
+      </div>
+      <input
+        id="showOriginalPages"
+        type="checkbox"
+        checked={enabled}
+        disabled={forcedOff}
+        onChange={event => onChange(event.target.checked)}
+        aria-describedby="showOriginalPagesHelp showOriginalPagesState"
+        className="mt-0.5 h-4 w-4 shrink-0 accent-primary disabled:cursor-not-allowed"
+      />
+    </div>
+  );
+}
+
 export function ProviderConfig({
   config,
   setConfig,
@@ -107,6 +175,9 @@ export function ProviderConfig({
   piiRedaction,
   piiRequiredDraft,
   updatePiiRedactionRequired,
+  originalPages,
+  showOriginalPagesDraft,
+  updateShowOriginalPages,
   updateBackend,
   selectedProfile,
   handleSelectProfile,
@@ -140,7 +211,19 @@ export function ProviderConfig({
     config?.data_policy !== undefined &&
     piiRequiredDraft !== null &&
     piiRequiredDraft !== config.data_policy.pii_redaction_required;
-  const hasUnsavedChanges = localDirty || piiDirty;
+  const effectiveSavedPages =
+    config?.data_policy?.show_original_pages === true
+      ? true
+      : config?.data_policy?.show_original_pages === false
+        ? false
+        : originalPages
+          ? !originalPages.auth_required
+          : false;
+  const pagesDirty =
+    config?.data_policy !== undefined &&
+    showOriginalPagesDraft !== null &&
+    showOriginalPagesDraft !== effectiveSavedPages;
+  const hasUnsavedChanges = localDirty || piiDirty || pagesDirty;
 
   const updateProvider = (field: keyof ProviderConfigType, value: string) => {
     setLocalDirty(true);
@@ -323,12 +406,21 @@ export function ProviderConfig({
             </form>
 
             {config?.data_policy && (
-              <PiiRedactionSetting
-                saved={config.data_policy.pii_redaction_required}
-                draft={piiRequiredDraft}
-                running={piiRedaction}
-                onChange={updatePiiRedactionRequired}
-              />
+              <>
+                <PiiRedactionSetting
+                  saved={config.data_policy.pii_redaction_required}
+                  draft={piiRequiredDraft}
+                  running={piiRedaction}
+                  onChange={updatePiiRedactionRequired}
+                />
+                <ShowOriginalPagesSetting
+                  saved={config.data_policy.show_original_pages}
+                  draft={showOriginalPagesDraft}
+                  running={originalPages}
+                  piiForced={piiRedaction?.env_enabled === true}
+                  onChange={updateShowOriginalPages}
+                />
+              </>
             )}
 
             <div className="space-y-3 rounded-lg border border-border/70 bg-muted/15 p-4">

@@ -1180,7 +1180,7 @@ describe("Search optimizer", () => {
     }
 });
 
-test("PDF preview stays opt-in and falls back to text when the page is unavailable", async () => {
+test("PDF preview stays opt-in, shows the unredacted-page line when shown, and falls back to text when unavailable", async () => {
     const { OriginalPage } = await import("./OriginalPage");
     let calls = 0;
     await render(createElement(OriginalPage, {
@@ -1192,8 +1192,119 @@ test("PDF preview stays opt-in and falls back to text when the page is unavailab
         },
     }));
     expect(calls).toBe(0);
+    expect(container.textContent).not.toContain("Personal details are not hidden on this page.");
     await act(async () => container.querySelector("button")!.click());
     expect(container.textContent).toContain("unavailable");
+    expect(container.textContent).not.toContain("Personal details are not hidden on this page.");
     await act(async () => container.querySelector("button")!.click());
     expect(container.querySelector("img")?.alt).toContain("page 3");
+    expect(container.textContent).toContain("Personal details are not hidden on this page.");
+});
+
+test("PageSearch shows the unredacted-page line beside each shown page", async () => {
+    const { PageSearch } = await import("./PageSearch");
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+        new Response(
+            JSON.stringify({
+                first: 1,
+                last: 2,
+                total: 2,
+                visual: false,
+                pages: [
+                    { page_number: 1, image_base64: "YWJj" },
+                    { page_number: 2, image_base64: "ZGVm" },
+                ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+        )) as unknown as typeof fetch;
+    try {
+        await render(createElement(PageSearch, { id: "doc-1", baseUrl: "http://127.0.0.1:8000", apiKey: "" }));
+        const input = container.querySelector('input[aria-label="Find PDF pages"]') as HTMLInputElement;
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        await act(async () => {
+            setter?.call(input, "clinic");
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        await act(async () => {
+            container.querySelector('button[type="submit"]')!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        });
+        await settle();
+        const details = [...container.querySelectorAll("details")];
+        expect(details).toHaveLength(2);
+        for (const item of details) {
+            expect(item.textContent).toContain("Personal details are not hidden on this page.");
+        }
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
+test("PDF page buttons are not offered when original pages are off", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response("{}", { status: 404 })) as unknown as typeof fetch;
+    const pdfDoc = {
+        id: "pdf-1",
+        title: "Report.pdf",
+        text: "The clinic opens weekdays at eight.",
+        metadata: { filename: "Report.pdf", content_type: "application/pdf" },
+    };
+    try {
+        // DocumentReaderDrawer hides PageSearch when showOriginalPages is false.
+        await render(createElement(DocumentReaderDrawer, {
+            document: pdfDoc,
+            baseUrl: "http://127.0.0.1:8000",
+            showOriginalPages: false,
+            onClose: () => {},
+            onAskAboutDocument: () => {},
+        }));
+        await settle();
+        expect(container.querySelector('input[aria-label="Find PDF pages"]')).toBeNull();
+        expect(container.textContent).not.toContain("Find pages");
+
+        await act(async () => root!.unmount());
+        root = null;
+        container.remove();
+
+        // ChatInterface hides "Show original PDF page" when onReadPage is omitted.
+        const queryResult = {
+            answer: "Opens at eight [1].",
+            chunks: [],
+            sources: [
+                {
+                    id: "c1",
+                    document_id: "pdf-1",
+                    title: "Report.pdf",
+                    snippet_preview: "The clinic opens weekdays at eight.",
+                    citation_number: 1,
+                    start_char: 0,
+                    end_char: 16,
+                },
+            ],
+            trace_id: "t-no-pages",
+            metrics: {},
+            steps: [],
+        };
+        await render(createElement(ChatInterface, {
+            question: "",
+            setQuestion: () => {},
+            isQuerying: false,
+            handleAsk: () => {},
+            queryResult,
+            documents: [pdfDoc],
+            selectedDocumentIds: [],
+            setSelectedDocumentIds: () => {},
+            history: [
+                { role: "user", content: "When does it open?" },
+                { role: "assistant", content: queryResult.answer },
+            ],
+        }));
+        const citationBtn = container.querySelector('button[aria-label^="Citation 1"]') as HTMLButtonElement;
+        await act(async () => { citationBtn.click(); });
+        await settle();
+        expect(container.querySelector('[role="dialog"]')).not.toBeNull();
+        expect(container.textContent).not.toContain("Show original PDF page");
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
 });
