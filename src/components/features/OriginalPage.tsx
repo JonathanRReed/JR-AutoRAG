@@ -32,6 +32,9 @@ export function OriginalPage({ id, start, end, read }: { id: string; start: numb
                             {zoom ? "Fit page" : "Zoom in"}
                         </Button>
                     </figcaption>
+                    <p className="mb-1 text-xs text-muted-foreground">
+                        Personal details are not hidden on this page.
+                    </p>
                     <div className="max-h-[60vh] overflow-auto rounded border" tabIndex={0}>
                         <img className={zoom ? "max-w-none" : "w-full"} alt={`Highlighted passage on page ${page.page_number}`}
                             src={`data:image/png;base64,${page.image_base64}`} />
