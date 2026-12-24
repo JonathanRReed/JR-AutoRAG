@@ -13,30 +13,37 @@ from email.message import EmailMessage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
+from types import SimpleNamespace
 
 import openpyxl
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from PIL import Image
 from pptx import Presentation
 from pptx.util import Inches
 
-from app.core import office_text
+from app.core import archive_safety, office_text
 from app.core.archive_safety import (
     UnsafeArchiveError,
     validate_pptx_archive,
     validate_xlsx_archive,
 )
+from app.core.document_parser import NativeDocumentParser, ParserResult
 from app.core.documents import DocumentStore
-from app.core.folder_watcher import ALLOWED_EXTENSIONS
+from app.core.folder_watcher import FolderWatcher, FolderWatcherConfig
 from app.core.ingest import IngestPipeline
 from app.core.office_text import (
+    BUDGET_EXCEEDED_NOTE,
     extract_eml_text,
     extract_html_text,
     extract_pptx_text,
     extract_xlsx_text,
 )
-from app.core.pii_detector import redact_text
-from app.core.source_screening import SourceScreener
+from app.core.source_screening import SERVER_OWNED_METADATA_KEYS, SourceScreener
+from app.routers import documents as documents_router
+from app.schemas.documents import DocumentSpanResponse
+from app.services import ServiceContainer, get_container
 
 
 class _DummyRetrieval:
@@ -631,9 +638,11 @@ def test_ingest_screens_planted_instruction_on_hidden_xlsx_sheet(tmp_path: Path)
     assert assessment.withheld is True
 
 
-def test_ingest_eml_personal_email_address_is_redacted(tmp_path: Path) -> None:
-    store = DocumentStore(tmp_path / "redact.db")
-    pipeline = IngestPipeline(store=store, retrieval=_DummyRetrieval())
+def test_ingest_eml_personal_email_address_is_redacted_on_passage_route(tmp_path: Path) -> None:
+    container = ServiceContainer(base_path=tmp_path)
+    cfg = container.config_store.read()
+    cfg.data_policy.pii_redaction_required = True
+    container.config_store.write(cfg)
 
     msg = EmailMessage()
     msg["From"] = "Mina Patel <mina.patel@example.test>"
@@ -641,22 +650,33 @@ def test_ingest_eml_personal_email_address_is_redacted(tmp_path: Path) -> None:
     msg["Subject"] = "Invoice Follow-up"
     msg.set_content("Please reply to accounts.payable@example.test with the signed receipt.")
 
-    result = pipeline.ingest_file(
+    result = container.ingest.ingest_file(
         "invoice.eml",
         msg.as_bytes(),
         {"filename": "invoice.eml"},
         sync=True,
     )
-    doc = store.get(result.document_id)
+    doc = container.document_store.get(result.document_id)
     assert doc is not None
     assert result.chunk_count >= 1
     assert "mina.patel@example.test" in doc.text
 
-    redacted, changed = redact_text(doc.text)
-    assert changed is True
-    assert "mina.patel@example.test" not in redacted
-    assert "owen.brooks@example.test" not in redacted
-    assert "accounts.payable@example.test" not in redacted
+    mini_app = FastAPI()
+    mini_app.include_router(documents_router.router)
+    mini_app.dependency_overrides[get_container] = lambda: container
+    client = TestClient(mini_app)
+
+    resp = client.get(
+        f"/documents/{result.document_id}/span",
+        params={"start_char": 0, "end_char": len(doc.text), "context_chars": 0},
+    )
+    assert resp.status_code == 200
+    parsed = DocumentSpanResponse(**resp.json())
+    assert parsed.pii_redacted is True
+    assert "mina.patel@example.test" not in parsed.text
+    assert "owen.brooks@example.test" not in parsed.text
+    assert "accounts.payable@example.test" not in parsed.text
+    assert "[EMAIL_REDACTED]" in parsed.text
 
 
 def test_ingest_rejects_zip_bombs_without_storing_document(tmp_path: Path) -> None:
@@ -682,8 +702,64 @@ def test_ingest_rejects_zip_bombs_without_storing_document(tmp_path: Path) -> No
     assert store.list() == []
 
 
-def test_folder_watcher_accepts_new_document_extensions() -> None:
-    assert {".xlsx", ".pptx", ".eml", ".html", ".htm"} <= ALLOWED_EXTENSIONS
+@pytest.mark.asyncio
+async def test_folder_watcher_ingests_eml_and_xlsx_from_temp_folder(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    watch_dir = tmp_path / "watched"
+    watch_dir.mkdir()
+
+    # Create a real .eml in the watched folder
+    msg = EmailMessage()
+    msg["From"] = "harbor@example.test"
+    msg["To"] = "ops@example.test"
+    msg["Subject"] = "Pier Repair"
+    msg.set_content("Replace timber piling at BerthSeven before winter.")
+    (watch_dir / "pier.eml").write_bytes(msg.as_bytes())
+
+    # Create a real .xlsx in the watched folder
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Spares"
+    ws.append(["Part", "Qty"])
+    ws.append(["GasketNine", 14])
+    (watch_dir / "spares.xlsx").write_bytes(_save_workbook(wb))
+
+    store = DocumentStore(data_dir / "docs.db")
+    retrieval = _DummyRetrieval()
+    pipeline = IngestPipeline(store=store, retrieval=retrieval)
+    fake_container = SimpleNamespace(
+        data_dir=data_dir,
+        document_store=store,
+        retrieval_engine=retrieval,
+        ingest=pipeline,
+        config_store=SimpleNamespace(read=lambda: SimpleNamespace()),
+    )
+
+    cfg = FolderWatcherConfig(
+        watch_dirs=(watch_dir,),
+        interval_seconds=1.0,
+        stability_seconds=0.0,
+        recursive=False,
+    )
+    watcher = FolderWatcher(
+        fake_container,  # type: ignore[arg-type]
+        cfg,
+        manifest_path=data_dir / "watcher_manifest.json",
+        config_path=data_dir / "watcher_config.json",
+    )
+
+    # Scan 1 observes; scan 2 sees stable files and ingests both.
+    s1 = await watcher.scan_once()
+    assert s1["skipped_unstable"] == 2
+    s2 = await watcher.scan_once()
+    assert s2["ingested"] == 2
+
+    docs_by_title = {doc.title: doc for doc in store.list()}
+    assert set(docs_by_title) == {"pier.eml", "spares.xlsx"}
+    assert "BerthSeven" in docs_by_title["pier.eml"].text
+    assert docs_by_title["pier.eml"].metadata["extraction_method"] == "eml_native"
+    assert "GasketNine" in docs_by_title["spares.xlsx"].text
+    assert docs_by_title["spares.xlsx"].metadata["extraction_method"] == "xlsx_native"
 
 
 def test_office_text_defers_openpyxl_and_pptx_imports() -> None:
@@ -704,3 +780,837 @@ def test_office_text_defers_openpyxl_and_pptx_imports() -> None:
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "DEFERRED_OK" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# Review-fix regression tests (items 1-15 + Docling + HTTP upload route)
+# ---------------------------------------------------------------------------
+
+
+def _make_shared_string_bomb_xlsx(string_len: int, num_rows: int, num_cols: int) -> bytes:
+    """Build a small XLSX where many cells reference one long shared string."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    shared_str = "".join(alphabet[(i * 37 + 13) % len(alphabet)] for i in range(string_len))
+    rows_xml: list[str] = []
+    for r in range(1, num_rows + 1):
+        cells = "".join(
+            f'<c r="{openpyxl.utils.get_column_letter(c)}{r}" t="s"><v>0</v></c>'
+            for c in range(1, num_cols + 1)
+        )
+        rows_xml.append(f'<row r="{r}">{cells}</row>')
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f"<sheetData>{''.join(rows_xml)}</sheetData></worksheet>"
+    )
+    ss_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1">'
+        f"<si><t>{shared_str}</t></si></sst>"
+    )
+    wb_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Bomb" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    )
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        'Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" '
+        'Target="sharedStrings.xml"/>'
+        "</Relationships>"
+    )
+    ct_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/sharedStrings.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+        "</Types>"
+    )
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="xl/workbook.xml"/>'
+        "</Relationships>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("[Content_Types].xml", ct_xml)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("xl/workbook.xml", wb_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+        zf.writestr("xl/sharedStrings.xml", ss_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+    return buf.getvalue()
+
+
+def test_shared_text_budget_caps_cells_and_documents_across_all_four_readers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Cell limit (32,767) and document budget on an XLSX shared-string bomb
+    monkeypatch.setattr(office_text, "MAX_DOCUMENT_CHARS", 70_000)
+    bomb = _make_shared_string_bomb_xlsx(string_len=40_000, num_rows=20, num_cols=5)
+    text_xlsx, notes_xlsx = extract_xlsx_text(bomb)
+    assert len(text_xlsx) <= 70_000
+    assert BUDGET_EXCEEDED_NOTE in notes_xlsx
+    assert any("32767" in n for n in notes_xlsx)
+
+    # 2. Small document budget across PPTX, HTML, and EML
+    monkeypatch.setattr(office_text, "MAX_DOCUMENT_CHARS", 250)
+
+    prs = Presentation()
+    for i in range(6):
+        s = prs.slides.add_slide(prs.slide_layouts[1])
+        s.shapes.title.text = f"Slide Title {i}"
+        s.placeholders[1].text = ("Long slide paragraph content " * 5).strip()
+    pptx_buf = io.BytesIO()
+    prs.save(pptx_buf)
+    text_pptx, notes_pptx = extract_pptx_text(pptx_buf.getvalue())
+    assert len(text_pptx) <= 250
+    assert BUDGET_EXCEEDED_NOTE in notes_pptx
+
+    big_html = ("<html><body>" + ("<p>" + "alpha " * 30 + "</p>") * 10 + "</body></html>").encode("utf-8")
+    text_html, notes_html = extract_html_text(big_html)
+    assert len(text_html) <= 250
+    assert BUDGET_EXCEEDED_NOTE in notes_html
+
+    msg = EmailMessage()
+    msg["From"] = "sender@example.test"
+    msg["To"] = "reader@example.test"
+    msg["Subject"] = "Long Mail"
+    msg.set_content("word " * 200)
+    text_eml, notes_eml = extract_eml_text(msg.as_bytes())
+    assert len(text_eml) <= 250
+    assert BUDGET_EXCEEDED_NOTE in notes_eml
+
+
+def test_pptx_xml_part_and_total_limits_reject_before_opening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(archive_safety, "MAX_PPTX_XML_PART_BYTES", 2048)
+    monkeypatch.setattr(archive_safety, "MAX_PPTX_TOTAL_XML_BYTES", 4096)
+
+    def _make_pptx_zip(parts: dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("[Content_Types].xml", "<Types/>")
+            zf.writestr("ppt/presentation.xml", "<p:presentation/>")
+            for name, data in parts.items():
+                zf.writestr(name, data)
+        return buf.getvalue()
+
+    for bad_part in (
+        "ppt/slides/slide1.xml",
+        "ppt/notesSlides/notesSlide1.xml",
+        "ppt/slideLayouts/slideLayout1.xml",
+    ):
+        with pytest.raises(UnsafeArchiveError, match="size limit"):
+            validate_pptx_archive(_make_pptx_zip({bad_part: b"<x>" + b"A" * 2100 + b"</x>"}))
+
+    # Each slide <= 2048 bytes, but 3 slides exceed 4096 total
+    total_bad = _make_pptx_zip({
+        "ppt/slides/slide1.xml": b"<x>" + b"A" * 1600 + b"</x>",
+        "ppt/slides/slide2.xml": b"<x>" + b"B" * 1600 + b"</x>",
+        "ppt/slides/slide3.xml": b"<x>" + b"C" * 1600 + b"</x>",
+    })
+    with pytest.raises(UnsafeArchiveError, match="total size limit"):
+        validate_pptx_archive(total_bad)
+
+
+def test_xlsx_opens_workbook_once_and_enforces_shared_strings_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Single workbook load even with uncached formulas
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Calc"
+    ws.append(["A", "B"])
+    ws.append([10, "=A2*2"])
+    raw = _save_workbook(wb)
+
+    load_calls = 0
+    real_load = openpyxl.load_workbook
+
+    def _counting_load(*args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(openpyxl, "load_workbook", _counting_load)
+    text, notes = extract_xlsx_text(raw)
+    assert load_calls == 1
+    assert "10" in text
+    assert "Sheet Calc has 1 formula with no saved value" in notes
+
+    # sharedStrings.xml size limit
+    monkeypatch.setattr(archive_safety, "MAX_XLSX_SHARED_STRINGS_BYTES", 1024)
+    big_ss_buf = io.BytesIO()
+    with zipfile.ZipFile(big_ss_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("xl/workbook.xml", "<workbook/>")
+        zf.writestr("xl/sharedStrings.xml", b"<sst>" + b"a" * 1200 + b"</sst>")
+    with pytest.raises(UnsafeArchiveError, match="sharedStrings.xml"):
+        validate_xlsx_archive(big_ss_buf.getvalue())
+
+
+def test_non_text_codecs_do_not_raise_lookup_error_and_are_noted() -> None:
+    for codec_name in ("base64", "zlib", "hex", "rot_13"):
+        html = (
+            f'<html><head><meta charset="{codec_name}"></head>'
+            f"<body><p>Hello codec world</p></body></html>"
+        ).encode("utf-8")
+        text, notes = extract_html_text(html)
+        assert "Hello codec world" in text
+        assert any(f"Unknown charset {codec_name}" in n for n in notes)
+
+        raw_eml = (
+            "From: a@example.test\r\n"
+            "To: b@example.test\r\n"
+            "Subject: Codec Test\r\n"
+            f'Content-Type: text/plain; charset="{codec_name}"\r\n'
+            "\r\n"
+            "Body stays readable.\r\n"
+        ).encode("utf-8")
+        eml_text, eml_notes = extract_eml_text(raw_eml)
+        assert "Body stays readable." in eml_text
+        assert any(f"Unknown charset {codec_name}" in n for n in eml_notes)
+
+
+def test_xlsx_reads_values_when_styles_unreadable_and_refuses_corrupt_sheets() -> None:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Ledger"
+    ws.append(["Date", "Amount"])
+    ws.append([datetime.date(2026, 4, 9), 42.5])
+    good_bytes = _save_workbook(wb)
+
+    # Replace xl/styles.xml with broken style XML so openpyxl fails on styles
+    broken_styles = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(good_bytes), "r") as zin:
+        with zipfile.ZipFile(broken_styles, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename == "xl/styles.xml":
+                    data = b"<styleSheet><broken"
+                zout.writestr(item, data)
+
+    text, notes = extract_xlsx_text(broken_styles.getvalue())
+    assert "Sheet: Ledger" in text
+    assert "42.5" in text
+    assert any("dates may appear as numbers" in n for n in notes)
+
+    # Corrupt sheet XML itself must still be refused as malformed
+    broken_sheet = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(good_bytes), "r") as zin:
+        with zipfile.ZipFile(broken_sheet, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename == "xl/worksheets/sheet1.xml":
+                    data = b"<worksheet><broken"
+                zout.writestr(item, data)
+
+    with pytest.raises(UnsafeArchiveError, match="malformed"):
+        extract_xlsx_text(broken_sheet.getvalue())
+
+
+def test_eml_keeps_ordered_parts_falls_back_on_empty_plain_and_notes_named_text_attachments() -> None:
+    # 1. multipart/mixed with multipart/alternative (empty plain -> HTML wins) + trailing plain footer
+    #    + named text/plain (not inline -> attachment) + inline named text/plain (kept)
+    outer = MIMEMultipart("mixed")
+    outer["From"] = "news@example.test"
+    outer["To"] = "member@example.test"
+    outer["Subject"] = "Weekly Update"
+
+    alt = MIMEMultipart("alternative")
+    alt.attach(MIMEText("   \n  ", "plain", "utf-8"))
+    alt.attach(MIMEText("<html><body><p>Main HTML Story</p></body></html>", "html", "utf-8"))
+    outer.attach(alt)
+
+    outer.attach(MIMEText("Mailing list footer line.", "plain", "utf-8"))
+
+    named_txt = MIMEText("SHOULD_NOT_BE_READ_ATTACHMENT", "plain", "utf-8")
+    named_txt.set_param("name", "notes.txt")
+    outer.attach(named_txt)
+
+    inline_txt = MIMEText("Inline named snippet.", "plain", "utf-8")
+    inline_txt.add_header("Content-Disposition", "inline", filename="snippet.txt")
+    outer.attach(inline_txt)
+
+    text, notes = extract_eml_text(outer.as_bytes())
+    assert "Main HTML Story" in text
+    assert "Mailing list footer line." in text
+    assert "Inline named snippet." in text
+    assert "SHOULD_NOT_BE_READ_ATTACHMENT" not in text
+    assert text.index("Main HTML Story") < text.index("Mailing list footer line.") < text.index("Inline named snippet.")
+    assert "Attachment not read: notes.txt" in notes
+
+    # 2. multipart/mixed with plain intro AND sibling HTML body -> BOTH kept in order
+    mixed = MIMEMultipart("mixed")
+    mixed["From"] = "ops@example.test"
+    mixed["To"] = "team@example.test"
+    mixed["Subject"] = "Two Parts"
+    mixed.attach(MIMEText("Plain intro paragraph.", "plain", "utf-8"))
+    mixed.attach(MIMEText("<html><body><p>Sibling HTML section.</p></body></html>", "html", "utf-8"))
+    mixed_text, _ = extract_eml_text(mixed.as_bytes())
+    assert "Plain intro paragraph." in mixed_text
+    assert "Sibling HTML section." in mixed_text
+    assert mixed_text.index("Plain intro paragraph.") < mixed_text.index("Sibling HTML section.")
+
+
+def test_eml_extracts_forwarded_messages_digests_and_delivery_reports() -> None:
+    # Forwarded message + delivery report in multipart/report
+    raw_report = (
+        "From: mailer-daemon@example.test\r\n"
+        "To: original@example.test\r\n"
+        "Subject: Undelivered Mail\r\n"
+        "MIME-Version: 1.0\r\n"
+        'Content-Type: multipart/report; report-type=delivery-status; boundary="RPT"\r\n'
+        "\r\n"
+        "--RPT\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n"
+        "\r\n"
+        "Delivery to dest@example.test failed.\r\n"
+        "--RPT\r\n"
+        "Content-Type: message/delivery-status\r\n"
+        "\r\n"
+        "Reporting-MTA: dns; mail.example.test\r\n"
+        "\r\n"
+        "Final-Recipient: rfc822; dest@example.test\r\n"
+        "Action: failed\r\n"
+        "Status: 5.1.1\r\n"
+        "--RPT\r\n"
+        "Content-Type: message/rfc822\r\n"
+        "\r\n"
+        "From: original@example.test\r\n"
+        "To: dest@example.test\r\n"
+        "Date: Mon, 01 Jun 2026 10:00:00 +0000\r\n"
+        "Subject: Original Proposal\r\n"
+        "\r\n"
+        "Inner proposal body text.\r\n"
+        "--RPT--\r\n"
+    ).encode("utf-8")
+
+    text, _ = extract_eml_text(raw_report)
+    assert "Delivery to dest@example.test failed." in text
+    assert "Reporting-MTA: dns; mail.example.test" in text
+    assert "Status: 5.1.1" in text
+    assert "Forwarded message" in text
+    assert "From: original@example.test" in text
+    assert "To: dest@example.test" in text
+    assert "Date: Mon, 01 Jun 2026 10:00:00 +0000" in text
+    assert "Subject: Original Proposal" in text
+    assert "Inner proposal body text." in text
+    assert text.index("Forwarded message") < text.index("From: original@example.test") < text.index("Inner proposal body text.")
+
+    # Digest (multipart/digest defaults subpart type to message/rfc822)
+    raw_digest = (
+        "From: digest@example.test\r\n"
+        "To: members@example.test\r\n"
+        "Subject: Daily Digest\r\n"
+        "MIME-Version: 1.0\r\n"
+        'Content-Type: multipart/digest; boundary="DIG"\r\n'
+        "\r\n"
+        "--DIG\r\n"
+        "\r\n"
+        "From: alice@example.test\r\n"
+        "To: members@example.test\r\n"
+        "Date: Tue, 02 Jun 2026 08:00:00 +0000\r\n"
+        "Subject: Item One\r\n"
+        "\r\n"
+        "Digest body one.\r\n"
+        "--DIG--\r\n"
+    ).encode("utf-8")
+    digest_text, _ = extract_eml_text(raw_digest)
+    assert "Forwarded message" in digest_text
+    assert "From: alice@example.test" in digest_text
+    assert "Subject: Item One" in digest_text
+    assert "Digest body one." in digest_text
+
+
+def test_html_and_html_email_omit_hidden_elements_keep_aria_hidden_and_handle_unclosed_void_tags() -> None:
+    html = (
+        b"<html><body>"
+        b"<p>Visible lead</p>"
+        b"<div hidden>Hidden attr text</div>"
+        b'<span style="display: none">Hidden display none</span>'
+        b'<span style="visibility: hidden">Hidden visibility</span>'
+        b'<span style="opacity: 0">Hidden opacity</span>'
+        b'<span style="font-size: 0px">Hidden font size</span>'
+        b'<span aria-hidden="true">Aria hidden stays visible</span>'
+        b"<p hidden>Unclosed hidden paragraph"
+        b"<p>Visible after unclosed hidden p</p>"
+        b"<br hidden>Visible after hidden void br"
+        b"</body></html>"
+    )
+    text, notes = extract_html_text(html)
+    assert "Visible lead" in text
+    assert "Aria hidden stays visible" in text
+    assert "Visible after unclosed hidden p" in text
+    assert "Visible after hidden void br" in text
+    for secret in (
+        "Hidden attr text",
+        "Hidden display none",
+        "Hidden visibility",
+        "Hidden opacity",
+        "Hidden font size",
+        "Unclosed hidden paragraph",
+    ):
+        assert secret not in text
+    assert "6 hidden parts of this page were left out" in notes
+
+    # Same rules apply to HTML emails
+    msg = EmailMessage()
+    msg["From"] = "sender@example.test"
+    msg["To"] = "reader@example.test"
+    msg["Subject"] = "HTML Hide Test"
+    msg.set_content(
+        '<html><body><p>Visible mail</p><div style="display:none">Secret mail</div></body></html>',
+        subtype="html",
+    )
+    eml_text, eml_notes = extract_eml_text(msg.as_bytes())
+    assert "Visible mail" in eml_text
+    assert "Secret mail" not in eml_text
+    assert "1 hidden part of this page was left out" in eml_notes
+
+
+def test_docling_never_overwrites_non_empty_built_in_text_and_handles_empty_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = DocumentStore(tmp_path / "docling.db")
+    pipeline = IngestPipeline(store=store, retrieval=_DummyRetrieval())
+
+    docling_calls: list[str] = []
+
+    def _fake_available(self) -> bool:
+        return True
+
+    def _fake_parse(self, content: bytes, metadata: dict[str, str] | None = None) -> ParserResult:
+        fname = (metadata or {}).get("filename", "")
+        docling_calls.append(fname)
+        return ParserResult(
+            provider="docling",
+            engine="docling.FakeConverter",
+            text=f"DOCLING_RECOVERED:{fname}",
+            confidence=0.99,
+        )
+
+    monkeypatch.setattr(pipeline._parser_router._docling.__class__, "available", _fake_available)
+    monkeypatch.setattr(pipeline._parser_router._docling.__class__, "parse", _fake_parse)
+
+    # Non-empty PPTX and HTML must NOT be overwritten by fake Docling
+    prs = Presentation()
+    s1 = prs.slides.add_slide(prs.slide_layouts[1])
+    s1.shapes.title.text = "Native Deck Title"
+    s1.placeholders[1].text = "Native deck content."
+    pptx_buf = io.BytesIO()
+    prs.save(pptx_buf)
+
+    r_pptx = pipeline.ingest_file("deck.pptx", pptx_buf.getvalue(), {"filename": "deck.pptx"}, sync=True)
+    doc_pptx = store.get(r_pptx.document_id)
+    assert doc_pptx is not None
+    assert "Slide 1: Native Deck Title" in doc_pptx.text
+    assert "DOCLING_RECOVERED" not in doc_pptx.text
+    assert doc_pptx.metadata["extraction_method"] == "pptx_native"
+    assert doc_pptx.metadata["extraction_engine"] == "python_pptx"
+    assert docling_calls == []
+
+    # Empty HTML (only an image, no readable text) -> falls back to fake Docling
+    empty_html = b'<html><body><img src="scan.png"></body></html>'
+    r_empty = pipeline.ingest_file("scan.html", empty_html, {"filename": "scan.html"}, sync=True)
+    doc_empty = store.get(r_empty.document_id)
+    assert doc_empty is not None
+    assert "DOCLING_RECOVERED:scan.html" in doc_empty.text
+    assert doc_empty.metadata["extraction_method"] == "docling_text"
+    assert doc_empty.metadata["extraction_engine"] == "docling.FakeConverter"
+    assert any("Docling" in note for note in json.loads(doc_empty.metadata["read_notes"]))
+    assert docling_calls == ["scan.html"]
+
+    # Unpacked zip bytes read as text must never raise NativeDocumentParser confidence
+    native_zip_result = NativeDocumentParser().parse(pptx_buf.getvalue(), {"filename": "deck.pptx"})
+    assert native_zip_result.confidence == 0.0
+
+
+def test_html_charset_past_4kb_guessed_encoding_note_and_latin1_as_windows1252() -> None:
+    # 1. Meta charset past 4,096 bytes (within 64 KB)
+    preamble = "<!-- " + ("pad " * 2500) + " -->"
+    big_preamble_html = (
+        f"<html><head>{preamble}<meta charset='windows-1252'></head>"
+        "<body><p>Price: €99 — ok</p></body></html>"
+    ).encode("cp1252")
+    assert len(preamble) > 4096
+    text_big, notes_big = extract_html_text(big_preamble_html)
+    assert "Price: €99 — ok" in text_big
+    assert notes_big == []
+
+    # 2. No charset declared, invalid UTF-8 -> Windows-1252 fallback noted
+    undecided = "<html><body><p>Cost: €50 — guessed</p></body></html>".encode("cp1252")
+    text_guess, notes_guess = extract_html_text(undecided)
+    assert "Cost: €50 — guessed" in text_guess
+    assert "The text encoding was guessed" in notes_guess
+
+    # 3. Page declaring iso-8859-1 or latin-1 is decoded as Windows-1252
+    for label in ("iso-8859-1", "latin-1"):
+        page = (
+            f'<html><head><meta charset="{label}"></head>'
+            "<body><p>Quote: \u201cHello\u201d €10</p></body></html>"
+        ).encode("cp1252")
+        text_l1, notes_l1 = extract_html_text(page)
+        assert "Quote: \u201cHello\u201d €10" in text_l1
+        assert notes_l1 == []
+
+
+def test_eml_header_hardening_lone_cr_joined_to_cc_multi_from_broken_header_and_message_line() -> None:
+    # Lone \r inside Subject must not create a second From header
+    raw_cr = (
+        b"From: real@example.test\r\n"
+        b"To: first@example.test\r\n"
+        b"To: second@example.test\r\n"
+        b"Cc: cc1@example.test\r\n"
+        b"Cc: cc2@example.test\r\n"
+        b"Subject: Status\rFrom: spoof@example.test\r\n"
+        b"\r\n"
+        b"From: body-fake@example.test\r\n"
+        b"Actual body line.\r\n"
+    )
+    text_cr, notes_cr = extract_eml_text(raw_cr)
+    assert "To: first@example.test, second@example.test" in text_cr
+    assert "Cc: cc1@example.test, cc2@example.test" in text_cr
+    assert "This email names more than one sender" not in notes_cr
+    assert "\nMessage:\n" in text_cr
+    assert text_cr.index("Message:") < text_cr.index("From: body-fake@example.test")
+
+    # Multiple From headers: show all and note it
+    raw_multi_from = (
+        b"From: alice@example.test\r\n"
+        b"From: bob@example.test\r\n"
+        b"To: reader@example.test\r\n"
+        b"Subject: Dual Sender\r\n"
+        b"\r\n"
+        b"Hello.\r\n"
+    )
+    text_mf, notes_mf = extract_eml_text(raw_multi_from)
+    assert "From: alice@example.test" in text_mf
+    assert "From: bob@example.test" in text_mf
+    assert "This email names more than one sender" in notes_mf
+
+    # Header block that breaks off early is noted
+    raw_broken = (
+        b"From: sender@example.test\r\n"
+        b"this line breaks the header block\r\n"
+        b"Subject: Cut Off\r\n"
+        b"\r\n"
+        b"Body text.\r\n"
+    )
+    _, notes_broken = extract_eml_text(raw_broken)
+    assert any("header block" in n.lower() for n in notes_broken)
+
+
+def test_read_notes_caps_sanitizes_names_and_cannot_be_set_by_caller(tmp_path: Path) -> None:
+    assert "read_notes" in SERVER_OWNED_METADATA_KEYS
+
+    # 60 empty sheets -> capped at 50 notes ending with "and 11 more"
+    wb = openpyxl.Workbook()
+    wb.active.title = "S0"
+    for idx in range(1, 60):
+        wb.create_sheet(f"S{idx}")
+    _, notes = extract_xlsx_text(_save_workbook(wb))
+    assert len(notes) == 50
+    assert notes[-1] == "and 11 more"
+    assert all(len(n) <= 200 for n in notes)
+
+    # Long attachment filename with control chars & line ends (RFC 2231) -> sanitized and cut to 80 chars
+    encoded_bad_name = ("A" * 50) + "%0D%0A%00%07" + ("B" * 60) + ".pdf"
+    raw_eml = (
+        "From: a@example.test\r\n"
+        "To: b@example.test\r\n"
+        "Subject: Long Name\r\n"
+        "MIME-Version: 1.0\r\n"
+        'Content-Type: multipart/mixed; boundary="BND"\r\n'
+        "\r\n"
+        "--BND\r\n"
+        "Content-Type: text/plain\r\n"
+        "\r\n"
+        "Body.\r\n"
+        "--BND\r\n"
+        "Content-Type: application/pdf\r\n"
+        f"Content-Disposition: attachment; filename*=utf-8''{encoded_bad_name}\r\n"
+        "\r\n"
+        "pdfbytes\r\n"
+        "--BND--\r\n"
+    ).encode("ascii")
+    _, eml_notes = extract_eml_text(raw_eml)
+    assert len(eml_notes) == 1
+    assert "\r" not in eml_notes[0]
+    assert "\n" not in eml_notes[0]
+    assert "\x00" not in eml_notes[0]
+    assert "\x07" not in eml_notes[0]
+    extracted_name = eml_notes[0].removeprefix("Attachment not read: ")
+    assert len(extracted_name) <= 80
+
+    # Caller cannot spoof read_notes via ingest_text metadata
+    store = DocumentStore(tmp_path / "spoof.db")
+    pipeline = IngestPipeline(store=store, retrieval=_DummyRetrieval())
+    res = pipeline.ingest_text(
+        "plain.txt",
+        "Some body text.",
+        metadata={"read_notes": '["Spoofed warning"]'},
+        sync=True,
+    )
+    doc = store.get(res.document_id)
+    assert doc is not None
+    assert "read_notes" not in doc.metadata
+
+
+def test_pptx_reads_smartart_notes_comments_and_charts_and_notes_empty_deck() -> None:
+    # 1. Empty deck without slides
+    empty_prs = Presentation()
+    empty_buf = io.BytesIO()
+    empty_prs.save(empty_buf)
+    empty_text, empty_notes = extract_pptx_text(empty_buf.getvalue())
+    assert empty_text == ""
+    assert "Presentation has no slides" in empty_notes
+
+    # 2. Deck with SmartArt on slide 1, comment + chart (no text) on slide 2
+    prs = Presentation()
+    prs.slides.add_slide(prs.slide_layouts[6])  # blank slide 1 -> attach SmartArt
+    prs.slides.add_slide(prs.slide_layouts[6])  # blank slide 2 -> attach chart + comment
+    raw_buf = io.BytesIO()
+    prs.save(raw_buf)
+
+    patched = io.BytesIO()
+    smartart_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        "<dgm:ptLst><dgm:pt modelId=\"1\"><dgm:t><a:p><a:r><a:t>SmartArt Step One</a:t></a:r></a:p></dgm:t></dgm:pt>"
+        "<dgm:pt modelId=\"2\"><dgm:t><a:p><a:r><a:t>SmartArt Step Two</a:t></a:r></a:p></dgm:t></dgm:pt></dgm:ptLst>"
+        "</dgm:dataModel>"
+    ).encode("utf-8")
+
+    with zipfile.ZipFile(io.BytesIO(raw_buf.getvalue()), "r") as zin:
+        with zipfile.ZipFile(patched, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename == "ppt/slides/_rels/slide1.xml.rels":
+                    xml_str = data.decode("utf-8").replace(
+                        "</Relationships>",
+                        '<Relationship Id="rId99" '
+                        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData" '
+                        'Target="../diagrams/data1.xml"/></Relationships>',
+                    )
+                    data = xml_str.encode("utf-8")
+                elif item.filename == "ppt/slides/_rels/slide2.xml.rels":
+                    xml_str = data.decode("utf-8").replace(
+                        "</Relationships>",
+                        '<Relationship Id="rId98" '
+                        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" '
+                        'Target="../charts/chart1.xml"/>'
+                        '<Relationship Id="rId97" '
+                        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" '
+                        'Target="../comments/comment1.xml"/></Relationships>',
+                    )
+                    data = xml_str.encode("utf-8")
+                zout.writestr(item, data)
+            zout.writestr("ppt/diagrams/data1.xml", smartart_xml)
+            zout.writestr("ppt/charts/chart1.xml", b"<c:chartSpace xmlns:c='http://schemas.openxmlformats.org/drawingml/2006/chart'/>")
+            zout.writestr("ppt/comments/comment1.xml", b"<p:cmLst xmlns:p='http://schemas.openxmlformats.org/presentationml/2006/main'/>")
+
+    text, notes = extract_pptx_text(patched.getvalue())
+    assert "SmartArt Step One" in text
+    assert "SmartArt Step Two" in text
+    assert "Slide 1 is empty" not in notes
+    assert "Slide 2 is empty" not in notes
+    assert "Slide 2 has 1 chart that was not read" in notes
+    assert "Slide 2 has comments that were not read" in notes
+
+
+def test_xlsx_notes_comments_and_embedded_charts_per_sheet() -> None:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Metrics"
+    ws.append(["Quarter", "Total"])
+    ws.append(["Q1", 100])
+    raw = _save_workbook(wb)
+
+    patched = io.BytesIO()
+    sheet_rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" '
+        'Target="../comments1.xml"/>'
+        '<Relationship Id="rId2" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" '
+        'Target="../drawings/drawing1.xml"/>'
+        "</Relationships>"
+    )
+    drawing_rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" '
+        'Target="../charts/chart1.xml"/>'
+        "</Relationships>"
+    )
+    with zipfile.ZipFile(io.BytesIO(raw), "r") as zin:
+        with zipfile.ZipFile(patched, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                zout.writestr(item, zin.read(item.filename))
+            zout.writestr("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels)
+            zout.writestr("xl/comments1.xml", b"<comments/>")
+            zout.writestr("xl/drawings/drawing1.xml", b"<xdr:wsDr xmlns:xdr='http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing'/>")
+            zout.writestr("xl/drawings/_rels/drawing1.xml.rels", drawing_rels)
+            zout.writestr("xl/charts/chart1.xml", b"<c:chartSpace xmlns:c='http://schemas.openxmlformats.org/drawingml/2006/chart'/>")
+
+    _, notes = extract_xlsx_text(patched.getvalue())
+    assert "Sheet Metrics has comments that were not read" in notes
+    assert "Sheet Metrics has 1 chart that was not read" in notes
+
+
+def test_html_order_spacing_svg_title_and_pre_whitespace() -> None:
+    html = (
+        b"<html><head><title>Real Page Title</title></head><body>"
+        b"<svg><title>SVG Icon Title</title></svg>"
+        b"<table><tr><td>OuterBefore<table><tr><td>InnerOne</td><td>InnerTwo</td></tr></table>OuterAfter</td><td>ColTwo</td></tr></table>"
+        b"<ul><li><p>FirstPara</p><p>SecondPara</p></li></ul>"
+        b"<pre>line 1\n    indented  line 2\nline 3</pre>"
+        b"</body></html>"
+    )
+    text, _ = extract_html_text(html)
+    lines = text.splitlines()
+    assert lines[0] == "Real Page Title"
+    assert "SVG Icon Title" not in text
+    assert "OuterBefore InnerOne | InnerTwo OuterAfter | ColTwo" in text
+    assert "OuterBeforeOuterAfter" not in text
+    assert text.index("OuterBefore") < text.index("InnerOne") < text.index("OuterAfter") < text.index("ColTwo")
+    assert "- FirstPara SecondPara" in text
+    assert "FirstParaSecondPara" not in text
+    assert "line 1\n    indented  line 2\nline 3" in text
+
+
+def test_xlsx_row_capped_blank_sheet_not_empty_and_whole_numbers_above_2_pow_53(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(office_text, "MAX_XLSX_ROWS_PER_SHEET", 2)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sparse"
+    ws.cell(row=5, column=1, value="LateRow")
+    _, notes = extract_xlsx_text(_save_workbook(wb))
+    assert any("exceeded 2 rows" in n for n in notes)
+    assert "Sheet Sparse is empty" not in notes
+
+    monkeypatch.setattr(office_text, "MAX_XLSX_ROWS_PER_SHEET", 10_000)
+    budget = office_text.TextBudget()
+    assert office_text._format_xlsx_cell(float((1 << 53) - 1), budget) == "9007199254740991"
+    assert office_text._format_xlsx_cell(float(1 << 53), budget) == "9007199254740992.0"
+
+    wb2 = openpyxl.Workbook()
+    ws2 = wb2.active
+    ws2.title = "Nums"
+    ws2.append([float((1 << 53) - 1), 1e20])
+    text2, _ = extract_xlsx_text(_save_workbook(wb2))
+    assert "9007199254740991" in text2
+    assert "1e+20" in text2
+    assert "100000000000000000000" not in text2
+
+
+def test_zip_backslashes_normalized_in_duplicate_and_required_member_checks() -> None:
+    # Duplicate member via backslash vs forward slash must be rejected
+    dup_buf = io.BytesIO()
+    with zipfile.ZipFile(dup_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("xl/workbook.xml", "<workbook/>")
+        zf.writestr("xl\\workbook.xml", "<workbook/>")
+    with pytest.raises(UnsafeArchiveError, match="duplicate member names"):
+        validate_xlsx_archive(dup_buf.getvalue())
+
+    # Valid XLSX whose zip paths use backslashes passes validation and extracts values
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "WinZip"
+    ws.append(["Key", "Value"])
+    ws.append(["Alpha", "BackslashOk"])
+    good = _save_workbook(wb)
+
+    win_buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(good), "r") as zin:
+        with zipfile.ZipFile(win_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                zout.writestr(item.filename.replace("/", "\\"), zin.read(item.filename))
+
+    validate_xlsx_archive(win_buf.getvalue())
+    text, _ = extract_xlsx_text(win_buf.getvalue())
+    assert "Alpha | BackslashOk" in text
+
+
+def test_http_upload_route_ingests_each_format_into_chunks(tmp_path: Path) -> None:
+    container = ServiceContainer(base_path=tmp_path)
+    mini_app = FastAPI()
+    mini_app.include_router(documents_router.router)
+    mini_app.dependency_overrides[get_container] = lambda: container
+    client = TestClient(mini_app)
+
+    # Build small valid files for all 5 extensions
+    wb = openpyxl.Workbook()
+    wb.active.append(["Metric", "Token"])
+    wb.active.append(["Check", "XLSX_UPLOAD_TOKEN_71"])
+    xlsx_bytes = _save_workbook(wb)
+
+    prs = Presentation()
+    s1 = prs.slides.add_slide(prs.slide_layouts[1])
+    s1.shapes.title.text = "Upload Slide"
+    s1.placeholders[1].text = "PPTX_UPLOAD_TOKEN_72"
+    pptx_buf = io.BytesIO()
+    prs.save(pptx_buf)
+    pptx_bytes = pptx_buf.getvalue()
+
+    msg = EmailMessage()
+    msg["From"] = "sender@example.test"
+    msg["To"] = "reader@example.test"
+    msg["Subject"] = "Upload Mail"
+    msg.set_content("EML_UPLOAD_TOKEN_73")
+    eml_bytes = msg.as_bytes()
+
+    html_bytes = b"<html><body><p>HTML_UPLOAD_TOKEN_74</p></body></html>"
+    htm_bytes = b"<html><body><p>HTM_UPLOAD_TOKEN_75</p></body></html>"
+
+    cases = [
+        ("report.xlsx", xlsx_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "XLSX_UPLOAD_TOKEN_71"),
+        ("slides.pptx", pptx_bytes, "application/vnd.openxmlformats-officedocument.presentationml.presentation", "PPTX_UPLOAD_TOKEN_72"),
+        ("memo.eml", eml_bytes, "message/rfc822", "EML_UPLOAD_TOKEN_73"),
+        ("page.html", html_bytes, "text/html", "HTML_UPLOAD_TOKEN_74"),
+        ("legacy.htm", htm_bytes, "text/html", "HTM_UPLOAD_TOKEN_75"),
+    ]
+
+    for filename, payload, mime, token in cases:
+        resp = client.post(
+            "/documents/upload",
+            data={"title": filename, "sync": "true"},
+            files={"file": (filename, payload, mime)},
+        )
+        assert resp.status_code == 200, f"{filename}: {resp.text}"
+        body = resp.json()
+        assert body["chunk_count"] >= 1
+        doc_id = body["document_id"]
+        doc = container.document_store.get(doc_id)
+        assert doc is not None
+        assert token in doc.text
+        # Verify the token is present in the chunks produced for indexing
+        chunks = container.ingest._chunk(doc.text)
+        assert any(token in chunk for chunk in chunks)
+
