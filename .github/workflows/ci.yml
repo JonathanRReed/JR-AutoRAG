@@ -140,17 +140,9 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - run: bun install --frozen-lockfile
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+      - name: Build both images and smoke test them
         env:
-          DOCKER_BUILD_RECORD_UPLOAD: "false"
-          WRITE_GHA_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        with:
-          source: .
-          files: .github/docker-bake.hcl
-          load: true
-      - env:
-          JR_CONTAINER_SMOKE_SKIP_BUILD: "1"
+          JR_CONTAINER_BUILD_OUTPUT: type=image,compression=uncompressed
         run: bash scripts/container-build-smoke.sh
       - run: bash scripts/secret-scan.sh
       - run: bash scripts/supply-chain-evidence.sh
