@@ -13,6 +13,20 @@ Uploading a `.xlsx`, `.pptx` or `.eml` file used to store the placeholder `(Bina
 - **Safety and screening.** Archive validation in `archive_safety.py` now covers `.xlsx` and `.pptx` with the same member, size, compression-ratio and XML entity-declaration limits as `.docx`. Broken, encrypted or password-protected files raise a clear error instead of storing an empty document or placeholder. Extracted text passes through the same chunking, planted-instruction screening and PII redaction as other formats.
 - **Accepted file lists.** The console upload picker and the local folder watcher now accept `.xlsx`, `.pptx`, `.eml`, `.html` and `.htm`.
 
+### Opening the console contacts nobody else
+
+- **Answers no longer load pictures.** An answer that names one shows "Picture not loaded" and its description. The page also carries a content policy that accepts pictures, fonts and scripts only from the console itself, both under `bun start` and when `dist/` is served by another host.
+- **A link that leaves the console names its site**, as in "the policy (example.com)", because the words of a link can say anything.
+- **A missing page part no longer takes the chat down.** If the server was rebuilt while a tab was open, answers appear as plain text with a note to reload, and each new answer tries again.
+- **The fonts are part of the app.** Every page load used to ask Google for them.
+- **The first visit is 230 KB, down from 1,165 KB.** `bun start` now builds the console once, sends it compressed, loads the Markdown reader with the first answer, and lets the browser keep files whose content has not changed. Both figures are every byte Chromium received until the page was quiet, fonts included, with no API running, the same in three runs each.
+- **`bun start` runs `src/serve.ts`.** `src/index.ts` is the development server only. A missing file is now a 404 instead of the page.
+- **`bun run build` takes only `--outdir`.** It passed any other flag straight to Bun, and nothing used that. It empties that folder first, so it now refuses one that holds anything other than an earlier build. `--outdir src` used to delete `src`.
+
+### Tests no longer load the real search models
+
+On a computer that has the models, every API test that builds the app loaded about 3 GB, and a full test run could fill the memory. CI never showed it, because CI has no models. Now the tests run without them everywhere, as in CI, and a run that still passes 2 GB stops and names the test. Set `JR_TEST_REAL_MODELS=1` to test with the real models.
+
 ### A failed model request is no longer saved as the answer
 
 When the model could not be reached, the text "Provider request failed; check server logs for details." was treated as an answer. It was cached, so the same question kept returning it after the model was back, and it was scored, retried and added to the conversation. Now:

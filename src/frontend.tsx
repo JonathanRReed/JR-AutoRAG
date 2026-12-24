@@ -7,9 +7,12 @@
 
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { registerFonts } from "./fonts";
 import { App } from "./App";
 import { ToastProvider } from "@/components/ui/toast";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
+
+registerFonts(document.fonts);
 
 const elem = document.getElementById("root")!;
 const app = (

@@ -6,6 +6,7 @@ API_IMAGE="${API_IMAGE:-jr-autorag-api:local}"
 WEB_IMAGE="${WEB_IMAGE:-jr-autorag-web:local}"
 API_PORT="${API_PORT:-8017}"
 WEB_PORT="${WEB_PORT:-3017}"
+BUILD_OUTPUT="${JR_CONTAINER_BUILD_OUTPUT:-}"
 API_CONTAINER="jr-autorag-api-smoke-$$"
 WEB_CONTAINER="jr-autorag-web-smoke-$$"
 NETWORK_NAME="jr-autorag-smoke-$$"
@@ -46,7 +47,20 @@ need docker
 need curl
 need python3
 
-docker build -t "${API_IMAGE}" "${ROOT_DIR}/api"
+# The two images don't need each other, so they build at the same time. CI sets
+# BUILD_OUTPUT to skip compressing layers that it throws away a minute later.
+docker build -t "${WEB_IMAGE}" ${BUILD_OUTPUT:+--output "${BUILD_OUTPUT}"} -f "${ROOT_DIR}/Dockerfile.web" "${ROOT_DIR}" >"${TMP_DIR}/web-build.log" 2>&1 &
+WEB_BUILD=$!
+API_BUILT=0
+docker build -t "${API_IMAGE}" ${BUILD_OUTPUT:+--output "${BUILD_OUTPUT}"} "${ROOT_DIR}/api" || API_BUILT=$?
+WEB_BUILT=0
+wait "${WEB_BUILD}" || WEB_BUILT=$?
+cat "${TMP_DIR}/web-build.log"
+if [[ "${API_BUILT}" != 0 || "${WEB_BUILT}" != 0 ]]; then
+  echo "image build failed: api=${API_BUILT} web=${WEB_BUILT}" >&2
+  exit 1
+fi
+
 docker run --rm "${API_IMAGE}" python -c "from app.main import app; print('api_container_import=pass')"
 docker network create "${NETWORK_NAME}" >/dev/null
 docker run -d --rm --network "${NETWORK_NAME}" --name "${API_CONTAINER}" -p "127.0.0.1:${API_PORT}:8000" "${API_IMAGE}" >/dev/null
@@ -69,7 +83,6 @@ if ready.get("ready") is not True:
     raise SystemExit(f"unexpected readyz response: {ready}")
 PY
 
-docker build -t "${WEB_IMAGE}" -f "${ROOT_DIR}/Dockerfile.web" "${ROOT_DIR}"
 docker run -d --rm \
   --network "${NETWORK_NAME}" \
   --name "${WEB_CONTAINER}" \

@@ -43,11 +43,30 @@ jobs:
       - run: uv run ruff check . --select F821,F811,E9 --output-format=github
       - run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            uv run pytest tests/ -v --tb=short --ignore=tests/__pycache__ -x --timeout=60 -k 'not document_ingest_query_and_evaluation'
+            uv run pytest tests/ -v --tb=short --ignore=tests/__pycache__ --ignore=tests/core/test_directive_detector.py -x --timeout=60 -k 'not document_ingest_query_and_evaluation'
           else
-            uv run pytest tests/ -v --tb=short --ignore=tests/__pycache__ -x --timeout=60
+            uv run pytest tests/ -v --tb=short --ignore=tests/__pycache__ --ignore=tests/core/test_directive_detector.py -x --timeout=60
           fi
       - run: uv run python -c "from app.main import app; print('API imports OK')"
+
+  api-directive-detector:
+    name: API Directive Detector (Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: api
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: api/uv.lock
+      - run: uv sync --locked --all-groups
+      - run: uv run pytest tests/core/test_directive_detector.py -v --tb=short -x --timeout=60
 
   web:
     name: Web (Bun/React)
@@ -121,7 +140,10 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - run: bun install --frozen-lockfile
-      - run: bash scripts/container-build-smoke.sh
+      - name: Build both images and smoke test them
+        env:
+          JR_CONTAINER_BUILD_OUTPUT: type=image,compression=uncompressed
+        run: bash scripts/container-build-smoke.sh
       - run: bash scripts/secret-scan.sh
       - run: bash scripts/supply-chain-evidence.sh
 
@@ -137,7 +159,7 @@ jobs:
   ci-ok:
     name: CI Passed (PR gated)
     if: always()
-    needs: [api, web, install-smoke, container-manifest, research-architecture, release-evidence, evidence-handoff]
+    needs: [api, api-directive-detector, web, install-smoke, container-manifest, research-architecture, release-evidence, evidence-handoff]
     runs-on: ubuntu-latest
     steps:
       - run: |
