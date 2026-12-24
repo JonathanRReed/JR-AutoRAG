@@ -618,6 +618,14 @@ class ClientDataPolicy(BaseModel):
     managed_cloud_hosting_allowed: bool = False
     external_model_calls_allowed: bool = False
     pii_redaction_required: bool = True
+    show_original_pages: bool | None = Field(
+        None,
+        description=(
+            "Whether original PDF pages may be served. None means not chosen: on on a local "
+            "server, off until enabled when the server requires API keys. Forced off when "
+            "AUTORAG_PII_REDACT is set on the server."
+        ),
+    )
     document_retention_days: int = Field(
         30,
         description=(

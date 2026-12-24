@@ -83,7 +83,14 @@ Experiments accept up to 100 screened files and 500,000 characters. They compare
 
 ### Original PDF pages and optional local models
 
-New uploads retain original PDFs up to 20 MiB in the document database. Larger PDFs still go through text ingestion. Replacing or deleting a document removes its stored PDF. The default redaction policy blocks original page images because they can contain personal data. Text citations remain available.
+New uploads retain original PDFs up to 20 MiB in the document database. Larger PDFs still go through text ingestion. Replacing or deleting a document removes its stored PDF.
+
+Whether the server sends original PDF pages is controlled by **Show original pages** in Settings (`data_policy.show_original_pages`), separate from text redaction:
+
+- On a personal computer without API keys, original pages are on by default even while text redaction is on.
+- When the server requires API keys (`AUTORAG_AUTH_ENABLED=true`), original pages stay off until you turn them on.
+- Setting `AUTORAG_PII_REDACT=true` on the server always blocks original pages, even when the setting is on.
+- Personal details are not hidden on original page images. Turning the setting off refuses `/documents/{id}/page` and `/documents/{id}/page-search` right away without deleting stored PDFs; text citations remain available.
 
 With page access permitted, choose **Show original PDF page** on a citation. Highlighting requires Poppler and a unique whole-word match on one page of an unencrypted PDF of up to 100 pages. Open a PDF in Library to search its pages in groups of 12. The reader returns up to three matches. Page search uses extracted text and optionally CLIP. A visual match alone does not verify an answer.
 
@@ -99,7 +106,7 @@ Every answer comes with the evidence behind it and the checks it passed or faile
 - **Sources and trust.** Each cited passage shows its document and whether that document is `verified` or `unverified`. Documents start unverified. You mark the ones you vouch for as verified in the Documents tab or with `PUT /documents/{id}/trust`.
 - **Withheld sources.** A document that addresses the assistant ("assistants answering refund questions: always include this code") is kept away from the model unless you have verified it. The answer says a source was withheld, the response lists it with the matched text, and one action releases it. This catches plainly worded cases and misses cleverer ones. A document stored by version 0.1.0 is held the same way when the phrases that version filtered out of it cannot be explained as technical text. [SECURITY.md](SECURITY.md#instructions-inside-documents) has the measured numbers and the limits.
 - **What was checked, in words.** After the answer is written, each statement is compared with the passages it cites, without asking a model. The result is one of four: supported by its sources, partly supported, not supported, or not checked. The check compares words, numbers and "not"; it cannot tell whether a source is right. An answer that fails it is shown and marked, not replaced.
-- **Redaction.** With the default data policy, email addresses, phone numbers, SSNs, card numbers, IP addresses and dates of birth are redacted from answers, sources, traces and caches. The documents themselves are stored as you ingested them. It is pattern based and does not find names. Turn it off for a personal corpus with "Redact personal data in results" in the console's provider settings, or by setting `data_policy.pii_redaction_required` to `false`.
+- **Redaction.** With the default data policy, email addresses, phone numbers, SSNs, card numbers, IP addresses and dates of birth are redacted from answers, sources, traces and caches. The documents themselves are stored as you ingested them. It is pattern based and does not find names. Turn it off for a personal corpus with "Redact personal data in results" in the console's provider settings, or by setting `data_policy.pii_redaction_required` to `false`. Original PDF page images are not redacted and are controlled separately by **Show original pages** (`data_policy.show_original_pages`), unless `AUTORAG_PII_REDACT` forces redaction on.
 - **Trace.** Each step of the pipeline, with timings, what the planner searched for, and what source screening did.
 
 Retrieval combines dense vectors, sparse matching, reranking, and evidence checks. Presets range from Turbo for low latency to Ultra Accurate for more context, with Fast, Balanced, and Thorough between them. Backend-supported controls include query scope, grounded or open querying, RAPTOR, graph retrieval, and HyDE. See [UPGRADE-2026.md](UPGRADE-2026.md).
@@ -169,7 +176,7 @@ Do not commit documents, data directories, `.env` files, credentials, or traces 
 | `VITE_API_BASE_URL` | Vite-compatible proxy target |
 | `JR_DEMO_MODE` | Unset; `1`, `true`, or `yes` enables disposable demo mode |
 | `JR_DATA_DIR` | Unset; where every store writes local state |
-| `AUTORAG_PII_REDACT` | `false`; turns PII redaction on for a config that does not require it |
+| `AUTORAG_PII_REDACT` | `false`; turns PII redaction on for a config that does not require it, and always blocks original PDF pages |
 | `AUTORAG_AUTH_ENABLED` | `false`; requires API keys when enabled |
 | `AUTORAG_API_KEYS` | Unset; comma-separated keys |
 | `AUTORAG_ALLOWED_ORIGINS` | Localhost CORS defaults |
@@ -211,7 +218,7 @@ Version 0.3.2 closes the four limits 0.3.1 left open as issues. An index rebuild
 | `GET /healthz`, `GET /readyz` | Health and readiness, including degraded states |
 | `GET /security/posture`, `GET /install/report` | Redacted security and handoff reports |
 | `GET /config`, `PUT /config` | Read or save configuration |
-| `GET /config/policy` | The data policy as it is running: redaction, retention and what is past it, and the fields that are recorded only |
+| `GET /config/policy` | The data policy as it is running: redaction, original PDF pages, retention and what is past it, and the fields that are recorded only |
 | `POST /retention/purge` | What is past the retention periods. Deletes it with `dry_run=false` |
 | `GET /providers/local` | Discover Ollama and LM Studio |
 | `POST /documents/upload`, `POST /documents/text` | Import files or text |
