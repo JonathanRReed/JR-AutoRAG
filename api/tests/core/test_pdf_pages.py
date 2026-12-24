@@ -7,11 +7,20 @@ from unittest.mock import Mock
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
 from app.core import ocr
 from app.core.ingest import IngestPipeline
-from app.core.pdf_pages import PdfPage, is_garbled, look_at_pages, needs_ocr, page_ranges, reading_warnings
+from app.core.pdf_pages import (
+    LARGE_PICTURE_PIXELS,
+    PdfPage,
+    is_garbled,
+    look_at_pages,
+    needs_ocr,
+    page_ranges,
+    read_pdf_pages,
+    reading_warnings,
+)
 
 COVER = "Annual report of the harbour office. " * 20  # about 600 letters, enough to look like a full read
 needs_tesseract = pytest.mark.skipif(
@@ -180,3 +189,179 @@ def test_the_preview_of_a_half_read_file_does_not_claim_full_confidence(monkeypa
         assert preview["warnings"] == ["Page 2 of 2 holds text that was not read. Answers cannot use it."]
     finally:
         store.close()
+
+
+def _nested_forms_pdf(levels: int, width: int) -> bytes:
+    """Build a small PDF with nested Form XObjects (width children per level)."""
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=612, height=792)
+
+    child_refs = []
+    for _ in range(levels):
+        current_refs = []
+        if child_refs:
+            resources = DictionaryObject({
+                NameObject("/XObject"): DictionaryObject(
+                    {NameObject(f"/F{i}"): ref for i, ref in enumerate(child_refs)}
+                )
+            })
+            body = " ".join(f"/F{i} Do" for i in range(len(child_refs))).encode()
+        else:
+            resources = DictionaryObject()
+            body = b"0 0 10 10 re S"
+        for _ in range(width):
+            form = DecodedStreamObject()
+            form[NameObject("/Type")] = NameObject("/XObject")
+            form[NameObject("/Subtype")] = NameObject("/Form")
+            form[NameObject("/Resources")] = resources
+            form.set_data(body)
+            current_refs.append(writer._add_object(form))
+        child_refs = current_refs
+
+    page[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/XObject"): DictionaryObject(
+            {NameObject(f"/F{i}"): ref for i, ref in enumerate(child_refs)}
+        )
+    })
+    stream = DecodedStreamObject()
+    stream.set_data(" ".join(f"/F{i} Do" for i in range(len(child_refs))).encode())
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def test_nested_forms_stop_quickly_and_count_as_picture():
+    # 4 levels x 20 children = 80 distinct forms (160,000 paths without deduplication/cap).
+    content = _nested_forms_pdf(levels=4, width=20)
+    import time
+
+    started = time.monotonic()
+    pages = look_at_pages(PdfReader(io.BytesIO(content)))
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0
+    assert pages[0].picture_pixels >= LARGE_PICTURE_PIXELS
+
+
+def test_shared_form_is_visited_once():
+    """A form drawn many times on one page is visited only once."""
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=612, height=792)
+    img = DecodedStreamObject()
+    img[NameObject("/Type")] = NameObject("/XObject")
+    img[NameObject("/Subtype")] = NameObject("/Image")
+    img[NameObject("/Width")] = NumberObject(50)
+    img[NameObject("/Height")] = NumberObject(40)
+    img.set_data(b"\x00" * 10)
+    img_ref = writer._add_object(img)
+
+    leaf = DecodedStreamObject()
+    leaf[NameObject("/Type")] = NameObject("/XObject")
+    leaf[NameObject("/Subtype")] = NameObject("/Form")
+    leaf[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/XObject"): DictionaryObject({NameObject("/Im0"): img_ref})
+    })
+    leaf.set_data(b"/Im0 Do")
+    leaf_ref = writer._add_object(leaf)
+
+    parents = []
+    for _ in range(5):
+        parent = DecodedStreamObject()
+        parent[NameObject("/Type")] = NameObject("/XObject")
+        parent[NameObject("/Subtype")] = NameObject("/Form")
+        parent[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/XObject"): DictionaryObject({NameObject("/L"): leaf_ref})
+        })
+        parent.set_data(b"/L Do")
+        parents.append(writer._add_object(parent))
+
+    page[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/XObject"): DictionaryObject({NameObject(f"/P{i}"): ref for i, ref in enumerate(parents)})
+    })
+    stream = DecodedStreamObject()
+    stream.set_data(" ".join(f"/P{i} Do" for i in range(len(parents))).encode())
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    buf = io.BytesIO()
+    writer.write(buf)
+    pages = look_at_pages(PdfReader(io.BytesIO(buf.getvalue())))
+    # Leaf is visited once, so its 50x40 image is counted once, not five times.
+    assert pages[0].picture_pixels == 50 * 40
+
+
+def test_typed_page_with_few_words_and_small_logo_keeps_its_text(monkeypatch):
+    # Direct rule check: few words + small picture + little drawing -> no OCR.
+    titled_with_logo = PdfPage(1, "Chapter 2: Harbour Fees", picture_pixels=10_000, drawn=False)
+    assert not needs_ocr(titled_with_logo, threshold=0.65, min_characters=80)
+
+    # No text + small picture -> still looked at.
+    no_text_with_stamp = PdfPage(1, "", picture_pixels=10_000, drawn=False)
+    assert needs_ocr(no_text_with_stamp, threshold=0.65, min_characters=80)
+
+    # End-to-end with a real PDF: short typed title + 60x60 logo keeps its text and never runs OCR.
+    writer = PdfWriter()
+    typed_page(writer, "Chapter 2")
+    logo = DecodedStreamObject()
+    logo[NameObject("/Type")] = NameObject("/XObject")
+    logo[NameObject("/Subtype")] = NameObject("/Image")
+    logo[NameObject("/Width")] = NumberObject(60)
+    logo[NameObject("/Height")] = NumberObject(60)
+    logo.set_data(b"\x00" * 10)
+    logo_ref = writer._add_object(logo)
+    writer.pages[0][NameObject("/Resources")][NameObject("/XObject")] = DictionaryObject({NameObject("/Logo"): logo_ref})
+    contents = writer.pages[0].get_contents()
+    new_stream = DecodedStreamObject()
+    new_stream.set_data(contents.get_data() + b" /Logo Do")
+    writer.pages[0][NameObject("/Contents")] = writer._add_object(new_stream)
+    buf = io.BytesIO()
+    writer.write(buf)
+
+    monkeypatch.setattr(ocr, "_render_page", Mock(side_effect=AssertionError("rendered a typed page with small logo")))
+    text, meta = read(buf.getvalue(), policy="off")
+    assert "Chapter 2" in text
+    assert "pages_unread" not in meta
+
+
+def test_inline_pictures_count_as_pictures():
+    writer = PdfWriter()
+    # Page 1: small inline image, no text -> picture_pixels == 200 * 100 and needs_ocr is True.
+    p1 = writer.add_blank_page(width=612, height=792)
+    s1 = DecodedStreamObject()
+    s1.set_data(b"q 200 0 0 100 0 0 cm BI /W 200 /H 100 /CS /G /BPC 8 ID " + (b"\x80" * 50) + b" EI Q")
+    p1[NameObject("/Contents")] = writer._add_object(s1)
+
+    # Page 2: large inline image -> >= LARGE_PICTURE_PIXELS.
+    p2 = writer.add_blank_page(width=612, height=792)
+    s2 = DecodedStreamObject()
+    s2.set_data(b"BI /Width 1000 /Height 1000 /CS /G /BPC 8 ID " + (b"\x00" * 20) + b" EI")
+    p2[NameObject("/Contents")] = writer._add_object(s2)
+
+    # Page 3: typed text literally containing "BI ... ID ... EI" -> NOT a picture.
+    typed_page(writer, "Reference BI /W 500 /H 500 ID text EI inside prose")
+
+    buf = io.BytesIO()
+    writer.write(buf)
+    pages = look_at_pages(PdfReader(io.BytesIO(buf.getvalue())))
+    assert pages[0].picture_pixels == 20_000
+    assert needs_ocr(pages[0], threshold=0.65, min_characters=80)
+    assert pages[1].picture_pixels == 1_000_000
+    assert pages[2].picture_pixels == 0
+
+
+def test_control_characters_count_as_garbled():
+    assert is_garbled("\x01\x02\x03\x04 \x05\x06")
+    assert is_garbled("\x00\x00\x00\x00")
+    assert is_garbled("\x1c\x1d\x1e\x1f")
+    assert is_garbled("A\x01B\x02C\x03")
+    assert not is_garbled("Normal text\twith\nlines\r\n\f")
+
+
+def test_password_protected_pdf_cannot_be_opened_and_gives_warning():
+    writer = PdfWriter()
+    typed_page(writer, COVER)
+    writer.encrypt("secret-password")
+    buf = io.BytesIO()
+    writer.write(buf)
+    assert read_pdf_pages(PdfReader, buf.getvalue()) == []
+    assert reading_warnings({"extraction_method": "pdf_failed", "pages_total": "0"}) == [
+        "This PDF could not be read. It may be damaged or protected with a password."
+    ]

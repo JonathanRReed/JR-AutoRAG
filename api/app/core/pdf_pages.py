@@ -20,10 +20,21 @@ LARGE_PICTURE_PIXELS = 400_000
 # Letters drawn as shapes leave a long page program and no text. Rules and boxes are short.
 DRAWN_PAGE_BYTES = 4_000
 FULL_PAGE_CHARACTERS = 400
+# Stop walking nested Form XObjects after this many unique forms per page.
+MAX_FORM_VISITS = 64
 # The text layer holds the author's own characters, so what it gives is exact.
 TEXT_LAYER_CONFIDENCE = 0.95
+UNREADABLE_PDF_WARNING = (
+    "This PDF could not be read. It may be damaged or protected with a password."
+)
 
 PageState = Literal["text", "ocr", "blank", "picture", "unread"]
+_PDF_WHITESPACE = frozenset(b" \t\r\n\f\x00")
+_PDF_DELIMITERS = frozenset(b" \t\r\n\f\x00()<>[]{}/%")
+_INLINE_ID_RE = re.compile(rb"[\s()<>[\]{}/%]ID(?=[ \t\r\n\f])")
+_INLINE_EI_RE = re.compile(rb"[ \t\r\n\f]EI(?=$|[ \t\r\n\f()<>[\]{}/%])")
+_INLINE_WIDTH_RE = re.compile(rb"/(?:Width|W)\s+(\d+)\b")
+_INLINE_HEIGHT_RE = re.compile(rb"/(?:Height|H)\s+(\d+)\b")
 
 
 @dataclass
@@ -42,12 +53,19 @@ def readable_characters(text: str) -> int:
     return sum(1 for ch in text if ch.isalnum())
 
 
+def _is_control(ch: str) -> bool:
+    if ch in ("\t", "\n", "\r", "\f"):
+        return False
+    code = ord(ch)
+    return code < 0x20 or 0x7F <= code <= 0x9F
+
+
 def is_garbled(text: str) -> bool:
     """A font without a character map gives symbols that nobody can read."""
-    visible = sum(1 for ch in text if not ch.isspace())
+    visible = sum(1 for ch in text if not ch.isspace() or _is_control(ch))
     if not visible:
         return False
-    lost = sum(1 for ch in text if ch == "\ufffd" or "\ue000" <= ch <= "\uf8ff")
+    lost = sum(1 for ch in text if ch == "\ufffd" or "\ue000" <= ch <= "\uf8ff" or _is_control(ch))
     lost += sum(len(match) for match in re.findall(r"\(cid:\d+\)", text))
     return lost / visible > 0.2
 
@@ -67,6 +85,8 @@ def needs_ocr(page: PdfPage, *, threshold: float, min_characters: int) -> bool:
     if not page.picture_pixels and not page.drawn:
         return False
     readable = readable_characters(page.text)
+    if page.picture_pixels < LARGE_PICTURE_PIXELS and not page.drawn:
+        return readable == 0
     score = text_score(page.text) * (0.5 if readable < min_characters else 1.0)
     return score < threshold or (page.picture_pixels >= LARGE_PICTURE_PIXELS and readable < FULL_PAGE_CHARACTERS)
 
@@ -98,27 +118,120 @@ def _what_is_drawn(source: Any) -> tuple[int, bool]:
         return LARGE_PICTURE_PIXELS, True
 
 
-def _picture_pixels(program: bytes, resources: Any, depth: int = 0) -> tuple[int, int]:
+def _form_key(raw_item: Any, item: Any) -> tuple[Any, ...]:
+    ref = raw_item if hasattr(raw_item, "idnum") else getattr(item, "indirect_reference", None)
+    if ref is not None and hasattr(ref, "idnum"):
+        return ("ref", ref.idnum, getattr(ref, "generation", 0))
+    return ("id", id(item))
+
+
+def _inline_pictures(program: bytes) -> tuple[int, int]:
+    """Pixels and binary payload size of inline images (BI ... ID ... EI)."""
+    if b"BI" not in program or b"ID" not in program or b"EI" not in program:
+        return 0, 0
+    pixels = 0
+    payload_bytes = 0
+    pos = 0
+    length = len(program)
+    while pos < length:
+        byte = program[pos]
+        if byte == 0x28:  # '(' PDF literal string
+            depth = 1
+            pos += 1
+            while pos < length and depth > 0:
+                ch = program[pos]
+                if ch == 0x5C:  # '\\'
+                    pos += 2
+                    continue
+                if ch == 0x28:
+                    depth += 1
+                elif ch == 0x29:
+                    depth -= 1
+                pos += 1
+            continue
+        if byte == 0x25:  # '%' PDF comment
+            end = program.find(b"\n", pos)
+            pos = length if end == -1 else end + 1
+            continue
+        if (
+            byte == 0x42  # 'B'
+            and pos + 2 < length
+            and program[pos + 1] == 0x49  # 'I'
+            and (pos == 0 or program[pos - 1] in _PDF_DELIMITERS)
+            and (program[pos + 2] in _PDF_WHITESPACE or program[pos + 2] == 0x2F)
+        ):
+            id_match = _INLINE_ID_RE.search(program, pos + 2, min(length, pos + 4096))
+            if id_match is not None:
+                header = program[pos + 2 : id_match.start() + 1]
+                if b"/" in header:
+                    id_end = id_match.end() + 1
+                    ei_match = _INLINE_EI_RE.search(program, id_end)
+                    if ei_match is not None:
+                        width_m = _INLINE_WIDTH_RE.search(header)
+                        height_m = _INLINE_HEIGHT_RE.search(header)
+                        if width_m and height_m:
+                            w, h = int(width_m.group(1)), int(height_m.group(1))
+                            pixels += w * h if w > 0 and h > 0 else LARGE_PICTURE_PIXELS
+                        else:
+                            pixels += LARGE_PICTURE_PIXELS
+                        payload_bytes += max(0, ei_match.start() - id_end)
+                        pos = ei_match.end()
+                        continue
+        pos += 1
+    return pixels, payload_bytes
+
+
+def _picture_pixels(
+    program: bytes,
+    resources: Any,
+    depth: int = 0,
+    *,
+    seen: set[tuple[Any, ...]] | None = None,
+    visits: list[int] | None = None,
+) -> tuple[int, int]:
     """Pixels of the pictures a page draws, and the length of its drawing commands.
 
     Only pictures the page draws count: many files list every picture of the
     document in the resources of each page.
     """
-    pixels, size = 0, len(program)
+    if seen is None:
+        seen = set()
+    if visits is None:
+        visits = [0]
+    inline_pixels, inline_payload = _inline_pictures(program)
+    pixels, size = inline_pixels, max(0, len(program) - inline_payload)
     objects = resources.get_object().get("/XObject") if resources is not None else None
     if objects is None or depth > 3:
         return pixels, size
     objects = objects.get_object()
-    for name in set(re.findall(rb"/([^\s/<>\[\]()]+)\s+Do\b", program)):
-        item = objects.get("/" + name.decode("latin-1"))
-        if item is None:
+    for name in sorted(set(re.findall(rb"/([^\s/<>\[\]()]+)\s+Do\b", program))):
+        if visits[0] > MAX_FORM_VISITS:
+            return max(pixels, LARGE_PICTURE_PIXELS), size
+        raw_item = objects.get("/" + name.decode("latin-1"))
+        if raw_item is None:
             continue
-        item = item.get_object()
+        item = raw_item.get_object()
         if item.get("/Subtype") == "/Image":
             pixels += int(item.get("/Width", 0)) * int(item.get("/Height", 0))
         elif item.get("/Subtype") == "/Form":
-            inner = _picture_pixels(item.get_data(), item.get("/Resources", resources), depth + 1)
+            key = _form_key(raw_item, item)
+            if key in seen:
+                continue
+            if visits[0] >= MAX_FORM_VISITS:
+                visits[0] = MAX_FORM_VISITS + 1
+                return max(pixels, LARGE_PICTURE_PIXELS), size
+            seen.add(key)
+            visits[0] += 1
+            inner = _picture_pixels(
+                item.get_data(),
+                item.get("/Resources", resources),
+                depth + 1,
+                seen=seen,
+                visits=visits,
+            )
             pixels, size = pixels + inner[0], size + inner[1]
+            if visits[0] > MAX_FORM_VISITS:
+                return max(pixels, LARGE_PICTURE_PIXELS), size
     return pixels, size
 
 
@@ -128,8 +241,8 @@ def read_pdf_pages(reader_cls: Any, content: bytes) -> list[PdfPage]:
         return []
     try:
         reader = reader_cls(io.BytesIO(content), strict=False)
-        if getattr(reader, "is_encrypted", False):
-            reader.decrypt("")
+        if getattr(reader, "is_encrypted", False) and not reader.decrypt(""):
+            return []
         return look_at_pages(reader)
     except Exception as exc:
         logger.warning("PDF could not be opened by pypdf: %s", type(exc).__name__)
@@ -147,6 +260,24 @@ def page_ranges(numbers: Iterable[int]) -> str:
     return ", ".join(str(first) if first == last else f"{first}-{last}" for first, last in spans)
 
 
+def parse_page_ranges(spec: str) -> set[int]:
+    """Parse "2-4, 9" back into {2, 3, 4, 9}."""
+    numbers: set[int] = set()
+    for part in spec.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            start_str, end_str = token.split("-", 1)
+            if start_str.strip().isdigit() and end_str.strip().isdigit():
+                start, end = int(start_str.strip()), int(end_str.strip())
+                if start <= end:
+                    numbers.update(range(start, end + 1))
+        elif token.isdigit():
+            numbers.add(int(token))
+    return numbers
+
+
 def reading_report(pages: list[PdfPage]) -> dict[str, str]:
     """What was read and what was not, for the document's metadata."""
     report = {"pages_total": str(len(pages))}
@@ -158,6 +289,8 @@ def reading_report(pages: list[PdfPage]) -> dict[str, str]:
 
 
 def reading_warnings(metadata: dict[str, str]) -> list[str]:
+    if metadata.get("extraction_method") == "pdf_failed" and metadata.get("pages_total") == "0":
+        return [UNREADABLE_PDF_WARNING]
     unread = metadata.get("pages_unread")
     if not unread:
         return []
