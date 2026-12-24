@@ -22,6 +22,7 @@ import asyncio
 
 from .config_snapshot import get_tool_versions
 from .paths import data_path
+from .telemetry import is_provider_error_answer
 
 if TYPE_CHECKING:
     from .orchestrator import Orchestrator
@@ -101,6 +102,9 @@ class TestCaseResult:
     answer_metrics: AnswerMetrics
     duration_ms: float = 0.0
     trace_id: str = ""
+    # False when the model request failed. Such a question is not a wrong
+    # answer: it is left out of every answer score.
+    answered: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -112,6 +116,7 @@ class TestCaseResult:
             "answer_metrics": self.answer_metrics.to_dict(),
             "duration_ms": self.duration_ms,
             "trace_id": self.trace_id,
+            "answered": self.answered,
         }
 
 
@@ -157,6 +162,16 @@ class EvalRunResult:
             report_path=data.get("report_path", ""),
             report_sha256=data.get("report_sha256", ""),
         )
+
+
+def unanswered_count(audit: dict[str, Any]) -> int:
+    """How many questions of a run got no answer because the model request failed.
+
+    Runs saved before this was recorded return 0.
+    """
+    golden_set = audit.get("golden_set") or {}
+    cases = int(golden_set.get("case_count") or 0)
+    return cases - int(golden_set.get("answered_count", cases))
 
 
 class GoldenSetStore:
@@ -349,7 +364,7 @@ class EvalRunStore:
         golden_set = audit.get("golden_set")
         safe_golden_set = {}
         if isinstance(golden_set, dict):
-            for key in ("name", "case_count", "source_label_count", "tag_counts", "fingerprint"):
+            for key in ("name", "case_count", "source_label_count", "answered_count", "tag_counts", "fingerprint"):
                 if key in golden_set:
                     safe_golden_set[key] = golden_set[key]
         safe = {}
@@ -571,6 +586,7 @@ class GoldenSetEvaluator:
                 answer_metrics=answer_metrics,
                 duration_ms=case_duration,
                 trace_id=response.get("trace_id", ""),
+                answered=not is_provider_error_answer(response.get("answer")),
             )
 
             completed_count += 1
@@ -585,7 +601,8 @@ class GoldenSetEvaluator:
                 await asyncio.gather(*(process_case(case) for case in batch))
             )
 
-        n = len(individual_results)
+        answered = [r for r in individual_results if r.answered]
+        n = max(1, len(answered))
         labeled = [r.retrieval_metrics for case, r in zip(test_cases, individual_results, strict=True)
                    if case.expected_source_ids]
         # The numeric API uses zero for unavailable measurements. Keep the
@@ -595,13 +612,13 @@ class GoldenSetEvaluator:
             recall_at_k=sum(r.recall_at_k for r in labeled) / denominator,
             mrr=sum(r.mrr for r in labeled) / denominator,
             ndcg=sum(r.ndcg for r in labeled) / denominator,
-            citation_coverage=sum(r.retrieval_metrics.citation_coverage for r in individual_results) / n,
+            citation_coverage=sum(r.retrieval_metrics.citation_coverage for r in answered) / n,
         )
         agg_answer = AnswerMetrics(
-            faithfulness=sum(r.answer_metrics.faithfulness for r in individual_results) / n,
-            completeness=sum(r.answer_metrics.completeness for r in individual_results) / n,
-            refusal_accuracy=sum(r.answer_metrics.refusal_accuracy for r in individual_results) / n,
-            coherence=sum(r.answer_metrics.coherence for r in individual_results) / n,
+            faithfulness=sum(r.answer_metrics.faithfulness for r in answered) / n,
+            completeness=sum(r.answer_metrics.completeness for r in answered) / n,
+            refusal_accuracy=sum(r.answer_metrics.refusal_accuracy for r in answered) / n,
+            coherence=sum(r.answer_metrics.coherence for r in answered) / n,
         )
 
         total_duration = (time.perf_counter() - start_time) * 1000
@@ -611,6 +628,7 @@ class GoldenSetEvaluator:
             test_cases=test_cases,
             run_id=run_id,
             duration_ms=total_duration,
+            answered_count=len(answered),
         )
 
         result = EvalRunResult(
@@ -635,6 +653,7 @@ class GoldenSetEvaluator:
         test_cases: list[GoldenTestCase],
         run_id: str,
         duration_ms: float,
+        answered_count: int,
     ) -> dict[str, Any]:
         """Build a deterministic audit snapshot for a golden eval run."""
         context: dict[str, Any] = {}
@@ -660,6 +679,7 @@ class GoldenSetEvaluator:
                 "name": set_name,
                 "case_count": len(test_cases),
                 "source_label_count": sum(bool(case.expected_source_ids) for case in test_cases),
+                "answered_count": answered_count,
                 "case_ids": [case.id for case in test_cases],
                 "case_tags": {case.id: case.tags for case in test_cases},
                 "tag_counts": dict(sorted(tag_counts.items())),
@@ -739,9 +759,13 @@ class GoldenSetEvaluator:
         checks = [
             ("recall_at_k", before.retrieval_metrics.recall_at_k, after.retrieval_metrics.recall_at_k),
             ("mrr", before.retrieval_metrics.mrr, after.retrieval_metrics.mrr),
-            ("faithfulness", before.answer_metrics.faithfulness, after.answer_metrics.faithfulness),
-            ("completeness", before.answer_metrics.completeness, after.answer_metrics.completeness),
         ]
+        # A run the model never answered has no answer scores to compare.
+        if not (missing := unanswered_count(after.audit)) or missing < after.audit["golden_set"]["case_count"]:
+            checks += [
+                ("faithfulness", before.answer_metrics.faithfulness, after.answer_metrics.faithfulness),
+                ("completeness", before.answer_metrics.completeness, after.answer_metrics.completeness),
+            ]
 
         for name, before_val, after_val in checks:
             if before_val > 0 and (before_val - after_val) / before_val > threshold:
@@ -761,6 +785,7 @@ __all__ = [
     "GoldenSetStore",
     "EvalRunStore",
     "GoldenSetEvaluator",
+    "unanswered_count",
     "compute_recall_at_k",
     "compute_mrr",
     "compute_ndcg",

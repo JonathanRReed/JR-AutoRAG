@@ -14,6 +14,7 @@ make_bundle() {
   local security_level="$2"
   local install_status="$3"
   local completeness="$4"
+  local answered="${5:-9}"
   mkdir -p "${dir}"
 
   cat > "${dir}/doctor.json" <<'JSON'
@@ -53,6 +54,8 @@ JSON
   },
   "audit": {
     "golden_set": {
+      "case_count": 9,
+      "answered_count": ${answered},
       "tag_counts": {
         "client-readiness": 9,
         "mixed-format": 1,
@@ -155,6 +158,14 @@ if bash "${ROOT_DIR}/scripts/client-handoff-gate.sh" "${weak_bundle}" > "${TMP_D
   exit 1
 fi
 grep -q 'completeness' "${TMP_DIR}/weak.err"
+
+unanswered_bundle="${TMP_DIR}/unanswered"
+make_bundle "${unanswered_bundle}" "client_ready" "ready" "0.95" "7"
+if bash "${ROOT_DIR}/scripts/client-handoff-gate.sh" "${unanswered_bundle}" > "${TMP_DIR}/unanswered.out" 2>"${TMP_DIR}/unanswered.err"; then
+  printf 'bundle with unanswered questions unexpectedly passed\n' >&2
+  exit 1
+fi
+grep -q '2 question(s) the model failed to answer' "${TMP_DIR}/unanswered.err"
 
 local_bundle="${TMP_DIR}/local"
 make_bundle "${local_bundle}" "local_only" "warn" "0.95"

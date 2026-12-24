@@ -287,6 +287,15 @@ class GatedEvaluator:
             thresholds.p95_latency_max_ms,
         ))
 
+        # The scores above leave out questions the model failed to answer, so
+        # a run with any of them must not pass on the rest alone.
+        cases = len(result.individual_results)
+        checks.append(self._check_min(
+            "questions_answered",
+            sum(r.answered for r in result.individual_results) / cases if cases else 0.0,
+            1.0,
+        ))
+
         return checks
 
     def _check_min(
@@ -325,10 +334,10 @@ class GatedEvaluator:
 
     def _compute_p95_latency(self, result: EvalRunResult) -> float:
         """Compute p95 latency from individual results."""
-        if not result.individual_results:
+        latencies = sorted(r.duration_ms for r in result.individual_results if r.answered)
+        if not latencies:
             return 0.0
 
-        latencies = sorted(r.duration_ms for r in result.individual_results)
         p95_index = int(len(latencies) * 0.95)
         return latencies[min(p95_index, len(latencies) - 1)]
 

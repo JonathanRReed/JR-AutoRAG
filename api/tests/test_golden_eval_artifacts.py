@@ -14,11 +14,14 @@ from app.core.golden_eval import (
     GoldenSetStore,
     GoldenTestCase,
     compute_refusal_accuracy,
+    unanswered_count,
 )
 from app.main import app
 from app.routers import evaluation
 from app.core.orchestrator import Orchestrator
-from app.core.eval_gates import BUILTIN_DATASETS, install_builtin_datasets
+from app.core.eval_gates import BUILTIN_DATASETS, EvalThresholds, GatedEvaluator, install_builtin_datasets
+from app.core.install_report import _client_readiness_state
+from app.core.telemetry import PUBLIC_PROVIDER_ERROR_MESSAGE
 
 
 class FakeAuditOrchestrator:
@@ -291,3 +294,64 @@ def test_builtin_refresh_keeps_only_labels_for_matching_questions(tmp_path):
     updated = store.get_set("client_readiness")
     assert updated[0].expected_source_ids == ["a"]
     assert updated[1].expected_source_ids == []
+
+
+class ModelDownFor:
+    """Answers every question except the given ones, whose model request fails. The search still finds the source."""
+
+    def __init__(self, *failing: str) -> None:
+        self.failing = failing
+
+    async def answer(self, question):
+        failed = question in self.failing
+        return {
+            "answer": PUBLIC_PROVIDER_ERROR_MESSAGE if failed else "The notice period is 60 days [1].",
+            "sources": [{"id": "a-1", "source_document_ids": ["a"]}],
+            "metrics": {} if failed else {"faithfulness": 1.0, "coherence": 1.0},
+        }
+
+
+def _notice_period_set(store: GoldenSetStore) -> None:
+    store.create_set("notice", [
+        GoldenTestCase(question=q, expected_source_ids=["a"], expected_answer_points=["60 days"]) for q in ("one", "two")
+    ])
+
+
+@pytest.mark.asyncio
+async def test_a_failed_model_request_is_not_scored_as_a_wrong_answer(tmp_path):
+    store, runs = GoldenSetStore(tmp_path / "questions.json"), EvalRunStore(tmp_path / "runs.json")
+    _notice_period_set(store)
+    result = await GoldenSetEvaluator(store, runs).run_batch(ModelDownFor("two"), "notice")
+
+    assert [r.answered for r in result.individual_results] == [True, False]
+    assert result.answer_metrics.completeness == result.answer_metrics.faithfulness == 1.0
+    assert result.retrieval_metrics.citation_coverage == 1.0
+    assert result.retrieval_metrics.recall_at_k == 1.0, "the search ran for both questions"
+    assert result.audit["golden_set"]["answered_count"] == 1
+    assert runs.list_runs()[0]["audit"]["golden_set"]["answered_count"] == 1
+    assert unanswered_count(result.audit) == 1
+    assert unanswered_count({"golden_set": {"case_count": 9}}) == 0, "older runs did not record it"
+
+
+@pytest.mark.asyncio
+async def test_a_run_with_missing_answers_does_not_pass_the_gates(tmp_path):
+    store, runs = GoldenSetStore(tmp_path / "questions.json"), EvalRunStore(tmp_path / "runs.json")
+    _notice_period_set(store)
+    gates = GatedEvaluator(EvalThresholds.lenient(), store, runs)
+
+    assert (await gates.evaluate_with_gates(ModelDownFor(), "notice")).all_passed
+    partly = await gates.evaluate_with_gates(ModelDownFor("two"), "notice")
+    assert partly.failed_gates == ["questions_answered"]
+
+
+@pytest.mark.asyncio
+async def test_comparing_with_a_run_the_model_never_answered_reports_no_drop_in_answers(tmp_path):
+    store, runs = GoldenSetStore(tmp_path / "questions.json"), EvalRunStore(tmp_path / "runs.json")
+    _notice_period_set(store)
+    evaluator = GoldenSetEvaluator(store, runs)
+    good = await evaluator.run_batch(ModelDownFor(), "notice")
+    down = await evaluator.run_batch(ModelDownFor("one", "two"), "notice")
+
+    assert evaluator.compare_runs(good.run_id, down.run_id)["regressions"] == []
+    install_report = _client_readiness_state([{**down.to_dict(), "golden_set_name": "client_readiness"}])
+    assert "questions_answered" in install_report["failed_metrics"]

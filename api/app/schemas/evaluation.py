@@ -68,6 +68,7 @@ class TestCaseResultSchema(BaseModel):
     answer_metrics: AnswerMetricsSchema
     duration_ms: float = 0.0
     trace_id: str = ""
+    answered: bool = True
 
 
 class EvalRunResultSchema(BaseModel):

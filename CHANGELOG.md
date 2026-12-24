@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### A golden-set run no longer counts a failed model request as a wrong answer
+
+When the model was down during a run, each question it could not answer scored 0 for completeness, faithfulness and citations, and a refusal question scored 0 too. The averages then looked like bad answers. Now:
+
+- **Those questions are left out of the answer scores.** Retrieval scores still count them, because the search ran. The run records `answered_count` beside `case_count`, and each result has `answered`.
+- **A run with missing answers cannot pass.** The quality gates have a new check, `questions_answered`, and the install report and the handoff gate refuse such a run too.
+- **Optimize says what happened.** It names how many questions the model failed to answer, and shows "Unscored" when it answered none.
+- **Comparing two runs** no longer reports a drop in answer quality when the later run has no answers at all.
+
 ### Opening the console contacts nobody else
 
 - **Answers no longer load pictures.** An answer that names one shows "Picture not loaded" and its description. The page also carries a content policy that accepts pictures, fonts and scripts only from the console itself, both under `bun start` and when `dist/` is served by another host.
