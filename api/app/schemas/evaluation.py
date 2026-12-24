@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -105,3 +106,4 @@ class RunComparisonResult(BaseModel):
     retrieval: dict
     answer: dict
     regressions: list[str]
+    not_compared: dict[str, Any] | None = None

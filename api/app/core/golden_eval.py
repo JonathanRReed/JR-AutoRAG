@@ -165,13 +165,42 @@ class EvalRunResult:
 
 
 def unanswered_count(audit: dict[str, Any]) -> int:
-    """How many questions of a run got no answer because the model request failed.
+    """How many questions of a run got no answer.
 
     Runs saved before this was recorded return 0.
     """
     golden_set = audit.get("golden_set") or {}
-    cases = int(golden_set.get("case_count") or 0)
-    return cases - int(golden_set.get("answered_count", cases))
+    cases = int(golden_set.get("case_count") or len(golden_set.get("case_ids") or ()) or 0)
+    answered = golden_set.get("answered_count")
+    if answered is None:
+        return 0
+    return max(0, cases - int(answered))
+
+
+def _saved_result_answered(item: TestCaseResult | dict[str, Any]) -> bool:
+    if isinstance(item, TestCaseResult):
+        return item.answered
+    if "answered" in item:
+        return bool(item["answered"])
+    answer = item.get("answer")
+    if not isinstance(answer, str) or not answer.strip():
+        return False
+    if is_provider_error_answer(answer):
+        return False
+    if answer.startswith("(No provider configured.)"):
+        return False
+    return True
+
+
+def _run_unanswered_count(run: EvalRunResult, raw: dict[str, Any] | None = None) -> int:
+    """Count unanswered questions for a run, falling back to saved case results on older runs."""
+    golden_set = (run.audit or {}).get("golden_set") or {}
+    if golden_set.get("answered_count") is not None:
+        return unanswered_count(run.audit)
+    items = run.individual_results or (raw or {}).get("individual_results") or []
+    if items:
+        return sum(1 for item in items if not _saved_result_answered(item))
+    return 0
 
 
 class GoldenSetStore:
@@ -693,6 +722,22 @@ class GoldenSetEvaluator:
             "context_error": context.get("audit_context_error", ""),
         }
 
+    def _unanswered_for_run(self, run: EvalRunResult) -> int:
+        golden_set = (run.audit or {}).get("golden_set") or {}
+        if golden_set.get("answered_count") is not None:
+            return unanswered_count(run.audit)
+        raw = self.run_store._runs.get(run.run_id)
+        if raw and raw.get("individual_results"):
+            return _run_unanswered_count(run, raw)
+        report = self.run_store.get_report(run.run_id)
+        if report:
+            report_audit = report.get("audit") or {}
+            if (report_audit.get("golden_set") or {}).get("answered_count") is not None:
+                return unanswered_count(report_audit)
+            if report.get("individual_results"):
+                return _run_unanswered_count(run, report)
+        return _run_unanswered_count(run)
+
     def compare_runs(
         self,
         run_id_a: str,
@@ -713,6 +758,21 @@ class GoldenSetEvaluator:
                 "delta_pct": ((b - a) / a * 100) if a > 0 else 0,
             }
 
+        unanswered_a = self._unanswered_for_run(run_a)
+        unanswered_b = self._unanswered_for_run(run_b)
+        compare_answers = unanswered_a == 0 and unanswered_b == 0
+        not_compared = (
+            None
+            if compare_answers
+            else {
+                "reason": (
+                    "Answer scores were not compared because one or both runs "
+                    "have unanswered questions, so their averages cover different questions."
+                ),
+                "unanswered": {"a": unanswered_a, "b": unanswered_b},
+            }
+        )
+
         return {
             "run_a": run_id_a,
             "run_b": run_id_b,
@@ -729,22 +789,40 @@ class GoldenSetEvaluator:
                     run_a.retrieval_metrics.ndcg,
                     run_b.retrieval_metrics.ndcg,
                 ),
-                "citation_coverage": diff(
-                    run_a.retrieval_metrics.citation_coverage,
-                    run_b.retrieval_metrics.citation_coverage,
+                "citation_coverage": (
+                    diff(
+                        run_a.retrieval_metrics.citation_coverage,
+                        run_b.retrieval_metrics.citation_coverage,
+                    )
+                    if compare_answers
+                    else None
                 ),
             },
             "answer": {
-                "faithfulness": diff(
-                    run_a.answer_metrics.faithfulness,
-                    run_b.answer_metrics.faithfulness,
+                "faithfulness": (
+                    diff(
+                        run_a.answer_metrics.faithfulness,
+                        run_b.answer_metrics.faithfulness,
+                    )
+                    if compare_answers
+                    else None
                 ),
-                "completeness": diff(
-                    run_a.answer_metrics.completeness,
-                    run_b.answer_metrics.completeness,
+                "completeness": (
+                    diff(
+                        run_a.answer_metrics.completeness,
+                        run_b.answer_metrics.completeness,
+                    )
+                    if compare_answers
+                    else None
                 ),
             },
-            "regressions": self._detect_regressions(run_a, run_b),
+            "regressions": self._detect_regressions(
+                run_a,
+                run_b,
+                unanswered_before=unanswered_a,
+                unanswered_after=unanswered_b,
+            ),
+            "not_compared": not_compared,
         }
 
     def _detect_regressions(
@@ -752,6 +830,9 @@ class GoldenSetEvaluator:
         before: EvalRunResult,
         after: EvalRunResult,
         threshold: float = 0.05,  # 5% regression threshold
+        *,
+        unanswered_before: int | None = None,
+        unanswered_after: int | None = None,
     ) -> list[str]:
         """Detect significant regressions."""
         regressions = []
@@ -760,8 +841,10 @@ class GoldenSetEvaluator:
             ("recall_at_k", before.retrieval_metrics.recall_at_k, after.retrieval_metrics.recall_at_k),
             ("mrr", before.retrieval_metrics.mrr, after.retrieval_metrics.mrr),
         ]
-        # A run the model never answered has no answer scores to compare.
-        if not (missing := unanswered_count(after.audit)) or missing < after.audit["golden_set"]["case_count"]:
+        missing_before = _run_unanswered_count(before) if unanswered_before is None else unanswered_before
+        missing_after = _run_unanswered_count(after) if unanswered_after is None else unanswered_after
+        # Answer averages over different subsets of questions are not comparable.
+        if missing_before == 0 and missing_after == 0:
             checks += [
                 ("faithfulness", before.answer_metrics.faithfulness, after.answer_metrics.faithfulness),
                 ("completeness", before.answer_metrics.completeness, after.answer_metrics.completeness),
