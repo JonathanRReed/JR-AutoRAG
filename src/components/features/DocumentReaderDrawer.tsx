@@ -16,6 +16,7 @@ export interface DocumentReaderDrawerProps {
     onAskAboutDocument: (doc: DocumentOut) => void;
     onToggleTrust?: (doc: DocumentOut) => void;
     isTrustPending?: boolean;
+    showOriginalPages?: boolean;
 }
 
 const FOCUSABLE_SELECTOR =
@@ -42,6 +43,7 @@ export function DocumentReaderDrawer({
     onAskAboutDocument,
     onToggleTrust,
     isTrustPending = false,
+    showOriginalPages = false,
 }: DocumentReaderDrawerProps) {
     const requests = useRequestOwner(baseUrl, apiKey);
     const [preview, setPreview] = useState<DocumentPreview | null>(null);
@@ -276,7 +278,7 @@ export function DocumentReaderDrawer({
                 )}
 
                 <div className="flex-1 overflow-y-auto px-6 py-5">
-                    {(/\.pdf$/i.test(doc.metadata?.filename || doc.title) || doc.metadata?.content_type === "application/pdf") &&
+                    {showOriginalPages && (/\.pdf$/i.test(doc.metadata?.filename || doc.title) || doc.metadata?.content_type === "application/pdf") &&
                         <PageSearch key={doc.id} id={doc.id} baseUrl={baseUrl} apiKey={apiKey} />}
                     {doc.text ? (
                         <article className="mx-auto max-w-[68ch] whitespace-pre-wrap break-words font-editorial text-[15px] leading-[1.75] text-foreground/95">
