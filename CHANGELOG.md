@@ -2,14 +2,15 @@
 
 ## Unreleased
 
-### A golden-set run no longer counts a failed model request as a wrong answer
+### A golden-set run no longer counts an unanswered question as a wrong answer
 
-When the model was down during a run, each question it could not answer scored 0 for completeness, faithfulness and citations, and a refusal question scored 0 too. The averages then looked like bad answers. Now:
+When the model was down, returned a blank reply, or was not configured during a run, each question without a real answer was scored like a bad answer. Now:
 
-- **Those questions are left out of the answer scores.** Retrieval scores still count them, because the search ran. The run records `answered_count` beside `case_count`, and each result has `answered`.
+- **Unanswered questions are left out of the answer scores.** Failed model requests, blank replies, and context summaries when no model is configured all set `answered` to `false`. Retrieval scores still count those questions, because the search ran. The run records `answered_count` beside `case_count`.
+- **Malformed provider replies raise an error, and empty answers are not cached.** A provider reply without `choices` (or Ollama's reply message or response text) raises `ProviderError` instead of returning `""`. An empty string that a model really wrote stays `""`, and is not saved in the answer cache.
 - **A run with missing answers cannot pass.** The quality gates have a new check, `questions_answered`, and the install report and the handoff gate refuse such a run too.
-- **Optimize says what happened.** It names how many questions the model failed to answer, and shows "Unscored" when it answered none.
-- **Comparing two runs** no longer reports a drop in answer quality when the later run has no answers at all.
+- **Optimize says what happened.** The latest-run card shows "x of y questions answered" for any partly answered run, the client-readiness card explains missing answers, and answer scores show "Unscored" when no questions were answered.
+- **Comparing two runs skips answer scores when either run has unanswered questions.** `citation_coverage`, `faithfulness` and `completeness` are `null` with no answer regression or gain, and `not_compared` gives the reason and each run's unanswered count. Search scores (`recall_at_k`, `mrr`, `ndcg`) are still compared. For an older saved run without `answered_count`, unanswered questions are counted from its saved case results when present; otherwise it is compared as before.
 
 ### Opening the console contacts nobody else
 
