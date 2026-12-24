@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from .core import (
     BQConfig,
@@ -31,7 +32,7 @@ from .core import (
 )
 from .core.orchestrator import planner_config_state, restore_planner_config_state
 from .core.paths import configured_data_dir, migrate_legacy_files, set_active_data_dir
-from .schemas.config import AppConfig
+from .schemas.config import AppConfig, ProviderConfig
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,22 @@ def _build_retrieval_config(cfg: AppConfig) -> HybridConfig:
         backend_map={key: backend.backend_id for key, backend in cfg.backends.items()},
         fallback_map={key: fallback.order for key, fallback in cfg.fallbacks.items()},
     )
+
+
+class ProviderKeyNotSavedError(RuntimeError):
+    def __init__(self, provider: str, key_name: str) -> None:
+        super().__init__(
+            f"The key for {provider} was not saved, because secure storage does not work on this computer, "
+            "and keys are never written to a plain file. Your other changes were not saved either. "
+            f"You can set the key as the environment variable {key_name} and restart the API."
+        )
+
+
+def _providers(cfg: AppConfig) -> Iterator[ProviderConfig]:
+    """The active provider and the one in every saved profile."""
+    for provider in (cfg.provider, *(profile.provider for profile in cfg.provider_profiles)):
+        if provider is not None:
+            yield provider
 
 
 class ServiceContainer:
@@ -161,54 +178,39 @@ class ServiceContainer:
 
         vault = get_secrets_vault()
 
-        def store_secret(key_name: str, value: str) -> bool:
-            try:
-                vault.set(key_name, value)
-                return True
-            except Exception:
-                return False
+        # Keys an older version left in config.json. At start (no ``existing``)
+        # every key in the file is one of those.
+        on_disk = {
+            _infer_secret_key_name(provider.name, str(provider.base_url)): (provider.api_key or "").strip()
+            for provider in _providers(existing or cfg)
+            if (provider.api_key or "").strip()
+        }
 
-        def sanitize_provider(provider, existing_provider):
+        def sanitize_provider(provider):
             if provider is None:
                 return None
             key_name = _infer_secret_key_name(provider.name, str(provider.base_url))
-            candidate = (provider.api_key or "").strip()
-            existing_key_name = (
-                _infer_secret_key_name(existing_provider.name, str(existing_provider.base_url))
-                if existing_provider
-                else None
-            )
-            fallback = (
-                (existing_provider.api_key or "").strip()
-                if existing_provider and existing_key_name == key_name
-                else ""
-            )
-
-            if candidate:
-                if store_secret(key_name, candidate):
-                    return provider.model_copy(update={"api_key": None})
-                return provider
-
-            if fallback:
-                if store_secret(key_name, fallback):
-                    return provider.model_copy(update={"api_key": None})
-                return provider.model_copy(update={"api_key": fallback})
-
-            if vault.get(key_name):
-                return provider.model_copy(update={"api_key": None})
-
+            left_over = on_disk.get(key_name)
+            key = (provider.api_key or "").strip() or left_over
+            if key:
+                try:
+                    vault.set(key_name, key)
+                except Exception as exc:
+                    if key != left_over:
+                        raise ProviderKeyNotSavedError(provider.name, key_name) from exc
+                    # It is in the file already. Dropping it would lose it.
+                    logger.warning(
+                        "The key for %s is still in config.json as plain text: secure storage failed (%s).",
+                        provider.name, type(exc).__name__,
+                    )
+                    return provider.model_copy(update={"api_key": key})
             return provider.model_copy(update={"api_key": None})
 
-        sanitized_provider = sanitize_provider(cfg.provider, existing.provider if existing else None)
-        existing_profiles = {p.name: p for p in (existing.provider_profiles if existing else [])}
-        sanitized_profiles = []
-        for profile in cfg.provider_profiles:
-            existing_profile = existing_profiles.get(profile.name)
-            provider = sanitize_provider(
-                profile.provider,
-                existing_profile.provider if existing_profile else None,
-            )
-            sanitized_profiles.append(profile.model_copy(update={"provider": provider}))
+        sanitized_provider = sanitize_provider(cfg.provider)
+        sanitized_profiles = [
+            profile.model_copy(update={"provider": sanitize_provider(profile.provider)})
+            for profile in cfg.provider_profiles
+        ]
 
         return cfg.model_copy(
             update={"provider": sanitized_provider, "provider_profiles": sanitized_profiles}
@@ -218,6 +220,62 @@ class ServiceContainer:
         """Store any secrets in vault and redact them from config."""
         current = self.config_store.read()
         return self._sanitize_config(cfg, existing=current)
+
+    def provider_keys(self) -> list[dict[str, Any]]:
+        """Names of the provider keys in use or saved here, never their values."""
+        from .core.providers import _infer_secret_key_name
+        from .core.secrets_vault import get_secrets_vault
+
+        vault = get_secrets_vault()
+        used_by: dict[str, set[str]] = {}
+        in_config: set[str] = set()
+        for provider in _providers(self.config_store.read()):
+            name = _infer_secret_key_name(provider.name, str(provider.base_url))
+            used_by.setdefault(name, set()).add(provider.name)
+            if provider.api_key:
+                in_config.add(name)
+        rows = [
+            {
+                "name": name,
+                "used_by": sorted(used_by.get(name, ())),
+                "saved": name in in_config or vault.is_saved(name),
+                "from_environment": bool(os.environ.get(name)),
+            }
+            for name in sorted({*vault.list_keys(), *vault.KNOWN_SECRETS, *used_by})
+        ]
+        return [row for row in rows if row["saved"] or (row["from_environment"] and row["used_by"])]
+
+    def remove_provider_key(self, name: str) -> bool:
+        """Delete one saved key everywhere this app keeps it, and stop using it now.
+
+        False when there was none. Raises when a copy could not be deleted.
+        """
+        from .core.providers import _infer_secret_key_name
+        from .core.secrets_vault import get_secrets_vault
+
+        if not any(row["name"] == name and row["saved"] for row in self.provider_keys()):
+            return False
+        vault = get_secrets_vault()
+        vault.delete(name)
+        if vault.is_saved(name):
+            raise RuntimeError("it is still in this computer's secure storage.")
+
+        def without_key(provider):
+            if provider is None or _infer_secret_key_name(provider.name, str(provider.base_url)) != name:
+                return provider
+            return provider.model_copy(update={"api_key": None})
+
+        cfg = self.config_store.read()
+        cleaned = cfg.model_copy(update={
+            "provider": without_key(cfg.provider),
+            "provider_profiles": [
+                profile.model_copy(update={"provider": without_key(profile.provider)})
+                for profile in cfg.provider_profiles
+            ],
+        })
+        # Builds the provider again, so the running one lets go of the key too.
+        self.apply_config(cleaned, persist=lambda: self.config_store.write(cleaned))
+        return True
 
     def _build_bq_config(self, cfg: AppConfig) -> tuple[BQRetrievalConfig, bool]:
         """Build BQ retrieval configuration from app config."""

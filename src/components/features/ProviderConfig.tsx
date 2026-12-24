@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { InlineHint } from "@/components/ui/shared";
+import { SavedProviderKeys } from "@/components/features/SavedProviderKeys";
 import { Settings2 } from "lucide-react";
 import type {
   AppConfig,
@@ -17,6 +18,9 @@ import type {
 interface ProviderConfigProps {
   config: AppConfig | null;
   setConfig: React.Dispatch<React.SetStateAction<AppConfig | null>>;
+  apiBaseUrl: string;
+  apiKey: string;
+  isConnected: boolean;
   updateDeploymentProfile: (value: DeploymentProfile) => void;
   piiRedaction: PIIRedactionState | null;
   // An unsaved change to the checkbox, or null. Sent only by Save Configuration here.
@@ -118,6 +122,9 @@ export function ProviderConfig({
   handleSaveConfig,
   refreshAll,
   modelOptions,
+  apiBaseUrl,
+  apiKey,
+  isConnected,
 }: ProviderConfigProps) {
   const [localDirty, setLocalDirty] = useState(false);
 
@@ -321,6 +328,8 @@ export function ProviderConfig({
                 className="max-w-md"
               />
             </form>
+
+            <SavedProviderKeys apiBaseUrl={apiBaseUrl} apiKey={apiKey} isConnected={isConnected} saving={isSavingConfig} />
 
             {config?.data_policy && (
               <PiiRedactionSetting

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Provider keys stay where they belong
+
+- **A key is stored securely or not at all.** If the keychain and the encrypted vault both failed, a key typed in the console was written to `config.json` as plain text, and nothing said so. Now the save is refused, the message says the key was not saved, and it names the environment variable you can use instead. A key that an older version left in `config.json` keeps working, moves to secure storage as soon as that works, and is named in the log until then.
+- **Saved keys can be removed.** Settings lists the keys the server holds, by name and never by value, with a Remove button. The key is deleted from the keychain, the vault and `config.json`, and the running provider stops using it at once. An empty key field still means "keep the saved one". `GET /config/provider-keys` and `DELETE /config/provider-keys/{name}` do the same, for admin keys.
+- **A provider card sends only its own key.** Applying Ollama Cloud or OpenRouter with an empty key field now keeps the key saved for that provider.
+- **A failed write no longer damages the vault.** It is written beside the old file and moved into place. `cryptography`, which it needs, is now a declared dependency.
+
 ### Opening the console contacts nobody else
 
 - **Answers no longer load pictures.** An answer that names one shows "Picture not loaded" and its description. The page also carries a content policy that accepts pictures, fonts and scripts only from the console itself, both under `bun start` and when `dist/` is served by another host.

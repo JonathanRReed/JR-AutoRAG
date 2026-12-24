@@ -16,6 +16,7 @@ from ..schemas.config import (
     ModelStatusResponse,
     ProviderConfig,
     RetrievalDefaults,
+    SavedProviderKey,
 )
 from ..services import ServiceContainer, get_container
 from . import audit_trail
@@ -124,6 +125,25 @@ def update_config(
         request, AuditAction.CONFIG_CHANGE, audit_trail.config_change_details(before, stored, "put_config")
     )
     return stored
+
+
+@router.get("/provider-keys", response_model=list[SavedProviderKey])
+def list_provider_keys(container: ServiceContainer = Depends(get_container)):
+    return container.provider_keys()
+
+
+@router.delete("/provider-keys/{name}", response_model=list[SavedProviderKey])
+def remove_provider_key(name: str, request: Request, container: ServiceContainer = Depends(get_container)):
+    """Delete a saved provider key. A key in an environment variable is the owner's to remove."""
+    try:
+        removed = container.remove_provider_key(name)
+    except Exception as e:
+        audit_trail.record_config_failure(request, "remove_provider_key", e)
+        raise HTTPException(status_code=500, detail=f"The key could not be removed: {e}") from e
+    if not removed:
+        raise HTTPException(status_code=404, detail="No saved key with that name")
+    audit_trail.record(request, AuditAction.CONFIG_CHANGE, {"source": "remove_provider_key", "key_name": name})
+    return container.provider_keys()
 
 
 @router.post("/models", response_model=list[str])

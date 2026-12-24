@@ -1,7 +1,9 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from app.schemas.config import AppConfig, DeploymentProfile, ProviderConfig
-from app.services import ServiceContainer
+from app.services import ProviderKeyNotSavedError, ServiceContainer
 
 
 def test_prepare_config_for_storage() -> None:
@@ -111,18 +113,12 @@ def test_prepare_config_for_storage_vault_failure() -> None:
         mock_get_vault.return_value = mock_vault
         mock_vault.set.side_effect = Exception("Vault unavailable")
 
-        result = container.prepare_config_for_storage(new_cfg)
+        with pytest.raises(ProviderKeyNotSavedError) as refused:
+            container.prepare_config_for_storage(new_cfg)
 
-        container.config_store.read.assert_called_once()
-        assert result.provider is not None
-        # If vault storage fails, the config should retain the key rather than stripping it?
-        # Let's see what it does.
-        # Actually sanitize_provider says:
-        # if store_secret(key_name, candidate):
-        #     return provider.model_copy(update={"api_key": None})
-        # return provider
-        assert result.provider.api_key == "new-key-that-fails-to-store"
-        mock_vault.set.assert_called_with("test_key", "new-key-that-fails-to-store")
+        assert "was not saved" in str(refused.value)
+        assert "test_key" in str(refused.value)
+        assert "new-key-that-fails-to-store" not in str(refused.value)
 
 def test_prepare_config_for_storage_uses_fallback() -> None:
     container = object.__new__(ServiceContainer)
