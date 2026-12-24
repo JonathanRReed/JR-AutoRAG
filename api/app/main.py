@@ -48,6 +48,7 @@ from .routers import (
     config,
     documents,
     evaluation,
+    exam,
     experiments,
     health,
     install,
@@ -169,6 +170,10 @@ async def lifespan(app: FastAPI):
         details={"event": "shutdown"},
     ))
 
+    logger.info("Stopping the exam...")
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(container.exam.close)
+
     logger.info("Closing document store...")
     if hasattr(container.document_store, "close"):
         with contextlib.suppress(Exception):
@@ -233,6 +238,10 @@ app.include_router(
 )
 app.include_router(
     experiments.router,
+    dependencies=[Depends(verify_api_key)],
+)
+app.include_router(
+    exam.router,
     dependencies=[Depends(verify_api_key)],
 )
 app.include_router(

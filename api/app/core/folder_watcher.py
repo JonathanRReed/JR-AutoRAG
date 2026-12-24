@@ -1072,6 +1072,9 @@ class FolderWatcher:
             with contextlib.suppress(Exception):
                 get_acl_store().delete(doc_id)
 
+        with contextlib.suppress(Exception):
+            self._container.exam.forget_deleted()
+
         with _INDEX_LOCK:
             try:
                 self._container.orchestrator.forget_derived_artifacts()

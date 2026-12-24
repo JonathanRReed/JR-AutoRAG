@@ -65,6 +65,7 @@ ROUTE_SCOPES = {
     "/documents": "write",
     "/config": "admin",
     "/experiments": "admin",
+    "/exam": "admin",
     "/evaluation": "read",
     "/providers": "admin",
     "/security": "read",
@@ -89,6 +90,8 @@ ROUTE_TIMEOUTS = {
     "/evaluation/run": 900,
     "/experiments/pipeline": 300,
     "/experiments": 130,
+    # Long work runs as a job. Applying a setup can rebuild the search index.
+    "/exam": 900,
     "/monitoring/watchers/scan": 300,
     "/monitoring/stream": 300,
     "default": 60,
