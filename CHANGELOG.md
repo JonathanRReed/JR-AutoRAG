@@ -8,7 +8,8 @@ Whether to run OCR used to be decided once for a whole PDF. A file with a typed 
 
 - **Each page is judged alone.** A page with little text, or text that is garbled, and with something drawn on it goes to OCR. Typed pages keep their own text and are never sent to OCR.
 - **Typed text is not replaced by a guess.** OCR text is used in its place only when it holds clearly more and the OCR engine is reasonably sure of it.
-- **A page that could not be read is named.** The upload preview and the document's row in the Library say, for example, "Pages 2-5 of 5 could not be read". Unread pages count as zero in the extraction confidence. Before, that confidence could read 1.0 for a file whose scans were lost.
+- **A page that could not be read is named.** The reader drawer, the Optimize preview, and the document's row in the Library say, for example, "Pages 2-5 of 5 could not be read", and show the PDF's real page count. A PDF that cannot be opened at all warns that it may be damaged or protected with a password. Unread pages count as zero in the extraction confidence. Before, that confidence could read 1.0 for a file whose scans were lost.
+- **Time and size limits per PDF.** Each page's rendering and OCR step stops after 30 seconds, page images are capped in size, and one PDF stops after 15 minutes. Pages that hit a limit are marked unread rather than lost.
 - **Blank pages and pictures without words** are recorded apart from unread pages and give no warning.
 - **A PDF uploaded before this change keeps its old text.** Delete it and upload it again to read its scanned pages.
 
