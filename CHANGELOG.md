@@ -27,8 +27,6 @@ On a computer that has the models, every API test that builds the app loaded abo
 
 Tests also can't reach Ollama or LM Studio on the computer they run on. A test that built a knowledge graph used to find a real model there and call it.
 
-Tests also can't reach Ollama or LM Studio on the computer they run on. A test that built a knowledge graph used to find a real model there and call it.
-
 ### A failed model request is no longer saved as the answer
 
 When the model could not be reached, the text "Provider request failed; check server logs for details." was treated as an answer. It was cached, so the same question kept returning it after the model was back, and it was scored, retried and added to the conversation. Now:
