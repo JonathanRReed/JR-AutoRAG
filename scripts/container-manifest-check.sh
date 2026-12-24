@@ -65,6 +65,9 @@ if "--production=false" in web_dockerfile:
 if 'CMD ["bun", "start"]' not in web_dockerfile:
     raise SystemExit("Dockerfile.web must run the production Bun start command")
 
+if "ENV WEB_HOST=0.0.0.0" not in web_dockerfile:
+    raise SystemExit("Dockerfile.web must set WEB_HOST, or the published port answers nobody")
+
 container_smoke = read("scripts/container-build-smoke.sh")
 for required in (
     "docker build -t \"${API_IMAGE}\"",
@@ -81,7 +84,8 @@ for required in (
 required_compose = [
     "build: ./api",
     "dockerfile: Dockerfile.web",
-    "BUN_PUBLIC_API_BASE_URL: http://api:8000",
+    "BUN_PUBLIC_BROWSER_API_BASE_URL: http://127.0.0.1:8000",
+    '"127.0.0.1:3000:3000"',
     "JR_DATA_DIR: /data",
     "api-data:/data",
 ]
