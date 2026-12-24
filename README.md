@@ -166,8 +166,7 @@ Do not commit documents, data directories, `.env` files, credentials, or traces 
 | --- | --- |
 | `BUN_PUBLIC_BROWSER_API_BASE_URL` | Browser API target; `http://127.0.0.1:8000` on local UI hosts |
 | `VITE_BROWSER_API_BASE_URL` | Vite-compatible browser target |
-| `BUN_PUBLIC_API_BASE_URL` | Server target for the limited legacy `/api/*` proxy; same local default |
-| `VITE_API_BASE_URL` | Vite-compatible proxy target |
+| `WEB_HOST` | `127.0.0.1`; the address the web server listens on. Set `0.0.0.0` only if other computers may open the console |
 | `JR_DEMO_MODE` | Unset; `1`, `true`, or `yes` enables disposable demo mode |
 | `JR_DATA_DIR` | Unset; where every store writes local state |
 | `AUTORAG_PII_REDACT` | `false`; turns PII redaction on for a config that does not require it |
