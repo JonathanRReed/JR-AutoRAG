@@ -21,6 +21,19 @@ export interface DocumentReaderDrawerProps {
 const FOCUSABLE_SELECTOR =
     'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+const MAX_COLLAPSED_READ_NOTES = 5;
+
+function parseReadNotes(raw: string | undefined): string[] {
+    if (!raw) return [];
+    try {
+        const parsed: unknown = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        return parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+    } catch {
+        return [];
+    }
+}
+
 export function DocumentReaderDrawer({
     document: doc,
     baseUrl,
@@ -33,6 +46,7 @@ export function DocumentReaderDrawer({
     const requests = useRequestOwner(baseUrl, apiKey);
     const [preview, setPreview] = useState<DocumentPreview | null>(null);
     const [isLoadingPreview, setIsLoadingPreview] = useState(false);
+    const [showAllNotes, setShowAllNotes] = useState(false);
 
     const dialogRef = useRef<HTMLDivElement>(null);
     const closeBtnRef = useRef<HTMLButtonElement>(null);
@@ -61,6 +75,7 @@ export function DocumentReaderDrawer({
 
     // Fetch enriched extraction metadata in the background while immediate text is already visible.
     useEffect(() => {
+        setShowAllNotes(false);
         if (!docId || !baseUrl) {
             setPreview(null);
             setIsLoadingPreview(false);
@@ -146,6 +161,8 @@ export function DocumentReaderDrawer({
         preview && typeof preview.confidence === "number" && Number.isFinite(preview.confidence)
             ? `${Math.round(preview.confidence * 100)}% confidence`
             : null;
+    const readNotes = parseReadNotes(doc.metadata?.read_notes);
+    const visibleReadNotes = showAllNotes ? readNotes : readNotes.slice(0, MAX_COLLAPSED_READ_NOTES);
 
     return (
         <div
@@ -233,6 +250,29 @@ export function DocumentReaderDrawer({
                             <span>{preview.warnings.join(" ")}</span>
                         </div>
                     </div>
+                )}
+
+                {readNotes.length > 0 && (
+                    <section
+                        aria-label="What was not read"
+                        className="border-b border-border/70 bg-muted/20 px-5 py-3 text-xs text-muted-foreground"
+                    >
+                        <div className="font-medium text-foreground">What was not read</div>
+                        <ul className="mt-1.5 list-disc space-y-1 pl-4">
+                            {visibleReadNotes.map((note, idx) => (
+                                <li key={idx} className="break-words">{note}</li>
+                            ))}
+                        </ul>
+                        {readNotes.length > MAX_COLLAPSED_READ_NOTES && !showAllNotes && (
+                            <button
+                                type="button"
+                                onClick={() => setShowAllNotes(true)}
+                                className="mt-2 text-xs font-medium text-primary underline-offset-2 hover:underline"
+                            >
+                                Show all
+                            </button>
+                        )}
+                    </section>
                 )}
 
                 <div className="flex-1 overflow-y-auto px-6 py-5">

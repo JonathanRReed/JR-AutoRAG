@@ -1006,6 +1006,107 @@ describe("Product feel & trust-first citation inspection", () => {
         }
     });
 
+    test("DocumentReaderDrawer shows read_notes as plain text under What was not read, capped at five with Show all, and hides section when none", async () => {
+        const originalFetch = globalThis.fetch;
+        globalThis.fetch = (async () =>
+            new Response(
+                JSON.stringify({
+                    document_id: "doc-notes",
+                    title: "Quarterly Sheet",
+                    parser_provider: "native",
+                    parser_engine: "openpyxl",
+                    confidence: 0.95,
+                    used_ocr: false,
+                    page_count: 1,
+                    block_count: 2,
+                    warnings: [],
+                    blocks: [],
+                    pages: [],
+                }),
+                { status: 200, headers: { "Content-Type": "application/json" } },
+            )) as unknown as typeof fetch;
+
+        const notes = [
+            "Sheet HiddenTab is hidden",
+            "Attachment not read: <img src=x onerror=alert(1)>",
+            "Note 3",
+            "Note 4",
+            "Note 5",
+            "Note 6",
+            "Note 7",
+        ];
+
+        const docWithNotes = {
+            id: "doc-notes",
+            title: "Quarterly Sheet",
+            text: "Sheet: Summary\nRevenue | 100",
+            metadata: { source: "upload", read_notes: JSON.stringify(notes) },
+            trust_level: "unverified" as const,
+            chunk_count: 1,
+        };
+        const docWithoutNotes = {
+            id: "doc-plain",
+            title: "Plain File",
+            text: "Plain body text.",
+            metadata: { source: "upload", read_notes: "[]" },
+            trust_level: "unverified" as const,
+            chunk_count: 1,
+        };
+
+        try {
+            function NotesHarness() {
+                const [activeDoc, setActiveDoc] = useState(docWithoutNotes);
+                return createElement("div", null,
+                    createElement("button", {
+                        type: "button",
+                        id: "switch-to-notes-doc",
+                        onClick: () => setActiveDoc(docWithNotes),
+                    }, "Switch"),
+                    createElement(DocumentReaderDrawer, {
+                        document: activeDoc,
+                        baseUrl: "http://127.0.0.1:8000",
+                        onClose: () => {},
+                        onAskAboutDocument: () => {},
+                    }),
+                );
+            }
+
+            await render(createElement(NotesHarness));
+            await settle();
+            expect(container.textContent).not.toContain("What was not read");
+
+            const switchBtn = container.querySelector("#switch-to-notes-doc") as HTMLButtonElement;
+            await act(async () => {
+                switchBtn.click();
+            });
+            await settle();
+
+            const section = container.querySelector('section[aria-label="What was not read"]') as HTMLElement;
+            expect(section).not.toBeNull();
+            expect(section.textContent).toContain("What was not read");
+            expect(section.querySelectorAll("li").length).toBe(5);
+            expect(section.querySelector("img")).toBeNull();
+            expect(section.textContent).toContain("Attachment not read: <img src=x onerror=alert(1)>");
+            expect(section.textContent).not.toContain("Note 6");
+
+            const showAllBtn = [...section.querySelectorAll("button")].find(b =>
+                b.textContent?.trim() === "Show all",
+            ) as HTMLButtonElement;
+            expect(showAllBtn).toBeDefined();
+
+            await act(async () => {
+                showAllBtn.click();
+            });
+            await settle();
+
+            expect(section.querySelectorAll("li").length).toBe(7);
+            expect(section.textContent).toContain("Note 6");
+            expect(section.textContent).toContain("Note 7");
+        } finally {
+            globalThis.fetch = originalFetch;
+        }
+    });
+
     test("Copy with citations exports formatted Markdown with sources and inline Copied decal while raw Copy stays unchanged", async () => {
         const originalClipboard = navigator.clipboard;
         const copiedValues: string[] = [];
