@@ -11,6 +11,9 @@ COPY styles ./styles
 COPY src ./src
 
 ENV NODE_ENV=production
+# Inside a container, 127.0.0.1 is only the container itself. Which computers
+# can reach the published port is decided by `ports:` or `docker run -p`.
+ENV WEB_HOST=0.0.0.0
 EXPOSE 3000
 
 USER bun
