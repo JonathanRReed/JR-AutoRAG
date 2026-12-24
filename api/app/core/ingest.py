@@ -41,6 +41,7 @@ from .local_first import LocalFirstRegistry
 from .markdown_text import is_markdown_upload, strip_markdown, without_markup_characters
 from .ocr import OCRRouter
 from .office_text import (
+    _finalize_notes,
     extract_eml_text,
     extract_html_text,
     extract_pptx_text,
@@ -92,6 +93,12 @@ _INDEX_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autorag-
 _INDEX_LOCK = Lock()
 _LANGEXTRACT_SYNTHETIC_BEGIN = "[[LANGEXTRACT_SYNTHETIC_FACTS_BEGIN]]"
 _LANGEXTRACT_SYNTHETIC_END = "[[LANGEXTRACT_SYNTHETIC_FACTS_END]]"
+_OFFICE_WEB_EXTRACTION_METHODS = frozenset({
+    "xlsx_native",
+    "pptx_native",
+    "eml_native",
+    "html_native",
+})
 logger = logging.getLogger(__name__)
 
 
@@ -153,9 +160,13 @@ class IngestPipeline:
         langextract_prompt_override: str | None = None,
         on_duplicate: str = "reject",
         original_pdf: bytes | None = None,
+        *,
+        _server_read_notes: str | None = None,
     ) -> IngestResult:
         """Ingest text with content hash tracking for change detection."""
         meta = self._prepare_metadata(metadata)
+        if _server_read_notes is not None:
+            meta["read_notes"] = _server_read_notes
         meta.setdefault("processing_status", "processing")
 
         guard_categories: set[str] = set()
@@ -288,54 +299,116 @@ class IngestPipeline:
     ) -> IngestResult:
         from .pdf_evidence import MAX_PDF_BYTES
 
-        meta = {**(metadata or {})}
+        meta = strip_server_owned_metadata(metadata)
         meta.setdefault("filename", title)
         meta.setdefault("original_filename", meta["filename"])
         meta.setdefault("content_type", mimetypes.guess_type(meta["filename"])[0] or "text/plain")
         meta["filesize"] = str(len(content))
         text, extraction_metadata = self._extract_text_with_metadata(content, meta)
+        server_read_notes = extraction_metadata.get("read_notes")
         meta.update(extraction_metadata)
         if "parser_preview_json" not in meta:
             extraction_confidence = self._metadata_float(extraction_metadata, "extraction_confidence")
             if extraction_confidence <= 0:
                 extraction_confidence = self._metadata_float(extraction_metadata, "text_extraction_confidence")
-            try:
-                parser_result = self._parser_router.parse(content, meta)
-                if (
-                    parser_result.provider == "docling"
-                    and parser_result.text.strip()
-                    and parser_result.confidence >= extraction_confidence
-                ):
-                    text = parser_result.text
-                    preview_result = parser_result
-                    if is_markdown_upload(meta):
-                        # The stored text is the parser's from here on, not the
-                        # Markdown extractor's, so its "#" lines are headings.
-                        meta["extraction_method"] = f"{parser_result.provider}_text"
-                else:
+            is_office_web = extraction_metadata.get("extraction_method") in _OFFICE_WEB_EXTRACTION_METHODS
+            if is_office_web:
+                try:
+                    if text.strip():
+                        # Built-in reader text wins whenever it has any text.
+                        preview_result = parser_result_from_text(
+                            text=text,
+                            hash_headings=True,
+                            provider="native",
+                            engine=extraction_metadata.get("extraction_engine", "stored-text"),
+                            confidence=extraction_confidence,
+                            used_ocr=False,
+                        )
+                    else:
+                        parser_result = self._parser_router.parse(content, meta)
+                        if parser_result.provider == "docling" and parser_result.text.strip():
+                            text = parser_result.text
+                            preview_result = parser_result
+                            extraction_metadata["extraction_method"] = "docling_text"
+                            extraction_metadata["extraction_engine"] = parser_result.engine
+                            meta["extraction_method"] = "docling_text"
+                            meta["extraction_engine"] = parser_result.engine
+                            existing_notes: list[str] = []
+                            if server_read_notes:
+                                try:
+                                    parsed_notes = json.loads(server_read_notes)
+                                    if isinstance(parsed_notes, list):
+                                        existing_notes = [str(n) for n in parsed_notes]
+                                except Exception:
+                                    existing_notes = []
+                            existing_notes.append(
+                                "Text was read by Docling because the built-in reader found no text"
+                            )
+                            server_read_notes = json.dumps(_finalize_notes(existing_notes))
+                            extraction_metadata["read_notes"] = server_read_notes
+                            meta["read_notes"] = server_read_notes
+                        else:
+                            preview_result = parser_result_from_text(
+                                text=text,
+                                hash_headings=True,
+                                provider="native",
+                                engine=extraction_metadata.get("extraction_engine", "stored-text"),
+                                confidence=extraction_confidence,
+                                used_ocr=False,
+                                raw_metadata={"parser_warning": ",".join(parser_result.warnings)},
+                            )
+                    meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
+                except Exception as exc:
+                    meta["parser_provider"] = meta.get("parser_provider", "native")
+                    meta["parser_warning"] = str(exc)
+                    preview_result = parser_result_from_text(
+                        text=text,
+                        hash_headings=True,
+                        provider="native",
+                        engine=extraction_metadata.get("extraction_engine", "stored-text"),
+                        confidence=max(extraction_confidence, 0.0),
+                        used_ocr=False,
+                        raw_metadata={"parser_warning": str(exc)},
+                    )
+                    meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
+            else:
+                try:
+                    parser_result = self._parser_router.parse(content, meta)
+                    if (
+                        parser_result.provider == "docling"
+                        and parser_result.text.strip()
+                        and parser_result.confidence >= extraction_confidence
+                    ):
+                        text = parser_result.text
+                        preview_result = parser_result
+                        if is_markdown_upload(meta):
+                            # The stored text is the parser's from here on, not the
+                            # Markdown extractor's, so its "#" lines are headings.
+                            meta["extraction_method"] = f"{parser_result.provider}_text"
+                    else:
+                        preview_result = parser_result_from_text(
+                            text=text,
+                            hash_headings=not is_markdown_upload(extraction_metadata),
+                            provider=parser_result.provider,
+                            engine=extraction_metadata.get("extraction_engine", parser_result.engine),
+                            confidence=max(extraction_confidence, parser_result.confidence),
+                            used_ocr=str(extraction_metadata.get("ocr_used", "")).lower() == "true",
+                            raw_metadata={"parser_warning": ",".join(parser_result.warnings)},
+                        )
+                    meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
+                except Exception as exc:
+                    meta["parser_provider"] = meta.get("parser_provider", "native")
+                    meta["parser_warning"] = str(exc)
                     preview_result = parser_result_from_text(
                         text=text,
                         hash_headings=not is_markdown_upload(extraction_metadata),
-                        provider=parser_result.provider,
-                        engine=extraction_metadata.get("extraction_engine", parser_result.engine),
-                        confidence=max(extraction_confidence, parser_result.confidence),
+                        provider="native",
+                        engine=extraction_metadata.get("extraction_engine", "stored-text"),
+                        confidence=max(extraction_confidence, 0.0),
                         used_ocr=str(extraction_metadata.get("ocr_used", "")).lower() == "true",
-                        raw_metadata={"parser_warning": ",".join(parser_result.warnings)},
+                        raw_metadata={"parser_warning": str(exc)},
                     )
-                meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
-            except Exception as exc:
-                meta["parser_provider"] = meta.get("parser_provider", "native")
-                meta["parser_warning"] = str(exc)
-                preview_result = parser_result_from_text(
-                    text=text,
-                    hash_headings=not is_markdown_upload(extraction_metadata),
-                    provider="native",
-                    engine=extraction_metadata.get("extraction_engine", "stored-text"),
-                    confidence=max(extraction_confidence, 0.0),
-                    used_ocr=str(extraction_metadata.get("ocr_used", "")).lower() == "true",
-                    raw_metadata={"parser_warning": str(exc)},
-                )
-                meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
+                    meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
         return self.ingest_text(
             title=title,
             text=text,
@@ -345,6 +418,7 @@ class IngestPipeline:
             langextract_prompt_override=langextract_prompt_override,
             on_duplicate=on_duplicate,
             original_pdf=content if content.startswith(b"%PDF-") and len(content) <= MAX_PDF_BYTES else None,
+            _server_read_notes=server_read_notes,
         )
 
     def ingest_incremental(
@@ -678,7 +752,7 @@ class IngestPipeline:
         if content[:4] == b"PK\x03\x04":
             try:
                 with zipfile.ZipFile(io.BytesIO(content)) as archive:
-                    names = set(archive.namelist())
+                    names = {name.replace("\\", "/") for name in archive.namelist()}
                     if "word/document.xml" in names:
                         return ".docx"
                     if "xl/workbook.xml" in names:

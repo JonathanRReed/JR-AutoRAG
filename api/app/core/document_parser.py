@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 
-from .archive_safety import validate_docx_archive, validate_pptx_archive, validate_xlsx_archive
+from .archive_safety import validate_docx_archive, validate_pptx_archive
 
 ParsedBlockType = Literal["text", "heading", "table", "image", "ocr", "metadata"]
 
@@ -170,8 +170,6 @@ class DoclingDocumentParser:
         suffix = _infer_suffix(metadata)
         if suffix == ".docx":
             validate_docx_archive(content)
-        elif suffix == ".xlsx":
-            validate_xlsx_archive(content)
         elif suffix == ".pptx":
             validate_pptx_archive(content)
         try:
@@ -220,6 +218,19 @@ class NativeDocumentParser:
         return True
 
     def parse(self, content: bytes, metadata: dict[str, str] | None = None) -> ParserResult:
+        suffix = _infer_suffix(metadata)
+        if suffix in {".xlsx", ".pptx"} or (
+            suffix != ".docx"
+            and content.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"))
+        ):
+            return ParserResult(
+                provider=self.name,
+                engine="binary-archive-native",
+                text="",
+                pages=[],
+                blocks=[],
+                confidence=0.0,
+            )
         text = content.decode("utf-8", errors="ignore")
         confidence = 1.0 if text.strip() else 0.0
         blocks = _blocks_from_markdown(text)
