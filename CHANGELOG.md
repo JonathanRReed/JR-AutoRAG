@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Each passage is named after the section it really sits in
+
+In one file with many numbered parts, such as the Federalist Papers, every passage was labelled "FEDERALIST No. 1", even one from No. 51. Now:
+
+- **The place is looked up, not estimated.** The app finds each passage in the document's text and uses the section that holds most of it. If a passage can't be found there, it gets no section name.
+- **Numbered headings are read.** "FEDERALIST No. 51", "Chapter 3" and "Article IV. Definitions" count as headings without any markup. A capital line under one keeps both names: "FEDERALIST No. 51 > MADISON".
+- **The first part no longer names the whole file.** A file with several such parts is named after the file.
+
+Names are written when a file is imported, so add an existing file again to get the new ones.
+
 ### Opening the console contacts nobody else
 
 - **Answers no longer load pictures.** An answer that names one shows "Picture not loaded" and its description. The page also carries a content policy that accepts pictures, fonts and scripts only from the console itself, both under `bun start` and when `dist/` is served by another host.

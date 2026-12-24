@@ -23,6 +23,71 @@ if TYPE_CHECKING:
     from .chunking import Chunk
     from .providers import LLMProvider
 
+# A numbered heading on a line of its own, as in "FEDERALIST No. 51",
+# "Chapter 3" or "Article IV. Definitions". ``kind`` is the part before the number.
+_NUMBERED_HEADING = re.compile(
+    r"^[ \t]*(?P<mark>#{1,6}[ \t]+)?(?P<title>"
+    r"(?P<kind>(?i:chapter|part|section|article|book|title|appendix|annex|schedule|exhibit|act|scene|lesson|module"
+    r"|unit|letter|essay|paper|clause)|[A-Z][\w.&'’-]*(?:[ \t]+[\w.&'’-]+){0,4}?[ \t]+N[oO]\.)"
+    r"[ \t]*(?:\d+(?:\.\d+)*|[IVXLCDM]+\b)"
+    r"(?:[ \t]*[.:–—-][ \t]*[^\s.].{0,80}|[ \t]+[A-Z].{0,80}|[.:]?))[ \t\r]*$",
+    re.MULTILINE,
+)
+_SENTENCE_END = (".", "!", "?", ":", ";", '"', "”", ")")
+_PAGE_MARK = "[PAGE_BREAK]"  # The chunker writes this where a page ends. The document does not hold it.
+
+
+def _numbered_headings(document_text: str, hash_headings: bool) -> list[re.Match[str]]:
+    """Numbered headings. One that continues a wrapped sentence ("as set out in / Section 3") is text."""
+    found = []
+    for match in _NUMBERED_HEADING.finditer(document_text):
+        if match["mark"] and not hash_headings:
+            continue
+        line_end = match.start() - 1
+        before = document_text[document_text.rfind("\n", 0, max(0, line_end)) + 1 : max(0, line_end)].strip()
+        if not before or before.endswith(_SENTENCE_END):
+            found.append(match)
+    return found
+
+
+def locate_chunks(document_text: str, chunk_texts: list[str]) -> list[tuple[int, int] | None]:
+    """Where each chunk really sits in the document, as character offsets.
+
+    Chunks come in reading order and may overlap. A chunker may change the
+    white space between words, so only the other characters are compared. None
+    means the chunk's text is not in the document as written.
+    """
+    starts: list[int] = []  # Of each word: in the document, and with the white space left out.
+    packed_starts: list[int] = []
+    words: list[str] = []
+    length = 0
+    for match in re.finditer(r"\S+", document_text):
+        if match.group() == _PAGE_MARK:
+            continue
+        starts.append(match.start())
+        packed_starts.append(length)
+        words.append(match.group())
+        length += len(match.group())
+    packed = "".join(words)
+
+    def original(offset: int) -> int:
+        word = bisect_right(packed_starts, offset) - 1
+        return starts[word] + offset - packed_starts[word]
+
+    spans: list[tuple[int, int] | None] = []
+    after = 0
+    previous = ""
+    for text in chunk_texts:
+        needle = "".join(word for word in text.split() if word != _PAGE_MARK)
+        # A chunk may start where the one before it did, when that one was short enough to be repeated whole.
+        found = packed.find(needle, after + (needle == previous)) if needle else -1
+        if found < 0:
+            spans.append(None)
+            continue
+        spans.append((original(found), original(found + len(needle) - 1) + 1))
+        after, previous = found, needle
+    return spans
+
 
 @dataclass
 class EnrichmentContext:
@@ -103,7 +168,6 @@ Summary:"""
         self.config = config or EnrichmentConfig()
         self._max_cache_size = max(1, int(self.config.max_cache_size))
         self._cache: OrderedDict[str, str] = OrderedDict()  # Content hash -> summary (LRU)
-        self._last_heading_doc: tuple[str, bool, list[int], list[str]] | None = None
 
     def extract_document_title(
         self,
@@ -117,75 +181,87 @@ Summary:"""
         1. First heading in markdown/text
         2. Filename without extension
 
+        A file with many numbered parts ("FEDERALIST No. 1" to "No. 85") is
+        named after the file, because its first line names only the first part.
+
         ``hash_headings`` is False for the text of a Markdown upload. Its
         heading markers were removed when it was extracted, so a line that
         still starts with "# " is a comment inside a code block.
         """
+        title = ""
         heading_match = re.search(r'^#\s+(.+?)$', document_text, re.MULTILINE) if hash_headings else None
         if heading_match:
-            return heading_match.group(1).strip()
+            title = heading_match.group(1).strip()
+        else:
+            first_line = document_text.split('\n', 1)[0].strip()
+            if len(first_line) < 100:
+                title = first_line
 
-        lines = document_text.split('\n')
-        if lines:
-            first_line = lines[0].strip()
-            if len(first_line) < 100 and first_line:
-                return first_line
-
-        if filename:
+        if filename and (not title or self._names_one_part(title, document_text, hash_headings)):
             return re.sub(r'\.[^.]+$', '', filename).replace('_', ' ').replace('-', ' ')
+        return title or "Untitled Document"
 
-        return "Untitled Document"
+    @staticmethod
+    def _names_one_part(title: str, document_text: str, hash_headings: bool) -> bool:
+        """True when the title is one numbered part and the document has others like it."""
+        part = _NUMBERED_HEADING.fullmatch(title)
+        return part is not None and any(
+            other["kind"].lower() == part["kind"].lower() and other["title"] != part["title"]
+            for other in _numbered_headings(document_text, hash_headings)
+        )
 
     def _index_headings(
         self,
         document_text: str,
         hash_headings: bool = True,
     ) -> tuple[list[int], list[str]]:
-        """Pre-index all heading end offsets and titles once per document."""
+        """Where each section starts, and its name. Read once per document.
+
+        ``hash_headings`` is False for the text of a Markdown upload, as in
+        ``extract_document_title``. A line of capitals under a numbered
+        heading is named after both: "FEDERALIST No. 51 > MADISON".
+        """
         pattern = (
             r'^#+\s+(.+?)$|^([A-Z][A-Z\s]{5,})$'
             if hash_headings
             else r'^()([A-Z][A-Z\s]{5,})$'
         )
-        ends: list[int] = []
+        numbered = {match.start(): match["title"].strip() for match in _numbered_headings(document_text, hash_headings)}
+        plain = {match.start(): match for match in re.finditer(pattern, document_text, re.MULTILINE)}
+        starts: list[int] = []
         titles: list[str] = []
-        for match in re.finditer(pattern, document_text, re.MULTILINE):
-            ends.append(match.end())
-            titles.append((match.group(1) or match.group(2)).strip())
-        return ends, titles
-
-    def extract_section_header(
-        self,
-        chunk_text: str,
-        document_text: str,
-        chunk_start: int,
-        hash_headings: bool = True,
-        heading_index: tuple[list[int], list[str]] | None = None,
-    ) -> str:
-        """Find the section header for a chunk via binary search over pre-indexed headings.
-
-        Looks backwards from chunk position to find the nearest heading.
-        ``hash_headings`` is False for the text of a Markdown upload, as in
-        ``extract_document_title``.
-        """
-        if chunk_start <= 0 or not document_text:
-            return ""
-        if heading_index is None:
-            cached = self._last_heading_doc
-            if cached is not None and cached[0] == document_text and cached[1] == hash_headings:
-                ends, titles = cached[2], cached[3]
+        part = ""
+        for start in sorted({*numbered, *plain}):
+            if start in numbered:
+                title = part = numbered[start]
+            elif plain[start].group(1):
+                title, part = plain[start].group(1).strip(), ""
             else:
-                ends, titles = self._index_headings(
-                    document_text, hash_headings=hash_headings
-                )
-                self._last_heading_doc = (document_text, hash_headings, ends, titles)
-        else:
-            ends, titles = heading_index
+                capitals = " ".join(plain[start].group(2).split())
+                title = f"{part} > {capitals}" if part else capitals
+            starts.append(start)
+            titles.append(title)
+        return starts, titles
 
-        pos = bisect_right(ends, chunk_start) - 1
-        if pos >= 0:
-            return titles[pos]
-        return ""
+    @staticmethod
+    def extract_section_header(start: int, end: int, headings: tuple[list[int], list[str]]) -> str:
+        """Name of the section that holds most of the characters from ``start`` to ``end``.
+
+        Empty when the place is not known (``start`` below 0) or when most of
+        it comes before the first heading.
+        """
+        if start < 0:
+            return ""
+        starts, titles = headings
+        best, best_length = "", 0
+        index = bisect_right(starts, start) - 1
+        while index < len(starts) and (index < 0 or starts[index] < end):
+            section_start = max(start, starts[index]) if index >= 0 else start
+            section_end = min(end, starts[index + 1]) if index + 1 < len(starts) else end
+            if section_end - section_start > best_length:
+                best, best_length = titles[index] if index >= 0 else "", section_end - section_start
+            index += 1
+        return best
 
     async def generate_chunk_summary(
         self,
@@ -296,8 +372,7 @@ Summary:"""
         document_title: str = "",
         document_summary: str = "",
         provider: LLMProvider | None = None,
-        hash_headings: bool = True,
-        heading_index: tuple[list[int], list[str]] | None = None,
+        headings: tuple[list[int], list[str]] = ([], []),
     ) -> EnrichedChunk:
         """Enrich a single chunk with contextual information.
 
@@ -309,17 +384,12 @@ Summary:"""
             document_title: Pre-extracted document title
             document_summary: Pre-extracted document summary
             provider: Optional LLM provider for summaries
+            headings: Result of ``_index_headings`` for the document
 
         Returns:
             EnrichedChunk with context added
         """
-        section_header = self.extract_section_header(
-            chunk.text,
-            document_text,
-            chunk.start_char,
-            hash_headings=hash_headings,
-            heading_index=heading_index,
-        )
+        section_header = self.extract_section_header(chunk.start_char, chunk.end_char, headings)
 
         chunk_summary = ""
         if self.config.add_chunk_summary:
@@ -378,7 +448,7 @@ Summary:"""
             List of EnrichedChunks
         """
         document_title = self.extract_document_title(document_text, filename, hash_headings=hash_headings)
-        heading_index = self._index_headings(document_text, hash_headings=hash_headings)
+        headings = self._index_headings(document_text, hash_headings=hash_headings)
 
         max_concurrent = max(1, self.config.max_concurrent_enrichments)
         enriched: list[EnrichedChunk] = []
@@ -394,8 +464,7 @@ Summary:"""
                     document_title=document_title,
                     document_summary=document_summary,
                     provider=provider,
-                    hash_headings=hash_headings,
-                    heading_index=heading_index,
+                    headings=headings,
                 )
                 for i, chunk in enumerate(batch)
             ]
@@ -406,7 +475,6 @@ Summary:"""
     def clear_cache(self) -> None:
         """Clear the summary cache."""
         self._cache.clear()
-        self._last_heading_doc = None
 
     def enrich_chunks_sync(
         self,
@@ -424,17 +492,11 @@ Summary:"""
         enrich_chunks() can be called separately for LLM-quality summaries.
         """
         document_title = self.extract_document_title(document_text, filename, hash_headings=hash_headings)
-        heading_index = self._index_headings(document_text, hash_headings=hash_headings)
+        headings = self._index_headings(document_text, hash_headings=hash_headings)
         enriched: list[EnrichedChunk] = []
 
         for i, chunk in enumerate(chunks):
-            section_header = self.extract_section_header(
-                chunk.text,
-                document_text,
-                chunk.start_char,
-                hash_headings=hash_headings,
-                heading_index=heading_index,
-            )
+            section_header = self.extract_section_header(chunk.start_char, chunk.end_char, headings)
             chunk_summary = ""
             if self.config.add_chunk_summary:
                 chunk_summary = self._heuristic_summary(chunk.text)

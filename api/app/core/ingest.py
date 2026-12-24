@@ -31,7 +31,7 @@ from ..schemas.config import AppConfig, OCRPolicy, ProviderConfig
 from .archive_safety import validate_docx_archive
 from .audit import AuditAction, AuditEntry, get_audit_log
 from .chunking import Chunk
-from .contextual_enrichment import ContextualEnricher, EnrichmentConfig
+from .contextual_enrichment import ContextualEnricher, EnrichmentConfig, locate_chunks
 from .directive_detector import combine_scans
 from .documents import DocumentStore
 from .document_parser import DocumentParserRouter, parser_result_from_text, parser_result_to_metadata
@@ -600,18 +600,13 @@ class IngestPipeline:
         the simple header prepend if enrichment fails.
         """
         try:
-            chunk_objs: list[Chunk] = []
-            char_pos = 0
-            for i, text in enumerate(chunks):
-                stripped = text.strip()
-                if stripped:
-                    chunk_objs.append(Chunk(
-                        text=stripped,
-                        index=i,
-                        start_char=char_pos,
-                        end_char=char_pos + len(stripped),
-                    ))
-                char_pos += len(text) + 2  # approximate gap
+            texts = [stripped for text in chunks if (stripped := text.strip())]
+            # A chunk that is not in the document as written has no known place, so no section is named for it.
+            places = [place or (-1, -1) for place in locate_chunks(document_text, texts)]
+            chunk_objs = [
+                Chunk(text=text, index=index, start_char=start, end_char=end)
+                for index, (text, (start, end)) in enumerate(zip(texts, places, strict=True))
+            ]
 
             enriched = self._enricher.enrich_chunks_sync(
                 chunks=chunk_objs,
