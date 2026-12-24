@@ -551,6 +551,7 @@ The older phrase filter still runs at ingest. It replaces a short list of known 
 
 - The detector is pattern based. It does not find names or street addresses.
 - The corpus is not redacted. Documents and the indexes built from them are stored as ingested, in `documents.db` and the index files. Redaction covers what the service returns and what it records about a query. Do not rely on it to clean stored data.
+- Original PDF pages are pictures of the uploaded file, so personal details on them are not hidden, even while redaction is active. `data_policy.show_original_pages` decides whether the service shows them: `true` or `false` as chosen, and when nobody has chosen, on for a server without API keys and off for one that requires them. `AUTORAG_PII_REDACT` always refuses them.
 - The configured model provider receives the raw question and retrieved text. Redaction covers what the service returns and stores, not what it sends to the model. With the default local-only profile the provider is on the same machine or network.
 - Values broken up by Unicode dashes or zero-width characters are not detected. Neither are email addresses with non-ASCII local parts.
 - Technical text reads oddly with redaction on. `127.0.0.1` and `0.0.0.0` are IPv4 addresses and are replaced. Any bare 9-digit number or `NNN-NN-NNNN` value is treated as an SSN, and a bare 10-digit number such as `1073741824` as a phone number. About 4 in 10 random rows of twelve 4-digit figures lose one card-shaped window.
@@ -642,7 +643,7 @@ Before deploying to production:
 | `AUTORAG_RATE_LIMIT_BURST` | `80` | Burst capacity |
 | `AUTORAG_MAX_REQUEST_SIZE` | `52428800` | Max request body (50MB) |
 | `AUTORAG_VAULT_KEY` | (auto) | Encryption key for secrets vault |
-| `AUTORAG_PII_REDACT` | `false` | Turns PII redaction on for a config that does not require it. Cannot turn a required control off |
+| `AUTORAG_PII_REDACT` | `false` | Turns PII redaction on for a config that does not require it. Cannot turn a required control off. Also refuses original PDF pages |
 | `JR_DATA_DIR` | `./data` | Where every store writes local state |
 | `AUTORAG_RAGFUZZ_ENABLED` | `true` in dev, `false` in prod | Enable RAGFuzz audit endpoints |
 | `AUTORAG_RAGFUZZ_SECRET` | (none) | Shared secret for `/rag/audit/*` endpoints (required in prod) |
