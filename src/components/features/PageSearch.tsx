@@ -52,6 +52,7 @@ export function PageSearch({ id, baseUrl, apiKey }: { id: string; baseUrl: strin
                 {result.pages.length === 0 && <p className="text-sm">No matches on these pages.</p>}
                 {result.pages.map((page, i) => <details key={page.page_number} open={i === 0} className="rounded-lg border p-2">
                     <summary className="cursor-pointer text-sm">Page {page.page_number}</summary>
+                    <p className="mt-1 text-xs text-muted-foreground">Personal details are not hidden on this page.</p>
                     <img className="mt-2 w-full" alt={`Original PDF page ${page.page_number}`} src={`data:image/png;base64,${page.image_base64}`} />
                 </details>)}
             </>}
