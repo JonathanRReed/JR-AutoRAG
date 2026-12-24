@@ -360,8 +360,10 @@ class IngestPipeline:
                         for warning in reading_warnings(meta):
                             if warning not in preview_result.warnings:
                                 preview_result.warnings.append(warning)
-                    elif meta.get("extraction_method") == "pdf_failed":
-                        meta["extraction_method"] = f"{parser_result.provider}_text"
+                    else:
+                        meta.pop("cloud_reading", None)
+                        if meta.get("extraction_method") == "pdf_failed":
+                            meta["extraction_method"] = f"{parser_result.provider}_text"
                     if is_markdown_upload(meta):
                         # The stored text is the parser's from here on, not the
                         # Markdown extractor's, so its "#" lines are headings.

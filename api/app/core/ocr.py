@@ -294,8 +294,11 @@ class VisionModelOCRProvider(BaseOCRProvider):
         return self._provider_config is not None and bool(self._resolved_model())
 
     def is_local(self) -> bool:
+        """Whether a page stays on this computer. Ollama also passes requests for "...cloud" models on."""
         provider = self._provider_config
-        return provider is not None and is_local_provider_url(str(provider.base_url))
+        if provider is None or not is_local_provider_url(str(provider.base_url)):
+            return False
+        return not (self._resolved_model() or "").strip().lower().endswith((":cloud", "-cloud"))
 
     def read_page(self, image: Any) -> OCRPage:
         provider = self._provider_config
@@ -314,7 +317,8 @@ class VisionModelOCRProvider(BaseOCRProvider):
             {"type": "text", "text": self.PROMPT},
             {"type": "image_url", "image_url": self._image_to_data_url(image)},
         ]
-        client = httpx.Client(timeout=client_timeout, headers=headers)
+        # A system-wide proxy must not get a page meant for this computer.
+        client = httpx.Client(timeout=client_timeout, headers=headers, trust_env=not self.is_local())
         try:
             response = client.post(
                 self._resolve_chat_endpoint(str(provider.base_url)),
@@ -527,7 +531,6 @@ class OCRRouter:
     def _read_page(self, content: bytes, page: PdfPage, session: PdfReadSession) -> None:
         results: list[OCRPage] = []
         image: Any = None
-        got_noise = False
         try:
             for backend_id in self._backends():
                 if session.remaining() <= 0 or self._render_unavailable:
@@ -536,12 +539,12 @@ class OCRRouter:
                 if provider is None or provider.max_pages == 0 or not provider.available():
                     continue
                 if (
-                    self._settings.policy != OCRPolicy.HYBRID
-                    and got_noise
+                    not self._settings.allow_cloud_fallback
                     and isinstance(provider, VisionModelOCRProvider)
                     and not provider.is_local()
                 ):
-                    break
+                    page.not_sent = True
+                    continue
                 if backend_id not in self.attempted:
                     self.attempted.append(backend_id)
                 if image is None:
@@ -570,11 +573,8 @@ class OCRRouter:
                     provider.max_pages = 0
                 except Exception:
                     logger.info("%s could not read page %d", backend_id, page.number, exc_info=True)
-                if self._settings.policy != OCRPolicy.HYBRID and results:
-                    if is_usable_ocr(results[-1]):
-                        break
-                    if results[-1].text.strip():
-                        got_noise = True
+                if self._settings.policy != OCRPolicy.HYBRID and results and is_usable_ocr(results[-1]):
+                    break
         finally:
             if image is not None:
                 image.close()

@@ -22,9 +22,10 @@ from app.core.pdf_pages import (
     needs_ocr,
     page_ranges,
     read_pdf_pages,
+    reading_report,
     reading_warnings,
 )
-from app.schemas.config import OCRSettings, ProviderConfig
+from app.schemas.config import AppConfig, OCRSettings, ProviderConfig
 
 COVER = "Annual report of the harbour office. " * 20  # about 600 letters, enough to look like a full read
 needs_tesseract = pytest.mark.skipif(
@@ -583,52 +584,92 @@ def test_tesseract_skips_bad_confidences_and_falls_back_to_image_to_string(monke
         ocr.TesseractOCRProvider().read_page(Mock())
 
 
-def test_auto_mode_tries_next_local_engine_after_noise_but_not_remote_vision(monkeypatch):
+FEE = "The mooring fee is 340 euros"
+HERE = "http://127.0.0.1:11434"
+
+
+@pytest.fixture
+def model_calls(monkeypatch):
+    """Every request that would leave for a model, whoever makes it, answered with FEE."""
+    calls = []
+
+    class Client:
+        def __init__(self, **options):
+            self.trust_env = options["trust_env"]
+
+        def post(self, url, json):
+            calls.append((url, self.trust_env))
+            return Mock(json=lambda: {"choices": [{"message": {"content": FEE}}]})
+
+        def close(self): ...
+
+    monkeypatch.setattr(ocr.httpx, "Client", Client)
     monkeypatch.setattr(ocr, "_render_page", lambda content, number: Image.new("L", (100, 100), 255))
+    monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: False)
+    return calls
+
+
+def read_scans(url: str, *, count: int = 1, model: str = "llava", **settings) -> list[PdfPage]:
+    provider = ProviderConfig(name="Model", base_url=url, generator_model=model, api_key="k")
+    router = ocr.OCRRouter(OCRSettings(**settings), provider_config=provider)
+    return router.read(b"%PDF", [PdfPage(n, picture_pixels=2_000_000) for n in range(1, count + 1)])
+
+
+@pytest.mark.parametrize("policy", ["auto", "vision_model", "hybrid"])
+@pytest.mark.parametrize(("url", "model"), [
+    ("https://api.openai.com/v1", "gpt-4o"),
+    ("http://192.168.1.20:11434", "llava"),
+    (HERE, "qwen3-vl:235b-cloud"),
+    (HERE, "glm-5:cloud"),
+], ids=["cloud", "home-network", "ollama-cloud-tag", "ollama-cloud"])
+def test_no_page_leaves_this_computer_without_permission(model_calls, policy, url, model):
+    pages = read_scans(url, count=3, model=model, policy=policy)
+    assert model_calls == []
+    assert {page.state for page in pages} == {"unread"}
+    report = reading_report(pages)
+    assert reading_warnings(report) == [
+        "Pages 1-3 of 3 hold text that was not read. Answers cannot use them. "
+        "Cloud reading is off, so no page was sent to a model on another computer."
+    ]
+
+
+def test_with_permission_the_page_is_sent(model_calls):
+    pages = read_scans("https://api.openai.com/v1", policy="auto", allow_cloud_fallback=True)
+    assert model_calls == [("https://api.openai.com/v1/chat/completions", True)]
+    assert (pages[0].state, pages[0].text) == ("ocr", FEE)
+    assert "cloud_reading" not in reading_report(pages)
+
+
+def test_a_model_on_this_computer_is_asked_without_permission_and_without_a_proxy(model_calls):
+    pages = read_scans(HERE, policy="auto")
+    assert model_calls == [(f"{HERE}/v1/chat/completions", False)]
+    assert pages[0].text == FEE
+
+
+@pytest.mark.parametrize("found", ["i | ~ rn", ""], ids=["noise", "nothing"])
+def test_when_tesseract_finds_no_words_only_an_allowed_model_is_asked(model_calls, monkeypatch, found):
     monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
     monkeypatch.setattr(
-        ocr.TesseractOCRProvider,
-        "read_page",
-        lambda self, image: ocr.OCRPage("i | ~ rn", 0.2, "dedicated_ocr", "tesseract"),
+        ocr.TesseractOCRProvider, "read_page",
+        lambda self, image: ocr.OCRPage(found, 0.2, "dedicated_ocr", "tesseract"),
     )
+    # Tesseract did look, so the page counts as a picture without words.
+    assert read_scans("https://api.openai.com/v1")[0].state == "picture"
+    assert model_calls == []
+    assert read_scans(HERE)[0].text == FEE
+    assert read_scans("https://api.openai.com/v1", allow_cloud_fallback=True)[0].text == FEE
 
-    vision_calls = []
 
-    def fake_vision(self, image):
-        vision_calls.append(str(self._provider_config.base_url))
-        return ocr.OCRPage("The mooring fee is 340 euros", 0.85, "vision_model", "vision_model:llava")
-
-    monkeypatch.setattr(ocr.VisionModelOCRProvider, "read_page", fake_vision)
-
-    # Local provider: tries vision after tesseract noise and recovers text.
-    local_provider = ProviderConfig(name="Ollama", base_url="http://127.0.0.1:11434", generator_model="llava")
-    local_pages = ocr.OCRRouter(OCRSettings(policy="auto"), provider_config=local_provider).read(
-        b"%PDF", [PdfPage(1, picture_pixels=2_000_000)]
+def test_a_file_whose_every_page_is_scanned_sends_nothing(model_calls):
+    cfg = AppConfig(
+        deployment_profile="hybrid",
+        provider=ProviderConfig(name="OpenAI", base_url="https://api.openai.com/v1", generator_model="gpt-4o"),
     )
-    assert local_pages[0].state == "ocr"
-    assert local_pages[0].text == "The mooring fee is 340 euros"
-    assert len(vision_calls) == 1
-
-    # Remote provider: does NOT call vision after tesseract noise.
-    vision_calls.clear()
-    remote_provider = ProviderConfig(name="OpenAI", base_url="https://api.openai.com/v1", generator_model="gpt-4o")
-    remote_pages = ocr.OCRRouter(OCRSettings(policy="auto"), provider_config=remote_provider).read(
-        b"%PDF", [PdfPage(1, picture_pixels=2_000_000)]
-    )
-    assert vision_calls == []
-    assert remote_pages[0].state == "picture"
-
-    # Remote provider with empty tesseract result still behaves as before.
-    monkeypatch.setattr(
-        ocr.TesseractOCRProvider,
-        "read_page",
-        lambda self, image: ocr.OCRPage("", 0.0, "dedicated_ocr", "tesseract"),
-    )
-    remote_empty_pages = ocr.OCRRouter(OCRSettings(policy="auto"), provider_config=remote_provider).read(
-        b"%PDF", [PdfPage(1, picture_pixels=2_000_000)]
-    )
-    assert len(vision_calls) == 1
-    assert remote_empty_pages[0].state == "ocr"
+    pipeline = IngestPipeline(Mock(), Mock(), config_getter=lambda: cfg)
+    text, meta = pipeline._extract_text_with_metadata(pdf(("scan", FEE), ("scan", FEE)), {"filename": "file.pdf"})
+    assert model_calls == []
+    assert FEE not in text
+    assert (meta["pages_unread"], meta["cloud_reading"]) == ("1-2", "off")
 
 
 def test_garbled_or_failed_page_with_no_usable_ocr_is_unread_not_picture():

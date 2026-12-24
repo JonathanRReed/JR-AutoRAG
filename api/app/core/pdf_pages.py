@@ -44,6 +44,7 @@ class PdfPage:
     picture_pixels: int = 0
     drawn: bool = False
     failed: bool = False
+    not_sent: bool = False  # Only a model on another computer could have read it, and that is not allowed.
     state: PageState = "text"
     confidence: float = TEXT_LAYER_CONFIDENCE
     engine: str = "pypdf"
@@ -285,6 +286,8 @@ def reading_report(pages: list[PdfPage]) -> dict[str, str]:
         numbers = [page.number for page in pages if page.state == state]
         if numbers:
             report[key] = page_ranges(numbers)
+    if any(page.state == "unread" and page.not_sent for page in pages):
+        report["cloud_reading"] = "off"
     return report
 
 
@@ -295,10 +298,13 @@ def reading_warnings(metadata: dict[str, str]) -> list[str]:
     if not unread:
         return []
     one = unread.isdigit()
-    return [
+    warning = (
         f"{'Page' if one else 'Pages'} {unread} of {metadata.get('pages_total', '?')} "
         f"{'holds' if one else 'hold'} text that was not read. Answers cannot use {'it' if one else 'them'}."
-    ]
+    )
+    if metadata.get("cloud_reading") == "off":
+        warning += " Cloud reading is off, so no page was sent to a model on another computer."
+    return [warning]
 
 
 def reading_confidence(pages: list[PdfPage]) -> float:

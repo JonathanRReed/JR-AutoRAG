@@ -169,6 +169,34 @@ function ShowOriginalPagesSetting({
   );
 }
 
+function CloudReadingSetting({ config, onChange }: { config: AppConfig; onChange: (value: boolean) => void }) {
+  // The server refuses to save it on under these two profiles.
+  const refused = config.deployment_profile === "local_only" || config.deployment_profile === "client_safe";
+  const allowed = config.ingest.ocr.allow_cloud_fallback;
+  return (
+    <div data-cloud-reading className="flex items-start justify-between gap-4 rounded-lg border border-border/70 bg-muted/15 p-4">
+      <div className="space-y-1">
+        <Label htmlFor="cloudReading" className="text-sm font-medium text-foreground">
+          Send scanned pages to a model on another computer
+        </Label>
+        <p id="cloudReadingHelp" className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
+          Only needed when your model runs in the cloud or on another machine. While this is off, scanned pages are read on this computer or not at all, and pages that could not be read are named.
+          {refused && ` The ${config.deployment_profile === "local_only" ? "local-only" : "client-safe"} profile does not allow it.`}
+        </p>
+      </div>
+      <input
+        id="cloudReading"
+        type="checkbox"
+        checked={allowed}
+        disabled={refused && !allowed}
+        onChange={event => onChange(event.target.checked)}
+        aria-describedby="cloudReadingHelp"
+        className="mt-0.5 h-4 w-4 shrink-0 accent-primary disabled:cursor-not-allowed"
+      />
+    </div>
+  );
+}
+
 export function ProviderConfig({
   config,
   setConfig,
@@ -415,6 +443,19 @@ export function ProviderConfig({
                   onChange={updateShowOriginalPages}
                 />
               </>
+            )}
+
+            {config?.ingest?.ocr && (
+              <CloudReadingSetting
+                config={config}
+                onChange={value => {
+                  setLocalDirty(true);
+                  setConfig(cfg => cfg && {
+                    ...cfg,
+                    ingest: { ...cfg.ingest, ocr: { ...cfg.ingest.ocr, allow_cloud_fallback: value } },
+                  });
+                }}
+              />
             )}
 
             <div className="space-y-3 rounded-lg border border-border/70 bg-muted/15 p-4">

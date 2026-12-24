@@ -9,5 +9,6 @@ export function unreadPages(metadata: Record<string, string> | undefined): strin
     const unread = metadata?.pages_unread;
     if (!unread) return "";
     const one = /^\d+$/.test(unread);
-    return `${one ? "Page" : "Pages"} ${unread} of ${metadata.pages_total ?? "?"} could not be read, so answers cannot use ${one ? "it" : "them"}.`;
+    const cloud = metadata.cloud_reading === "off" ? " Cloud reading is off, so no page was sent to a model on another computer." : "";
+    return `${one ? "Page" : "Pages"} ${unread} of ${metadata.pages_total ?? "?"} could not be read, so answers cannot use ${one ? "it" : "them"}.${cloud}`;
 }
