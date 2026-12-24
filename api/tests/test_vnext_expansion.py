@@ -222,10 +222,11 @@ class TestIncrementalIngestion:
 
     def test_pdf_extraction_prefers_native_text_when_confident(self):
         from app.core.ingest import IngestPipeline
+        from app.core.pdf_pages import PdfPage
 
         pipeline = IngestPipeline(Mock(), Mock())
-        pipeline._extract_pdf_text = lambda content: "This is a complete PDF export with extractable text." * 5  # type: ignore[method-assign]
-        pipeline._extract_pdf_text_pdftotext = lambda content: ""  # type: ignore[method-assign]
+        typed = "This is a complete PDF export with extractable text." * 5
+        pipeline._extract_pdf_pages = lambda content: [PdfPage(1, typed)]  # type: ignore[method-assign]
 
         text, metadata = pipeline._extract_text_with_metadata(b"%PDF-1.4", {"filename": "report.pdf"})
 
@@ -234,24 +235,18 @@ class TestIncrementalIngestion:
         assert metadata["ocr_used"] == "false"
 
     def test_pdf_extraction_routes_to_ocr_when_native_text_is_weak(self, monkeypatch):
+        from app.core import ocr
         from app.core.ingest import IngestPipeline
-        from app.core.ocr import OCRResult
+        from app.core.pdf_pages import PdfPage
 
         pipeline = IngestPipeline(Mock(), Mock())
-        pipeline._extract_pdf_text = lambda content: "x"  # type: ignore[method-assign]
-        pipeline._extract_pdf_text_pdftotext = lambda content: ""  # type: ignore[method-assign]
-
-        def fake_route(self, extracted_text: str, content: bytes) -> OCRResult:
-            return OCRResult(
-                text="Recovered from OCR",
-                method="dedicated_ocr",
-                engine="tesseract",
-                confidence=0.91,
-                used_ocr=True,
-                attempted=["native_text", "ocr.local.tesseract"],
-            )
-
-        monkeypatch.setattr("app.core.ingest.OCRRouter.route", fake_route)
+        pipeline._extract_pdf_pages = lambda content: [PdfPage(1, "x", picture_pixels=4_000_000)]  # type: ignore[method-assign]
+        monkeypatch.setattr(ocr, "_render_page", lambda content, number: Mock())
+        monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
+        monkeypatch.setattr(
+            ocr.TesseractOCRProvider, "read_page",
+            lambda self, image: ocr.OCRPage("Recovered from OCR", 0.91, "dedicated_ocr", "tesseract"),
+        )
 
         text, metadata = pipeline._extract_text_with_metadata(b"%PDF-1.4", {"filename": "scan.pdf"})
 
@@ -378,15 +373,14 @@ class TestVisionOCR:
             def close(self):
                 return None
 
-        monkeypatch.setattr("app.core.ocr.convert_from_bytes", lambda content, poppler_path=None: [FakeImage()])
         monkeypatch.setattr("app.core.ocr.httpx.Client", FakeClient)
 
         provider = VisionModelOCRProvider(
             ProviderConfig(name="Ollama", base_url="http://localhost:11434", generator_model="qwen3-vl:8b"),
         )
-        result = provider.extract(b"%PDF-1.4")
+        result = provider.read_page(FakeImage())
 
-        assert result.used_ocr is True
+        assert result.text == "Recovered from local vision model"
         assert result.method == "vision_model"
         assert "qwen3-vl:8b" in result.engine
         assert captured["endpoint"] == "http://localhost:11434/v1/chat/completions"

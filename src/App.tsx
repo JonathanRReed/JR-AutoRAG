@@ -21,6 +21,7 @@ import { useToast } from "@/components/ui/toast";
 import { LoadingSpinner } from "@/components/ui/loading";
 import { buildApiUrl, normalizeApiBaseUrl, resolveDefaultApiBaseUrl } from "@/lib/api-url";
 import { requestDocumentTrust, type TrustUpdateResult } from "@/lib/document-trust";
+import { unreadPages } from "@/lib/unread-pages";
 import { useMonitoringStream } from "@/lib/use-monitoring-stream";
 import { TrustLabel } from "@/components/features/TrustLabel";
 
@@ -2520,6 +2521,9 @@ export function App() {
                                       <span className="font-mono tabular-nums">{doc.chunk_count ?? 0} chunks</span>
                                       {doc.trust_level && <TrustLabel level={doc.trust_level} />}
                                     </div>
+                                    {unreadPages(doc.metadata) && (
+                                      <p className="mt-1.5 text-xs text-foreground">{unreadPages(doc.metadata)}</p>
+                                    )}
                                   </div>
                                   <div className="flex flex-wrap items-center gap-2 opacity-80 transition-opacity hover:opacity-100 focus-within:opacity-100">
                                     <span className={`rounded-full px-2 py-0.5 font-mono text-[11px] ${doc.metadata?.processing_status === "ready" ? "bg-primary/10 text-primary" :

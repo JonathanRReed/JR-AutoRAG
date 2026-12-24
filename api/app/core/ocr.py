@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,9 +13,13 @@ from typing import Any
 import httpx
 
 from ..schemas.config import OCRPolicy, OCRSettings, ProviderConfig
+from .pdf_pages import PdfPage, is_garbled, needs_ocr, readable_characters, text_score
 from .providers import resolve_provider_api_key
 
+logger = logging.getLogger(__name__)
+
 _UNLOADED: Any = object()
+SMALLEST_PAGE = 50  # pixels. At the usual 200 dots per inch this is a quarter of an inch.
 convert_from_bytes: Any = _UNLOADED
 pytesseract: Any = _UNLOADED
 
@@ -45,118 +50,87 @@ def _get_pytesseract() -> Any:
     return pytesseract
 
 
+class OCRUnavailable(RuntimeError):
+    """The reader cannot work at all now, so there is no use in trying more pages."""
+
+
 @dataclass
-class OCRResult:
+class OCRPage:
+    """One page as read from its picture. Empty text means no words were found."""
+
     text: str
+    confidence: float
     method: str
     engine: str
-    confidence: float
-    used_ocr: bool
-    attempted: list[str]
 
 
 class BaseOCRProvider:
     backend_id: str = ""
+    method: str = ""
     engine: str = ""
+    # The most pages of one file this reader may take. None means no limit.
+    max_pages: int | None = None
 
     def available(self) -> bool:
         raise NotImplementedError
 
-    def extract(self, content: bytes) -> OCRResult:
+    def read_page(self, image: Any) -> OCRPage:
         raise NotImplementedError
 
 
 class TesseractOCRProvider(BaseOCRProvider):
     backend_id = "ocr.local.tesseract"
+    method = "dedicated_ocr"
     engine = "tesseract"
 
     def available(self) -> bool:
         return _get_convert_from_bytes() is not None and _get_pytesseract() is not None
 
-    def extract(self, content: bytes) -> OCRResult:
-        convert_fn = _get_convert_from_bytes()
+    def read_page(self, image: Any) -> OCRPage:
         tess = _get_pytesseract()
-        if convert_fn is None or tess is None:
-            return OCRResult("", "ocr_unavailable", self.engine, 0.0, False, [self.backend_id])
-
-        poppler_bin = shutil.which("pdftoppm") or shutil.which("pdftocairo")
-        poppler_path = str(Path(poppler_bin).parent) if poppler_bin else None
+        if tess is None:
+            raise OCRUnavailable("pytesseract is not installed")
         tesseract_bin = shutil.which("tesseract")
         if tesseract_bin:
-            tess.pytesseract.tesseract_cmd = tesseract_bin  # type: ignore[attr-defined]
-
+            tess.pytesseract.tesseract_cmd = tesseract_bin
         try:
-            images = convert_fn(content, poppler_path=poppler_path)
-        except Exception:
-            return OCRResult("", "ocr_error", self.engine, 0.0, False, [self.backend_id])
+            data = tess.image_to_data(image, output_type=tess.Output.DICT)
+        except Exception as exc:
+            if type(exc).__name__ == "TesseractNotFoundError":
+                raise OCRUnavailable("tesseract is not installed") from exc
+            raise
 
-        text_chunks: list[str] = []
-        total_confidence = 0.0
-        confidence_samples = 0
-        for image in images:
-            try:
-                page_text = ""
-                try:
-                    data = tess.image_to_data(  # type: ignore[attr-defined]
-                        image,
-                        output_type=tess.Output.DICT,  # type: ignore[attr-defined]
-                    )
-                    texts = data.get("text", [])
-                    block_nums = data.get("block_num", [])
-                    par_nums = data.get("par_num", [])
-                    line_nums = data.get("line_num", [])
-                    lines: list[list[str]] = []
-                    current_key: tuple[int, int, int] | None = None
-                    for idx, word in enumerate(texts):
-                        cleaned = str(word).strip()
-                        if not cleaned:
-                            continue
-                        key = (
-                            int(block_nums[idx]) if idx < len(block_nums) else 0,
-                            int(par_nums[idx]) if idx < len(par_nums) else 0,
-                            int(line_nums[idx]) if idx < len(line_nums) else 0,
-                        )
-                        if key != current_key:
-                            lines.append([cleaned])
-                            current_key = key
-                        else:
-                            lines[-1].append(cleaned)
-                    page_text = "\n".join(" ".join(line) for line in lines if line)
-
-                    confidences = []
-                    for raw in data.get("conf", []):
-                        if raw in {"-1", "", None}:
-                            continue
-                        try:
-                            val = float(raw)
-                        except (TypeError, ValueError):
-                            continue
-                        if val >= 0.0:
-                            confidences.append(val)
-                    if confidences:
-                        total_confidence += max(0.0, min(sum(confidences) / len(confidences), 100.0)) / 100.0
-                        confidence_samples += 1
-                except Exception:
-                    page_text = tess.image_to_string(image)  # type: ignore[attr-defined]
-                if page_text:
-                    text_chunks.append(page_text)
-            finally:
-                image.close()
-
-        confidence = total_confidence / confidence_samples if confidence_samples else _confidence_from_text("\n".join(text_chunks))
-        return OCRResult(
-            text="\n".join(text_chunks),
-            method="dedicated_ocr",
+        lines: list[list[str]] = []
+        current: tuple[int, ...] | None = None
+        for word, *place in zip(data["text"], data["block_num"], data["par_num"], data["line_num"], strict=True):
+            cleaned = str(word).strip()
+            if not cleaned:
+                continue
+            key = tuple(int(part) for part in place)
+            if key != current:
+                lines.append([])
+                current = key
+            lines[-1].append(cleaned)
+        # Tesseract gives -1 to boxes that are not words.
+        scores = [float(score) for score in data["conf"] if float(score) >= 0]
+        return OCRPage(
+            text="\n".join(" ".join(line) for line in lines),
+            confidence=min(sum(scores) / len(scores), 100.0) / 100.0 if scores else 0.0,
+            method=self.method,
             engine=self.engine,
-            confidence=confidence,
-            used_ocr=bool(text_chunks),
-            attempted=[self.backend_id],
         )
 
 
 class VisionModelOCRProvider(BaseOCRProvider):
     backend_id = "ocr.local.vision"
+    method = "vision_model"
     engine = "vision_model"
+
+    PROMPT = (
+        "Transcribe all readable text from this page exactly as text only. "
+        "Preserve headings, lists, and table-like rows when possible. "
+        "Do not add commentary. If the page has no words, reply with NONE."
+    )
 
     def __init__(
         self,
@@ -167,7 +141,7 @@ class VisionModelOCRProvider(BaseOCRProvider):
     ) -> None:
         self._provider_config = provider_config
         self._model = model
-        self._max_pages = max_pages
+        self.max_pages = max_pages
 
     def available(self) -> bool:
         return (
@@ -176,102 +150,44 @@ class VisionModelOCRProvider(BaseOCRProvider):
             and bool(self._resolved_model())
         )
 
-    def extract(self, content: bytes) -> OCRResult:
-        if not self.available():
-            return OCRResult("", "ocr_unavailable", self.engine, 0.0, False, [self.backend_id])
-
+    def read_page(self, image: Any) -> OCRPage:
         provider = self._provider_config
-        convert_fn = _get_convert_from_bytes()
-        if provider is None or convert_fn is None:
-            return OCRResult("", "ocr_unavailable", self.engine, 0.0, False, [self.backend_id])
-
-        poppler_bin = shutil.which("pdftoppm") or shutil.which("pdftocairo")
-        poppler_path = str(Path(poppler_bin).parent) if poppler_bin else None
-        try:
-            try:
-                images = convert_fn(
-                    content,
-                    poppler_path=poppler_path,
-                    last_page=self._max_pages,
-                )
-            except TypeError:
-                images = convert_fn(content, poppler_path=poppler_path)
-        except Exception:
-            return OCRResult("", "ocr_error", self.engine, 0.0, False, [self.backend_id])
-
-        text_chunks: list[str] = []
-        confidence_scores: list[float] = []
         model = self._resolved_model()
-        api_key = resolve_provider_api_key(provider.name, str(provider.base_url), provider.api_key)
-        endpoint = self._resolve_chat_endpoint(str(provider.base_url))
+        if provider is None or not model:
+            raise OCRUnavailable("No model is set up")
         headers = {"Content-Type": "application/json"}
+        api_key = resolve_provider_api_key(provider.name, str(provider.base_url), provider.api_key)
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-
+        content = [
+            {"type": "text", "text": self.PROMPT},
+            {"type": "image_url", "image_url": self._image_to_data_url(image)},
+        ]
         client = httpx.Client(timeout=90.0, headers=headers)
         try:
-            for image in images[: self._max_pages]:
-                try:
-                    image_payload = self._image_to_data_url(image)
-                    prompt = (
-                        "Transcribe all readable text from this page exactly as text only. "
-                        "Preserve headings, lists, and table-like rows when possible. "
-                        "Do not add commentary."
-                    )
-                    response = client.post(
-                        endpoint,
-                        json={
-                            "model": model,
-                            "messages": [
-                                {
-                                    "role": "user",
-                                    "content": [
-                                        {"type": "text", "text": prompt},
-                                        {"type": "image_url", "image_url": image_payload},
-                                    ],
-                                }
-                            ],
-                            "stream": False,
-                            "temperature": 0,
-                        },
-                    )
-                    response.raise_for_status()
-                    body = response.json()
-                    message = ((body.get("choices") or [{}])[0].get("message") or {}).get("content", "")
-                    if isinstance(message, list):
-                        parts: list[str] = []
-                        for item in message:
-                            if isinstance(item, dict) and item.get("type") == "text":
-                                parts.append(str(item.get("text", "")))
-                            else:
-                                parts.append(str(item))
-                        message = "\n".join(part for part in parts if part)
-                    extracted = str(message).strip()
-                    if extracted:
-                        text_chunks.append(extracted)
-                        confidence_scores.append(_confidence_from_text(extracted))
-                except Exception:
-                    continue
-                finally:
-                    image.close()
-            for image in images[self._max_pages :]:
-                try:
-                    image.close()
-                except Exception:
-                    continue
+            response = client.post(
+                self._resolve_chat_endpoint(str(provider.base_url)),
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": content}],
+                    "stream": False,
+                    "temperature": 0,
+                },
+            )
+            response.raise_for_status()
+            body = response.json()
+        except (httpx.ConnectError, httpx.HTTPStatusError) as exc:
+            # The server is away, or this model cannot take pictures.
+            raise OCRUnavailable(f"The model did not take the page: {type(exc).__name__}") from exc
         finally:
             client.close()
-
-        combined = "\n\n".join(text_chunks)
-        confidence = sum(confidence_scores) / len(confidence_scores) if confidence_scores else 0.0
-        return OCRResult(
-            text=combined,
-            method="vision_model",
-            engine=f"{self.engine}:{model}",
-            confidence=confidence,
-            used_ocr=bool(combined),
-            attempted=[self.backend_id],
-        )
+        message = ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        if isinstance(message, list):
+            message = "\n".join(str(item.get("text", "")) if isinstance(item, dict) else str(item) for item in message)
+        text = str(message).strip()
+        if text.strip(".").upper() == "NONE":
+            text = ""
+        return OCRPage(text, text_score(text), self.method, f"{self.engine}:{model}")
 
     def _resolved_model(self) -> str | None:
         if self._model:
@@ -297,15 +213,30 @@ class VisionModelOCRProvider(BaseOCRProvider):
         return f"data:image/png;base64,{encoded}"
 
 
-def _confidence_from_text(text: str) -> float:
-    stripped = text.strip()
-    if not stripped:
-        return 0.0
-    alpha = sum(1 for ch in stripped if ch.isalpha())
-    printable = sum(1 for ch in stripped if ch.isprintable() and not ch.isspace())
-    density = min(len(stripped) / 400.0, 1.0)
-    alpha_ratio = alpha / max(printable, 1)
-    return max(0.0, min((density * 0.5) + (alpha_ratio * 0.5), 1.0))
+def _render_page(content: bytes, number: int) -> Any:
+    """One page as a picture. A long scan is never held in memory whole."""
+    convert = _get_convert_from_bytes()
+    if convert is None:
+        raise OCRUnavailable("pdf2image is not installed")
+    poppler_bin = shutil.which("pdftoppm") or shutil.which("pdftocairo")
+    if poppler_bin is None:
+        raise OCRUnavailable("poppler is not installed")
+    images = convert(content, poppler_path=str(Path(poppler_bin).parent), first_page=number, last_page=number)
+    if not images:
+        raise ValueError(f"Page {number} did not render")
+    if min(images[0].size) < SMALLEST_PAGE:  # poppler draws a page it cannot make sense of as a dot
+        raise ValueError(f"Page {number} rendered as {images[0].size}")
+    return images[0]
+
+
+def _count_pages(content: bytes) -> int:
+    """For a file pypdf cannot open. Zero when poppler cannot either."""
+    try:
+        from pdf2image import pdfinfo_from_bytes
+
+        return int(pdfinfo_from_bytes(content)["Pages"])
+    except Exception:
+        return 0
 
 
 class OCRRouter:
@@ -318,7 +249,7 @@ class OCRRouter:
         vision_max_pages: int = 8,
     ) -> None:
         self._settings = settings
-        self._providers = {
+        self._providers: dict[str, BaseOCRProvider] = {
             "ocr.local.tesseract": TesseractOCRProvider(),
             "ocr.local.vision": VisionModelOCRProvider(
                 provider_config,
@@ -326,95 +257,80 @@ class OCRRouter:
                 max_pages=vision_max_pages,
             ),
         }
+        self.attempted: list[str] = []
 
-    def score_extractable_text(self, text: str) -> float:
-        stripped = text.strip()
-        if len(stripped) < self._settings.min_characters:
-            return _confidence_from_text(stripped) * 0.5
-        return _confidence_from_text(stripped)
+    def read(self, content: bytes, pages: list[PdfPage]) -> list[PdfPage]:
+        """Judge every page, and read the ones whose text layer is not enough."""
+        if not pages:
+            pages = [PdfPage(number, failed=True) for number in range(1, _count_pages(content) + 1)]
+        for page in pages:
+            if needs_ocr(
+                page,
+                threshold=self._settings.extractable_text_threshold,
+                min_characters=self._settings.min_characters,
+            ):
+                self._read_page(content, page)
+            elif not page.text.strip():
+                page.state = "blank"
+        return pages
 
-    def route(self, extracted_text: str, content: bytes) -> OCRResult:
-        extract_confidence = self.score_extractable_text(extracted_text)
-        attempted = ["native_text"]
-        if self._settings.policy == OCRPolicy.OFF:
-            return OCRResult(
-                text=extracted_text,
-                method="native_text",
-                engine="text_parser",
-                confidence=extract_confidence,
-                used_ocr=False,
-                attempted=attempted,
-            )
+    def _backends(self) -> list[str]:
+        policy = self._settings.policy
+        if policy == OCRPolicy.OFF:
+            return []
+        if policy == OCRPolicy.DEDICATED_OCR:
+            return ["ocr.local.tesseract"]
+        if policy == OCRPolicy.VISION_MODEL:
+            return ["ocr.local.vision"]
+        if policy == OCRPolicy.HYBRID:
+            return ["ocr.local.tesseract", "ocr.local.vision"]
+        return self._settings.preferred_backends
 
-        if extracted_text.strip() and extract_confidence >= self._settings.extractable_text_threshold:
-            return OCRResult(
-                text=extracted_text,
-                method="native_text",
-                engine="text_parser",
-                confidence=extract_confidence,
-                used_ocr=False,
-                attempted=attempted,
-            )
+    def _read_page(self, content: bytes, page: PdfPage) -> None:
+        results: list[OCRPage] = []
+        image: Any = None
+        try:
+            for backend_id in self._backends():
+                provider = self._providers.get(backend_id)
+                if provider is None or provider.max_pages == 0 or not provider.available():
+                    continue
+                if backend_id not in self.attempted:
+                    self.attempted.append(backend_id)
+                try:
+                    if image is None:
+                        image = _render_page(content, page.number)
+                    if provider.max_pages is not None:
+                        provider.max_pages -= 1
+                    results.append(provider.read_page(image))
+                except OCRUnavailable as exc:
+                    logger.warning("%s stopped: %s", backend_id, exc)
+                    provider.max_pages = 0
+                except Exception:
+                    logger.info("%s could not read page %d", backend_id, page.number, exc_info=True)
+                if self._settings.policy != OCRPolicy.HYBRID and results and results[-1].text.strip():
+                    break
+        finally:
+            if image is not None:
+                image.close()
+        self._settle(page, results)
 
-        if self._settings.policy == OCRPolicy.DEDICATED_OCR:
-            result = self._run_provider("ocr.local.tesseract", content, attempted)
-            return result if result.text.strip() else self._native_fallback(extracted_text, extract_confidence, attempted)
-
-        if self._settings.policy == OCRPolicy.VISION_MODEL:
-            result = self._run_provider("ocr.local.vision", content, attempted)
-            return result if result.text.strip() else self._native_fallback(extracted_text, extract_confidence, attempted)
-
-        if self._settings.policy == OCRPolicy.HYBRID:
-            return self._run_hybrid(content, extracted_text, extract_confidence, attempted)
-
-        for backend_id in self._settings.preferred_backends:
-            result = self._run_provider(backend_id, content, attempted)
-            if result.text.strip():
-                return result
-
-        return self._native_fallback(extracted_text, extract_confidence, attempted)
-
-    def _native_fallback(self, extracted_text: str, confidence: float, attempted: list[str]) -> OCRResult:
-        return OCRResult(
-            text=extracted_text,
-            method="native_text_fallback",
-            engine="text_parser",
-            confidence=confidence,
-            used_ocr=False,
-            attempted=attempted,
-        )
-
-    def _run_provider(self, backend_id: str, content: bytes, attempted: list[str]) -> OCRResult:
-        attempted.append(backend_id)
-        provider = self._providers.get(backend_id)
-        if provider is None:
-            return OCRResult("", "ocr_unavailable", backend_id, 0.0, False, attempted)
-        result = provider.extract(content)
-        result.attempted = list(dict.fromkeys(attempted + result.attempted))
-        return result
-
-    def _run_hybrid(
-        self,
-        content: bytes,
-        extracted_text: str,
-        extract_confidence: float,
-        attempted: list[str],
-    ) -> OCRResult:
-        tesseract_result = self._run_provider("ocr.local.tesseract", content, attempted)
-        vision_result = self._run_provider("ocr.local.vision", content, attempted)
-        candidates = [tesseract_result, vision_result]
-        candidates = [item for item in candidates if item.text.strip()]
-        if not candidates:
-            return self._native_fallback(extracted_text, extract_confidence, attempted)
-
-        best = max(candidates, key=lambda item: item.confidence)
-        if self._settings.dual_merge_strategy == "prefer_text_parser" and extract_confidence >= best.confidence:
-            return self._native_fallback(extracted_text, extract_confidence, attempted)
-        return OCRResult(
-            text=best.text,
-            method="hybrid_ocr",
-            engine=best.engine,
-            confidence=best.confidence,
-            used_ocr=True,
-            attempted=list(dict.fromkeys(attempted + best.attempted)),
-        )
+    def _settle(self, page: PdfPage, results: list[OCRPage]) -> None:
+        """Keep the better of the text layer and what was read from the picture."""
+        if not results:
+            page.state = "unread"
+            if is_garbled(page.text):
+                page.text = ""
+            return
+        garbled = is_garbled(page.text)
+        typed = 0 if garbled else readable_characters(page.text)
+        best = max(results, key=lambda result: (bool(result.text.strip()), result.confidence))
+        found = readable_characters(best.text)
+        if best.confidence < 0.4 and found < 40:
+            found = 0  # Specks and textures in a photo look like a few odd letters.
+        prefer_typed = self._settings.dual_merge_strategy == "prefer_text_parser" and typed >= self._settings.min_characters
+        # Typed characters are exact. Give them up only for clearly more text.
+        if found and not prefer_typed and (not typed or (best.confidence >= 0.5 and found >= typed * 1.5)):
+            page.text, page.state = best.text, "ocr"
+            page.confidence, page.engine = best.confidence, best.engine
+        elif not typed:
+            page.text, page.state = "", "picture"

@@ -39,6 +39,7 @@ from .langextract_enricher import LangExtractEnricher
 from .local_first import LocalFirstRegistry
 from .markdown_text import is_markdown_upload, strip_markdown, without_markup_characters
 from .ocr import OCRRouter
+from .pdf_pages import PdfPage, read_pdf_pages, reading_confidence, reading_report, reading_warnings, text_score
 from .prompt_guard import ThreatLevel, sanitize_at_ingest
 from .retrieval import RetrievalEngine
 from .source_screening import (
@@ -290,8 +291,6 @@ class IngestPipeline:
         meta.update(extraction_metadata)
         if "parser_preview_json" not in meta:
             extraction_confidence = self._metadata_float(extraction_metadata, "extraction_confidence")
-            if extraction_confidence <= 0:
-                extraction_confidence = self._metadata_float(extraction_metadata, "text_extraction_confidence")
             try:
                 parser_result = self._parser_router.parse(content, meta)
                 if (
@@ -301,6 +300,9 @@ class IngestPipeline:
                 ):
                     text = parser_result.text
                     preview_result = parser_result
+                    # These describe the text that Docling's has just replaced.
+                    for key in ("pages_ocr", "pages_unread", "pages_without_words", "pages_blank"):
+                        meta.pop(key, None)
                     if is_markdown_upload(meta):
                         # The stored text is the parser's from here on, not the
                         # Markdown extractor's, so its "#" lines are headings.
@@ -311,10 +313,13 @@ class IngestPipeline:
                         hash_headings=not is_markdown_upload(extraction_metadata),
                         provider=parser_result.provider,
                         engine=extraction_metadata.get("extraction_engine", parser_result.engine),
-                        confidence=max(extraction_confidence, parser_result.confidence),
+                        # The fallback parser never reads the file's format, so
+                        # its own confidence says nothing about this text.
+                        confidence=extraction_confidence,
                         used_ocr=str(extraction_metadata.get("ocr_used", "")).lower() == "true",
                         raw_metadata={"parser_warning": ",".join(parser_result.warnings)},
                     )
+                    preview_result.warnings = reading_warnings(extraction_metadata)
                 meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
             except Exception as exc:
                 meta["parser_provider"] = meta.get("parser_provider", "native")
@@ -742,79 +747,60 @@ class IngestPipeline:
         content: bytes,
         metadata: dict[str, str] | None = None,
     ) -> tuple[str, dict[str, str]]:
-        native_text = self._extract_pdf_text(content)
-        native_confidence = self._estimate_text_confidence(native_text)
-
-        extracted_text = native_text
-        extraction_engine = "pypdf"
-        extraction_method = "native_text"
-        extraction_confidence = native_confidence
-
-        if native_confidence < 0.9:
-            pdftotext_text = self._extract_pdf_text_pdftotext(content)
-            pdftotext_confidence = self._estimate_text_confidence(pdftotext_text)
-            if pdftotext_confidence > extraction_confidence:
-                extracted_text = pdftotext_text
-                extraction_engine = "pdftotext"
-                extraction_method = "layout_text"
-                extraction_confidence = pdftotext_confidence
-
         ocr_policy = self._resolve_ocr_policy(metadata)
         if ocr_policy != OCRPolicy.OFF and self._policy_registry is not None:
             self._policy_registry.ensure_runtime_allowed("ocr")
-
         router = OCRRouter(
             self._read_ocr_settings(metadata),
             provider_config=self._read_provider_config(),
             vision_model=self._read_vision_model(),
             vision_max_pages=self._read_vision_max_pages(),
         )
-        routed = router.route(extracted_text, content)
+        pages = router.read(content, self._extract_pdf_pages(content))
 
-        final_text = routed.text.strip() or extracted_text.strip()
-        final_method = routed.method or extraction_method
-        final_engine = routed.engine or extraction_engine
-        final_confidence = max(routed.confidence, extraction_confidence if final_text == extracted_text.strip() else 0.0)
-
-        if not final_text:
-            final_text = (
+        text = "\n".join(page.text for page in pages)
+        engines = list(dict.fromkeys(page.engine for page in pages if page.text.strip()))
+        used_ocr = any(page.state == "ocr" for page in pages)
+        if not text.strip():
+            text = (
                 "(PDF extraction failed: no text found. "
                 "If this is a scanned PDF, install poppler + tesseract for OCR. "
                 "If it is text-based, try re-exporting the PDF.)"
             )
-            final_method = "pdf_failed"
-            final_engine = "none"
-            final_confidence = 0.0
+            method = "pdf_failed"
+        elif not used_ocr:
+            method = "native_text"
+        elif ocr_policy == OCRPolicy.HYBRID:
+            method = "hybrid_ocr"
+        else:
+            method = "dedicated_ocr" if "tesseract" in engines else "vision_model"
 
-        return final_text, self._build_extraction_metadata(
-            extraction_method=final_method,
-            extraction_engine=final_engine,
-            extraction_confidence=final_confidence,
+        details = self._build_extraction_metadata(
+            extraction_method=method,
+            extraction_engine=",".join(engines) or "none",
+            extraction_confidence=reading_confidence(pages),
             ocr_policy=ocr_policy.value,
-            text_extraction_confidence=extraction_confidence,
-            ocr_used=routed.used_ocr,
-            ocr_attempted=",".join(routed.attempted),
+            ocr_used=used_ocr,
+            ocr_attempted=",".join(router.attempted),
         )
+        return text, details | reading_report(pages)
+
+    def _extract_pdf_pages(self, content: bytes) -> list[PdfPage]:
+        """Each page's text layer, from whichever reader gets more of it."""
+        pages = read_pdf_pages(_get_pdf_reader(), content)
+        weak = [page for page in pages if page.failed or text_score(page.text) < 0.5]
+        if weak:
+            # pdftotext ends every page with a form feed.
+            others = self._extract_pdf_text_pdftotext(content).split("\f")
+            if len(others) > len(pages):
+                for page in weak:
+                    other = others[page.number - 1]
+                    if text_score(other) > text_score(page.text):
+                        page.text, page.engine, page.failed = other.strip("\n"), "pdftotext", False
+        return pages
 
     def _extract_markdown(self, content: bytes) -> str:
         return strip_markdown(content.decode("utf-8", errors="ignore"))
-
-    def _extract_pdf_text(self, content: bytes) -> str:
-        reader_cls = _get_pdf_reader()
-        if not reader_cls:
-            return ""
-        try:
-            reader = reader_cls(io.BytesIO(content), strict=False)
-            if getattr(reader, "is_encrypted", False):
-                try:
-                    reader.decrypt("")  # type: ignore[attr-defined]
-                except Exception:
-                    return ""
-            pages = [page.extract_text() or "" for page in reader.pages]
-            return "\n".join(pages)
-        except Exception as exc:
-            print(f"Error extracting PDF text: {exc}")
-            return ""
 
     def _extract_pdf_text_pdftotext(self, content: bytes) -> str:
         """Fallback PDF extraction using pdftotext if installed."""
@@ -948,16 +934,6 @@ class IngestPipeline:
             chunks.append(current.strip())
         return chunks or [text.strip()]
 
-    def _estimate_text_confidence(self, text: str) -> float:
-        stripped = text.strip()
-        if not stripped:
-            return 0.0
-        alpha = sum(1 for ch in stripped if ch.isalpha())
-        printable = sum(1 for ch in stripped if ch.isprintable() and not ch.isspace())
-        density = min(len(stripped) / 600.0, 1.0)
-        alpha_ratio = alpha / max(printable, 1)
-        return max(0.0, min((density * 0.55) + (alpha_ratio * 0.45), 1.0))
-
     def _resolve_ocr_policy(self, metadata: dict[str, str] | None = None) -> OCRPolicy:
         override = (metadata or {}).get("ocr_policy", "").strip().lower()
         if override:
@@ -1028,7 +1004,6 @@ class IngestPipeline:
         extraction_engine: str,
         extraction_confidence: float,
         ocr_policy: str,
-        text_extraction_confidence: float | None = None,
         ocr_used: bool = False,
         ocr_attempted: str = "",
     ) -> dict[str, str]:
@@ -1040,8 +1015,6 @@ class IngestPipeline:
             "ocr_used": "true" if ocr_used else "false",
             "last_indexed_at": datetime.now(UTC).isoformat(),
         }
-        if text_extraction_confidence is not None:
-            details["text_extraction_confidence"] = f"{text_extraction_confidence:.3f}"
         if ocr_attempted:
             details["ocr_attempted"] = ocr_attempted
         return details

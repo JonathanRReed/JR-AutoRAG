@@ -237,10 +237,11 @@ def test_ingest_and_ocr_lazy_helpers_honor_monkeypatches(tmp_path, monkeypatch):
     store = DocumentStore(tmp_path / "ingest.db")
     try:
         pipeline = ingest_mod.IngestPipeline(store, MagicMock())
-        assert pipeline._extract_pdf_text(b"%PDF-1.4") == "Fake PDF page text"
+        monkeypatch.setattr(pipeline, "_extract_pdf_text_pdftotext", lambda content: "")
+        assert [page.text for page in pipeline._extract_pdf_pages(b"%PDF-1.4")] == ["Fake PDF page text"]
 
         monkeypatch.setattr(ingest_mod, "PdfReader", None)
-        assert pipeline._extract_pdf_text(b"%PDF-1.4") == ""
+        assert pipeline._extract_pdf_pages(b"%PDF-1.4") == []
     finally:
         store.close()
 
@@ -249,8 +250,8 @@ def test_ingest_and_ocr_lazy_helpers_honor_monkeypatches(tmp_path, monkeypatch):
     monkeypatch.setattr(ocr_mod, "pytesseract", None)
     tess = ocr_mod.TesseractOCRProvider()
     assert tess.available() is False
-    res = tess.extract(b"%PDF")
-    assert res.method == "ocr_unavailable"
+    with pytest.raises(ocr_mod.OCRUnavailable):
+        tess.read_page(MagicMock())
 
 
 # =============================================================================
