@@ -37,14 +37,16 @@ type BenchmarkCase = {
 
 const sourceLabelCount = (run?: EvalRunSummary) => asRecord(run?.audit?.golden_set).source_label_count;
 
-/** Questions the model failed to answer. They are left out of the answer scores. */
-const unansweredCount = (run?: EvalRunSummary) => {
+const caseCount = (run?: EvalRunSummary) => Number(asRecord(run?.audit?.golden_set).case_count ?? 0);
+const answeredCount = (run?: EvalRunSummary) => {
   const goldenSet = asRecord(run?.audit?.golden_set);
-  const cases = Number(goldenSet.case_count ?? 0);
-  return cases - Number(goldenSet.answered_count ?? cases);
+  const cases = caseCount(run);
+  return Number(goldenSet.answered_count ?? cases);
 };
+/** Questions the model failed to answer. They are left out of the answer scores. */
+const unansweredCount = (run?: EvalRunSummary) => Math.max(0, caseCount(run) - answeredCount(run));
 const nothingAnswered = (run?: EvalRunSummary) =>
-  unansweredCount(run) > 0 && unansweredCount(run) === Number(asRecord(run?.audit?.golden_set).case_count);
+  unansweredCount(run) > 0 && answeredCount(run) <= 0;
 
 const FETCH_TIMEOUT_MS = 15_000;
 
@@ -680,6 +682,11 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
                       <span className="font-mono text-sm font-semibold tabular-nums">{nothingAnswered(latestEval) ? "Unscored" : formatScore(latestEval.answer_metrics.faithfulness)}</span>
                     </div>
                   </div>
+                  {unansweredCount(latestEval) > 0 ? (
+                    <div className="text-xs text-muted-foreground">
+                      {answeredCount(latestEval)} of {caseCount(latestEval)} questions answered. Unanswered questions are left out of answer scores.
+                    </div>
+                  ) : null}
                 </>
               )}
             </CardContent>
