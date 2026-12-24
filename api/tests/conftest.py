@@ -7,6 +7,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+try:
+    import resource
+except ImportError:  # Windows has no such module.
+    resource = None
+
 # Ensure the FastAPI "app" package (api/app) is importable when pytest runs
 PROJECT_API_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_API_ROOT) not in sys.path:
@@ -16,7 +21,8 @@ if str(PROJECT_API_ROOT) not in sys.path:
 # has them, every test that builds the app would load about 3 GB, and Python frees
 # a dropped app only when its garbage collector runs: a full run reached 27 GB.
 # Hugging Face reads these when it is imported. JR_TEST_REAL_MODELS=1 keeps the models.
-if os.environ.get("JR_TEST_REAL_MODELS") != "1":
+REAL_MODELS = os.environ.get("JR_TEST_REAL_MODELS") == "1"
+if not REAL_MODELS:
     _no_models = tempfile.TemporaryDirectory(prefix="jr-autorag-no-models-")
     os.environ.update(HF_HOME=_no_models.name, HF_HUB_CACHE=_no_models.name, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
     os.environ.pop("SENTENCE_TRANSFORMERS_HOME", None)
@@ -36,3 +42,19 @@ def _fresh_rate_limit_buckets():
 
     get_rate_limiter().reset()
     yield
+
+
+MEMORY_LIMIT_GB = 2.0  # The suite needs about 0.5 GB without a real model.
+
+
+def pytest_runtest_logfinish(nodeid):
+    """Stop the run when a test has loaded a real model in some other way."""
+    if REAL_MODELS or resource is None:
+        return
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024**3 if sys.platform == "darwin" else 1024**2)
+    if peak > MEMORY_LIMIT_GB:
+        pytest.exit(
+            f"Stopped after {nodeid}: this run has used {peak:.1f} GB, so a test probably loaded a real search model. "
+            "Give that test a stand-in model. If it needs the real one, run it alone with JR_TEST_REAL_MODELS=1.",
+            returncode=1,
+        )
