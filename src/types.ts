@@ -162,9 +162,10 @@ export type StageBudgets = {
 export type QueryMode = "grounded" | "open_domain";
 
 // api/app/schemas/config.py ClientDataPolicy. The console edits only
-// pii_redaction_required and sends the rest back as it came.
+// pii_redaction_required and show_original_pages and sends the rest back as it came.
 export type ClientDataPolicy = {
     pii_redaction_required: boolean;
+    show_original_pages?: boolean | null;
     [field: string]: unknown;
 };
 
@@ -174,6 +175,16 @@ export type PIIRedactionState = {
     required: boolean;
     env_enabled: boolean;
     active: boolean;
+    reason: string;
+};
+
+// GET /config/policy `original_pages`: whether the server serves original PDF
+// pages and why (setting, API keys, or AUTORAG_PII_REDACT).
+export type OriginalPagesState = {
+    allowed: boolean;
+    setting: boolean | null;
+    auth_required: boolean;
+    forced_off: boolean;
     reason: string;
 };
 
@@ -214,6 +225,9 @@ export type SecurityPostureResponse = {
         allowed_origin_count: number;
         wildcard_cors: boolean;
         docs_public: boolean;
+        pii_redaction_required?: boolean | null;
+        pii_redaction_active?: boolean | null;
+        original_pages_allowed?: boolean | null;
     };
     checks: SecurityPostureCheck[];
     recommendations: string[];

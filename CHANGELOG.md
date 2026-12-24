@@ -12,6 +12,15 @@ When the model was down, returned a blank reply, or was not configured during a 
 - **Optimize says what happened.** The latest-run card shows "x of y questions answered" for any partly answered run, the client-readiness card explains missing answers, and answer scores show "Unscored" when no questions were answered.
 - **Comparing two runs skips answer scores when either run has unanswered questions.** `citation_coverage`, `faithfulness` and `completeness` are `null` with no answer regression or gain, and `not_compared` gives the reason and each run's unanswered count. Search scores (`recall_at_k`, `mrr`, `ndcg`) are still compared. For an older saved run without `answered_count`, unanswered questions are counted from its saved case results when present; otherwise it is compared as before.
 
+### "Show original pages" setting for original PDF pages
+
+Original PDF pages used to be blocked whenever personal-detail redaction was on, which is the default, so nobody saw an original page without turning redaction off. Now a separate `data_policy.show_original_pages` setting (and a **Show original pages** checkbox in Settings) decides whether `/documents/{id}/page` and `/documents/{id}/page-search` serve original PDF pages, while text redaction continues to run as before:
+
+- **On by default on a personal computer.** When `show_original_pages` is unset (`null`, including configs saved before this field existed), original pages are shown on a local server without API keys even while text redaction is on.
+- **Off by default when the server asks for API keys.** With `AUTORAG_AUTH_ENABLED=true`, original pages stay off until the owner turns the setting on.
+- **`AUTORAG_PII_REDACT` always wins.** When forced on by the server owner, original pages are always refused and the checkbox is locked off.
+- **Enforced by the server, takes effect at once, deletes nothing.** When off, both routes return HTTP 403 and the console hides the page buttons. Each shown page carries a note that personal details are not hidden on it.
+
 ### Opening the console contacts nobody else
 
 - **Answers no longer load pictures.** An answer that names one shows "Picture not loaded" and its description. The page also carries a content policy that accepts pictures, fonts and scripts only from the console itself, both under `bun start` and when `dist/` is served by another host.
