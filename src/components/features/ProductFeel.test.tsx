@@ -244,6 +244,68 @@ describe("Product feel & trust-first citation inspection", () => {
         expect(alert?.textContent).toContain("25 MB");
     });
 
+    test("IngestPanel accepts xlsx, pptx, eml, html, and htm files", async () => {
+        const uploads: string[] = [];
+
+        function Harness() {
+            const fileRef = useRef<HTMLInputElement>(null);
+            return createElement(IngestPanel, {
+                ingestTitle: "Test",
+                setIngestTitle: () => {},
+                ingestText: "",
+                setIngestText: () => {},
+                isIngesting: false,
+                handleIngest: () => {},
+                ingestSync: true,
+                setIngestSync: () => {},
+                documents: [],
+                handleDeleteDocument: () => {},
+                handleDeleteAllDocuments: () => {},
+                isUploadingFile: false,
+                startUploadBatch: () => ({
+                    isCurrent: () => true,
+                    upload: async (file: File) => {
+                        uploads.push(file.name);
+                        return { document_id: "d1", title: file.name, chunk_count: 1 };
+                    },
+                    waitUntilReady: async () => {},
+                }),
+                fileInputRef: fileRef,
+                formatDateTime: () => "",
+                langextractProfileOverride: "__global__",
+                setLangextractProfileOverride: () => {},
+                langextractPromptOverride: "",
+                setLangextractPromptOverride: () => {},
+                ocrPolicy: "auto",
+                setOcrPolicy: () => {},
+            });
+        }
+
+        await render(createElement(Harness));
+
+        const fileInput = container.querySelector('input[aria-label="Upload documents"]') as HTMLInputElement;
+        for (const ext of [".xlsx", ".pptx", ".eml", ".html", ".htm"]) {
+            expect(fileInput.accept).toContain(ext);
+        }
+
+        const accepted = [
+            new File(["a"], "sheet.xlsx", { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }),
+            new File(["b"], "deck.pptx", { type: "application/vnd.openxmlformats-officedocument.presentationml.presentation" }),
+            new File(["c"], "mail.eml", { type: "message/rfc822" }),
+            new File(["d"], "page.html", { type: "text/html" }),
+            new File(["e"], "notes.htm", { type: "text/html" }),
+        ];
+        Object.defineProperty(fileInput, "files", { configurable: true, value: accepted });
+
+        await act(async () => {
+            fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+        await settle();
+
+        expect(uploads).toEqual(["sheet.xlsx", "deck.pptx", "mail.eml", "page.html", "notes.htm"]);
+        expect(container.querySelector('[role="alert"]')).toBeNull();
+    });
+
     test("TraceLog links aria-controls to expanded details and repeats zero-match search with Clear filters", async () => {
         await render(createElement(TraceLog, {
             isEvaluating: false,
