@@ -16,7 +16,6 @@ import pytest
 from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
 from app.core.documents import DocumentStore, content_sha256
-from app.core.evidence_contract import EvidenceContractResult
 from app.core.gatherer import Gatherer
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.orchestrator import Orchestrator
@@ -139,17 +138,6 @@ async def test_unverified_directed_document_never_reaches_a_model(tmp_path, monk
     )
     directed = docs[DIRECTED_TITLE]
     assert directed_chunk_count(orchestrator._retrieval, directed.id) >= 2, "fixture needs sibling chunks"
-    checks = 0
-
-    def failing_once(answer, chunks):
-        # Fail the first check with a follow-up search aimed at the withheld
-        # document's sibling chunk, so the retry path runs and must stay screened.
-        nonlocal checks
-        checks += 1
-        return EvidenceContractResult([], [], 0.0, checks > 1, ["annual leave calendar team"])
-
-    monkeypatch.setattr(orchestrator._evidence_contract, "verify_answer", failing_once)
-
     result, _ = await ask(orchestrator, stream)
 
     model_input = provider.all_text()
@@ -158,8 +146,6 @@ async def test_unverified_directed_document_never_reaches_a_model(tmp_path, monk
     assert SIBLING_MARKER not in model_input
     assert "no longer needed" not in model_input
     assert "ten working days" in model_input
-    step_names = [step["name"] for step in result["steps"]]
-    assert any(name.startswith("generation_contract_retry") for name in step_names)
 
     withheld = result["withheld_sources"]
     assert [item["document_id"] for item in withheld] == [directed.id]

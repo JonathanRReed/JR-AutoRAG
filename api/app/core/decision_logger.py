@@ -1,9 +1,9 @@
 """RAG decision logging for future fine-tuning.
 
 Logs all RAG pipeline decisions for training data collection:
-- Gate decisions (retrieve/no-retrieve/clarify)
-- Route decisions (single/iterative/graph/raptor)
-- Retrieval evaluator verdicts
+- Gate decisions (search or not)
+- Route decisions (kind of question, number of searches)
+- Whether the search found enough
 - Answer quality assessments
 
 This data can be used to fine-tune:
@@ -28,7 +28,7 @@ from .paths import bind_to_data_dir, data_path, is_stale
 class GateDecisionLog:
     """Log of a gating decision."""
     query: str
-    decision: str  # no_retrieval, single, iterative, clarify
+    decision: str  # no_retrieval, single
     confidence: float
     reasoning: str
     outcome_quality: float | None = None  # Filled after answer evaluation
@@ -42,7 +42,7 @@ class GateDecisionLog:
 class RouteDecisionLog:
     """Log of a routing decision."""
     query: str
-    decision: str  # single, iterative, graph, raptor, hybrid_heavy
+    decision: str  # The kind of question
     features: dict[str, Any]
     suggested_k: int
     use_rerank: bool
@@ -58,8 +58,8 @@ class RouteDecisionLog:
 class RetrievalVerdictLog:
     """Log of retrieval quality verdict."""
     query: str
-    verdict: str  # correct, ambiguous, incorrect, low_coverage
-    confidence: float
+    verdict: str  # enough, weak, empty
+    confidence: float | None
     chunks_count: int
     iteration: int
     corrective_action: str | None = None
@@ -80,8 +80,7 @@ class AnswerQualityLog:
     context_precision: float
     context_recall: float
     overall_score: float
-    reflection_quality: str
-    should_retry: bool
+    support: str  # The word the response uses: supported, partly_supported, ...
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
@@ -195,7 +194,7 @@ class RAGDecisionLogger:
         self,
         query: str,
         verdict: str,
-        confidence: float,
+        confidence: float | None,
         chunks_count: int,
         iteration: int,
         corrective_action: str | None = None,
@@ -227,8 +226,7 @@ class RAGDecisionLogger:
         context_precision: float,
         context_recall: float,
         overall_score: float,
-        reflection_quality: str,
-        should_retry: bool,
+        support: str,
     ) -> None:
         """Log answer quality assessment."""
         log = AnswerQualityLog(
@@ -240,8 +238,7 @@ class RAGDecisionLogger:
             context_precision=context_precision,
             context_recall=context_recall,
             overall_score=overall_score,
-            reflection_quality=reflection_quality,
-            should_retry=should_retry,
+            support=support,
         )
         with self._lock:
             self._quality_logs.append(log)

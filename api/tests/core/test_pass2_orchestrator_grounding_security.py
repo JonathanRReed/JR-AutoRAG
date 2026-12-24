@@ -5,7 +5,7 @@ Covers:
    & claim_verifications, conflict detector currency units & meter scaling & structured_conflicts,
    providers loop-change cleanup & get_client timeout/headers & mid-stream JSON error detection,
    config_store atomic save, services matryoshka_dim/fusion_mode).
-2. Non-blocking / opt-in thinking outline (off/async/sync) + PresetMetricsTracker wiring + preset_id.
+2. PresetMetricsTracker wiring + preset_id.
 3. Structured conflicts & claim_verifications on QueryResponse + persistence_validation +
    GET /documents/{document_id}/span (bounds, ACL, delete-race, boundary-split PII redaction) +
    defensive document_change event emission.
@@ -31,7 +31,6 @@ from app.core.chunking import ChunkingStrategy
 from app.core.conflict_detector import ConflictDetector, StructuredConflict
 from app.core.config_store import ConfigStore
 from app.core.documents import Document, DocumentStore, content_sha256
-from app.core.evidence_contract import EvidenceContractResult
 from app.core.evidence_framing import (
     datamark_text,
     evidence_rule,
@@ -117,8 +116,6 @@ def _build_orchestrator(
         top_n=4,
         planner_mode="simple",
         multi_resolution=False,
-        enforce_evidence_contract=False,
-        thinking_outline_mode="off",
     )
     settings.update(retrieval_overrides)
     config = AppConfig(
@@ -268,7 +265,7 @@ class TestPass1BugFixes:
         assert res_logit.details.get("score_scale") == "logit"
 
     @pytest.mark.asyncio
-    async def test_orchestrator_passes_explicit_score_scale_and_handles_contract_retry_firewall(
+    async def test_orchestrator_passes_explicit_score_scale_and_survives_a_crashed_check(
         self, tmp_path, monkeypatch
     ):
         orchestrator, engine, _, _ = _build_orchestrator(
@@ -276,7 +273,6 @@ class TestPass1BugFixes:
             monkeypatch,
             [("doc1", "Policy", "Refunds are processed within 14 days by finance.")],
             abstain_when_unverified=True,
-            enforce_evidence_contract=True,
         )
 
         # Verify explicit score_scale passed to AbstentionRules.check()
@@ -289,35 +285,17 @@ class TestPass1BugFixes:
 
         monkeypatch.setattr(orchestrator._abstention_rules, "check", spy_check)
 
-        # Trigger one contract retry and verify contract-retry firewall exception is non-blocking
-        checks = {"n": 0}
+        def crash(answer, chunks, query):
+            raise RuntimeError("the check failed")
 
-        def fake_contract_verify(ans, chks):
-            checks["n"] += 1
-            return EvidenceContractResult([], [], 0.2 if checks["n"] == 1 else 1.0, checks["n"] > 1, ["refunds"])
-
-        monkeypatch.setattr(orchestrator._evidence_contract, "verify_answer", fake_contract_verify)
-
-        fw_calls = {"n": 0}
-        orig_fw_verify = orchestrator._hallucination_firewall.verify
-
-        def flaky_fw_verify(answer, chunks, query):
-            fw_calls["n"] += 1
-            if fw_calls["n"] == 2:
-                raise RuntimeError("transient firewall failure")
-            return orig_fw_verify(answer=answer, chunks=chunks, query=query)
-
-        monkeypatch.setattr(orchestrator._hallucination_firewall, "verify", flaky_fw_verify)
+        monkeypatch.setattr(orchestrator._hallucination_firewall, "verify", crash)
 
         result = await orchestrator.answer("When are refunds processed?")
         assert captured_scales == ["rrf"]
-        assert fw_calls["n"] == 2
-        # Contract-retry firewall error did not crash the request, and the trace
-        # reports no result for the crashed check instead of a pass
+        # The crash did not fail the request, and the trace reports no result
+        # for the crashed check instead of a pass
         assert result["metrics"]["firewall_pass_rate"] is None
-        assert "verification_contract_retry_1" in {
-            s["name"] for s in result["steps"] if s["status"] == "failed"
-        }
+        assert [s["name"] for s in result["steps"] if s["status"] == "failed"] == ["verification"]
         assert result["confidence"]["hallucination_pass"] is None
         assert result["claim_verifications"] == []
 
@@ -414,7 +392,6 @@ class TestPass1BugFixes:
             retrieval=RetrievalDefaults(
                 matryoshka_dim=256,
                 fusion_mode="cc_dbsf",
-                thinking_outline_mode="async",
                 preset_id="thorough",
                 bq_hybrid_shortlist=True,
                 datamark_unverified_evidence=True,
@@ -428,7 +405,6 @@ class TestPass1BugFixes:
         reloaded = store.read()
         assert reloaded.retrieval.matryoshka_dim == 256
         assert reloaded.retrieval.fusion_mode == "cc_dbsf"
-        assert reloaded.retrieval.thinking_outline_mode == "async"
         assert reloaded.retrieval.preset_id == "thorough"
         assert reloaded.retrieval.bq_hybrid_shortlist is True
         assert reloaded.retrieval.datamark_unverified_evidence is True
@@ -440,91 +416,21 @@ class TestPass1BugFixes:
 
 
 # =============================================================================
-# 2. Thinking Outline Modes & Preset Metrics Wiring
+# 2. Preset Metrics Wiring
 # =============================================================================
 
 
-class TestThinkingOutlineAndPresetMetrics:
+class TestPresetMetrics:
     @pytest.mark.asyncio
-    async def test_thinking_outline_modes_off_async_sync_and_preset_metrics(self, tmp_path, monkeypatch):
-        class CountingProvider:
-            def __init__(self, outline_delay: float = 0.0) -> None:
-                self.outline_calls = 0
-                self.outline_delay = outline_delay
-
-            async def chat(self, messages, **kwargs):
-                system = str(messages[0].get("content", ""))
-                if "query analyzer" in system:
-                    return "DECISION: SINGLE\nCONFIDENCE: 0.9\nREASONING: ok"
-                if "retrieval quality evaluator" in system:
-                    return "VERDICT: CORRECT\nCONFIDENCE: 0.9\nREASONING: ok\nRELEVANT_PARTS: none\nSUGGESTED_QUERY: none"
-                if "answer outline" in system:
-                    self.outline_calls += 1
-                    if self.outline_delay:
-                        await asyncio.sleep(self.outline_delay)
-                    return "- Bullet one\n- Bullet two"
-                return "Refunds take 14 business days [1]."
-
-        # Mode "off" (default): zero outline LLM calls, skipped thinking step, preset metrics recorded
-        orch_off, _, _, tracker_off = _build_orchestrator(
-            tmp_path / "off",
+    async def test_an_answer_is_counted_under_its_preset(self, tmp_path, monkeypatch):
+        orchestrator, _, _, tracker = _build_orchestrator(
+            tmp_path,
             monkeypatch,
             [("doc1", "Policy", "Refunds take 14 business days for approved requests.")],
-            thinking_outline_mode="off",
             preset_id="fast",
         )
-        prov_off = CountingProvider()
-        orch_off._provider = prov_off
-        res_off = await orch_off.answer("How long do refunds take?")
-        assert prov_off.outline_calls == 0
-        thinking_off = next(s for s in res_off["steps"] if s["name"] == "thinking")
-        assert thinking_off["status"] == "skipped"
-        assert thinking_off["duration_ms"] == 0.0
-        assert thinking_off["details"]["outline_mode"] == "off"
-        assert "fast" in tracker_off._runs and len(tracker_off._runs["fast"]) == 1
-
-        # Mode "sync": blocking outline completes
-        orch_sync, _, _, _ = _build_orchestrator(
-            tmp_path / "sync",
-            monkeypatch,
-            [("doc1", "Policy", "Refunds take 14 business days for approved requests.")],
-            thinking_outline_mode="sync",
-        )
-        prov_sync = CountingProvider()
-        orch_sync._provider = prov_sync
-        res_sync = await orch_sync.answer("How long do refunds take?")
-        assert prov_sync.outline_calls == 1
-        thinking_sync = next(s for s in res_sync["steps"] if s["name"] == "thinking")
-        assert thinking_sync["status"] == "completed"
-        assert "Bullet one" in thinking_sync["details"].get("outline", "")
-
-        # Mode "async": fast outline completes concurrently; slow outline times out & cancels cleanly
-        orch_async, _, _, _ = _build_orchestrator(
-            tmp_path / "async_fast",
-            monkeypatch,
-            [("doc1", "Policy", "Refunds take 14 business days for approved requests.")],
-            thinking_outline_mode="async",
-        )
-        prov_async = CountingProvider(outline_delay=0.01)
-        orch_async._provider = prov_async
-        res_async = await orch_async.answer("How long do refunds take?")
-        assert prov_async.outline_calls == 1
-        thinking_async = next(s for s in res_async["steps"] if s["name"] == "thinking")
-        assert thinking_async["status"] == "completed"
-        assert thinking_async["details"]["outline_mode"] == "async"
-
-        orch_slow, _, _, _ = _build_orchestrator(
-            tmp_path / "async_slow",
-            monkeypatch,
-            [("doc1", "Policy", "Refunds take 14 business days for approved requests.")],
-            thinking_outline_mode="async",
-        )
-        prov_slow = CountingProvider(outline_delay=5.0)
-        orch_slow._provider = prov_slow
-        res_slow = await orch_slow.answer("How long do refunds take?")
-        thinking_slow = next(s for s in res_slow["steps"] if s["name"] == "thinking")
-        assert thinking_slow["status"] == "skipped"
-        assert thinking_slow["details"].get("reason") == "timeout"
+        await orchestrator.answer("How long do refunds take?")
+        assert len(tracker._runs["fast"]) == 1
 
     def test_apply_preset_sets_preset_id(self, tmp_path, monkeypatch):
         container = ServiceContainer(base_path=tmp_path)

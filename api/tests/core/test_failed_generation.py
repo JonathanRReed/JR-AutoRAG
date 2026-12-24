@@ -67,8 +67,7 @@ class Pipeline:
         engine._cache_manager = CacheManager()
         engine.build()
         config = AppConfig(retrieval=RetrievalDefaults(**{
-            "embedding_model": "", "use_reranking": False, "planner_mode": "simple", "multi_resolution": False,
-            "enforce_evidence_contract": False, **retrieval,
+            "embedding_model": "", "use_reranking": False, "planner_mode": "simple", **retrieval,
         }))
         self.memory = ConversationMemory()
         self.orchestrator = Orchestrator(
@@ -86,10 +85,9 @@ class Pipeline:
         return [row[0] if isinstance(row[0], str) else row[0].decode() for row in rows]
 
 
-@pytest.mark.parametrize("contract", [True, False])
 @pytest.mark.parametrize("stream", [True, False])
-async def test_a_failure_is_shown_once_and_saved_nowhere(tmp_path, monkeypatch, contract, stream):
-    pipeline = Pipeline(tmp_path, monkeypatch, enforce_evidence_contract=contract)
+async def test_a_failure_is_shown_once_and_saved_nowhere(tmp_path, monkeypatch, stream):
+    pipeline = Pipeline(tmp_path, monkeypatch)
     tokens = (lambda token: None) if stream else None
     down = Provider(ProviderError("connection refused by 10.1.2.3"))
     failed = await pipeline.ask(down, conversation_id="c", on_token=tokens)
@@ -138,11 +136,12 @@ async def test_an_error_in_a_saved_chat_is_not_sent_to_the_model(tmp_path, monke
     assert not any(is_provider_error_answer(content) for content in sent)
 
 
-async def test_a_retry_that_fails_keeps_the_first_draft(tmp_path, monkeypatch):
-    pipeline = Pipeline(tmp_path, monkeypatch, enforce_evidence_contract=True)
+async def test_a_draft_that_fails_its_check_is_kept_and_no_second_request_is_made(tmp_path, monkeypatch):
+    pipeline = Pipeline(tmp_path, monkeypatch)
     provider = Provider(UNSUPPORTED, ProviderError("went down in between"))
     result = await pipeline.ask(provider)
-    assert len(provider.generations) > 1, "the retry must have run for this test to mean anything"
+    assert len(provider.generations) == 1
     assert result["answer"].startswith(UNSUPPORTED)
+    assert result["confidence"]["support"] != "supported"
     assert result["confidence"]["overall"] > 0.0, "a model wrote this answer"
     assert result["sources"]

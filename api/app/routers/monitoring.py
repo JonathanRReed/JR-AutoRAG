@@ -181,12 +181,9 @@ def get_retrieval_metrics(container: ServiceContainer = Depends(get_container)):
 
 @router.get("/metrics/quality")
 def get_quality_metrics(container: ServiceContainer = Depends(get_container)):
-    """Get answer quality metrics.
-
-    Includes quality distribution and hallucination firewall pass rate.
-    """
+    """How many answers were supported by their sources, and the average share of supported statements."""
     return {
-        "quality_distribution": container.telemetry.get_quality_distribution(),
+        "support_distribution": container.telemetry.get_support_distribution(),
         "hallucination_pass_rate": container.telemetry.get_hallucination_pass_rate(),
     }
 

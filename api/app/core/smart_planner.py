@@ -22,7 +22,9 @@ import contextlib
 from ..schemas.config import AppConfig
 
 # Most sub-queries the LLM planner may add on top of the user's question.
-MAX_PLANNER_SUB_QUERIES = 15
+MAX_PLANNER_SUB_QUERIES = 5
+# Fewest passages one search asks for. The evidence budget decides how many are read.
+MIN_PASSAGES = 8
 
 # The answer format the LLM planner is asked to follow. The prompt is built from
 # these constants and so is the filter that drops echoed prompt text, so the two
@@ -195,9 +197,6 @@ class RetrievalPlan:
     query_type: QueryType = QueryType.FACTUAL
     decomposed: bool = False
     expanded_terms: list[str] = field(default_factory=list)
-    iterative: bool = False
-    max_iterations: int = 1
-    stop_threshold: float = 0.05  # Stop when marginal gain < this
     routing_params: dict = field(default_factory=dict)  # Full routing strategy
     # Planner items dropped because they echoed the prompt's template or example.
     planner_discarded: int = 0
@@ -214,50 +213,12 @@ class QueryAnalysis:
     discarded_items: int = 0
 
 
-def compute_marginal_gain(
-    existing_chunks: list[dict],
-    new_chunks: list[dict],
-) -> float:
-    """Return novel nonempty chunks / nonempty returned chunks, in [0, 1].
-
-    Raw retrieval scores are query-local diagnostics, never confidence. A
-    chunk is redundant if its ID or full case/whitespace-normalized text was
-    seen before, including earlier in this batch. IDs also survive snippet
-    trimming. Empty evidence adds no gain; this is an exact novelty heuristic,
-    not a measure of semantic information or answer quality.
-    """
-    def content(chunk: dict) -> str:
-        return " ".join((chunk.get("text", chunk.get("chunk_text", "")) or "").casefold().split())
-
-    seen_texts = {text for chunk in existing_chunks if (text := content(chunk))}
-    seen_ids = {chunk_id for chunk in existing_chunks
-                if content(chunk) and (chunk_id := chunk.get("id", chunk.get("chunk_id")))}
-    unique_count = 0
-    nonempty_count = 0
-    for chunk in new_chunks:
-        text = content(chunk)
-        if not text:
-            continue
-        nonempty_count += 1
-        chunk_id = chunk.get("id", chunk.get("chunk_id"))
-        if text not in seen_texts and (not chunk_id or chunk_id not in seen_ids):
-            unique_count += 1
-        seen_texts.add(text)
-        if chunk_id:
-            seen_ids.add(chunk_id)
-    return unique_count / nonempty_count if nonempty_count else 0.0
-
-
 class SmartPlanner:
-    """LLM-enhanced planner with query decomposition and routing.
+    """Turns a question into searches.
 
-    When an LLM provider is available, uses it to:
-    1. Classify the query type
-    2. Decompose complex queries into sub-queries
-    3. Expand queries with related terms
-    4. Select optimal retrieval parameters
-
-    Falls back to heuristic-based planning when no LLM is available.
+    A plain question is searched for as it is. Only a question that needs
+    several searches (a comparison, a chain of steps, or more than one
+    question) is taken apart, by the model if there is one.
     """
 
     COMPARATIVE_PATTERNS = [
@@ -314,10 +275,7 @@ class SmartPlanner:
             "sparse_k": 5,
             "rerank_pool": 15,
             "compression": "moderate",
-            "decompose": True,
-            "iterative": True,
-            "max_hops": 3,
-            "description": "Multi-step reasoning with iteration",
+            "description": "Several facts that build on each other",
         },
         QueryType.SUMMARY: {
             "dense_k": 12,
@@ -420,6 +378,13 @@ class SmartPlanner:
 
         return QueryType.FACTUAL
 
+    def _needs_several_searches(self, query: str) -> bool:
+        return (
+            self._classify_query_heuristic(query) in (QueryType.COMPARATIVE, QueryType.MULTI_HOP)
+            or is_comparison(query)
+            or query.count("?") > 1
+        )
+
     def _decompose_query_heuristic(self, query: str, query_type: QueryType) -> list[str]:
         """Decompose query into sub-queries using heuristics."""
         sub_queries = [query]
@@ -431,12 +396,6 @@ class SmartPlanner:
                     part = part.strip()
                     if part and len(part) > 5:
                         sub_queries.append(f"What is {part}?")
-
-        elif query_type == QueryType.ANALYTICAL:
-            sub_queries.append(query.replace("why", "what").replace("Why", "What"))
-
-        elif query_type == QueryType.PROCEDURAL:
-            sub_queries.append(query.replace("how to", "what is").replace("How to", "What is"))
 
         return sub_queries[:3]  # Limit to 3 sub-queries
 
@@ -489,19 +448,8 @@ class SmartPlanner:
         corpus_size: int,
         query_type: QueryType,
     ) -> int:
-        """Compute dynamic k based on corpus size and query type.
-
-        Scales k up for larger corpora to maintain recall,
-        scales down for small corpora to avoid noise.
-        """
-        if corpus_size == 0:
-            return base_k
-
-        if corpus_size < 50:
-            scale = 0.6
-        elif corpus_size < 100:
-            scale = 0.8
-        elif corpus_size < 500:
+        """Ask for more passages in a larger collection. The evidence budget keeps noise out."""
+        if corpus_size < 500:
             scale = 1.0
         elif corpus_size < 1000:
             scale = 1.2
@@ -513,10 +461,7 @@ class SmartPlanner:
         if query_type in (QueryType.EXPLORATORY, QueryType.SUMMARY):
             scale *= 1.2
 
-        if query_type == QueryType.FACTUAL:
-            scale *= 0.8
-
-        return max(3, min(50, int(base_k * scale)))
+        return min(50, int(base_k * scale))
 
     def _get_retrieval_params(
         self,
@@ -536,7 +481,7 @@ class SmartPlanner:
             self.ROUTING_STRATEGIES[QueryType.FACTUAL]
         )
 
-        base_dense_k = strategy.get("dense_k", defaults.dense_k)
+        base_dense_k = max(MIN_PASSAGES, defaults.dense_k, strategy["dense_k"])
         base_sparse_k = strategy.get("sparse_k", defaults.sparse_k)
         base_rerank_pool = strategy.get("rerank_pool", defaults.rerank_pool)
 
@@ -554,8 +499,6 @@ class SmartPlanner:
             'compression': compression,
             'raptor': strategy.get('raptor', False),
             'diversity': strategy.get('diversity', defaults.diversity),
-            'iterative': strategy.get('iterative', False),
-            'max_hops': strategy.get('max_hops', 1),
             'title_boost': strategy.get('title_boost', defaults.title_boost),
             'heading_boost': strategy.get('heading_boost', defaults.heading_boost),
             'proximity_weight': strategy.get('proximity_weight', defaults.proximity_weight),
@@ -696,8 +639,8 @@ Be concise, deterministic, and follow the format exactly.""",
         return self._build_plan(query, analysis, corpus_size=corpus_size)
 
     async def plan_async(self, query: str, corpus_size: int = 0) -> RetrievalPlan:
-        """Create a retrieval plan using LLM if available (async)."""
-        analysis = await self.analyze_query_llm(query)
+        """Create a retrieval plan, asking the model only for a question that needs several searches."""
+        analysis = await self.analyze_query_llm(query) if self._needs_several_searches(query) else None
         if not analysis:
             analysis = self.analyze_query(query)
 
@@ -726,9 +669,6 @@ Be concise, deterministic, and follow the format exactly.""",
             )
             steps.append(step)
 
-        iterative = params.get('iterative', False)
-        max_iterations = params.get('max_hops', 1) if iterative else 1
-
         return RetrievalPlan(
             steps=steps,
             target_tokens=defaults.target_tokens,
@@ -737,11 +677,13 @@ Be concise, deterministic, and follow the format exactly.""",
             query_type=analysis.query_type,
             decomposed=len(queries) > 1,
             expanded_terms=analysis.expanded_terms,
-            iterative=iterative,
-            max_iterations=max_iterations,
             routing_params=params,
             planner_discarded=analysis.discarded_items,
         )
+
+
+def is_comparison(query: str) -> bool:
+    return any(re.search(pattern, query.lower()) for pattern in SmartPlanner.COMPARATIVE_PATTERNS)
 
 
 # Backward compatibility alias
@@ -754,5 +696,4 @@ __all__ = [
     "QueryAnalysis",
     "SmartPlanner",
     "Planner",
-    "compute_marginal_gain",
 ]

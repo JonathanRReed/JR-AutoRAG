@@ -122,13 +122,30 @@ class EchoPromptProvider:
 async def test_prompt_is_built_from_the_filtered_constants():
     provider = EchoPromptProvider()
     planner = SmartPlanner(AppConfig(), provider)
-    plan = await planner.plan_async(QUESTION)
+    question = "Compare the refund rules with the exchange rules"
+    plan = await planner.plan_async(question)
 
     prompt = provider.prompts[0]
     assert _block(PLANNER_FORMAT) in prompt
     assert _block(PLANNER_FORMAT_EXAMPLE) in prompt
     assert "format only" in prompt
     assert "Python" not in prompt
-    assert [step.query for step in plan.steps] == [QUESTION]
+    assert [step.query for step in plan.steps] == [question]
     assert plan.expanded_terms == []
     assert plan.planner_discarded == 2
+
+
+@pytest.mark.parametrize("question,asked", [
+    (QUESTION, False),
+    ("Why did the outage last so long?", False),
+    ("What are the backup rules?", False),
+    ("What is the difference between leave types?", True),
+    ("Who approves leave? And how long does it take?", True),
+])
+@pytest.mark.asyncio
+async def test_only_a_question_that_needs_several_searches_is_planned_by_the_model(question, asked):
+    provider = EchoPromptProvider()
+    plan = await SmartPlanner(AppConfig(), provider).plan_async(question)
+    assert bool(provider.prompts) is asked
+    assert plan.steps[0].query == question
+    assert asked or len(plan.steps) == 1

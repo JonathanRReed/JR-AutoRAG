@@ -18,7 +18,6 @@ from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
 from app.core.directive_detector import DirectiveScan
 from app.core.documents import Document, DocumentStore, content_sha256
-from app.core.evidence_contract import EvidenceContractResult
 from app.core.gatherer import EvidenceChunk, Gatherer
 from app.core.graph_rag import Community, Entity, EntityType, GraphRAG, Relationship
 from app.core.hierarchy import HierarchyBuilder
@@ -339,23 +338,19 @@ async def test_citation_numbers_match_across_prompt_verification_and_response(tm
     orchestrator, provider, store = build_pipeline(
         tmp_path, monkeypatch,
         [("kiosk-faq", "Kiosk FAQ", unverified_text), ("desk-policy", "Desk policy", verified_text)],
-        enforce_evidence_contract=True, compression=compression,
+        compression=compression,
     )
     store.set_trust("desk-policy", "verified", content_sha256(verified_text))
 
-    seen_by_contract: list[list[str]] = []
+    seen_by_answer_check: list[list[str]] = []
     seen_by_citation_check: list[list[str]] = []
-    checks = 0
+    real_check = orchestrator._hallucination_firewall.verify
 
-    def failing_once(answer, chunks):
-        nonlocal checks
-        checks += 1
-        seen_by_contract.append([chunk.id for chunk in chunks])
-        # The follow-up search favours the unverified source, so merging the
-        # retry evidence by retrieval rank would put it first again.
-        return EvidenceContractResult([], [], 0.0, checks > 1, ["kiosk badge scan"])
+    def recording_check(answer, chunks, query):
+        seen_by_answer_check.append([chunk.id for chunk in chunks])
+        return real_check(answer=answer, chunks=chunks, query=query)
 
-    monkeypatch.setattr(orchestrator._evidence_contract, "verify_answer", failing_once)
+    monkeypatch.setattr(orchestrator._hallucination_firewall, "verify", recording_check)
     real_verify = orchestrator._citation_verifier.verify
 
     def recording_verify(answer, chunks):
@@ -369,8 +364,7 @@ async def test_citation_numbers_match_across_prompt_verification_and_response(tm
     result = await ask(orchestrator)
 
     generations = provider.generator_calls()
-    assert len(generations) == 2, "first generation and one evidence-contract retry"
-    assert any(step["name"] == "generation_contract_retry_1" for step in result["steps"])
+    assert len(generations) == 1
 
     def prompt_numbers(call) -> dict[int, str]:
         user = call[-1]["content"]
@@ -380,16 +374,12 @@ async def test_citation_numbers_match_across_prompt_verification_and_response(tm
         assert trusts == sorted(trusts, key=lambda level: level != "verified"), "verified first"
         return {int(number): chunk_id for number, chunk_id, _ in found}
 
-    for generation, contract_view in zip(generations, seen_by_contract, strict=True):
-        shown = prompt_numbers(generation)
-        assert shown[1].startswith("desk-policy-")
-        for number, chunk_id in shown.items():
-            assert contract_view[number - 1] == chunk_id
-
-    final_shown = prompt_numbers(generations[-1])
+    final_shown = prompt_numbers(generations[0])
+    assert final_shown[1].startswith("desk-policy-")
     assert {int(s["citation_number"]): s["id"] for s in result["sources"]} == final_shown
     for number, chunk_id in final_shown.items():
         assert result["chunks"][number - 1]["id"] == chunk_id
+        assert seen_by_answer_check[-1][number - 1] == chunk_id
         assert seen_by_citation_check[-1][number - 1] == chunk_id
 
 

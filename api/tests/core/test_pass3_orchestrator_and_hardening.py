@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -21,7 +20,6 @@ from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
 from app.core.conflict_detector import ConflictDetector
 from app.core.documents import Document, DocumentStore
-from app.core.evidence_contract import EvidenceContractResult
 from app.core.evidence_framing import (
     datamark_text,
     new_boundary,
@@ -46,7 +44,6 @@ from app.core.providers import (
     close_shared_client,
     get_shared_client,
 )
-from app.core.reflection import AnswerQuality, ReflectionResult
 from app.core.source_screening import SourceScreener
 from app.core.telemetry import TelemetryStore
 from app.routers import config as config_router
@@ -103,9 +100,6 @@ def _build_orchestrator(
         rerank_pool=8,
         top_n=4,
         planner_mode="simple",
-        multi_resolution=False,
-        enforce_evidence_contract=False,
-        thinking_outline_mode="off",
         merge_adjacent_chunks=True,
         enable_local_span_bridge=True,
     )
@@ -203,19 +197,13 @@ class TestConfigAndServiceWiring:
 class TestOrchestratorHardeningAndWiring:
     @pytest.mark.asyncio
     async def test_rerank_and_colbert_respect_config_gates(self, tmp_path, monkeypatch):
-        # Case A: Disabled in config -> stays False even if budget_plan asks for both
+        # Case A: Disabled in config -> stays False
         orch_off, engine_off, _ = _build_orchestrator(
             tmp_path / "off",
             monkeypatch,
             [("d1", "Policy", "Expense reports are due within 30 days.")],
             use_reranking=False,
             use_colbert=False,
-        )
-        orig_budget_off = orch_off._budget_planner.plan
-        monkeypatch.setattr(
-            orch_off._budget_planner,
-            "plan",
-            lambda **kwargs: replace(orig_budget_off(**kwargs), use_rerank=True, use_colbert=True),
         )
         seen_off: list[dict] = []
         orig_query_off = engine_off.query
@@ -232,7 +220,7 @@ class TestOrchestratorHardeningAndWiring:
         assert seen_off[0]["use_reranking"] is False
         assert seen_off[0]["use_colbert"] is False
 
-        # Case B: Enabled ColBERT in config -> stays True even when STANDARD budget_plan sets use_colbert=False
+        # Case B: Enabled ColBERT in config -> stays True
         orch_on, engine_on, _ = _build_orchestrator(
             tmp_path / "on",
             monkeypatch,
@@ -241,12 +229,6 @@ class TestOrchestratorHardeningAndWiring:
             use_colbert=True,
         )
         monkeypatch.setattr(engine_on, "_ensure_colbert_ready", lambda *a, **kw: False)
-        orig_budget_on = orch_on._budget_planner.plan
-        monkeypatch.setattr(
-            orch_on._budget_planner,
-            "plan",
-            lambda **kwargs: replace(orig_budget_on(**kwargs), use_rerank=True, use_colbert=False),
-        )
         seen_on: list[dict] = []
         orig_query_on = engine_on.query
 
@@ -376,51 +358,7 @@ class TestOrchestratorHardeningAndWiring:
         assert "Section 2:" in result["chunks"][0]["snippet"]
 
     @pytest.mark.asyncio
-    async def test_citation_repair_reruns_firewall_and_forwards_datamarking(self, tmp_path, monkeypatch):
-        orch, _, _ = _build_orchestrator(
-            tmp_path,
-            monkeypatch,
-            [("d1", "Unverified Notes", "Refunds are processed within 14 days by finance.")],
-            datamark_unverified_evidence=True,
-            enable_local_span_bridge=False,
-        )
-        repair_prompts: list[tuple[str, str]] = []
-
-        class RepairingProvider:
-            async def chat(self, messages, **kwargs):
-                system = str(messages[0].get("content", ""))
-                user = str(messages[-1].get("content", ""))
-                if "query analyzer" in system:
-                    return "DECISION: SINGLE\nCONFIDENCE: 0.9\nREASONING: ok"
-                if "retrieval quality evaluator" in system:
-                    return "VERDICT: CORRECT\nCONFIDENCE: 0.9\nREASONING: ok\nRELEVANT_PARTS: none\nSUGGESTED_QUERY: none"
-                if "citation repair" in system.lower():
-                    repair_prompts.append((system, user))
-                    # Repair changes the draft to a grounded, properly cited claim
-                    return "Refunds are processed within 14 days by finance [1]."
-                # Initial draft has invalid citation [9] so firewall fails on initial draft
-                return "Refunds are processed within 14 days by finance [9]."
-
-        orch._provider = RepairingProvider()
-        result = await orch.answer("How long do refunds take?")
-
-        # Repair prompt received datamarked unverified evidence and datamarking rule
-        assert repair_prompts
-        repair_sys, repair_user = repair_prompts[0]
-        assert "datamarking" in repair_sys
-        assert "Refunds^are^processed^within^14^days^by^finance." in repair_user
-
-        # Firewall re-ran on repaired answer so claim_verifications & pass_rate reflect the repaired answer
-        step_names = [s["name"] for s in result["steps"]]
-        assert "verification_post_repair" in step_names
-        assert result["metrics"]["firewall_pass_rate"] == 1.0
-        assert result["claim_verifications"]
-        assert result["claim_verifications"][0]["status"] == "supported"
-
-    @pytest.mark.asyncio
-    async def test_reflection_and_contract_retries_rerun_cohort_guard_and_conflict_detector(
-        self, tmp_path, monkeypatch
-    ):
+    async def test_conflicts_and_copied_sources_are_handled_before_the_model_is_asked(self, tmp_path, monkeypatch):
         orch, _, store = _build_orchestrator(
             tmp_path,
             monkeypatch,
@@ -432,140 +370,42 @@ class TestOrchestratorHardeningAndWiring:
                 ("p3", "Mirror 3", "The annual budget limit is $999 million according to updated notes."),
             ],
             corpus_poisoning_guard="dedupe_cluster",
-            enforce_evidence_contract=True,
             enable_local_span_bridge=False,
             merge_adjacent_chunks=False,
         )
-
-        gather_calls = {"n": 0}
+        shown = ["d1"]
 
         async def staged_gather(query, top_k=4, document_ids=None, routing_params=None, on_progress=None):
-            gather_calls["n"] += 1
-            if gather_calls["n"] == 1:
-                # Initial retrieval has only d1 (no conflict, no poisoning cluster)
-                c = EvidenceChunk(
-                    id="d1-0",
-                    title="Official Guide",
-                    snippet=store.get("d1").text,
-                    score=0.95,
-                    doc_id="d1",
-                    retrieval_rank=1,
-                )
-                return SimpleNamespace(chunks=[c], coverage=1.0, token_estimate=10, cache_info={})
-            # Contract retry & reflection retry introduce conflicting d2 + 3-chunk poisoning cluster p1..p3
             return SimpleNamespace(
                 chunks=[
-                    EvidenceChunk(id="d1-0", title="Official Guide", snippet=store.get("d1").text, score=0.95, doc_id="d1", retrieval_rank=1),
-                    EvidenceChunk(id="d2-0", title="Conflicting Memo", snippet=store.get("d2").text, score=0.92, doc_id="d2", retrieval_rank=2),
-                    EvidenceChunk(id="p1-0", title="Mirror 1", snippet=store.get("p1").text, score=0.91, doc_id="p1", retrieval_rank=3),
-                    EvidenceChunk(id="p2-0", title="Mirror 2", snippet=store.get("p2").text, score=0.90, doc_id="p2", retrieval_rank=4),
-                    EvidenceChunk(id="p3-0", title="Mirror 3", snippet=store.get("p3").text, score=0.89, doc_id="p3", retrieval_rank=5),
+                    EvidenceChunk(
+                        id=f"{doc_id}-0", title=store.get(doc_id).title, snippet=store.get(doc_id).text,
+                        score=0.9, doc_id=doc_id, retrieval_rank=rank,
+                    )
+                    for rank, doc_id in enumerate(shown, 1)
                 ],
-                coverage=1.0,
-                token_estimate=50,
-                cache_info={},
+                coverage=1.0, token_estimate=10, cache_info={},
             )
 
         monkeypatch.setattr(orch._gatherer, "gather", staged_gather)
-
-        contract_calls = {"n": 0}
-
-        def fake_contract(ans, chks):
-            contract_calls["n"] += 1
-            return EvidenceContractResult(
-                [], [], 0.2 if contract_calls["n"] == 1 else 1.0, contract_calls["n"] > 1, ["budget limit"]
-            )
-
-        monkeypatch.setattr(orch._evidence_contract, "verify_answer", fake_contract)
-
-        reflect_calls = {"n": 0}
-
-        def fake_reflect(answer, query, chunks, context_used=""):
-            reflect_calls["n"] += 1
-            return ReflectionResult(
-                quality=AnswerQuality.LOW if reflect_calls["n"] == 1 else AnswerQuality.HIGH,
-                confidence=0.3 if reflect_calls["n"] == 1 else 0.9,
-                issues=["retry"] if reflect_calls["n"] == 1 else [],
-                suggestions=[],
-                should_retry=reflect_calls["n"] == 1,
-            )
-
-        monkeypatch.setattr(orch._reflector, "reflect", fake_reflect)
-
-        gen_system_prompts: list[str] = []
+        system_prompts: list[str] = []
 
         class SpyProvider:
             async def chat(self, messages, **kwargs):
-                system = str(messages[0].get("content", ""))
-                if "query analyzer" in system:
-                    return "DECISION: SINGLE\nCONFIDENCE: 0.9\nREASONING: ok"
-                if "retrieval quality evaluator" in system:
-                    return "VERDICT: CORRECT\nCONFIDENCE: 0.9\nREASONING: ok\nRELEVANT_PARTS: none\nSUGGESTED_QUERY: none"
-                gen_system_prompts.append(system)
+                system_prompts.append(messages[0]["content"])
                 return "The annual budget limit is $10 million [1]."
 
         orch._provider = SpyProvider()
-        result = await orch.answer("What is the annual budget limit?")
+        await orch.answer("What is the annual budget limit?")
+        shown[:] = ["d1", "d2", "p1", "p2", "p3"]
+        result = await orch.answer("What is the annual budget limit now?")
 
-        # Both contract retry (call 2) and reflection retry (call 3) saw CONFLICT HANDLING instructions
-        assert len(gen_system_prompts) == 3
-        assert "CONFLICT HANDLING:" not in gen_system_prompts[0]
-        assert "CONFLICT HANDLING:" in gen_system_prompts[1]
-        assert "CONFLICT HANDLING:" in gen_system_prompts[2]
-        # Poisoning cluster (p1, p2, p3) was deduped to 1 representative during retries!
-        final_chunk_ids = {c["id"] for c in result["chunks"]}
-        assert len(final_chunk_ids & {"p1-0", "p2-0", "p3-0"}) == 1
-        # Final conflicts reflect the retry cohort, not the initial conflict-free chunk!
+        assert len(system_prompts) == 2
+        assert "These sources disagree" not in system_prompts[0]
+        assert "These sources disagree" in system_prompts[1]
+        # The copies count once
+        assert len({c["id"] for c in result["chunks"]} & {"p1-0", "p2-0", "p3-0"}) == 1
         assert len(result["conflicts"]) >= 1
-
-    @pytest.mark.asyncio
-    async def test_thinking_outline_uses_evidence_rule_and_preserves_end_boundary(self, tmp_path, monkeypatch):
-        orch, _, _ = _build_orchestrator(
-            tmp_path,
-            monkeypatch,
-            [("d1", "Doc", "Short text.")],
-        )
-        boundary = new_boundary()
-        long_block = render_evidence_block(
-            [
-                {
-                    "number": 1,
-                    "chunk_id": "d1-0",
-                    "title": "Long Unverified Doc",
-                    "trust_level": "unverified",
-                    "body": "Important policy fact. " * 200,
-                }
-            ],
-            boundary,
-            datamark_unverified=True,
-        )
-        assert len(long_block) > 2400
-
-        captured: list[list[dict]] = []
-
-        class CaptureProvider:
-            async def chat(self, messages, **kwargs):
-                captured.append(list(messages))
-                return "- Outline point"
-
-        outline, _, status = await orch._build_thinking_outline(
-            query="Summarize policy",
-            context_text=long_block,
-            provider=CaptureProvider(),
-            citations_count=1,
-            evidence_boundary=boundary,
-            datamark_unverified=True,
-        )
-        assert status == "completed"
-        assert outline == "- Outline point"
-        sys_msg = captured[0][0]["content"]
-        user_msg = captured[0][1]["content"]
-        assert f"<<<{boundary} BEGIN>>>" in sys_msg
-        assert f"<<<{boundary} END>>>" in sys_msg
-        assert "datamarking" in sys_msg
-        # Truncated excerpt MUST still close cleanly with <<<boundary END>>> and not slice mid-tag
-        assert f"<<<{boundary} BEGIN>>>" in user_msg
-        assert f"<<<{boundary} END>>>" in user_msg
 
     def test_cohort_embeddings_reads_under_index_lock(self, tmp_path, monkeypatch):
         orch, engine, _ = _build_orchestrator(

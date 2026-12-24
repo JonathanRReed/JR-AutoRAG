@@ -393,7 +393,7 @@ def test_telemetry_store_corrupt_recovery_cap_and_qph(tmp_path: Path, caplog) ->
         store.record(
             f"q-{i}",
             f"a-{i}",
-            metrics={"duration_ms": 10.0, "quality_rating": "high"},
+            metrics={"duration_ms": 10.0, "support": "supported"},
             steps=[PipelineStep(
                 name="retrieval",
                 started_at=now,
@@ -405,7 +405,7 @@ def test_telemetry_store_corrupt_recovery_cap_and_qph(tmp_path: Path, caplog) ->
         )
 
     assert len(store.list()) == 3
-    assert store.get_quality_distribution()["high"] == 3
+    assert store.get_support_distribution()["supported"] == 3
     assert store.get_rerank_usage() > 0.0
     metrics = store.export_metrics()
     assert metrics["queries_per_hour"] > 0.0

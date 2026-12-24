@@ -339,10 +339,9 @@ class ContextCompressor:
         citations = []
 
         for i, chunk in enumerate(chunks, 1):
+            passages.append(_passage(i, chunk, chunk.id, chunk.title, chunk.snippet))
             # Everything shortened below is cut from this redacted copy.
             safe_snippet = redact(chunk.snippet)
-            body = f"{safe_snippet[:200]}..." if len(chunk.snippet) > 200 else chunk.snippet
-            passages.append(_passage(i, chunk, chunk.id, chunk.title, body))
 
             key_quote = safe_snippet.split('.')[0][:100] if '.' in safe_snippet else safe_snippet[:100]
 

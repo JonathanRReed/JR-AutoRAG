@@ -10,6 +10,8 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from .evidence_packing import stem
+
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
 
@@ -25,6 +27,27 @@ class FirewallResult:
     pass_rate: float
     details: dict = field(default_factory=dict)
     claim_verifications: list[dict] = field(default_factory=list)
+    # The answer only says that the documents do not cover the question.
+    declined: bool = False
+
+
+_NUMBER_WORDS = {
+    word: str(value) for value, word in enumerate(
+        "two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+        "seventeen eighteen nineteen twenty".split(), 2)
+} | {"thirty": "30", "forty": "40", "fifty": "50", "sixty": "60", "seventy": "70", "eighty": "80", "ninety": "90"}
+_SUBJECT = r"(?:knowledge base|documents|passages|sources|context)"
+_GAP = (
+    r"(?:information|mention\w*|available|found|find|specif\w+|stated?|provided?|contain\w*|cover\w*|says?|"
+    r"includ\w*|describe\w*|address\w*|answer\w*)"
+)
+# "The documents do not say", "I cannot answer this", "not available in the knowledge base".
+_REFUSAL_RE = re.compile(
+    rf"\bI(?: am| was)? (?:cannot|can't|could not|couldn't|unable to) (?:answer|find|determine)\b"
+    rf"|\b{_SUBJECT}\b[^.]*(?:\b(?:not|no)\b|n't)[^.]*\b{_GAP}\b"
+    rf"|(?:\b(?:not|no)\b|n't)[^.]*\b{_GAP}\b[^.]*\b{_SUBJECT}\b",
+    re.IGNORECASE,
+)
 
 
 class HallucinationFirewall:
@@ -69,6 +92,11 @@ class HallucinationFirewall:
         r"(?<!\w)(?P<num>\d+(?:,\d{3})*(?:\.\d+)*)(?P<pct>%?)",
         re.IGNORECASE,
     )
+    _UNIT_RE = re.compile(
+        r"(?<![\w.])(\d+(?:,\d{3})*(?:\.\d+)?)[\s-]*"
+        r"(%|percent\b|(?:(?:business|working|calendar)\s+)?(?:second|minute|hour|day|week|month|year)s?\b)",
+        re.IGNORECASE,
+    )
     _NEGATION_RE = re.compile(
         r"\b(?:not|no|never|without|cannot|can't|won't|isn't|aren't|doesn't|didn't|wasn't|weren't|neither|nor)\b",
         re.IGNORECASE,
@@ -105,11 +133,15 @@ class HallucinationFirewall:
         tokens = self._TOKEN_RE.findall(text.lower())
         result: set[str] = set()
         for token in tokens:
+            token = _NUMBER_WORDS.get(token, token)
             if any(ch.isdigit() for ch in token):
                 result.add(token)
             elif token not in self.STOPWORDS and len(token) > 2:
                 result.add(token)
         return result
+
+    def _terms(self, text: str) -> set[str]:
+        return {stem(token) for token in self._tokenize(text)}
 
     @staticmethod
     def _normalize_numeric_part(raw_num: str) -> str:
@@ -152,6 +184,34 @@ class HallucinationFirewall:
             tokens.add(f"{prefix_sign}{currency}{normalized}{pct}")
         return tokens
 
+    def _numbers_in_source(self, text: str) -> set[str]:
+        """Quantities a claim may state: the digits in the source and its number words."""
+        words = {_NUMBER_WORDS[word] for word in re.findall(r"[a-z]+", text.lower()) if word in _NUMBER_WORDS}
+        return self._extract_numeric_tokens(text) | words
+
+    def _units(self, text: str) -> dict[str, set[str]]:
+        """The time or percent unit each number is written with."""
+        units: dict[str, set[str]] = {}
+        for number, unit in self._UNIT_RE.findall(text):
+            unit = " ".join(unit.lower().split()).rstrip("s").replace("percent", "%")
+            units.setdefault(self._normalize_numeric_part(number), set()).add(unit)
+        return units
+
+    def _units_agree(self, claim: str, source: str) -> bool:
+        """False when the source gives the same number only with other units ("30 days", not "30 years")."""
+        source_units = self._units(source)
+        return all(
+            units & source_units[number] for number, units in self._units(claim).items() if number in source_units
+        )
+
+    @staticmethod
+    def _names_in_source(claim: str, source: str) -> bool:
+        """False when the claim names someone or something that the source does not mention."""
+        # The first word of a sentence has a capital letter whatever it is.
+        names = re.findall(r"(?<=[\w,;:] )[A-Z][\w-]+", claim)
+        known = {stem(word) for word in re.findall(r"[\w-]+", source.casefold())}
+        return all(stem(name.casefold()) in known for name in names)
+
     def _is_negated(self, text: str) -> bool:
         return bool(self._NEGATION_RE.search(text))
 
@@ -178,13 +238,13 @@ class HallucinationFirewall:
         return bool(self._extract_citations(sentence))
 
     def _is_meta_sentence(self, sentence: str) -> bool:
-        """Check if sentence is metadata/header, not a claim."""
+        """Check if a sentence is a heading, a lead-in or filler, not a claim."""
         lower = sentence.lower().strip()
-        return (
-            lower.startswith(('##', '**', 'sources:', 'references:', 'note:'))
-            or lower in ('', 'n/a', 'unknown')
-            or len(sentence.split()) < 4
-        )
+        if lower.startswith(('##', 'sources:', 'references:', 'note:')) or not self._tokenize(sentence):
+            return True
+        if self._has_citation(sentence):
+            return False
+        return lower.startswith('**') or lower.endswith(':') or len(sentence.split()) < 4
 
     def _polarity_consistent(
         self,
@@ -241,10 +301,10 @@ class HallucinationFirewall:
 
         for idx, chunk in enumerate(chunks):
             snippet = chunk.snippet or ""
-            terms = self._tokenize(snippet)
-            numbers = self._extract_numeric_tokens(snippet)
+            terms = self._terms(snippet)
+            numbers = self._numbers_in_source(snippet)
             sent_list = [
-                (self._tokenize(s), self._is_negated(s))
+                (self._terms(s), self._is_negated(s))
                 for s in self._SENTENCE_SPLIT_RE.split(snippet)
                 if s.strip()
             ]
@@ -271,6 +331,7 @@ class HallucinationFirewall:
         flagged: list[str] = []
         verified_count = 0
         claim_count = 0
+        refusals = 0
         per_sentence_details: list[dict] = []
         claim_verifications: list[dict] = []
         cleaned_parts: list[str] = list(parts)
@@ -281,6 +342,10 @@ class HallucinationFirewall:
 
             if self._is_meta_sentence(sentence):
                 continue
+            if _REFUSAL_RE.search(sentence):
+                # Saying that something is not in the documents is not a claim about them.
+                refusals += 1
+                continue
 
             claim_count += 1
 
@@ -288,7 +353,7 @@ class HallucinationFirewall:
             citations = [(key, text) for _, key, text in typed_citations]
             has_citation = bool(citations)
             clean_sentence = self._strip_citations(sentence, citations) if has_citation else sentence
-            sentence_terms = self._tokenize(clean_sentence)
+            sentence_terms = self._terms(clean_sentence)
             claim_numbers = self._extract_numeric_tokens(clean_sentence)
             claim_negated = self._is_negated(clean_sentence)
 
@@ -351,7 +416,10 @@ class HallucinationFirewall:
                         cited_sentences.extend(c_sents)
 
                     overlap = len(sentence_terms & cited_terms) / len(sentence_terms)
-                    numeric_consistent = claim_numbers.issubset(cited_numbers)
+                    sources = "\n".join(f"{chunks[c_idx].title}\n{chunks[c_idx].snippet}" for c_idx in cited_indices)
+                    numeric_consistent = claim_numbers.issubset(cited_numbers) and self._units_agree(
+                        clean_sentence, sources
+                    )
                     polarity_consistent = self._polarity_consistent(
                         sentence_terms, claim_negated, cited_sentences
                     )
@@ -359,6 +427,7 @@ class HallucinationFirewall:
                         overlap >= self.min_overlap
                         and numeric_consistent
                         and polarity_consistent
+                        and self._names_in_source(clean_sentence, f"{query}\n{sources}")
                     )
             else:
                 if not chunks or not sentence_terms:
@@ -368,7 +437,10 @@ class HallucinationFirewall:
                     is_supported = False
                 else:
                     overlap = len(sentence_terms & all_source_terms) / len(sentence_terms)
-                    numeric_consistent = claim_numbers.issubset(all_source_numbers)
+                    sources = "\n".join(f"{chunk.title}\n{chunk.snippet}" for chunk in chunks)
+                    numeric_consistent = claim_numbers.issubset(all_source_numbers) and self._units_agree(
+                        clean_sentence, sources
+                    )
                     polarity_consistent = self._polarity_consistent(
                         sentence_terms, claim_negated, all_source_sentences
                     )
@@ -376,6 +448,7 @@ class HallucinationFirewall:
                         overlap >= self.min_overlap
                         and numeric_consistent
                         and polarity_consistent
+                        and self._names_in_source(clean_sentence, f"{query}\n{sources}")
                     )
 
             cited_source_ids = [chunks[i].id for i in cited_indices]
@@ -452,6 +525,7 @@ class HallucinationFirewall:
                 "per_sentence": per_sentence_details[:10],  # Limit for logs
             },
             claim_verifications=claim_verifications,
+            declined=refusals > 0 and claim_count == 0,
         )
 
 

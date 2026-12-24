@@ -158,7 +158,6 @@ class QueryResponse(BaseModel):
     confidence: dict[str, Any] | None = None
     steps: list[PipelineStepOut] = Field(default_factory=list)
     trace_bundle_available: bool | None = None
-    needs_clarification: bool | None = None
     conflicts: list[ConflictOut] = Field(default_factory=list)
     claim_verifications: list[ClaimVerificationOut] = Field(default_factory=list)
     withheld_sources: list[ScreenedSourceOut] = Field(

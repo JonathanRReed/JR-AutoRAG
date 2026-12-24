@@ -646,7 +646,6 @@ async def test_golden_eval_results_and_reports_hold_no_pii(tmp_path, monkeypatch
 
 def default_retrieval(planner_mode: str) -> RetrievalDefaults:
     defaults = RetrievalDefaults(embedding_model="", use_reranking=False)
-    assert defaults.enforce_evidence_contract and defaults.multi_resolution
     assert defaults.planner_mode != "simple", "the smart planner is the default"
     return defaults if planner_mode == "default" else defaults.model_copy(update={"planner_mode": planner_mode})
 
@@ -897,9 +896,9 @@ async def test_exception_leaving_answer_is_redacted(tmp_path, monkeypatch):
     orchestrator = pipeline["orchestrator"]
 
     async def fail(query, *args, **kwargs):
-        raise RuntimeError(f"evaluator could not parse {query!r}")
+        raise RuntimeError(f"search could not parse {query!r}")
 
-    monkeypatch.setattr(orchestrator._retrieval_evaluator, "evaluate", fail)
+    monkeypatch.setattr(orchestrator._gatherer, "gather", fail)
 
     with pytest.raises(RuntimeError) as raised:
         await orchestrator.answer(QUESTION_WITH_PII)
@@ -1123,19 +1122,6 @@ def test_cache_identity_differs_between_redaction_states(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTORAG_PII_REDACT", "true")
     assert off.pii_redaction_state().active
     assert on._cache_config_hash(None) == off._cache_config_hash(None)
-
-
-def test_later_iterations_record_the_query_length_not_its_words():
-    """A refined query is built from chunk words, so its text is not recorded."""
-    from app.core.orchestrator import _iteration_query_field
-
-    refined = "payroll records dana whitfield"
-    assert _iteration_query_field(True, 1, refined) == {"query_words": 4}
-    assert _iteration_query_field(True, 2, refined) == {"query_words": 4}
-    # The first iteration searches the question itself, which the redactor handles.
-    assert _iteration_query_field(True, 0, "What is on file?") == {"query": "What is on file?"}
-    # With redaction off nothing changes.
-    assert _iteration_query_field(False, 1, refined) == {"query": refined}
 
 
 def test_stored_trace_redaction_uses_context_from_the_whole_trace():
