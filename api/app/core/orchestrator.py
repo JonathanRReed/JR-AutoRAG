@@ -116,6 +116,7 @@ from .telemetry import (
     PipelineStep,
     Trace,
     TelemetryStore,
+    is_provider_error_answer,
     pipeline_step_to_public_dict,
 )
 from .trace_export import TraceBundle, create_trace_bundle
@@ -2140,6 +2141,8 @@ class Orchestrator:
         pipeline_steps: list[PipelineStep] = []
         reflection_result = None
         runtime_profile = self._retrieval.get_runtime_profile() if hasattr(self._retrieval, "get_runtime_profile") else {}
+        # A chat saved in the browser can hold "Provider request failed" as a past answer.
+        history = [turn for turn in history or [] if not is_provider_error_answer(turn.get("content"))] or None
         memory_context = ""
         if conversation_id and self._memory is not None:
             # Another worker may have changed screening since memory was written.
@@ -3864,6 +3867,8 @@ For each question:
                 allow_flare=True,
             )
         no_generator_reason = _no_generator_reason(gen_details)
+        # The text is then an error message: nothing below may judge, repair, retry or save it.
+        generation_failed = gen_details.get("status") == "error"
 
         def run_firewall_step(
             step_name: str,
@@ -3910,15 +3915,17 @@ For each question:
         firewall_passed: bool | None = None
         firewall_errored = False
         latest_firewall_result: FirewallResult | None = None
-        try:
-            answer, firewall_details, latest_firewall_result = run_firewall_step("verification", answer, chunks)
-        except Exception as fw_err:
-            print(f"Hallucination firewall error (non-blocking): {redactor.error(fw_err)}")
-            firewall_details = {"pass_rate": None, "skipped": True, "error": str(fw_err)}
-            firewall_errored = True
-        else:
-            firewall_passed = firewall_details.get("meets_threshold", True)
-            firewall_errored = False
+        firewall_details: dict[str, Any] = {"pass_rate": None, "skipped": True}
+        if not generation_failed:
+            try:
+                answer, firewall_details, latest_firewall_result = run_firewall_step("verification", answer, chunks)
+            except Exception as fw_err:
+                print(f"Hallucination firewall error (non-blocking): {redactor.error(fw_err)}")
+                firewall_details = {"pass_rate": None, "skipped": True, "error": str(fw_err)}
+                firewall_errored = True
+            else:
+                firewall_passed = firewall_details.get("meets_threshold", True)
+                firewall_errored = False
 
         # No corrective retry after a low firewall pass rate: it caused 20+ minute
         # delays. The answer is returned with its pass rate and capped confidence.
@@ -3927,7 +3934,7 @@ For each question:
         contract_checks = 0
         contract_retries = 0
         contract_passed: bool | None = None
-        if enforce_evidence_contract:
+        if enforce_evidence_contract and not generation_failed:
             while True:
                 contract_checks += 1
                 contract_step_name = (
@@ -3968,6 +3975,7 @@ For each question:
                 if not targeted_chunks:
                     break
                 redactor.register_chunks(targeted_chunks)
+                checked_draft = (answer, context, citations, list(chunks), conflict_result)
                 chunks.extend(targeted_chunks)
                 chunks = aggregate_evidence(chunks)
                 chunks = apply_cohort_guard_and_record(chunks)
@@ -3992,6 +4000,10 @@ For each question:
                     chunks,
                     allow_flare=False,
                 )
+                if retry_gen_details.get("status") == "error":
+                    # The model stopped answering. Keep the draft and its check results.
+                    answer, context, citations, chunks, conflict_result = checked_draft
+                    break
                 no_generator_reason = _no_generator_reason(retry_gen_details)
                 emit_progress(
                     f"generation_contract_retry_{contract_retries}",
@@ -4032,7 +4044,7 @@ For each question:
         citation_result = self._citation_verifier.verify(answer, context_chunks)
         citation_details = citation_result.to_trace_dict()
 
-        if not citation_result.all_valid and self._provider is not None:
+        if not citation_result.all_valid and self._provider is not None and not generation_failed:
             try:
                 repair_kwargs: dict[str, Any] = {}
                 if _accepts_kwarg(self._citation_verifier.verify_and_repair, "datamark_unverified"):
@@ -4096,7 +4108,7 @@ For each question:
             "should_retry": reflection_result.should_retry,
         }
 
-        cfg_self_rag = getattr(cfg_retrieval, "self_rag_critic", False) if cfg_retrieval else False
+        cfg_self_rag = getattr(cfg_retrieval, "self_rag_critic", False) if cfg_retrieval and not generation_failed else False
         critic_result = None
         if cfg_self_rag and self._provider is not None:
             try:
@@ -4120,7 +4132,8 @@ For each question:
 
         record_step(self._make_step("reflection", reflection_start, reflection_start_time, reflection_details))
 
-        if reflection_result.should_retry and self._provider is not None:
+        if reflection_result.should_retry and self._provider is not None and not generation_failed:
+            checked_draft = (answer, context, citations, chunks, conflict_result)
             retry_top_k = max(6, int(plan.steps[0].dense_k * 1.5)) if plan.steps else 6
             if on_stage:
                 on_stage("retrieval_retry")
@@ -4164,7 +4177,11 @@ For each question:
                 allow_flare=False,
                 extra_details={"retry": True},
             )
-            no_generator_reason = _no_generator_reason(retry_gen_details)
+            if retry_gen_details.get("status") == "error":
+                # The model stopped answering. Keep the draft; it is checked again below.
+                answer, context, citations, chunks, conflict_result = checked_draft
+            else:
+                no_generator_reason = _no_generator_reason(retry_gen_details)
 
             # Re-verify the replacement answer so stale check results from the
             # discarded draft are never attached to confidence or metrics.
@@ -4256,7 +4273,7 @@ For each question:
             request_id=trace_id,
         )
 
-        if learned_route and hasattr(self._learned_router, "record_outcome"):
+        if learned_route and not generation_failed and hasattr(self._learned_router, "record_outcome"):
             try:
                 current_duration_ms = sum(s.duration_ms for s in pipeline_steps)
                 success = ragas_metrics.overall_score >= 0.65
@@ -4361,7 +4378,7 @@ For each question:
             no_generator_reason=no_generator_reason,
         )
         memory_result = None
-        if conversation_id and self._memory is not None and not self._screening_changed_during_request():
+        if conversation_id and self._memory is not None and not generation_failed and not self._screening_changed_during_request():
             memory_result = self._memory.record_exchange(
                 conversation_id=conversation_id,
                 screening_revision=self._request_screening_revision(),
@@ -4516,6 +4533,9 @@ For each question:
             result["metrics"]["cache_write_skipped"] = "screening_changed"
             return result
 
+        if generation_failed:
+            result["metrics"]["cache_write_skipped"] = "generation_failed"
+            return result
         if semantic_status == "unavailable":
             result["metrics"]["cache_write_skipped"] = "verification_unavailable"
             return result
@@ -4659,7 +4679,7 @@ Be helpful, accurate, and concise."""
         recorded_query = redactor.text(query)
         pii_redacted = redactor.redacted
         memory_result = None
-        if conversation_id and self._memory is not None and not self._screening_changed_during_request():
+        if conversation_id and self._memory is not None and gen_details["status"] != "error" and not self._screening_changed_during_request():
             memory_result = self._memory.record_exchange(
                 conversation_id=conversation_id,
                 screening_revision=self._request_screening_revision(),
