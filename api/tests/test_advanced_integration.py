@@ -1,7 +1,6 @@
 """Advanced integration tests for SOTA RAG features.
 
 Tests for:
-- FLARE uncertainty triggering and retrieval
 - GraphRAG entity extraction and graph queries
 - Hallucination firewall edge cases
 - Cache invalidation scenarios
@@ -16,7 +15,6 @@ import pytest
 from types import SimpleNamespace
 
 from app.core.cache import LRUCache, QueryCache
-from app.core.flare import FLAREConfig, FLAREGenerator
 from app.core.gatherer import EvidenceChunk
 from app.core.graph_rag import Community, Entity, EntityType, GraphRAG, Relationship
 from app.core.orchestrator import Orchestrator
@@ -75,37 +73,6 @@ def conflicting_chunks():
             score=0.85,
         ),
     ]
-
-
-class TestFLAREIntegration:
-    """Tests for FLARE active retrieval triggering."""
-
-    def test_confidence_estimation(self):
-        """Test that uncertainty patterns lower confidence scores."""
-        config = FLAREConfig(confidence_threshold=0.5)
-        generator = FLAREGenerator(config=config)
-
-        confident = "The revenue was $10.5 billion in Q3 2025."
-        confident_signal = generator._estimate_confidence(confident)
-
-        uncertain = "I'm not sure, but perhaps the revenue might have been around $10 billion."
-        uncertain_signal = generator._estimate_confidence(uncertain)
-
-        assert confident_signal.aggregate > uncertain_signal.aggregate, \
-            f"Confident ({confident_signal.aggregate}) should > Uncertain ({uncertain_signal.aggregate})"
-
-
-    def test_sentence_splitting(self):
-        """Test proper sentence segmentation for FLARE."""
-        generator = FLAREGenerator()
-
-        text = "First sentence. Second sentence! Third sentence?"
-        sentences = generator._split_sentences(text)
-
-        assert len(sentences) == 3
-        assert "First sentence" in sentences[0]
-        assert "Second sentence" in sentences[1]
-        assert "Third sentence" in sentences[2]
 
 
 class TestGraphRAGIntegration:

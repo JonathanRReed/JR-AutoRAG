@@ -38,7 +38,7 @@ def answer_pipeline(tmp_path, monkeypatch, documents):
     config = AppConfig(retrieval=RetrievalDefaults(
         embedding_model="", use_reranking=False, dense_k=1, sparse_k=1,
         rerank_pool=5, top_n=1, planner_mode="simple", multi_resolution=False,
-        enforce_evidence_contract=False, flare_generation=False,
+        enforce_evidence_contract=False,
     ))
     orchestrator = Orchestrator(Planner(config), engine, Gatherer(engine),
                                 ProviderFactory(), TelemetryStore(tmp_path / "traces.json"))

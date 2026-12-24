@@ -77,7 +77,7 @@ class HallucinationFirewall:
     _SENTENCE_PARTS_RE = re.compile(r"((?<=[.!?])\s+|\n+)")
     _CITATION_PATTERNS = (
         ("slot", re.compile(r"\[Source:\s*(\d+)\]")),
-        ("slot", re.compile(r"\[(\d+)\]")),
+        ("slot", re.compile(r"\[(\d{1,3})\]")),
         ("ref", re.compile(r"\(Doc:\s*([^\)]+)\)")),
         ("ref", re.compile(r"\(Source:\s*([^\)]+)\)")),
         ("id", re.compile(r"ChunkID:\s*([^\s\]\)]+)")),

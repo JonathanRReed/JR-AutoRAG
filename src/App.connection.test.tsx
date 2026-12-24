@@ -2423,22 +2423,6 @@ describe("An answer given without the earlier turns says so (issue #213)", () =>
   const notSentNotes = () =>
     [...container.querySelectorAll('[data-testid="history-not-sent"]')].map(node => node.textContent);
 
-  test("FLARE generation: the answer says the earlier turns were not sent", async () => {
-    storeSessionKey(GOOD_KEY);
-    await mount();
-    serverA.streamEvents = answered("first answer", null);
-    await askQuestion("first question");
-    expect(notUsedNotes()).toEqual([]);
-
-    serverA.streamEvents = answered("second answer", false, "flare_generation");
-    await askQuestion("second question");
-
-    expect(notUsedNotes()).toEqual([
-      "The earlier turns of this chat were not sent to the model with this question. "
-        + "FLARE generation takes each question on its own. The Turbo, Fast and Balanced presets turn FLARE off.",
-    ]);
-  });
-
   test("no generation call: the answer says the earlier turns were not sent", async () => {
     storeSessionKey(GOOD_KEY);
     await mount();

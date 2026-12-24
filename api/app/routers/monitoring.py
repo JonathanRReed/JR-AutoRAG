@@ -149,7 +149,6 @@ def get_metrics(container: ServiceContainer = Depends(get_container)):
     - Cache hit rates
     - Quality distribution
     - Stage latency breakdown
-    - FLARE trigger rate
     - Hallucination pass rate
     """
     return container.telemetry.get_full_metrics_export()
@@ -172,13 +171,11 @@ def get_stage_metrics(container: ServiceContainer = Depends(get_container)):
 def get_retrieval_metrics(container: ServiceContainer = Depends(get_container)):
     """Get retrieval-specific metrics.
 
-    Includes mode distribution (standard, RAPTOR, GraphRAG),
-    rerank usage rate, and FLARE trigger rate.
+    Includes mode distribution (standard, RAPTOR, GraphRAG) and rerank usage rate.
     """
     return {
         "mode_distribution": container.telemetry.get_retrieval_mode_distribution(),
         "rerank_usage_rate": container.telemetry.get_rerank_usage(),
-        "flare_trigger_rate": container.telemetry.get_flare_trigger_rate(),
     }
 
 

@@ -302,9 +302,7 @@ const HistoryItem = ({
                     )}
                     {isAssistant && historyNotSent && historyNotSent !== "screening" && (
                         <p className="px-1 text-xs text-muted-foreground" data-testid="history-not-used">
-                            {historyNotSent === "flare_generation"
-                                ? "The earlier turns of this chat were not sent to the model with this question. FLARE generation takes each question on its own. The Turbo, Fast and Balanced presets turn FLARE off."
-                                : "The earlier turns of this chat were not sent to the model with this question."}
+                            The earlier turns of this chat were not sent to the model with this question.
                         </p>
                     )}
                 </div>

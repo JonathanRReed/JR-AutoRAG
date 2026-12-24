@@ -57,7 +57,6 @@ def test_metrics_distribution_and_rerank_usage(tmp_path):
             "context_chunks": 1,
             "retrieval_mode": "graph",
             "quality_rating": "insufficient",
-            "flare_retrievals": 2,
         },
         steps=steps,
     )
@@ -67,4 +66,3 @@ def test_metrics_distribution_and_rerank_usage(tmp_path):
     assert dist["graph"] == 1
     assert quality["insufficient"] == 1
     assert store._calculate_rerank_usage() == pytest.approx(1.0)
-    assert store.get_flare_trigger_rate() == pytest.approx(1.0)

@@ -1,8 +1,7 @@
 """Pass 2 Workstream 2 tests: orchestrator, grounding, /documents/{id}/span, and security.
 
 Covers:
-1. Pass 1 subtle bug fixes (contract-retry firewall, lexical evidence_coverage in FLARE/UncertaintyMonitor,
-   explicit score_scale & consistent abstain_on_low_coverage, firewall number ranges & duplicate prefixing
+1. Pass 1 subtle bug fixes (contract-retry firewall, explicit score_scale & consistent abstain_on_low_coverage, firewall number ranges & duplicate prefixing
    & claim_verifications, conflict detector currency units & meter scaling & structured_conflicts,
    providers loop-change cleanup & get_client timeout/headers & mid-stream JSON error detection,
    config_store atomic save, services matryoshka_dim/fusion_mode).
@@ -41,7 +40,6 @@ from app.core.evidence_framing import (
     render_evidence_block,
     undatamark_text,
 )
-from app.core.flare import FLAREConfig, FLAREGenerator
 from app.core.gatherer import EvidenceChunk, Gatherer
 from app.core.graph_rag import Entity, EntityType, GraphRAG, Relationship
 from app.core.hallucination_firewall import HallucinationFirewall
@@ -69,11 +67,6 @@ from app.core.source_screening import (
     end_screening_report,
 )
 from app.core.telemetry import TelemetryStore
-from app.core.uncertainty_monitor import (
-    UncertaintyMonitor,
-    compute_evidence_coverage,
-    tokenize_evidence_terms,
-)
 from app.routers import config as config_router
 from app.routers import documents as documents_router
 from app.schemas.config import AppConfig, ClientDataPolicy, RetrievalDefaults
@@ -125,7 +118,6 @@ def _build_orchestrator(
         planner_mode="simple",
         multi_resolution=False,
         enforce_evidence_contract=False,
-        flare_generation=False,
         thinking_outline_mode="off",
     )
     settings.update(retrieval_overrides)
@@ -235,61 +227,6 @@ class TestPass1BugFixes:
             EvidenceChunk(id="f2", title="Q2", snippet="Annual company revenue reached $100 million this year.", score=0.8, doc_id="df2"),
         ]
         assert detector.detect(fin_same).has_conflicts is False
-
-    @pytest.mark.asyncio
-    async def test_flare_and_uncertainty_monitor_detect_ungrounded_confident_sentences(self):
-        context = "Acme Corp reported annual revenue of $42 million in fiscal year 2025 from cloud subscriptions."
-        ctx_tokens = tokenize_evidence_terms(context)
-
-        grounded_cov = compute_evidence_coverage(
-            "Acme Corp reported annual revenue of $42 million in 2025 [1].", ctx_tokens
-        )
-        ungrounded_cov = compute_evidence_coverage(
-            "Neptune orbital habitats exported titanium alloys during winter expeditions.", ctx_tokens
-        )
-        assert grounded_cov is not None and grounded_cov >= 0.8
-        assert ungrounded_cov == 0.0
-
-        monitor = UncertaintyMonitor(threshold=0.35)
-        assert not monitor.should_trigger(monitor.estimate("Acme Corp reported annual revenue of $42 million.", evidence_coverage=grounded_cov))
-        assert monitor.should_trigger(monitor.estimate("Neptune orbital habitats exported titanium alloys during winter expeditions.", evidence_coverage=ungrounded_cov))
-
-        # FLARE triggers active retrieval on an ungrounded confident sentence WITHOUT hedges or logprobs
-        flare = FLAREGenerator(FLAREConfig(confidence_threshold=0.3, max_retrievals=2))
-        queries_seen: list[str] = []
-
-        class ConfidentHallucinator:
-            def __init__(self) -> None:
-                self.calls = 0
-
-            async def chat(self, messages, **kwargs):
-                self.calls += 1
-                if self.calls == 1:
-                    return (
-                        "Acme Corp reported annual revenue of $42 million in 2025 [1]. "
-                        "Neptune orbital habitats exported titanium alloys during winter expeditions."
-                    )
-                return "Cloud subscriptions drove the $42 million revenue growth [2]."
-
-        class FakeRetriever:
-            async def query(self, q, top_k=3, document_ids=None):
-                queries_seen.append(q)
-                return [
-                    SimpleNamespace(
-                        chunk_id="c2",
-                        chunk_text="Cloud subscriptions drove the $42 million revenue growth for Acme Corp.",
-                    )
-                ]
-
-        res = await flare.generate_with_flare(
-            query="What drove Acme Corp revenue?",
-            initial_context=context,
-            provider=ConfidentHallucinator(),
-            retriever=FakeRetriever(),
-        )
-        assert res.total_retrievals == 1
-        assert len(queries_seen) == 1
-        assert "Cloud subscriptions drove" in res.answer
 
     def test_abstention_consistent_abstain_on_low_coverage_and_explicit_score_scale(self):
         chunks = [EvidenceChunk(id="c1", title="Doc", snippet="Some snippet", score=0.5, retrieval_rank=1)]

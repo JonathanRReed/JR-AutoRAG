@@ -87,7 +87,7 @@ def build_pipeline(
         retrieval=retrieval or RetrievalDefaults(
             embedding_model="", use_reranking=False, dense_k=1, sparse_k=1,
             rerank_pool=5, top_n=1, planner_mode="simple", multi_resolution=False,
-            enforce_evidence_contract=False, flare_generation=False,
+            enforce_evidence_contract=False,
         ),
         data_policy=ClientDataPolicy(pii_redaction_required=required),
     )
@@ -646,7 +646,7 @@ async def test_golden_eval_results_and_reports_hold_no_pii(tmp_path, monkeypatch
 
 def default_retrieval(planner_mode: str) -> RetrievalDefaults:
     defaults = RetrievalDefaults(embedding_model="", use_reranking=False)
-    assert defaults.flare_generation and defaults.enforce_evidence_contract and defaults.multi_resolution
+    assert defaults.enforce_evidence_contract and defaults.multi_resolution
     assert defaults.planner_mode != "simple", "the smart planner is the default"
     return defaults if planner_mode == "default" else defaults.model_copy(update={"planner_mode": planner_mode})
 

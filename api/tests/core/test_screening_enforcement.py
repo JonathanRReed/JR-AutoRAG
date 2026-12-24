@@ -112,7 +112,7 @@ def build_pipeline(tmp_path, monkeypatch, documents, **retrieval_overrides):
     settings = dict(
         embedding_model="", use_reranking=False, dense_k=6, sparse_k=6,
         rerank_pool=10, top_n=6, planner_mode="simple", multi_resolution=False,
-        enforce_evidence_contract=False, flare_generation=False,
+        enforce_evidence_contract=False,
     )
     settings.update(retrieval_overrides)
     config = AppConfig(retrieval=RetrievalDefaults(**settings))
@@ -679,115 +679,7 @@ def test_index_time_graph_build_skips_withheld_documents(tmp_path, monkeypatch):
     assert set(engine._graph_rag.chunk_documents.values()) == {"desk"}
 
 
-@pytest.mark.asyncio
-async def test_flare_added_context_uses_the_evidence_framing(tmp_path, monkeypatch):
-    orchestrator, provider, _ = build_pipeline(
-        tmp_path, monkeypatch,
-        [("desk-guide", "Service desk guide", ORDINARY_TEXT), ("kiosk-note", "Kiosk note", DIRECTED_TEXT)],
-        flare_generation=True,
-    )
-    # Every sentence counts as uncertain, so FLARE retrieves mid-generation.
-    monkeypatch.setattr(orchestrator._flare_generator._monitor, "should_trigger", lambda signal: True)
-
-    await ask(orchestrator)
-
-    added = [
-        str(call[-1]["content"]) for call in provider.calls
-        if "Continue the answer after" in str(call[-1]["content"])
-    ]
-    assert added, "FLARE retrieved and regenerated at least once"
-    boundary = re.search(r"<<<(EVIDENCE-[0-9a-f]+) BEGIN>>>", added[0]).group(1)
-    blocks = re.findall(rf"<<<{boundary} BEGIN>>>.*?<<<{boundary} END>>>", added[0], re.DOTALL)
-    assert len(blocks) == 2, "the main context and FLARE's added passages, each framed"
-    assert re.search(rf"<<<{boundary} SOURCE \[\d+\] \| title: .*? \| chunk: \S+ \| trust: unverified>>>", blocks[1])
-    assert SIBLING_MARKER not in provider.all_text()
-
-
 RENEWAL_TEXT = "Badge renewal rules: the renewal limit is five weeks after expiry."
-
-
-class FlareProvider(RecordingProvider):
-    """Regenerated sentences cite the passage FLARE added, by the number shown."""
-
-    def _reply(self, messages: list[dict]) -> str:
-        user = str(messages[-1].get("content", ""))
-        if "Continue the answer after" in user:
-            number = re.search(r"SOURCE \[(\d+)\] \| title: Renewal rules", user).group(1)
-            return f"The renewal limit is five weeks [{number}]."
-        return super()._reply(messages)
-
-
-@pytest.mark.asyncio
-async def test_flare_added_passages_are_numbered_after_the_shown_sources(tmp_path, monkeypatch):
-    from app.core.hybrid_retrieval import RetrievalResult
-
-    orchestrator, _, store = build_pipeline(
-        tmp_path, monkeypatch,
-        [("desk-guide", "Service desk guide", ORDINARY_TEXT), ("renewal-rules", "Renewal rules", RENEWAL_TEXT)],
-        flare_generation=True, enforce_evidence_contract=True,
-    )
-    provider = FlareProvider()
-    orchestrator._provider = provider
-    monkeypatch.setattr(orchestrator._flare_generator._monitor, "should_trigger", lambda signal: True)
-
-    engine = orchestrator._retrieval
-    real_query = engine.query
-    renewal_result = RetrievalResult(
-        document=Document(id="renewal-rules-0", title="Renewal rules", text=RENEWAL_TEXT, metadata={}),
-        score=1.0, chunk_text=RENEWAL_TEXT, chunk_id="renewal-rules-0", source_document_id="renewal-rules",
-    )
-
-    async def query(text, *args, **kwargs):
-        if "routing_params" not in kwargs:
-            return [renewal_result]  # FLARE's mid-generation retrieval
-        results = await real_query(text, *args, **kwargs)
-        return [r for r in results if r.source_document_id != "renewal-rules"]
-
-    monkeypatch.setattr(engine, "query", query)
-
-    seen_by_contract: list[list[str]] = []
-
-    def contract(answer, chunks):
-        seen_by_contract.append([chunk.id for chunk in chunks])
-        return EvidenceContractResult([], [], 1.0, True, [])
-
-    monkeypatch.setattr(orchestrator._evidence_contract, "verify_answer", contract)
-    verified: list[tuple[str, list]] = []
-    real_verify = orchestrator._citation_verifier.verify
-
-    def recording_verify(answer, chunks):
-        verified.append((answer, list(chunks)))
-        return real_verify(answer, chunks)
-
-    monkeypatch.setattr(orchestrator._citation_verifier, "verify", recording_verify)
-
-    result = await ask(orchestrator)
-
-    first_prompt = str(provider.generator_calls()[0][-1]["content"])
-    shown = len(re.findall(r"SOURCE \[\d+\]", first_prompt))
-    assert shown >= 1 and "Renewal rules" not in first_prompt
-    added = shown + 1
-    regen = [str(c[-1]["content"]) for c in provider.calls if "Continue the answer after" in str(c[-1]["content"])]
-    assert regen and all(f"SOURCE [{added}] | title: Renewal rules" in prompt for prompt in regen)
-    assert f"[{added}]" in result["answer"]
-
-    sources = {int(s["citation_number"]): s for s in result["sources"]}
-    assert sorted(sources) == list(range(1, added + 1)), "the added passage continues the list; nothing moved"
-    assert sources[added]["id"] == "renewal-rules-0"
-    assert sources[added]["trust_level"] == "unverified"
-    assert result["chunks"][added - 1]["id"] == "renewal-rules-0"
-    assert result["chunks"][added - 1]["trust_level"] == "unverified"
-    assert seen_by_contract[0][added - 1] == "renewal-rules-0"
-
-    answer, chunks = verified[0]
-    check = real_verify(answer, chunks)
-    assert check.all_valid
-    assert any(c.citation_id == str(added) and c.matched_chunk_id == "renewal-rules-0" for c in check.citation_checks)
-    citation_step = next(step for step in result["steps"] if step["name"] == "citation_verification")
-    assert citation_step["status"] == "passed"
-
-    missing = real_verify(f"The renewal limit is five weeks [{added + 1}].", chunks)
-    assert not missing.all_valid
 
 
 @pytest.mark.asyncio

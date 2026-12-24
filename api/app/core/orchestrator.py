@@ -25,7 +25,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any
 
 from ..schemas.config import RETRIEVAL_PRESETS, AppConfig, ClientDataPolicy
 from .abstention import AbstentionResult, get_abstention_rules
@@ -54,7 +54,6 @@ from .evidence_framing import (
     render_evidence_block,
 )
 
-from .flare import FLAREConfig, FLAREGenerator
 from .gatherer import EvidenceChunk, Gatherer, aggregate_evidence
 try:
     from .gatherer import merge_adjacent_evidence_chunks
@@ -120,12 +119,6 @@ from .telemetry import (
     pipeline_step_to_public_dict,
 )
 from .trace_export import TraceBundle, create_trace_bundle
-
-from .uncertainty_monitor import (
-    UncertaintyMonitor,
-    compute_evidence_coverage,
-    tokenize_evidence_terms,
-)
 
 logger = logging.getLogger("autorag.pipeline")
 
@@ -280,12 +273,6 @@ class _RequestRedactor:
             texts.append(getattr(chunk, "title", None))
         self.memory.register(*texts)
 
-    def retriever(self, retriever: Any) -> Any:
-        """Wrap a retriever so the text it returns is registered (FLARE additions)."""
-        if not self.active or retriever is None:
-            return retriever
-        return _RegisteringRetriever(retriever, self)
-
     def words(self, details: dict[str, Any], key: str, values: Any) -> None:
         """Record a list of words cut out of the question, chunks or answer.
 
@@ -401,22 +388,6 @@ class _RequestRedactor:
         return out
 
 
-class _RegisteringRetriever:
-    """Passes calls through to a retriever and registers the text of what it returns."""
-
-    def __init__(self, target: Any, redactor: _RequestRedactor) -> None:
-        self._target = target
-        self._redactor = redactor
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._target, name)
-
-    async def query(self, *args: Any, **kwargs: Any) -> Any:
-        results = await self._target.query(*args, **kwargs)
-        self._redactor.register(*(getattr(item, "chunk_text", None) for item in results or []))
-        return results
-
-
 def _iteration_query_field(redacting: bool, iteration: int, query: str) -> dict[str, Any]:
     """How a retrieval iteration records the query it searched for.
 
@@ -510,15 +481,6 @@ class Orchestrator:
         self._config: AppConfig | None = None
         self._retrieval_evaluator = RetrievalEvaluator()
         self._adaptive_gate = AdaptiveGate()
-        self._uncertainty_monitor = UncertaintyMonitor()
-        self._flare_generator = FLAREGenerator(
-            FLAREConfig(
-                confidence_threshold=0.3,
-                max_retrievals=3,
-                lookahead_tokens=50,
-            ),
-            monitor=self._uncertainty_monitor,
-        )
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
         self._cancelled_traces: OrderedDict[str, None] = OrderedDict()
         self._evidence_contract = EvidenceContract(min_coverage=0.7)
@@ -1328,108 +1290,6 @@ class Orchestrator:
                 seen_ids.add(sibling_id)
         return self._screen_derived(expanded)
 
-    async def _run_uncertainty_monitored_generation(
-        self,
-        *,
-        provider: LLMProvider,
-        system_prompt: str,
-        user_prompt: str,
-        retriever: HybridRetrievalEngine,
-        document_ids: list[str] | None,
-        context_text: str,
-        query: str,
-        strict_instruction: str,
-        continue_instruction: str,
-        gen_details: dict[str, Any],
-        context_formatter: Callable[[list], str] | None = None,
-        clip: Callable[[str, int], str] | None = None,
-    ) -> str:
-        """Generate once, then inspect confidence; if low, trigger FLARE refinement.
-
-        ``clip(text, limit)`` shortens previews; the caller passes one that
-        redacts before cutting.
-        """
-        clip = clip or (lambda text, limit: text[:limit])
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-        base_answer = await provider.chat(messages)
-
-        sentences = [
-            s.strip()
-            for s in re.split(r"(?<=[.!?])\s+", base_answer)
-            if s.strip()
-        ]
-        triggers: list[dict[str, Any]] = []
-        threshold = getattr(self._uncertainty_monitor, "threshold", 0.35)
-        def _maybe_token_stats(text: str) -> dict[str, float | None]:
-            if provider and hasattr(provider, "get_token_stats") and callable(provider.get_token_stats):
-                try:
-                    stats = provider.get_token_stats(text)  # type: ignore[attr-defined]
-                    if isinstance(stats, dict):
-                        return {
-                            "avg_logprob": stats.get("avg_logprob"),
-                            "entropy": stats.get("entropy"),
-                            "logit_margin": stats.get("logit_margin"),
-                        }
-                except Exception:
-                    return {}
-            return {}
-
-        context_tokens = tokenize_evidence_terms(context_text)
-
-        for idx, sentence in enumerate(sentences):
-            stats = _maybe_token_stats(sentence)
-            evidence_coverage = compute_evidence_coverage(sentence, context_tokens)
-            signal = self._uncertainty_monitor.estimate(
-                sentence,
-                avg_logprob=stats.get("avg_logprob"),
-                entropy=stats.get("entropy"),
-                logit_margin=stats.get("logit_margin"),
-                evidence_coverage=evidence_coverage,
-            )
-            if signal.aggregate < threshold:
-                trigger_entry: dict[str, Any] = {
-                    "index": idx,
-                    "confidence": round(signal.aggregate, 3),
-                    "preview": clip(sentence, 160),
-                }
-                if signal.evidence_coverage is not None:
-                    trigger_entry["evidence_coverage"] = round(signal.evidence_coverage, 3)
-                triggers.append(trigger_entry)
-                if len(triggers) >= self._flare_generator.config.max_retrievals:
-                    break
-
-        if not triggers:
-            gen_details["uncertainty_triggers"] = 0
-            return base_answer
-
-        gen_details["uncertainty_triggers"] = triggers
-
-        try:
-            flare_result = await self._flare_generator.generate_with_flare(
-                query=query,
-                initial_context=context_text,
-                provider=provider,
-                retriever=retriever,
-                document_ids=document_ids,
-                system_prompt=system_prompt,
-                answer_instruction=strict_instruction,
-                continue_instruction=continue_instruction,
-                result_filter=self._source_screener.screen_results,
-                context_formatter=context_formatter,
-            )
-        except Exception as exc:
-            gen_details["uncertainty_fallback_error"] = str(exc)
-            return base_answer
-
-        gen_details["mode"] = "uncertainty_flare"
-        gen_details["flare_retrievals"] = flare_result.total_retrievals
-        gen_details["flare_chunks_used"] = flare_result.total_chunks_used
-        gen_details["flare_steps"] = len(flare_result.steps)
-        return flare_result.answer
-
     async def _build_thinking_outline(
         self,
         *,
@@ -1756,8 +1616,6 @@ class Orchestrator:
             if not history_sent:
                 if not history or history_note.get("left_out"):
                     history_not_sent_reason = "screening"
-                elif history_note.get("flare"):
-                    history_not_sent_reason = "flare_generation"
                 else:
                     # A cache hit, or a path that sends no history to a model.
                     history_not_sent_reason = "no_generation_call"
@@ -1849,7 +1707,6 @@ class Orchestrator:
             if report.history_left_out:
                 history_note["left_out"] = True
             history_note["sent"] = report.history_sent
-            history_note["flare"] = report.history_skipped_by_flare
         self._register_screened_sources(redactor, report)
         return self._attach_screening(result, report)
 
@@ -2002,8 +1859,6 @@ class Orchestrator:
             if bool(getattr(retrieval, "raptor", False)) == preset.raptor:
                 score += 1
             if bool(getattr(retrieval, "graph", False)) == preset.graph:
-                score += 1
-            if bool(getattr(retrieval, "flare_generation", False)) == preset.flare_generation:
                 score += 1
             if bool(getattr(retrieval, "enforce_evidence_contract", False)) == preset.enforce_evidence_contract:
                 score += 1
@@ -2383,8 +2238,7 @@ class Orchestrator:
         # Follow-up context is only for a local retrieval call. Keep the
         # planner, gate, quality checks and trace previews on the current turn.
         contextual_query = query
-        if (history and not getattr(cfg_retrieval, "flare_generation", False)
-                and not self._screening_changed_during_request()
+        if (history and not self._screening_changed_during_request()
                 and not EmbeddingModelPreset.get_info(getattr(cfg_retrieval, "embedding_model", "")).get("requires_api")):
             contextual_query = follow_up_query(query, history)
         query_type = getattr(plan, 'query_type', 'factual')
@@ -2821,6 +2675,9 @@ class Orchestrator:
             if not coverage_sufficient:
                 iteration_details["coverage_gap"] = round(max(0.0, target_coverage - coverage_ratio), 3)
 
+            # An overview is only useful for a document the search found.
+            found_documents = sorted({chunk.doc_id for chunk in iteration_chunks if chunk.doc_id})
+
             if eval_result.verdict == RetrievalVerdict.INCORRECT:
                 iteration_details["corrective_action"] = "widen_search"
                 widen_factor = policy_config["incorrect_widen_factor"]
@@ -2834,10 +2691,10 @@ class Orchestrator:
                 if not use_graph and self._graph_rag is not None:
                     use_graph = True
                     iteration_details["policy_enable_graph"] = True
-                if self._document_trees and iteration_details.get("raptor_chunks_added") is None:
+                if found_documents and iteration_details.get("raptor_chunks_added") is None:
                     try:
                         raptor_chunks = await self._retrieve_with_raptor(
-                            current_query, document_ids, iteration_chunks
+                            current_query, found_documents, iteration_chunks
                         )
                         if raptor_chunks:
                             iteration_chunks.extend(raptor_chunks)
@@ -2932,10 +2789,10 @@ class Orchestrator:
                     except Exception:
                         pass  # Planner may not support decomposition
 
-            if use_raptor and self._document_trees and iteration == 0:
+            if use_raptor and found_documents and iteration == 0:
                 try:
                     raptor_chunks = await self._retrieve_with_raptor(
-                        current_query, document_ids, iteration_chunks
+                        current_query, found_documents, iteration_chunks
                     )
                     if raptor_chunks:
                         iteration_chunks.extend(raptor_chunks)
@@ -3369,60 +3226,6 @@ class Orchestrator:
         # One random boundary per request delimits the retrieved passages.
         evidence_boundary = new_boundary()
 
-        # FLARE's added passages continue the numbering of the context the
-        # model was shown. A generation step starts the numbering after its
-        # own sources; afterwards the added chunks join the one ordered list.
-        flare_numbers: dict[str, int] = {}
-        flare_added: list[EvidenceChunk] = []
-
-        def start_flare_numbering(citation_payload: list[dict]) -> None:
-            flare_numbers.clear()
-            flare_added.clear()
-            for citation in citation_payload:
-                flare_numbers[str(citation.get("id"))] = int(citation["citation_number"])
-
-        def frame_flare_results(results: list) -> str:
-            """Frame FLARE's added passages with the same boundary and numbering as the main context."""
-            passages = []
-            added = self._source_screener.screen_chunks(Gatherer._to_chunks(list(results)))
-            for chunk in added:
-                number = flare_numbers.get(chunk.id)
-                if number is None:
-                    number = len(flare_numbers) + 1
-                    flare_numbers[chunk.id] = number
-                    flare_added.append(chunk)
-                passages.append({
-                    "number": number,
-                    "chunk_id": chunk.id,
-                    "title": chunk.title,
-                    "trust_level": chunk.trust_level,
-                    "body": chunk.snippet[:500],
-                })
-            return render_evidence_block(
-                passages,
-                evidence_boundary,
-                datamark_unverified=datamark_unverified,
-            )
-
-        def with_flare_passages(
-            citation_payload: list[dict], chunk_list: list[EvidenceChunk]
-        ) -> tuple[list[dict], list[EvidenceChunk]]:
-            """Number FLARE's added chunks after the shown sources, so existing numbers never move."""
-            if not flare_added:
-                return citation_payload, chunk_list
-            shown = len(citation_payload)
-            added_ids = {chunk.id for chunk in flare_added}
-            _, added_citations = self._compressor.format_passages(flare_added, redact=redactor.text)
-            for citation, chunk in zip(added_citations, flare_added, strict=True):
-                citation["citation_number"] = flare_numbers[chunk.id]
-                citation["trust_level"] = chunk.trust_level
-            merged_chunks = (
-                chunk_list[:shown]
-                + flare_added
-                + [chunk for chunk in chunk_list[shown:] if chunk.id not in added_ids]
-            )
-            return citation_payload + added_citations, merged_chunks
-
         def run_compression_step(
             step_name: str, chunk_list: list[EvidenceChunk]
         ) -> tuple[str, list[dict], list[EvidenceChunk]]:
@@ -3496,15 +3299,6 @@ class Orchestrator:
             )
             return context_text, citation_payload, ordered_chunks
 
-        enable_flare = bool(
-            self._config
-            and getattr(self._config.retrieval, "flare_generation", False)
-            and isinstance(self._retrieval, HybridRetrievalEngine)
-        )
-        # FLARE's own retrievals are registered as they come back.
-        retriever_for_flare = (
-            cast(HybridRetrievalEngine, redactor.retriever(self._retrieval)) if enable_flare else None
-        )
         enforce_evidence_contract = bool(
             self._config and getattr(self._config.retrieval, "enforce_evidence_contract", False)
         )
@@ -3515,14 +3309,10 @@ class Orchestrator:
             context_text: str,
             citation_payload: list[dict],
             conflict_text: str,
-            chunk_list: list[EvidenceChunk],
-            allow_flare: bool = True,
             extra_details: dict[str, Any] | None = None,
-        ) -> tuple[str, dict, list[dict], list[EvidenceChunk]]:
-            """Generate, then return the sources and chunks including any FLARE added."""
+        ) -> tuple[str, dict]:
             if on_stage:
                 on_stage(step_name)
-            start_flare_numbering(citation_payload)
             emit_progress(
                 step_name,
                 detail=f"Creating response with {len(citation_payload)} sources",
@@ -3544,11 +3334,6 @@ class Orchestrator:
                 "after every factual claim, for example [1]. Quote only text that supports a claim you are "
                 "making. Never invent dates or numbers; if the passages do not support something, say it is unknown."
             )
-            continue_instruction = (
-                "Provide just the next sentence of the answer, grounded in the knowledge base passages, "
-                "with the bracketed number of its source. Do not add claims without evidence."
-            )
-
             if provider is None:
                 # The framed block is model input. A person gets the passages
                 # without the boundary and label lines.
@@ -3606,103 +3391,55 @@ For each question:
                 )
 
                 try:
-                    if enable_flare and retriever_for_flare is not None and history:
-                        # Neither FLARE path takes the history; the response says so.
-                        flare_report = current_screening_report()
-                        if flare_report is not None:
-                            flare_report.history_skipped_by_flare = True
-                    if allow_flare and enable_flare and retriever_for_flare is not None:
-                        flare_kwargs = {
-                            "query": query,
-                            "initial_context": context_text,
-                            "provider": provider,
-                            "retriever": retriever_for_flare,
-                            "document_ids": document_ids,
-                            "system_prompt": system_prompt,
-                            "answer_instruction": strict_instruction,
-                            "continue_instruction": continue_instruction,
-                            "result_filter": self._source_screener.screen_results,
-                            "context_formatter": frame_flare_results,
-                        }
-                        if on_token is not None:
-                            flare_result = await self._flare_generator.generate_streaming_with_flare(
-                                on_token=on_token,
-                                **flare_kwargs,
-                            )
-                        else:
-                            flare_result = await self._flare_generator.generate_with_flare(**flare_kwargs)
-                        answer = flare_result.answer
-                        gen_details["mode"] = "flare"
-                        gen_details["status"] = "success"
-                        gen_details["flare_retrievals"] = flare_result.total_retrievals
-                        gen_details["flare_chunks_used"] = flare_result.total_chunks_used
-                        gen_details["flare_steps"] = len(flare_result.steps)
-                    else:
-                        if enable_flare and retriever_for_flare is not None:
-                            answer = await self._run_uncertainty_monitored_generation(
-                                provider=provider,
-                                system_prompt=system_prompt,
-                                user_prompt=user_prompt,
-                                retriever=retriever_for_flare,
-                                document_ids=document_ids,
-                                context_text=context_text,
-                                query=query,
-                                strict_instruction=strict_instruction,
-                                continue_instruction=continue_instruction,
-                                gen_details=gen_details,
-                                context_formatter=frame_flare_results,
-                                clip=redactor.clip,
-                            )
-                        else:
-                            messages = [
-                                {"role": "system", "content": system_prompt},
-                            ]
-                            # History and memory were accepted under the screening
-                            # the request started with. If it moved since, send neither.
-                            screening_moved = self._screening_changed_during_request()
-                            request_report = current_screening_report()
-                            if history and request_report is not None:
-                                answers = sum(1 for turn in history if turn.get("role") == "assistant")
-                                if not screening_moved:
-                                    if request_report.history_left_out:
-                                        # An earlier call left these turns out and
-                                        # this one sends them: no longer withheld.
-                                        request_report.history_left_out = False
-                                        request_report.history_turns_withheld -= answers
-                                    request_report.history_sent = True
-                                elif not request_report.history_sent and not request_report.history_left_out:
-                                    # No model call of this request received these
-                                    # turns. Reported, in the response and in the
-                                    # trace, so a client can mark them.
-                                    request_report.history_left_out = True
-                                    request_report.history_turns_withheld += answers
-                            if memory_context and not screening_moved:
-                                messages.append({"role": "system", "content": memory_context})
-                            # Inject history if available (Phase 12)
-                            if history and not screening_moved:
-                                for turn in history:
-                                    role = turn.get("role", "user")
-                                    content = turn.get("content", "")
-                                    if role in ("user", "assistant") and content:
-                                        messages.append({"role": role, "content": content})
+                    messages = [
+                        {"role": "system", "content": system_prompt},
+                    ]
+                    # History and memory were accepted under the screening
+                    # the request started with. If it moved since, send neither.
+                    screening_moved = self._screening_changed_during_request()
+                    request_report = current_screening_report()
+                    if history and request_report is not None:
+                        answers = sum(1 for turn in history if turn.get("role") == "assistant")
+                        if not screening_moved:
+                            if request_report.history_left_out:
+                                # An earlier call left these turns out and
+                                # this one sends them: no longer withheld.
+                                request_report.history_left_out = False
+                                request_report.history_turns_withheld -= answers
+                            request_report.history_sent = True
+                        elif not request_report.history_sent and not request_report.history_left_out:
+                            # No model call of this request received these
+                            # turns. Reported, in the response and in the
+                            # trace, so a client can mark them.
+                            request_report.history_left_out = True
+                            request_report.history_turns_withheld += answers
+                    if memory_context and not screening_moved:
+                        messages.append({"role": "system", "content": memory_context})
+                    # Inject history if available (Phase 12)
+                    if history and not screening_moved:
+                        for turn in history:
+                            role = turn.get("role", "user")
+                            content = turn.get("content", "")
+                            if role in ("user", "assistant") and content:
+                                messages.append({"role": role, "content": content})
 
-                            messages.append({"role": "user", "content": user_prompt})
-                            if on_token is not None:
-                                answer_chunks: list[str] = []
-                                try:
-                                    async for chunk in provider.chat_stream(messages):
-                                        answer_chunks.append(chunk)
-                                        on_token(chunk)
-                                except NotImplementedError:
-                                    answer = await provider.chat(messages)
-                                    on_token(answer)
-                                    gen_details["streaming"] = False
-                                else:
-                                    answer = "".join(answer_chunks)
-                                    gen_details["streaming"] = True
-                            else:
-                                answer = await provider.chat(messages)
-                        gen_details["status"] = "success"
+                    messages.append({"role": "user", "content": user_prompt})
+                    if on_token is not None:
+                        answer_chunks: list[str] = []
+                        try:
+                            async for chunk in provider.chat_stream(messages):
+                                answer_chunks.append(chunk)
+                                on_token(chunk)
+                        except NotImplementedError:
+                            answer = await provider.chat(messages)
+                            on_token(answer)
+                            gen_details["streaming"] = False
+                        else:
+                            answer = "".join(answer_chunks)
+                            gen_details["streaming"] = True
+                    else:
+                        answer = await provider.chat(messages)
+                    gen_details["status"] = "success"
                 except ProviderError:
                     answer = PUBLIC_PROVIDER_ERROR_MESSAGE
                     gen_details["status"] = "error"
@@ -3711,11 +3448,8 @@ For each question:
             # A failed generation's held-back tail is dropped, not flushed.
             redactor.end_token_stream(discard=gen_details.get("status") == "error")
             redactor.register(answer)
-            citation_payload, chunk_list = with_flare_passages(citation_payload, chunk_list)
-            if flare_added:
-                gen_details["flare_sources_added"] = len(flare_added)
             record_step(self._make_step(step_name, gen_start, gen_start_time, gen_details))
-            return answer, gen_details, citation_payload, chunk_list
+            return answer, gen_details
 
         # Step 3: Context Compression (new!)
         context, citations, chunks = run_compression_step("compression", chunks)
@@ -3773,13 +3507,11 @@ For each question:
                 thinking_details,
                 status=thinking_status,
             ))
-            answer, gen_details, citations, chunks = await run_generation_step(
+            answer, gen_details = await run_generation_step(
                 "generation",
                 context,
                 citations,
                 conflict_instruction,
-                chunks,
-                allow_flare=True,
             )
         elif thinking_outline_mode == "async":
             thinking_start_time = datetime.now(UTC)
@@ -3797,13 +3529,11 @@ For each question:
                 )
             )
             try:
-                answer, gen_details, citations, chunks = await run_generation_step(
+                answer, gen_details = await run_generation_step(
                     "generation",
                     context,
                     citations,
                     conflict_instruction,
-                    chunks,
-                    allow_flare=True,
                 )
             except BaseException:
                 if not thinking_task.done():
@@ -3858,13 +3588,11 @@ For each question:
                 },
                 status="skipped",
             ))
-            answer, gen_details, citations, chunks = await run_generation_step(
+            answer, gen_details = await run_generation_step(
                 "generation",
                 context,
                 citations,
                 conflict_instruction,
-                chunks,
-                allow_flare=True,
             )
         no_generator_reason = _no_generator_reason(gen_details)
         # The text is then an error message: nothing below may judge, repair, retry or save it.
@@ -3992,13 +3720,11 @@ For each question:
                 )
                 conflict_result = self._conflict_detector.detect(chunks)
                 conflict_instruction = _build_conflict_instruction(conflict_result)
-                answer, retry_gen_details, citations, chunks = await run_generation_step(
+                answer, retry_gen_details = await run_generation_step(
                     f"generation_contract_retry_{contract_retries}",
                     context,
                     citations,
                     conflict_instruction,
-                    chunks,
-                    allow_flare=False,
                 )
                 if retry_gen_details.get("status") == "error":
                     # The model stopped answering. Keep the draft and its check results.
@@ -4168,13 +3894,11 @@ For each question:
 
             if on_stage:
                 on_stage("generation_retry")
-            answer, retry_gen_details, citations, chunks = await run_generation_step(
+            answer, retry_gen_details = await run_generation_step(
                 "generation_retry",
                 context,
                 citations,
                 conflict_instruction,
-                chunks,
-                allow_flare=False,
                 extra_details={"retry": True},
             )
             if retry_gen_details.get("status") == "error":
@@ -4363,7 +4087,6 @@ For each question:
             retrieval_mode = "graph"
         elif total_raptor_chunks:
             retrieval_mode = "raptor"
-        flare_retrievals = int(gen_details.get("flare_retrievals", 0)) if gen_details else 0
         firewall_pass_rate = firewall_details.get("pass_rate", 1.0)
         confidence_block = build_confidence_block(
             reflection_confidence=reflection_result.confidence if reflection_result else None,
@@ -4412,7 +4135,6 @@ For each question:
                 "embedding_cache_misses": embedding_cache_misses,
                 "retrieval_mode": retrieval_mode,
                 "retrieval_backend": retrieval_backend,
-                "flare_retrievals": flare_retrievals,
                 "firewall_pass_rate": firewall_pass_rate,
                 "quality_rating": reflection_result.quality.value if reflection_result else "unknown",
                 "answer_quality": reflection_result.quality.value if reflection_result else "unknown",
@@ -4462,7 +4184,6 @@ For each question:
                 "embedding_cache_hits": embedding_cache_hits,
                 "embedding_cache_misses": embedding_cache_misses,
                 "retrieval_mode": retrieval_mode,
-                "flare_retrievals": flare_retrievals,
                 "firewall_pass_rate": firewall_pass_rate,
                 "quality_rating": reflection_result.quality.value if reflection_result else "unknown",
                 "answer_quality": reflection_result.quality.value if reflection_result else "unknown",
@@ -5140,7 +4861,6 @@ Be helpful, accurate, and concise."""
             if not task.done():
                 task.cancel()
         self._active_tasks.clear()
-        await self._flare_generator.stop()
         if hasattr(self._artifact_builder, "stop"):
             await self._artifact_builder.stop()
 

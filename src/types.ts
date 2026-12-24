@@ -100,7 +100,6 @@ export type RetrievalDefaults = {
     chunk_size: number;
     chunk_overlap: number;
     planner_mode: "simple" | "smart";
-    flare_generation?: boolean;
     enforce_evidence_contract?: boolean;
     multi_resolution?: boolean;
     recency_weight?: number;
@@ -738,7 +737,7 @@ export type ChatTurn = {
     history_not_sent?: HistoryNotSentReason;
 };
 
-export type HistoryNotSentReason = "flare_generation" | "screening" | "no_generation_call";
+export type HistoryNotSentReason = "screening" | "no_generation_call";
 
 export type ChatSession = {
     id: string;
@@ -821,7 +820,7 @@ export const PRESET_DEFINITIONS: PresetInfo[] = [
         level: "thorough",
         name: "Thorough",
         description: "Deep research",
-        features: ["FLARE", "RAPTOR", "Iterative"],
+        features: ["RAPTOR", "Iterative"],
     },
     {
         level: "ultra_accurate",

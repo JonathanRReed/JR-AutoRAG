@@ -105,7 +105,6 @@ def _build_orchestrator(
         planner_mode="simple",
         multi_resolution=False,
         enforce_evidence_contract=False,
-        flare_generation=False,
         thinking_outline_mode="off",
         merge_adjacent_chunks=True,
         enable_local_span_bridge=True,

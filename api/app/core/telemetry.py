@@ -459,24 +459,6 @@ class TelemetryStore:
 
             return dist
 
-    def get_flare_trigger_rate(self) -> float:
-        """Percentage of queries where FLARE triggered mid-generation retrieval."""
-        with self._lock:
-            if not self._traces:
-                return 0.0
-
-            flare_count = 0
-            for trace in self._traces:
-                for step in trace.steps:
-                    if step.name == "flare" and step.details.get("retrievals_triggered", 0) > 0:
-                        flare_count += 1
-                        break
-                    if trace.metrics.get("flare_retrievals", 0) > 0:
-                        flare_count += 1
-                        break
-
-            return flare_count / len(self._traces)
-
     def get_hallucination_pass_rate(self) -> float:
         """Average hallucination firewall pass rate."""
         with self._lock:
@@ -501,7 +483,6 @@ class TelemetryStore:
             "stage_latency_breakdown": self.get_stage_latency_breakdown(),
             "stage_latency_percentiles": self.get_stage_latency_percentiles(),
             "retrieval_mode_distribution": self.get_retrieval_mode_distribution(),
-            "flare_trigger_rate": self.get_flare_trigger_rate(),
             "hallucination_pass_rate": self.get_hallucination_pass_rate(),
         })
         return base

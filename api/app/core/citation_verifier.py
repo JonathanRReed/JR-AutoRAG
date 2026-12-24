@@ -77,7 +77,7 @@ class CitationVerifier:
 
     CITATION_PATTERNS = [
         r'\[Source:\s*(\d+)\]',
-        r'\[(\d+)\]',
+        r'\[(\d{1,3})\]',  # [2024] is a year, not a source
         r'\(Doc:\s*([^\)]+)\)',
         r'\(Source:\s*([^\)]+)\)',
         r'ChunkID:\s*([^\s\]\)]+)',

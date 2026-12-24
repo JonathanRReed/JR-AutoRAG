@@ -7,7 +7,6 @@ import pytest
 from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
 from app.core.documents import DocumentStore
-from app.core.flare import FLAREGenerator
 from app.core.gatherer import Gatherer
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.memory import ConversationMemory
@@ -69,7 +68,7 @@ class Pipeline:
         engine.build()
         config = AppConfig(retrieval=RetrievalDefaults(**{
             "embedding_model": "", "use_reranking": False, "planner_mode": "simple", "multi_resolution": False,
-            "enforce_evidence_contract": False, "flare_generation": False, **retrieval,
+            "enforce_evidence_contract": False, **retrieval,
         }))
         self.memory = ConversationMemory()
         self.orchestrator = Orchestrator(
@@ -87,11 +86,10 @@ class Pipeline:
         return [row[0] if isinstance(row[0], str) else row[0].decode() for row in rows]
 
 
-@pytest.mark.parametrize("flare", [True, False])
 @pytest.mark.parametrize("contract", [True, False])
 @pytest.mark.parametrize("stream", [True, False])
-async def test_a_failure_is_shown_once_and_saved_nowhere(tmp_path, monkeypatch, flare, contract, stream):
-    pipeline = Pipeline(tmp_path, monkeypatch, flare_generation=flare, enforce_evidence_contract=contract)
+async def test_a_failure_is_shown_once_and_saved_nowhere(tmp_path, monkeypatch, contract, stream):
+    pipeline = Pipeline(tmp_path, monkeypatch, enforce_evidence_contract=contract)
     tokens = (lambda token: None) if stream else None
     down = Provider(ProviderError("connection refused by 10.1.2.3"))
     failed = await pipeline.ask(down, conversation_id="c", on_token=tokens)
@@ -148,11 +146,3 @@ async def test_a_retry_that_fails_keeps_the_first_draft(tmp_path, monkeypatch):
     assert result["answer"].startswith(UNSUPPORTED)
     assert result["confidence"]["overall"] > 0.0, "a model wrote this answer"
     assert result["sources"]
-
-
-async def test_flare_raises_without_the_cause(tmp_path):
-    with pytest.raises(ProviderError) as caught:
-        await FLAREGenerator().generate_with_flare(
-            query="q", initial_context="c", provider=Provider(RuntimeError("SECRET_DETAIL")), retriever=None,
-        )
-    assert "SECRET_DETAIL" not in str(caught.value)

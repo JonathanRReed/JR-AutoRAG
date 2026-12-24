@@ -5,7 +5,7 @@ Covers:
 2. Confidence calibration (no assertive bonus), ConflictDetector fixes & taxonomy, Abstention RRF/logit handling
 3. Orchestrator concurrency-safe routing/caching, derived artifact sync, HyDE gating & iter-0, deduped iterations,
    step variable leak, build_no_evidence_answer, G1 context slice, post-retry verification, cancellation & stop()
-4. Providers shared-client pooling & SSE streaming, FLARE sentence streaming/isolation/sanitization,
+4. Providers shared-client pooling & SSE streaming,
    DOCX tables + PDF fast-path, OCR single-pass + last_page, directive zero-width normalization, screener LRU
 """
 
@@ -29,7 +29,6 @@ from app.core.conflict_detector import ConflictDetector
 from app.core.directive_detector import detect_assistant_directives
 from app.core.documents import Document, DocumentStore
 from app.core.evidence_contract import EvidenceContract
-from app.core.flare import FLAREConfig, FLAREGenerator
 from app.core.gatherer import EvidenceChunk, Gatherer
 from app.core.hallucination_firewall import HallucinationFirewall
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
@@ -39,7 +38,6 @@ from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
 from app.core.providers import (
-    ProviderError,
     CloudProvider,
     LMStudioProvider,
     ProviderFactory,
@@ -51,8 +49,7 @@ from app.core.query_mode import QueryMode
 from app.core.reflection import AnswerQuality, ReflectionResult
 from app.core.smart_planner import PlanStep, QueryType, RetrievalPlan, SmartPlanner
 from app.core.source_screening import SourceScreener
-from app.core.telemetry import PUBLIC_PROVIDER_ERROR_MESSAGE, TelemetryStore
-from app.core.uncertainty_monitor import UncertaintyMonitor
+from app.core.telemetry import TelemetryStore
 from app.schemas.config import AppConfig, ProviderConfig, RetrievalDefaults
 from app.schemas.query import QueryResponse
 
@@ -90,7 +87,6 @@ def _build_orchestrator(tmp_path, monkeypatch, docs, **retrieval_overrides):
         planner_mode="simple",
         multi_resolution=False,
         enforce_evidence_contract=False,
-        flare_generation=False,
     )
     settings.update(retrieval_overrides)
     config = AppConfig(retrieval=RetrievalDefaults(**settings))
@@ -245,25 +241,6 @@ class TestFaithfulnessAndSourceSpans:
 
 
 class TestCalibrationConflictAndAbstention:
-    def test_uncertainty_monitor_no_assertive_inversion_and_coverage_scales(self):
-        monitor = UncertaintyMonitor()
-        neutral = "The contract renewal period is thirty calendar days from notice."
-        assertive = "Definitely, obviously, clearly the contract renewal period is thirty calendar days from notice."
-        hedged = "Maybe, perhaps I am not sure, it might be thirty calendar days."
-
-        s_neutral = monitor.estimate(neutral)
-        s_assertive = monitor.estimate(assertive)
-        s_hedged = monitor.estimate(hedged)
-
-        # Assertive filler must NOT boost confidence above neutral prose
-        assert s_assertive.aggregate <= s_neutral.aggregate
-        # Hedged prose must still be penalized
-        assert s_hedged.aggregate < s_neutral.aggregate
-        # Grounding/evidence coverage drives confidence upward
-        s_low_cov = monitor.estimate(neutral, evidence_coverage=0.1)
-        s_high_cov = monitor.estimate(neutral, evidence_coverage=0.95)
-        assert s_high_cov.aggregate > s_low_cov.aggregate + 0.4
-
     def test_conflict_detector_fixes_negation_fp_multi_numbers_and_taxonomy(self):
         detector = ConflictDetector()
 
@@ -736,11 +713,11 @@ class TestOrchestratorUpgrades:
 
 
 # =============================================================================
-# 4. Providers Pooling & SSE, FLARE, Ingest DOCX/PDF, OCR, Directive & Screener
+# 4. Providers Pooling & SSE, Ingest DOCX/PDF, OCR, Directive & Screener
 # =============================================================================
 
 
-class TestProvidersFlareIngestOcrScreening:
+class TestProvidersIngestOcrScreening:
     @pytest.mark.asyncio
     @respx.mock
     async def test_providers_reuse_shared_client_and_stream_sse(self):
@@ -770,55 +747,6 @@ class TestProvidersFlareIngestOcrScreening:
         assert cloud_tokens == ["Hello", " world"]
         assert get_shared_client() is shared
         await close_shared_client()
-
-    @pytest.mark.asyncio
-    async def test_flare_sentence_streaming_per_call_cancel_and_sanitized_errors(self):
-        flare = FLAREGenerator(FLAREConfig(confidence_threshold=0.1, max_retrievals=1))
-
-        class MultiSentenceProvider:
-            async def chat(self, messages, **kwargs):
-                return "First verified fact [1]. Second verified fact [2]."
-
-        class DummyRetriever:
-            async def query(self, *args, **kwargs):
-                return []
-
-        emitted: list[str] = []
-        result = await flare.generate_streaming_with_flare(
-            query="facts?",
-            initial_context="ctx",
-            provider=MultiSentenceProvider(),
-            retriever=DummyRetriever(),
-            on_token=emitted.append,
-        )
-        # Sentence-by-sentence streaming (2 chunks), NOT 1-char-at-a-time
-        assert len(emitted) == 2
-        assert "".join(emitted) == result.answer
-
-        # Per-call cancellation does not affect another concurrent call
-        cancel_a = asyncio.Event()
-        cancel_a.set()
-        res_a = await flare.generate_with_flare(
-            query="q", initial_context="c", provider=MultiSentenceProvider(),
-            retriever=DummyRetriever(), cancel_event=cancel_a,
-        )
-        res_b = await flare.generate_with_flare(
-            query="q", initial_context="c", provider=MultiSentenceProvider(),
-            retriever=DummyRetriever(),
-        )
-        assert res_a.answer == ""
-        assert "First verified fact" in res_b.answer
-
-        # Error sanitization
-        class FailingProvider:
-            async def chat(self, messages, **kwargs):
-                raise RuntimeError("INTERNAL_SECRET_STACK_DETAIL_12345")
-
-        with pytest.raises(ProviderError) as caught:
-            await flare.generate_with_flare(
-                query="q", initial_context="c", provider=FailingProvider(), retriever=DummyRetriever()
-            )
-        assert str(caught.value) == PUBLIC_PROVIDER_ERROR_MESSAGE
 
     def test_ingest_docx_extracts_paragraphs_and_tables_and_skips_pdftotext_on_high_conf(self, tmp_path, monkeypatch):
         store = DocumentStore(tmp_path / "docs.db")

@@ -324,8 +324,6 @@ def get_active_preset(container: ServiceContainer = Depends(get_container)):
             score += 1
         if current.graph == preset.graph:
             score += 1
-        if current.flare_generation == preset.flare_generation:
-            score += 1
         if current.enforce_evidence_contract == preset.enforce_evidence_contract:
             score += 1
 
@@ -339,7 +337,6 @@ def get_active_preset(container: ServiceContainer = Depends(get_container)):
             "reranking": current.use_reranking,
             "raptor": current.raptor,
             "graph": current.graph,
-            "flare": current.flare_generation,
             "evidence_contract": current.enforce_evidence_contract,
         }
     }

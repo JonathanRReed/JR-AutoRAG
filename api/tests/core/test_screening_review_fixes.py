@@ -122,7 +122,7 @@ def build_pipeline(tmp_path, monkeypatch, documents, **retrieval_overrides):
     settings = dict(
         embedding_model="", use_reranking=False, dense_k=6, sparse_k=6,
         rerank_pool=10, top_n=6, planner_mode="simple", multi_resolution=False,
-        enforce_evidence_contract=False, flare_generation=False,
+        enforce_evidence_contract=False,
     )
     settings.update(retrieval_overrides)
     config = AppConfig(retrieval=RetrievalDefaults(**settings))
@@ -1014,26 +1014,6 @@ def test_query_routes_return_a_proof_and_accept_history_from_older_clients(query
 
 
 # --- Issue #213: the response says when the earlier turns were not sent -------------
-
-
-@pytest.mark.asyncio
-async def test_flare_generation_does_not_send_history_and_says_so(tmp_path, monkeypatch):
-    orchestrator, provider, _ = build_pipeline(tmp_path, monkeypatch, [("rules", "Lending rules", ORDINARY_TEXT)])
-    provider.answer = STALE_ANSWER
-    first = await ask(orchestrator)
-    assert first["screening_proof"]
-
-    orchestrator._config.retrieval.flare_generation = True
-    provider.calls.clear()
-    provider.answer = ANSWER
-    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
-
-    assert generator_calls(provider), "fixture: a generation call ran"
-    assert STALE_MARKER not in provider.all_text()
-    assert QUESTION not in provider.all_text()
-    assert follow["history_turns_withheld"] == []
-    assert follow["history_sent"] is False
-    assert follow["history_not_sent_reason"] == "flare_generation"
 
 
 @pytest.mark.asyncio

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Follow-up questions work, and lists stay lists
+
+With the shipped settings, a feature called FLARE sat between your question and the answer. It searched again in the middle of an answer and never saw the earlier turns of the chat. It is gone.
+
+- **Follow-up questions.** The earlier turns of the chat now reach the model and the search, so "and who do they ask for it?" is answered about the thing you just asked about. Before, a new install, Thorough and Ultra Accurate dropped them. An earlier answer still has to pass the screening proof first.
+- **Lists and tables.** Line breaks are kept. FLARE joined every sentence with a space, which turned a list or a table into one long line.
+- **Only documents the search found.** When the search result looked weak, the model was also given an overview of every document in the library. It now gets an overview only of documents the search found.
+- **A year in brackets is not a source.** `[2024]` in an answer was read as a citation of source 2024 and reported as a broken one. A source number has at most three digits.
+- **Old settings still load.** A saved `flare_generation` is ignored. `metrics.flare_retrievals`, the FLARE trigger rate in the monitoring endpoints and the `flare_generation` value of `history_not_sent_reason` are gone.
+
 ### Opening the console contacts nobody else
 
 - **Answers no longer load pictures.** An answer that names one shows "Picture not loaded" and its description. The page also carries a content policy that accepts pictures, fonts and scripts only from the console itself, both under `bun start` and when `dist/` is served by another host.

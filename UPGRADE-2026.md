@@ -145,7 +145,7 @@ After this upgrade session, the codebase has:
 - Heuristic contextual enrichment as default; no measured Anthropic-equivalent claim
 - **MMR diversity** with embedding cosine similarity
 - Pluggable OCR router with `off/auto/vision/dedicated/hybrid` policies
-- Hierarchy/RAPTOR, GraphRAG, memory, HyDE, FLARE, Self-RAG
+- Hierarchy/RAPTOR, GraphRAG, memory, HyDE, Self-RAG
 - Citation verification, hallucination firewall, evidence contracts
 - Citation ID checks do not prove that a source entails each answer claim;
   current firewall/quality metrics are heuristic and need independent evaluation

@@ -211,18 +211,18 @@ KINDS = {
 }
 
 EXPECTED: dict[str, dict] = {
-    "plain fact": {"calls": "plan gate judge answer", "searches": 2, "passages": 23, "chars": 11101},
-    "short right answer": {"calls": "plan gate judge answer answer answer", "searches": 4, "passages": 18, "chars": 9222},
-    "right paraphrase": {"calls": "plan gate answer", "searches": 4, "passages": 8, "chars": 5221},
-    "how-to": {"calls": "plan gate judge answer", "searches": 1, "passages": 18, "chars": 9225},
-    "list": {"calls": "plan gate judge answer answer answer answer", "searches": 6, "passages": 20, "chars": 9869},
-    "comparison": {"calls": "plan gate judge judge judge answer", "searches": 5, "passages": 22, "chars": 9941},
-    "not in the documents": {"calls": "plan gate judge answer answer answer answer answer answer answer answer", "searches": 7, "passages": 18, "chars": 9122},
-    "bracketed year": {"calls": "plan gate judge answer answer answer repair repair", "searches": 4, "passages": 14, "chars": 7363},
-    "greeting": {"calls": "plan gate answer", "searches": 2, "passages": 8, "chars": 5191},
-    "follow-up": {"calls": "plan gate judge answer answer answer", "searches": 3, "passages": 18, "chars": 9142, "history in prompt": False, "history in search": False},
-    "28 documents": {"calls": "plan gate judge answer", "searches": 2, "passages": 71, "chars": 25500, "unrelated in prompt": 24},
-    "after a provider failure": {"calls": "plan gate judge answer", "searches": 2, "passages": 23, "chars": 11101, "first confidence": 0.0, "second answer": "Permanent employees receive 25 days of annual leave each year [1]."},
+    "plain fact": {"calls": "plan gate judge answer", "searches": 2, "passages": 21, "chars": 10663},
+    "short right answer": {"calls": "plan gate judge answer answer answer", "searches": 4, "passages": 12, "chars": 7656},
+    "right paraphrase": {"calls": "plan gate", "searches": 3, "passages": 0, "chars": 0},
+    "how-to": {"calls": "plan gate judge answer", "searches": 1, "passages": 12, "chars": 7659},
+    "list": {"calls": "plan gate judge answer answer answer", "searches": 6, "passages": 16, "chars": 8883},
+    "comparison": {"calls": "plan gate judge judge judge answer", "searches": 5, "passages": 20, "chars": 9503},
+    "not in the documents": {"calls": "plan gate judge answer answer answer", "searches": 4, "passages": 12, "chars": 7431},
+    "bracketed year": {"calls": "plan gate judge answer answer answer", "searches": 4, "passages": 8, "chars": 5679},
+    "greeting": {"calls": "plan gate", "searches": 2, "passages": 0, "chars": 0},
+    "follow-up": {"calls": "plan gate judge answer", "searches": 1, "passages": 16, "chars": 8937, "history in prompt": True, "history in search": True},
+    "28 documents": {"calls": "plan gate judge answer", "searches": 2, "passages": 21, "chars": 10663, "unrelated in prompt": 0},
+    "after a provider failure": {"calls": "plan gate judge answer", "searches": 2, "passages": 21, "chars": 10663, "first confidence": 0.0, "second answer": "Permanent employees receive 25 days of annual leave each year [1]."},
     "same question again": {"calls": "", "searches": 0, "passages": 0, "chars": 0},
 }
 

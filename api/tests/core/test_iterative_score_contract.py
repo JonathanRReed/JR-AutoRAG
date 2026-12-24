@@ -85,7 +85,6 @@ def pipeline(tmp_path, monkeypatch):
     config = AppConfig(retrieval=RetrievalDefaults(
         embedding_model="", use_reranking=False, dense_k=2, sparse_k=2,
         compression=False, multi_resolution=False, enforce_evidence_contract=False,
-        flare_generation=False,
     ))
     orchestrator = Orchestrator(Planner(config), engine, Gatherer(engine),
                               ProviderFactory(), TelemetryStore(tmp_path / "traces.json"))

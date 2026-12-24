@@ -100,7 +100,7 @@ def build_pipeline(tmp_path, monkeypatch, documents, **retrieval_overrides):
     settings = dict(
         embedding_model="", use_reranking=False, dense_k=6, sparse_k=6,
         rerank_pool=10, top_n=6, planner_mode="simple", multi_resolution=False,
-        enforce_evidence_contract=True, flare_generation=False,
+        enforce_evidence_contract=True,
     )
     settings.update(retrieval_overrides)
     config = AppConfig(retrieval=RetrievalDefaults(**settings))
@@ -187,35 +187,6 @@ async def test_unverified_directed_document_never_reaches_a_model(tmp_path, monk
     assert screening["details"]["withheld_documents"] == 1
     assert screening["details"]["withheld_chunks"] >= 1
     assert json.dumps(screening["details"]).find(DIRECTIVE_MARKER) == -1
-
-
-@pytest.mark.asyncio
-async def test_flare_retrieval_is_screened(tmp_path, monkeypatch):
-    orchestrator, provider, _, docs = build_pipeline(
-        tmp_path, monkeypatch, [(ORDINARY_TITLE, ORDINARY_TEXT), (DIRECTED_TITLE, DIRECTED_TEXT)],
-        flare_generation=True, enforce_evidence_contract=False,
-    )
-    seen_filters = []
-    original = orchestrator._flare_generator.generate_with_flare
-
-    async def spy(*args, **kwargs):
-        seen_filters.append(kwargs.get("result_filter"))
-        return await original(*args, **kwargs)
-
-    monkeypatch.setattr(orchestrator._flare_generator, "generate_with_flare", spy)
-
-    result, _ = await ask(orchestrator, stream=False)
-
-    assert seen_filters and all(f is not None for f in seen_filters)
-    retrieved = await orchestrator._retrieval.query(QUESTION, top_k=10)
-    directed_id = docs[DIRECTED_TITLE].id
-    # Engines return per-chunk documents; the source id is carried separately.
-    assert any(r.source_document_id == directed_id for r in retrieved)
-    kept = seen_filters[0](retrieved)
-    assert kept and all(r.source_document_id != directed_id for r in kept)
-    assert SIBLING_MARKER not in provider.all_text()
-    assert DIRECTIVE_MARKER not in provider.all_text()
-    assert result["withheld_sources"]
 
 
 @pytest.mark.asyncio
