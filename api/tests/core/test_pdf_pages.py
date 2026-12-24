@@ -1,7 +1,10 @@
 """A PDF is read page by page, and pages that were not read are named."""
 
 import io
+import os
 import shutil
+import stat
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -21,6 +24,7 @@ from app.core.pdf_pages import (
     read_pdf_pages,
     reading_warnings,
 )
+from app.schemas.config import OCRSettings, ProviderConfig
 
 COVER = "Annual report of the harbour office. " * 20  # about 600 letters, enough to look like a full read
 needs_tesseract = pytest.mark.skipif(
@@ -134,9 +138,16 @@ def test_typed_text_is_given_up_only_for_clearly_more():
     assert settle(PdfPage(1, "Scanned with an app"), "The whole letter. " * 20, 0.8).state == "ocr"
 
 
-@needs_tesseract
 def test_a_page_that_renders_as_a_dot_is_unread(monkeypatch):
-    monkeypatch.setattr(ocr, "_get_convert_from_bytes", lambda: lambda *a, **k: [Image.new("L", (1, 1))])
+    from pathlib import Path
+
+    def render_dot(cmd, **kwargs):
+        Image.new("L", (1, 1)).save(Path(f"{cmd[-1]}.png"), format="PNG")
+        return Mock(returncode=0)
+
+    monkeypatch.setattr(ocr.shutil, "which", lambda name: "/usr/bin/pdftoppm" if name == "pdftoppm" else None)
+    monkeypatch.setattr(ocr.subprocess, "run", render_dot)
+    monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
     _, meta = read(pdf(("scan", "The mooring fee is 340 euros")))
     assert meta["pages_unread"] == "1"
 
@@ -365,3 +376,272 @@ def test_password_protected_pdf_cannot_be_opened_and_gives_warning():
     assert reading_warnings({"extraction_method": "pdf_failed", "pages_total": "0"}) == [
         "This PDF could not be read. It may be damaged or protected with a password."
     ]
+
+
+@needs_tesseract
+def test_huge_page_render_is_size_capped():
+    writer = PdfWriter()
+    writer.add_blank_page(width=14400, height=14400)
+    buf = io.BytesIO()
+    writer.write(buf)
+    image = ocr._render_page(buf.getvalue(), 1)
+    try:
+        assert max(image.size) <= ocr.MAX_RENDER_PIXELS
+    finally:
+        image.close()
+
+
+def test_render_timeout_kills_child_cleans_temp_files_and_marks_only_that_page_unread(tmp_path, monkeypatch):
+    work_tmp = tmp_path / "scratch"
+    work_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(work_tmp))
+    pid_file = tmp_path / "hung.pid"
+    good_png = tmp_path / "good.png"
+    Image.new("L", (200, 200), 255).save(good_png, format="PNG")
+
+    fake_pdftoppm = tmp_path / "pdftoppm"
+    fake_pdftoppm.write_text(
+        "#!/bin/sh\n"
+        'page=""\n'
+        'prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [ "$prev" = "-f" ]; then page="$arg"; fi\n'
+        '  prev="$arg"\n'
+        '  last="$arg"\n'
+        "done\n"
+        'if [ "$page" = "1" ]; then\n'
+        f'  echo $$ > "{pid_file}"\n'
+        '  echo partial > "${last}.png"\n'
+        "  exec sleep 30\n"
+        "fi\n"
+        f'cp "{good_png}" "${{last}}.png"\n',
+        encoding="utf-8",
+    )
+    fake_pdftoppm.chmod(fake_pdftoppm.stat().st_mode | stat.S_IXUSR)
+
+    real_which = shutil.which
+    monkeypatch.setattr(
+        ocr.shutil,
+        "which",
+        lambda name: str(fake_pdftoppm) if name == "pdftoppm" else real_which(name),
+    )
+    monkeypatch.setattr(ocr, "PAGE_TIMEOUT_SECONDS", 0.25)
+    monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
+    monkeypatch.setattr(
+        ocr.TesseractOCRProvider,
+        "read_page",
+        lambda self, image: ocr.OCRPage("Recovered page two text", 0.9, "dedicated_ocr", "tesseract"),
+    )
+
+    router = ocr.OCRRouter(OCRSettings(policy="dedicated_ocr"))
+    pages = router.read(
+        b"%PDF-1.4 dummy",
+        [PdfPage(1, picture_pixels=2_000_000), PdfPage(2, picture_pixels=2_000_000)],
+    )
+    assert [p.state for p in pages] == ["unread", "ocr"]
+    assert pages[1].text == "Recovered page two text"
+
+    hung_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(hung_pid, 0)
+    assert list(work_tmp.iterdir()) == []
+
+
+def test_pdf_written_once_per_read(tmp_path, monkeypatch):
+    seen_sources: list[str] = []
+    good_png = tmp_path / "good.png"
+    Image.new("L", (200, 200), 255).save(good_png, format="PNG")
+
+    def fake_run(cmd, **kwargs):
+        # Last two args are <pdf_path> <out_prefix>
+        seen_sources.append(str(cmd[-2]))
+        Path(f"{cmd[-1]}.png").write_bytes(good_png.read_bytes())
+        return Mock(returncode=0)
+
+    from pathlib import Path
+
+    monkeypatch.setattr(ocr.shutil, "which", lambda name: "/usr/bin/pdftoppm" if name == "pdftoppm" else None)
+    monkeypatch.setattr(ocr.subprocess, "run", fake_run)
+    monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
+    monkeypatch.setattr(
+        ocr.TesseractOCRProvider,
+        "read_page",
+        lambda self, image: ocr.OCRPage("Read text", 0.9, "dedicated_ocr", "tesseract"),
+    )
+
+    router = ocr.OCRRouter(OCRSettings(policy="dedicated_ocr"))
+    pages = router.read(
+        b"%PDF-1.4 dummy",
+        [PdfPage(1, picture_pixels=2_000_000), PdfPage(2, picture_pixels=2_000_000)],
+    )
+    assert [p.state for p in pages] == ["ocr", "ocr"]
+    assert len(seen_sources) == 2
+    assert seen_sources[0] == seen_sources[1]
+
+
+def test_overall_pdf_timeout_marks_remaining_pages_unread_not_lost(monkeypatch):
+    def slow_read(self, image):
+        time.sleep(0.08)
+        return ocr.OCRPage("Read page text", 0.9, "dedicated_ocr", "tesseract")
+
+    monkeypatch.setattr(ocr, "PDF_TIMEOUT_SECONDS", 0.12)
+    monkeypatch.setattr(ocr, "_render_page", lambda content, number: Image.new("L", (100, 100), 255))
+    monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
+    monkeypatch.setattr(ocr.TesseractOCRProvider, "read_page", slow_read)
+
+    router = ocr.OCRRouter(OCRSettings(policy="dedicated_ocr"))
+    pages = router.read(b"%PDF", [PdfPage(n, picture_pixels=2_000_000) for n in range(1, 6)])
+    assert len(pages) == 5
+    assert pages[0].state == "ocr"
+    assert pages[-1].state == "unread"
+
+
+def test_pdfinfo_has_timeout_and_kills_child(tmp_path, monkeypatch):
+    pid_file = tmp_path / "pdfinfo.pid"
+    fake_pdfinfo = tmp_path / "pdfinfo"
+    fake_pdfinfo.write_text(f'#!/bin/sh\necho $$ > "{pid_file}"\nexec sleep 30\n', encoding="utf-8")
+    fake_pdfinfo.chmod(fake_pdfinfo.stat().st_mode | stat.S_IXUSR)
+
+    monkeypatch.setattr(ocr.shutil, "which", lambda name: str(fake_pdfinfo) if name == "pdfinfo" else None)
+    monkeypatch.setattr(ocr, "PAGE_TIMEOUT_SECONDS", 0.2)
+
+    started = time.monotonic()
+    assert ocr._count_pages(b"%PDF-1.4 dummy") == 0
+    assert time.monotonic() - started < 2.0
+    hung_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(hung_pid, 0)
+
+
+def test_tesseract_skips_bad_confidences_and_falls_back_to_image_to_string(monkeypatch):
+    class BadConfTess:
+        class Output:
+            DICT = "dict"
+
+        class pytesseract:
+            tesseract_cmd = "tesseract"
+
+        @staticmethod
+        def image_to_data(image, output_type=None, timeout=0):
+            assert timeout > 0
+            return {
+                "text": ["Harbour", "fees", "apply"],
+                "block_num": [1, 1, 1],
+                "par_num": [1, 1, 1],
+                "line_num": [1, 1, 1],
+                "conf": ["", None, "bad", "-1", "90", "80"],
+            }
+
+        @staticmethod
+        def image_to_string(image, timeout=0):
+            raise AssertionError("should not fall back when table parsed")
+
+    monkeypatch.setattr(ocr, "pytesseract", BadConfTess)
+    res = ocr.TesseractOCRProvider().read_page(Mock())
+    assert res.text == "Harbour fees apply"
+    assert res.confidence == pytest.approx(0.85)
+
+    class BrokenTableTess:
+        class Output:
+            DICT = "dict"
+
+        class pytesseract:
+            tesseract_cmd = "tesseract"
+
+        @staticmethod
+        def image_to_data(image, output_type=None, timeout=0):
+            return {"text": ["a", "b"], "block_num": [1]}  # broken columns
+
+        @staticmethod
+        def image_to_string(image, timeout=0):
+            assert timeout > 0
+            return "Plain fallback text from tesseract"
+
+    monkeypatch.setattr(ocr, "pytesseract", BrokenTableTess)
+    res2 = ocr.TesseractOCRProvider().read_page(Mock())
+    assert res2.text == "Plain fallback text from tesseract"
+    assert res2.confidence > 0.0
+
+    # On timeout, must NOT fall back to image_to_string.
+    class TimeoutTess:
+        class Output:
+            DICT = "dict"
+
+        class pytesseract:
+            tesseract_cmd = "tesseract"
+
+        @staticmethod
+        def image_to_data(image, output_type=None, timeout=0):
+            raise RuntimeError("Tesseract process timeout")
+
+        @staticmethod
+        def image_to_string(image, timeout=0):
+            raise AssertionError("must not retry with image_to_string after timeout")
+
+    monkeypatch.setattr(ocr, "pytesseract", TimeoutTess)
+    with pytest.raises(RuntimeError, match="timeout"):
+        ocr.TesseractOCRProvider().read_page(Mock())
+
+
+def test_auto_mode_tries_next_local_engine_after_noise_but_not_remote_vision(monkeypatch):
+    monkeypatch.setattr(ocr, "_render_page", lambda content, number: Image.new("L", (100, 100), 255))
+    monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
+    monkeypatch.setattr(
+        ocr.TesseractOCRProvider,
+        "read_page",
+        lambda self, image: ocr.OCRPage("i | ~ rn", 0.2, "dedicated_ocr", "tesseract"),
+    )
+
+    vision_calls = []
+
+    def fake_vision(self, image):
+        vision_calls.append(str(self._provider_config.base_url))
+        return ocr.OCRPage("The mooring fee is 340 euros", 0.85, "vision_model", "vision_model:llava")
+
+    monkeypatch.setattr(ocr.VisionModelOCRProvider, "read_page", fake_vision)
+
+    # Local provider: tries vision after tesseract noise and recovers text.
+    local_provider = ProviderConfig(name="Ollama", base_url="http://127.0.0.1:11434", generator_model="llava")
+    local_pages = ocr.OCRRouter(OCRSettings(policy="auto"), provider_config=local_provider).read(
+        b"%PDF", [PdfPage(1, picture_pixels=2_000_000)]
+    )
+    assert local_pages[0].state == "ocr"
+    assert local_pages[0].text == "The mooring fee is 340 euros"
+    assert len(vision_calls) == 1
+
+    # Remote provider: does NOT call vision after tesseract noise.
+    vision_calls.clear()
+    remote_provider = ProviderConfig(name="OpenAI", base_url="https://api.openai.com/v1", generator_model="gpt-4o")
+    remote_pages = ocr.OCRRouter(OCRSettings(policy="auto"), provider_config=remote_provider).read(
+        b"%PDF", [PdfPage(1, picture_pixels=2_000_000)]
+    )
+    assert vision_calls == []
+    assert remote_pages[0].state == "picture"
+
+    # Remote provider with empty tesseract result still behaves as before.
+    monkeypatch.setattr(
+        ocr.TesseractOCRProvider,
+        "read_page",
+        lambda self, image: ocr.OCRPage("", 0.0, "dedicated_ocr", "tesseract"),
+    )
+    remote_empty_pages = ocr.OCRRouter(OCRSettings(policy="auto"), provider_config=remote_provider).read(
+        b"%PDF", [PdfPage(1, picture_pixels=2_000_000)]
+    )
+    assert len(vision_calls) == 1
+    assert remote_empty_pages[0].state == "ocr"
+
+
+def test_garbled_or_failed_page_with_no_usable_ocr_is_unread_not_picture():
+    garbled_empty = settle(PdfPage(1, "\ue001\ue002\ue003\ue004"), "", 0.0)
+    assert garbled_empty.state == "unread"
+    assert garbled_empty.text == ""
+
+    garbled_noise = settle(PdfPage(1, "\ue001\ue002\ue003\ue004"), "i | ~ rn", 0.2)
+    assert garbled_noise.state == "unread"
+    assert garbled_noise.text == ""
+
+    failed_empty = settle(PdfPage(1, "", failed=True), "", 0.0)
+    assert failed_empty.state == "unread"
+
+    failed_noise = settle(PdfPage(1, "", failed=True), "i | ~ rn", 0.2)
+    assert failed_noise.state == "unread"

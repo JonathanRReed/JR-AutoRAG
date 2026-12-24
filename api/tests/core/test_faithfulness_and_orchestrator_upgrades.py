@@ -891,7 +891,7 @@ class TestProvidersFlareIngestOcrScreening:
                 tesseract_cmd = "tesseract"
 
             @staticmethod
-            def image_to_data(image, output_type=None):
+            def image_to_data(image, output_type=None, timeout=0):
                 data_calls["n"] += 1
                 return {
                     "text": ["Hello", "world", "Next", "line"],
@@ -902,7 +902,7 @@ class TestProvidersFlareIngestOcrScreening:
                 }
 
             @staticmethod
-            def image_to_string(image):
+            def image_to_string(image, timeout=0):
                 string_calls["n"] += 1
                 return "fallback"
 

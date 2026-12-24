@@ -5,14 +5,21 @@ from __future__ import annotations
 import base64
 import io
 import logging
+import math
 import shutil
+import subprocess
+import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from ..schemas.config import OCRPolicy, OCRSettings, ProviderConfig
+from ..schemas.config import OCRPolicy, OCRSettings, ProviderConfig, is_local_provider_url
 from .pdf_pages import PdfPage, is_garbled, needs_ocr, readable_characters, text_score
 from .providers import resolve_provider_api_key
 
@@ -20,8 +27,86 @@ logger = logging.getLogger(__name__)
 
 _UNLOADED: Any = object()
 SMALLEST_PAGE = 50  # pixels. At the usual 200 dots per inch this is a quarter of an inch.
+MAX_RENDER_PIXELS = 2200  # caps a giant page (e.g. 14,400 pt) while keeping ~200 DPI for Letter/A4
+PAGE_TIMEOUT_SECONDS = 30.0
+PDF_TIMEOUT_SECONDS = 15 * 60.0
 convert_from_bytes: Any = _UNLOADED
 pytesseract: Any = _UNLOADED
+
+
+class TempPdfFile:
+    """Writes a PDF to a temporary folder at most once, on first use."""
+
+    def __init__(self, content: bytes) -> None:
+        self._content = content
+        self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
+        self._path: Path | None = None
+
+    @property
+    def path(self) -> Path:
+        if self._path is None:
+            self._tmpdir = tempfile.TemporaryDirectory(prefix="jr-pdf-read-")
+            self._path = Path(self._tmpdir.name) / "source.pdf"
+            self._path.write_bytes(self._content)
+        return self._path
+
+    def close(self) -> None:
+        if self._tmpdir is not None:
+            self._tmpdir.cleanup()
+            self._tmpdir = None
+            self._path = None
+
+    def __enter__(self) -> TempPdfFile:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+@dataclass
+class PdfReadSession:
+    temp_pdf: TempPdfFile
+    deadline: float
+    page_timeout: float
+
+    def remaining(self) -> float:
+        return max(0.0, self.deadline - time.monotonic())
+
+    def page_timeout_remaining(self) -> float:
+        return min(self.page_timeout, self.remaining())
+
+
+_ACTIVE_PDF_SESSION: ContextVar[PdfReadSession | None] = ContextVar("jr_pdf_read_session", default=None)
+
+
+def active_pdf_session() -> PdfReadSession | None:
+    return _ACTIVE_PDF_SESSION.get()
+
+
+@contextmanager
+def pdf_read_session(
+    content: bytes,
+    *,
+    total_timeout: float | None = None,
+    page_timeout: float | None = None,
+) -> Iterator[PdfReadSession]:
+    existing = _ACTIVE_PDF_SESSION.get()
+    if existing is not None:
+        yield existing
+        return
+    effective_total = PDF_TIMEOUT_SECONDS if total_timeout is None else total_timeout
+    effective_page = PAGE_TIMEOUT_SECONDS if page_timeout is None else page_timeout
+    with TempPdfFile(content) as temp_pdf:
+        session = PdfReadSession(
+            temp_pdf=temp_pdf,
+            deadline=time.monotonic() + effective_total,
+            page_timeout=effective_page,
+        )
+        token = _ACTIVE_PDF_SESSION.set(session)
+        try:
+            yield session
+        finally:
+            _ACTIVE_PDF_SESSION.reset(token)
 
 
 def _get_convert_from_bytes() -> Any:
@@ -64,6 +149,31 @@ class OCRPage:
     engine: str
 
 
+def is_usable_ocr(result: OCRPage) -> bool:
+    """True when an OCR result holds readable words, not specks or noise."""
+    if is_garbled(result.text):
+        return False
+    found = readable_characters(result.text)
+    if not found:
+        return False
+    return not (result.confidence < 0.4 and found < 40)
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    return isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)) or (
+        isinstance(exc, RuntimeError) and "timeout" in str(exc).lower()
+    )
+
+
+def _effective_page_timeout(timeout: float | None = None) -> float:
+    if timeout is not None:
+        return timeout
+    session = _ACTIVE_PDF_SESSION.get()
+    if session is not None:
+        return session.page_timeout_remaining()
+    return PAGE_TIMEOUT_SECONDS
+
+
 class BaseOCRProvider:
     backend_id: str = ""
     method: str = ""
@@ -84,41 +194,78 @@ class TesseractOCRProvider(BaseOCRProvider):
     engine = "tesseract"
 
     def available(self) -> bool:
-        return _get_convert_from_bytes() is not None and _get_pytesseract() is not None
+        return _get_pytesseract() is not None
 
-    def read_page(self, image: Any) -> OCRPage:
+    def read_page(self, image: Any, *, timeout: float | None = None) -> OCRPage:
         tess = _get_pytesseract()
         if tess is None:
             raise OCRUnavailable("pytesseract is not installed")
         tesseract_bin = shutil.which("tesseract")
         if tesseract_bin:
             tess.pytesseract.tesseract_cmd = tesseract_bin
+        effective_timeout = _effective_page_timeout(timeout)
+        if effective_timeout <= 0:
+            raise TimeoutError("Tesseract page timeout")
+
         try:
-            data = tess.image_to_data(image, output_type=tess.Output.DICT)
+            data = tess.image_to_data(image, output_type=tess.Output.DICT, timeout=effective_timeout)
+            if not isinstance(data, dict):
+                raise ValueError("Tesseract table output is not a dictionary")
+            lines: list[list[str]] = []
+            current: tuple[int, ...] | None = None
+            for word, *place in zip(
+                data["text"],
+                data["block_num"],
+                data["par_num"],
+                data["line_num"],
+                strict=True,
+            ):
+                cleaned = "" if word is None else str(word).strip()
+                if not cleaned:
+                    continue
+                key = tuple(int(part) for part in place)
+                if key != current:
+                    lines.append([])
+                    current = key
+                lines[-1].append(cleaned)
+            # Tesseract gives -1 to boxes that are not words, and some builds emit empty or non-numeric cells.
+            scores: list[float] = []
+            for raw in data["conf"]:
+                if raw in ("", None):
+                    continue
+                try:
+                    val = float(raw)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(val) and val >= 0.0:
+                    scores.append(val)
+            text = "\n".join(" ".join(line) for line in lines)
+            confidence = min(sum(scores) / len(scores), 100.0) / 100.0 if scores else text_score(text)
+            return OCRPage(
+                text=text,
+                confidence=confidence,
+                method=self.method,
+                engine=self.engine,
+            )
         except Exception as exc:
             if type(exc).__name__ == "TesseractNotFoundError":
                 raise OCRUnavailable("tesseract is not installed") from exc
-            raise
-
-        lines: list[list[str]] = []
-        current: tuple[int, ...] | None = None
-        for word, *place in zip(data["text"], data["block_num"], data["par_num"], data["line_num"], strict=True):
-            cleaned = str(word).strip()
-            if not cleaned:
-                continue
-            key = tuple(int(part) for part in place)
-            if key != current:
-                lines.append([])
-                current = key
-            lines[-1].append(cleaned)
-        # Tesseract gives -1 to boxes that are not words.
-        scores = [float(score) for score in data["conf"] if float(score) >= 0]
-        return OCRPage(
-            text="\n".join(" ".join(line) for line in lines),
-            confidence=min(sum(scores) / len(scores), 100.0) / 100.0 if scores else 0.0,
-            method=self.method,
-            engine=self.engine,
-        )
+            if _is_timeout_error(exc):
+                raise
+            # Broken table output: fall back to plain image_to_string.
+            try:
+                plain = tess.image_to_string(image, timeout=effective_timeout)
+            except Exception as fallback_exc:
+                if type(fallback_exc).__name__ == "TesseractNotFoundError":
+                    raise OCRUnavailable("tesseract is not installed") from fallback_exc
+                raise
+            text = str(plain or "").strip()
+            return OCRPage(
+                text=text,
+                confidence=text_score(text),
+                method=self.method,
+                engine=self.engine,
+            )
 
 
 class VisionModelOCRProvider(BaseOCRProvider):
@@ -144,17 +291,21 @@ class VisionModelOCRProvider(BaseOCRProvider):
         self.max_pages = max_pages
 
     def available(self) -> bool:
-        return (
-            _get_convert_from_bytes() is not None
-            and self._provider_config is not None
-            and bool(self._resolved_model())
-        )
+        return self._provider_config is not None and bool(self._resolved_model())
+
+    def is_local(self) -> bool:
+        provider = self._provider_config
+        return provider is not None and is_local_provider_url(str(provider.base_url))
 
     def read_page(self, image: Any) -> OCRPage:
         provider = self._provider_config
         model = self._resolved_model()
         if provider is None or not model:
             raise OCRUnavailable("No model is set up")
+        session = _ACTIVE_PDF_SESSION.get()
+        client_timeout = min(90.0, session.remaining()) if session is not None else 90.0
+        if client_timeout <= 0:
+            raise TimeoutError("PDF overall timeout reached")
         headers = {"Content-Type": "application/json"}
         api_key = resolve_provider_api_key(provider.name, str(provider.base_url), provider.api_key)
         if api_key:
@@ -163,7 +314,7 @@ class VisionModelOCRProvider(BaseOCRProvider):
             {"type": "text", "text": self.PROMPT},
             {"type": "image_url", "image_url": self._image_to_data_url(image)},
         ]
-        client = httpx.Client(timeout=90.0, headers=headers)
+        client = httpx.Client(timeout=client_timeout, headers=headers)
         try:
             response = client.post(
                 self._resolve_chat_endpoint(str(provider.base_url)),
@@ -213,28 +364,104 @@ class VisionModelOCRProvider(BaseOCRProvider):
         return f"data:image/png;base64,{encoded}"
 
 
-def _render_page(content: bytes, number: int) -> Any:
-    """One page as a picture. A long scan is never held in memory whole."""
-    convert = _get_convert_from_bytes()
-    if convert is None:
-        raise OCRUnavailable("pdf2image is not installed")
+def _render_page_from_file(
+    pdf_path: Path,
+    number: int,
+    *,
+    timeout: float,
+    max_pixels: int = MAX_RENDER_PIXELS,
+) -> Any:
     poppler_bin = shutil.which("pdftoppm") or shutil.which("pdftocairo")
     if poppler_bin is None:
         raise OCRUnavailable("poppler is not installed")
-    images = convert(content, poppler_path=str(Path(poppler_bin).parent), first_page=number, last_page=number)
-    if not images:
-        raise ValueError(f"Page {number} did not render")
-    if min(images[0].size) < SMALLEST_PAGE:  # poppler draws a page it cannot make sense of as a dot
-        raise ValueError(f"Page {number} rendered as {images[0].size}")
-    return images[0]
+    from PIL import Image
+
+    if timeout <= 0:
+        raise subprocess.TimeoutExpired(poppler_bin, 0)
+    with tempfile.TemporaryDirectory(prefix="jr-pdf-page-") as page_dir:
+        output = Path(page_dir) / "page"
+        subprocess.run(
+            [
+                poppler_bin,
+                "-f",
+                str(number),
+                "-l",
+                str(number),
+                "-singlefile",
+                "-scale-to",
+                str(max_pixels),
+                "-png",
+                str(pdf_path),
+                str(output),
+            ],
+            check=True,
+            timeout=timeout,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        png_path = output.with_suffix(".png")
+        if not png_path.exists():
+            raise ValueError(f"Page {number} did not render")
+        with Image.open(png_path) as opened:
+            opened.load()
+            image = opened.copy()
+    if min(image.size) < SMALLEST_PAGE:  # poppler draws a page it cannot make sense of as a dot
+        size = image.size
+        image.close()
+        raise ValueError(f"Page {number} rendered as {size}")
+    return image
 
 
-def _count_pages(content: bytes) -> int:
+def _render_page(
+    source: bytes | Path,
+    number: int,
+    *,
+    timeout: float | None = None,
+    max_pixels: int = MAX_RENDER_PIXELS,
+) -> Any:
+    """One page as a picture, bounded in size and time."""
+    effective_timeout = _effective_page_timeout(timeout)
+    if isinstance(source, Path):
+        return _render_page_from_file(source, number, timeout=effective_timeout, max_pixels=max_pixels)
+    with TempPdfFile(source) as tmp:
+        return _render_page_from_file(tmp.path, number, timeout=effective_timeout, max_pixels=max_pixels)
+
+
+_DEFAULT_RENDER_PAGE = _render_page
+
+
+def _count_pages(source: bytes | Path, *, timeout: float | None = None) -> int:
     """For a file pypdf cannot open. Zero when poppler cannot either."""
+    pdfinfo_bin = shutil.which("pdfinfo")
+    if pdfinfo_bin is None:
+        return 0
+    effective_timeout = _effective_page_timeout(timeout)
+    if effective_timeout <= 0:
+        return 0
     try:
-        from pdf2image import pdfinfo_from_bytes
-
-        return int(pdfinfo_from_bytes(content)["Pages"])
+        if isinstance(source, Path):
+            result = subprocess.run(
+                [pdfinfo_bin, str(source)],
+                capture_output=True,
+                text=True,
+                timeout=effective_timeout,
+                check=False,
+            )
+        else:
+            with TempPdfFile(source) as tmp:
+                result = subprocess.run(
+                    [pdfinfo_bin, str(tmp.path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=effective_timeout,
+                    check=False,
+                )
+        if result.returncode != 0:
+            return 0
+        for line in result.stdout.splitlines():
+            if line.startswith("Pages:"):
+                return int(line.split(":", 1)[1].strip())
+        return 0
     except Exception:
         return 0
 
@@ -257,22 +484,28 @@ class OCRRouter:
                 max_pages=vision_max_pages,
             ),
         }
+        self._render_unavailable = False
         self.attempted: list[str] = []
 
     def read(self, content: bytes, pages: list[PdfPage]) -> list[PdfPage]:
         """Judge every page, and read the ones whose text layer is not enough."""
-        if not pages:
-            pages = [PdfPage(number, failed=True) for number in range(1, _count_pages(content) + 1)]
-        for page in pages:
-            if needs_ocr(
-                page,
-                threshold=self._settings.extractable_text_threshold,
-                min_characters=self._settings.min_characters,
-            ):
-                self._read_page(content, page)
-            elif not page.text.strip():
-                page.state = "blank"
-        return pages
+        with pdf_read_session(content) as session:
+            if not pages:
+                count = _count_pages(session.temp_pdf.path, timeout=session.page_timeout_remaining())
+                pages = [PdfPage(number, failed=True) for number in range(1, count + 1)]
+            for page in pages:
+                if needs_ocr(
+                    page,
+                    threshold=self._settings.extractable_text_threshold,
+                    min_characters=self._settings.min_characters,
+                ):
+                    if session.remaining() <= 0 or self._render_unavailable:
+                        self._mark_unread(page)
+                    else:
+                        self._read_page(content, page, session)
+                elif not page.text.strip():
+                    page.state = "blank"
+            return pages
 
     def _backends(self) -> list[str]:
         policy = self._settings.policy
@@ -286,19 +519,49 @@ class OCRRouter:
             return ["ocr.local.tesseract", "ocr.local.vision"]
         return self._settings.preferred_backends
 
-    def _read_page(self, content: bytes, page: PdfPage) -> None:
+    def _mark_unread(self, page: PdfPage) -> None:
+        page.state = "unread"
+        if is_garbled(page.text):
+            page.text = ""
+
+    def _read_page(self, content: bytes, page: PdfPage, session: PdfReadSession) -> None:
         results: list[OCRPage] = []
         image: Any = None
+        got_noise = False
         try:
             for backend_id in self._backends():
+                if session.remaining() <= 0 or self._render_unavailable:
+                    break
                 provider = self._providers.get(backend_id)
                 if provider is None or provider.max_pages == 0 or not provider.available():
                     continue
+                if (
+                    self._settings.policy != OCRPolicy.HYBRID
+                    and got_noise
+                    and isinstance(provider, VisionModelOCRProvider)
+                    and not provider.is_local()
+                ):
+                    break
                 if backend_id not in self.attempted:
                     self.attempted.append(backend_id)
+                if image is None:
+                    try:
+                        if _render_page is _DEFAULT_RENDER_PAGE:
+                            image = _render_page(
+                                session.temp_pdf.path,
+                                page.number,
+                                timeout=session.page_timeout_remaining(),
+                            )
+                        else:
+                            image = _render_page(content, page.number)
+                    except OCRUnavailable as exc:
+                        logger.warning("PDF rendering stopped: %s", exc)
+                        self._render_unavailable = True
+                        break
+                    except Exception:
+                        logger.info("Could not render PDF page %d", page.number, exc_info=True)
+                        break
                 try:
-                    if image is None:
-                        image = _render_page(content, page.number)
                     if provider.max_pages is not None:
                         provider.max_pages -= 1
                     results.append(provider.read_page(image))
@@ -307,8 +570,11 @@ class OCRRouter:
                     provider.max_pages = 0
                 except Exception:
                     logger.info("%s could not read page %d", backend_id, page.number, exc_info=True)
-                if self._settings.policy != OCRPolicy.HYBRID and results and results[-1].text.strip():
-                    break
+                if self._settings.policy != OCRPolicy.HYBRID and results:
+                    if is_usable_ocr(results[-1]):
+                        break
+                    if results[-1].text.strip():
+                        got_noise = True
         finally:
             if image is not None:
                 image.close()
@@ -317,20 +583,20 @@ class OCRRouter:
     def _settle(self, page: PdfPage, results: list[OCRPage]) -> None:
         """Keep the better of the text layer and what was read from the picture."""
         if not results:
-            page.state = "unread"
-            if is_garbled(page.text):
-                page.text = ""
+            self._mark_unread(page)
             return
         garbled = is_garbled(page.text)
         typed = 0 if garbled else readable_characters(page.text)
-        best = max(results, key=lambda result: (bool(result.text.strip()), result.confidence))
-        found = readable_characters(best.text)
-        if best.confidence < 0.4 and found < 40:
-            found = 0  # Specks and textures in a photo look like a few odd letters.
+        best = max(
+            results,
+            key=lambda result: (is_usable_ocr(result), result.confidence, readable_characters(result.text)),
+        )
+        found = readable_characters(best.text) if is_usable_ocr(best) else 0
         prefer_typed = self._settings.dual_merge_strategy == "prefer_text_parser" and typed >= self._settings.min_characters
         # Typed characters are exact. Give them up only for clearly more text.
         if found and not prefer_typed and (not typed or (best.confidence >= 0.5 and found >= typed * 1.5)):
             page.text, page.state = best.text, "ocr"
             page.confidence, page.engine = best.confidence, best.engine
         elif not typed:
-            page.text, page.state = "", "picture"
+            page.text = ""
+            page.state = "unread" if (page.failed or garbled) else "picture"
