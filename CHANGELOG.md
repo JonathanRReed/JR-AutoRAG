@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### "Show original pages" setting for original PDF pages
+
+Original PDF pages used to be blocked whenever personal-detail redaction was on, which is the default, so nobody saw an original page without turning redaction off. Now a separate `data_policy.show_original_pages` setting (and a **Show original pages** checkbox in Settings) decides whether `/documents/{id}/page` and `/documents/{id}/page-search` serve original PDF pages, while text redaction continues to run as before:
+
+- **On by default on a personal computer.** When `show_original_pages` is unset (`null`, including configs saved before this field existed), original pages are shown on a local server without API keys even while text redaction is on.
+- **Off by default when the server asks for API keys.** With `AUTORAG_AUTH_ENABLED=true`, original pages stay off until the owner turns the setting on.
+- **`AUTORAG_PII_REDACT` always wins.** When forced on by the server owner, original pages are always refused and the checkbox is locked off.
+- **Enforced by the server, takes effect at once, deletes nothing.** When off, both routes return HTTP 403 and the console hides the page buttons. Each shown page carries a note that personal details are not hidden on it.
+
 ### Opening the console contacts nobody else
 
 - **Answers no longer load pictures.** An answer that names one shows "Picture not loaded" and its description. The page also carries a content policy that accepts pictures, fonts and scripts only from the console itself, both under `bun start` and when `dist/` is served by another host.
@@ -10,7 +19,7 @@
 - **The fonts are part of the app.** Every page load used to ask Google for them.
 - **The first visit is 230 KB, down from 1,165 KB.** `bun start` now builds the console once, sends it compressed, loads the Markdown reader with the first answer, and lets the browser keep files whose content has not changed. Both figures are every byte Chromium received until the page was quiet, fonts included, with no API running, the same in three runs each.
 - **`bun start` runs `src/serve.ts`.** `src/index.ts` is the development server only. A missing file is now a 404 instead of the page.
-- **`bun run build` takes only `--outdir`.** It passed any other flag straight to Bun, and nothing used that.
+- **`bun run build` takes only `--outdir`.** It passed any other flag straight to Bun, and nothing used that. It empties that folder first, so it now refuses one that holds anything other than an earlier build. `--outdir src` used to delete `src`.
 
 ### Tests no longer load the real search models
 
