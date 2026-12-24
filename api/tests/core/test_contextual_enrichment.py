@@ -218,3 +218,57 @@ def test_fixed_chunker_overlap_does_not_split_page_break_marker(tmp_path) -> Non
         # Every chunk must still be locatable in the original document text.
         places = locate_chunks(text, chunks)
         assert all(place is not None for place in places), (chunks, places)
+
+
+def test_running_page_header_repeating_current_part_preserves_subsection() -> None:
+    text = (
+        "FEDERALIST No. 51\n\n"
+        "MADISON\n\n"
+        "First page paragraph under Madison.\n\n"
+        "FEDERALIST No. 51\n\n"
+        "Second page paragraph still under Madison.\n\n"
+        "FEDERALIST No. 52\n\n"
+        "New essay paragraph."
+    )
+    enricher = ContextualEnricher()
+    headings = enricher._index_headings(text)
+    assert headings[1] == [
+        "FEDERALIST No. 51",
+        "FEDERALIST No. 51 > MADISON",
+        "FEDERALIST No. 52",
+    ]
+    second_pos = text.index("Second page paragraph")
+    assert enricher.extract_section_header(second_pos, second_pos + 30, headings) == "FEDERALIST No. 51 > MADISON"
+
+    # Also works when the repeated numbered heading is all caps (matches both rules).
+    caps_text = "CHAPTER IV\n\nMETHODS\n\nPage one.\n\nCHAPTER IV\n\nPage two."
+    caps_headings = enricher._index_headings(caps_text)
+    assert caps_headings[1] == ["CHAPTER IV", "CHAPTER IV > METHODS"]
+
+
+def test_capitals_rule_stays_on_one_line_and_matches_windows_and_unix() -> None:
+    enricher = ContextualEnricher()
+    unix_titles = enricher._index_headings(ESSAYS)[1]
+    windows_titles = enricher._index_headings(ESSAYS.replace("\n", "\r\n"))[1]
+    assert windows_titles == unix_titles
+
+    # Short capital lines separated by blank lines must not join across lines.
+    short_lines = "JAY\n\n\nBody text.\n\nAB\n\nCD\n\nBody."
+    assert enricher._index_headings(short_lines)[1] == []
+    assert enricher._index_headings(short_lines.replace("\n", "\r\n"))[1] == []
+
+    # Trailing spaces must not pad a short word to six characters, while tabs inside work.
+    assert enricher._index_headings("TITLE   \nBody.")[1] == []
+    assert enricher._index_headings("PART\tALPHA\r\nBody.")[1] == ["PART ALPHA"]
+
+
+@pytest.mark.asyncio
+async def test_enrich_chunk_indexes_headings_when_headings_omitted() -> None:
+    doc = "Chapter 1\n\nIntro words.\n\nChapter 2\n\nTarget words here."
+    start = doc.index("Target words here.")
+    chunk = Chunk(text="Target words here.", index=0, start_char=start, end_char=start + len("Target words here."))
+    enricher = ContextualEnricher(EnrichmentConfig(use_llm_for_summary=False))
+
+    enriched = await enricher.enrich_chunk(chunk, 0, [chunk], doc, document_title="Guide")
+    assert enriched.context.section_header == "Chapter 2"
+    assert "Section: Chapter 2" in enriched.enriched_text

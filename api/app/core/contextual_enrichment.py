@@ -203,7 +203,7 @@ Summary:"""
         still starts with "# " is a comment inside a code block.
         """
         title = ""
-        heading_match = re.search(r'^#\s+(.+?)$', document_text, re.MULTILINE) if hash_headings else None
+        heading_match = re.search(r'^#[ \t]+(.+?)\r?$', document_text, re.MULTILINE) if hash_headings else None
         if heading_match:
             title = heading_match.group(1).strip()
         else:
@@ -236,9 +236,9 @@ Summary:"""
         heading is named after both: "FEDERALIST No. 51 > MADISON".
         """
         pattern = (
-            r'^#+\s+(.+?)$|^([A-Z][A-Z\s]{5,})$'
+            r'^#+[ \t]+(.+?)\r?$|^([A-Z][A-Z \t]{4,}[A-Z])[ \t]*\r?$'
             if hash_headings
-            else r'^()([A-Z][A-Z\s]{5,})$'
+            else r'^()([A-Z][A-Z \t]{4,}[A-Z])[ \t]*\r?$'
         )
         numbered = {match.start(): match["title"].strip() for match in _numbered_headings(document_text, hash_headings)}
         plain = {match.start(): match for match in re.finditer(pattern, document_text, re.MULTILINE)}
@@ -247,6 +247,8 @@ Summary:"""
         part = ""
         for start in sorted({*numbered, *plain}):
             if start in numbered:
+                if part and " ".join(numbered[start].split()).casefold() == " ".join(part.split()).casefold():
+                    continue
                 title = part = numbered[start]
             elif plain[start].group(1):
                 title, part = plain[start].group(1).strip(), ""
@@ -386,7 +388,7 @@ Summary:"""
         document_title: str = "",
         document_summary: str = "",
         provider: LLMProvider | None = None,
-        headings: tuple[list[int], list[str]] = ([], []),
+        headings: tuple[list[int], list[str]] | None = None,
     ) -> EnrichedChunk:
         """Enrich a single chunk with contextual information.
 
@@ -403,6 +405,8 @@ Summary:"""
         Returns:
             EnrichedChunk with context added
         """
+        if headings is None:
+            headings = self._index_headings(document_text)
         section_header = self.extract_section_header(chunk.start_char, chunk.end_char, headings)
 
         chunk_summary = ""
