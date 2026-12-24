@@ -17,7 +17,7 @@ PROJECT_API_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_API_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_API_ROOT))
 
-# Tests run without the real search models, as they do in CI. On a computer that
+# Tests run without real models, as they do in CI. On a computer that
 # has them, every test that builds the app would load about 3 GB, and Python frees
 # a dropped app only when its garbage collector runs: a full run reached 27 GB.
 # Hugging Face reads these when it is imported. JR_TEST_REAL_MODELS=1 keeps the models.
@@ -26,6 +26,9 @@ if not REAL_MODELS:
     _no_models = tempfile.TemporaryDirectory(prefix="jr-autorag-no-models-")
     os.environ.update(HF_HOME=_no_models.name, HF_HUB_CACHE=_no_models.name, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
     os.environ.pop("SENTENCE_TRANSFORMERS_HOME", None)
+    # A background task such as the graph build picks any model that Ollama or LM Studio offers
+    # on this computer. A closed port keeps tests away from both.
+    os.environ.update(JR_OLLAMA_URL="http://127.0.0.1:9", JR_LMSTUDIO_URL="http://127.0.0.1:9")
 
 import pytest  # noqa: E402
 
