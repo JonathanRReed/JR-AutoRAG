@@ -59,6 +59,11 @@ ALLOWED_EXTENSIONS: frozenset[str] = frozenset({
     ".markdown",
     ".pdf",
     ".docx",
+    ".xlsx",
+    ".pptx",
+    ".eml",
+    ".html",
+    ".htm",
     ".csv",
     ".json",
 })

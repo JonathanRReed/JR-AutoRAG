@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import logging
 import mimetypes
 import tempfile
@@ -39,6 +40,12 @@ from .langextract_enricher import LangExtractEnricher
 from .local_first import LocalFirstRegistry
 from .markdown_text import is_markdown_upload, strip_markdown, without_markup_characters
 from .ocr import OCRRouter
+from .office_text import (
+    extract_eml_text,
+    extract_html_text,
+    extract_pptx_text,
+    extract_xlsx_text,
+)
 from .prompt_guard import ThreatLevel, sanitize_at_ingest
 from .retrieval import RetrievalEngine
 from .source_screening import (
@@ -671,8 +678,13 @@ class IngestPipeline:
         if content[:4] == b"PK\x03\x04":
             try:
                 with zipfile.ZipFile(io.BytesIO(content)) as archive:
-                    if "word/document.xml" in archive.namelist():
+                    names = set(archive.namelist())
+                    if "word/document.xml" in names:
                         return ".docx"
+                    if "xl/workbook.xml" in names:
+                        return ".xlsx"
+                    if "ppt/presentation.xml" in names:
+                        return ".pptx"
             except Exception:
                 return ""
         if content[:8] == b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1":
@@ -719,6 +731,42 @@ class IngestPipeline:
                     extraction_confidence=0.95,
                     ocr_policy=self._resolve_ocr_policy(metadata).value,
                 )
+        if ext == ".xlsx":
+            text, notes = extract_xlsx_text(content)
+            return text, self._build_extraction_metadata(
+                extraction_method="xlsx_native",
+                extraction_engine="openpyxl",
+                extraction_confidence=0.95 if text.strip() else 0.0,
+                ocr_policy=self._resolve_ocr_policy(metadata).value,
+                read_notes=notes,
+            )
+        if ext == ".pptx":
+            text, notes = extract_pptx_text(content)
+            return text, self._build_extraction_metadata(
+                extraction_method="pptx_native",
+                extraction_engine="python_pptx",
+                extraction_confidence=0.95 if text.strip() else 0.0,
+                ocr_policy=self._resolve_ocr_policy(metadata).value,
+                read_notes=notes,
+            )
+        if ext == ".eml":
+            text, notes = extract_eml_text(content)
+            return text, self._build_extraction_metadata(
+                extraction_method="eml_native",
+                extraction_engine="email_stdlib",
+                extraction_confidence=0.95 if text.strip() else 0.0,
+                ocr_policy=self._resolve_ocr_policy(metadata).value,
+                read_notes=notes,
+            )
+        if ext in {".html", ".htm"}:
+            text, notes = extract_html_text(content)
+            return text, self._build_extraction_metadata(
+                extraction_method="html_native",
+                extraction_engine="html_parser",
+                extraction_confidence=0.95 if text.strip() else 0.0,
+                ocr_policy=self._resolve_ocr_policy(metadata).value,
+                read_notes=notes,
+            )
 
         try:
             text = content.decode("utf-8")
@@ -1031,6 +1079,7 @@ class IngestPipeline:
         text_extraction_confidence: float | None = None,
         ocr_used: bool = False,
         ocr_attempted: str = "",
+        read_notes: list[str] | None = None,
     ) -> dict[str, str]:
         details = {
             "extraction_method": extraction_method,
@@ -1044,4 +1093,6 @@ class IngestPipeline:
             details["text_extraction_confidence"] = f"{text_extraction_confidence:.3f}"
         if ocr_attempted:
             details["ocr_attempted"] = ocr_attempted
+        if read_notes is not None:
+            details["read_notes"] = json.dumps(read_notes)
         return details
