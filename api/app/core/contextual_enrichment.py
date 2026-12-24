@@ -24,31 +24,101 @@ if TYPE_CHECKING:
     from .providers import LLMProvider
 
 # A numbered heading on a line of its own, as in "FEDERALIST No. 51",
-# "Chapter 3" or "Article IV. Definitions". ``kind`` is the part before the number.
+# "Chapter 3", "Article IV. Definitions" or "Appendix A: Terms".
+# ``kind`` is the part before the number; ``general`` is the X in "X No. 5".
+_LETTER_KINDS = frozenset({"appendix", "annex", "part", "exhibit", "schedule"})
 _NUMBERED_HEADING = re.compile(
     r"^[ \t]*(?P<mark>#{1,6}[ \t]+)?(?P<title>"
     r"(?P<kind>(?i:chapter|part|section|article|book|title|appendix|annex|schedule|exhibit|act|scene|lesson|module"
-    r"|unit|letter|essay|paper|clause)|[A-Z][\w.&'’-]*(?:[ \t]+[\w.&'’-]+){0,4}?[ \t]+N[oO]\.)"
-    r"[ \t]*(?:\d+(?:\.\d+)*|[IVXLCDM]+\b)"
-    r"(?:[ \t]*[.:–—-][ \t]*[^\s.].{0,80}|[ \t]+[A-Z].{0,80}|[.:]?))[ \t\r]*$",
+    r"|unit|letter|essay|paper|clause)|(?P<general>[A-Z][\w.&'’-]*(?:[ \t]+[\w.&'’-]+){0,4}?)[ \t]+N[oO]\.)"
+    r"[ \t]+(?P<num>\d+(?:\.\d+)*|(?:[IVXLCDM]{2,}|[IVX])(?=\b)|(?P<letter>[A-Z])(?=[ \t]*(?:[.:–—-]|$|\r)))"
+    r"(?:[ \t]*[.:–—-][ \t]*(?P<sep_title>[^\s.\r\n][^\r\n]{0,159})"
+    r"|[ \t]+(?P<space_title>[A-Z][^\r\n]{0,159})"
+    r"|[.:]?))[ \t\r]*$",
     re.MULTILINE,
 )
 _SENTENCE_END = (".", "!", "?", ":", ";", '"', "”", ")")
 _PAGE_MARK = "[PAGE_BREAK]"  # The chunker writes this where a page ends. The document does not hold it.
 _MAX_SEARCH_AHEAD = 200_000
+_ROMAN_PAGE = re.compile(
+    r"^(?=[ivxlcdm]+$)m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$",
+    re.IGNORECASE,
+)
+_DOT_LEADER_OR_PAGE = re.compile(r"^[.…·•]*(?:\d+(?:[–-]\d+)?)?[.…·•]*$")
+
+
+def _is_valid_heading_match(match: re.Match[str]) -> bool:
+    """Check heading rules that depend on groups (single-letter kinds and sentence titles)."""
+    if match["letter"] and match["kind"].lower() not in _LETTER_KINDS:
+        return False
+    subtitle = (match["sep_title"] or match["space_title"] or "").strip()
+    return not (subtitle.endswith(".") and len(subtitle.split()) > 4)
+
+
+def _is_toc_gap(gap: str) -> bool:
+    """True when text between numbered headings holds only space, dot leaders or page numbers."""
+    for token in gap.split():
+        if _DOT_LEADER_OR_PAGE.fullmatch(token):
+            continue
+        if _ROMAN_PAGE.fullmatch(token.strip(".…·•")):
+            continue
+        return False
+    return True
 
 
 def _numbered_headings(document_text: str, hash_headings: bool) -> list[re.Match[str]]:
-    """Numbered headings. One that continues a wrapped sentence ("as set out in / Section 3") is text."""
-    found = []
+    """Numbered headings, skipping wrapped sentences, tables of contents and one-off 'X No. N' lines."""
+    candidates: list[re.Match[str]] = []
+    prev_end = -2
     for match in _NUMBERED_HEADING.finditer(document_text):
         if match["mark"] and not hash_headings:
             continue
+        if not _is_valid_heading_match(match):
+            continue
+        next_start = match.end() + 1
+        if next_start < len(document_text):
+            next_end = document_text.find("\n", next_start)
+            next_line = document_text[next_start : None if next_end < 0 else next_end].strip()
+            if next_line and next_line[0].islower() and not _is_toc_gap(next_line):
+                continue
         line_end = match.start() - 1
         before = document_text[document_text.rfind("\n", 0, max(0, line_end)) + 1 : max(0, line_end)].strip()
-        if not before or before.endswith(_SENTENCE_END):
-            found.append(match)
-    return found
+        if (
+            not before
+            or len(before) < 40
+            or before.endswith(_SENTENCE_END)
+            or prev_end == line_end
+            or _is_toc_gap(before)
+        ):
+            candidates.append(match)
+            prev_end = match.end()
+
+    # A run of three or more numbered headings with no other text between them
+    # is a table of contents or list, not headings. Ignore the whole run.
+    found: list[re.Match[str]] = []
+    run: list[re.Match[str]] = []
+    for match in candidates:
+        if run and not _is_toc_gap(document_text[run[-1].end() : match.start()]):
+            if len(run) < 3:
+                found.extend(run)
+            run = []
+        run.append(match)
+    if len(run) < 3:
+        found.extend(run)
+
+    # The general form "X No. 5" counts only when the document has at least two
+    # different numbers with the same X.
+    general_numbers: dict[str, set[str]] = {}
+    for match in found:
+        if match["general"]:
+            key = " ".join(match["general"].split()).casefold()
+            general_numbers.setdefault(key, set()).add(match["num"].upper())
+    return [
+        match
+        for match in found
+        if not match["general"]
+        or len(general_numbers[" ".join(match["general"].split()).casefold()]) >= 2
+    ]
 
 
 def locate_chunks(document_text: str, chunk_texts: list[str]) -> list[tuple[int, int] | None]:
@@ -219,9 +289,13 @@ Summary:"""
     def _names_one_part(title: str, document_text: str, hash_headings: bool) -> bool:
         """True when the title is one numbered part and the document has others like it."""
         part = _NUMBERED_HEADING.fullmatch(title)
-        return part is not None and any(
-            other["kind"].lower() == part["kind"].lower() and other["title"] != part["title"]
-            for other in _numbered_headings(document_text, hash_headings)
+        return (
+            part is not None
+            and _is_valid_heading_match(part)
+            and any(
+                other["kind"].lower() == part["kind"].lower() and other["title"] != part["title"]
+                for other in _numbered_headings(document_text, hash_headings)
+            )
         )
 
     def _index_headings(

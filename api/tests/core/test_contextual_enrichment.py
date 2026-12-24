@@ -272,3 +272,102 @@ async def test_enrich_chunk_indexes_headings_when_headings_omitted() -> None:
     enriched = await enricher.enrich_chunk(chunk, 0, [chunk], doc, document_title="Guide")
     assert enriched.context.section_header == "Chapter 2"
     assert "Section: Chapter 2" in enriched.enriched_text
+
+
+def test_table_of_contents_run_of_three_or_more_numbered_headings_is_ignored() -> None:
+    enricher = ContextualEnricher()
+    toc_with_leaders = (
+        "Contents\n\n"
+        "Chapter 1. Introduction ............ 3\n"
+        "Chapter 2. Methods ................. 12\n"
+        "Chapter 3. Results ................. 28\n\n"
+        "Preface text before the main chapters.\n\n"
+        "Chapter 1. Introduction\n\n"
+        "First chapter body.\n\n"
+        "Chapter 2. Methods\n\n"
+        "Second chapter body."
+    )
+    assert enricher._index_headings(toc_with_leaders)[1] == [
+        "Chapter 1. Introduction",
+        "Chapter 2. Methods",
+    ]
+
+    # Page numbers and dot leaders on separate lines between headings also count as a TOC run.
+    toc_split_lines = (
+        "Chapter 1. Preface\n"
+        "iv\n"
+        "Chapter 2. Overview\n"
+        ". . . . . 1\n"
+        "Chapter 3. Details\n"
+        "12\n\n"
+        "Introductory note.\n\n"
+        "Chapter 1. Preface\n\n"
+        "Real preface text."
+    )
+    assert enricher._index_headings(toc_split_lines)[1] == ["Chapter 1. Preface"]
+
+    # Two consecutive headings (e.g. part + chapter) are kept, not a TOC.
+    two_nested = "Part I\nChapter 1\nBody text starts here."
+    assert enricher._index_headings(two_nested)[1] == ["Part I", "Chapter 1"]
+
+
+def test_numbered_heading_refinements() -> None:
+    enricher = ContextualEnricher()
+
+    # Require a space before the number.
+    for no_space in ["Chapter3", "PartI", "Section2.1", "FEDERALIST No.51\n\nBody.\n\nFEDERALIST No.52"]:
+        assert enricher._index_headings(no_space)[1] == [], no_space
+
+    # Allow titles up to 160 characters (and reject over 160).
+    long_title = "Chapter 1. " + ("A" + " word" * 30)  # subtitle = 151 chars
+    assert enricher._index_headings(f"{long_title}\n\nBody.")[1] == [long_title]
+    too_long = "Chapter 1. " + ("A" + " word" * 35)  # subtitle = 176 chars
+    assert enricher._index_headings(f"{too_long}\n\nBody.")[1] == []
+
+    # Not a heading when the next line follows directly and starts with a small letter.
+    assert enricher._index_headings("Chapter 3\ncontinues the earlier point.")[1] == []
+    assert enricher._index_headings("Chapter 3\r\n  continues on Windows.")[1] == []
+    # A blank line before lowercase text means the next line does not follow directly.
+    assert enricher._index_headings("Chapter 3\n\ncontinues after a blank line.")[1] == ["Chapter 3"]
+
+    # Not a heading when the title is a sentence (ends with a full stop and has > 4 words).
+    assert enricher._index_headings("Section 3. The tenant shall pay rent monthly.\n\nMore.")[1] == []
+    assert enricher._index_headings("Section 3. Scope of this lease.\n\nMore.")[1] == ["Section 3. Scope of this lease."]
+    assert enricher._index_headings("Section 3. Long title without a trailing full stop\n\nMore.")[1] == [
+        "Section 3. Long title without a trailing full stop"
+    ]
+
+    # Single capital letters count for Appendix, Annex, Part, Exhibit and Schedule
+    # when a colon, dash, full stop or line end follows.
+    for heading in [
+        "Appendix A",
+        "Appendix B: Glossary",
+        "Annex C - Specifications",
+        "Part D. Summary",
+        "Exhibit E — Floor Plan",
+        "Schedule F:",
+    ]:
+        assert enricher._index_headings(f"{heading}\n\nBody text.")[1] == [heading], heading
+    for not_heading in [
+        "Appendix A Overview",
+        "Part B Summary",
+        "Chapter A",
+        "Chapter A: Intro",
+        "Section B. Scope",
+    ]:
+        assert enricher._index_headings(f"{not_heading}\n\nBody text.")[1] == [], not_heading
+
+    # A short line without a full stop before it (under 40 characters) doesn't stop a heading,
+    # whereas a long wrapped line (40+ chars without sentence end) still stops it.
+    assert enricher._index_headings("Annual Report 2026\nChapter 1. Overview\nBody.")[1] == ["Chapter 1. Overview"]
+    long_before = "This wrapped prose line is longer than forty characters and continues"
+    assert enricher._index_headings(f"{long_before}\nChapter 1. Overview\nBody.")[1] == []
+
+    # General form "X No. 5" counts only when the document has at least two different numbers with the same X.
+    assert enricher._index_headings("Invoice No. 42\n\nTotal due: $100.")[1] == []
+    assert enricher._index_headings("Invoice No. 42\n\nPage 1.\n\nInvoice No. 42\n\nPage 2.")[1] == []
+    assert enricher._index_headings("Box No. 5\n\nFiles.\n\nInvoice No. 6\n\nTotal.")[1] == []
+    assert enricher._index_headings("Box No. 5\n\nFiles.\n\nBox No. 6\n\nMore files.")[1] == [
+        "Box No. 5",
+        "Box No. 6",
+    ]
