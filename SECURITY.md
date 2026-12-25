@@ -362,7 +362,7 @@ The audit log is JSONL, one file per day, under `audit/` in the data directory (
 
 Entries hold ids, titles, levels and section names. They never hold question text, answer text, document text or secret values. The trace holds the question and answer, redacted when the data policy requires it.
 
-A state-changing route writes its entry before it reports success. If the write fails, the route fails. Two exceptions log the failed write and keep going: queries still return their answer, and a background upload (or a waiting upload whose request already timed out with 504) still reports `stored` once the document is written.
+A state-changing route writes its entry before it reports success. If the write fails, the route fails. Two exceptions log the failed write and keep going: queries still return their answer, and a background upload still reports `stored` once the document is written. The same write can fail after a waiting upload has already answered 504; then the document is stored and the failure is only in the log.
 
 Before version 0.2.0 this section said all operations were logged. Only auth events and startup lines were (#186).
 
