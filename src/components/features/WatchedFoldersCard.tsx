@@ -203,10 +203,12 @@ export function WatchedFoldersCard({
     useEffect(() => {
         if (streamWatchers) {
             setStatus(streamWatchers);
-            setLoadError(null);
             setEndpointMissing(false);
         }
     }, [streamWatchers]);
+
+    // The list can also come back with a scan, or after a folder is added or removed.
+    useEffect(() => setLoadError(null), [status]);
 
     // Sync watcher settings drafts from server status only when the user has no unsaved edits.
     useEffect(() => {
@@ -254,7 +256,6 @@ export function WatchedFoldersCard({
             const data = await operation.json<WatcherStatusPayload>(res);
             if (!operation.current()) return;
             setStatus(data);
-            setLoadError(null);
             setEndpointMissing(false);
         } catch (caught) {
             if (operation.current() && isRequestTimeoutError(caught)) {

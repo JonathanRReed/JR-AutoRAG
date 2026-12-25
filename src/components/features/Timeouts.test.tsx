@@ -245,6 +245,16 @@ describe("T01-V1 / T04-V1: WatchedFoldersCard timeouts", () => {
     expect(alerts().join(" ")).toContain("still be scanning");
   });
 
+  test("the note about a slow list goes away when the list comes back with a scan", async () => {
+    await mount(createElement(WatchedFoldersCard, { baseUrl: API }));
+    await fireTimers(6_000);
+    expect(alerts().join(" ")).toContain("Loading watched folders took too long");
+    await clickButton("Scan now");
+    calls.at(-1)!.reply(200, watcherStatus(["/a"]));
+    await settle();
+    expect(alerts().join(" ")).not.toContain("Loading watched folders took too long");
+  });
+
   test("scan, add, remove, and save timeouts free their buttons, explain why, and re-read status", async () => {
     await mount(createElement(WatchedFoldersCard, { baseUrl: API }));
     calls[0]!.reply(200, watcherStatus(["/a", "/b"]));
