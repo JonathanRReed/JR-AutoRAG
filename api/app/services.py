@@ -189,12 +189,7 @@ class ServiceContainer:
         )
         self.orchestrator.rebuild(cfg)
         self.exam = Exam(self)
-
-        def index_updated() -> None:
-            self.orchestrator.sync_derived_from_retriever()
-            self.exam.documents_changed()
-
-        self.ingest.set_on_index_updated(index_updated)
+        self.ingest.set_on_index_updated(self.orchestrator.sync_derived_from_retriever)
 
         # Register orchestrator in global state for traces.py access
         from .state import set_orchestrator

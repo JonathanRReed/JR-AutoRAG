@@ -16,7 +16,8 @@ def test_from_nothing_to_a_result_through_the_api(container, model, client, tmp_
     assert client.post("/exam/build", json={}).status_code == 409
     fill(container, 24)
     assert client.get("/exam").json()["counts"]["active"] == 0
-    assert client.post("/exam/run", json={"kind": "check"}).status_code == 409
+    assert client.post("/exam/run", json={"kind": "check"}).status_code == 422
+    assert client.put("/exam/settings", json={}).status_code == 404
 
     started = client.post("/exam/build", json={"target": 60, "minutes": 5})
     assert started.status_code == 202 and started.json()["kind"] == "build"
@@ -33,11 +34,10 @@ def test_from_nothing_to_a_result_through_the_api(container, model, client, tmp_
     one = next(q for q in page["questions"] if q["answerable"])
     assert one["places"][0]["quote"] and one["places"][0]["title"].startswith("Record")
 
-    for kind in ("check", "tune"):
-        assert client.post("/exam/run", json={"kind": kind}).status_code == 202
-        finish(container.exam.job)
+    assert client.post("/exam/run", json={}).status_code == 202
+    finish(container.exam.job)
     runs = client.get("/exam/runs").json()
-    assert [r["kind"] for r in runs] == ["tune", "check"]
+    assert [r["kind"] for r in runs] == ["tune"]
     for run in runs:
         full = client.get(f"/exam/runs/{run['id']}").json()
         assert full["reason"] and "not as your accuracy" in full["note"]
@@ -68,12 +68,6 @@ def test_private_data_the_user_typed_is_hidden_in_responses(container, client, m
     monkeypatch.setattr(container.orchestrator, "redact_for_policy", lambda v: v.replace("Anna", "[NAME]"))
     made = client.post("/exam/questions", json={"text": "What did Anna pay for it?", "answerable": False}).json()
     assert made["text"] == "What did [NAME] pay for it?" and made["redacted"] is True
-
-
-def test_settings_round_trip(container, client):
-    chosen = {"check_on_change": False, "write_on_change": True}
-    assert client.put("/exam/settings", json=chosen).json() == chosen
-    assert client.get("/exam").json()["settings"] == chosen
 
 
 def test_the_exam_is_for_admins():
@@ -121,7 +115,7 @@ def test_every_way_of_deleting_a_document_removes_its_questions_and_quotes(conta
 def test_a_question_deleted_after_a_run_leaves_only_numbers_in_it(container, client):
     now = datetime.now(UTC).timestamp()
     container.exam.store.save_run({
-        "id": "r", "kind": "tune", "status": "finished", "created_at": now, "trigger": "you", "seconds": 1.0,
+        "id": "r", "kind": "tune", "status": "finished", "created_at": now, "seconds": 1.0,
         "model_calls": 0, "basis": {"machine": 1, "approved": 0, "user": 0}, "verdict": "not_proven", "reason": "No.",
         "changed_questions": [{"question_id": "gone", "before": 1.0, "after": 0.5}]})
     shown = client.get("/exam/runs/r").json()["changed_questions"]

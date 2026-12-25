@@ -6,7 +6,7 @@ import random
 from collections.abc import Callable
 
 import pytest
-from exam_world import FakeModel, fill, finish, wait
+from exam_world import fill, finish, wait
 
 from app.core.autotune import exam as exam_module
 from app.core.autotune import setups

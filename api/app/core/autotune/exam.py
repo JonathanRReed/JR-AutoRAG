@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import math
 import random
 import statistics
@@ -24,7 +23,7 @@ from .judge import Decider, model_decider, rule_on
 from .model import LocalModel, Passage, local_model
 from .scoring import FOUND_WITHIN, clusters, found, pool, score
 from .setups import DEPTH, Bench, Searcher, Setup, candidates, milliseconds, ready_for_exam, ready_to_tune, with_setup
-from .spans import content_words, find_all, find_quote, forget_texts, has_answer, own_words, same_answer, sentences, share
+from .spans import content_words, find_all, find_quote, forget_texts, has_answer, own_words, sentences, share
 from .stats import (
     ALPHA,
     CHEAPER_MARGIN,
@@ -48,24 +47,11 @@ from .writer import (
     write_pair,
 )
 
-logger = logging.getLogger(__name__)
-
 REFUSAL_SHARE = 0.25
 PAIR_SHARE = 0.1
 MIN_PRACTICE = 10
 # "Cheaper" has to be something a person would notice.
 FASTER = 0.8
-QUIET_SECONDS = 20.0
-AUTO_CHECK_SECONDS = 120.0
-NEW_TEXT_PASSAGES = 3
-NEW_TEXT_LIMIT = 20
-
-DEFAULT_SETTINGS = {
-    # A check after documents change only searches: seconds of work and no model.
-    "check_on_change": True,
-    # Writing questions wakes the local model, which costs minutes and battery, so it waits to be asked.
-    "write_on_change": False,
-}
 
 
 def _digest(*parts: Any) -> str:
@@ -85,13 +71,10 @@ class Exam:
         self._container = container
         self.store = ExamStore(container.data_dir / "exam.db")
         self._lock = threading.Lock()
-        self._timer: threading.Timer | None = None
         self.job: Job | None = None
 
     def close(self) -> None:
         with self._lock:
-            if self._timer is not None:
-                self._timer.cancel()
             job = self.job
         if job is not None and job.running:
             job.cancel()
@@ -127,13 +110,6 @@ class Exam:
             raise ExamError(why_not)
         return self._start("build", minutes, lambda job: self._build(job, target))
 
-    def check(self, *, answers: bool = False, write_new: bool = False, use_model: bool = True,
-              minutes: float = 30, trigger: str = "you") -> Job:
-        ready_for_exam(self._container, self._container.config_store.read())
-        if not self.store.questions():
-            raise ExamError("There is no exam yet. Build one first.")
-        return self._start("check", minutes, lambda job: self._check(job, answers, write_new, use_model, trigger))
-
     def tune(self, minutes: float = 60) -> Job:
         config = self._container.config_store.read()
         ready_for_exam(self._container, config)
@@ -159,12 +135,12 @@ class Exam:
             usable[doc.id] = Source(doc.id, doc.title, own_words(doc.text), content_sha256(doc.text), verdict.trust_level)
         return usable
 
-    def _follow(self, sources: dict[str, Source]) -> None:
+    def _follow(self, sources: dict[str, Source]) -> Changes:
         busy = {d.id for d in self._container.document_store.list() if not _is_ready(d)}
         changes = self.store.follow({s.id: s.digest for s in sources.values()}, busy)
         self._find_words(changes, busy)
-        self._note(changes)
         self.forget_deleted()  # One may have been deleted since ``sources`` was read.
+        return changes
 
     def _find_words(self, changes: Changes, busy: set[str]) -> None:
         """Set aside each question whose quoted words are gone, and take back those whose words returned."""
@@ -197,18 +173,6 @@ class Exam:
     def _located(self, gold: Gold) -> Gold:
         return replace(gold, spans=find_all(self._text(gold.document_id), gold.quote))
 
-    def _note(self, changes: Changes) -> None:
-        """Add to what the next check has to report."""
-        if not changes and not changes.set_aside:
-            return
-        with self.store.writing():
-            waiting = Changes(**self.store.get("changes", {}))
-            for name in ("added", "replaced", "removed"):
-                setattr(waiting, name, sorted({*getattr(waiting, name), *getattr(changes, name)}))
-            for name in ("deleted", "set_aside", "kept"):
-                setattr(waiting, name, getattr(waiting, name) + getattr(changes, name))
-            self.store.set("changes", asdict(waiting))
-
     def forget_deleted(self) -> int:
         """Delete everything written from documents that are gone. Part of every document delete."""
         gone = self.store.document_ids() - {d.id for d in self._container.document_store.list()}
@@ -216,38 +180,7 @@ class Exam:
             return 0
         removed = self.store.forget(gone)
         forget_texts()
-        self._note(Changes(removed=sorted(gone), deleted=removed))
-        self.documents_changed()
         return removed
-
-    def documents_changed(self) -> None:
-        """Called after the search index moved. Catches up once things have been quiet for a while."""
-        if not self.store.document_ids():
-            return
-        with self._lock:
-            if self._timer is not None:
-                self._timer.cancel()
-            self._timer = threading.Timer(QUIET_SECONDS, self._catch_up)
-            self._timer.daemon = True
-            self._timer.start()
-
-    def _catch_up(self) -> None:
-        """Retire what the new text no longer supports, then check the exam if the user wants that."""
-        try:
-            if self.job is not None and self.job.running:
-                self.documents_changed()  # Busy. Try again after another quiet spell.
-                return
-            self._follow(self.sources())
-            settings = self.settings()
-            if settings["check_on_change"] and self.store.questions():
-                writing = settings["write_on_change"]
-                self.check(write_new=writing, use_model=writing, trigger="documents changed",
-                           minutes=(10 * AUTO_CHECK_SECONDS if writing else AUTO_CHECK_SECONDS) / 60)
-        except Exception:
-            logger.warning("Could not check the exam after documents changed", exc_info=True)
-
-    def settings(self) -> dict[str, bool]:
-        return {**DEFAULT_SETTINGS, **self.store.get("settings", {})}
 
     # --- shared steps ---
 
@@ -260,11 +193,11 @@ class Exam:
         model, why_not = self._model(self._container.config_store.read())
         return (model.name if model else None), why_not
 
-    def _model(self, config: AppConfig, wanted: bool = True) -> tuple[LocalModel | None, str]:
-        return local_model(self._container, config) if wanted else (None, "The model was not used.")
+    def _model(self, config: AppConfig) -> tuple[LocalModel | None, str]:
+        return local_model(self._container, config)
 
-    async def _search_for(self, searcher: Searcher, question: Question, depth: int = DEPTH, **routing: Any) -> list[Passage]:
-        return self._own(await searcher.search(question.text, depth, self._visible_to(question), **routing))
+    async def _search_for(self, searcher: Searcher, question: Question, depth: int = DEPTH) -> list[Passage]:
+        return self._own(await searcher.search(question.text, depth, self._visible_to(question)))
 
     def _own(self, hits: Iterable[Passage]) -> list[Passage]:
         """The same passages with the words the document's author wrote and nothing added."""
@@ -309,10 +242,7 @@ class Exam:
         sources = self.sources()
         if not sources:
             raise ExamError("There are no documents the exam can use yet.")
-        first_time = not self.store.questions(status=None)
         self._follow(sources)
-        if first_time:
-            self.store.set("changes", {})  # Nothing changed for an exam that does not exist yet.
         model, why_not = self._model(config)
         if model is None:
             raise ExamError(why_not)
@@ -341,7 +271,6 @@ class Exam:
 
     async def _write_until(
         self, job: Job, model: LocalModel, searcher: Searcher, sources: dict[str, Source], target: int,
-        only: set[str] | None = None, passages: int | None = None,
     ) -> None:
         """Write until the exam is full or the documents run out. Every passage is saved on its own, so a stop loses nothing."""
         decider = model_decider(model)
@@ -350,23 +279,20 @@ class Exam:
             if seed is None:
                 seed = random.SystemRandom().randrange(2**31)
                 self.store.set("seed", seed)
-        done = 0
-        while passages is None or done < passages:
+        while True:
             counts = self._counts()
             total = sum(counts.values())
             job.step("Writing questions", min(total, target), target)
-            if passages is None and total >= target:
+            if total >= target:
                 return
-            place = next((p for p in self.store.waiting_passages() if only is None or p[0] in only), None)
+            place = next(iter(self.store.waiting_passages()), None)
             if place is None:
-                pool_of = [s for s in sources.values() if only is None or s.id in only]
                 # Roughly two and a half usable questions come out of each passage that works.
-                wanted = passages - done if passages is not None else max(5, (target - total) // 2)
+                wanted = max(5, (target - total) // 2)
                 taken = self.store.all_passages()
-                if not self.store.plan_passages(sample_passages(pool_of, wanted, seed + len(taken), taken, self._private)):
+                if not self.store.plan_passages(sample_passages(list(sources.values()), wanted, seed + len(taken), taken, self._private)):
                     return
                 continue
-            done += 1
             source = sources.get(place[0])
             if source is None or place[2] > len(source.text):
                 self.store.finish_passage(place, "dropped", "The document changed.")
@@ -501,10 +427,10 @@ class Exam:
 
     # --- taking the exam ---
 
-    def _new_run(self, job: Job, kind: str, key: str, trigger: str, questions: Sequence[Question]) -> dict[str, Any]:
+    def _new_run(self, job: Job, key: str, questions: Sequence[Question]) -> dict[str, Any]:
         run = {
-            "id": uuid.uuid4().hex, "kind": kind, "status": "running", "created_at": time.time(), "key": key,
-            "trigger": trigger, "basis": _basis(questions), "seconds": 0.0, "model_calls": 0,
+            "id": uuid.uuid4().hex, "kind": "tune", "status": "running", "created_at": time.time(), "key": key,
+            "basis": _basis(questions), "seconds": 0.0, "model_calls": 0,
         }
         self.store.save_run(run)
         job.run_id = run["id"]
@@ -519,7 +445,7 @@ class Exam:
         hits: dict[str, list[Passage]] = {}
         for number, q in enumerate(questions):
             job.step(stage, number, len(questions))
-            saved = stored.get(q.id, (None, None))[0]
+            saved = stored.get(q.id)
             if saved is not None:
                 hits[q.id] = self._passages(saved)
                 continue
@@ -536,78 +462,6 @@ class Exam:
             # A document that is gone keeps its place in the list, so the others keep their rank.
             result.append(Passage(document_id, doc.title if doc else "", start, end, self._text(document_id)[start:end]))
         return result
-
-    async def _check(self, job: Job, answers: bool, write_new: bool, use_model: bool, trigger: str) -> str:
-        config = self._container.config_store.read()
-        job.step("Reading your documents")
-        sources = self.sources()
-        self._follow(sources)
-        model, why_not = self._model(config, use_model)
-        if answers and model is None:
-            raise ExamError(why_not)
-        decider = model_decider(model) if model else None
-        changes = Changes(**self.store.get("changes", {}))
-        changed = {*changes.added, *changes.replaced} & set(sources)
-        bench = Bench(self._container, config)
-        current = Setup("current", "Your current setup")
-        searcher = bench.searcher(current, job)
-        await self._recheck_refusals(job, searcher, decider, sorted(changed))
-        before_writing = {q.id for q in self.store.questions()}
-        if write_new and model is not None and changed:
-            wanted = min(NEW_TEXT_LIMIT, NEW_TEXT_PASSAGES * len(changed))
-            await self._write_until(job, model, searcher, sources, 0, only=changed, passages=wanted)
-
-        questions = self.questions()
-        answerable = [q for q in questions if q.answerable]
-        config_key = _digest(config.retrieval.model_dump())
-        last = next((r for r in self.store.runs() if r["kind"] == "check" and r["status"] == "finished"), None)
-        known: dict[str, Any] = {}
-        if last is not None:
-            known = {k: v for k, v in self.store.results(last["id"], "current").items() if v[0] is not None}
-        reusable = known if last is not None and last["key"] == config_key else {}
-        run = self._new_run(job, "check", config_key, trigger, questions)
-
-        moved = changed | set(changes.removed)
-        hits: dict[str, list[Passage]] = {}
-        asked_again: set[str] = set()
-        for number, q in enumerate(questions):
-            job.step("Searching for each question", number, len(questions))
-            if q.id in reusable and not await self._affected(searcher, q, reusable[q.id][0]["hits"], moved, changed, config):
-                hits[q.id] = self._passages(reusable[q.id][0]["hits"])
-            else:
-                asked_again.add(q.id)
-                hits[q.id] = await self._search_for(searcher, q)
-        pooled = await pool(job, self.store, answerable, [hits], decider, self._located)
-
-        outcomes: dict[str, str] = {}
-        if answers and model is not None:
-            for number, q in enumerate(questions):
-                job.step("Answering each question", number, len(questions))
-                earlier = reusable.get(q.id, (None, None))[1]
-                outcomes[q.id] = earlier if earlier and q.id not in asked_again else await self._outcome(job, model, q, hits[q.id])
-
-        worked, broke = [], []
-        with self.store.writing():
-            for q in questions:
-                now = q.answerable and found(q, hits[q.id])
-                self.store.save_result(run["id"], "current", q.id, answer=outcomes.get(q.id), hits={
-                    "hits": _positions(hits[q.id]), "found": now, "score": score(q, hits[q.id]) if q.answerable else 0.0})
-                if q.answerable and q.id in known and bool(known[q.id][0]["found"]) != now:
-                    (worked if now else broke).append(q.id)
-            run.update(
-                status="finished", seconds=round(time.time() - job.started_at, 1), model_calls=job.model_calls,
-                compared_with=last["id"] if last else None, now_found=worked, now_missed=broke,
-                asked_again=len(asked_again), undecided=pooled.undecided,
-                documents={"added": len(changes.added), "replaced": len(changes.replaced), "removed": len(changes.removed),
-                           "questions_deleted": changes.deleted, "questions_set_aside": changes.set_aside,
-                           "questions_kept": changes.kept,
-                           "questions_written": sum(q.id not in before_writing for q in questions)},
-                results=self._tally(questions, hits, outcomes),
-            )
-            run["reason"] = self._check_sentence(run, last is not None)
-            self.store.save_run(run)
-            self.store.set("changes", {})
-        return run["reason"]
 
     async def _recheck_refusals(self, job: Job, searcher: Searcher, decider: Decider | None, changed: list[str]) -> None:
         """New text may answer a question that had no answer. Look only where the text is new."""
@@ -628,87 +482,10 @@ class Exam:
                 q.status, q.reason = "active", ""
             self.store.mark(q.id, q.status, q.reason)
 
-    async def _affected(
-        self, searcher: Searcher, q: Question, last_hits: Sequence[Sequence[Any]], moved: set[str], changed: set[str],
-        config: AppConfig,
-    ) -> bool:
-        """Whether changed documents can have changed this question's results.
-
-        New text matters only if it reaches the group of passages the reranker
-        chooses from. That group is quick to fetch, so the slow step is skipped
-        for every question the change does not touch.
-        """
-        if {h[0] for h in last_hits} & moved or q.documents & moved:
-            return True
-        if not changed:
-            return False
-        group = await self._search_for(searcher, q, max(DEPTH, config.retrieval.rerank_pool), use_reranking=False)
-        return any(hit.document_id in changed for hit in group)
-
-    async def _outcome(self, job: Job, model: LocalModel, q: Question, hits: Sequence[Passage]) -> str:
-        """right, wrong or refused, from one short answer over the passages the search put first."""
-        shown = list(hits[:FOUND_WITHIN])
-        given = (await answers_from(job, model, shown, [q.text]))[0] if shown else ""
-        if not given:
-            return "refused"
-        if not q.answerable:
-            return "wrong"
-        agrees = same_answer(q.answer, given)
-        if agrees is None:
-            reply = await model.ask(
-                job, "You compare two short answers to the same question.", [],
-                f"Question: {q.text}\nAnswer A: {q.answer}\nAnswer B: {given}\nDo A and B say the same thing?",
-                {"type": "object", "properties": {"same": {"type": "boolean"}}, "required": ["same"]}, max_tokens=20)
-            agrees = bool(reply and reply.get("same") is True)
-        return "right" if agrees else "wrong"
-
     @staticmethod
-    def _tally(questions: Sequence[Question], hits: dict[str, list[Passage]], outcomes: dict[str, str]) -> dict[str, Any]:
-        def group(label: str, chosen: Sequence[Question]) -> dict[str, Any]:
-            answerable = [q for q in chosen if q.answerable]
-            refusals = [q for q in chosen if not q.answerable]
-            row: dict[str, Any] = {
-                "label": label, "answerable": len(answerable), "found": sum(found(q, hits[q.id]) for q in answerable),
-                "score": statistics.fmean([score(q, hits[q.id]) for q in answerable]) if answerable else None,
-                "unanswerable": len(refusals),
-            }
-            if outcomes:
-                row.update(
-                    right=sum(outcomes[q.id] == "right" for q in answerable),
-                    wrong=sum(outcomes[q.id] == "wrong" for q in answerable),
-                    refused=sum(outcomes[q.id] == "refused" for q in answerable),
-                    correctly_refused=sum(outcomes[q.id] == "refused" for q in refusals),
-                )
-            return row
-
-        def groups(names: Iterable[tuple[str, Callable[[Question], bool]]]) -> list[dict[str, Any]]:
-            rows = [(name, [q for q in questions if test(q)]) for name, test in names]
-            return [group(name, chosen) for name, chosen in rows if chosen]
-
-        return {
-            "all": group("all", questions),
-            "by_style": groups((s, lambda q, s=s: q.style == s) for s in dict.fromkeys(q.style for q in questions)),
-            "by_source": groups((s, lambda q, s=s: q.source == s) for s in ("machine", "approved", "user")),
-            "by_overlap": groups([
-                ("few shared words", lambda q: q.answerable and q.overlap < 0.4),
-                ("some shared words", lambda q: q.answerable and 0.4 <= q.overlap < 0.75),
-                ("mostly the document's words", lambda q: q.answerable and q.overlap >= 0.75),
-            ]),
-        }
-
-    @staticmethod
-    def _check_sentence(run: dict[str, Any], compared: bool) -> str:
-        total = run["results"]["all"]
-        base = f"Search finds what it needs for {total['found']} of {total['answerable']} questions"
-        if "right" in total:
-            base += (f", the model gets {total['right']} right, and it refuses {total['correctly_refused']} of "
-                     f"{total['unanswerable']} it should refuse")
-        if not compared:
-            return f"{base}."
-        lost, gained = len(run["now_missed"]), len(run["now_found"])
-        if not lost and not gained:
-            return f"{base}. Nothing that worked before has stopped working."
-        return f"{base}. Since the last check {lost} stopped working and {gained} started working."
+    async def _answered(job: Job, model: LocalModel, q: Question, hits: Sequence[Passage]) -> bool:
+        """Whether the model answers from these passages, for a question it should refuse."""
+        return bool(hits) and bool((await answers_from(job, model, hits, [q.text]))[0])
 
     # --- tuning ---
 
@@ -787,7 +564,7 @@ class Exam:
 
     def _open_tuning(self, job: Job, key: str, questions: Sequence[Question]) -> dict[str, Any]:
         """Continue a stopped comparison of exactly the same things, or start a new one."""
-        last = next((r for r in self.store.runs() if r["kind"] == "tune"), None)
+        last = next(iter(self.store.runs()), None)
         if last is not None and last["key"] == key:
             if last["status"] == "finished":
                 raise ExamError("Nothing has changed since the last comparison, so its result still stands. "
@@ -796,7 +573,7 @@ class Exam:
             self.store.save_run(last)
             job.run_id = last["id"]
             return last
-        return self._new_run(job, "tune", key, "you", questions)
+        return self._new_run(job, key, questions)
 
     @staticmethod
     async def _choose(
@@ -864,8 +641,8 @@ class Exam:
         answered = [0, 0]
         for number, (q, now, then) in enumerate(zip(questions, *found_by, strict=True)):
             job.step("Checking questions that should be refused", number, len(questions))
-            first = await self._outcome(job, model, q, now) == "wrong"
-            second = first if _positions(now) == _positions(then) else await self._outcome(job, model, q, then) == "wrong"
+            first = await self._answered(job, model, q, now)
+            second = first if _positions(now) == _positions(then) else await self._answered(job, model, q, then)
             answered[0] += first
             answered[1] += second
         return FalseAnswers(len(questions), *answered)

@@ -57,7 +57,7 @@ def test_deleting_a_document_leaves_no_trace_of_its_words_on_disk(tmp_path: Path
     store.save([question(id="q")])
     store.add_gold("f", [gold("b", found_by="rules")])
     store.plan_passages([("a", 0, 50)])
-    run = {"id": "r", "kind": "check", "status": "finished", "created_at": 1.0}
+    run = {"id": "r", "kind": "tune", "status": "finished", "created_at": 1.0}
     store.save_run(run)
     store.save_result("r", "current", "q", hits=[["a", 0, 50]])
 

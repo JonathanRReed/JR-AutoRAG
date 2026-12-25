@@ -24,13 +24,11 @@ from ..schemas.exam import (
     ChangedQuestion,
     Counts,
     ExamOverview,
-    ExamSettings,
     JobView,
     NewQuestion,
     Place,
     QuestionEdit,
     QuestionPage,
-    QuestionRef,
     QuestionView,
     RunRequest,
     RunSummary,
@@ -106,7 +104,7 @@ def _summary(run: dict[str, Any]) -> dict[str, Any]:
 def _run(run: dict[str, Any], exam: Exam, container: ServiceContainer) -> RunView:
     """A run with its questions' text put back in. Text is never stored with a run, so a deleted question stays deleted."""
     changed = run.get("changed_questions") or []
-    wanted = {c["question_id"] for c in changed} | {*(run.get("now_found") or []), *(run.get("now_missed") or [])}
+    wanted = {c["question_id"] for c in changed}
     known = {q.id: q for q in exam.store.questions(ids=wanted)}
     hide = container.orchestrator.redact_for_policy
 
@@ -120,8 +118,6 @@ def _run(run: dict[str, Any], exam: Exam, container: ServiceContainer) -> RunVie
                             split=known[c["question_id"]].split if c["question_id"] in known else None)
             for c in changed
         ],
-        **{name: [QuestionRef(question_id=i, text=text(i)) for i in run.get(name) or []]
-           for name in ("now_found", "now_missed")},
     })
 
 
@@ -132,16 +128,12 @@ def overview(exam: Exam = Depends(get_exam)) -> ExamOverview:
     sealed = [q for q in active if q.split == "sealed" and q.answerable]
     sealed_documents = len(set(clusters(sealed)))
     short_of = too_small(len(sealed), sealed_documents) or ""
-    runs = exam.store.runs()
     calls = exam.store.get("model_calls", 0)
     written = sum(q.source != "user" for q in everything)
     basis = Counter(q.source for q in active)
     name, model_note = exam.model_name()
 
-    def latest(kind: str) -> RunSummary | None:
-        run = next((r for r in runs if r["kind"] == kind and r["status"] == "finished"), None)
-        return RunSummary.model_validate(_summary(run)) if run else None
-
+    last = next((r for r in exam.store.runs() if r["status"] == "finished"), None)
     return ExamOverview(
         counts=Counts(
             active=len(active), answerable=sum(q.answerable for q in active),
@@ -159,8 +151,8 @@ def overview(exam: Exam = Depends(get_exam)) -> ExamOverview:
         model=name, model_note=model_note, model_calls=calls,
         model_seconds=round(exam.store.get("model_seconds", 0), 1),
         model_calls_per_question=round(calls / written, 2) if written and calls else None,
-        passages_skipped=exam.store.skipped_passages(), settings=ExamSettings(**exam.settings()),
-        job=_job(exam.job) if exam.job else None, last_check=latest("check"), last_tuning=latest("tune"),
+        passages_skipped=exam.store.skipped_passages(),
+        job=_job(exam.job) if exam.job else None, last_tuning=RunSummary.model_validate(_summary(last)) if last else None,
         note=_note({"machine": basis["machine"], "approved": basis["approved"], "user": basis["user"]}) if active else "",
     )
 
@@ -179,11 +171,8 @@ def build(payload: BuildRequest, request: Request, exam: Exam = Depends(get_exam
 @router.post("/run", response_model=JobView, status_code=202)
 def run_exam(payload: RunRequest, request: Request, exam: Exam = Depends(get_exam)) -> JobView:
     with _told_plainly():
-        if payload.kind == "tune":
-            job = exam.tune(payload.minutes)
-        else:
-            job = exam.check(answers=payload.answers, write_new=payload.write_new, minutes=payload.minutes)
-    audit_trail.record(request, AuditAction.EVAL_RUN, {"kind": f"exam_{payload.kind}", "job_id": job.id})
+        job = exam.tune(payload.minutes)
+    audit_trail.record(request, AuditAction.EVAL_RUN, {"kind": "exam_tune", "job_id": job.id})
     return _job(job)
 
 
@@ -285,10 +274,3 @@ def _change(run_id: str, request: Request, exam: Exam, container: ServiceContain
     audit_trail.record(request, AuditAction.CONFIG_CHANGE, audit_trail.config_change_details(
         before, container.config_store.read(), f"exam_{what}:{run_id}"))
     return _run(run, exam, container)
-
-
-@router.put("/settings", response_model=ExamSettings)
-def change_settings(payload: ExamSettings, request: Request, exam: Exam = Depends(get_exam)) -> ExamSettings:
-    exam.store.set("settings", payload.model_dump())
-    audit_trail.record(request, AuditAction.CONFIG_CHANGE, {"source": "exam_settings", **payload.model_dump()})
-    return payload

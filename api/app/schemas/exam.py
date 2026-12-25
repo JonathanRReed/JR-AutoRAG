@@ -22,10 +22,7 @@ class BuildRequest(_Request):
 
 
 class RunRequest(_Request):
-    kind: Literal["check", "tune"]
     minutes: float = Field(default=60, gt=0, le=720)
-    answers: bool = Field(default=False, description="Check only: also have the model answer each question.")
-    write_new: bool = Field(default=True, description="Check only: write a few questions for new or changed text.")
 
 
 class NewQuestion(_Request):
@@ -44,14 +41,9 @@ class QuestionEdit(_Request):
     dropped: bool | None = None
 
 
-class ExamSettings(_Request):
-    check_on_change: bool = Field(description="Search again for the affected questions when documents change. No model.")
-    write_on_change: bool = Field(description="Also write questions for new text, which uses the local model.")
-
-
 class JobView(BaseModel):
     id: str
-    kind: Literal["build", "check", "tune"]
+    kind: Literal["build", "tune"]
     status: Literal["running", "finished", "cancelled", "out_of_time", "failed"]
     stage: str
     done: int
@@ -130,9 +122,7 @@ class ExamOverview(BaseModel):
     model_seconds: float
     model_calls_per_question: float | None
     passages_skipped: dict[str, int]
-    settings: ExamSettings
     job: JobView | None
-    last_check: RunSummary | None
     last_tuning: RunSummary | None
     note: str
 
@@ -145,10 +135,9 @@ class Basis(BaseModel):
 
 class RunSummary(BaseModel):
     id: str
-    kind: Literal["check", "tune"]
+    kind: Literal["tune"]
     status: Literal["running", "finished", "stopped", "failed"]
     created_at: float
-    trigger: str
     seconds: float
     model_calls: int
     verdict: Literal["better", "cheaper_and_not_worse", "not_proven", "worse"] | None = None
@@ -201,42 +190,7 @@ class ChangedQuestion(BaseModel):
     after: float
 
 
-class GroupResult(BaseModel):
-    label: str
-    answerable: int
-    found: int
-    score: float | None
-    unanswerable: int
-    right: int | None = None
-    wrong: int | None = None
-    refused: int | None = None
-    correctly_refused: int | None = None
-
-
-class CheckResults(BaseModel):
-    all: GroupResult
-    by_style: list[GroupResult]
-    by_source: list[GroupResult]
-    by_overlap: list[GroupResult]
-
-
-class DocumentChanges(BaseModel):
-    added: int
-    replaced: int
-    removed: int
-    questions_deleted: int
-    questions_set_aside: int = Field(description="Their quoted words are gone, so they need checking.")
-    questions_kept: int
-    questions_written: int
-
-
-class QuestionRef(BaseModel):
-    question_id: str
-    text: str
-
-
 class RunView(RunSummary):
-    # A tuning run.
     setups: list[SetupResult] = []
     challenger: str | None = None
     compared_on: Literal["practice", "sealed"] | None = None
@@ -247,13 +201,6 @@ class RunView(RunSummary):
     refusals: RefusalResult | None = None
     changed_questions: list[ChangedQuestion] = []
     undecided: int = Field(default=0, description="Passages nothing could judge. They count as not answering.")
-    # A check.
-    compared_with: str | None = None
-    now_found: list[QuestionRef] = []
-    now_missed: list[QuestionRef] = []
-    asked_again: int | None = None
-    documents: DocumentChanges | None = None
-    results: CheckResults | None = None
 
 
 ExamOverview.model_rebuild()

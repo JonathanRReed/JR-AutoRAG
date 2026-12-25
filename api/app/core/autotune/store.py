@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, created_at REAL NOT NULL, payload TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS results (
-    run_id TEXT NOT NULL, setup_id TEXT NOT NULL, question_id TEXT NOT NULL, hits TEXT, answer TEXT,
+    run_id TEXT NOT NULL, setup_id TEXT NOT NULL, question_id TEXT NOT NULL, hits TEXT NOT NULL,
     PRIMARY KEY (run_id, setup_id, question_id)
 );
 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -123,9 +123,6 @@ class Changes:
     deleted: int = 0
     set_aside: int = 0
     kept: int = 0
-
-    def __bool__(self) -> bool:
-        return bool(self.added or self.replaced or self.removed)
 
 
 class ExamStore:
@@ -419,21 +416,12 @@ class ExamStore:
         return [{**json.loads(r["payload"]), "status": r["status"]} for r in self._rows(
             "SELECT status, payload FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,))]
 
-    def save_result(self, run_id: str, setup_id: str, question_id: str, *, hits: Any = None, answer: str | None = None) -> None:
+    def save_result(self, run_id: str, setup_id: str, question_id: str, hits: Any) -> None:
         with self.writing() as conn:
-            conn.execute("INSERT OR IGNORE INTO results (run_id, setup_id, question_id) VALUES (?, ?, ?)",
-                         (run_id, setup_id, question_id))
-            if hits is not None:
-                conn.execute("UPDATE results SET hits = ? WHERE run_id = ? AND setup_id = ? AND question_id = ?",
-                             (json.dumps(hits), run_id, setup_id, question_id))
-            if answer is not None:
-                conn.execute("UPDATE results SET answer = ? WHERE run_id = ? AND setup_id = ? AND question_id = ?",
-                             (answer, run_id, setup_id, question_id))
+            conn.execute("INSERT OR REPLACE INTO results VALUES (?, ?, ?, ?)",
+                         (run_id, setup_id, question_id, json.dumps(hits)))
 
-    def results(self, run_id: str, setup_id: str) -> dict[str, tuple[Any, str | None]]:
-        """Question id to (positions found, how the answer came out)."""
-        return {
-            r["question_id"]: (json.loads(r["hits"]) if r["hits"] is not None else None, r["answer"])
-            for r in self._rows(
-                "SELECT question_id, hits, answer FROM results WHERE run_id = ? AND setup_id = ?", (run_id, setup_id))
-        }
+    def results(self, run_id: str, setup_id: str) -> dict[str, Any]:
+        """Question id to the positions found."""
+        return {r["question_id"]: json.loads(r["hits"]) for r in self._rows(
+            "SELECT question_id, hits FROM results WHERE run_id = ? AND setup_id = ?", (run_id, setup_id))}

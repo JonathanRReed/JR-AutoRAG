@@ -128,11 +128,10 @@ When the model could not be reached, the text "Provider request failed; check se
 
 ### An exam written from your own documents
 
-`/exam` builds a test from the stored documents with the local model, checks what search can and cannot find, compares up to eight search setups and applies one when asked. The console does not show it yet.
+`/exam` builds a test from the stored documents with the local model, compares up to eight search setups and applies one when asked. The console does not show it yet.
 
 - **Questions rest on quoted words.** Each one is tied to a document and the exact words that answer it, not to a chunk or a position. It survives a new chunk size, and is marked as needing a check when the words are gone. About a quarter of the questions have no answer in the documents, and that is checked with keyword search, meaning search and a judge.
 - **Proof, not luck.** Setups are chosen on 40% of the documents. One is then put to sealed questions from the other 60%, which can be used three times. It is accepted only with at least 60 sealed questions from 20 documents, a gain of 0.03 or more in mean reciprocal rank that luck does not explain, no loss on questions you wrote, and no real rise in answers to questions it should refuse. The rule keeps the chance of accepting a useless setup in one exam at 5%.
-- **It keeps up with changes.** After documents change, only the questions the change can affect are searched again, without a model. Writing questions for new text on its own is a setting, and off.
 - **What it is not.** The questions are written by a model, so a score compares setups. It is not your accuracy, and every result says so.
 - **Deleting a document deletes its questions and quotes.** See [The Exam](SECURITY.md#the-exam).
 - The older `/experiments` routes still work until the console moves over.
