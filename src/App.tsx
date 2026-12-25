@@ -33,6 +33,8 @@ import {
 import { requestDocumentTrust, type TrustUpdateResult } from "@/lib/document-trust";
 import { unreadPages } from "@/lib/unread-pages";
 import { savedOriginalPages } from "@/lib/original-pages";
+import { waitUntilRead } from "@/lib/upload-reading";
+import { CutOffUploads } from "@/components/features/CutOffUploads";
 import { useMonitoringStream } from "@/lib/use-monitoring-stream";
 import { TrustLabel } from "@/components/features/TrustLabel";
 
@@ -59,6 +61,7 @@ import type {
   DocumentOut,
   DocumentSpanResponse,
   IngestResponse,
+  UploadStatus,
   InstallReportResponse,
   LocalProviderInfo,
   ModelStatus,
@@ -2110,7 +2113,11 @@ export function App() {
 
   // Sends one file on the batch's scope. Refuses to send once that connection
   // has been replaced, so a stale batch can never reach the new destination.
-  const uploadFileIn = async (scope: ConnectionScope, file: File): Promise<IngestResponse> => {
+  const uploadFileIn = async (
+    scope: ConnectionScope,
+    file: File,
+    reading: (minutes: number) => void = () => {},
+  ): Promise<IngestResponse> => {
     if (!isCurrentScope(scope)) throw new StaleConnectionError();
     const finishActivity = activities.begin(scope, setIsUploadingFile);
     setStatus(`Uploading ${file.name}...`);
@@ -2120,6 +2127,8 @@ export function App() {
       formData.append("title", title || file.name);
       formData.append("file", file);
       formData.append("sync", String(ingestSync));
+      // A long scan can take 15 minutes. Meanwhile the page can say how it goes.
+      formData.append("background", "true");
       if (config?.ingest?.ocr?.policy) {
         formData.append("ocr_policy", config.ingest.ocr.policy);
       }
@@ -2140,7 +2149,15 @@ export function App() {
         try { detail = JSON.parse(text).detail; } catch { /* a time limit answers in plain text */ }
         throw new Error(detail || resp.statusText || "Upload failed");
       }
-      const result: IngestResponse = await resp.json();
+      const answer: IngestResponse | UploadStatus = await resp.json();
+      const result = "upload_id" in answer
+        ? await waitUntilRead(answer, file.name, path => scopedFetch(scope, path), () => {
+            if (!isCurrentScope(scope)) throw new StaleConnectionError();
+          }, minutes => {
+            reading(minutes);
+            setStatus(`Reading ${file.name}...${minutes ? ` ${minutes} min so far. Scanned pages take a while.` : ""}`);
+          })
+        : answer;
       if (!isCurrentScope(scope)) throw new StaleConnectionError();
       setStatus(`Processing ${file.name}...`);
       return result;
@@ -2161,7 +2178,7 @@ export function App() {
     const scope = currentScope();
     return Object.freeze({
       isCurrent: () => isCurrentScope(scope),
-      upload: (file: File) => uploadFileIn(scope, file),
+      upload: (file, reading) => uploadFileIn(scope, file, reading),
       waitUntilReady: (upload: IngestResponse, label?: string) =>
         waitForDocumentReady(scope, upload.document_id, label),
     });
@@ -2521,6 +2538,7 @@ export function App() {
 
                   <div className="grid min-h-0 min-w-0 max-w-full grid-cols-1 gap-6 lg:grid-cols-[380px_minmax(0,1fr)]">
                     <div className="flex min-w-0 flex-col gap-5">
+                      <CutOffUploads key={currentScope().generation} baseUrl={baseUrl} apiKey={apiKey} documentCount={documents.length} />
                       <Suspense fallback={<LoadingSpinner message="Loading ingest panel..." />}>
                         <IngestPanel
                           ingestTitle={ingestTitle}
