@@ -98,6 +98,22 @@ def _contents_lines(headings: list[re.Match[str]], document_text: str) -> set[in
     return found
 
 
+def _ends_in_a_page_number(headings: list[re.Match[str]]) -> set[int]:
+    """Where the lines start that are a heading with a page number behind it, as in a page header or a contents list.
+
+    "Chapter 2. Methods 13" is one when "Chapter 2. Methods" or a bare "Chapter 2" is there too.
+    """
+    subtitles: dict[tuple[str, str], set[str]] = {}
+    for match in headings:
+        subtitles.setdefault(_part_key(match), set()).add(_same(match["sep_title"] or match["space_title"] or ""))
+    found: set[int] = set()
+    for match in headings:
+        name = re.fullmatch(r"(.+?)\s+\d{1,4}", _same(match["sep_title"] or match["space_title"] or ""))
+        if name and not match["mark"] and subtitles[_part_key(match)] & {name[1], ""}:
+            found.add(match.start())
+    return found
+
+
 def _with_repeated_kind(matches: list[re.Match[str]]) -> list[re.Match[str]]:
     """Drop "X No. 5" lines unless there are at least two different numbers with the same X."""
     numbers: dict[str, set[str]] = {}
@@ -148,7 +164,7 @@ def _numbered_headings(document_text: str, hash_headings: bool) -> tuple[list[re
             prev_end = match.end()
 
     headings = _with_repeated_kind(candidates)
-    contents = _contents_lines(headings, document_text)
+    contents = _contents_lines(headings, document_text) | _ends_in_a_page_number(headings)
     return _with_repeated_kind([match for match in headings if match.start() not in contents]), rejected | contents
 
 

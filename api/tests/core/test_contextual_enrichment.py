@@ -334,6 +334,19 @@ LAW = "Title I. Government\nArticle I. Legislative Power\nSection 1. Vesting\nTe
     ("Chapter 1\n\nOne.\n\fChapter 2\n\nTwo.\n\fMETHODS\n\nThree.\n\f# Appendix\n\nFour.", ["Chapter 1", "Chapter 2", "Chapter 2 > METHODS", "Appendix"]),
     # The chapter named again at the top of its later pages, with a page number or without its title.
     ("Chapter 1. Field Work\n\nText.\n\nChapter 1 - 2\n\nText.\n\nChapter 1\n\nMore.", ["Chapter 1. Field Work"]),
+    # The same, with the title on a line of its own under the chapter.
+    (
+        "Chapter 2\nMethods\n\nSection 1. Data\n\nText.\n" + "".join(f"\fCHAPTER 2. METHODS {page}\n\nMore.\n" for page in (13, 14)),
+        ["Chapter 2", "Section 1. Data"],
+    ),
+    # Contents with one space before the page number.
+    (
+        "Chapter 1 Introduction 1\n1.1 Background 2\nChapter 2 Results 28\n\nThis abstract sums it up.\n\n"
+        "Chapter 1\n\nText.\n\nChapter 2\n\nText.",
+        ["Chapter 1", "Chapter 2"],
+    ),
+    # Nothing shows that this number is a page.
+    ("Chapter 5. The Crisis of 1929\n\nPrices fell.", ["Chapter 5. The Crisis of 1929"]),
     # Contents lined up with spaces, and one of only two chapters.
     ("Chapter 1. Intro    1\n1.1 Background    2\nChapter 2. Results    28\n\nAbstract\n\nChapter 1. Intro\nBody.", ["Chapter 1. Intro"]),
     ("Chapter 1. Intro\nChapter 2. End\n\nPreface\n\nChapter 1. Intro\nBody.", ["Chapter 1. Intro"]),
