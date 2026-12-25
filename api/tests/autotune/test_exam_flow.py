@@ -386,7 +386,7 @@ def test_a_question_with_two_answers_in_the_documents_is_dropped(container, mode
         other = other.replace(f"engineer {person}", "engineer Zellweger")
     container.document_store.upsert(Document(id="other", title="Another view", text=other, metadata={}))
     container.retrieval_engine.build()
-    finish(container.exam.build(20))
+    finish(container.exam.build(100))  # More than the documents hold, so every passage gets its turn.
     with_answer = [q for q in container.exam.store.questions(status=None) if q.answer]
     assert with_answer and not any(name in q.text for q in with_answer for name in names)
     assert "Your documents give more than one answer." in container.exam.store.skipped_passages()

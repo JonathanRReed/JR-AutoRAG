@@ -41,10 +41,10 @@ MAX_FALSE_ANSWER_RISE = 0.05
 # With more of the sealed questions than this left out because the model gave no usable reply, nothing is decided.
 MAX_UNDECIDED = 0.05
 
-# What simulated rounds through ``decide`` gave for setups that are no better than the current one.
+# What 2,000 simulated rounds through ``decide`` gave for setups no better than the current one: at most 1.6% and 4.2%.
 LUCK = (
     "A setup that is no better is called better in under 2% of single decisions, "
-    f"and in up to about 3% of sealed sets over the {SEALED_USES} times each may be used."
+    f"and in up to about 4% of sealed sets over the {SEALED_USES} times each may be used."
 )
 
 

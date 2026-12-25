@@ -88,4 +88,4 @@ def test_cheaper_and_not_worse_needs_thirty_documents_everywhere():
 
 def test_an_accepted_setup_comes_with_both_chances_of_being_luck():
     verdict, said = decide(compare(*scores(30, 0, 60)), false_answers=FalseAnswers(40, 0, 0))
-    assert verdict is Verdict.BETTER and "under 2%" in said and "about 3%" in said
+    assert verdict is Verdict.BETTER and "under 2%" in said and "about 4%" in said
