@@ -1,7 +1,7 @@
 """Check that citations point at passages the model was shown.
 
-Reads [Source: N], [N], (Doc: X) and ChunkID: X. A citation of anything else is
-reported; the answer is not changed.
+Reads [Source: N], [N], [1, 2], [1-3], (Doc: X) and ChunkID: X. A citation of
+anything else is reported; the answer is not changed.
 """
 
 from __future__ import annotations
@@ -12,6 +12,46 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
+
+MAX_CITATION_RANGE = 10
+_SLOT_ITEM = r"\d{1,3}(?:\s*[-–]\s*\d{1,3})?"
+_SLOT_LIST = rf"{_SLOT_ITEM}(?:\s*,\s*{_SLOT_ITEM})*"
+_SOURCE_SLOTS_RE = re.compile(rf"\[Source:\s*({_SLOT_LIST}|\d+)\]")
+_BRACKET_SLOTS_RE = re.compile(rf"\[({_SLOT_LIST})\]")
+
+
+def _expand_slot_spec(spec: str) -> list[str] | None:
+    """Expand '1', '1, 2', or '1-3' into slot numbers; reject ranges > MAX_CITATION_RANGE."""
+    slots: list[str] = []
+    for raw_item in spec.split(","):
+        item = raw_item.strip()
+        if "-" in item or "–" in item:
+            lo_s, hi_s = re.split(r"\s*[-–]\s*", item, maxsplit=1)
+            lo, hi = int(lo_s), int(hi_s)
+            if hi < lo or (hi - lo + 1) > MAX_CITATION_RANGE:
+                return None
+            slots.extend(str(n) for n in range(lo, hi + 1))
+        else:
+            slots.append(str(int(item)))
+    return slots
+
+
+def extract_slot_citations(text: str) -> list[tuple[str, str]]:
+    """Return (slot_number, matched_text) for bracketed slot citations.
+
+    Accepts [1], [1, 1], [1, 2], [1-3], [1][2] and [Source: ...]. Ranges longer
+    than MAX_CITATION_RANGE and 4-digit numbers such as [2024] stay text.
+    """
+    citations: list[tuple[str, str]] = []
+    for pattern in (_SOURCE_SLOTS_RE, _BRACKET_SLOTS_RE):
+        for match in pattern.finditer(text):
+            slots = _expand_slot_spec(match.group(1))
+            if slots is None:
+                continue
+            matched_text = match.group(0)
+            for slot in dict.fromkeys(slots):
+                citations.append((slot, matched_text))
+    return citations
 
 
 @dataclass
@@ -63,8 +103,6 @@ class CitationVerifier:
     """
 
     CITATION_PATTERNS = [
-        r'\[Source:\s*(\d+)\]',
-        r'\[(\d{1,3})\]',  # [2024] is a year, not a source
         r'\(Doc:\s*([^\)]+)\)',
         r'\(Source:\s*([^\)]+)\)',
         r'ChunkID:\s*([^\s\]\)]+)',
@@ -79,7 +117,7 @@ class CitationVerifier:
         Returns:
             List of (citation_id, matched_text) tuples
         """
-        citations: list[tuple[str, str]] = []
+        citations: list[tuple[str, str]] = extract_slot_citations(text)
         for pattern in self._patterns:
             for match in pattern.finditer(text):
                 citations.append((match.group(1), match.group(0)))
@@ -147,4 +185,6 @@ __all__ = [
     "CitationCheck",
     "VerificationResult",
     "CitationVerifier",
+    "MAX_CITATION_RANGE",
+    "extract_slot_citations",
 ]

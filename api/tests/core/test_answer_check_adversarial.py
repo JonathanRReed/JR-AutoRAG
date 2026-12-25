@@ -168,3 +168,79 @@ def test_a_place_the_source_does_not_name_is_flagged(answer):
 def test_another_form_of_the_same_word_counts():
     result = verify("Employees request their leave in writing [1].", "An employee's leave is requested in writing.")
     assert not result.flagged_claims
+
+
+def test_repeated_comma_range_and_adjacent_citations_are_read():
+    r_dup = verify("Refunds take 30 days [1, 1].", "Refunds take 30 days.")
+    assert not r_dup.flagged_claims
+    assert r_dup.verified_claims == 1
+    assert build_confidence_block(r_dup.claim_verifications)["support"] == "supported"
+
+    r_pair = verify(
+        "Refunds take 30 days and cost 25 pounds [1, 2].",
+        "Refunds take 30 days.",
+        "Refunds cost 25 pounds.",
+    )
+    assert not r_pair.flagged_claims
+    assert r_pair.claim_verifications[0]["cited_source_ids"] == ["source-1", "source-2"]
+
+    r_range = verify(
+        "Refunds take 30 days, cost 25 pounds, and need a receipt [1-3].",
+        "Refunds take 30 days.",
+        "Refunds cost 25 pounds.",
+        "Refunds need a receipt.",
+    )
+    assert not r_range.flagged_claims
+    assert r_range.claim_verifications[0]["cited_source_ids"] == ["source-1", "source-2", "source-3"]
+
+    r_adj = verify(
+        "Refunds take 30 days and cost 25 pounds [1][2].",
+        "Refunds take 30 days.",
+        "Refunds cost 25 pounds.",
+    )
+    assert not r_adj.flagged_claims
+    assert r_adj.claim_verifications[0]["cited_source_ids"] == ["source-1", "source-2"]
+
+
+def test_trailing_citation_after_period_belongs_to_preceding_sentence():
+    r_ok = verify("Refunds take 30 days. [1]", "Refunds take 30 days.")
+    assert r_ok.total_claims == 1
+    assert r_ok.verified_claims == 1
+    assert not r_ok.flagged_claims
+    assert r_ok.claim_verifications[0]["cited_source_ids"] == ["source-1"]
+    assert build_confidence_block(r_ok.claim_verifications)["support"] == "supported"
+
+    r_wrong = verify(
+        "Refunds take 30 days. [1]",
+        "Hotels cost 140 pounds.",
+        "Refunds take 30 days.",
+    )
+    assert r_wrong.total_claims == 1
+    assert len(r_wrong.flagged_claims) == 1
+    assert r_wrong.claim_verifications[0]["cited_source_ids"] == ["source-1"]
+
+
+def test_citation_range_limit_and_year_staying_text():
+    from app.core.citation_verifier import CitationVerifier
+
+    chunks = [EvidenceChunk(f"source-{n}", "Source", "Refunds take 30 days.", 1.0) for n in range(1, 13)]
+    fw = HallucinationFirewall()
+    cv = CitationVerifier()
+
+    r_ten = fw.verify("Refunds take 30 days [1-10].", chunks, "")
+    assert not r_ten.flagged_claims
+    assert len(r_ten.claim_verifications[0]["cited_source_ids"]) == 10
+    assert cv.verify("Refunds take 30 days [1-10].", chunks).final_pass
+
+    r_eleven = fw.verify("Refunds take 30 days [1-11].", chunks, "")
+    assert r_eleven.claim_verifications[0]["has_citation"] is False
+    assert r_eleven.claim_verifications[0]["cited_source_ids"] == []
+    assert cv.extract_citations("Refunds take 30 days [1-11].") == []
+
+    year_chunk = EvidenceChunk("source-1", "Source", "In 2024 refunds take 30 days.", 1.0)
+    r_year = fw.verify("In [2024] refunds take 30 days [1].", [year_chunk], "")
+    assert not r_year.flagged_claims
+    assert r_year.claim_verifications[0]["cited_source_ids"] == ["source-1"]
+    assert fw.verify("In [2024] refunds take 30 days.", [year_chunk], "").claim_verifications[0]["has_citation"] is False
+    assert cv.verify("Refunds take 30 days [1, 1] and [1, 2] and [1-3] in [2024].", chunks[:3]).final_pass
+    assert not cv.verify("Refunds take 30 days [1, 9].", chunks[:2]).final_pass

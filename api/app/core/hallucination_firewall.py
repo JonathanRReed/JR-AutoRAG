@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .answer_prompt import REFUSAL
+from .citation_verifier import extract_slot_citations
 from .evidence_packing import stem
 
 if TYPE_CHECKING:
@@ -141,8 +142,6 @@ class HallucinationFirewall:
     _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
     _SENTENCE_PARTS_RE = re.compile(r"((?<=[.!?])\s+|\n+)")
     _CITATION_PATTERNS = (
-        ("slot", re.compile(r"\[Source:\s*(\d+)\]")),
-        ("slot", re.compile(r"\[(\d{1,3})\]")),
         ("ref", re.compile(r"\(Doc:\s*([^\)]+)\)")),
         ("ref", re.compile(r"\(Source:\s*([^\)]+)\)")),
         ("id", re.compile(r"ChunkID:\s*([^\s\]\)]+)")),
@@ -254,11 +253,43 @@ class HallucinationFirewall:
 
     def _extract_citations_typed(self, sentence: str) -> list[tuple[str, str, str]]:
         """Return list of (kind, citation_key, matched_text) tuples."""
-        matches: list[tuple[str, str, str]] = []
+        matches: list[tuple[str, str, str]] = [
+            ("slot", key, text) for key, text in extract_slot_citations(sentence)
+        ]
         for kind, pattern in self._CITATION_PATTERNS:
             for match in pattern.finditer(sentence):
                 matches.append((kind, match.group(1).strip(), match.group(0)))
         return matches
+
+    def _is_marker_only(self, sentence: str) -> bool:
+        """True when a fragment holds only citation marker(s) and punctuation."""
+        citations = self._extract_citations(sentence)
+        if not citations:
+            return False
+        remainder = self._strip_citations(sentence, citations)
+        return not remainder.strip(" \t\r\n.,;:!?")
+
+    def _merge_trailing_citations(self, parts: list[str]) -> list[str]:
+        """Attach a standalone citation marker to the sentence before it."""
+        merged: list[str] = []
+        idx = 0
+        while idx < len(parts):
+            part = parts[idx]
+            if (
+                idx % 2 == 0
+                and len(merged) >= 2
+                and merged[-2].strip()
+                and self._is_marker_only(part.strip())
+            ):
+                sep = merged.pop()
+                merged[-1] = f"{merged[-1]}{sep}{part}"
+                if idx + 1 < len(parts):
+                    merged.append(parts[idx + 1])
+                idx += 2
+                continue
+            merged.append(part)
+            idx += 1
+        return merged
 
     def _extract_citations(self, sentence: str) -> list[tuple[str, str]]:
         """Return list of (citation_key, matched_text) tuples."""
@@ -375,7 +406,7 @@ class HallucinationFirewall:
                 if title_key:
                     title_lookup.setdefault(title_key, []).append(idx)
 
-        parts = self._SENTENCE_PARTS_RE.split(answer)
+        parts = self._merge_trailing_citations(self._SENTENCE_PARTS_RE.split(answer))
         query_numbers = self._numbers_in_source(query) | self._extract_numbers(query)
 
         flagged: list[str] = []
