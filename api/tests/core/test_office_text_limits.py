@@ -213,6 +213,14 @@ def test_a_table_with_many_rows_is_read_in_one_pass() -> None:
     assert text == "Slide 1\nlast" and seconds < 3
 
 
+def test_a_shape_without_a_stated_form_does_not_cost_the_whole_deck() -> None:
+    shape = (
+        '<p:sp><p:nvSpPr><p:cNvPr id="9" name="a"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/>'
+        "<p:txBody><a:bodyPr/><a:p><a:r><a:t>words</a:t></a:r></a:p></p:txBody></p:sp>"
+    )
+    assert extract_pptx_text(_deck(shape)) == ("Slide 1\nwords", [])
+
+
 def test_a_slide_that_is_named_many_times_is_read_once() -> None:
     row = "<a:tr><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>words</a:t></a:r></a:p></a:txBody></a:tc></a:tr>"
     text, notes = extract_pptx_text(_deck(_table(row), copies=3))

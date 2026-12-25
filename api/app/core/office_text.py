@@ -686,7 +686,11 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                             break
                         if title_el is not None and shape._element is title_el:
                             continue
-                        if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                        try:
+                            st = shape.shape_type
+                        except NotImplementedError:
+                            st = None  # A shape without a stated form can still hold text.
+                        if st == MSO_SHAPE_TYPE.GROUP:
                             if len(stack) > MAX_PPTX_GROUP_DEPTH:
                                 group_capped = True
                                 continue
@@ -695,7 +699,6 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                         if getattr(shape, "has_chart", False):
                             shape_chart_count += 1
                             continue
-                        st = getattr(shape, "shape_type", None)
                         if st == MSO_SHAPE_TYPE.PICTURE:
                             has_picture = True
                         elif st == MSO_SHAPE_TYPE.PLACEHOLDER:
