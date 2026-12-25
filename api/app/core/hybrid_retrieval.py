@@ -3549,8 +3549,8 @@ class HybridRetrievalEngine:
                 print("Warning: transformers/torch not available. ColBERT disabled.")
                 return False
             try:
-                tokenizer = tok_cls.from_pretrained(self._config.colbert_model)
-                model = model_cls.from_pretrained(self._config.colbert_model)
+                tokenizer = tok_cls.from_pretrained(self._config.colbert_model, local_files_only=True)
+                model = model_cls.from_pretrained(self._config.colbert_model, local_files_only=True)
                 model.eval()
                 device = "cpu"
                 if torch_mod.cuda.is_available():
