@@ -80,6 +80,15 @@ def test_a_title_longer_than_the_model_can_read_does_not_stand_beside_every_pass
     assert all(fits(embedder, searched_text(p)) for p in passages)
 
 
+def test_a_short_passage_keeps_a_heading_longer_than_itself():
+    heading = "Emergency telephone numbers of the coast guard"
+    doc = Document("", "rules", f"# Rules\n\n## {heading}\n\n| a | b |\n| - | - |\n| 1 | 2 |\n", {"stored_as_read": "true"})
+
+    passages = cut_passages(doc, get_chunker("semantic", target_size=400), 400, lambda _: True)
+
+    assert any(p.text.startswith("| a") and heading in p.metadata["lead"] for p in passages)
+
+
 def test_an_index_with_a_passage_that_is_too_long_is_cut_again_when_it_gets_its_vectors(tmp_path):
     """The index an older version saved, without vectors because the model had refused one passage."""
     store = DocumentStore(tmp_path / "documents.db")
@@ -95,14 +104,15 @@ def test_an_index_with_a_passage_that_is_too_long_is_cut_again_when_it_gets_its_
     assert len(engine._chunks) > 1 and len(engine._embeddings) == len(engine._chunks)
 
 
-def test_a_library_without_vectors_is_not_called_ready(tmp_path, monkeypatch):
+@pytest.mark.parametrize("strategy", [ChunkingStrategy.SEMANTIC, ChunkingStrategy.FIXED])
+def test_a_library_without_vectors_is_searched_by_words_and_not_called_ready(tmp_path, monkeypatch, strategy):
     store = DocumentStore(tmp_path / "documents.db")
-    store.add(title="Harbour", text="The harbour opens at six.")
-    engine = engine_with(store)
+    store.add(title="Harbour", text="The harbour opens at six. The fee is 130 euros. The crane stands on the quay.")
+    engine = engine_with(store, chunking_strategy=strategy)
     monkeypatch.setattr(engine._embedder.model, "encode", lambda *_, **__: (_ for _ in ()).throw(RuntimeError("out of memory")))
 
     engine.build()
 
-    assert engine._embeddings is None
+    assert engine._embeddings is None and engine._chunks
     assert engine._model_state("embedding_model") == "no_vectors"
     assert "keywords only" in MODEL_MESSAGES["embedding_model"]["no_vectors"]
