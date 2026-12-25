@@ -137,22 +137,27 @@ def _is_markdown_table(block: str) -> bool:
 
 
 def _split_markdown_table(table: str, target: int) -> list[str]:
-    """Split a table between its rows, each part with the header. A row longer than a part is cut between words.
+    """Split a table between its rows, each part with the header. A row longer than a part is cut between words or cells.
 
-    A header longer than half a part stays only on the first, or the parts would hold little else.
+    A header stays only on the first part when the parts would hold little else.
     """
     if len(table) <= target:
         return [table]
-    lines = table.split("\n")
-    header = "\n".join(lines[:2]) + "\n"
-    repeated = header if len(header) <= target // 2 else ""
-    rows = lines[2:] if repeated else lines
-    room = target - len(repeated)
+    header, body = "\n".join(table.split("\n")[:2]) + "\n", table.split("\n")[2:]
+    if len(header) <= target // 2:
+        parts = _pack_rows(body, target - len(header))
+        if len(parts) * len(header) <= len(table):
+            return [header + part for part in parts]
+    return _pack_rows(table.split("\n"), target)
+
+
+def _pack_rows(rows: list[str], room: int) -> list[str]:
     parts: list[str] = []
     current = ""
     for row in rows:
         while len(row) > room:
-            cut = row.rfind(" ", 1, room) if " " in row[1:room] else room
+            ends = [match.end() for match in re.finditer(r"[^\s|](?=[\s|])\|?", row[:room + 1]) if match.end() <= room]
+            cut = ends[-1] if ends else room
             if current:
                 parts.append(current)
                 current = ""
@@ -164,7 +169,7 @@ def _split_markdown_table(table: str, target: int) -> list[str]:
         current = f"{current}\n{row}" if current else row
     if current:
         parts.append(current)
-    return [repeated + part for part in parts]
+    return parts
 
 
 @dataclass

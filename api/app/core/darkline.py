@@ -19,7 +19,6 @@ import subprocess
 import tempfile
 import time
 import unicodedata
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -42,8 +41,15 @@ _PAGE_MARKER_RE = re.compile(r"^<!-- page (\d{1,7})(: [^\r\n]*)? -->$", re.MULTI
 _INLINE_PAGE_MARKER_RE = re.compile(r"(?<!\\)<!--\s*page\s+\d+\b", re.IGNORECASE)
 _BACKSLASH_ESCAPE_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
 _HEADING_RE = re.compile(r"#{1,6}[ \t]+\S")
-_ESCAPED_HASH_RE = re.compile(r"\\#{1,6}[ \t]")
-_PAGE_NUMBER_RE = re.compile(r"\W*(?:page\s*)?(\d{1,5})(?:\s*(?:of|/)\s*\d{1,5})?\W*", re.IGNORECASE)
+_ESCAPED_HASH_RE = re.compile(r"[ \t]*\\#{1,6}[ \t]")
+_PAGE_OF_RE = re.compile(r"\bpage\s*\d{1,5}\b(?:\s*(?:of|/)\s*\d{1,5}\b)?|^\W*\d{1,5}\s+of\s+\d{1,5}\W*$", re.IGNORECASE)
+# A whole number at either end of a line, not an amount, a decimal or a part of a word.
+_MONEY = "$\u20ac\u00a3\u00a5"
+_END_NUMBER_RE = re.compile(
+    rf"(?:^[^\w{_MONEY}]*|(?<![\w.,{_MONEY}])(?=\d+[^\w%{_MONEY}]*$))(\d{{1,5}})(?![\w%{_MONEY}]|[.,]\d|\s*[%{_MONEY}])"
+)
+# Fewer pages than this can hold "Section 3" and "Section 4" by chance.
+_PAGES_WITH_HEAD = 3
 # pypdf emits font glyph names like /seven.tab or /f_i when a font lacks a ToUnicode map.
 _PYPDF_GLYPH_NAME_RE = re.compile(
     r"(?<!:/)/[A-Za-z]+(?:\.(?:tab|oldstyle|osf|tnum|pnum|sc|sup|inf|lf|alt|numr|dnom)|_(?:[a-z]+_)*[a-z]+)"
@@ -367,7 +373,7 @@ def clean_darkline_markdown(text: str) -> str:
         is_table_row = line.lstrip().startswith("|")
         is_heading = _HEADING_RE.match(line)
         # "\\# of boats: 48" keeps its first escape, or it would be read as a heading.
-        kept, line = ("\\", line[1:]) if _ESCAPED_HASH_RE.match(line) else ("", line)
+        kept, line = ("\\", line.lstrip()[1:]) if _ESCAPED_HASH_RE.match(line) else ("", line)
         if "\\" in line:
             if is_table_row:
                 line = _BACKSLASH_ESCAPE_RE.sub(
@@ -489,44 +495,71 @@ def _bare(text: str) -> str:
     return "".join(ch for ch in unicodedata.normalize("NFKC", text).lower() if ch.isalnum())
 
 
-def _page_labels(pages: dict[int, str]) -> set[tuple[int, str]]:
-    """The lines that are the number of their page. A year that stands on every page is not one."""
-    found: list[tuple[int, str, int]] = []
+def _bare_words(text: str) -> list[str]:
+    return [bare for word in text.split() if (bare := _bare(word))]
+
+
+def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
+    """By page and line, what is left of a line that holds the number of its page. Nothing, when that is all it is.
+
+    A number that goes up with the page is one, and so is a number alone at the top or the bottom. A year is not:
+    "2024" over one page and "2025" over the next say something.
+    """
+    result: dict[tuple[int, str], str] = {}
+    moving: dict[tuple[str, int], set[tuple[int, str]]] = {}
     for number, text in pages.items():
-        for line in text.splitlines():
-            if match := _PAGE_NUMBER_RE.fullmatch(line):
-                found.append((number, line, int(match[1]) - number))
-    steps = Counter(step for _, _, step in {(number, "", step) for number, _, step in found})
-    return {(number, line) for number, line, step in found if step == 0 or steps[step] > 1}
+        lines = [line for line in text.splitlines() if _bare(line)]
+        for place, line in enumerate(lines):
+            if match := _PAGE_OF_RE.search(line):
+                result[number, line] = " ".join(_bare_words(line[:match.start()] + " " + line[match.end():]))
+                continue
+            for match in _END_NUMBER_RE.finditer(line):
+                value = int(match[1])
+                if 1900 <= value < 2100:
+                    continue
+                rest = " ".join(_bare_words(line[:match.start(1)] + " " + line[match.end(1):]))
+                if not rest and (value == number or place in (0, len(lines) - 1)):
+                    result[number, line] = ""
+                moving.setdefault((rest, value - number), set()).add((number, line))
+    for (rest, _), places in moving.items():
+        if len({number for number, _ in places}) >= (_PAGES_WITH_HEAD if rest else 2):
+            result.update(dict.fromkeys(places, rest))
+    return result
 
 
 def lines_left_out(ours: dict[int, str], given: dict[int, str]) -> dict[int, list[str]]:
     """By page, the lines of our text that darkline did not give, such as a date in a running head.
 
     ``ours`` holds the pages that darkline replaced, ``given`` every page as it is now. Each line is kept
-    once per document, and page numbers are not kept. Columns and tables are read in another order, so a
-    longer line is missing only when most of its neighbouring words are.
+    once per document, whatever its page number, and page numbers alone are not kept. Columns and tables are
+    read in another order, so a longer line is missing only when a number in it or most of its neighbouring words are.
     """
-    labels = _page_labels(ours)
-    bare_words = {number: [bare for word in text.split() if (bare := _bare(word))] for number, text in given.items()}
+    without_number = _without_page_numbers(ours)
+    bare_words = {number: _bare_words(text) for number, text in given.items()}
     seen: set[str] = set()
     kept: dict[int, list[str]] = {}
     for number, text in ours.items():
         near = [word for step in (-1, 0, 1) for word in bare_words.get(number + step, ())]
         letters, whole = "".join(near), f" {' '.join(near)} "
+
+        def missing(words: list[str], short: bool) -> bool:
+            if short and len(words) < 3:
+                # "FINAL" is not given by "finally". The rest of a split word ("dress.") is.
+                return f" {' '.join(words)} " not in whole
+            pairs = [first + second for first, second in zip(words, words[1:], strict=False)] or words
+            return any(word.isdigit() and word not in letters for word in words) or (
+                2 * sum(pair not in letters for pair in pairs) > len(pairs)
+            )
+
         before = ""
         for line in text.splitlines():
             before, after_hyphen = line, before.rstrip().endswith(("-", "\u00ad", "\u2010"))
-            words = [bare for word in line.split() if (bare := _bare(word))]
-            if not words or (number, line) in labels or _PYPDF_GLYPH_NAME_RE.search(line):
+            words = _bare_words(line)
+            rest = without_number.get((number, line), " ".join(words)).split()
+            if not rest or _PYPDF_GLYPH_NAME_RE.search(line):
                 continue
-            if len(words) < 3 and re.match(r"\W*[^\W_a-z]", line) and not after_hyphen:
-                # "FINAL" is not given by "finally". The rest of a split word ("dress.") is.
-                missing = f" {' '.join(words)} " not in whole
-            else:
-                pairs = [first + second for first, second in zip(words, words[1:], strict=False)] or words
-                missing = 2 * sum(pair not in letters for pair in pairs) > len(pairs)
-            if missing and (key := " ".join(words)) not in seen:
+            short = bool(re.match(r"\W*[^\W_a-z]", line)) and not after_hyphen
+            if missing(words, short) and missing(rest, short) and (key := " ".join(rest)) not in seen:
                 seen.add(key)
                 kept.setdefault(number, []).append(line.strip())
     return kept

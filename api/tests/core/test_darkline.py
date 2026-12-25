@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import re
 import stat
 import sys
 import textwrap
@@ -23,7 +24,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from app.core import darkline, ocr, paths
 from app.core.document_parser import _blocks_from_markdown, build_preview_from_document_metadata
 from app.core.documents import DocumentStore
-from app.core.ingest import IngestPipeline
+from app.core.ingest import IngestPipeline, _split_markdown_table
 from app.core.ocr import pdf_read_session
 from app.core.pdf_pages import PdfPage, needs_ocr
 
@@ -592,10 +593,35 @@ def test_a_short_running_head_is_kept_and_page_numbers_are_not(head: str):
     assert darkline.lines_left_out(ours, given) == {1: [head]}
 
 
+def test_a_running_head_with_the_page_number_in_it_is_kept_once():
+    body = "The desk pays the fare of every member who travels."
+    ours = {n: f"Page {n} of 9 Fileid: rates.pdf 4 Feb\n" + (f"Rates (2025) {n + 14}" if n % 2 else f"{n + 14} Rates (2025)") + f"\n{body}"
+            for n in range(1, 9)}
+    left_out = darkline.lines_left_out(ours, dict.fromkeys(ours, body))
+    assert left_out == {1: ["Page 1 of 9 Fileid: rates.pdf 4 Feb", "Rates (2025) 15"]}
+
+
+@pytest.mark.parametrize("line", ["715", "- 715 -", "Page 66 of 120", "66 of 120"])
+def test_the_page_number_of_an_excerpt_is_not_text(line: str):
+    assert darkline.lines_left_out({1: f"Rates are due in May\n{line}"}, {1: "Rates are due in May"}) == {}
+
+
+@pytest.mark.parametrize(("first", "second"), [("2024", "2025"), ("$1", "$2"), ("Report 2024", "Report 2025"), ("5%", "6%"), ("Section 3", "Section 4")])
+def test_years_and_amounts_that_go_up_with_the_page_are_not_page_numbers(first: str, second: str):
+    assert darkline.lines_left_out({1: f"{first}\nBody one.", 2: f"{second}\nBody two."}, {1: "Body one.", 2: "Body two."}) == {1: [first], 2: [second]}
+
+
+@pytest.mark.parametrize("line", ["Total Budget $4,500", "Updated March 2026"])
+def test_a_line_whose_number_is_missing_is_kept(line: str):
+    given = "The Total Budget covers staff. It was updated March last."
+    assert darkline.lines_left_out({1: f"{line}\n{given}"}, {1: given}) == {1: [line]}
+
+
 def test_a_heading_stands_alone_and_an_escaped_sign_is_not_one():
     cleaned = darkline.clean_darkline_markdown("Lead\n## Fees\nPay \\< 5 here\n\n\\# of boats is 48")
     assert cleaned == "Lead\n\n## Fees\n\nPay < 5 here\n\n\\# of boats is 48"
     assert [b.type for b in _blocks_from_markdown(cleaned)] == ["text", "heading", "text", "text"]
+    assert darkline.clean_darkline_markdown("Lead\n\n \\# of boats") == "Lead\n\n\\# of boats"
 
 
 def test_signs_printed_on_the_page_stay_as_they_are():
@@ -614,6 +640,20 @@ def test_splitting_a_table_neither_swells_nor_leaves_long_pieces(strategy: str, 
     pieces = pipeline._chunk(long_cell)
     assert max(map(len, pieces)) <= 800 and sum(piece.count("word") for piece in pieces) == 960
     assert all(piece.startswith("| Berth | Notes |") for piece in pieces)
+
+
+@pytest.mark.parametrize("sign", [" | ", "|", "\t"])
+@pytest.mark.parametrize("head", [4, 90])
+def test_a_split_table_keeps_its_words_and_at_most_doubles(sign: str, head: int):
+    rows = [sign.join(f"cell{row}x{column}y" for column in range(24)) for row in range(12)]
+    lines = [sign.join(["Name"[:head].ljust(head, "e")] + ["H"] * 3), "|".join(["---"] * 4), *rows]
+    if sign != "\t":
+        lines = [f"|{line}|" for line in lines]
+    table = "\n".join(lines)
+    parts = _split_markdown_table(table, 200)
+    assert max(map(len, parts)) <= 200 and sum(map(len, parts)) <= 2 * len(table)
+    assert set(re.findall(r"\w+", "\n".join(parts))) == set(re.findall(r"\w+", table))
+    assert all(re.search(r"cell|Name", part) for part in parts)
 
 
 def test_a_paragraph_given_to_a_page_that_is_not_used_is_not_lost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
