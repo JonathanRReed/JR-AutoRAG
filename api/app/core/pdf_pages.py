@@ -24,6 +24,10 @@ DECORATIVE_STROKES = 8
 FULL_PAGE_CHARACTERS = 400
 # Fewer letters than this may be a page number or specks, unless the reader was sure of them.
 USABLE_WITHOUT_A_SCORE = 40
+# Tesseract gives a score to every page. Below this its words are mostly wrong, as on a sideways or faint scan.
+RELIABLE_OCR_CONFIDENCE = 0.5
+# Commands packed into more bytes than this say something. An empty page packs into about eight.
+EMPTY_PACKED_BYTES = 32
 # Stop walking nested Form XObjects after this many unique forms per page.
 MAX_FORM_VISITS = 64
 # The text layer holds the author's own characters, so what it gives is exact.
@@ -153,12 +157,36 @@ def _what_is_drawn(source: Any) -> _Drawing:
         contents = source.get_contents()
         resources = _page_resources(source)
         drawing.add(contents.get_data() if contents is not None else b"", resources)
+        if not _commands_are_whole(source):
+            drawing.not_known()
         drawing.add_notes(source.get("/Annots"), resources)
     except Exception:
         # Not knowing is a reason to look at the page, not to call it blank.
         logger.info("The drawing commands of a PDF page could not be read", exc_info=True)
         drawing.not_known()
     return drawing
+
+
+def _commands_are_whole(source: Any) -> bool:
+    """False if a part of the page's commands is missing from the file or cannot be unpacked."""
+    listed = source.get("/Contents")
+    if listed is None:
+        return True
+    for item in listed if isinstance(listed, list) else [listed]:
+        part = item.get_object()
+        if not hasattr(part, "get_data"):
+            return False
+        if len(getattr(part, "_data", b"")) > EMPTY_PACKED_BYTES and not part.get_data():
+            return False
+    return True
+
+
+def _present(item: Any) -> Any:
+    """The object itself, or None for PDF's own "null" and for an object the file does not hold."""
+    from pypdf.generic import NullObject  # pypdf is loaded only once a PDF is read
+
+    found = item.get_object() if item is not None else None
+    return None if isinstance(found, NullObject) else found
 
 
 class _Drawing:
@@ -202,14 +230,17 @@ class _Drawing:
 
     def add_notes(self, notes: Any, resources: Any) -> None:
         """Stamps, form fields and other notes that are painted on top of the page."""
-        for note in (item.get_object() for item in (notes.get_object() if notes is not None else ())):
+        for note in map(_present, _present(notes) or ()):
             if note is None or note.get("/Subtype") in _NOT_PAINTED_NOTES or int(note.get("/F", 0)) & _HIDDEN_NOTE:
                 continue
-            looks = note.get("/AP")
-            look = looks.get_object().get("/N") if looks is not None else None
-            if look is not None and not hasattr(look.get_object(), "get_data"):
-                look = look.get_object().get(note.get("/AS"))  # One look for each state, such as a ticked box.
-            if look is not None:
+            looks = _present(note.get("/AP"))
+            look = looks.raw_get("/N") if looks is not None and "/N" in looks else None
+            shown = _present(look)
+            if shown is not None and not hasattr(shown, "get_data"):
+                state = note.get("/AS")  # One look for each state, such as a ticked box.
+                look = shown.raw_get(state) if state in shown else None
+                shown = _present(look)
+            if shown is not None:
                 before = self.total_bytes - self.shape_bytes
                 self._follow(look, resources)
                 self.text_in_notes |= self.total_bytes - self.shape_bytes > before
@@ -362,11 +393,17 @@ def parse_page_ranges(spec: str) -> set[int]:
     return numbers
 
 
+def is_unread(page: PdfPage) -> bool:
+    """Nothing could be read, or only words nobody should rely on. Such words stay searchable."""
+    guessed = page.state == "ocr" and page.engine == "tesseract" and page.confidence < RELIABLE_OCR_CONFIDENCE
+    return page.state == "unread" or guessed
+
+
 def reading_report(pages: list[PdfPage]) -> dict[str, str]:
     """What was read and what was not, for the document's metadata."""
     report = {"pages_total": str(len(pages))}
     for state, key in (("ocr", "pages_ocr"), ("unread", "pages_unread"), ("picture", "pages_without_words"), ("blank", "pages_blank")):
-        numbers = [page.number for page in pages if page.state == state]
+        numbers = [page.number for page in pages if (is_unread(page) if state == "unread" else page.state == state)]
         if numbers:
             report[key] = page_ranges(numbers)
     if any(page.state == "unread" and page.not_sent for page in pages):
@@ -392,5 +429,5 @@ def reading_warnings(metadata: dict[str, str]) -> list[str]:
 
 def reading_confidence(pages: list[PdfPage]) -> float:
     """The mean over pages that hold something. An unread page counts as zero."""
-    scores = [0.0 if page.state == "unread" else page.confidence for page in pages if page.state not in ("blank", "picture")]
+    scores = [0.0 if is_unread(page) else page.confidence for page in pages if page.state not in ("blank", "picture")]
     return sum(scores) / len(scores) if scores else 0.0

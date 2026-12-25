@@ -2,20 +2,6 @@
 
 ## Unreleased
 
-### A PDF is read page by page, and pages that cannot be read are named
-
-Whether to run OCR used to be decided once for a whole PDF. A file with a typed cover and scanned pages behind it counted as fully read once the cover held about 600 letters, and the scans were dropped without a word. Now:
-
-- **Each page is judged alone.** A page with little text, or text that is garbled, and with something drawn on it goes to OCR. A page with plenty of typed text keeps it and is never sent to OCR.
-- **Typed text is not replaced by a guess.** OCR text is used in its place only when it holds clearly more and the OCR engine is reasonably sure of it. If OCR saw clearly more words but is not sure of them, the typed text stays and the page is named as not fully read.
-- **A page that could not be fully read is named.** The reader drawer, the Optimize preview, and the document's row in the Library say, for example, "Pages 2-5 of 5 could not be fully read, so answers may miss what is on them", and show the PDF's real page count. A PDF that cannot be opened at all warns that it may be damaged or protected with a password. Unread pages count as zero in the extraction confidence. Before, that confidence could read 1.0 for a file whose scans were lost.
-- **Time and size limits per PDF.** Drawing a page and reading it with Tesseract each stop after 30 seconds, a vision model gets 90 seconds a page, page images are capped in size, and one PDF stops after 15 minutes. Pages that hit a limit are marked unread rather than lost.
-- **Blank pages and pictures without words** are recorded apart from unread pages and give no warning. A page counts as blank only when nothing but a few lines is drawn on it. The other way round, a page with little text and many drawn lines, such as an empty form, can be named although no words were missed.
-- **When the app cannot tell, it says unread.** If a PDF is too damaged for the normal reader, its short pages are treated as possible scans. If Docling is installed, a page leaves the unread list only when Docling itself puts text on that page, and Docling's text replaces the app's own only when it holds every page the app had read.
-- **The Optimize preview shows the real page of each part.** It used to say "Page 1" for all of them. Where the page is not known, it shows none.
-- **Scanned pages stay on this computer unless you allow otherwise.** A page picture goes to a model in the cloud or on another machine only when **Send scanned pages to a model on another computer** is on in Settings (`ingest.ocr.allow_cloud_fallback`). It is off by default. The setting existed before but was not applied to scanned pages. If your vision model runs elsewhere, including on your home network or as an Ollama cloud model, turn it on to keep using it. Until then those pages are named as unread, with the reason. The local-only and client-safe profiles do not allow it.
-- **A PDF uploaded before this change keeps its old text.** Delete it and upload it again to read its scanned pages.
-
 ### A golden-set run no longer counts an unanswered question as a wrong answer
 
 When the model was down, returned a blank reply, or was not configured during a run, each question without a real answer was scored like a bad answer. Now:
@@ -25,6 +11,20 @@ When the model was down, returned a blank reply, or was not configured during a 
 - **A run with missing answers cannot pass.** The quality gates have a new check, `questions_answered`, and the install report and the handoff gate refuse such a run too. When nothing was answered there is no answer time, so the latency gate is left out instead of passing at 0 ms. A run saved by an earlier version has no such count, and the install report still judges it by its scores: run it again.
 - **Optimize says what happened.** The latest-run card shows "x of y questions answered" for any partly answered run, the client-readiness card explains missing answers, and answer scores show "Unscored" when no questions were answered.
 - **Comparing two runs skips answer scores when either run has unanswered questions.** `citation_coverage`, `faithfulness` and `completeness` are `null` with no answer regression or gain, and `not_compared` gives the reason and each run's unanswered count. Search scores (`recall_at_k`, `mrr`, `ndcg`) are still compared. For an older saved run without `answered_count`, unanswered questions are counted from its saved case results when present; otherwise it is compared as before.
+
+### A PDF is read page by page, and pages that cannot be read are named
+
+Whether to run OCR used to be decided once for a whole PDF. A file with a typed cover and scanned pages behind it counted as fully read once the cover held about 600 letters, and the scans were dropped without a word. Now:
+
+- **Each page is judged alone.** A page with little text, or text that is garbled, and with something drawn on it goes to OCR. A page with plenty of typed text keeps it and is never sent to OCR.
+- **Typed text is not replaced by a guess.** OCR text is used in its place only when it holds clearly more and the OCR engine is reasonably sure of it. If OCR saw clearly more words but is not sure of them, the typed text stays and the page is named as not fully read. On a page without typed text, such as a sideways or faint scan, the words Tesseract was not sure of are kept for search, and the page is named too.
+- **A page that could not be fully read is named.** The reader drawer, the Optimize preview, and the document's row in the Library say, for example, "Pages 2-5 of 5 could not be fully read, so answers may miss what is on them", and show the PDF's real page count. A PDF that cannot be opened at all warns that it may be damaged or protected with a password. Unread pages count as zero in the extraction confidence. Before, that confidence could read 1.0 for a file whose scans were lost.
+- **Time and size limits per PDF.** Drawing a page and reading it with Tesseract each stop after 30 seconds, a vision model gets 90 seconds a page, page images are capped in size, and one PDF stops after 15 minutes. Pages that hit a limit are marked unread rather than lost.
+- **Blank pages and pictures without words** are recorded apart from unread pages and give no warning. A page counts as blank only when nothing but a few lines is drawn on it. The other way round, a page can be named although no words were missed: without Tesseract the app cannot look at a page, so one with little text and a photo, a table, form fields or many drawn lines may be named. So may a scan that already carries its own searchable text, if that text is short.
+- **When the app cannot tell, it says unread.** If a PDF is too damaged for the normal reader, its short pages are treated as possible scans. If Docling is installed, a page leaves the unread list only when Docling itself puts enough text on that page, and Docling's text replaces the app's own only when it holds about as much of every page the app had read. If Docling does not say which text is on which page, the app can check this only for scanned pages. Text typed into a comment box on a page is not read.
+- **The Optimize preview shows the real page of each part.** It used to say "Page 1" for all of them. Where the page is not known, it shows none.
+- **Scanned pages stay on this computer unless you allow otherwise.** A page picture goes to a model in the cloud or on another machine only when **Send scanned pages to a model on another computer** is on in Settings (`ingest.ocr.allow_cloud_fallback`). It is off by default. The setting existed before but was not applied to scanned pages. If your vision model runs elsewhere, including on your home network or as an Ollama cloud model, turn it on to keep using it. Until then those pages are named as unread, with the reason. The local-only and client-safe profiles do not allow it.
+- **A PDF uploaded before this change keeps its old text.** Delete it and upload it again to read its scanned pages.
 
 ### Keys with fewer rights, and an access file that fails closed
 

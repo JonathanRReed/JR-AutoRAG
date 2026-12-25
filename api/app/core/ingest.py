@@ -339,13 +339,19 @@ class IngestPipeline:
                     else readable_characters(text)
                 )
                 docling_has_more = docling_readable > our_readable
-                # Only a page Docling itself puts enough words on counts as read by it.
+                # Only a page Docling itself puts enough words on counts as read by it: about
+                # as many as we have, and clearly more where we could not read the page.
+                needed = {
+                    page.number: readable_characters(page.text) * (1.5 if page.state == "unread" else 0.67)
+                    for page in pdf_pages
+                }
                 docling_read_pages = {
                     page.number
                     for page in parser_result.pages
                     if parser_result.pages_known
                     and not is_garbled(page.text)
-                    and readable_characters(re.sub(r"<!--.*?-->", "", page.text, flags=re.DOTALL)) >= USABLE_WITHOUT_A_SCORE
+                    and readable_characters(re.sub(r"<!--.*?-->", "", page.text, flags=re.DOTALL))
+                    >= max(USABLE_WITHOUT_A_SCORE, needed.get(page.number, 0))
                 }
                 # Its text takes the place of ours, so it must hold every page we read.
                 # Without page numbers from Docling, only pages read by OCR are known to be at risk.

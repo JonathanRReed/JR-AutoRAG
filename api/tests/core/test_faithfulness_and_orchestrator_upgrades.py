@@ -915,7 +915,7 @@ class TestProvidersFlareIngestOcrScreening:
         assert res.confidence == pytest.approx(0.9)
 
         # The vision model takes no more than its limit; the rest are named as unread.
-        monkeypatch.setattr(ocr_mod, "_render_page", lambda content, number: FakeImage())
+        monkeypatch.setattr(ocr_mod, "_render_page", lambda source, number, timeout=None: FakeImage())
         monkeypatch.setattr(VisionModelOCRProvider, "available", lambda self: True)
         monkeypatch.setattr(
             VisionModelOCRProvider, "read_page",

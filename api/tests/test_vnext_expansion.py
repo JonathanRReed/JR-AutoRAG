@@ -241,7 +241,7 @@ class TestIncrementalIngestion:
 
         pipeline = IngestPipeline(Mock(), Mock())
         pipeline._extract_pdf_pages = lambda content: [PdfPage(1, "x", picture_pixels=4_000_000)]  # type: ignore[method-assign]
-        monkeypatch.setattr(ocr, "_render_page", lambda content, number: Mock())
+        monkeypatch.setattr(ocr, "_render_page", lambda source, number, timeout=None: Mock())
         monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
         monkeypatch.setattr(
             ocr.TesseractOCRProvider, "read_page",

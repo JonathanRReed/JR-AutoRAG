@@ -442,9 +442,6 @@ def _render_page(
         return _render_page_from_file(tmp.path, number, timeout=effective_timeout, max_pixels=max_pixels)
 
 
-_DEFAULT_RENDER_PAGE = _render_page
-
-
 def _count_pages(source: bytes | Path, *, timeout: float | None = None) -> int:
     """For a file pypdf cannot open. Zero when poppler cannot either."""
     pdfinfo_bin = shutil.which("pdfinfo")
@@ -517,7 +514,7 @@ class OCRRouter:
                     if session.remaining() <= 0 or self._render_unavailable:
                         self._mark_unread(page)
                     else:
-                        self._read_page(content, page, session)
+                        self._read_page(page, session)
                 elif not page.text.strip():
                     page.state = "blank"
             return pages
@@ -539,7 +536,7 @@ class OCRRouter:
         if is_garbled(page.text):
             page.text = ""
 
-    def _read_page(self, content: bytes, page: PdfPage, session: PdfReadSession) -> None:
+    def _read_page(self, page: PdfPage, session: PdfReadSession) -> None:
         results: list[OCRPage] = []
         image: Any = None
         try:
@@ -560,14 +557,7 @@ class OCRRouter:
                     self.attempted.append(backend_id)
                 if image is None:
                     try:
-                        if _render_page is _DEFAULT_RENDER_PAGE:
-                            image = _render_page(
-                                session.temp_pdf.path,
-                                page.number,
-                                timeout=session.page_timeout_remaining(),
-                            )
-                        else:
-                            image = _render_page(content, page.number)
+                        image = _render_page(session.temp_pdf.path, page.number, timeout=session.page_timeout_remaining())
                     except OCRUnavailable as exc:
                         logger.warning("PDF rendering stopped: %s", exc)
                         self._render_unavailable = True

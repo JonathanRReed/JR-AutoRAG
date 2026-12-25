@@ -12,7 +12,16 @@ from unittest.mock import Mock
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject
+from pypdf.generic import (
+    ArrayObject,
+    DecodedStreamObject,
+    DictionaryObject,
+    IndirectObject,
+    NameObject,
+    NullObject,
+    NumberObject,
+    StreamObject,
+)
 
 from app.core import ocr
 from app.core.ingest import IngestPipeline
@@ -24,6 +33,7 @@ from app.core.pdf_pages import (
     needs_ocr,
     page_ranges,
     read_pdf_pages,
+    reading_confidence,
     reading_report,
     reading_warnings,
 )
@@ -167,7 +177,7 @@ def test_a_reader_that_is_away_is_not_asked_again(monkeypatch):
         calls.append(1)
         raise ocr.OCRUnavailable("no server")
 
-    monkeypatch.setattr(ocr, "_render_page", lambda content, number: Mock())
+    monkeypatch.setattr(ocr, "_render_page", lambda source, number, timeout=None: Mock())
     monkeypatch.setattr(ocr.VisionModelOCRProvider, "available", lambda self: True)
     monkeypatch.setattr(ocr.VisionModelOCRProvider, "read_page", away)
     here = ProviderConfig(name="Ollama", base_url="http://127.0.0.1:11434")
@@ -489,7 +499,7 @@ def test_overall_pdf_timeout_marks_remaining_pages_unread_not_lost(monkeypatch):
         return ocr.OCRPage("Read page text", 0.9, "dedicated_ocr", "tesseract")
 
     monkeypatch.setattr(ocr, "PDF_TIMEOUT_SECONDS", 0.12)
-    monkeypatch.setattr(ocr, "_render_page", lambda content, number: Image.new("L", (100, 100), 255))
+    monkeypatch.setattr(ocr, "_render_page", lambda source, number, timeout=None: Image.new("L", (100, 100), 255))
     monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
     monkeypatch.setattr(ocr.TesseractOCRProvider, "read_page", slow_read)
 
@@ -608,7 +618,7 @@ def model_calls(monkeypatch):
         def close(self): ...
 
     monkeypatch.setattr(ocr.httpx, "Client", Client)
-    monkeypatch.setattr(ocr, "_render_page", lambda content, number: Image.new("L", (100, 100), 255))
+    monkeypatch.setattr(ocr, "_render_page", lambda source, number, timeout=None: Image.new("L", (100, 100), 255))
     monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: False)
     return calls
 
@@ -1124,6 +1134,43 @@ def test_a_typed_stamp_does_not_hide_a_poor_scan(typed, confidence, state):
     assert (page.text == typed) is (state != "ocr")
 
 
+@pytest.mark.parametrize(("confidence", "engine", "report"), [
+    (0.45, "tesseract", {"pages_ocr": "1", "pages_unread": "1"}),
+    (0.86, "tesseract", {"pages_ocr": "1"}),
+    (0.45, "local_vision:llava", {"pages_ocr": "1"}),  # a model's score is only a guess from the text
+])
+def test_words_tesseract_was_not_sure_of_are_kept_and_the_page_is_named(confidence, engine, report):
+    page = PdfPage(1, "nonsense from a scan that lies on its side " * 5, state="ocr", confidence=confidence, engine=engine)
+    assert reading_report([page]) == {"pages_total": "1", **report}
+    assert reading_confidence([page]) == (0.0 if "pages_unread" in report else confidence)
+
+
+def test_commands_missing_from_the_file_are_not_blank():
+    def with_contents(contents):
+        page = one_page(b"")
+        page[NameObject("/Contents")] = contents
+        return page
+
+    def packed(data: bytes) -> StreamObject:
+        stream = drawn_stream(b"").flate_encode()
+        stream._data = data
+        return stream
+
+    lost = IndirectObject(999, 0, PdfWriter())
+    assert goes_to_ocr(with_contents(ArrayObject([drawn_stream(b"q Q"), packed(b"\x00damaged" * 20)])))
+    assert goes_to_ocr(with_contents(lost))
+    assert not goes_to_ocr(with_contents(drawn_stream(b"").flate_encode())), "an empty page packs to a few bytes"
+
+
+def test_a_note_that_is_empty_does_not_make_a_page_suspect():
+    page = one_page(b"")
+    page[NameObject("/Annots")] = ArrayObject([NullObject()])
+    assert not goes_to_ocr(page)
+    assert not goes_to_ocr(noted_page(NullObject()))
+    page[NameObject("/Annots")] = NullObject()
+    assert not goes_to_ocr(page)
+
+
 def ingest_with_docling(monkeypatch, tmp_path, content, markdown, document, policy="off"):
     from app.core.documents import DocumentStore
 
@@ -1160,3 +1207,23 @@ def test_docling_does_not_replace_a_page_we_read_and_it_did_not(monkeypatch, tmp
     doc = ingest_with_docling(monkeypatch, tmp_path, content, f"{COVER}\n\n<!-- image -->", document, policy="auto")
     assert "340 euros" in doc.text
     assert doc.metadata["pages_ocr"] == "2"
+
+
+WHOLE_PAGE = "Boats longer than eight metres pay the mooring fee of 340 euros at the office. " * 8
+
+
+@pytest.mark.parametrize(("docling_text", "confidence", "keeps_ours", "unread"), [
+    (FEE_PAGE, 0.86, True, None),
+    (WHOLE_PAGE[:480], 0.86, False, None),
+    (FEE_PAGE, 0.45, True, "2"),
+    (WHOLE_PAGE[:480], 0.45, False, None),
+], ids=["one-line", "nearly-all", "one-line-poor-scan", "nearly-all-poor-scan"])
+def test_docling_must_hold_about_as_much_of_a_page_as_we_do(monkeypatch, tmp_path, docling_text, confidence, keeps_ours, unread):
+    monkeypatch.setattr(ocr, "_render_page", lambda *args, **kwargs: Image.new("L", (10, 10)))
+    monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
+    monkeypatch.setattr(ocr.TesseractOCRProvider, "read_page", lambda self, image: ocr.OCRPage(WHOLE_PAGE, confidence, "dedicated_ocr", "tesseract"))
+    content = pdf(("typed", COVER), ("scan", FEE_PAGE))
+    document = docling_document([COVER], [docling_text])
+    doc = ingest_with_docling(monkeypatch, tmp_path, content, f"{COVER}\n\n{docling_text}\n\n{MORE * 20}", document, policy="auto")
+    assert (doc.metadata["parser_provider"] != "docling") is keeps_ours
+    assert doc.metadata.get("pages_unread") == unread
