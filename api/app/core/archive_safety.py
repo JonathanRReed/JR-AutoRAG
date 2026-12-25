@@ -52,25 +52,29 @@ def _is_pptx_bounded_xml_part(normalized_name: str) -> bool:
     return lower.endswith(".xml") and lower.startswith(_PPTX_BOUNDED_XML_PREFIXES)
 
 
-def _scan_xml_member(
-    xml_file,
+def _scan_archive_member(
+    member_file,
     *,
     format_label: str,
+    declared_size: int,
+    compress_size: int,
     total_read: int,
+    scan_xml: bool,
     member_limit: int | None = None,
     member_limit_error: str | None = None,
     tracked_total: int = 0,
     tracked_total_limit: int | None = None,
     tracked_total_error: str | None = None,
 ) -> tuple[int, int]:
-    """Scan an XML member for forbidden declarations while enforcing byte limits."""
+    """Stream an archive member in bounded chunks, enforcing real size, ratio, and XML safety."""
     carry = b""
     carry_size = max(len(marker) for marker in FORBIDDEN_XML_MARKERS) - 1
     member_read = 0
     effective_member_limit = MAX_ARCHIVE_MEMBER_BYTES
     if member_limit is not None:
         effective_member_limit = min(effective_member_limit, member_limit)
-    while chunk := xml_file.read(XML_SCAN_CHUNK_BYTES):
+    denom = max(compress_size, 1)
+    while chunk := member_file.read(XML_SCAN_CHUNK_BYTES):
         chunk_len = len(chunk)
         member_read += chunk_len
         total_read += chunk_len
@@ -93,13 +97,22 @@ def _scan_xml_member(
             raise UnsafeArchiveError(
                 f"{format_label} archive exceeds the total uncompressed size limit."
             )
-        # Stripping NUL bytes detects UTF-16/UTF-32 encoded DOCTYPE/ENTITY declarations too.
-        scanned = carry + chunk.replace(b"\x00", b"").upper()
-        if any(marker in scanned for marker in FORBIDDEN_XML_MARKERS):
+        if member_read / denom > MAX_ARCHIVE_COMPRESSION_RATIO:
             raise UnsafeArchiveError(
-                f"{format_label} archive contains a forbidden XML declaration."
+                f"{format_label} archive member exceeds the safe compression ratio."
             )
-        carry = scanned[-carry_size:]
+        if scan_xml:
+            # Stripping NUL bytes detects UTF-16/UTF-32 encoded DOCTYPE/ENTITY declarations too.
+            scanned = carry + chunk.replace(b"\x00", b"").upper()
+            if any(marker in scanned for marker in FORBIDDEN_XML_MARKERS):
+                raise UnsafeArchiveError(
+                    f"{format_label} archive contains a forbidden XML declaration."
+                )
+            carry = scanned[-carry_size:]
+    if member_read != declared_size:
+        raise UnsafeArchiveError(
+            f"{format_label} archive member size does not match its header."
+        )
     return total_read, tracked_total
 
 
@@ -150,7 +163,7 @@ def validate_ooxml_archive(
                     raise UnsafeArchiveError(
                         f"Encrypted {format_label} archive members are not supported."
                     )
-                if member.file_size < 0 or member.compress_size < 0:
+                if member.file_size < 0 or member.compress_size < 0 or member.compress_size > len(content):
                     raise UnsafeArchiveError(
                         f"{format_label} archive contains invalid member sizes."
                     )
@@ -196,8 +209,7 @@ def validate_ooxml_archive(
             pptx_bounded_xml_read = 0
             for member, normalized in normalized_members:
                 lower = normalized.lower()
-                if not lower.endswith((".xml", ".rels")):
-                    continue
+                is_xml_like = lower.endswith((".xml", ".rels"))
                 member_limit: int | None = None
                 member_limit_error: str | None = None
                 tracked_total_limit: int | None = None
@@ -212,11 +224,14 @@ def validate_ooxml_archive(
                     tracked_total_limit = MAX_PPTX_TOTAL_XML_BYTES
                     tracked_total_error = "PPTX slide, notes, and layout XML exceeds the total size limit."
 
-                with archive.open(member) as xml_file:
-                    total_read, updated_tracked = _scan_xml_member(
-                        xml_file,
+                with archive.open(member) as member_file:
+                    total_read, updated_tracked = _scan_archive_member(
+                        member_file,
                         format_label=format_label,
+                        declared_size=member.file_size,
+                        compress_size=member.compress_size,
                         total_read=total_read,
+                        scan_xml=is_xml_like,
                         member_limit=member_limit,
                         member_limit_error=member_limit_error,
                         tracked_total=pptx_bounded_xml_read if track_pptx_part else 0,

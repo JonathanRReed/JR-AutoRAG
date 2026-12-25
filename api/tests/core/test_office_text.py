@@ -1616,3 +1616,70 @@ def test_http_upload_route_ingests_each_format_into_chunks(tmp_path: Path) -> No
         chunks = container.ingest._chunk(doc.text)
         assert any(token in chunk for chunk in chunks)
 
+
+def test_spoofed_zip_header_size_refused_without_unbounded_read_or_500(tmp_path: Path) -> None:
+    import struct
+
+    def _make_spoofed_archive(
+        required_member: str,
+        media_path: str,
+        payload: bytes,
+        fake_size: int,
+        *,
+        patch_central_only: bool = False,
+    ) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", b"<Types/>")
+            zf.writestr(required_member, b"<root/>")
+            zf.writestr(media_path, payload)
+        raw = buf.getvalue()
+        real_pack = struct.pack("<I", len(payload))
+        fake_pack = struct.pack("<I", fake_size)
+        assert raw.count(real_pack) == 2
+        if patch_central_only:
+            idx = raw.rfind(real_pack)
+            return raw[:idx] + fake_pack + raw[idx + 4 :]
+        return raw.replace(real_pack, fake_pack)
+
+    # 1. Small zip (~15 KB) claiming 100 bytes for a 15 MB non-XML member (both headers or central-dir only)
+    spoofed_xlsx = _make_spoofed_archive("xl/workbook.xml", "xl/media/bomb.bin", b"\x00" * (15 * 1024 * 1024), 100)
+    with pytest.raises(UnsafeArchiveError, match="compression ratio|size limit|header|malformed"):
+        extract_xlsx_text(spoofed_xlsx)
+
+    spoofed_cd_xlsx = _make_spoofed_archive(
+        "xl/workbook.xml", "xl/media/bomb.bin", b"\x00" * (15 * 1024 * 1024), 100, patch_central_only=True
+    )
+    with pytest.raises(UnsafeArchiveError, match="compression ratio|size limit|header|malformed"):
+        extract_xlsx_text(spoofed_cd_xlsx)
+
+    spoofed_pptx = _make_spoofed_archive(
+        "ppt/presentation.xml", "ppt/media/bomb.bin", b"\x00" * (15 * 1024 * 1024), 100, patch_central_only=True
+    )
+    with pytest.raises(UnsafeArchiveError, match="compression ratio|size limit|header|malformed"):
+        extract_pptx_text(spoofed_pptx)
+
+    # 2. Modest mismatch where central directory lies (claims 10 bytes, actually 500 bytes of incompressible data)
+    lied_docx = _make_spoofed_archive(
+        "word/document.xml", "word/media/pic.bin", bytes(range(250)) * 2, 10, patch_central_only=True
+    )
+    with pytest.raises(UnsafeArchiveError, match="does not match its header|malformed"):
+        archive_safety.validate_docx_archive(lied_docx)
+
+    # 3. Upload route refuses with HTTP 400 plain message, never 500
+    container = ServiceContainer(base_path=tmp_path)
+    mini_app = FastAPI()
+    mini_app.include_router(documents_router.router)
+    mini_app.dependency_overrides[get_container] = lambda: container
+    client = TestClient(mini_app)
+
+    for bad_name, bad_payload in (("spoofed.xlsx", spoofed_xlsx), ("spoofed_cd.xlsx", spoofed_cd_xlsx)):
+        resp = client.post(
+            "/documents/upload",
+            data={"title": bad_name, "sync": "true"},
+            files={"file": (bad_name, bad_payload, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        assert resp.status_code == 400
+        assert "XLSX" in resp.json()["detail"]
+
+
