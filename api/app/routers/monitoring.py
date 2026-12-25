@@ -87,7 +87,6 @@ class WatcherConfigUpdateRequest(BaseModel):
     stability_seconds: float | None = None
     recursive: bool | None = None
     max_file_bytes: int | None = None
-    delete_missing: bool | None = None
 
 
 class _MonitoringEventStreamResponse(StreamingResponse):
@@ -204,7 +203,6 @@ def _watcher_status_payload(container: ServiceContainer | None = None) -> dict[s
         "stability_seconds": cfg.stability_seconds,
         "recursive": cfg.recursive,
         "max_file_bytes": cfg.max_file_bytes,
-        "delete_missing": cfg.delete_missing,
         "tracked_files": 0,
         "pending_stable_files": 0,
         "dead_letter_count": 0,
@@ -366,7 +364,6 @@ async def update_watcher_config(
             stability_seconds=payload.stability_seconds,
             recursive=payload.recursive,
             max_file_bytes=payload.max_file_bytes,
-            delete_missing=payload.delete_missing,
         )
     except WatchDirError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

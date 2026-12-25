@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import dataclasses
 import io
 import json
+import shutil
+import time
+import sys
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -649,6 +655,1051 @@ def test_monitoring_health_cache_clear_audit_and_traces_redaction(
 
 
 @pytest.mark.asyncio
+async def test_only_files_that_are_gone_are_marked_and_nothing_is_deleted(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    (root / "sub").mkdir(parents=True)
+    names = ["gone.txt", "grows.txt", "locked.txt", "becomes-folder.txt", "sub/inner.txt", "sub/gone.txt"]
+    for name in names:
+        (root / name).write_text(f"Policy text in {name}.", encoding="utf-8")
+
+    def watcher(**changes: Any) -> FolderWatcher:
+        config = FolderWatcherConfig(
+            watch_dirs=(root,), stability_seconds=0.0, recursive=True, max_file_bytes=100
+        )
+        return FolderWatcher(
+            container, dataclasses.replace(config, **changes), manifest_path=tmp_path / "m.json", config_path=tmp_path / "c.json"
+        )
+
+    def titles() -> set[str]:
+        return {doc.title for doc in container.document_store.list()}
+
+    assert (await watcher().scan_once(force=True))["ingested"] == len(names)
+    (root / "gone.txt").unlink()
+    (root / "sub" / "gone.txt").unlink()
+    (root / "grows.txt").write_text("X" * 200, encoding="utf-8")
+    (root / "becomes-folder.txt").unlink()
+    (root / "becomes-folder.txt").mkdir()
+    real_lstat, real_stat = Path.lstat, Path.stat
+
+    def refuse(real):
+        def look(self, *args, **kwargs):
+            if self.name == "locked.txt":
+                raise PermissionError(13, "not now")
+            return real(self, *args, **kwargs)
+        return look
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", refuse(real_lstat))
+        patch.setattr(Path, "stat", refuse(real_stat))
+        summary = await watcher(recursive=False).scan_once(force=True)
+    assert summary["missing"] == 3
+    assert _not_found(container) == ["becomes-folder.txt", "gone.txt", "sub/gone.txt"]
+    assert titles() == set(names)
+
+    # Back again, and deleted by its owner.
+    (root / "gone.txt").write_text("Policy text in gone.txt.", encoding="utf-8")
+    container.document_store.delete(container.document_store.get_by_title("sub/gone.txt").id)
+    summary = await watcher().scan_once(force=True)
+    assert (summary["missing"], _not_found(container)) == (1, ["becomes-folder.txt"])
+    assert titles() == {*names} - {"sub/gone.txt"}
+
+
+def _watcher(container: Any, root: Path, tmp_path: Path) -> FolderWatcher:
+    config = FolderWatcherConfig(watch_dirs=(root,), stability_seconds=0.0, recursive=True)
+    return FolderWatcher(container, config, manifest_path=tmp_path / "m.json", config_path=tmp_path / "c.json")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before the scan", "during the scan", "before the scan, by an older version"])
+@pytest.mark.parametrize("mount_point_left", [False, True])
+async def test_a_disk_that_is_unplugged_loses_nothing(isolated_env, tmp_path: Path, monkeypatch, when, mount_point_left) -> None:
+    from app.core import folder_watcher
+    from app.core.document_acl import get_acl_store
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "disk"
+    root.mkdir()
+    for name in ("a.txt", "b.txt"):
+        (root / name).write_text(f"Policy text in {name}.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    kept = container.document_store.get_by_title("b.txt")
+    rule = get_acl_store().get(kept.id)
+    rule.make_private()
+    rule.owner = "alice"
+    get_acl_store().set(rule)
+
+    async def still_found() -> bool:
+        """The document is searchable, and still only alice's."""
+        hits = await container.retrieval_engine.query("Policy text in b.txt", top_k=5)
+        rule = get_acl_store().get(kept.id)
+        return kept.id in {hit.source_document_id for hit in hits} and (rule.owner, rule.is_public) == ("alice", False)
+
+    assert await still_found()
+    manifest = tmp_path / "m.json"
+    if "older" in when:
+        saved = json.loads(manifest.read_text())
+        entries, = saved["roots"].values()
+        for entry in entries.values():
+            del entry["folders"]
+        manifest.write_text(json.dumps(saved))
+
+    def unplug() -> None:
+        root.rename(tmp_path / "unplugged")
+        if mount_point_left:
+            root.mkdir()
+
+    real = folder_watcher._is_ignored_name
+
+    def unplug_first(name: str) -> bool:
+        if root.exists() and any(root.iterdir()):
+            unplug()
+        return real(name)
+
+    with monkeypatch.context() as patch:
+        if when == "during the scan":
+            patch.setattr(folder_watcher, "_is_ignored_name", unplug_first)
+        else:
+            unplug()
+        # Started again meanwhile: what it knows comes from the saved file.
+        summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert summary["warnings"]
+    assert len(container.document_store.list()) == 2
+    if mount_point_left:
+        assert _not_found(container) == ["a.txt", "b.txt"]
+    assert await still_found()
+
+    if mount_point_left:
+        # A file written there meanwhile does not make it the old folder.
+        (root / "note.txt").write_text("Bring the disk back.", encoding="utf-8")
+        for _ in range(2):
+            summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+            assert len(container.document_store.list()) == 3
+        note = container.document_store.get_by_title("note.txt")
+        container.document_store.delete(note.id)
+        (root / "note.txt").unlink()
+        root.rmdir()
+    (tmp_path / "unplugged").rename(root)
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert (summary["warnings"], _not_found(container), await still_found()) == ([], [], True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mount_point_left", [False, True])
+async def test_a_disk_inside_a_watched_folder_may_be_unplugged(isolated_env, tmp_path: Path, monkeypatch, mount_point_left) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    for name in ("disk/deep", "plain"):
+        (root / name).mkdir(parents=True)
+        (root / name / "a.txt").write_text(f"Policy text in {name}.", encoding="utf-8")
+    (root / "top.txt").write_text("Policy text at the top.", encoding="utf-8")
+    unplugged = False
+    _put_on_disks(monkeypatch, lambda folder: "disk:usb" if "disk" in folder.relative_to(root).parts and not unplugged else "data")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (root / "disk").rename(tmp_path / "unplugged")
+    unplugged = True
+    if mount_point_left:
+        (root / "disk").mkdir()
+    (root / "plain" / "a.txt").unlink()
+    (root / "plain").rmdir()
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert _not_found(container) == ["disk/deep/a.txt", "plain/a.txt"]
+    assert "2 files in" in " ".join(summary["warnings"])
+
+    # Once the person has deleted the documents, there is nothing left to say.
+    for title in _not_found(container):
+        container.document_store.delete(container.document_store.get_by_title(title).id)
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert (summary["warnings"], sorted(_texts(container))) == ([], ["top.txt"])
+
+
+def _put_on_disks(monkeypatch, disk_of) -> None:
+    """Let each folder be on the disk that ``disk_of`` names, with the same inode at the top of each disk."""
+    from app.core import folder_watcher
+
+    real = folder_watcher._folder_id
+
+    def folder_id(folder: Path, disks: dict) -> list:
+        _, inode, created = real(folder, disks)
+        disk = disk_of(folder)
+        return [disk, *((1, 0) if disk != "data" and folder.name == "usb" else (inode, created))]
+
+    monkeypatch.setattr(folder_watcher, "_folder_id", folder_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sub", ["", "sub/"])
+async def test_two_disks_that_look_the_same_are_not_mixed_up(isolated_env, tmp_path: Path, monkeypatch, sub) -> None:
+    """In a container some disks have no id at all."""
+    _, container, _, _ = isolated_env
+    root = tmp_path / "usb"
+    (root / sub).mkdir(parents=True)
+    _put_on_disks(monkeypatch, lambda folder: None)
+    for name in ("a.txt", "b.txt"):
+        (root / sub / name).write_text(f"Policy text in {name}.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    root.rename(tmp_path / "first disk")
+    root.mkdir()
+    (root / "other.txt").write_text("A file on the second disk.", encoding="utf-8")
+    # A copy of the same file on both disks proves nothing.
+    (root / sub).mkdir(exist_ok=True)
+    shutil.copy2(tmp_path / "first disk" / sub / "a.txt", root / sub / "a.txt")
+    for _ in range(2):
+        summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+        assert (_not_found(container), len(container.document_store.list())) == ([f"{sub}b.txt"], 3)
+        assert "1 file in" in " ".join(summary["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_a_file_of_the_same_name_in_the_empty_mount_point(isolated_env, tmp_path: Path) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "disk"
+    root.mkdir()
+    (root / "a.txt").write_text("Policy text.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    root.rename(tmp_path / "unplugged")
+    root.mkdir()
+    (root / "a.txt").write_text("Not read yet.", encoding="utf-8")
+    assert (await _watcher(container, root, tmp_path).scan_once())["updated"] == 0
+    (root / "a.txt").unlink()
+    await _watcher(container, root, tmp_path).scan_once()
+    assert (_not_found(container), len(container.document_store.list())) == (["a.txt"], 1)
+
+
+def _not_found(container: Any) -> list[str]:
+    """The documents that the Library marks "File not found"."""
+    return sorted(doc.title for doc in container.document_store.list() if doc.metadata.get("watch_missing"))
+
+
+def _texts(container: Any) -> dict[str, str]:
+    """The last line of each document, by title."""
+    return {doc.title: doc.text.splitlines()[-1] for doc in container.document_store.list()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other", ["disk:second", "data", None])
+@pytest.mark.parametrize("name", ["a.txt", "A.txt"])
+async def test_a_file_on_another_disk_does_not_replace_the_one_of_the_same_name(
+    isolated_env, tmp_path: Path, monkeypatch, other, name
+) -> None:
+    """The other disk may also be the empty folder that the first one left, or one without an id."""
+    from app.core.document_acl import get_acl_store
+
+    _, container, _, _ = isolated_env
+    root, away = tmp_path / "usb", tmp_path / "away"
+    now: str | None = "disk:first"
+    _put_on_disks(monkeypatch, lambda folder: now)
+    root.mkdir()
+    (root / "a.txt").write_text("On the first disk.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    first, = container.document_store.list()
+    rule = get_acl_store().get(first.id)
+    rule.make_private()
+    rule.owner = "alice"
+    get_acl_store().set(rule)
+
+    root.rename(away)
+    root.mkdir()
+    now = other
+    (root / name).write_text("On the second disk.", encoding="utf-8")
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert "Both are kept" in " ".join(summary["warnings"])
+    both = {"a.txt": "On the first disk.", f"{name} (2)": "On the second disk."}
+    assert _texts(container) == both
+    assert _not_found(container) == ["a.txt"]
+    assert get_acl_store().get(first.id).owner == "alice"
+    second = container.document_store.get_by_title("a.txt (2)")
+    assert get_acl_store().get(second.id).owner == "folder_watcher"
+    assert first.metadata["watch_file"].startswith("usb/a.txt, saved 20")
+    assert second.metadata["watch_file"].startswith(f"usb/{name}, saved 20")
+
+    # The first disk is back, and its file goes on where it was.
+    root.rename(tmp_path / "second")
+    away.rename(root)
+    now = "disk:first"
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert _texts(container) == both
+    assert _not_found(container) == [f"{name} (2)"]
+    (root / "a.txt").write_text("New on the first disk.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert _texts(container) == {**both, "a.txt": "New on the first disk."}
+
+
+@pytest.mark.asyncio
+async def test_a_copy_on_another_disk_has_no_say_over_the_document(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "usb"
+    now = "disk:first"
+    _put_on_disks(monkeypatch, lambda folder: now)
+    root.mkdir()
+    for name in ("a.txt", "b.txt"):
+        (root / name).write_text(f"Text of {name}.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    shutil.copytree(root, tmp_path / "copy")
+    root.rename(tmp_path / "away")
+    (tmp_path / "copy").rename(root)
+    os.utime(root / "b.txt", ns=(1, 1))  # A copy may also have another date.
+    now = "disk:second"
+    for _ in range(2):
+        summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+        assert "add it again" in " ".join(summary["warnings"])
+    (root / "a.txt").unlink()
+    (root / "b.txt").unlink()
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert (_not_found(container), len(container.document_store.list())) == (["a.txt", "b.txt"], 2)
+
+
+@pytest.mark.asyncio
+async def test_a_disk_that_is_exchanged_after_the_scan_is_noticed_when_the_file_is_read(
+    isolated_env, tmp_path: Path, monkeypatch
+) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "usb"
+    now = "disk:first"
+    _put_on_disks(monkeypatch, lambda folder: now)
+    root.mkdir()
+    (root / "a.txt").write_text("On the first disk.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (root / "a.txt").write_text("On the second disk.", encoding="utf-8")
+    watcher = _watcher(container, root, tmp_path)
+    real = watcher._ingest_candidate_sync
+
+    def exchange_first(*args):
+        nonlocal now
+        now = "disk:second"
+        return real(*args)
+
+    monkeypatch.setattr(watcher, "_ingest_candidate_sync", exchange_first)
+    assert (await watcher.scan_once(force=True))["skipped_unstable"] == 1
+    assert _texts(container) == {"a.txt": "On the first disk."}
+
+
+@pytest.mark.asyncio
+async def test_a_file_on_a_network_drive_updates_its_document(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "usb"
+    _put_on_disks(monkeypatch, lambda folder: "share:smbfs //server/docs")
+    root.mkdir()
+    (root / "a.txt").write_text("Old text.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (root / "a.txt").write_text("New text.", encoding="utf-8")
+    assert (await _watcher(container, root, tmp_path).scan_once(force=True))["updated"] == 1
+    assert _texts(container) == {"a.txt": "New text."}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["setting", "link", "second app"])
+async def test_another_watched_folder_does_not_write_over_the_first(isolated_env, tmp_path: Path, how) -> None:
+    _, container, _, _ = isolated_env
+    first, second, link = tmp_path / "first", tmp_path / "second", tmp_path / "link"
+    for folder in (first, second):
+        folder.mkdir()
+        (folder / "same.txt").write_text("The same in both.", encoding="utf-8")
+        (folder / "README.md").write_text(f"About {folder.name}.", encoding="utf-8")
+    link.symlink_to(first)
+    await _watcher(container, link if how == "link" else first, tmp_path).scan_once(force=True)
+    if how == "link":
+        link.unlink()
+        link.symlink_to(second)
+    (tmp_path / "app").mkdir()
+    watcher = _watcher(container, link if how == "link" else second, tmp_path / "app" if how == "second app" else tmp_path)
+    summary = await watcher.scan_once(force=True)
+    assert "Both are kept" in " ".join(summary["warnings"])
+    expected = {"README.md": "About first.", "README.md (2)": "About second.", "same.txt": "The same in both."}
+    assert _texts(container) == expected
+    if how != "second app":  # That one does not know of the first folder.
+        (second / "same.txt").unlink()
+        await watcher.scan_once(force=True)
+        assert _texts(container) == expected
+        assert _not_found(container) == []  # The first folder still has it.
+
+
+@pytest.mark.asyncio
+async def test_two_new_files_whose_titles_count_as_one_are_both_kept(isolated_env, tmp_path: Path) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "a.txt").write_text("The first.", encoding="utf-8")
+    (root / " a.txt").write_text("The second.", encoding="utf-8")
+    for _ in range(2):
+        await _watcher(container, root, tmp_path).scan_once(force=True)
+        assert sorted(_texts(container).values()) == ["The first.", "The second."]
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_icloud_took_off_the_disk_is_still_there(isolated_env, tmp_path: Path) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "a.txt").write_text("In the cloud.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (root / "a.txt").rename(root / ".a.txt.icloud")
+    assert (await _watcher(container, root, tmp_path).scan_once(force=True))["missing"] == 0
+    (root / ".a.txt.icloud").unlink()
+    assert (await _watcher(container, root, tmp_path).scan_once(force=True))["missing"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_watched_file_does_not_replace_what_a_person_uploaded(isolated_env, tmp_path: Path) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "a.txt").write_text("From the folder.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    container.document_store.delete(container.document_store.get_by_title("a.txt").id)
+    container.document_store.add("a.txt", "Uploaded by a person.")
+    (root / "a.txt").write_text("New from the folder.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert _texts(container) == {"a.txt": "Uploaded by a person.", "a.txt [watched:watched]": "New from the folder."}
+
+
+@pytest.mark.asyncio
+async def test_two_folders_of_one_disk_keep_their_own_names(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    """A container gets two folders of its host's disk: one device, two places. A name that was free may be used again in both."""
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    subs = ("", "a", "b")
+
+    def place(folder: Path) -> str:
+        return folder.relative_to(root).parts[0] if folder != root and folder.is_relative_to(root) else ""
+
+    monkeypatch.setattr(folder_watcher, "mount_of", lambda folder: (1, place(folder)))
+    monkeypatch.setattr(folder_watcher, "disk_of", lambda folder, _: f"share:disk /{place(folder)}")
+    for sub in subs:
+        (root / sub).mkdir(parents=True)
+        (root / sub / f"scan{sub}.txt").write_text(f"Contract {sub}.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    for sub in subs:
+        (root / sub / f"scan{sub}.txt").unlink()
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    now = time.time
+    monkeypatch.setattr(folder_watcher.time, "time", lambda: now() + 600)
+    for sub in subs:
+        (root / sub / f"scan{sub}.txt").write_text(f"Recipe {sub}.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert sorted(_texts(container).values()) == sorted(f"{kind} {sub}." for kind in ("Contract", "Recipe") for sub in subs)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs Linux")
+def test_a_mount_is_told_from_the_folder_around_it(tmp_path: Path) -> None:
+    from app.core import disks
+
+    (tmp_path / "sub").mkdir()
+    assert disks.mount_of(tmp_path) == disks.mount_of(tmp_path / "sub")
+    assert disks.mount_of(tmp_path)[1].startswith("mnt_id:")
+    assert disks.mount_of(Path("/proc"))[1] != disks.mount_of(Path("/"))[1]
+
+
+def test_the_disk_of_the_apps_data_is_known_as_long_as_it_stays(tmp_path: Path, monkeypatch) -> None:
+    from app.core import disks
+
+    assert disks.disk_of(tmp_path, tmp_path) == "data"
+    monkeypatch.setattr(disks, "_own_name", lambda path: ("disk:another", ""))
+    assert disks.disk_of(tmp_path, tmp_path) == "disk:another"
+    monkeypatch.setattr(disks, "_own_name", lambda path: ("share:nfs server:/docs", ""))
+    assert disks.disk_of(tmp_path, tmp_path) == "share:nfs server:/docs"
+
+
+@pytest.mark.parametrize(("line", "disk"), [
+    ("40 1 0:50 / {here} rw - nfs4 server:/my\\040docs rw", "share:nfs4 server:/my docs"),
+    ("40 1 0:50 / {here} rw master:3 - virtiofs host rw", "share:virtiofs host"),
+    ("40 1 8:17 / {here} rw - vfat /dev/no-such-disk rw", None),
+    ("40 1 8:17 / {here} rw - ext4 /dev/no-such-disk rw", "disk:"),
+    ("40 1 0:50 / {here}/elsewhere rw - nfs4 server:/docs rw", "share:overlay overlay"),
+    ("40 1 0:50 /mine {here} rw - virtiofs host rw", "share:virtiofs host /mine"),
+    ("40 1 8:17 /home/me/docs {here} rw - ext4 /dev/no-such-disk rw", "disk: /home/me/docs"),
+    ("40 1 8:17 / {here} rw - ext4 /dev/one rw\n41 1 8:33 / / rw - ext4 /dev/its-clone rw", None),
+    ("40 1 0:50 / /odd\u2028name rw - nfs4 server:/docs rw", "share:overlay overlay"),
+])
+def test_the_name_of_a_disk_on_linux(tmp_path: Path, monkeypatch, line, disk) -> None:
+    from app.core import disks
+
+    table = tmp_path / "mountinfo"
+    here = tmp_path / "my docs"
+    here.mkdir()
+    table.write_text("1 0 0:20 / / rw - overlay overlay rw\n" + line.format(here=str(here.resolve()).replace(" ", "\\040")) + "\n")
+    monkeypatch.setattr(disks, "MOUNTS", table)
+    monkeypatch.setattr(disks.os, "statvfs", lambda path: SimpleNamespace(f_fsid=0))
+    name, part = disks._on_linux(here)
+    assert (name and name.replace("disk:0", "disk:") + part) == disk
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["written over", "saved as a new file", "subfolder made again", "folder made again"])
+async def test_an_edited_file_updates_its_document(isolated_env, tmp_path: Path, how) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    (root / "sub").mkdir(parents=True)
+    file = root / "sub" / "a.txt"
+    file.write_text("Old text.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    before, = container.document_store.list()
+    if how == "saved as a new file":  # as most editors do
+        (root / "sub" / ".a.tmp").write_text("New text.", encoding="utf-8")
+        (root / "sub" / ".a.tmp").replace(file)
+    else:
+        if how != "written over":  # as a nightly export does
+            shutil.rmtree(root if how == "folder made again" else root / "sub")
+            (root / "sub").mkdir(parents=True)
+        file.write_text("New text.", encoding="utf-8")
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert (summary["updated"], summary["warnings"]) == (1, [])
+    assert _texts(container) == {"sub/a.txt": "New text."}
+    assert container.document_store.list()[0].id == before.id
+
+
+@pytest.mark.asyncio
+async def test_a_scan_that_meets_a_folder_while_its_files_are_replaced(isolated_env, tmp_path: Path) -> None:
+    """An export that takes a few seconds, or a rename. The document keeps its id, its access rule and its text."""
+    from app.core.document_acl import get_acl_store
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    (root / "sub").mkdir(parents=True)
+    (root / "sub" / "a.txt").write_text("Old text.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    before, = container.document_store.list()
+    rule = get_acl_store().get(before.id)
+    rule.make_private()
+    rule.owner = "alice"
+    get_acl_store().set(rule)
+
+    shutil.rmtree(root / "sub")
+    watcher = _watcher(container, root, tmp_path)
+    await watcher.scan_once(force=True)
+    assert (_texts(container), _not_found(container)) == ({"sub/a.txt": "Old text."}, ["sub/a.txt"])
+    assert "File not found" in watcher.get_status()["roots"][0]["last_warning"]
+
+    (root / "sub").mkdir()
+    (root / "sub" / "a.txt").write_text("New text.", encoding="utf-8")
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert (_texts(container), _not_found(container), summary["warnings"]) == ({"sub/a.txt": "New text."}, [], [])
+    after, = container.document_store.list()
+    rule = get_acl_store().get(before.id)
+    assert (after.id, rule.owner, rule.is_public) == (before.id, "alice", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("away_for", "both_kept"), [(20, False), (600, True)])
+async def test_a_name_that_was_free_for_a_while_may_belong_to_another_file(
+    isolated_env, tmp_path: Path, monkeypatch, away_for, both_kept
+) -> None:
+    """A scanner calls every page scan.txt. The first one's document may be all that is left of it."""
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "scan.txt").write_text("The rent contract.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (root / "scan.txt").unlink()
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    now = time.time
+    monkeypatch.setattr(folder_watcher.time, "time", lambda: now() + away_for)
+    (root / "scan.txt").write_text("A recipe for soup.", encoding="utf-8")
+    for _ in range(2):
+        await _watcher(container, root, tmp_path).scan_once(force=True)
+        if both_kept:
+            assert _texts(container) == {"scan.txt": "The rent contract.", "scan.txt (2)": "A recipe for soup."}
+            assert _not_found(container) == ["scan.txt"]
+        else:
+            assert (_texts(container), _not_found(container)) == ({"scan.txt": "A recipe for soup."}, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("watched_itself", [False, True])
+@pytest.mark.parametrize(("away_for", "both_kept"), [(600, False), (86400, True)])
+async def test_a_folder_that_is_made_again_much_later_may_hold_other_files(
+    isolated_env, tmp_path: Path, monkeypatch, away_for, both_kept, watched_itself
+) -> None:
+    """An export makes its folder again within minutes. A new "inbox" next month is another one."""
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    inbox = tmp_path / "watched" / "inbox"
+    inbox.mkdir(parents=True)
+    root = inbox if watched_itself else inbox.parent
+    title = "scan.txt" if watched_itself else "inbox/scan.txt"
+    (inbox / "scan.txt").write_text("The rent contract.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    inbox.rename(tmp_path / "archive")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    now = time.time
+    monkeypatch.setattr(folder_watcher.time, "time", lambda: now() + away_for)
+    inbox.mkdir()
+    (inbox / "scan.txt").write_text("A recipe for soup.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    old = {title: "The rent contract.", f"{title} (2)": "A recipe for soup."}
+    assert _texts(container) == (old if both_kept else {title: "A recipe for soup."})
+
+
+@pytest.mark.asyncio
+async def test_a_watched_folder_that_was_gone_when_the_app_started_may_hold_other_files(
+    isolated_env, tmp_path: Path, monkeypatch
+) -> None:
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    root, settings = tmp_path / "Scans", tmp_path / "settings.json"
+    root.mkdir()
+    (root / "scan.txt").write_text("The rent contract.", encoding="utf-8")
+    settings.write_text(json.dumps({"watch_dirs": [str(root)], "stability_seconds": 0}), encoding="utf-8")
+
+    def started() -> folder_watcher.FolderWatcher:
+        return folder_watcher.FolderWatcher(container, manifest_path=tmp_path / "manifest.json", config_path=settings)
+
+    await started().scan_once(force=True)
+    root.rename(tmp_path / "Scans 2025")
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    files, = manifest["roots"].values()
+    files.update({f"{n}.txt": files["scan.txt"] for n in range(50)})
+    files.update({f"damaged {n}": bad for n, bad in enumerate((None, {"folders": 5}, {"folders": [5]}, {"folders": [[]]}, {"gone_since": "x"}))})
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    asked = []
+    real = folder_watcher.disk_of
+    monkeypatch.setattr(folder_watcher, "disk_of", lambda *args: asked.append(args) or real(*args))
+    assert started().config.watch_dirs == ()
+    assert len(asked) == 1  # Asking for the disk is slow, and the app waits for this when it starts.
+    now = time.time
+    monkeypatch.setattr(folder_watcher.time, "time", lambda: now() + 86400)
+    root.mkdir()
+    (root / "scan.txt").write_text("A recipe for soup.", encoding="utf-8")
+    await started().scan_once(force=True)
+    assert _texts(container) == {"scan.txt": "The rent contract.", "scan.txt (2)": "A recipe for soup."}
+
+
+@pytest.mark.asyncio
+async def test_a_newcomer_that_cannot_be_read_yet_is_still_another_file(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    """The name was free for a while. Then a file arrives that is too large, and later the limit is raised."""
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "scan.txt").write_text("The rent contract.", encoding="utf-8")
+    watcher = _watcher(container, root, tmp_path)
+    await watcher.scan_once(force=True)
+    (root / "scan.txt").unlink()
+    await watcher.scan_once(force=True)
+    now = time.time
+    monkeypatch.setattr(folder_watcher.time, "time", lambda: now() + 600)
+    (root / "scan.txt").write_text("A recipe for soup.", encoding="utf-8")
+    config = watcher._config
+    watcher._config = replace(config, max_file_bytes=5)
+    await watcher.scan_once(force=True)
+    watcher._config = config
+    await watcher.scan_once(force=True)
+    assert _texts(container) == {"scan.txt": "The rent contract.", "scan.txt (2)": "A recipe for soup."}
+
+
+@pytest.mark.asyncio
+async def test_an_identical_file_that_comes_much_later_is_not_taken_for_the_first(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    """Such as the next copy of an empty form. What is written into it does not belong into the first one's document."""
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "form.txt").write_text("Empty form.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (root / "form.txt").rename(tmp_path / "form.txt")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    now = time.time
+    monkeypatch.setattr(folder_watcher.time, "time", lambda: now() + 600)
+    for text in ("Empty form.", "Filled in."):
+        (root / "form.txt").write_text(text, encoding="utf-8")
+        await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert _texts(container) == {"form.txt": "Empty form.", "form.txt (2)": "Filled in."}
+    assert _not_found(container) == ["form.txt"]
+
+
+@pytest.mark.asyncio
+async def test_identical_files_of_two_folders_have_a_document_each(isolated_env, tmp_path: Path) -> None:
+    """Such as a form that two people fill in. Also after one of the folders was taken out of the list."""
+    _, container, _, _ = isolated_env
+    folders = [tmp_path / name for name in ("Ann", "Bob", "Cem")]
+    for folder in folders:
+        folder.mkdir()
+        (folder / "form.txt").write_text("Empty form.", encoding="utf-8")
+    watcher = _watcher(container, folders[0], tmp_path)
+    watcher._config = replace(watcher._config, watch_dirs=tuple(folders[:2]))
+    await watcher.scan_once(force=True)
+    assert _texts(container) == {"Ann/form.txt": "Empty form.", "Bob/form.txt": "Empty form."}
+
+    await watcher.remove_watch_dir(str(folders[1]))
+    watcher._config = replace(watcher._config, watch_dirs=(folders[0], folders[2]))
+    await watcher.scan_once(force=True)
+    (folders[2] / "form.txt").write_text("Filled in by Cem.", encoding="utf-8")
+    (folders[0] / "form.txt").write_text("Filled in by Ann.", encoding="utf-8")
+    await watcher.scan_once(force=True)
+    assert _texts(container) == {
+        "Ann/form.txt": "Filled in by Ann.", "Bob/form.txt": "Empty form.", "Cem/form.txt": "Filled in by Cem.",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_folder_that_is_added_again_from_a_new_disk_keeps_its_documents(isolated_env, tmp_path: Path) -> None:
+    """Also when another folder was added meanwhile, which changes the titles that new files get."""
+    from app.core.document_acl import get_acl_store
+
+    _, container, _, _ = isolated_env
+    first, second = tmp_path / "A", tmp_path / "B"
+    for folder in (first, second):
+        folder.mkdir()
+        (folder / "0.txt").write_text(f"Text in {folder.name}.", encoding="utf-8")
+    await _watcher(container, first, tmp_path).scan_once(force=True)
+    document, = container.document_store.list()
+    rule = get_acl_store().get(document.id)
+    rule.make_private()
+    rule.owner = "alice"
+    get_acl_store().set(rule)
+
+    watcher = _watcher(container, first, tmp_path)
+    watcher._config = replace(watcher._config, watch_dirs=(first, second))
+    await watcher.scan_once(force=True)
+    expected = {"0.txt": "Text in A.", "B/0.txt": "Text in B."}
+    assert _texts(container) == expected
+    await watcher.remove_watch_dir(str(first))
+    shutil.copytree(first, tmp_path / "new disk")
+    shutil.rmtree(first)
+    (tmp_path / "new disk").rename(first)
+    watcher._config = replace(watcher._config, watch_dirs=(first, second))
+    await watcher.scan_once(force=True)
+    assert (_texts(container), _not_found(container)) == (expected, [])
+    (first / "0.txt").write_text("New text in A.", encoding="utf-8")
+    await watcher.scan_once(force=True)
+    assert _texts(container) == {**expected, "0.txt": "New text in A."}
+    rule = get_acl_store().get(document.id)
+    assert (rule.owner, rule.is_public) == ("alice", False)
+
+
+@pytest.mark.asyncio
+async def test_a_mark_that_could_not_be_cleared_is_cleared_by_the_next_scan(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "a.txt").write_text("Text.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (root / "a.txt").rename(tmp_path / "a.txt")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (tmp_path / "a.txt").rename(root / "a.txt")
+
+    real = container.document_store.update_metadata_fields
+
+    def locked(document_id, updates):
+        if "watch_missing" in updates:
+            raise RuntimeError("database is locked")
+        return real(document_id, updates)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(container.document_store, "update_metadata_fields", locked)
+        summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert "database is locked" in " ".join(summary["warnings"])
+    assert _not_found(container) == ["a.txt"]
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert _not_found(container) == []
+
+    # Also when the mark is for a document that no file has any more.
+    watcher = _watcher(container, root, tmp_path)
+    (root / "a.txt").write_text("An older text.", encoding="utf-8")
+    os.utime(root / "a.txt", (1_600_000_000, 1_600_000_000))
+    with monkeypatch.context() as patch:
+        patch.setattr(container.document_store, "update_metadata_fields", locked)
+        await watcher.scan_once(force=True)
+    assert (sorted(_texts(container)), _not_found(container)) == (["a.txt", "a.txt (2)"], [])
+    await watcher.scan_once(force=True)
+    assert _not_found(container) == ["a.txt"]
+
+
+@pytest.mark.asyncio
+async def test_two_versions_that_take_turns_make_no_more_copies(isolated_env, tmp_path: Path) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    for turn in range(6):
+        (root / "a.txt").write_text(f"Version {turn % 2}.", encoding="utf-8")
+        os.utime(root / "a.txt", (1_700_000_000 - turn % 2, 1_700_000_000 - turn % 2))
+        await _watcher(container, root, tmp_path).scan_once(force=True)
+        assert _texts(container)[f"a.txt{' (2)' if turn % 2 else ''}"] == f"Version {turn % 2}."
+        assert _not_found(container) == ([] if turn == 0 else ["a.txt"] if turn % 2 else ["a.txt (2)"])
+    assert len(container.document_store.list()) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_manifest_without_disk_ids_loses_and_doubles_nothing(isolated_env, tmp_path: Path) -> None:
+    """The first scan after an update. Only a file that is the same as before proves that this is its folder."""
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    for name in ("same.txt", "touched.txt", "changed.txt", "missing.txt"):
+        (root / name).write_text(f"Text of {name}.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    before = {doc.title: doc.id for doc in container.document_store.list()}
+    manifest = json.loads((tmp_path / "m.json").read_text())
+    entries, = manifest["roots"].values()
+    for entry in entries.values():
+        del entry["folders"]
+    (tmp_path / "m.json").write_text(json.dumps(manifest))
+
+    os.utime(root / "touched.txt")
+    (root / "changed.txt").write_text("Changed while the app was closed.", encoding="utf-8")
+    (root / "missing.txt").unlink()
+    expected = {f"{name}.txt": f"Text of {name}.txt." for name in ("same", "touched", "changed", "missing")}
+    expected["changed.txt (2)"] = "Changed while the app was closed."
+    for _ in range(2):
+        await _watcher(container, root, tmp_path).scan_once(force=True)
+        assert _texts(container) == expected
+        assert _not_found(container) == ["changed.txt", "missing.txt"]
+    assert {doc.title: doc.id for doc in container.document_store.list() if doc.title in before} == before
+
+    # From now on the folder is known.
+    for name in ("same.txt", "touched.txt"):
+        (root / name).write_text("Edited.", encoding="utf-8")
+    assert (await _watcher(container, root, tmp_path).scan_once(force=True))["updated"] == 2
+
+
+@pytest.mark.asyncio
+async def test_an_older_file_from_a_clone_with_the_same_id_does_not_replace_the_newer_one(isolated_env, tmp_path: Path) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "a.txt").write_text("The newer text.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (root / "a.txt").write_text("The text in the backup.", encoding="utf-8")
+    os.utime(root / "a.txt", (1_700_000_000, 1_700_000_000))
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert "Both are kept" in " ".join(summary["warnings"])
+    assert _texts(container) == {"a.txt": "The newer text.", "a.txt (2)": "The text in the backup."}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["not readable", "empty"])
+async def test_a_file_that_a_sync_program_keeps_online_only_leaves_its_document(isolated_env, tmp_path: Path, monkeypatch, how) -> None:
+    """Dropbox and OneDrive keep the name. The text may not be there while the computer is offline."""
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "a.txt").write_text("In the cloud.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (root / "a.txt").write_text("" if how == "empty" else "In the cloud, changed.", encoding="utf-8")
+    real = os.open
+
+    def offline(path, flags, *args, **kwargs):
+        if str(path).endswith("a.txt"):
+            raise OSError(60, "Operation timed out")
+        return real(path, flags, *args, **kwargs)
+
+    if how == "not readable":
+        monkeypatch.setattr(folder_watcher.os, "open", offline)
+    watcher = _watcher(container, root, tmp_path)
+    summary = await watcher.scan_once(force=True)
+    assert (_not_found(container), _texts(container)) == ([], {"a.txt": "In the cloud."})
+    assert ("is empty now" if how == "empty" else "timed out") in " ".join(summary["warnings"])
+    if how == "empty":
+        assert "is empty now" in watcher.get_status()["roots"][0]["last_warning"]
+    monkeypatch.setattr(folder_watcher.os, "open", real)
+    (root / "a.txt").write_text("Back online.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert _texts(container) == {"a.txt": "Back online."}
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_is_mounted_on_its_own_is_read(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    """A container can get one file from its host. Its disk is not the one of its folder."""
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "a.txt").write_text("From the host.", encoding="utf-8")
+    monkeypatch.setattr(
+        folder_watcher, "_mounted_on_its_own", lambda file, device, disks: [["disk:host /a.txt", file.stat().st_ino, 0]],
+    )
+    assert (await _watcher(container, root, tmp_path).scan_once(force=True))["ingested"] == 1
+    (root / "a.txt").write_text("Edited on the host.", encoding="utf-8")
+    assert (await _watcher(container, root, tmp_path).scan_once(force=True))["updated"] == 1
+    assert _texts(container) == {"a.txt": "Edited on the host."}
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the other ID calls are for macOS")
+def test_two_disks_with_one_id_are_not_told_apart(tmp_path: Path, monkeypatch) -> None:
+    from app.core import disks
+
+    assert disks._on_macos(tmp_path).startswith("disk:")
+    monkeypatch.setattr(disks, "_macos_uuid", lambda mounted_on: "one-id")
+    assert disks._on_macos(tmp_path) is None
+
+
+@pytest.mark.asyncio
+async def test_a_file_renamed_only_in_capitals_stays_the_same_document(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    from app.core.document_acl import get_acl_store
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "report.txt").write_text("The plan for spring.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    doc, = container.document_store.list()
+    rule = get_acl_store().get(doc.id)
+    rule.make_private()
+    rule.owner = "alice"
+    get_acl_store().set(rule)
+
+    (root / "report.txt").rename(root / "Report.txt")
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert (summary["missing"], summary["failed"], summary["skipped_unchanged"]) == (0, 0, 1)
+    (root / "Report.txt").write_text("The new plan for summer.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    after, = container.document_store.list()
+    assert after.id == doc.id
+    assert "summer" in after.text
+    assert (get_acl_store().get(doc.id).owner, get_acl_store().get(doc.id).is_public) == ("alice", False)
+
+    # Where capitals make a difference, the old name is free for another file.
+    if not (root / "report.txt").exists():
+        (root / "report.txt").write_text("A recipe for soup.", encoding="utf-8")
+        for _ in range(2):
+            await _watcher(container, root, tmp_path).scan_once(force=True)
+            assert sorted("soup" in doc.text for doc in container.document_store.list()) == [False, True]
+        assert "summer" in container.document_store.get(doc.id).text
+
+
+@pytest.mark.asyncio
+async def test_a_watched_folder_that_was_moved_keeps_its_documents(isolated_env, tmp_path: Path) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "old"
+    root.mkdir()
+    (root / "a.txt").write_text("The fee is ten euros.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    doc, = container.document_store.list()
+
+    # Moved, and the new path given in AUTORAG_WATCH_DIRS.
+    root = root.rename(tmp_path / "new")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert [document.id for document in container.document_store.list()] == [doc.id]
+
+    # The document was not read from this file, but from one with the same bytes. An edit leaves it as it is.
+    for text in ("The fee is twelve euros.", "The fee is twenty euros."):
+        (root / "a.txt").write_text(text, encoding="utf-8")
+        await _watcher(container, root, tmp_path).scan_once(force=True)
+        assert _texts(container) == {"a.txt": "The fee is ten euros.", "a.txt (2)": text}
+        assert _not_found(container) == ["a.txt"]
+
+    (root / "a.txt").unlink()
+    assert (await _watcher(container, root, tmp_path).scan_once(force=True))["missing"] == 1
+
+
+def test_a_watched_link_to_itself_does_not_break_the_status_page(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    _, container, _, _ = isolated_env
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    watcher = _watcher(container, loop, tmp_path)
+    real = Path.resolve
+
+    def resolve(path: Path, strict: bool = False) -> Path:
+        if path == loop:  # What Python 3.11 and 3.12 do.
+            raise RuntimeError(f"Symlink loop from {str(path)!r}")
+        return real(path, strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    assert watcher.get_status()["tracked_files"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_file_on_an_unplugged_disk_keeps_its_name(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    """Also when the disk is watched through a link, and the app starts without it."""
+    _, container, _, _ = isolated_env
+    disk, notes, link = tmp_path / "disk", tmp_path / "notes", tmp_path / "link"
+    (disk / "notes").mkdir(parents=True)
+    notes.mkdir()
+    link.symlink_to(disk)
+    (disk / "notes" / "a.txt").write_text("On the disk.", encoding="utf-8")
+    await _watcher(container, link, tmp_path).scan_once(force=True)
+
+    disk.rename(tmp_path / "unplugged")
+    (notes / "a.txt").write_text("On this computer.", encoding="utf-8")
+    watcher = _watcher(container, link, tmp_path)
+    watcher._config = replace(watcher._config, watch_dirs=(link, notes))
+    await watcher.scan_once(force=True)
+    texts = {doc.title: doc.text for doc in container.document_store.list()}
+    assert sorted(texts) == ["notes/a.txt", "notes/a.txt (2)"]
+    assert "On the disk." in texts["notes/a.txt"]
+
+
+@pytest.mark.asyncio
+async def test_two_spellings_that_the_disk_takes_for_one_are_one_document(isolated_env, tmp_path: Path) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "Straße.txt").write_text("The plan for spring.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    before, = container.document_store.list()
+    one_name = (root / "Strasse.txt").exists()
+    (root / "Straße.txt").rename(root / "Strasse.txt")
+    (root / "Strasse.txt").write_text("The new plan for summer.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    after, = (doc for doc in container.document_store.list() if "summer" in doc.text)
+    assert (after.id == before.id) is one_name
+    assert _not_found(container) == ([] if one_name else ["Straße.txt"])
+
+
+@pytest.mark.asyncio
+async def test_files_of_two_watched_folders_with_one_title_stay_apart(isolated_env, tmp_path: Path) -> None:
+    _, container, _, _ = isolated_env
+    first, second = tmp_path / "docs", tmp_path / "manuals"
+    (first / "manuals").mkdir(parents=True)
+    second.mkdir()
+    (first / "manuals" / "a.txt").write_text("The pump manual.", encoding="utf-8")
+    await _watcher(container, first, tmp_path).scan_once(force=True)
+    (second / "a.txt").write_text("The boiler manual.", encoding="utf-8")
+    config = FolderWatcherConfig(watch_dirs=(first, second), stability_seconds=0.0, recursive=True)
+    for _ in range(2):
+        await FolderWatcher(container, config, manifest_path=tmp_path / "m.json", config_path=tmp_path / "c.json").scan_once(force=True)
+        assert sorted("boiler" in doc.text for doc in container.document_store.list()) == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_a_document_two_paths_point_to_is_found_while_one_of_them_is(isolated_env, tmp_path: Path) -> None:
+    """An older version kept the old spelling of a renamed file beside the new one."""
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "report.txt").write_text("The plan for spring.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    doc, = container.document_store.list()
+    manifest = json.loads((tmp_path / "m.json").read_text())
+    entries, = manifest["roots"].values()
+    entries["old name.txt"] = dict(entries["report.txt"])
+    (tmp_path / "m.json").write_text(json.dumps(manifest))
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert [found.id for found in container.document_store.list()] == [doc.id]
+    entries, = json.loads((tmp_path / "m.json").read_text())["roots"].values()
+    assert list(entries) == ["report.txt"]
+
+    # The other path may also be in another watched folder.
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "report.txt").write_text("The plan for spring.", encoding="utf-8")
+    manifest = json.loads((tmp_path / "m.json").read_text())
+    file = (other / "report.txt").stat()
+    manifest["roots"][str(other.resolve())] = {
+        "report.txt": {**entries["report.txt"], "size": file.st_size, "mtime_ns": file.st_mtime_ns}
+    }
+    (tmp_path / "m.json").write_text(json.dumps(manifest))
+    (root / "report.txt").unlink()
+    both = FolderWatcherConfig(watch_dirs=(root, other), stability_seconds=0.0)
+    for _ in range(2):
+        await FolderWatcher(
+            container, both, manifest_path=tmp_path / "m.json", config_path=tmp_path / "c.json"
+        ).scan_once(force=True)
+        assert ([found.id for found in container.document_store.list()], _not_found(container)) == ([doc.id], [])
+
+
+@pytest.mark.asyncio
 async def test_folder_watcher_debounce_dedupe_symlinks_unmounted_and_dead_letter(
     isolated_env, tmp_path: Path
 ) -> None:
@@ -678,7 +1729,6 @@ async def test_folder_watcher_debounce_dedupe_symlinks_unmounted_and_dead_letter
         stability_seconds=0.0,
         recursive=False,
         max_file_bytes=1024 * 1024,
-        delete_missing=True,
         max_failures=2,
         base_backoff_seconds=0.0,
     )
@@ -721,20 +1771,18 @@ async def test_folder_watcher_debounce_dedupe_symlinks_unmounted_and_dead_letter
     assert s_touch["skipped_unchanged"] == 1
     assert ingest_calls == 0
 
-    # Unmounted/missing root preserves indexed documents even when delete_missing=True
+    # Unmounted/missing root preserves indexed documents 
     missing_root = tmp_path / "unmounted_drive"
     watcher_unmounted = FolderWatcher(
         container,
         FolderWatcherConfig(
             watch_dirs=(missing_root,),
             stability_seconds=0.0,
-            delete_missing=True,
         ),
         manifest_path=tmp_path / "watcher_manifest.json",
     )
     s_unmounted = await watcher_unmounted.scan_once()
     assert s_unmounted["unavailable_roots"] == 1
-    assert s_unmounted["deleted"] == 0
     assert s_unmounted["warnings"]
     assert len(container.document_store.list()) == 1
     assert watcher_unmounted.get_status()["healthy"] is False
@@ -904,7 +1952,7 @@ def test_folder_watcher_config_load_overlays_and_handles_corrupt_json(
             "watch_dirs": [str(watch_dir)],
             "interval_seconds": 3.5,
             "recursive": True,
-            "delete_missing": True,
+            "delete_missing": True,  # a setting that is gone
         }),
         encoding="utf-8",
     )
@@ -912,11 +1960,10 @@ def test_folder_watcher_config_load_overlays_and_handles_corrupt_json(
     assert loaded_ok.watch_dirs == (watch_dir,)
     assert loaded_ok.interval_seconds == 3.5
     assert loaded_ok.recursive is True
-    assert loaded_ok.delete_missing is True
 
 
 @pytest.mark.asyncio
-async def test_folder_watcher_batch_delete_clears_privacy_stores_and_acl_rollback(
+async def test_folder_watcher_titles_size_limit_and_acl_rollback(
     isolated_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, container, _, _ = isolated_env
@@ -934,7 +1981,6 @@ async def test_folder_watcher_batch_delete_clears_privacy_stores_and_acl_rollbac
     cfg = FolderWatcherConfig(
         watch_dirs=(watch_a, watch_b),
         stability_seconds=0.0,
-        delete_missing=True,
         max_file_bytes=64,
     )
     watcher = FolderWatcher(
@@ -956,43 +2002,6 @@ async def test_folder_watcher_batch_delete_clears_privacy_stores_and_acl_rollbac
     big.write_text("X" * 200, encoding="utf-8")
     s_big = await watcher.scan_once(force=True)
     assert s_big["skipped_oversized"] >= 1
-
-    # Seed conversation memory, telemetry traces, trace bundle, and decision logger
-    from app.core.decision_logger import get_decision_logger
-
-    container.memory.add_turn("conv-1", "user", "question")
-    container.telemetry.record("q", "a")
-    container.orchestrator._last_trace_bundle = TraceBundle(
-        query="q",
-        answer="a",
-        corpus_version="v1",
-        config_hash="cfg",
-        retrieval_mode_flags=1,
-    )
-    dlog = get_decision_logger()
-    dlog.log_gate_decision("q", "single", 0.9, "ok", "req-1")
-    dlog.flush()
-    assert list(dlog.log_dir.glob("*.jsonl"))
-
-    # Delete BOTH f1 and f2 before scanning -> batched delete rebuilds retrieval index ONCE
-    f1.unlink()
-    f2.unlink()
-    build_calls = 0
-    orig_build = container.retrieval_engine.build
-
-    def _counting_build(*args, **kwargs):
-        nonlocal build_calls
-        build_calls += 1
-        return orig_build(*args, **kwargs)
-
-    monkeypatch.setattr(container.retrieval_engine, "build", _counting_build)
-    s_del = await watcher.scan_once(force=True)
-    assert s_del["deleted"] == 2
-    assert build_calls == 1
-    assert container.telemetry.list() == []
-    assert container.orchestrator._last_trace_bundle is None
-    assert all(not turns for turns in container.memory._conversations.values())
-    assert list(dlog.log_dir.glob("*.jsonl")) == []
 
     # With no ACL the document is not stored at all, not even for a moment.
     f_acl = watch_a / "acl_fail.txt"
@@ -1061,12 +2070,12 @@ async def test_runtime_watcher_api_crud_persistence_scopes_and_audit(
     assert bad_cfg.status_code == 400
     ok_cfg = client.patch(
         "/monitoring/watchers/config",
-        json={"interval_seconds": 2.5, "stability_seconds": 0.5, "recursive": True, "delete_missing": True},
+        json={"interval_seconds": 2.5, "stability_seconds": 0.5, "recursive": True},
     )
     assert ok_cfg.status_code == 200
     assert ok_cfg.json()["interval_seconds"] == 2.5
     assert ok_cfg.json()["recursive"] is True
-    assert ok_cfg.json()["delete_missing"] is True
+    assert ok_cfg.json()["recursive"] is True
 
     # Reload from disk preserves runtime settings
     reloaded = FolderWatcherConfig.load(cfg_file)

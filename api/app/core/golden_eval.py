@@ -22,6 +22,7 @@ import asyncio
 
 from .config_snapshot import get_tool_versions
 from .paths import data_path
+from .persistence import _atomic_write_text, read_saved_json
 from .telemetry import NO_PROVIDER_MESSAGE, is_provider_error_answer
 
 if TYPE_CHECKING:
@@ -234,22 +235,17 @@ class GoldenSetStore:
         self._load()
 
     def _load(self) -> None:
-        if self._path.exists():
-            try:
-                data = json.loads(self._path.read_text())
-                for name, cases in data.items():
-                    self._sets[name] = [
-                        GoldenTestCase.from_dict(c) for c in cases
-                    ]
-            except (json.JSONDecodeError, KeyError):
-                self._sets = {}
+        self._sets = read_saved_json(
+            self._path,
+            lambda data: {name: [GoldenTestCase.from_dict(case) for case in cases] for name, cases in data.items()},
+        ) or {}
 
     def _save(self) -> None:
         data = {
             name: [c.to_dict() for c in cases]
             for name, cases in self._sets.items()
         }
-        self._path.write_text(json.dumps(data, indent=2))
+        _atomic_write_text(self._path, json.dumps(data, indent=2))
 
     def create_set(self, name: str, cases: list[GoldenTestCase]) -> None:
         """Create or replace a golden set."""
@@ -296,14 +292,10 @@ class EvalRunStore:
         self._load()
 
     def _load(self) -> None:
-        if self._path.exists():
-            try:
-                self._runs = json.loads(self._path.read_text())
-            except json.JSONDecodeError:
-                self._runs = {}
+        self._runs = read_saved_json(self._path, lambda data: {run_id: dict(run) for run_id, run in data.items()}) or {}
 
     def _save(self) -> None:
-        self._path.write_text(json.dumps(self._runs, indent=2))
+        _atomic_write_text(self._path, json.dumps(self._runs, indent=2))
 
     def save_run(self, result: EvalRunResult) -> None:
         """Save an evaluation run."""

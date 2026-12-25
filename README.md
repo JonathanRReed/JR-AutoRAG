@@ -192,7 +192,6 @@ Do not commit documents, data directories, `.env` files, credentials, or traces 
 | `AUTORAG_WATCH_STABILITY_SECONDS` | `2.0`; unchanged wait window before ingesting a new or edited file |
 | `AUTORAG_WATCH_RECURSIVE` | `false`; watch subdirectories inside watched folders |
 | `AUTORAG_WATCH_MAX_FILE_BYTES` | `26214400` (25 MB); maximum file size ingested by the folder watcher |
-| `AUTORAG_WATCH_DELETE_MISSING` | `false`; remove indexed documents when their source file disappears from a healthy watched folder |
 | `AUTORAG_WATCH_ALLOWED_BASE_DIRS` | Unset; optional base directories that confine runtime-added watch folders |
 | `AUTORAG_MONITORING_MAX_SSE_CLIENTS` | `16`; maximum concurrent clients connected to `GET /monitoring/stream` |
 
