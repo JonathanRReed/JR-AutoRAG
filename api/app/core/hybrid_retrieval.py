@@ -599,6 +599,9 @@ class HybridRetrievalEngine:
         self._indexed_source_hashes: dict[str, str] = {}
         self._index_lock = threading.RLock()
         self._index_write_lock = threading.RLock()
+        self._first_index_lock = threading.Lock()
+        self._first_index: concurrent.futures.Future[None] | None = None
+        self._first_index_thread = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="autorag-first-index")
         self._index_generation = 0
         self._embedding_norms_key: tuple[int, int] | None = None
         self._embedding_norms: np.ndarray | None = None
@@ -3732,8 +3735,21 @@ class HybridRetrievalEngine:
 
     def _build_if_empty(self) -> None:
         with self._index_write_lock:
-            if not self._chunks:
+            if not self._chunks and not self._closed.is_set():
                 self.build()
+
+    async def _wait_for_first_index(self) -> None:
+        """Build the index if nobody has. Another writer may be at it with the first document.
+
+        One thread waits for all questions, so they do not use up those that other work needs. A question that is
+        cancelled leaves, and the others go on waiting.
+        """
+        with self._first_index_lock:
+            if self._first_index is None or self._first_index.done():
+                context = contextvars.copy_context()
+                self._first_index = self._first_index_thread.submit(context.run, self._build_if_empty)
+            waiting = asyncio.wrap_future(self._first_index)
+        await asyncio.shield(waiting)
 
     async def _query_once(
         self,
@@ -3761,9 +3777,7 @@ class HybridRetrievalEngine:
             if self._loader_building:
                 raise _IndexChangedDuringQuery("Retrieval index is updating")
             emit("Building retrieval index...", 0.0)
-            # Another writer may be indexing the first document. Waiting for it must not hold up other requests.
-            build_ctx = contextvars.copy_context()
-            await asyncio.get_running_loop().run_in_executor(None, build_ctx.run, self._build_if_empty)
+            await self._wait_for_first_index()
 
         if not self._chunks or not text.strip():
             return []

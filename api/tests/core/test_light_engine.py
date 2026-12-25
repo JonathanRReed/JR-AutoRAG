@@ -4,6 +4,7 @@ import gc
 import hashlib
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 
 import numpy as np
@@ -765,3 +766,37 @@ def test_a_question_gets_its_turn_while_files_are_indexed(monkeypatch):
     assert not done.is_set()
     thread.join(20)
     assert done.is_set()
+
+
+def test_questions_that_wait_for_the_first_document_hold_one_thread_and_can_be_cancelled(world, tmp_path):
+    store, _, _, _ = world
+    engine = make(store, tmp_path)
+    in_the_way, indexed = threading.Event(), threading.Event()
+
+    def writer():
+        with engine._index_write_lock:
+            in_the_way.set()
+            assert indexed.wait(10)
+
+    async def many():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(2))
+        questions = [asyncio.create_task(engine.query("yeast bread")) for _ in range(6)]
+        await asyncio.sleep(0.05)
+        # Other work still finds a thread.
+        assert await asyncio.wait_for(asyncio.to_thread(lambda: "done"), 2) == "done"
+        for question in questions[:3]:
+            question.cancel()
+        assert all(isinstance(each, asyncio.CancelledError)
+                   for each in await asyncio.gather(*questions[:3], return_exceptions=True))
+        indexed.set()
+        return await asyncio.wait_for(asyncio.gather(*questions[3:]), 5)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    assert in_the_way.wait(5)
+    try:
+        answers = asyncio.run(many())
+    finally:
+        indexed.set()
+        thread.join(5)
+    assert [found[0].source_document_id for found in answers] == [store.list()[1].id] * 3
