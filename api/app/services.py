@@ -76,6 +76,14 @@ class ProviderKeyNotSavedError(RuntimeError):
         )
 
 
+class ProviderKeyDamagedError(RuntimeError):
+    def __init__(self, provider: str) -> None:
+        super().__init__(
+            f"The key for {provider} was not saved, because it holds a line break or a sign that no key has. "
+            "Your other changes were not saved either. Copy the key again and paste it in one piece."
+        )
+
+
 class OldKeyWouldBeLostError(RuntimeError):
     def __init__(self, key_name: str) -> None:
         super().__init__(
@@ -193,7 +201,7 @@ class ServiceContainer:
         cfg: AppConfig,
         existing: AppConfig | None = None,
     ) -> AppConfig:
-        from .core.providers import _infer_secret_key_name
+        from .core.providers import _infer_secret_key_name, key_is_whole
         from .core.secrets_vault import get_secrets_vault
 
         vault = get_secrets_vault()
@@ -218,6 +226,11 @@ class ServiceContainer:
             if name not in chosen and (key := (provider.api_key or "").strip()) in old:
                 old.insert(0, old.pop(old.index(key)))
             chosen.add(name)
+
+        # Look at all of them before the first is stored, so a refused save changes nothing.
+        for name, provider, key in keys_in(cfg):
+            if key not in left_over.get(name, ()) and not key_is_whole(key):
+                raise ProviderKeyDamagedError(provider.name)
 
         typed: set[str] = set()
         for name, provider, key in keys_in(cfg):
