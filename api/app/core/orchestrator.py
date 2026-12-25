@@ -1187,6 +1187,20 @@ class Orchestrator:
         encoded = json.dumps(scope_payload, sort_keys=True, default=str)
         return hashlib.sha256(encoded.encode()).hexdigest()[:16]
 
+    def _semantic_search_available(self) -> bool:
+        """True when the retriever has both an embedding model and vectors to compare."""
+        retrieval = self._retrieval
+        embedder = getattr(retrieval, "_embedder", None)
+        if embedder is None:
+            return False
+        embeddings = getattr(retrieval, "_embeddings", None)
+        try:
+            if embeddings is not None and len(embeddings) > 0:
+                return True
+        except TypeError:
+            pass
+        return bool(getattr(retrieval, "_bq_ready", False))
+
     def _cache_config_hash(
         self,
         document_ids: list[str] | None,
@@ -1200,6 +1214,8 @@ class Orchestrator:
             "nli": semantic_evidence.model_revision(),
             "document_ids": document_ids or [],
             "cache_scope": cache_scope or "",
+            # Keep keyword-only answers separate from answers found with embeddings.
+            "semantic_search_available": self._semantic_search_available(),
             # Answers depend on what screening allowed: an entry written under
             # an earlier trust decision, policy or detector is not served.
             "screening": {

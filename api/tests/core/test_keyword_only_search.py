@@ -166,3 +166,22 @@ def test_source_changed_abort_reports_updating_instead_of_not_found(app):
     assert "updated" in result["answer"].lower()
     assert result["confidence"]["support"] == "not_checked"
     assert "grounding" not in result
+
+
+def test_keyword_only_cached_answer_is_not_reused_after_embedder_returns(app):
+    first = app.ask(LEAVE)
+    assert first["answer"] == GOOD
+    assert first["grounding"] == FOUND
+    assert not first.get("from_cache")
+
+    # Still keyword-only: cache is kept for people without an embedding model.
+    cached = app.ask(LEAVE)
+    assert cached.get("from_cache") is True
+    assert cached["grounding"] == FOUND
+
+    # Embedding model arrives: old keyword-only cached answer must not be served.
+    add_embedder(app)
+    after = app.ask(LEAVE)
+    assert not after.get("from_cache")
+    assert after["answer"] == GOOD
+    assert "grounding" not in after
