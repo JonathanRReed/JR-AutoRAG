@@ -3,11 +3,11 @@
 import random
 
 from app import light_runtime
-from app.light_runtime import BATCH_BYTES, BATCH_TOKENS, OnnxEncoder, batch_bytes
+from app.light_runtime import BATCH_BYTES, BATCH_TOKENS, OnnxEmbedder, OnnxReranker, batch_bytes
 
 
-def _batches(lengths: list[int]) -> list[list[int]]:
-    return OnnxEncoder._batches(OnnxEncoder.__new__(OnnxEncoder), lengths)
+def _batches(lengths: list[int], kind: type = OnnxEmbedder) -> list[list[int]]:
+    return kind.__new__(kind)._batches(lengths)
 
 
 def test_no_batch_takes_more_memory_than_one_long_text():
@@ -24,6 +24,10 @@ def test_no_batch_takes_more_memory_than_one_long_text():
 def test_long_texts_get_a_batch_of_their_own_and_short_ones_share():
     assert [len(batch) for batch in _batches([1024] * 3)] == [1, 1, 1]
     assert [len(batch) for batch in _batches([100] * 40)] == [20, 20]
+
+
+def test_a_reranker_groups_its_texts_by_tokens_alone():
+    assert [len(batch) for batch in _batches([512] * 8, OnnxReranker)] == [4, 4]
 
 
 def test_every_model_uses_the_same_threads(monkeypatch):

@@ -65,6 +65,8 @@ def read_safetensors(path: Path) -> dict[str, np.ndarray]:
 class OnnxEncoder:
     """A tokenizer and an ONNX session. Subclasses turn hidden states into numbers."""
 
+    batch_bytes_limit = float("inf")
+
     def __init__(self, model_path: Path, tokenizer_path: Path, *, pad_id: int, max_tokens: int,
                  output: str | None = None, prepared: bool = False,
                  model_id: str = "") -> None:
@@ -97,7 +99,7 @@ class OnnxEncoder:
         for index in order:
             longest = lengths[current[0]] if current else lengths[index]
             rows_now = len(current) + 1
-            if current and (longest * rows_now > BATCH_TOKENS or batch_bytes(rows_now, longest) > BATCH_BYTES):
+            if current and (longest * rows_now > BATCH_TOKENS or batch_bytes(rows_now, longest) > self.batch_bytes_limit):
                 batches.append(current)
                 current = []
             current.append(index)
@@ -134,6 +136,9 @@ class OnnxEncoder:
 
 class OnnxEmbedder(OnnxEncoder):
     """Turns text into unit vectors. Same call shape as SentenceTransformer.encode."""
+
+    # Only here: a reranker is small, and its scores change a little with the texts that share a batch.
+    batch_bytes_limit = BATCH_BYTES
 
     def __init__(self, *args, pooling: str = "cls", dimensions: int = 0, **kwargs) -> None:
         super().__init__(*args, **kwargs)
