@@ -7,6 +7,7 @@ below it. Whatever does not fit is the user's own text and stays.
 from __future__ import annotations
 
 import re
+from itertools import islice
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
@@ -16,9 +17,13 @@ if TYPE_CHECKING:
 STORED_AS_READ = "stored_as_read"
 
 _AT_A_PIECE = r"(?:\A|(?<=\n\n))"
-_FIRST = re.compile(r"Document: (?P<title>[^\n]*)\n(?:Section: [^\n]*\n)?Context: ")
-_DATE_AND_AUTHOR = r" \[Date: [^\n]*?\](?: \[Author: [^\n]*\])?\n"
-_LONGEST_SUMMARY = 5000
+# Up to 0.3.2 headings in capitals that follow each other were taken for one, line ends and all.
+_SECTION_AND_CONTEXT = r"\n(?:Section: (?P<section>[A-Z][A-Z\s]*|[^\n]*)\n)?Context: "
+_FIRST = re.compile(r"Document: (?P<title>[^\n]*)" + _SECTION_AND_CONTEXT)
+_DATE_AND_AUTHOR = r" \[Date: [^\]\n]*\](?: \[Author: [^\n]*\])?\n"
+# A summary holds at most 100 letters of the text, so no more lines "---" than this.
+_MOST_RULES = 30
+_RULE = re.compile(r"\n---(?=\n)")
 
 
 class AddedLines(NamedTuple):
@@ -39,16 +44,15 @@ def added_lines(doc: Document) -> list[AddedLines]:
     if not (first := _FIRST.match(text)):
         return []
     title = first["title"]
-    heads = list(re.finditer(
-        rf"{_AT_A_PIECE}Document: {re.escape(title)}\n(?:Section: (?P<section>[^\n]*)\n)?Context: ", text))
+    heads = list(re.finditer(f"{_AT_A_PIECE}Document: {re.escape(title)}{_SECTION_AND_CONTEXT}", text))
     found: list[AddedLines] = []
     for head, limit in zip(heads, [head.start() for head in heads[1:]] + [len(text)], strict=True):
         # The summary may hold a line "---" of the document itself, so the first one need not be the added one.
-        for line in re.compile(r"\n---(?=\n)").finditer(text, head.end(), min(limit, head.end() + _LONGEST_SUMMARY)):
+        for line in islice(_RULE.finditer(text, head.end(), limit), _MOST_RULES):
             below = line.end() + 1
             summary = text[head.end():line.start()]
             if _is_summary(summary, text[below:min(limit, below + len(summary) + 1000)]):
-                found.append(AddedLines(head.start(), below, title, head["section"] or ""))
+                found.append(AddedLines(head.start(), below, title, " ".join((head["section"] or "").split())))
                 break
         if not found:
             return []

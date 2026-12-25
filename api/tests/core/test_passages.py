@@ -14,6 +14,7 @@ from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.ingest import IngestPipeline
 from app.core.added_lines import STORED_AS_READ, AddedLines, added_lines
 from app.core.passages import cut_passages, repeat_table_heads, searched_text
+from app.schemas.config import AppConfig, RetrievalDefaults
 
 OLD = json.loads((Path(__file__).resolve().parents[1] / "fixtures" / "stored_before_one_cut.json").read_text())
 READ: str = OLD["read"]
@@ -126,6 +127,7 @@ LEASE = "Document: Lease agreement\nSection: Rent\nContext: signed in May\n---\n
     "... and so on",
     "!" * 130,
     "[Document: Deed]\nIt was signed.",
+    "\n".join(f"Anna Bell{'abcdefghij'[n % 10]}" for n in range(500)),
 ])
 def test_of_an_old_text_only_the_added_lines_are_left_out(piece):
     stored = _before("Harbour", piece, "In between.", piece)
@@ -133,6 +135,16 @@ def test_of_an_old_text_only_the_added_lines_are_left_out(piece):
                                                                           AddedLines(len(stored), 0, "", "")])]
     assert kept == [piece, "In between.", piece]
     assert added_lines(Document("d", "x", stored, {STORED_AS_READ: "true"})) == []
+
+
+def test_headings_that_an_older_version_took_for_one_are_left_out_too():
+    # As 0.3.2 stored it.
+    text = ("Document: Lease of a house\nContext: Lease of a house. Key topics: Lease\n---\nLease of a house\n\n"
+            "Document: Lease of a house\nSection: TERMS AND CONDITIONS\n\nDEFINITIONS\nContext: The house is the one at the old quay. "
+            "Key topics: The\n---\nThe house is the one at the old quay. The rent is paid each month.")
+    first, last = _cut(text, {"filename": "lease.txt"})
+    assert first.text == "Lease of a house" and last.text == "The house is the one at the old quay. The rent is paid each month."
+    assert last.metadata["lead"] == "Lease of a house\nTERMS AND CONDITIONS DEFINITIONS"
 
 
 @pytest.mark.parametrize("text", [
@@ -143,8 +155,16 @@ def test_a_text_that_no_older_version_wrote_keeps_every_line(text):
     assert added_lines(Document("d", "Harbour", text, {})) == []
 
 
-def test_a_page_ends_a_passage():
-    pages = "\f".join(f"Page {n}. " + "The lamp is lit at dusk by the keeper. " * 9 for n in range(30))
+def test_small_passages_do_not_repeat_the_head_of_a_table_for_every_row(engine):
+    search = engine()
+    pipeline = IngestPipeline(search._docs, search, config_getter=lambda: AppConfig(retrieval=RetrievalDefaults(chunk_size=80)))
+    result = pipeline.ingest_text("harbour.md", READ, {"filename": "harbour.txt"}, sync=True)
+    assert search._docs.get(result.document_id).text == repeat_table_heads(READ, 200) != repeat_table_heads(READ, 80)
+
+
+@pytest.mark.parametrize("end", ["\f", "\r\r"])
+def test_a_page_and_an_empty_line_end_a_passage(end):
+    pages = end.join(f"Page {n}. " + "The lamp is lit at dusk by the keeper. " * 9 for n in range(30))
     chunks = cut_passages(Document("d", "x", pages, {STORED_AS_READ: "true"}), get_chunker("fixed", target_size=800), 800)
     assert max(len(chunk.text) for chunk in chunks) <= 800
 

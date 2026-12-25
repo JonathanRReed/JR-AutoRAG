@@ -269,6 +269,16 @@ def page_api(tmp_path, monkeypatch):
     store.close()
 
 
+def test_the_page_view_is_told_which_lines_an_older_version_added(page_api, monkeypatch):
+    client, store, *_ = page_api
+    added = "Document: Visits\nContext: The clinic opens weekdays at eight. Key topics: The\n---\n"
+    old = store.add("visits.pdf", f"{added}The clinic opens weekdays at eight.", original_pdf=pdf_bytes())
+    calls = []
+    monkeypatch.setattr(pdf_evidence, "render_pdf_evidence", lambda *args: calls.append(args) or {"page_number": 1, "image_base64": "png"})
+    assert client.get(f"/documents/{old.id}/page?start_char=0&end_char={len(old.text)}").status_code == 200
+    assert [(lines.start, lines.end) for lines in calls[0][4]] == [(0, len(added))]
+
+
 def test_page_api_policy_acl_binding_and_changed_source(page_api, monkeypatch):
     from app.core import pdf_evidence
 

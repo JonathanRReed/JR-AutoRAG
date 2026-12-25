@@ -7,7 +7,7 @@ import zlib
 from collections.abc import Iterable
 from functools import lru_cache
 
-from ..added_lines import added_lines
+from ..added_lines import STORED_AS_READ, added_lines
 from ..chunking import RecursiveChunker
 from ..documents import Document
 
@@ -84,8 +84,13 @@ def own_words(doc: Document) -> str:
 
     Blanked, not cut, so every position still matches the stored text.
     """
-    text, parts, at = doc.text, [], 0
-    for lines in added_lines(doc):
+    return doc.text if STORED_AS_READ in doc.metadata else _without_added_lines(doc.text, doc.title)
+
+
+@lru_cache(maxsize=256)
+def _without_added_lines(text: str, title: str) -> str:
+    parts, at = [], 0
+    for lines in added_lines(Document("", title, text, {})):
         parts += [text[at:lines.start], re.sub(r"[^\n]", " ", text[lines.start:lines.end])]
         at = lines.end
     return "".join([*parts, text[at:]])
@@ -107,7 +112,8 @@ def find_all(text: str, quote: str) -> tuple[Span, ...]:
 
 
 def forget_texts() -> None:
-    """Drop the texts the lookup above keeps in memory."""
+    """Drop the texts the two lookups above keep in memory."""
+    _without_added_lines.cache_clear()
     find_all.cache_clear()
 
 
