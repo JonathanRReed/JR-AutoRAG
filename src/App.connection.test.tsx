@@ -1850,7 +1850,7 @@ describe("Operation identity across a connection switch", () => {
     expect(statusLog).toContain("Deleted Doc A");
     expect(statusLog[statusLog.length - 1]).toBe("API data loaded");
     const work = since(mark).filter(entry => entry.path.startsWith("/documents"));
-    expect(work.map(entry => entry.path)).toEqual(["/documents/doc-a", "/documents"]);
+    expect(work.map(entry => entry.path)).toEqual(["/documents/doc-a", "/documents", "/documents/reading"]);
     expect(work.every(entry => entry.origin === ORIGIN_A && entry.key === GOOD_KEY)).toBe(true);
   });
 
