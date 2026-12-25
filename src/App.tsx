@@ -2636,7 +2636,7 @@ export function App() {
                                       {doc.title}
                                     </button>
                                     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{doc.metadata?.source || "text"}</span>
+                                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{doc.metadata?.source || doc.metadata?.watch_file || "text"}</span>
                                       {doc.created_at && <span>{formatDateTime(doc.created_at)}</span>}
                                       <span className="font-mono tabular-nums">{doc.chunk_count ?? 0} chunks</span>
                                       {doc.trust_level && <TrustLabel level={doc.trust_level} />}

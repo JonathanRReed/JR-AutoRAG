@@ -216,10 +216,20 @@ def _folder_id(folder: Path, disks: dict[int, str | None]) -> list[Any]:
     return [disks[found.st_dev], found.st_ino, int(getattr(found, "st_birthtime", 0))]
 
 
+def _mounted_on_its_own(file: Path, device: int, disks: dict[int, str | None]) -> list[list[Any]]:
+    """The disk of a file that is not on the disk of its folder. A container can get a single file from its host."""
+    return [] if device == file.parent.stat().st_dev else [_folder_id(file, disks)]
+
+
 def _same_place(before: Any, now: list[list[Any]]) -> bool:
-    """Whether a path leads to where it led before: into the same watched folder, on the same disks."""
+    """Whether a path leads to where it led before: the same path on the same disks.
+
+    A folder may be deleted and made again, as an export does. Only behind a share, where another disk
+    may have taken the place of the first one, must the watched folder itself be the same.
+    """
     return (
-        isinstance(before, list) and len(before) == len(now) and before[0] == now[0]
+        isinstance(before, list) and len(before) == len(now)
+        and (before[0] == now[0] or not can_miss_files(now[0][0]))
         and all(disk is not None and disk == known for (known, *_), (disk, *_) in zip(before, now, strict=True))
     )
 
@@ -259,7 +269,8 @@ def _same_folders(root: Path, rel: str, read_from: Any) -> bool:
     now: dict[int, str | None] = {}
     for depth, folder in enumerate(folders):
         try:
-            if _folder_id(root / folder, now) != read_from[depth]:
+            # The number first: it is quick, and an empty folder without its disk mostly has another one.
+            if (root / folder).stat().st_ino != read_from[depth][1] or _folder_id(root / folder, now) != read_from[depth]:
                 return False
         except (FileNotFoundError, NotADirectoryError):
             # The folder went with its files. If a disk was connected in it, that disk may come back.
@@ -1104,6 +1115,7 @@ class FolderWatcher:
                     for folder in _folders_above(rel_posix):
                         if resolved_root / folder not in folder_ids:
                             folder_ids[resolved_root / folder] = _folder_id(resolved_root / folder, disks)
+                    on_its_own = _mounted_on_its_own(resolved_entry, stat_result.st_dev, disks)
                 except OSError:
                     continue
 
@@ -1118,7 +1130,9 @@ class FolderWatcher:
                     resolved_path=resolved_entry,
                     mtime_ns=stat_result.st_mtime_ns,
                     size=stat_result.st_size,
-                    folders=[folder_ids[resolved_root / folder] for folder in _folders_above(rel_posix)],
+                    folders=[
+                        *(folder_ids[resolved_root / folder] for folder in _folders_above(rel_posix)), *on_its_own,
+                    ],
                 )
 
         try:
@@ -1312,7 +1326,8 @@ class FolderWatcher:
                 # While the file is open its disk stays connected, so this is where the bytes come from.
                 disks: dict[int, str | None] = {}
                 folders = [_folder_id(root_path / folder, disks) for folder in _folders_above(candidate.rel_posix)]
-                if folders != candidate.folders or st.st_dev != verified_path.parent.stat().st_dev:
+                folders += _mounted_on_its_own(verified_path, st.st_dev, disks)
+                if folders != candidate.folders:
                     return {"status": "skipped_unstable"}
                 raw_bytes = handle.read(self._config.max_file_bytes + 1)
         finally:
@@ -1321,6 +1336,10 @@ class FolderWatcher:
 
         if len(raw_bytes) > self._config.max_file_bytes:
             return {"status": "skipped_oversized"}
+
+        known = self._container.document_store.get(str((existing_entry or {}).get("document_id") or ""))
+        if not raw_bytes and known is not None:
+            return {"status": "emptied", "title": known.title}
 
         file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         if existing_entry and existing_entry.get("file_bytes_sha256") == file_sha256:
@@ -1333,10 +1352,11 @@ class FolderWatcher:
                     "title": existing_entry.get("title") or self._compute_title(candidate),
                 }
 
-        known = self._container.document_store.get(str((existing_entry or {}).get("document_id") or ""))
         if (
             existing_entry is not None and known is not None
             and _same_place(existing_entry.get("folders"), candidate.folders)
+            # An edit is newer. An older file may be from a backup disk with the same ID.
+            and candidate.mtime_ns >= existing_entry.get("mtime_ns", 0)
             and not self._is_of_another_file(known.id, verified_path)
         ):
             return self._store_candidate(candidate, verified_path, raw_bytes, file_sha256, known.title, replaces=True)
@@ -1376,6 +1396,8 @@ class FolderWatcher:
                 "content_type": content_type or "application/octet-stream",
                 "watch_source": "folder_watcher",
                 "watch_relative_path": candidate.rel_posix,
+                "watch_file": f"{candidate.root_name}/{candidate.rel_posix}, "
+                f"saved {datetime.fromtimestamp(candidate.mtime_ns / 1e9):%Y-%m-%d %H:%M}",
                 "file_bytes_sha256": file_sha256,
             },
             sync=True,
@@ -1737,6 +1759,15 @@ class FolderWatcher:
                     status = outcome["status"]
                     if status == "skipped_oversized":
                         summary["skipped_oversized"] += 1
+                        continue
+                    if status == "emptied":
+                        summary["skipped_unstable"] += 1
+                        warning = (
+                            f'{candidate.rel_posix} is empty now, which can happen when a sync program has not loaded it. '
+                            f'"{outcome["title"]}" keeps the earlier text. Delete it in the Library if you no longer need it.'
+                        )
+                        warnings.append(warning)
+                        logger.warning(warning)
                         continue
                     if status in ("skipped_unsafe", "skipped_unstable"):
                         summary[status] += 1
