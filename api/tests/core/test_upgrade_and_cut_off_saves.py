@@ -58,6 +58,13 @@ def keys_in_use(container: ServiceContainer) -> dict[str, str | None]:
     }
 
 
+def kept_from(old, now):
+    """``now`` without the settings that 0.3.2 did not have."""
+    if isinstance(old, dict) and isinstance(now, dict):
+        return {name: kept_from(value, now[name]) for name, value in old.items() if name in now}
+    return now
+
+
 def readable_files(data: Path) -> str:
     return "\n".join(file.read_text(errors="replace") for file in data.rglob("*") if file.is_file())
 
@@ -92,9 +99,10 @@ def assert_nothing_was_lost(container: ServiceContainer, data: Path, keys: dict[
     assert keys_in_use(container) == keys
     old = json.loads((OLD_FILES / "config.json").read_text())
     now = container.config_store.read().model_dump(mode="json")
-    assert now["retrieval"]["chunk_size"] == 640
-    for part in ("retrieval", "ingest", "backends", "fallbacks", "data_policy"):
-        assert {name: now[part][name] for name in old[part]} == old[part]
+    for settings in (old, now):
+        for provider in (settings["provider"], settings["provider_profiles"][0]["provider"]):
+            provider.pop("api_key")
+    assert kept_from(old, now) == old
     rules = document_acl.get_acl_store()
     assert rules.get("doc-ann").can_read("ann") and not rules.get("doc-ann").can_read("bob")
     assert rules.get("doc-open").can_read("bob")

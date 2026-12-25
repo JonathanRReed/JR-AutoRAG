@@ -79,7 +79,7 @@ class ProviderKeyNotSavedError(RuntimeError):
 class ProviderKeyDamagedError(RuntimeError):
     def __init__(self, provider: str) -> None:
         super().__init__(
-            f"The key for {provider} was not saved, because it holds a space, a line break or a sign that no key has. "
+            f"The key for {provider} was not saved, because it holds a line break or a sign that no key has. "
             "Your other changes were not saved either. Copy the key again and paste it in one piece."
         )
 
@@ -201,7 +201,7 @@ class ServiceContainer:
         cfg: AppConfig,
         existing: AppConfig | None = None,
     ) -> AppConfig:
-        from .core.providers import _infer_secret_key_name
+        from .core.providers import _infer_secret_key_name, key_is_whole
         from .core.secrets_vault import get_secrets_vault
 
         vault = get_secrets_vault()
@@ -227,13 +227,15 @@ class ServiceContainer:
                 old.insert(0, old.pop(old.index(key)))
             chosen.add(name)
 
+        # Look at all of them before the first is stored, so a refused save changes nothing.
+        for name, provider, key in keys_in(cfg):
+            if key not in left_over.get(name, ()) and not key_is_whole(key):
+                raise ProviderKeyDamagedError(provider.name)
+
         typed: set[str] = set()
         for name, provider, key in keys_in(cfg):
             if name in typed or key in left_over.get(name, ()):
                 continue
-            # Sent as it is, such a key fails with an error that repeats it, and errors go to the log.
-            if not all("!" <= sign <= "~" for sign in key):
-                raise ProviderKeyDamagedError(provider.name)
             try:
                 vault.set(name, key)
             except Exception as exc:

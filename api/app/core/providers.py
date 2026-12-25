@@ -365,6 +365,21 @@ def _is_trusted_cloud_provider_url(base_url: str) -> bool:
     return _normalized_origin(base_url) in _TRUSTED_CLOUD_SECRET_KEYS
 
 
+def key_is_whole(key: str) -> bool:
+    """False for a key with a line break or a sign no key has. "not needed" is fine: local servers take any words."""
+    return all(" " <= sign <= "~" for sign in key)
+
+
+def bearer(key: str) -> str:
+    """The Authorization value. A damaged key is stopped here: the error of the request would repeat it."""
+    if not key_is_whole(key.strip()):
+        raise ProviderError(
+            "The saved key holds a line break or a sign that no key has, so it can't be sent. "
+            "Copy the key again and save it in Settings."
+        )
+    return f"Bearer {key.strip()}"
+
+
 def resolve_provider_api_key(
     name: str,
     base_url: str,
@@ -380,7 +395,7 @@ def resolve_provider_api_key(
         if trimmed:
             return trimmed
     vault = get_secrets_vault()
-    return vault.get(_infer_secret_key_name(name, base_url))
+    return (vault.get(_infer_secret_key_name(name, base_url)) or "").strip() or None
 
 
 class ProviderError(RuntimeError):
@@ -520,7 +535,7 @@ class OllamaProvider(_HTTPProvider):
     def _get_headers(self) -> dict[str, str] | None:
         if self.api_key:
             return {
-                "Authorization": f"Bearer {self.api_key}",
+                "Authorization": bearer(self.api_key),
                 "X-API-Key": self.api_key,
                 "X-Ollama-Key": self.api_key,
             }
@@ -689,7 +704,7 @@ class CloudProvider(_HTTPProvider):
         self.api_key = api_key
 
     def _get_headers(self) -> dict[str, str] | None:
-        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else None
+        return {"Authorization": bearer(self.api_key)} if self.api_key else None
 
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
@@ -768,7 +783,7 @@ class OpenRouterProvider(_HTTPProvider):
     def _get_headers(self) -> dict[str, str]:
         headers = {}
         if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+            headers["Authorization"] = bearer(self.api_key)
         return headers
 
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -935,7 +950,7 @@ async def discover_models(
         if not _is_trusted_cloud_provider_url(base):
             raise ProviderError("Model discovery is limited to a trusted cloud provider origin.")
     api_key = resolve_provider_api_key(cfg.name, base, cfg.api_key)
-    headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+    headers = {"Authorization": bearer(api_key)} if api_key else None
 
     def _models_url(base_url: str) -> str:
         if base_url.endswith("/v1"):

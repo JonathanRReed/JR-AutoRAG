@@ -182,7 +182,9 @@ class RemoteEmbeddingClient:
     ):
         inputs = [texts] if isinstance(texts, str) else list(texts)
 
-        headers = {"Authorization": f"Bearer {self.api_key}"}
+        from .providers import bearer
+
+        headers = {"Authorization": bearer(self.api_key)}
         payload = {"model": self.model, "input": inputs}
         client = self._get_client()
         response = client.post(

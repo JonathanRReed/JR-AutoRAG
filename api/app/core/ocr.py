@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 
 from ..schemas.config import OCRPolicy, OCRSettings, ProviderConfig
-from .providers import resolve_provider_api_key
+from .providers import bearer, resolve_provider_api_key
 
 _UNLOADED: Any = object()
 convert_from_bytes: Any = _UNLOADED
@@ -206,7 +206,7 @@ class VisionModelOCRProvider(BaseOCRProvider):
         endpoint = self._resolve_chat_endpoint(str(provider.base_url))
         headers = {"Content-Type": "application/json"}
         if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+            headers["Authorization"] = bearer(api_key)
 
         client = httpx.Client(timeout=90.0, headers=headers)
         try:
