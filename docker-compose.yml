@@ -13,6 +13,9 @@ services:
       AUTORAG_EXPOSE: "true"
       AUTORAG_AUTH_ENABLED: "true"
       AUTORAG_API_KEYS: ${AUTORAG_API_KEYS:?Set AUTORAG_API_KEYS before starting the exposed API}
+      AUTORAG_WRITE_KEYS: ${AUTORAG_WRITE_KEYS:-}
+      AUTORAG_READ_KEYS: ${AUTORAG_READ_KEYS:-}
+      AUTORAG_ACL_NEW_DOC_PUBLIC: ${AUTORAG_ACL_NEW_DOC_PUBLIC:-false}
     volumes:
       - api-data:/data
     healthcheck:

@@ -10,7 +10,7 @@ from ..core.document_acl import get_acl_enforcer, get_acl_store, resolve_acl_def
 from ..core.documents import content_sha256
 from ..core.onboarding import create_onboarding_flow, get_example_queries, get_sample_documents
 from . import audit_trail
-from .documents import _clean_up_after_delete, _forget_derived_at_once
+from .documents import _clean_up_after_delete, _forget_derived_at_once, create_acl_for_new_document
 from ..services import ServiceContainer, get_container
 
 router = APIRouter(prefix="/onboarding", tags=["onboarding"])
@@ -24,16 +24,6 @@ def _demo_metadata(tags: list[str], order: int) -> dict[str, str]:
         "tags": ",".join(tags),
         "retention": "disposable",
     }
-
-
-def _create_acl(document_id: str, request: Request) -> None:
-    auth_enabled = get_auth().require_auth()
-    user_id = getattr(request.state, "user_id", None)
-    default_public, new_doc_public = resolve_acl_defaults(auth_enabled)
-    enforcer = get_acl_enforcer(default_public=default_public)
-    if enforcer.store.get(document_id) is None:
-        public = new_doc_public if (auth_enabled and user_id) else True
-        enforcer.create_acl_for_document(document_id, owner=user_id or "anonymous", public=public)
 
 
 def _ensure_document_write_access(document_id: str, request: Request) -> None:
@@ -127,7 +117,7 @@ def seed_demo_corpus(
             _ensure_document_write_access(existing.id, request)
             existing.metadata.update(_demo_metadata(list(item.get("tags", [])), index))
             container.document_store.upsert(existing)
-            _create_acl(existing.id, request)
+            create_acl_for_new_document(existing.id, request)
             refreshed.append({"id": existing.id, "title": existing.title})
             continue
 
@@ -136,8 +126,8 @@ def seed_demo_corpus(
             text=str(item["content"]),
             metadata=_demo_metadata(list(item.get("tags", [])), index),
             sync=True,
+            before_store=lambda document_id: create_acl_for_new_document(document_id, request),
         )
-        _create_acl(result.document_id, request)
         _verify_shipped_document(container, result.document_id)
         seeded.append({"id": result.document_id, "title": result.title})
 
