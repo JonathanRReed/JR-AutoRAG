@@ -133,7 +133,7 @@ check_python() {
 
 check_uv() {
   if ! command -v uv >/dev/null 2>&1; then
-    add_check "uv" "warn" "uv is not installed" "Install uv, then run uv sync --project api --all-groups."
+    add_check "uv" "warn" "uv is not installed" "Install uv, then run uv sync --project api --all-groups --inexact."
     return
   fi
   local version
@@ -146,7 +146,7 @@ check_api_dependencies() {
   local py
   py="$(python_bin 2>/dev/null || true)"
   if [[ -z "${py}" ]]; then
-    add_check "api_dependencies" "fail" "Cannot check API dependencies without Python" "Install Python dependencies with uv sync --project api --all-groups."
+    add_check "api_dependencies" "fail" "Cannot check API dependencies without Python" "Install Python dependencies with uv sync --project api --all-groups --inexact."
     return
   fi
   if (cd "${API_DIR}" && "${py}" - <<'PY' >/dev/null 2>&1
@@ -158,7 +158,7 @@ PY
   ); then
     add_check "api_dependencies" "pass" "Core API dependencies import successfully" "Checked FastAPI, Pydantic, httpx, NumPy, and tokenizers."
   else
-    add_check "api_dependencies" "fail" "Core API dependencies are missing" "Run uv sync --project api --all-groups."
+    add_check "api_dependencies" "fail" "Core API dependencies are missing" "Run uv sync --project api --all-groups --inexact."
   fi
 }
 
@@ -166,7 +166,7 @@ check_ml_extras() {
   local py
   py="$(python_bin 2>/dev/null || true)"
   if [[ -z "${py}" ]]; then
-    add_check "ml_extras" "warn" "Skipped optional ML extras check without Python" "Install optional ML extras with uv sync --project api --extra ml."
+    add_check "ml_extras" "warn" "Skipped optional ML extras check without Python" "Install optional ML extras with uv sync --project api --all-groups --inexact --extra ml (or bun run api:sync:ml)."
     return
   fi
   local extra_name extra_status
@@ -175,7 +175,7 @@ check_ml_extras() {
     if [[ "${extra_status}" == "installed" ]]; then
       add_check "ml_${extra_name}" "pass" "Optional ML extra ${extra_name} is installed" "Detected via Python importlib."
     else
-      add_check "ml_${extra_name}" "warn" "Optional ML extra ${extra_name} is not installed" "Core readiness is unaffected; install with uv sync --project api --extra ml."
+      add_check "ml_${extra_name}" "warn" "Optional ML extra ${extra_name} is not installed" "Core readiness is unaffected; install with uv sync --project api --all-groups --inexact --extra ml (or bun run api:sync:ml)."
     fi
   done < <(
     cd "${API_DIR}" && "${py}" - <<'PY' 2>/dev/null || true

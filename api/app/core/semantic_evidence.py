@@ -11,6 +11,11 @@ from threading import Lock
 _LOCK = Lock()
 _LABELS = {"entailment", "contradiction", "neutral"}
 _MARKER = re.compile(r"\[(?:Source:\s*)?\d+\]")
+EXTRA_COMMAND = "bun run api:sync:ml"
+
+
+class EvidenceRuntimeUnavailable(RuntimeError):
+    """The optional PyTorch/transformers packages needed for local NLI are not installed."""
 
 
 def model_path() -> str:
@@ -29,7 +34,12 @@ def model_revision() -> str:
 
 @lru_cache(maxsize=1)
 def _load(path: str, revision: str):
-    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+    try:
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+    except ImportError as exc:
+        raise EvidenceRuntimeUnavailable(
+            f"The local evidence model needs the optional PyTorch packages. Install them with: {EXTRA_COMMAND}"
+        ) from exc
 
     if not Path(path).is_dir():
         raise ValueError("Expected a local NLI model directory")
@@ -44,7 +54,12 @@ def _load(path: str, revision: str):
 
 
 def predict(pairs: list[tuple[str, str]]) -> list[str]:
-    import torch
+    try:
+        import torch
+    except ImportError as exc:
+        raise EvidenceRuntimeUnavailable(
+            f"The local evidence model needs the optional PyTorch packages. Install them with: {EXTRA_COMMAND}"
+        ) from exc
 
     predictions = []
     with _LOCK, torch.inference_mode():

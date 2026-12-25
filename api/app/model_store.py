@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -224,6 +225,11 @@ def _files_installed(model: LightModel, folder: Path) -> bool:
     except (OSError, ModelIntegrityError):
         return False
     return True
+
+
+def _runtime_available() -> bool:
+    """True when ONNX Runtime is installed so light models can run."""
+    return importlib.util.find_spec("onnxruntime") is not None
 
 
 def installed(model_id: str) -> bool:
@@ -606,8 +612,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("models", nargs="*", help="model names; without any, the models your settings use")
     args = parser.parse_args(argv)
     if args.action == "list":
+        has_rt = _runtime_available()
         for model in LIGHT_MODELS.values():
-            state = "installed" if installed(model.model_id) else "not installed"
+            if not has_rt:
+                state = "unavailable (onnxruntime not installed)"
+            elif installed(model.model_id):
+                state = "installed"
+            else:
+                state = "not installed"
             print(f"{model.model_id}  {model.size / 1e6:.0f} MB  {model.licence}  {model.languages}  {state}")
         return 0
     for model_id in args.models or chosen_models():

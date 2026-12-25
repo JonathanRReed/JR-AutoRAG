@@ -34,7 +34,13 @@ from .chunking import Chunk
 from .contextual_enrichment import ContextualEnricher, EnrichmentConfig, locate_chunks
 from .directive_detector import combine_scans
 from .documents import DocumentStore
-from .document_parser import DocumentParserRouter, parser_result_from_text, parser_result_to_metadata
+from .document_parser import (
+    DOCLING_ONLY_SUFFIXES,
+    EXTRA_COMMAND,
+    DocumentParserRouter,
+    parser_result_from_text,
+    parser_result_to_metadata,
+)
 from .langextract_enricher import LangExtractEnricher
 from .local_first import LocalFirstRegistry
 from .markdown_text import is_markdown_upload, strip_markdown, without_markup_characters
@@ -320,6 +326,36 @@ class IngestPipeline:
         meta.setdefault("original_filename", meta["filename"])
         meta.setdefault("content_type", mimetypes.guess_type(meta["filename"])[0] or "text/plain")
         meta["filesize"] = str(len(content))
+        ext = self._infer_extension(meta) or self._detect_magic_extension(content)
+        if ext in DOCLING_ONLY_SUFFIXES:
+            if not self._parser_router._docling.available():
+                raise ValueError(
+                    f"Reading {ext} files requires Docling, which is not installed. "
+                    f"Install the optional ML packages with: {EXTRA_COMMAND}"
+                )
+            parse_meta = meta if self._infer_extension(meta) else {**meta, "filename": f"upload{ext}"}
+            parser_result = self._parser_router.parse(content, parse_meta)
+            if not parser_result.text.strip():
+                raise ValueError(f"Docling could not extract readable text from this {ext} file.")
+            extraction_metadata = self._build_extraction_metadata(
+                extraction_method="docling_text",
+                extraction_engine=parser_result.engine,
+                extraction_confidence=parser_result.confidence,
+                ocr_policy=self._resolve_ocr_policy(meta).value,
+                ocr_used=parser_result.used_ocr,
+            )
+            meta.update(extraction_metadata)
+            meta.update(parser_result_to_metadata(parser_result, meta))
+            return self.ingest_text(
+                title=title,
+                text=parser_result.text,
+                metadata=meta,
+                sync=sync,
+                langextract_profile_override=langextract_profile_override,
+                langextract_prompt_override=langextract_prompt_override,
+                on_duplicate=on_duplicate,
+                before_store=before_store,
+            )
         pdf_pages: list[PdfPage] = []
         text, extraction_metadata = self._extract_text_with_metadata(content, meta, pdf_pages)
         page_texts = [(page.number, page.text) for page in pdf_pages if page.text.strip()]
@@ -768,11 +804,20 @@ class IngestPipeline:
     def _detect_magic_extension(self, content: bytes) -> str:
         if content.startswith(b"%PDF"):
             return ".pdf"
+        if content.startswith(b"\x89PNG\r\n\x1a\n"):
+            return ".png"
+        if content.startswith(b"\xff\xd8\xff"):
+            return ".jpg"
+        if content.startswith((b"II*\x00", b"MM\x00*")):
+            return ".tiff"
         if content[:4] == b"PK\x03\x04":
             try:
                 with zipfile.ZipFile(io.BytesIO(content)) as archive:
-                    if "word/document.xml" in archive.namelist():
+                    names = set(archive.namelist())
+                    if "word/document.xml" in names:
                         return ".docx"
+                    if "ppt/presentation.xml" in names:
+                        return ".pptx"
             except Exception:
                 return ""
         if content[:8] == b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1":
@@ -795,8 +840,11 @@ class IngestPipeline:
         ext = self._infer_extension(metadata)
         if not ext:
             ext = self._detect_magic_extension(content)
-        if ext == ".docx":
-            validate_docx_archive(content)
+        if ext in DOCLING_ONLY_SUFFIXES:
+            raise ValueError(
+                f"Reading {ext} files requires Docling, which is not installed. "
+                f"Install the optional ML packages with: {EXTRA_COMMAND}"
+            )
         if ext in {".md", ".markdown"}:
             text = self._extract_markdown(content)
             return text, self._build_extraction_metadata(
@@ -807,16 +855,12 @@ class IngestPipeline:
             )
         if ext == ".pdf":
             return self._extract_pdf_with_routing(content, metadata, pdf_pages)
-        if ext in {".doc", ".docx"}:
-            text = ""
-            method = "docx_native" if ext == ".docx" else "doc_legacy"
-            if ext == ".docx":
-                text = self._extract_docx_text(content)
-            if ext == ".doc":
-                print("Tip: .doc files are legacy. Convert to .docx for better extraction.")
+        if ext == ".docx":
+            validate_docx_archive(content)
+            text = self._extract_docx_text(content)
             if text.strip():
                 return text, self._build_extraction_metadata(
-                    extraction_method=method,
+                    extraction_method="docx_native",
                     extraction_engine="python_docx",
                     extraction_confidence=0.95,
                     ocr_policy=self._resolve_ocr_policy(metadata).value,

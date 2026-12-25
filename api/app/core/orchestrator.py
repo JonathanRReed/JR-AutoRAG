@@ -4257,15 +4257,24 @@ For each question:
             try:
                 verdict = await asyncio.to_thread(semantic_evidence.verify_claims, checks, chunks)
                 semantic_status = "passed" if verdict["passed"] else "insufficient"
+            except semantic_evidence.EvidenceRuntimeUnavailable as exc:
+                verdict = {"passed": False, "claims": len(checks), "unavailable": True, "error": str(exc)}
+                semantic_status = "needs_extra"
             except Exception:
                 verdict = {"passed": False, "claims": len(checks), "unavailable": True}
                 semantic_status = "unavailable"
             if not verdict["passed"]:
                 firewall_passed = False
                 if effective_query_mode == QueryMode.GROUNDED:
-                    answer = ("I couldn't verify this answer because the local evidence model is unavailable."
-                              if semantic_status == "unavailable" else
-                              "I couldn't verify every claim against the cited passages. Review the sources or narrow the question.")
+                    if semantic_status == "needs_extra":
+                        answer = f"I couldn't verify this answer because {verdict['error']}"
+                    elif semantic_status == "unavailable":
+                        answer = "I couldn't verify this answer because the local evidence model is unavailable."
+                    else:
+                        answer = (
+                            "I couldn't verify every claim against the cited passages. "
+                            "Review the sources or narrow the question."
+                        )
             record_step(self._make_step("semantic_verification", started, started_at, verdict))
 
         # Score the answer that will be returned, including any replacement after reflection.

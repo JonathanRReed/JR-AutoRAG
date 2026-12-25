@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import importlib.util
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..core import retention
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
+from ..core.hybrid_retrieval import EXTRA_COMMAND
 from .. import model_store
 from ..core.local_first import current_original_pages_state
 from ..embedding_profiles import EMBEDDING_PROFILES
@@ -34,9 +37,16 @@ def _model_revision(model_id: str) -> dict[str, str]:
 def _check_model_cached(model_id: str) -> tuple[str, str | None]:
     light = model_store.LIGHT_MODELS.get(model_id)
     if light is not None:
+        if importlib.util.find_spec("onnxruntime") is None:
+            return "unavailable", "ONNX Runtime is not installed on this machine, so this light model cannot run."
         if model_store.installed(model_id):
             return "installed", None
         return "missing", f"Not on this computer. The download is {light.size / 1e6:.0f} MB."
+    if importlib.util.find_spec("sentence_transformers") is None:
+        return (
+            "needs_extra",
+            f"This model needs the optional PyTorch packages. Install them with: {EXTRA_COMMAND}, or choose a light model.",
+        )
     try:
         from huggingface_hub import scan_cache_dir, snapshot_download
     except Exception as exc:
@@ -267,7 +277,10 @@ def quality_recommendations(
             "id": "enable-docling",
             "title": "Install Docling for structured parsing",
             "priority": "high",
-            "detail": "The parser adapter is ready and will prefer Docling when the package is installed locally.",
+            "detail": (
+                "The parser adapter is ready and will prefer Docling when the package is installed locally. "
+                f"Install it with: {EXTRA_COMMAND}"
+            ),
             "action": "parser",
         })
     if low_confidence:

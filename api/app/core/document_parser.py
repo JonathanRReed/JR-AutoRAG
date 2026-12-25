@@ -12,6 +12,9 @@ from typing import Literal, Protocol
 
 from .archive_safety import validate_docx_archive
 
+EXTRA_COMMAND = "bun run api:sync:ml"
+DOCLING_ONLY_SUFFIXES = frozenset({".doc", ".pptx", ".png", ".jpg", ".jpeg", ".tiff", ".tif"})
+
 ParsedBlockType = Literal["text", "heading", "table", "image", "ocr", "metadata"]
 
 
@@ -234,7 +237,9 @@ class DoclingDocumentParser:
         try:
             from docling.document_converter import DocumentConverter
         except Exception as exc:
-            raise RuntimeError(f"Docling is not installed: {exc}") from exc
+            raise RuntimeError(
+                f"Docling is not installed. Install the optional ML packages with: {EXTRA_COMMAND}"
+            ) from exc
 
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / f"input{suffix}"
@@ -320,7 +325,14 @@ class DocumentParserRouter:
 
     def parse(self, content: bytes, metadata: dict[str, str] | None = None) -> ParserResult:
         suffix = _infer_suffix(metadata)
-        docling_candidate = suffix in {".pdf", ".docx", ".doc", ".pptx", ".html", ".htm", ".md", ".markdown", ".png", ".jpg", ".jpeg", ".tiff"}
+        if suffix in DOCLING_ONLY_SUFFIXES:
+            if not self._docling.available():
+                raise RuntimeError(
+                    f"Reading {suffix} files requires Docling, which is not installed. "
+                    f"Install the optional ML packages with: {EXTRA_COMMAND}"
+                )
+            return self._docling.parse(content, metadata)
+        docling_candidate = suffix in {".pdf", ".docx", ".html", ".htm", ".md", ".markdown"}
         if self._prefer_docling and docling_candidate and self._docling.available():
             try:
                 return self._docling.parse(content, metadata)
