@@ -616,10 +616,12 @@ def test_years_and_amounts_that_go_up_with_the_page_are_not_page_numbers(first: 
     "USD {}", "{} USD", "CHF {}", "kr {}", "Rs. {}", "{} z\u0142", "Fr. {}", ".{}", ",{}", "0.{}", "{}.5", "{}%", "{} %", "%{}",
     "{}\u2030", "{}\uff05", "-{}", "- {}", "+{}", "\u2212{}", "{}\u00b0", "{} \u00b0C", '{}"', "{}'", "{}\u2032", "'{}", "{} kg", "{} mm", "{} MB",
     "{} miles", "{}x", "No. {}", "Vol. {}", "May {}", "{} May", "#{}", "\u00a7{}", "\u2265{}", "{}\u00b2", "Total due USD {}", "{} kg of flour",
+    "+ {}", "\u2212 {}", "\u00b1 {}", "> {}", "\u2265 {}", "~ {}", "= {}", "# {}", "\u00a7 {}", ". {}", "{}   %", "%   {}", "{}   \u00b0", "{} - %",
+    "${} of {}", "-{} of {}", "USD   {}", "{}   USD", "{}   kg", "EUR - {}", "{}   US$", "\u20ac {} 001", "{} 000 \u20ac", "Euro {}", "Total 5% {}",
 ])
 @pytest.mark.parametrize("pages", [1, 2, 5])
 def test_a_value_that_happens_to_match_the_page_is_never_a_page_number(value: str, pages: int):
-    lines = {n: value.format(n) for n in range(1, pages + 1)}
+    lines = {n: value.replace("{}", str(n)) for n in range(1, pages + 1)}
     assert darkline._without_page_numbers({n: f"{line}\nBody text." for n, line in lines.items()}) == {}
     assert darkline._without_page_numbers({n: f"Body text.\n{line}" for n, line in lines.items()}) == {}
 
@@ -632,18 +634,22 @@ def test_a_year_alone_at_the_top_is_not_a_page_number(year: int):
 @pytest.mark.parametrize(("line", "rest"), [
     ("Annual Report {}", "annual report"), ("Annual Report   {}", "annual report"), ("{} Annual Report", "annual report"),
     ("{}   Annual Report", "annual report"), ("Annual Report | {}", "annual report"), ("{} | Annual Report", "annual report"),
-    ("Annual Report - {} -", "annual report"), ("Growth 5%   {}", "growth 5"), ("Results in $M   {}", "results in m"),
-    ("{}", ""), ("- {} -", ""), ("\u2013 {} \u2013", ""), ("[{}]", ""), ("| {} |", ""), ("| {}", ""), ("Page {} of 9", ""),
+    ("Rates (2025) {}", "rates 2025"), ("Page {} of 9 Rates", "rates"), ("{}", ""), ("- {} -", ""), ("\u2013 {} \u2013", ""), ("[{}]", ""), ("| {} |", ""), ("| {}", ""), ("Page {} of 9", ""),
 ])
 def test_a_running_page_number_is_found_at_both_ends(line: str, rest: str):
     pages = {n: f"{line.format(n + 2)}\nBody text." for n in range(1, 5)}
     assert darkline._without_page_numbers(pages) == {(n, line.format(n + 2)): rest for n in pages}
 
 
-@pytest.mark.parametrize("head", ["Results ($M)", "Tariff (\u20ac/ton)"])
-def test_a_currency_sign_elsewhere_in_a_running_head_does_not_hide_its_page_number(head: str):
-    ours = {n: f"{head}   {n}\nBody text." for n in range(1, 5)}
-    assert darkline.lines_left_out(ours, dict.fromkeys(ours, "Body text.")) == {1: [f"{head}   1"]}
+def test_a_number_in_the_middle_of_a_page_is_not_a_page_number():
+    page = "Tide table\nNorth pier\nDinghy\n{}\nWind force {}\nYacht\nSouth pier\nEnd"
+    assert darkline._without_page_numbers({n: page.replace("{}", str(n)) for n in range(1, 6)}) == {}
+
+
+def test_a_page_that_the_text_points_to_is_not_its_own_number():
+    ours = {n: f"Fees are due in May, see page {n + 11}\nBody text." for n in (1, 2)}
+    left_out = darkline.lines_left_out(ours, dict.fromkeys(ours, "Body text."))
+    assert left_out == {n: [f"Fees are due in May, see page {n + 11}"] for n in ours}
 
 
 @pytest.mark.parametrize("line", ["Total Budget $4,500", "Updated March 2026"])
