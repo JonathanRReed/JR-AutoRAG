@@ -245,6 +245,7 @@ async def run_batch_evaluation(
                 answer_metrics=AnswerMetricsSchema(**r.answer_metrics.to_dict()),
                 duration_ms=r.duration_ms,
                 trace_id=r.trace_id,
+                answered=r.answered,
             )
             for r in result.individual_results
         ],
