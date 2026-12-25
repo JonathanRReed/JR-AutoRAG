@@ -487,6 +487,8 @@ def test_a_question_written_from_text_that_is_gone_is_not_saved(container):
                     origin_document_id=ids[0], gold=[Gold(n, ids[n], quotes[n]) for n in (0, 1)])
     replace_text(container, ids[1], made_up(70))
     assert container.exam._save_new([pair], sources) == 0
+    del sources[ids[1]]  # Added after the sources were read, so nobody knows which text the quote is from.
+    assert container.exam._save_new([pair], sources) == 0
     assert container.exam.store.questions(status=None) == []
 
 

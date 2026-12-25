@@ -361,8 +361,8 @@ class Exam:
 
     def _still_says(self, question: Question, sources: dict[str, Source]) -> bool:
         """Whether the documents a question was just written from still have the text that was read."""
-        docs = ((self._container.document_store.get(d), sources[d]) for d in question.documents if d in sources)
-        return all(doc is not None and content_sha256(doc.text) == source.digest for doc, source in docs)
+        docs = ((self._container.document_store.get(d), sources.get(d)) for d in question.documents)
+        return all(doc and source and content_sha256(doc.text) == source.digest for doc, source in docs)
 
     def _too_few_refusals(self, side: str | None) -> bool:
         """Each half needs its own questions to refuse, or the sealed half could never prove anything."""
