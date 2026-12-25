@@ -16,7 +16,6 @@ import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable
-from contextlib import suppress
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -106,6 +105,7 @@ _INDEX_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autorag-
 _INDEX_LOCK = Lock()
 _LANGEXTRACT_SYNTHETIC_BEGIN = "[[LANGEXTRACT_SYNTHETIC_FACTS_BEGIN]]"
 _LANGEXTRACT_SYNTHETIC_END = "[[LANGEXTRACT_SYNTHETIC_FACTS_END]]"
+_BINARY_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 logger = logging.getLogger(__name__)
 
 
@@ -331,33 +331,42 @@ class IngestPipeline:
         # The readers go by the name, so a file with a wrong or missing ending is read under the right one.
         read_meta = meta if self._infer_extension(meta) == ext else {**meta, "filename": f"upload{ext}"}
         if ext in DOCLING_ONLY_SUFFIXES:
-            if not self._parser_router._docling.available():
+            plain_doc = ext == ".doc" and not self._detect_magic_extension(content) and self._is_plain_text(content)
+            parser_result = None
+            if self._parser_router._docling.available():
+                try:
+                    parser_result = self._parser_router.parse(content, read_meta)
+                except Exception:
+                    if not plain_doc:
+                        raise
+            elif not plain_doc:
                 raise ValueError(
                     f"Reading {ext} files requires Docling, which is not installed. "
                     f"Install the optional ML packages with: {EXTRA_COMMAND}"
                 )
-            parser_result = self._parser_router.parse(content, read_meta)
-            if not parser_result.text.strip():
+            if parser_result is not None and parser_result.text.strip():
+                extraction_metadata = self._build_extraction_metadata(
+                    extraction_method="docling_text",
+                    extraction_engine=parser_result.engine,
+                    extraction_confidence=parser_result.confidence,
+                    ocr_policy=self._resolve_ocr_policy(meta).value,
+                    ocr_used=parser_result.used_ocr,
+                )
+                meta.update(extraction_metadata)
+                meta.update(parser_result_to_metadata(parser_result, meta))
+                return self.ingest_text(
+                    title=title,
+                    text=parser_result.text,
+                    metadata=meta,
+                    sync=sync,
+                    langextract_profile_override=langextract_profile_override,
+                    langextract_prompt_override=langextract_prompt_override,
+                    on_duplicate=on_duplicate,
+                    before_store=before_store,
+                )
+            if not plain_doc:
                 raise ValueError(f"Docling could not extract readable text from this {ext} file.")
-            extraction_metadata = self._build_extraction_metadata(
-                extraction_method="docling_text",
-                extraction_engine=parser_result.engine,
-                extraction_confidence=parser_result.confidence,
-                ocr_policy=self._resolve_ocr_policy(meta).value,
-                ocr_used=parser_result.used_ocr,
-            )
-            meta.update(extraction_metadata)
-            meta.update(parser_result_to_metadata(parser_result, meta))
-            return self.ingest_text(
-                title=title,
-                text=parser_result.text,
-                metadata=meta,
-                sync=sync,
-                langextract_profile_override=langextract_profile_override,
-                langextract_prompt_override=langextract_prompt_override,
-                on_duplicate=on_duplicate,
-                before_store=before_store,
-            )
+            read_meta = {**meta, "filename": "upload.txt"}
         pdf_pages: list[PdfPage] = []
         text, extraction_metadata = self._extract_text_with_metadata(content, read_meta, pdf_pages)
         page_texts = [(page.number, page.text) for page in pdf_pages if page.text.strip()]
@@ -803,16 +812,17 @@ class IngestPipeline:
                 return (mimetypes.guess_extension(content_type) or "").lower()
         return ""
 
+    @staticmethod
+    def _is_plain_text(content: bytes) -> bool:
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        return bool(text.lstrip("\ufeff").strip()) and not _BINARY_CONTROL_RE.search(text)
+
     def _file_extension(self, content: bytes, metadata: dict[str, str] | None) -> str:
         """The ending that fits the first bytes, or the name's own when they tell nothing."""
-        known = self._detect_magic_extension(content)
-        named = self._infer_extension(metadata)
-        if not known and named in DOCLING_ONLY_SUFFIXES:
-            # Web pages, RTF and plain text are often saved under the name of a Word file.
-            with suppress(UnicodeDecodeError):
-                content.decode("utf-8")
-                return ".txt"
-        return known or named
+        return self._detect_magic_extension(content) or self._infer_extension(metadata)
 
     def _detect_magic_extension(self, content: bytes) -> str:
         if content.startswith(b"%PDF-"):

@@ -14,7 +14,7 @@ from fastapi import HTTPException
 
 from app import model_store
 from app.core import page_search, pipeline_trials, semantic_evidence
-from app.core.document_parser import DoclingDocumentParser, DocumentParserRouter
+from app.core.document_parser import DoclingDocumentParser, DocumentParserRouter, ParserResult
 from app.core.documents import DocumentStore
 from app.core.gatherer import EvidenceChunk
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
@@ -103,6 +103,48 @@ def test_docling_only_files_are_refused_with_sync_command_never_stored(tmp_path,
         with pytest.raises(ValueError, match=r"bun run api:sync:ml"):
             pipeline.ingest_file(filename, payload, {"filename": filename}, sync=True)
         assert store.list() == []
+    finally:
+        store.close()
+
+
+def test_doc_text_fallback_only_reads_clean_text_doc_when_docling_unavailable(tmp_path, monkeypatch):
+    _block_imports(monkeypatch, {"docling"})
+    store = DocumentStore(tmp_path / "docs.db")
+    try:
+        engine = HybridRetrievalEngine(
+            store, HybridConfig(embedding_model="", use_reranking=False), persist_path=None, load_models=False,
+        )
+        pipeline = IngestPipeline(store, engine)
+        for filename, payload in (
+            ("slides.pptx", b"PK\x03\x04raw"),
+            ("scan.png", b""),
+            ("empty.doc", b""),
+            ("nul.doc", b"hello\x00world"),
+            ("ctrl.doc", b"hello\x03world"),
+        ):
+            with pytest.raises(ValueError, match=r"bun run api:sync:ml"):
+                pipeline.ingest_file(filename, payload, {"filename": filename}, sync=True)
+        assert store.list() == []
+
+        html = b"<html><body><h1>Report</h1><p>Plain HTML body.</p></body></html>"
+        pipeline.ingest_file("report.doc", html, {"filename": "report.doc"}, sync=True)
+        assert len(store.list()) == 1
+        assert "Plain HTML body." in store.list()[0].text
+
+        docling_calls: list[str] = []
+        monkeypatch.setattr(pipeline._parser_router._docling, "available", lambda: True)
+        monkeypatch.setattr(
+            pipeline._parser_router._docling,
+            "parse",
+            lambda content, meta=None: (
+                docling_calls.append((meta or {}).get("filename", ""))
+                or ParserResult(provider="docling", engine="docling.DocumentConverter", text="Parsed by Docling")
+            ),
+        )
+        store.clear()
+        pipeline.ingest_file("report.doc", html, {"filename": "report.doc"}, sync=True)
+        assert docling_calls == ["report.doc"]
+        assert "Parsed by Docling" in store.list()[0].text
     finally:
         store.close()
 
