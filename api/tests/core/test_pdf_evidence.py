@@ -13,8 +13,9 @@ from PIL import Image
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
+from app.core.added_lines import added_lines
 from app.core.config_store import ConfigStore
-from app.core.documents import DocumentStore
+from app.core.documents import Document, DocumentStore
 from app.core.local_first import LocalFirstRegistry, original_pages_state
 from app.core import pdf_evidence
 from app.core.pdf_evidence import PDFEvidenceUnavailable, render_pdf_evidence
@@ -119,19 +120,19 @@ needs_poppler = pytest.mark.skipif(not shutil.which("pdftotext") or not shutil.w
 
 def on_page(content, text, selected=None):
     start = text.index(selected) if selected else 0
-    return render_pdf_evidence(content, text, start, start + len(selected or text))["page_number"]
+    return render_pdf_evidence(content, text, start, start + len(selected or text), added_lines(Document("d", "x", text, {})))["page_number"]
 
 
 @needs_poppler
 def test_a_passage_with_markdown_signs_and_added_lines_is_found():
     content = pdf_bytes(("Other page.", "Harbour fees) Tj 0 -16 Td (Dinghy 80) Tj 0 -16 Td (Yacht 340) Tj 0 -16 Td (Pay on arrival at the office."))
     passage = (
-        "Document: fees.pdf\nSection: Fees\nContext: something else. Key topics: Boat\n---\n"
+        "Document: fees.pdf\nSection: Fees\nContext: ## **Harbour fees**\n\n| Dinghy | 80 |\n| --- | --- |\n| Yacht | 340 |. Key topics: Harbour\n---\n"
         "## **Harbour fees**\n\n| Dinghy | 80 |\n| --- | --- |\n| Yacht | 340 |\n\n"
-        "Document: fees.pdf\nSection: Paying\n---\n- Pay on *arrival* at the office."
+        "Document: fees.pdf\nSection: Paying\nContext: - Pay on *arrival* at the office. Key topics: Pay\n---\n- Pay on *arrival* at the office."
     )
     assert on_page(content, passage) == 2
-    assert on_page(content, passage, "topics: Boat\n---\n## **Harbour fees**\n\n| Dinghy | 80 |") == 2
+    assert on_page(content, passage, "topics: Harbour\n---\n## **Harbour fees**\n\n| Dinghy | 80 |") == 2
 
 
 @needs_poppler
