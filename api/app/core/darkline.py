@@ -58,6 +58,10 @@ _LINES_AT_AN_END = 3
 _LONGEST_HEAD_END = 200
 # Fewer pages than this can hold "Section 3" and "Section 4" by chance.
 _PAGES_WITH_HEAD = 3
+# How many letters `lines_left_out` may search through for one document, which takes a few seconds.
+_MOST_LETTERS_SEARCHED = 2_000_000_000
+# Three neighbouring pages with more words than this are no real pages. They are not compared.
+_MOST_WORDS_COMPARED = 50_000
 # pypdf emits font glyph names like /seven.tab, /f_i, /C176, or /BY/CX/CV when a font lacks a ToUnicode map.
 _PYPDF_GLYPH_NAME_RE = re.compile(
     r"(?<!:/)/[A-Za-z]+(?:\.(?:tab|oldstyle|osf|tnum|pnum|sc|sup|inf|lf|alt|numr|dnom)|_(?:[a-z]+_)*[a-z]+)"
@@ -576,22 +580,36 @@ def lines_left_out(ours: dict[int, str], given: dict[int, str]) -> dict[int, lis
     ``ours`` holds the pages that darkline replaced, ``given`` every page as it is now. Each line is kept
     once per document, whatever its page number, and page numbers alone are not kept. Columns and tables are
     read in another order, so a longer line is missing only when a number in it or most of its neighbouring words are.
+    Lines of an enormous page, and those left when the document has used up its search allowance, are kept uncompared.
     """
+    allowance = _MOST_LETTERS_SEARCHED
     without_number = _without_page_numbers(ours)
     bare_words = {number: _bare_words(text) for number, text in given.items()}
     seen: set[str] = set()
     kept: dict[int, list[str]] = {}
     for number, text in ours.items():
         near = [word for step in (-1, 0, 1) for word in bare_words.get(number + step, ())]
-        letters, whole = "".join(near), f" {' '.join(near)} "
+        compared = len(near) <= _MOST_WORDS_COMPARED
+        letters = "".join(near)
+        # One word, or two neighbours. Nearly everything is found here, and only the rest is searched for in the letters.
+        known = {*zip(near), *zip(near, near[1:], strict=False)} if compared else set()
+
+        def there(*wanted: str) -> bool:
+            nonlocal allowance
+            if wanted in known:
+                return True
+            if not compared or allowance <= 0:
+                return False
+            allowance -= len(letters)
+            return "".join(wanted) in letters
 
         def missing(words: list[str], short: bool) -> bool:
             if short and len(words) < 3:
                 # "FINAL" is not given by "finally". The rest of a split word ("dress.") is.
-                return f" {' '.join(words)} " not in whole
-            pairs = [first + second for first, second in zip(words, words[1:], strict=False)] or words
-            return any(word.isdigit() and word not in letters for word in words) or (
-                2 * sum(pair not in letters for pair in pairs) > len(pairs)
+                return tuple(words) not in known
+            pairs = list(zip(words, words[1:], strict=False)) or [tuple(words)]
+            return any(word.isdigit() and not there(word) for word in words) or (
+                2 * sum(not there(*pair) for pair in pairs) > len(pairs)
             )
 
         before = ""
@@ -602,9 +620,12 @@ def lines_left_out(ours: dict[int, str], given: dict[int, str]) -> dict[int, lis
             if not rest or _PYPDF_GLYPH_NAME_RE.search(line):
                 continue
             short = bool(re.match(r"\W*[^\W_a-z]", line)) and not after_hyphen
-            if missing(words, short) and missing(rest, short) and (key := " ".join(rest)) not in seen:
-                seen.add(key)
-                kept.setdefault(number, []).append(line.strip())
+            if missing(words, short) and missing(rest, short):
+                # A line that was not really compared must not stand in for "-500" when it says "$500".
+                key = " ".join(rest) if compared and allowance > 0 else f"\n{line.strip()}"
+                if key not in seen:
+                    seen.add(key)
+                    kept.setdefault(number, []).append(line.strip())
     return kept
 
 

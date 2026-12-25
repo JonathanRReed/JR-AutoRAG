@@ -658,6 +658,32 @@ def test_a_line_whose_number_is_missing_is_kept(line: str):
     assert darkline.lines_left_out({1: f"{line}\n{given}"}, {1: given}) == {1: [line]}
 
 
+def test_very_long_pages_are_compared_for_a_limited_time_and_the_rest_is_kept(monkeypatch):
+    monkeypatch.setattr(darkline, "_MOST_LETTERS_SEARCHED", 100_000_000)
+    ours = {n: "\n".join(f"wa{n}x{i} wb{n}x{i} wc{n}x{i} wd{n}x{i}" for i in range(6_000)) for n in (1, 2)}
+    # Each pair of words needs a search through both pages: page 1 has other words, page 2 has them without spaces.
+    given = {1: ours[1].replace(" wb", " zb").replace(" wd", " zd"), 2: ours[2].replace(" ", "")}
+    assert darkline.lines_left_out({2: ours[2][:200]}, {2: given[2][:200]}) == {}
+    began = time.monotonic()
+    left_out = darkline.lines_left_out(ours, given)
+    assert time.monotonic() - began < 5  # It takes well under a second, and took about 8.
+    assert {n: len(lines) for n, lines in left_out.items()} == {1: 6_000, 2: 6_000}
+
+
+@pytest.mark.parametrize("limit", ["_MOST_LETTERS_SEARCHED", "_MOST_WORDS_COMPARED"])
+def test_a_line_that_was_not_compared_does_not_hide_another(monkeypatch, limit: str):
+    monkeypatch.setattr(darkline, limit, 1)
+    ours = {1: "The first page says something else", 3: "$500\nTotal: +$1,000 net", 5: "-500\nTotal: -$1,000 net"}
+    left_out = darkline.lines_left_out(ours, {1: "Other words", 3: "Shown on page three", 5: "Nothing of it"})
+    assert left_out[5] == ["-500", "Total: -$1,000 net"]
+
+
+def test_a_long_price_list_that_was_given_whole_is_not_kept_again(monkeypatch):
+    monkeypatch.setattr(darkline, "_MOST_LETTERS_SEARCHED", 1)
+    pages = {n: "\n".join(f"A{n} {1000 + k}" for k in range(50)) for n in range(1, 20)}
+    assert darkline.lines_left_out(pages, pages) == {}
+
+
 def test_a_heading_stands_alone_and_an_escaped_sign_is_not_one():
     cleaned = darkline.clean_darkline_markdown("Lead\n## Fees\nPay \\< 5 here\n\n\\# of boats is 48")
     assert cleaned == "Lead\n\n## Fees\n\nPay < 5 here\n\n\\# of boats is 48"
