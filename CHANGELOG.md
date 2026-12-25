@@ -9,6 +9,13 @@
 - **Changed text is reloaded instead of approved unread.** If a document changed after it was loaded, the server returns HTTP 409. The console tells you the text changed, loads the updated document again without retrying by itself, and lets you read the new text and decide again. From the Library list, which shows only titles, it opens the document for that.
 - **An answer that arrives at once is shown.** In a new chat, an answer that came before the page had drawn the question was saved but not shown.
 
+### Keys with fewer rights, and an access file that fails closed
+
+- **You can give out a key that is not an administrator.** Keys in the new settings `AUTORAG_READ_KEYS` and `AUTORAG_WRITE_KEYS` can read and ask, or also add documents. They see only the documents open to them. **On upgrade:** keys in `AUTORAG_API_KEYS` keep working and keep all rights, so move a key to one of the new settings if its holder should have less. `SECURITY.md` lists what each kind can do.
+- **Pages that show text, titles or folder names from every document need a key with all rights:** the graph and tree data, the corpus report, the watched folders, the detailed health report with its live stream, and the questions inside a test set.
+- **A damaged access file stops the API from starting.** The message names the file, which stays as it is, so you can repair it or put back a copy. While keys are required, each start logs how many documents have no rule and can be read by every key.
+- **A new document has its access rule before anyone can open it.** The rule used to be written after the document was indexed. A document added while all others are deleted keeps its rule.
+
 ### Provider keys stay where they belong
 
 - **A key is stored securely or not at all.** If secure storage failed, a key typed in the console was written to `config.json` as plain text, and nothing said so. Now the save is refused, the message says the key was not saved, and it names the environment variable you can use instead. A key that an older version left in `config.json` keeps working, moves to secure storage as soon as that works, and is named in the log until then. A key you type replaces it.
@@ -20,7 +27,7 @@
 
 ### The web server serves the console and nothing else
 
-- **It answers only this computer.** `bun start` and `bun dev` now listen on `127.0.0.1`. They used to listen on every network address. To open the console from another computer, set `WEB_HOST=0.0.0.0`. The web container sets it itself; its port is still published to this computer only.
+- **It answers only this computer.** `bun start` and `bun dev` now listen on `127.0.0.1`. They used to listen on every network address. To open the console from another computer, follow the steps in `SECURITY.md`. The web container sets it itself; its port is still published to this computer only.
 - **Its `/api` pass-through is gone.** The console has always called the API directly, so nothing in the app used it. `BUN_PUBLIC_API_BASE_URL` and `VITE_API_BASE_URL` did nothing else and are no longer read. The address the browser uses is still `BUN_PUBLIC_BROWSER_API_BASE_URL`.
 
 ### "Show original pages" setting for original PDF pages

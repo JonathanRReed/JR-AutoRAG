@@ -103,25 +103,15 @@ def _redact_span_slice(
     return segment, changed or mem_changed
 
 
-def _create_acl_for_new_document(
-    document_id: str, request: Request, container: ServiceContainer, existing: Document | None
-) -> None:
-    """Give a newly ingested document its default ACL unless it already has one."""
+def create_acl_for_new_document(document_id: str, request: Request) -> None:
+    """Give a document that is about to be stored its access rule, unless it has one."""
     auth_enabled = get_auth().require_auth()
     user_id = getattr(request.state, "user_id", None)
     default_public, new_doc_public = resolve_acl_defaults(auth_enabled)
     enforcer = get_acl_enforcer(default_public=default_public)
     if enforcer.store.get(document_id) is None:
-        owner_id = user_id or "anonymous"
         public = new_doc_public if (auth_enabled and user_id) else True
-        try:
-            enforcer.create_acl_for_document(document_id, owner=owner_id, public=public)
-        except Exception:
-            # A row with no ACL reads as public under the default. Take back a
-            # document this request added; one it replaced stays as it was.
-            if existing is None or existing.id != document_id:
-                _remove_document(document_id, container)
-            raise
+        enforcer.create_acl_for_document(document_id, owner=user_id or "anonymous", public=public)
 
 
 def _forget_derived_at_once(container: ServiceContainer) -> None:
@@ -587,8 +577,8 @@ def ingest_text(
             sync=payload.sync,
             langextract_profile_override=payload.langextract_profile_override,
             langextract_prompt_override=payload.langextract_prompt_override,
+            before_store=lambda document_id: create_acl_for_new_document(document_id, request),
         )
-        _create_acl_for_new_document(result.document_id, request, container, existing)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     _record_ingest(request, result, existing, source="text")
@@ -631,12 +621,13 @@ def delete_all_documents(
     if auth_enabled and "admin" not in scopes:
         raise HTTPException(status_code=403, detail="Admin scope required to delete all documents")
 
-    count = len(container.document_store.list())
-    container.document_store.clear()
+    deleted = container.document_store.clear()
+    count = len(deleted)
     _forget_derived_at_once(container)
     cleared = _clean_up_after_delete(
         container,
-        remove_acls=lambda: get_acl_store().clear(),
+        # Only these: a document added just after the delete keeps its rule.
+        remove_acls=lambda: get_acl_store().delete_all(deleted),
         remove_artifacts=[lambda: container.ingest.remove_document_artifacts()],
     )
     audit_trail.record(request, AuditAction.DELETE, {"all_documents": True, "count": count, **cleared})
@@ -669,8 +660,9 @@ async def ingest_file(
 
     content = await file.read()
 
-    def _ingest_and_apply_acl():
-        ingest_result = container.ingest.ingest_file(
+    try:
+        result = await run_in_threadpool(
+            container.ingest.ingest_file,
             title=effective_title,
             content=content,
             metadata={
@@ -681,12 +673,8 @@ async def ingest_file(
             sync=sync,
             langextract_profile_override=langextract_profile_override,
             langextract_prompt_override=langextract_prompt_override,
+            before_store=lambda document_id: create_acl_for_new_document(document_id, request),
         )
-        _create_acl_for_new_document(ingest_result.document_id, request, container, existing)
-        return ingest_result
-
-    try:
-        result = await run_in_threadpool(_ingest_and_apply_acl)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     await run_in_threadpool(_record_ingest, request, result, existing, source="upload")

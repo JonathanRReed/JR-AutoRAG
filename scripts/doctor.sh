@@ -335,8 +335,8 @@ PY
 }
 
 check_auth_env() {
-  if is_truthy "${AUTORAG_AUTH_ENABLED:-false}" && [[ -z "${AUTORAG_API_KEYS:-}" ]]; then
-    add_check "auth_keys" "fail" "Auth is enabled but AUTORAG_API_KEYS is empty" "Set AUTORAG_API_KEYS before exposing the API."
+  if is_truthy "${AUTORAG_AUTH_ENABLED:-false}" && [[ -z "${AUTORAG_API_KEYS:-}${AUTORAG_WRITE_KEYS:-}${AUTORAG_READ_KEYS:-}" ]]; then
+    add_check "auth_keys" "fail" "Auth is enabled but no API key is set" "Set AUTORAG_API_KEYS before exposing the API."
   else
     add_check "auth_keys" "pass" "Auth environment is internally consistent" "AUTORAG_AUTH_ENABLED=${AUTORAG_AUTH_ENABLED:-false}"
   fi
@@ -352,7 +352,7 @@ check_security_posture() {
 
   is_truthy "${AUTORAG_EXPOSE:-false}" && exposed=1
   is_truthy "${AUTORAG_AUTH_ENABLED:-false}" && auth_enabled=1
-  [[ -n "${AUTORAG_API_KEYS:-}" ]] && keys_configured=1
+  [[ -n "${AUTORAG_API_KEYS:-}${AUTORAG_WRITE_KEYS:-}${AUTORAG_READ_KEYS:-}" ]] && keys_configured=1
   is_truthy "${JR_DEMO_MODE:-false}" && default_rate="false"
   if is_falsy "${AUTORAG_RATE_LIMIT_ENABLED:-${default_rate}}"; then
     rate_enabled=0

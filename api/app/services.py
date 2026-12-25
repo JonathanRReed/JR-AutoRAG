@@ -129,7 +129,15 @@ class ServiceContainer:
         from .core.document_acl import get_acl_enforcer, resolve_acl_defaults
         auth_enabled = get_auth().require_auth()
         default_public, _ = resolve_acl_defaults(auth_enabled)
-        get_acl_enforcer(default_public=default_public)
+        enforcer = get_acl_enforcer(default_public=default_public)
+        if auth_enabled and default_public:
+            open_to_all = sum(enforcer.store.get(doc.id) is None for doc in self.document_store.list())
+            if open_to_all:
+                logger.warning(
+                    "Keys are required, but %d stored documents have no access rule, so every key can read them. "
+                    "That is normal for documents added while no key was required. If the access file "
+                    "(document_acls.json) was lost, put it back and restart.", open_to_all,
+                )
 
         retrieval_config = _build_retrieval_config(cfg)
 
