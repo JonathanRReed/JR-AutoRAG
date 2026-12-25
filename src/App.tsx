@@ -1541,6 +1541,8 @@ export function App() {
     if (!localSessionId) {
       localSessionId = crypto.randomUUID();
       setCurrentSessionId(localSessionId);
+      // Now, not after the next render: an answer that comes at once is checked against it.
+      currentSessionIdRef.current = localSessionId;
       const firstMsg = currentQuestion;
       const title = firstMsg.length > 40 ? firstMsg.slice(0, 37) + "..." : firstMsg;
       const newSession: ChatSession = {
