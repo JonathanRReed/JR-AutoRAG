@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from app import model_store
-from app.model_store import LightModel, ModelDownloadError, ModelFile, ModelMissing
+from app.model_store import LightModel, ModelDownloadError, ModelFile, ModelIntegrityError, ModelMissing
 
 NETWORK, WORDS = bytes(range(256)) * 9000, b'{"words": []}'
 
@@ -114,3 +114,86 @@ def test_pins_are_complete():
         assert model.licence in {"MIT", "Apache-2.0"}
         for item in (model.onnx, *model.files):
             assert len(item.sha256) == 64 and item.size > 0
+
+
+def test_ready_json_drops_pinned_files_and_code_pins_are_truth(site):
+    folder = model_store.fetch(MODEL.model_id)
+    state = json.loads((folder / "ready.json").read_text())
+    assert set(state) == {"source", "derived"}
+    assert "tokenizer.json" not in state["derived"]
+    assert "model.onnx" in state["derived"]
+    # Even if ready.json is untouched, removing a pinned file makes installed() False.
+    (folder / "tokenizer.json").unlink()
+    assert not model_store.installed(MODEL.model_id)
+
+
+def test_wrong_hash_is_refused_before_load_and_repaired_by_fetch(site, tmp_path):
+    folder = model_store.fetch(MODEL.model_id)
+    # Same-size corruption of a pinned file (tokenizer.json)
+    bad = b"X" * len(WORDS)
+    (folder / "tokenizer.json").write_bytes(bad)
+    with pytest.raises(ModelIntegrityError) as exc_info:
+        model_store.load_embedder(MODEL.model_id)
+    msg = str(exc_info.value)
+    assert model_store.GET_COMMAND in msg
+    assert str(tmp_path) not in msg
+
+    # Repairing via fetch re-downloads and restores a valid install.
+    model_store.fetch(MODEL.model_id)
+    assert (folder / "tokenizer.json").read_bytes() == WORDS
+
+    # Same-size corruption of a derived file (model.onnx) is also refused.
+    (folder / "model.onnx").write_bytes(b"Y" * len(NETWORK))
+    with pytest.raises(ModelIntegrityError) as exc_info2:
+        model_store.load_embedder(MODEL.model_id)
+    assert model_store.GET_COMMAND in str(exc_info2.value)
+    assert str(tmp_path) not in str(exc_info2.value)
+
+
+def test_hash_check_runs_once_per_process(site, monkeypatch):
+    folder = model_store.fetch(MODEL.model_id)
+    real_digest = model_store._digest
+    calls = []
+
+    def counting_digest(path):
+        calls.append(path.name)
+        return real_digest(path)
+
+    monkeypatch.setattr(model_store, "_digest", counting_digest)
+    assert model_store._folder_of(MODEL) == folder
+    first_count = len(calls)
+    assert first_count == 2  # tokenizer.json and model.onnx
+    assert model_store._folder_of(MODEL) == folder
+    assert len(calls) == first_count  # cached for this process
+
+
+def test_paths_leaving_model_folder_are_refused(site, tmp_path):
+    folder = model_store.fetch(MODEL.model_id)
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(WORDS)
+
+    # Symlink escaping folder for a pinned file
+    (folder / "tokenizer.json").unlink()
+    (folder / "tokenizer.json").symlink_to(outside)
+    assert not model_store.installed(MODEL.model_id)
+    with pytest.raises(ModelIntegrityError):
+        model_store.verify_installed(MODEL, remember=False)
+
+    # Path traversal in ready.json derived map
+    (folder / "tokenizer.json").unlink()
+    (folder / "tokenizer.json").write_bytes(WORDS)
+    state = json.loads((folder / "ready.json").read_text())
+    state["derived"]["../outside.txt"] = {"size": len(WORDS), "sha256": hashlib.sha256(WORDS).hexdigest()}
+    (folder / "ready.json").write_text(json.dumps(state))
+    assert not model_store.installed(MODEL.model_id)
+    with pytest.raises(ModelIntegrityError):
+        model_store.verify_installed(MODEL, remember=False)
+
+    # Traversal in a LightModel file spec
+    bad_model = LightModel(
+        "test/escape", "e" * 40, "Escape", "MIT", "English",
+        listed("../escape.onnx", NETWORK), (listed("tokenizer.json", WORDS),),
+        pad_id=0, max_tokens=8, dimensions=4, pooling="cls",
+    )
+    with pytest.raises(ModelIntegrityError):
+        model_store._safe_path(folder, bad_model.onnx.path)

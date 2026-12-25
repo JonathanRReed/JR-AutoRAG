@@ -31,6 +31,10 @@ class ModelMissing(RuntimeError):
     """The weights are not on this computer."""
 
 
+class ModelIntegrityError(RuntimeError):
+    """An installed model file is missing, damaged, or unsafe."""
+
+
 class ModelDownloadError(RuntimeError):
     """A download failed or did not match its pinned hash."""
 
@@ -124,29 +128,160 @@ def store_dir() -> Path:
     return Path.home() / ".cache" / "jr-autorag" / "models"
 
 
+_DERIVED_FILES = ("model.onnx", "weights.bin")
+_HEX_CHARS = frozenset("0123456789abcdef")
+_verified_lock = threading.Lock()
+_verified: set[tuple[str, Path, str]] = set()
+
+
+def _forget_verified(model_id: str) -> None:
+    with _verified_lock:
+        _verified.difference_update({entry for entry in _verified if entry[0] == model_id})
+
+
+def _safe_path(folder: Path, relative: str) -> Path:
+    """Resolve ``relative`` inside ``folder``, refusing any path or symlink that leaves it."""
+    if not isinstance(relative, str) or not relative or "\x00" in relative or "\\" in relative:
+        raise ModelIntegrityError("Refused unsafe model file path.")
+    rel = Path(relative)
+    if rel.is_absolute() or not rel.parts or any(part in {"", ".", ".."} or ":" in part for part in rel.parts):
+        raise ModelIntegrityError("Refused unsafe model file path.")
+    base = folder.resolve()
+    current = folder
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ModelIntegrityError("Refused symlink inside model folder.")
+    target = folder / rel
+    resolved = target.resolve()
+    if resolved == base or not resolved.is_relative_to(base):
+        raise ModelIntegrityError("Refused model file path outside its folder.")
+    return target
+
+
 def model_dir(model: LightModel) -> Path:
-    return store_dir() / model.model_id.replace("/", "--") / model.revision
+    if not model.model_id or not model.revision or ".." in model.model_id or ".." in model.revision:
+        raise ModelIntegrityError("Refused unsafe model identifier.")
+    return _safe_path(store_dir(), f"{model.model_id.replace('/', '--')}/{model.revision}")
 
 
 def _read_state(folder: Path) -> dict:
     try:
-        state = json.loads((folder / "ready.json").read_text(encoding="utf-8"))
+        path = _safe_path(folder, "ready.json")
+        state = json.loads(path.read_text(encoding="utf-8"))
         return state if isinstance(state, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, ModelIntegrityError):
         return {}
 
 
-def installed(model_id: str) -> bool:
-    """True when every prepared file is there with the size it had after its check."""
-    model = LIGHT_MODELS[model_id]
-    folder = model_dir(model)
+def _parse_derived(model: LightModel, folder: Path) -> dict[str, tuple[int, str]] | None:
+    """Return validated derived file expectations from ``ready.json``, or None if invalid."""
     state = _read_state(folder)
     if state.get("source") != model.network.sha256:
+        return None
+    derived = state.get("derived")
+    if not isinstance(derived, dict) or "model.onnx" not in derived:
+        return None
+    out: dict[str, tuple[int, str]] = {}
+    for name, entry in derived.items():
+        if name not in _DERIVED_FILES or not isinstance(entry, dict):
+            return None
+        size, digest = entry.get("size"), entry.get("sha256")
+        if type(size) is not int or size <= 0:
+            return None
+        if not isinstance(digest, str) or len(digest) != 64 or not set(digest) <= _HEX_CHARS:
+            return None
+        out[name] = (size, digest)
+    weights = folder / "weights.bin"
+    if (weights.exists() or weights.is_symlink()) and "weights.bin" not in out:
+        return None
+    return out
+
+
+def _repair_message(model: LightModel, detail: str) -> str:
+    return (
+        f"{model.label} could not be verified ({detail}) and was not loaded. "
+        f"Repair it by running: {GET_COMMAND} {model.model_id} (or delete and download it again in Settings)."
+    )
+
+
+def _files_installed(model: LightModel, folder: Path) -> bool:
+    """True when every pinned and derived file is inside ``folder`` with its expected size."""
+    derived = _parse_derived(model, folder)
+    if derived is None:
         return False
     try:
-        return all((folder / name).stat().st_size == size for name, size in state["files"].items())
-    except (OSError, KeyError, AttributeError):
+        for item in model.files:
+            path = _safe_path(folder, item.path)
+            if not path.is_file() or path.stat().st_size != item.size:
+                return False
+        for name, (size, _) in derived.items():
+            path = _safe_path(folder, name)
+            if not path.is_file() or path.stat().st_size != size:
+                return False
+    except (OSError, ModelIntegrityError):
         return False
+    return True
+
+
+def installed(model_id: str) -> bool:
+    """True when every pinned and derived file is there with its expected size."""
+    model = LIGHT_MODELS[model_id]
+    try:
+        folder = model_dir(model)
+    except ModelIntegrityError:
+        return False
+    return _files_installed(model, folder)
+
+
+def verify_installed(model: LightModel, *, remember: bool = True) -> Path:
+    """Check SHA-256 of every pinned and derived file once per process before loading."""
+    folder = model_dir(model)
+    ready_file = folder / "ready.json"
+    if not folder.exists() or (not ready_file.exists() and not ready_file.is_symlink()
+                               and not (folder / "model.onnx").exists()):
+        raise ModelMissing(f"{model.label} is not on this computer")
+
+    cache_key = (model.model_id, folder.resolve(), model.network.sha256)
+    if remember:
+        with _verified_lock:
+            if cache_key in _verified:
+                return folder
+
+    derived = _parse_derived(model, folder)
+    if derived is None:
+        raise ModelIntegrityError(_repair_message(model, "ready.json is missing or invalid"))
+
+    for item in model.files:
+        try:
+            path = _safe_path(folder, item.path)
+        except ModelIntegrityError as exc:
+            raise ModelIntegrityError(_repair_message(model, "file path leaves the model folder")) from exc
+        if not path.is_file():
+            raise ModelIntegrityError(_repair_message(model, f"{Path(item.path).name} is missing"))
+        try:
+            if path.stat().st_size != item.size or _digest(path) != item.sha256:
+                raise ModelIntegrityError(_repair_message(model, f"{Path(item.path).name} does not match its pinned hash"))
+        except OSError as exc:
+            raise ModelIntegrityError(_repair_message(model, f"{Path(item.path).name} could not be read")) from exc
+
+    for name, (size, sha256) in derived.items():
+        try:
+            path = _safe_path(folder, name)
+        except ModelIntegrityError as exc:
+            raise ModelIntegrityError(_repair_message(model, "file path leaves the model folder")) from exc
+        if not path.is_file():
+            raise ModelIntegrityError(_repair_message(model, f"{name} is missing"))
+        try:
+            if path.stat().st_size != size or _digest(path) != sha256:
+                raise ModelIntegrityError(_repair_message(model, f"{name} does not match its recorded hash"))
+        except OSError as exc:
+            raise ModelIntegrityError(_repair_message(model, f"{name} could not be read")) from exc
+
+    if remember:
+        with _verified_lock:
+            _verified.add(cache_key)
+    return folder
 
 
 def _digest(path: Path) -> str:
@@ -214,6 +349,19 @@ def _run_split(source: Path, folder: Path) -> None:
 _fetch_lock = threading.Lock()
 
 
+def _clear_damaged_files(folder: Path) -> None:
+    """Remove installed model files inside ``folder`` while keeping any active lock file."""
+    if not folder.exists():
+        return
+    for child in list(folder.iterdir()):
+        if child.name == ".lock":
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
+
+
 def fetch(model_id: str, on_progress: Callable[[int, int], None] | None = None) -> Path:
     """Download, check and prepare a model. Returns its folder. Safe to call again."""
     import httpx
@@ -221,8 +369,15 @@ def fetch(model_id: str, on_progress: Callable[[int, int], None] | None = None) 
     model = LIGHT_MODELS[model_id]
     folder = model_dir(model)
     with _fetch_lock:
-        if installed(model_id):
-            return folder
+        try:
+            return verify_installed(model, remember=False)
+        except ModelMissing:
+            pass
+        except ModelIntegrityError:
+            _forget_verified(model_id)
+            if os.environ.get("HF_HUB_OFFLINE", "").lower() in {"1", "true", "yes"}:
+                raise ModelDownloadError("HF_HUB_OFFLINE is set, so nothing was downloaded.")
+            _clear_damaged_files(folder)
         if os.environ.get("HF_HUB_OFFLINE", "").lower() in {"1", "true", "yes"}:
             raise ModelDownloadError("HF_HUB_OFFLINE is set, so nothing was downloaded.")
         raw = folder / "download"
@@ -231,7 +386,7 @@ def fetch(model_id: str, on_progress: Callable[[int, int], None] | None = None) 
         done = 0
         with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30, read=60)) as client:
             for item in model.downloads:
-                target = raw / item.path
+                target = _safe_path(raw, item.path)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if not (target.exists() and _digest(target) == item.sha256):
                     before = done
@@ -248,15 +403,22 @@ def prepare(model_id: str) -> None:
     """Turn checked downloads into the files that are loaded, then drop the originals."""
     model = LIGHT_MODELS[model_id]
     folder = model_dir(model)
+    _forget_verified(model_id)
     raw = folder / "download"
-    _run_split(raw / model.network.path, folder)
-    kept = ["model.onnx"] + (["weights.bin"] if (folder / "weights.bin").exists() else [])
+    _run_split(_safe_path(raw, model.network.path), folder)
+    derived: dict[str, dict[str, Any]] = {}
+    for name in _DERIVED_FILES:
+        path = _safe_path(folder, name)
+        if path.exists():
+            derived[name] = {"size": path.stat().st_size, "sha256": _digest(path)}
+    if "model.onnx" not in derived:
+        raise ModelDownloadError("The model was downloaded but could not be prepared.")
     for item in model.files:
-        target = folder / item.path
+        source = _safe_path(raw, item.path)
+        target = _safe_path(folder, item.path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(raw / item.path, target)
-        kept.append(item.path)
-    state = {"source": model.network.sha256, "files": {name: (folder / name).stat().st_size for name in kept}}
+        os.replace(source, target)
+    state = {"source": model.network.sha256, "derived": derived}
     temporary = folder / "ready.json.tmp"
     temporary.write_text(json.dumps(state), encoding="utf-8")
     os.replace(temporary, folder / "ready.json")
@@ -264,13 +426,12 @@ def prepare(model_id: str) -> None:
 
 
 def remove(model_id: str) -> None:
+    _forget_verified(model_id)
     shutil.rmtree(model_dir(LIGHT_MODELS[model_id]).parent, ignore_errors=True)
 
 
 def _folder_of(model: LightModel) -> Path:
-    if not installed(model.model_id):
-        raise ModelMissing(f"{model.label} is not on this computer")
-    return model_dir(model)
+    return verify_installed(model, remember=True)
 
 
 # Sessions in use. Engines that want the same model share one.
@@ -362,9 +523,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{model.model_id}  {model.size / 1e6:.0f} MB  {model.licence}  {model.languages}  {state}")
         return 0
     for model_id in args.models or chosen_models():
-        if model_id in LIGHT_MODELS and installed(model_id):
-            print(f"{model_id}: already installed")
-            continue
+        if model_id in LIGHT_MODELS:
+            try:
+                verify_installed(LIGHT_MODELS[model_id], remember=False)
+                print(f"{model_id}: already installed")
+                continue
+            except (ModelMissing, ModelIntegrityError):
+                pass
         size = f" ({LIGHT_MODELS[model_id].size / 1e6:.0f} MB)" if model_id in LIGHT_MODELS else ""
         print(f"{model_id}{size}: downloading to {store_dir() if model_id in LIGHT_MODELS else 'the Hugging Face cache'}")
         shown = -1
