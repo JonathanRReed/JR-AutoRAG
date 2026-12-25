@@ -58,7 +58,7 @@ _META_CONTENT_TYPE_RE = re.compile(r"""<meta\b[^>]*\bhttp-equiv\s*=\s*["']?conte
 _CONTENT_CHARSET_RE = re.compile(r"""\bcharset\s*=\s*["']?\s*([A-Za-z0-9._-]+)""", re.IGNORECASE)
 _XML_ENCODING_RE = re.compile(r"""<\?xml\b[^>]*\bencoding\s*=\s*["']([A-Za-z0-9._-]+)["']""", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"[ \t\r\f\v]+")
-_LINE_END_CHARS_RE = re.compile(r"[\r\n\t\u2028\u2029]+")
+_LINE_END_CHARS_RE = re.compile(r"[\r\n\t\x0b\x0c\x85\u2028\u2029]+")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _CSS_IMPORTANT_RE = re.compile(r"\s*!important\s*$", re.IGNORECASE)
@@ -124,8 +124,7 @@ class TextBudget:
 def _clean_inline(text: str) -> str:
     if not text:
         return ""
-    cleaned = text.replace("\xa0", " ").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-    return _WHITESPACE_RE.sub(" ", cleaned).strip()
+    return _WHITESPACE_RE.sub(" ", _LINE_END_CHARS_RE.sub(" ", text.replace("\xa0", " "))).strip()
 
 
 def _sanitize_note_text(text: str, max_len: int = MAX_NOTE_CHARS) -> str:
@@ -375,7 +374,8 @@ def extract_xlsx_text(content: bytes) -> tuple[str, list[str]]:
                     if cell_cap_hit:
                         notes.append(f"Sheet {safe_sheet} was not read because the workbook exceeded {MAX_XLSX_TOTAL_CELLS} cells")
                         continue
-                    if (header_line := budget.take(f"Sheet: {sheet_name}", sep_len=2 if sections else 0)) is None:
+                    clean_sheet = _clean_inline(sheet_name) or "Sheet"
+                    if (header_line := budget.take(f"Sheet: {clean_sheet}", sep_len=2 if sections else 0)) is None:
                         break
 
                     sheet_lines = [header_line]

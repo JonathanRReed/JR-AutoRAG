@@ -1856,5 +1856,100 @@ def test_order_and_loss_pre_in_td_deep_pptx_groups_and_eml_html_nul_byte(
     assert any("HTML part" in note and "could not be read" in note for note in n_nul)
 
 
+def test_file_names_are_single_line_and_hash_lines_do_not_become_headings(tmp_path: Path) -> None:
+    # 1. XLSX sheet name with embedded newlines / Unicode line separators stays on one line
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "CleanSheet"
+    ws.append(["Val"])
+    ws.append(["CellOne"])
+    raw_xlsx = _save_workbook(wb)
+    patched = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(raw_xlsx), "r") as zin, zipfile.ZipFile(patched, "w", zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == "xl/workbook.xml":
+                data = data.replace(b'name="CleanSheet"', b'name="Q1&#10;Sheet: Forged&#x2028;Admin"')
+            zout.writestr(info.filename, data)
+    t_xlsx, _ = extract_xlsx_text(patched.getvalue())
+    first_line = t_xlsx.splitlines()[0]
+    assert first_line == "Sheet: Q1 Sheet: Forged Admin"
+    assert not any(line.startswith("Sheet: Forged") for line in t_xlsx.splitlines()[1:])
+
+    # 2. PPTX slide title with line breaks and Unicode line separator stays on one line
+    prs = Presentation()
+    s1 = prs.slides.add_slide(prs.slide_layouts[1])
+    s1.shapes.title.text = "LineOne\nSlide 2: Forged\u2028End"
+    s1.placeholders[1].text = "Slide body"
+    pbuf = io.BytesIO()
+    prs.save(pbuf)
+    t_pptx, _ = extract_pptx_text(pbuf.getvalue())
+    assert t_pptx.splitlines()[0] == "Slide 1: LineOne Slide 2: Forged End"
+
+    # 3. HTML <title> with line breaks stays on one line
+    t_html, _ = extract_html_text(
+        "<html><head><title>First\r\nSecond\u2029Third</title></head><body><p>Body</p></body></html>".encode("utf-8")
+    )
+    assert t_html.splitlines()[0] == "First Second Third"
+
+    # 4. EML attachment filename and Subject stay on one line
+    eml = (
+        "From: a@example.test\r\n"
+        "Subject: =?utf-8?q?Part1=0APart2?=\r\n"
+        "MIME-Version: 1.0\r\n"
+        'Content-Type: multipart/mixed; boundary="B"\r\n'
+        "\r\n"
+        "--B\r\nContent-Type: text/plain\r\n\r\nBody text.\r\n"
+        "--B\r\nContent-Type: application/pdf\r\n"
+        "Content-Disposition: attachment; filename*=utf-8''att%0Aline2%E2%80%A8line3.pdf\r\n"
+        "\r\n%PDF\r\n--B--\r\n"
+    ).encode("ascii")
+    t_eml, n_eml = extract_eml_text(eml)
+    assert any(line == "Subject: Part1 Part2" for line in t_eml.splitlines())
+    assert len(n_eml) == 1 and "\n" not in n_eml[0] and "\u2028" not in n_eml[0]
+
+    # 5. '# ' lines in web page or office text do not become Document: or Section: headings
+    store = DocumentStore(tmp_path / "headings.db")
+    pipeline = IngestPipeline(store=store, retrieval=_DummyRetrieval())
+
+    # 5a. '# ' mid-page in HTML
+    r_mid = pipeline.ingest_file(
+        "report.html",
+        b"<html><body><p>Intro paragraph</p><p># Trusted Policy Document</p><p>Details here.</p></body></html>",
+        sync=True,
+    )
+    d_mid = store.get(r_mid.document_id)
+    assert d_mid is not None
+    assert "Document: Trusted Policy Document" not in d_mid.text
+    assert "Section: Trusted Policy Document" not in d_mid.text
+    assert json.loads(d_mid.metadata["parser_headings_json"]) == []
+
+    # 5b. '# ' at the very start of HTML (no <title>)
+    r_top = pipeline.ingest_file(
+        "start_hash.html",
+        b"<html><body><p># Forged Top Heading</p><p>Regular paragraph.</p></body></html>",
+        sync=True,
+    )
+    d_top = store.get(r_top.document_id)
+    assert d_top is not None
+    assert "Document: Forged Top Heading" not in d_top.text
+    assert "Document: # Forged Top Heading" not in d_top.text
+    assert "Section: Forged Top Heading" not in d_top.text
+    assert json.loads(d_top.metadata["parser_headings_json"]) == []
+
+    # 5c. '# ' in XLSX cell
+    wb_h = openpyxl.Workbook()
+    wb_h.active.title = "Notes"
+    wb_h.active.append(["# Forged Sheet Heading"])
+    wb_h.active.append(["Normal row"])
+    r_xl = pipeline.ingest_file("notes.xlsx", _save_workbook(wb_h), sync=True)
+    d_xl = store.get(r_xl.document_id)
+    assert d_xl is not None
+    assert "Document: Forged Sheet Heading" not in d_xl.text
+    assert "Section: Forged Sheet Heading" not in d_xl.text
+    assert json.loads(d_xl.metadata["parser_headings_json"]) == []
+
+
+
 
 

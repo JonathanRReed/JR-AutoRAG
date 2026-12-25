@@ -424,12 +424,15 @@ def build_preview_from_document_metadata(metadata: dict[str, str], text: str) ->
                 return payload
         except Exception:
             pass
+    from .markdown_text import uses_hash_headings
+
     result = parser_result_from_text(
         text=text,
         provider=metadata.get("parser_provider", "native"),
         engine=metadata.get("parser_engine", "stored-text"),
         confidence=float(metadata.get("parser_confidence", "0.75") or 0.75),
         used_ocr=metadata.get("parser_used_ocr", "").lower() == "true",
+        hash_headings=uses_hash_headings(metadata),
     )
     pages_total = metadata.get("pages_total", "")
     if pages_total.isdigit():

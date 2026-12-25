@@ -26,6 +26,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 MARKDOWN_EXTRACTION_METHOD = "markdown_decode"
+_NO_HASH_HEADING_METHODS = frozenset({
+    MARKDOWN_EXTRACTION_METHOD,
+    "docx_native",
+    "xlsx_native",
+    "pptx_native",
+    "eml_native",
+    "html_native",
+})
 
 _FENCE_OPEN = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
 _HEADING = re.compile(r"^#{1,6}(?=[ \t]|$)")
@@ -59,6 +67,13 @@ _BLANK, _PARAGRAPH, _CODE, _OTHER = range(4)
 def is_markdown_upload(metadata: Mapping[str, object] | None) -> bool:
     """True for a document whose text came from ``strip_markdown``."""
     return bool(metadata) and metadata.get("extraction_method") == MARKDOWN_EXTRACTION_METHOD
+
+
+def uses_hash_headings(metadata: Mapping[str, object] | None) -> bool:
+    """True only when ``# `` lines in the extracted text can represent real headings."""
+    if not metadata:
+        return True
+    return metadata.get("extraction_method") not in _NO_HASH_HEADING_METHODS
 
 
 def without_markup_characters(text: str) -> str:

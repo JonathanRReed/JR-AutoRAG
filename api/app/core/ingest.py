@@ -38,7 +38,7 @@ from .documents import DocumentStore
 from .document_parser import DocumentParserRouter, parser_result_from_text, parser_result_to_metadata
 from .langextract_enricher import LangExtractEnricher
 from .local_first import LocalFirstRegistry
-from .markdown_text import is_markdown_upload, strip_markdown, without_markup_characters
+from .markdown_text import is_markdown_upload, strip_markdown, uses_hash_headings, without_markup_characters
 from .ocr import OCRRouter, PAGE_TIMEOUT_SECONDS, _count_pages, active_pdf_session, pdf_read_session
 from .office_text import (
     _finalize_notes,
@@ -353,7 +353,7 @@ class IngestPipeline:
                     # Built-in reader text wins whenever it has any text.
                     preview_result = parser_result_from_text(
                         text=text,
-                        hash_headings=True,
+                        hash_headings=False,
                         provider="native",
                         engine=extraction_metadata.get("extraction_engine", "stored-text"),
                         confidence=extraction_confidence,
@@ -385,7 +385,7 @@ class IngestPipeline:
                     else:
                         preview_result = parser_result_from_text(
                             text=text,
-                            hash_headings=True,
+                            hash_headings=False,
                             provider="native",
                             engine=extraction_metadata.get("extraction_engine", "stored-text"),
                             confidence=extraction_confidence,
@@ -398,7 +398,7 @@ class IngestPipeline:
                 meta["parser_warning"] = str(exc)
                 preview_result = parser_result_from_text(
                     text=text,
-                    hash_headings=True,
+                    hash_headings=False,
                     provider="native",
                     engine=extraction_metadata.get("extraction_engine", "stored-text"),
                     confidence=max(extraction_confidence, 0.0),
@@ -480,7 +480,7 @@ class IngestPipeline:
                 else:
                     preview_result = parser_result_from_text(
                         text=text,
-                        hash_headings=not is_markdown_upload(extraction_metadata),
+                        hash_headings=uses_hash_headings(extraction_metadata),
                         provider="native" if parser_result.provider == "docling" else parser_result.provider,
                         engine=extraction_metadata.get("extraction_engine", parser_result.engine),
                         # The fallback parser never reads the file's format, so
@@ -502,7 +502,7 @@ class IngestPipeline:
                 meta["parser_warning"] = str(exc)
                 preview_result = parser_result_from_text(
                     text=text,
-                    hash_headings=not is_markdown_upload(extraction_metadata),
+                    hash_headings=uses_hash_headings(extraction_metadata),
                     provider="native",
                     engine=extraction_metadata.get("extraction_engine", "stored-text"),
                     confidence=max(extraction_confidence, 0.0),
@@ -802,7 +802,7 @@ class IngestPipeline:
                 filename=metadata.get("filename", doc_title) if metadata else doc_title,
                 # A Markdown upload has lost its heading markers, so a "# " line
                 # left in it is a comment inside a code block, not a heading.
-                hash_headings=not is_markdown_upload(metadata),
+                hash_headings=uses_hash_headings(metadata),
             )
             return [e.enriched_text for e in enriched]
         except Exception:
