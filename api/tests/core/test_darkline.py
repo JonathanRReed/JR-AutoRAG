@@ -606,9 +606,15 @@ def test_the_page_number_of_an_excerpt_is_not_text(line: str):
     assert darkline.lines_left_out({1: f"Rates are due in May\n{line}"}, {1: "Rates are due in May"}) == {}
 
 
-@pytest.mark.parametrize(("first", "second"), [("2024", "2025"), ("$1", "$2"), ("$ 5", "$ 6"), ("10 \u20ac", "11 \u20ac"), ("Report 2024", "Report 2025"), ("5%", "6%"), ("Section 3", "Section 4")])
+@pytest.mark.parametrize(("first", "second"), [("2024", "2025"), ("$1", "$2"), ("$ 5", "$ 6"), ("10 \u20ac", "11 \u20ac"), ("\u20b91", "\u20b92"), ("5\u00a2", "6\u00a2"), ("Report 2024", "Report 2025"), ("5%", "6%"), ("Section 3", "Section 4")])
 def test_years_and_amounts_that_go_up_with_the_page_are_not_page_numbers(first: str, second: str):
     assert darkline.lines_left_out({1: f"{first}\nBody one.", 2: f"{second}\nBody two."}, {1: "Body one.", 2: "Body two."}) == {1: [first], 2: [second]}
+
+
+@pytest.mark.parametrize("head", ["Results ($M)", "Tariff (\u20ac/ton)"])
+def test_a_currency_sign_elsewhere_in_a_running_head_does_not_hide_its_page_number(head: str):
+    ours = {n: f"{head}   {n}\nBody text." for n in range(1, 5)}
+    assert darkline.lines_left_out(ours, dict.fromkeys(ours, "Body text.")) == {1: [f"{head}   1"]}
 
 
 @pytest.mark.parametrize("line", ["Total Budget $4,500", "Updated March 2026"])

@@ -46,11 +46,8 @@ _BACKSLASH_ESCAPE_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])"
 _HEADING_RE = re.compile(r"#{1,6}[ \t]+\S")
 _ESCAPED_HASH_RE = re.compile(r"[ \t]*\\#{1,6}[ \t]")
 _PAGE_OF_RE = re.compile(r"\bpage\s*\d{1,5}\b(?:\s*(?:of|/)\s*\d{1,5}\b)?|^\W*\d{1,5}\s+of\s+\d{1,5}\W*$", re.IGNORECASE)
-# A whole number at either end of a line, not an amount, a decimal or a part of a word.
-_MONEY = "$\u20ac\u00a3\u00a5"
-_END_NUMBER_RE = re.compile(
-    rf"(?:^[^\w{_MONEY}]*|(?<![\w.,{_MONEY}])(?=\d+[^\w%{_MONEY}]*$))(\d{{1,5}})(?![\w%{_MONEY}]|[.,]\d|\s*[%{_MONEY}])"
-)
+# A whole number at either end of a line, not a percentage, a decimal or a part of a word.
+_END_NUMBER_RE = re.compile(r"(?:^\W*|(?<![\w.,])(?=\d+[^\w%]*$))(\d{1,5})(?![\w%]|[.,]\d|\s*%)")
 # Fewer pages than this can hold "Section 3" and "Section 4" by chance.
 _PAGES_WITH_HEAD = 3
 # pypdf emits font glyph names like /seven.tab, /f_i, /C176, or /BY/CX/CV when a font lacks a ToUnicode map.
@@ -521,6 +518,12 @@ def _bare_words(text: str) -> list[str]:
     return [bare for word in text.split() if (bare := _bare(word))]
 
 
+def _is_amount(line: str, start: int, end: int) -> bool:
+    """Whether a currency sign stands right before or after the number in this place."""
+    beside = line[:start].rstrip()[-1:] + line[end:].lstrip()[:1]
+    return any(unicodedata.category(sign) == "Sc" for sign in beside)
+
+
 def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
     """By page and line, what is left of a line that holds the number of its page. Nothing, when that is all it is.
 
@@ -537,7 +540,7 @@ def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
                 continue
             for match in _END_NUMBER_RE.finditer(line):
                 value = int(match[1])
-                if 1900 <= value < 2100 or any(sign in line for sign in _MONEY):
+                if 1900 <= value < 2100 or _is_amount(line, *match.span(1)):
                     continue
                 rest = " ".join(_bare_words(line[:match.start(1)] + " " + line[match.end(1):]))
                 if not rest and (value == number or place in (0, len(lines) - 1)):
