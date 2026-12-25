@@ -276,10 +276,10 @@ class ExamStore:
         return [tuple(r) for r in self._rows(
             "SELECT document_id, start, end FROM passages WHERE status = 'waiting' ORDER BY position")]
 
-    def unheard_passages(self) -> set[tuple[str, int, int]]:
-        """Waiting passages that have gone without a usable reply once."""
-        return {tuple(r) for r in self._rows(
-            "SELECT document_id, start, end FROM passages WHERE status = 'waiting' AND reason != ''")}
+    def unheard_passages(self) -> dict[tuple[str, int, int], str]:
+        """Waiting passages that have gone without a usable reply, and why."""
+        return {tuple(r[:3]): r[3] for r in self._rows(
+            "SELECT document_id, start, end, reason FROM passages WHERE status = 'waiting' AND reason != ''")}
 
     def heard_passages(self, no_reply: str) -> list[tuple[str, int, int]]:
         """Passages the model has replied about, those that gave a question first."""

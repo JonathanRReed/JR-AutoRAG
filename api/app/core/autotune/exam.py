@@ -60,6 +60,7 @@ WORDS_GONE = "The words it was written from are no longer in the document."
 MAX_SILENT = 5
 # Passages with an earlier reply that the model is asked about again, before it gets the blame.
 KNOWN_TRIES = 3
+_MODEL_AWAY = "The model did not reply about anything at the time."
 # The part of an exam that should be sealed questions with an answer: 60% of the documents, less the refusals.
 SEALED_PART = 0.6 * (1 - REFUSAL_SHARE)
 # "Cheaper" has to be something a person would notice.
@@ -472,12 +473,14 @@ class Exam:
         """Give each passage one more turn, after all the others, and give it up when that fails too."""
         unheard = self.store.unheard_passages()
         for place in places:
-            self.store.finish_passage(place, "dropped" if place in unheard else "waiting", NO_REPLY)
+            self.store.finish_passage(place, "dropped" if unheard.get(place) == NO_REPLY else "waiting", NO_REPLY)
 
     def _stop_unheard(self, places: Collection[tuple[str, int, int]]) -> NoReturn:
         """Stop the build, and have the next one begin with other passages."""
+        unheard = self.store.unheard_passages()
         for place in places:
-            self.store.finish_passage(place, "waiting", NO_REPLY)
+            if place not in unheard:  # This does not count as a failure of the passage.
+                self.store.finish_passage(place, "waiting", _MODEL_AWAY)
         self.store.forget_plans()
         raise ExamError(_NO_USE.format(len(places)))
 

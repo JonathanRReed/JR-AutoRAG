@@ -484,6 +484,29 @@ def test_a_model_that_was_away_for_a_while_costs_no_good_passage(container, mode
     assert not container.exam.store.waiting_passages()
 
 
+def test_a_build_that_stopped_because_of_the_model_does_not_count_against_a_passage(container, model, monkeypatch):
+    fill(container, 12, facts=1)
+    finish(container.exam.build(5))
+    real = model.reply
+    monkeypatch.setattr(model, "reply", lambda fields, prompt: {})
+    assert wait(container.exam.build(300)).status == "failed"
+    assert len(container.exam.store.unheard_passages()) == 5
+    # The model is back, but its first replies, about these five passages, still fail.
+    late = {p[0] for p in container.exam.store.unheard_passages()}
+    names, missed = {container.document_store.get(d).text.split()[1] for d in late}, set()
+
+    def slow_start(fields, prompt):
+        if (new := {n for n in names if n in prompt} - missed) and "natural" in fields:
+            missed.update(new)
+            return {}
+        return real(fields, prompt)
+
+    monkeypatch.setattr(model, "reply", slow_start)
+    finish(container.exam.build(300))
+    assert missed == names and not container.exam.store.waiting_passages()
+    assert not container.exam.store.skipped_passages().get("The model did not reply in the right form.")
+
+
 def test_the_model_must_reply_each_time_before_passages_are_given_up(container, model, monkeypatch):
     fill(container, 30, facts=1)
     finish(container.exam.build(5))
