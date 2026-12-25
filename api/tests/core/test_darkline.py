@@ -656,6 +656,27 @@ def test_a_split_table_keeps_its_words_and_at_most_doubles(sign: str, head: int)
     assert all(re.search(r"cell|Name", part) for part in parts)
 
 
+def test_split_markdown_table_overlaps_boundary_rows_and_keeps_wide_headers(monkeypatch: pytest.MonkeyPatch):
+    pipeline = IngestPipeline(Mock(), Mock())
+    config = SimpleNamespace(retrieval=SimpleNamespace(chunk_size=400, chunking_strategy="semantic", chunk_overlap=50))
+    monkeypatch.setattr(pipeline, "_read_config", lambda: config)
+
+    # Wide header (~210 chars > 400 // 2) with 12 rows: every part keeps the header and overlaps boundary rows.
+    cols = [f"Month-{i:02d}" for i in range(1, 13)]
+    header = "| Metric | " + " | ".join(cols) + " |"
+    sep = "| " + " | ".join(["---"] * 13) + " |"
+    rows = [f"| Row-{r:02d} | " + " | ".join(str(r * 10 + c) for c in range(1, 13)) + " |" for r in range(1, 13)]
+    table = "\n".join([header, sep, *rows])
+
+    parts = pipeline._chunk(table)
+    assert len(parts) >= 2
+    assert all(part.startswith(f"{header}\n{sep}\n") for part in parts)
+    assert max(map(len, parts)) <= 800
+    # Every adjacent pair of rows appears together in at least one chunk.
+    for first, second in zip(rows, rows[1:], strict=False):
+        assert any(f"{first}\n{second}" in part for part in parts)
+
+
 def test_a_paragraph_given_to_a_page_that_is_not_used_is_not_lost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     first = "The ledger of the harbour lists every boat. " * 12
     crossing = "Nineteen dinghies were sunk by the storm of March 1911.".ljust(80)

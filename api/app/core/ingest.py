@@ -136,39 +136,61 @@ def _is_markdown_table(block: str) -> bool:
     return len(lines) >= 2 and _is_table_header_pair(lines[0], lines[1])
 
 
-def _split_markdown_table(table: str, target: int) -> list[str]:
+def _split_markdown_table(table: str, target: int, *, overlap_rows: int = 0) -> list[str]:
     """Split a table between its rows, each part with the header. A row longer than a part is cut between words or cells.
 
+    When ``overlap_rows`` is positive, the last complete row of a part is repeated at the start of the next
+    part whenever it still fits with the next row, so adjacent rows stay together across chunk boundaries.
     A header stays only on the first part when the parts would hold little else.
     """
     if len(table) <= target:
         return [table]
-    header, body = "\n".join(table.split("\n")[:2]) + "\n", table.split("\n")[2:]
+    lines = table.split("\n")
+    header, body = "\n".join(lines[:2]) + "\n", lines[2:]
     if len(header) <= target // 2:
-        parts = _pack_rows(body, target - len(header))
+        parts = _pack_rows(body, target - len(header), overlap_rows=overlap_rows)
         if len(parts) * len(header) <= len(table):
             return [header + part for part in parts]
-    return _pack_rows(table.split("\n"), target)
+    return _pack_rows(lines, target, overlap_rows=overlap_rows)
 
 
-def _pack_rows(rows: list[str], room: int) -> list[str]:
+def _pack_rows(rows: list[str], room: int, *, overlap_rows: int = 0) -> list[str]:
     parts: list[str] = []
-    current = ""
+    current_rows: list[str] = []
+    current_len = 0
     for row in rows:
-        while len(row) > room:
-            ends = [match.end() for match in re.finditer(r"[^\s|](?=[\s|])\|?", row[:room + 1]) if match.end() <= room]
-            cut = ends[-1] if ends else room
-            if current:
-                parts.append(current)
-                current = ""
-            parts.append(row[:cut])
-            row = row[cut:].lstrip()
-        if current and len(current) + 1 + len(row) > room:
-            parts.append(current)
-            current = ""
-        current = f"{current}\n{row}" if current else row
-    if current:
-        parts.append(current)
+        if len(row) > room:
+            if current_rows:
+                parts.append("\n".join(current_rows))
+                current_rows = []
+                current_len = 0
+            while len(row) > room:
+                ends = [match.end() for match in re.finditer(r"[^\s|](?=[\s|])\|?", row[:room + 1]) if match.end() <= room]
+                cut = ends[-1] if ends else room
+                parts.append(row[:cut])
+                row = row[cut:].lstrip()
+            if row:
+                current_rows = [row]
+                current_len = len(row)
+            continue
+        if current_rows and current_len + 1 + len(row) > room:
+            parts.append("\n".join(current_rows))
+            if overlap_rows > 0:
+                carry = current_rows[-overlap_rows:]
+                carry_len = sum(len(r) for r in carry) + len(carry) - 1
+                if carry_len + 1 + len(row) <= room:
+                    current_rows = list(carry)
+                    current_len = carry_len
+                else:
+                    current_rows = []
+                    current_len = 0
+            else:
+                current_rows = []
+                current_len = 0
+        current_len = current_len + 1 + len(row) if current_rows else len(row)
+        current_rows.append(row)
+    if current_rows:
+        parts.append("\n".join(current_rows))
     return parts
 
 
@@ -1212,6 +1234,9 @@ class IngestPipeline:
             strategy = str(getattr(cfg.retrieval, "chunking_strategy", "fixed")).lower()
             overlap = max(0, int(getattr(cfg.retrieval, "chunk_overlap", overlap)))
 
+        table_target = max(target, 800)
+        table_overlap_rows = 1 if overlap > 0 else 0
+
         # Route to the shared chunking module for non-fixed strategies so the
         # configured chunking_strategy actually takes effect. The inline
         # header-aware splitter below remains the "fixed" default for backward
@@ -1242,7 +1267,13 @@ class IngestPipeline:
                     for block in blocks:
                         if _is_markdown_table(block):
                             flush_prose()
-                            texts.extend(_split_markdown_table(block, target))
+                            texts.extend(
+                                _split_markdown_table(
+                                    block,
+                                    table_target,
+                                    overlap_rows=table_overlap_rows,
+                                )
+                            )
                         else:
                             prose_buf.append(block)
                     flush_prose()
@@ -1285,8 +1316,8 @@ class IngestPipeline:
             if len(section) > (target if has_table else target * 1.25):
                 for para in section_blocks:
                     if _is_markdown_table(para):
-                        if len(para) <= target:
-                            if current and len(current) + 2 + len(para) > target:
+                        if len(para) <= table_target:
+                            if current and len(current) + 2 + len(para) > table_target:
                                 chunks.append(current.strip())
                                 current = ""
                             current = f"{current}\n\n{para}".strip() if current else para
@@ -1294,7 +1325,13 @@ class IngestPipeline:
                             if current:
                                 chunks.append(current.strip())
                                 current = ""
-                            chunks.extend(_split_markdown_table(para, target))
+                            chunks.extend(
+                                _split_markdown_table(
+                                    para,
+                                    table_target,
+                                    overlap_rows=table_overlap_rows,
+                                )
+                            )
                         continue
                     candidate = f"{current}\n\n{para}".strip() if current else para
                     if current and len(candidate) > target:
