@@ -28,12 +28,11 @@ import subprocess
 
 from typing import Any
 
-from ..schemas.config import AppConfig, OCRPolicy, ProviderConfig
+from ..schemas.config import AppConfig, OCRPolicy, ProviderConfig, RetrievalDefaults
 from .archive_safety import validate_docx_archive
 from .audit import AuditAction, AuditEntry, get_audit_log
 from ..model_store import EXTRA_COMMAND
-from .chunking import Chunk
-from .contextual_enrichment import ContextualEnricher, EnrichmentConfig, locate_chunks
+from .chunking import get_chunker
 from .darkline import (
     darkline_keeps_enough_letters,
     lines_left_out,
@@ -41,12 +40,11 @@ from .darkline import (
     resolve_darkline_binary,
 )
 from .directive_detector import combine_scans
-from .documents import DocumentStore
+from .documents import Document, DocumentStore
 from .document_parser import (
     DOCLING_ONLY_SUFFIXES,
     DocumentParserRouter,
     _is_table_header_pair,
-    _split_markdown_blocks,
     parser_result_from_text,
     parser_result_to_metadata,
 )
@@ -61,6 +59,7 @@ from .office_text import (
     extract_pptx_text,
     extract_xlsx_text,
 )
+from .passages import STORED_AS_READ, cut_passages, repeat_table_heads
 from .pdf_pages import (
     USABLE_WITHOUT_A_SCORE,
     PdfPage,
@@ -153,42 +152,6 @@ def _is_markdown_table(block: str) -> bool:
     return len(lines) >= 2 and _is_table_header_pair(lines[0], lines[1])
 
 
-def _split_markdown_table(table: str, target: int) -> list[str]:
-    """Split a table between its rows, each part with the header. A row longer than a part is cut between words or cells.
-
-    A header stays only on the first part when the parts would hold little else.
-    """
-    if len(table) <= target:
-        return [table]
-    header, body = "\n".join(table.split("\n")[:2]) + "\n", table.split("\n")[2:]
-    if len(header) <= target // 2:
-        parts = _pack_rows(body, target - len(header))
-        if len(parts) * len(header) <= len(table):
-            return [header + part for part in parts]
-    return _pack_rows(table.split("\n"), target)
-
-
-def _pack_rows(rows: list[str], room: int) -> list[str]:
-    parts: list[str] = []
-    current = ""
-    for row in rows:
-        while len(row) > room:
-            ends = [match.end() for match in re.finditer(r"[^\s|](?=[\s|])\|?", row[:room + 1]) if match.end() <= room]
-            cut = ends[-1] if ends else room
-            if current:
-                parts.append(current)
-                current = ""
-            parts.append(row[:cut])
-            row = row[cut:].lstrip()
-        if current and len(current) + 1 + len(row) > room:
-            parts.append(current)
-            current = ""
-        current = f"{current}\n{row}" if current else row
-    if current:
-        parts.append(current)
-    return parts
-
-
 @dataclass
 class IngestResult:
     """Result of document ingestion."""
@@ -224,14 +187,6 @@ class IngestPipeline:
         self._policy_registry = policy_registry
         self._on_index_updated = on_index_updated
         self._parser_router = DocumentParserRouter()
-        self._enricher = ContextualEnricher(EnrichmentConfig(
-            add_document_title=True,
-            add_section_header=True,
-            add_chunk_summary=True,
-            add_context_window=True,
-            use_llm_for_summary=False,  # Sync path uses heuristic summaries
-            fallback_to_heuristic=True,
-        ))
 
     def set_on_index_updated(self, callback: Callable[[], None] | None) -> None:
         """Register a callback invoked after newly ingested documents are indexed."""
@@ -310,28 +265,25 @@ class IngestPipeline:
         content_hash = self._compute_content_hash(augmented_text)
         meta["content_hash"] = content_hash
 
-        chunks = self._chunk(augmented_text)
+        target, chunker = self._chunker()
+        stored_text = repeat_table_heads(augmented_text, target)
+        meta[STORED_AS_READ] = "true"
+        # As the index will cut it, unless the search model also has a say in where passages end.
+        chunks = cut_passages(Document("", title, stored_text, meta), chunker, target)
         # Scan for poisoned chunks (OWASP LLM02: knowledge base poisoning)
-        poison_flags = self._scan_for_poisoned_chunks(chunks)
+        poison_flags = self._scan_for_poisoned_chunks([chunk.text for chunk in chunks])
         if poison_flags:
             meta["poison_warnings"] = str(len(poison_flags))
             meta["poison_flags"] = "; ".join(poison_flags[:5])
-        # Contextual enrichment: add document title, section header, summary,
-        # and context window to each chunk (Anthropic Contextual Retrieval).
-        # Falls back to simple header prepend if enrichment fails.
-        contextualized = self._enrich_chunks(chunks, augmented_text, title, meta)
-        combined = "\n\n".join(contextualized)
 
-        # Enrichment can add text the first scan never saw (a "Document:"
-        # heading taken from the filename, LangExtract sections), so the text
-        # as stored is scanned too. The stored result is the union: phrase
-        # filtering can remove what the first scan found.
-        directive_scan = combine_scans(directive_scan, scan_document_text(combined, title, markdown_upload))
+        # Phrase filtering, LangExtract sections and repeated table heads can change what the first scan saw,
+        # so the text as stored is scanned too. The stored result is the union.
+        directive_scan = combine_scans(directive_scan, scan_document_text(stored_text, title, markdown_upload))
         doc = self._store.add(
-            title=title, text=combined, metadata=meta, on_duplicate=on_duplicate,
+            title=title, text=stored_text, metadata=meta, on_duplicate=on_duplicate,
             original_pdf=original_pdf, before_store=before_store,
         )
-        store_directive_scan(self._store, doc.id, directive_scan, combined)
+        store_directive_scan(self._store, doc.id, directive_scan, stored_text)
 
         self._persist_langextract_artifact(doc.id, title, langextract_result, doc)
         self._log_langextract_audit(doc.id, title, langextract_result)
@@ -872,63 +824,6 @@ class IngestPipeline:
         except Exception:
             return []
 
-    def _enrich_chunks(
-        self,
-        chunks: list[str],
-        document_text: str,
-        doc_title: str,
-        metadata: dict[str, str] | None,
-    ) -> list[str]:
-        """Enrich chunks with contextual retrieval (Anthropic approach).
-
-        Uses ContextualEnricher to add document title, section header,
-        chunk summary, and context window to each chunk. Falls back to
-        the simple header prepend if enrichment fails.
-        """
-        try:
-            texts = [stripped for text in chunks if (stripped := text.strip())]
-            # A chunk that is not in the document as written has no known place, so no section is named for it.
-            places = [place or (-1, -1) for place in locate_chunks(document_text, texts)]
-            chunk_objs = [
-                Chunk(text=text, index=index, start_char=start, end_char=end)
-                for index, (text, (start, end)) in enumerate(zip(texts, places, strict=True))
-            ]
-
-            enriched = self._enricher.enrich_chunks_sync(
-                chunks=chunk_objs,
-                document_text=document_text,
-                filename=metadata.get("filename", doc_title) if metadata else doc_title,
-                # A Markdown upload has lost its heading markers, so a "# " line
-                # left in it is a comment inside a code block, not a heading.
-                hash_headings=uses_hash_headings(metadata),
-            )
-            return [e.enriched_text for e in enriched]
-        except Exception:
-            return self._contextualize_chunks(chunks, doc_title, metadata)
-
-    def _contextualize_chunks(
-        self,
-        chunks: list[str],
-        doc_title: str,
-        metadata: dict[str, str] | None,
-    ) -> list[str]:
-        """Add header context to each chunk for better interpretability (D2).
-
-        Fallback when ContextualEnricher is unavailable.
-        """
-        header_parts = [f"[Document: {doc_title}]"]
-        if metadata:
-            if "date" in metadata:
-                header_parts.append(f"[Date: {metadata['date']}]")
-            elif "uploaded_at" in metadata:
-                upload_date = metadata["uploaded_at"][:10]  # YYYY-MM-DD
-                header_parts.append(f"[Date: {upload_date}]")
-            if "author" in metadata:
-                header_parts.append(f"[Author: {metadata['author']}]")
-
-        header = " ".join(header_parts)
-        return [f"{header}\n{chunk}" for chunk in chunks]
-
     def _prepare_metadata(self, metadata: dict[str, str] | None) -> dict[str, str]:
         # Keys the server writes (trust, detector results, processing state)
         # cannot be set by the client.
@@ -1298,121 +1193,12 @@ class IngestPipeline:
             print(f"Error parsing DOCX fallback: {exc}")
             return ""
 
-    def _chunk(self, text: str, target: int = 800) -> list[str]:
+    def _chunker(self) -> tuple[int, Any]:
+        """The passage length, and what cuts prose into passages, as set in Settings."""
         cfg = self._read_config()
-        strategy = "fixed"
-        overlap = 50
-        if cfg is not None:
-            target = max(200, int(getattr(cfg.retrieval, "chunk_size", target)))
-            strategy = str(getattr(cfg.retrieval, "chunking_strategy", "fixed")).lower()
-            overlap = max(0, int(getattr(cfg.retrieval, "chunk_overlap", overlap)))
-
-        # Route to the shared chunking module for non-fixed strategies so the
-        # configured chunking_strategy actually takes effect. The inline
-        # header-aware splitter below remains the "fixed" default for backward
-        # compatibility.
-        if strategy in {"semantic", "recursive", "late"}:
-            try:
-                from .chunking import ChunkingStrategy, get_chunker
-
-                chunker = get_chunker(
-                    strategy=ChunkingStrategy(strategy),
-                    target_size=target,
-                    overlap=overlap,
-                )
-                blocks = _split_markdown_blocks(text)
-                if any(_is_markdown_table(block) for block in blocks):
-                    texts: list[str] = []
-                    prose_buf: list[str] = []
-
-                    def flush_prose() -> None:
-                        if not prose_buf:
-                            return
-                        joined = "\n\n".join(prose_buf)
-                        prose_buf.clear()
-                        for c in chunker.chunk(joined):
-                            if c.text and c.text.strip():
-                                texts.append(c.text)
-
-                    for block in blocks:
-                        if _is_markdown_table(block):
-                            flush_prose()
-                            texts.extend(_split_markdown_table(block, target))
-                        else:
-                            prose_buf.append(block)
-                    flush_prose()
-                    return texts or [text.strip()]
-                chunk_objs = chunker.chunk(text)
-                texts = [c.text for c in chunk_objs if c.text and c.text.strip()]
-                return texts or [text.strip()]
-            except Exception:
-                # Fall back to the inline splitter if the chunking module or an
-                # optional dependency (e.g. sentence-transformers for semantic)
-                # is unavailable.
-                pass
-
-        clean = text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n\n[PAGE_BREAK]\n\n")
-        raw_blocks = _split_markdown_blocks(clean)
-
-        sections: list[list[str]] = []
-        pending: list[str] = []
-        for block in raw_blocks:
-            is_header = bool(re.match(r"^(#{1,6}\s+.+|[A-Z][A-Z0-9\s:/-]{4,}|Section\s+\d+[:.]?.*)$", block))
-            if is_header and pending:
-                sections.append(pending)
-                pending = [block]
-                continue
-            pending.append(block)
-        if pending:
-            sections.append(pending)
-
-        chunks: list[str] = []
-        current = ""
-        overlap = max(0, min(overlap or target // 8, target // 2))
-        for section_blocks in sections:
-            section = "\n\n".join(section_blocks)
-            has_table = any(_is_markdown_table(b) for b in section_blocks)
-            candidate = f"{current}\n\n{section}".strip() if current else section
-            if current and len(candidate) > target:
-                chunks.append(current.strip())
-                current = self._overlap_tail(current, overlap) if not has_table else ""
-                candidate = f"{current}\n\n{section}".strip() if current else section
-            if len(section) > (target if has_table else target * 1.25):
-                for para in section_blocks:
-                    if _is_markdown_table(para):
-                        if len(para) <= target:
-                            if current and len(current) + 2 + len(para) > target:
-                                chunks.append(current.strip())
-                                current = ""
-                            current = f"{current}\n\n{para}".strip() if current else para
-                        else:
-                            if current:
-                                chunks.append(current.strip())
-                                current = ""
-                            chunks.extend(_split_markdown_table(para, target))
-                        continue
-                    candidate = f"{current}\n\n{para}".strip() if current else para
-                    if current and len(candidate) > target:
-                        chunks.append(current.strip())
-                        current = self._overlap_tail(current, overlap)
-                    current = f"{current}\n\n{para}".strip() if current else para
-            else:
-                current = candidate
-        if current.strip():
-            chunks.append(current.strip())
-        return chunks or [text.strip()]
-
-    @staticmethod
-    def _overlap_tail(text: str, overlap: int) -> str:
-        """Take trailing overlap characters without cutting a [PAGE_BREAK] marker in half."""
-        if overlap <= 0:
-            return ""
-        start = max(0, len(text) - overlap)
-        marker = "[PAGE_BREAK]"
-        hit = text.find(marker, max(0, start - len(marker) + 1), start + len(marker) - 1)
-        if hit != -1 and hit < start < hit + len(marker):
-            start = hit + len(marker)
-        return text[start:].strip()
+        retrieval = cfg.retrieval if cfg is not None else RetrievalDefaults()
+        return retrieval.chunk_size, get_chunker(
+            strategy=retrieval.chunking_strategy, target_size=retrieval.chunk_size, overlap=retrieval.chunk_overlap)
 
     def _resolve_ocr_policy(self, metadata: dict[str, str] | None = None) -> OCRPolicy:
         override = (metadata or {}).get("ocr_policy", "").strip().lower()
