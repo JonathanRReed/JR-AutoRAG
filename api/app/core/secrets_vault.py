@@ -14,6 +14,7 @@ import base64
 import contextlib
 import json
 import os
+import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -241,11 +242,20 @@ class EncryptedVaultBackend:
         serialized = json.dumps(vault_data).encode()
         encrypted = self._fernet.encrypt(serialized)
 
+        # Written beside the vault and moved over it, so a failed save (a full
+        # disk, say) leaves the keys that were there. mkstemp makes it 0600.
         self.vault_path.parent.mkdir(parents=True, exist_ok=True)
-        self.vault_path.write_bytes(encrypted)
-
-        with contextlib.suppress(OSError):
-            os.chmod(self.vault_path, 0o600)
+        handle, name = tempfile.mkstemp(dir=self.vault_path.parent, prefix=f".{self.vault_path.name}.")
+        try:
+            with os.fdopen(handle, "wb") as file:
+                file.write(encrypted)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(name, self.vault_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(name)
+            raise
 
     def get(self, key: str) -> str | None:
         """Get a secret from the vault."""
@@ -254,28 +264,29 @@ class EncryptedVaultBackend:
     def set(self, key: str, value: str) -> None:
         """Store a secret in the vault."""
         now = datetime.now(UTC)
+        known = self._metadata.get(key)
+        entry = SecretMetadata(key=key, created_at=known.created_at if known else now, updated_at=now, source="vault")
+        self._change({**self._data, key: value}, {**self._metadata, key: entry})
 
-        if key in self._metadata:
-            self._metadata[key].updated_at = now
-        else:
-            self._metadata[key] = SecretMetadata(
-                key=key,
-                created_at=now,
-                updated_at=now,
-                source="vault",
-            )
-
-        self._data[key] = value
-        self._save()
+    def _change(self, data: dict[str, str], metadata: dict[str, SecretMetadata]) -> None:
+        """Save, or stay exactly as before: a key that isn't on disk must not look saved."""
+        before = self._data, self._metadata
+        self._data, self._metadata = data, metadata
+        try:
+            self._save()
+        except BaseException:
+            self._data, self._metadata = before
+            raise
 
     def delete(self, key: str) -> bool:
         """Delete a secret from the vault."""
-        if key in self._data:
-            del self._data[key]
-            del self._metadata[key]
-            self._save()
-            return True
-        return False
+        if key not in self._data:
+            return False
+        self._change(
+            {name: value for name, value in self._data.items() if name != key},
+            {name: entry for name, entry in self._metadata.items() if name != key},
+        )
+        return True
 
     def list_keys(self) -> list[str]:
         """List all secret keys."""
@@ -342,8 +353,8 @@ class SecretsVault:
         if not self._keychain and not self._vault:
             print(
                 "Warning: No secure secret storage available. "
-                "Keys entered in the UI will be stored in config.json (plaintext). "
-                "Install keyring or cryptography to enable secure storage."
+                "A provider key typed in the console can't be saved. "
+                "Set it as an environment variable instead."
             )
 
     def get(self, key: str) -> str | None:
@@ -403,6 +414,10 @@ class SecretsVault:
                 keys.add(key)
 
         return sorted(keys)
+
+    def is_saved(self, key: str) -> bool:
+        """Whether this app holds the secret itself. An environment variable doesn't count."""
+        return any(store.get(key) for store in (self._keychain, self._vault) if store)
 
     def get_source(self, key: str) -> str | None:
         """Get the source of a secret (env/keychain/vault)."""
