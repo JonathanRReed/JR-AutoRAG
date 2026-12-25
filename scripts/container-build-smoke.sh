@@ -86,8 +86,6 @@ PY
 docker run -d --rm \
   --network "${NETWORK_NAME}" \
   --name "${WEB_CONTAINER}" \
-  -e "BUN_PUBLIC_API_BASE_URL=http://${API_CONTAINER}:8000" \
-  -e "VITE_API_BASE_URL=http://${API_CONTAINER}:8000" \
   -e "BUN_PUBLIC_BROWSER_API_BASE_URL=http://127.0.0.1:${API_PORT}" \
   -e "VITE_BROWSER_API_BASE_URL=http://127.0.0.1:${API_PORT}" \
   -p "127.0.0.1:${WEB_PORT}:3000" \

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### The web server serves the console and nothing else
+
+- **It answers only this computer.** `bun start` and `bun dev` now listen on `127.0.0.1`. They used to listen on every network address. To open the console from another computer, set `WEB_HOST=0.0.0.0`. The web container sets it itself; its port is still published to this computer only.
+- **Its `/api` pass-through is gone.** The console has always called the API directly, so nothing in the app used it. `BUN_PUBLIC_API_BASE_URL` and `VITE_API_BASE_URL` did nothing else and are no longer read. The address the browser uses is still `BUN_PUBLIC_BROWSER_API_BASE_URL`.
+
 ### "Show original pages" setting for original PDF pages
 
 Original PDF pages used to be blocked whenever personal-detail redaction was on, which is the default, so nobody saw an original page without turning redaction off. Now a separate `data_policy.show_original_pages` setting (and a **Show original pages** checkbox in Settings) decides whether `/documents/{id}/page` and `/documents/{id}/page-search` serve original PDF pages, while text redaction continues to run as before:
@@ -24,6 +29,8 @@ Original PDF pages used to be blocked whenever personal-detail redaction was on,
 ### Tests no longer load the real search models
 
 On a computer that has the models, every API test that builds the app loaded about 3 GB, and a full test run could fill the memory. CI never showed it, because CI has no models. Now the tests run without them everywhere, as in CI, and a run that still passes 2 GB stops and names the test. Set `JR_TEST_REAL_MODELS=1` to test with the real models.
+
+Tests also can't reach Ollama or LM Studio on the computer they run on. A test that built a knowledge graph used to find a real model there and call it.
 
 ### A failed model request is no longer saved as the answer
 
