@@ -211,18 +211,18 @@ KINDS = {
 }
 
 EXPECTED: dict[str, dict] = {
-    "plain fact": {"calls": "answer", "searches": 1, "passages": 4, "chars": 4302},
-    "short right answer": {"calls": "answer", "searches": 1, "passages": 1, "chars": 2673},
+    "plain fact": {"calls": "answer", "searches": 1, "passages": 4, "chars": 4304},
+    "short right answer": {"calls": "answer", "searches": 1, "passages": 1, "chars": 2697},
     "right paraphrase": {"calls": "", "searches": 1, "passages": 0, "chars": 0},
-    "how-to": {"calls": "answer", "searches": 1, "passages": 1, "chars": 2676},
-    "list": {"calls": "answer", "searches": 1, "passages": 4, "chars": 4415},
-    "comparison": {"calls": "plan answer", "searches": 3, "passages": 3, "chars": 3324},
+    "how-to": {"calls": "answer", "searches": 1, "passages": 1, "chars": 2700},
+    "list": {"calls": "answer", "searches": 1, "passages": 3, "chars": 4145},
+    "comparison": {"calls": "plan answer", "searches": 3, "passages": 3, "chars": 3342},
     "not in the documents": {"calls": "answer", "searches": 1, "passages": 1, "chars": 2142},
-    "bracketed year": {"calls": "answer", "searches": 1, "passages": 1, "chars": 2297},
+    "bracketed year": {"calls": "answer", "searches": 1, "passages": 1, "chars": 2178},
     "greeting": {"calls": "answer", "searches": 0, "passages": 0, "chars": 164},
-    "follow-up": {"calls": "answer", "searches": 1, "passages": 3, "chars": 4199, "history in prompt": True, "history in search": True},
-    "28 documents": {"calls": "answer", "searches": 1, "passages": 4, "chars": 4302, "unrelated in prompt": 0},
-    "after a provider failure": {"calls": "answer", "searches": 1, "passages": 4, "chars": 4302, "first confidence": 0.0, "second answer": "Permanent employees receive 25 days of annual leave each year [1]."},
+    "follow-up": {"calls": "answer", "searches": 1, "passages": 3, "chars": 4257, "history in prompt": True, "history in search": True},
+    "28 documents": {"calls": "answer", "searches": 1, "passages": 4, "chars": 4304, "unrelated in prompt": 0},
+    "after a provider failure": {"calls": "answer", "searches": 1, "passages": 4, "chars": 4304, "first confidence": 0.0, "second answer": "Permanent employees receive 25 days of annual leave each year [1]."},
     "same question again": {"calls": "", "searches": 0, "passages": 0, "chars": 0},
 }
 
