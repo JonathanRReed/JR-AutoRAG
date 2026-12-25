@@ -606,7 +606,7 @@ def test_the_page_number_of_an_excerpt_is_not_text(line: str):
     assert darkline.lines_left_out({1: f"Rates are due in May\n{line}"}, {1: "Rates are due in May"}) == {}
 
 
-@pytest.mark.parametrize(("first", "second"), [("2024", "2025"), ("$1", "$2"), ("Report 2024", "Report 2025"), ("5%", "6%"), ("Section 3", "Section 4")])
+@pytest.mark.parametrize(("first", "second"), [("2024", "2025"), ("$1", "$2"), ("$ 5", "$ 6"), ("10 \u20ac", "11 \u20ac"), ("Report 2024", "Report 2025"), ("5%", "6%"), ("Section 3", "Section 4")])
 def test_years_and_amounts_that_go_up_with_the_page_are_not_page_numbers(first: str, second: str):
     assert darkline.lines_left_out({1: f"{first}\nBody one.", 2: f"{second}\nBody two."}, {1: "Body one.", 2: "Body two."}) == {1: [first], 2: [second]}
 

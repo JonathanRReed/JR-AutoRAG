@@ -515,7 +515,7 @@ def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
                 continue
             for match in _END_NUMBER_RE.finditer(line):
                 value = int(match[1])
-                if 1900 <= value < 2100:
+                if 1900 <= value < 2100 or any(sign in line for sign in _MONEY):
                     continue
                 rest = " ".join(_bare_words(line[:match.start(1)] + " " + line[match.end(1):]))
                 if not rest and (value == number or place in (0, len(lines) - 1)):
