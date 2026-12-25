@@ -5,6 +5,7 @@ import { PageSearch } from "./PageSearch";
 import { Button } from "@/components/ui/button";
 import { TrustLabel } from "@/components/features/TrustLabel";
 import { buildApiUrl } from "@/lib/api-url";
+import { isRequestTimeoutError } from "@/lib/request-owner";
 import { useRequestOwner } from "@/lib/use-request-owner";
 import type { DocumentOut, DocumentPreview } from "@/types";
 
@@ -37,6 +38,7 @@ export function DocumentReaderDrawer({
     const requests = useRequestOwner(baseUrl, apiKey);
     const [preview, setPreview] = useState<DocumentPreview | null>(null);
     const [isLoadingPreview, setIsLoadingPreview] = useState(false);
+    const [previewNotice, setPreviewNotice] = useState<string | null>(null);
 
     const dialogRef = useRef<HTMLDivElement>(null);
     const closeBtnRef = useRef<HTMLButtonElement>(null);
@@ -69,12 +71,16 @@ export function DocumentReaderDrawer({
         if (!docId || !baseUrl) {
             setPreview(null);
             setIsLoadingPreview(false);
+            setPreviewNotice(null);
             return;
         }
 
-        const operation = requests.start(`doc-reader-preview-${docId}`);
-        const timeoutId = setTimeout(() => operation.abort(), 10_000);
+        const operation = requests.start(`doc-reader-preview-${docId}`, {
+            timeoutMs: 10_000,
+            timeoutMessage: "Parser details took too long to load, so this page stopped waiting. The server may still be working on them.",
+        });
         setPreview(null);
+        setPreviewNotice(null);
         setIsLoadingPreview(true);
 
         const headers: Record<string, string> = {};
@@ -91,17 +97,18 @@ export function DocumentReaderDrawer({
                 const data = await operation.json<DocumentPreview>(res);
                 if (!operation.current()) return;
                 setPreview(data);
-            } catch {
+            } catch (caught) {
+                if (operation.current() && isRequestTimeoutError(caught)) {
+                    setPreviewNotice(caught.message);
+                }
                 // Metadata enrichment is optional; the document body is already rendered.
             } finally {
-                clearTimeout(timeoutId);
                 if (operation.current()) setIsLoadingPreview(false);
                 operation.finish();
             }
         })();
 
         return () => {
-            clearTimeout(timeoutId);
             operation.abort();
         };
     }, [docId, docDigest, baseUrl, apiKey, requests]);
@@ -186,6 +193,11 @@ export function DocumentReaderDrawer({
                                 <span className="inline-flex items-center gap-1 rounded-full border border-border/60 bg-muted/40 px-2 py-0.5">
                                     <Loader2 className="size-3 animate-spin" aria-hidden="true" />
                                     Loading parser details
+                                </span>
+                            )}
+                            {previewNotice && !preview && (
+                                <span role="status" className="text-xs text-muted-foreground">
+                                    {previewNotice}
                                 </span>
                             )}
                             {preview && (
