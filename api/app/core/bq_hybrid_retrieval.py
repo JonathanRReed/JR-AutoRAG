@@ -492,6 +492,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
 
         query_norm = float(np.linalg.norm(query_embedding))
         if not np.isfinite(query_norm) or query_norm <= 0.0:
+            self._last_cache = {"embedding_cache": "skipped"}
             return []
 
         num_vecs = len(embeddings)

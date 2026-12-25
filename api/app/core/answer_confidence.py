@@ -42,6 +42,7 @@ def build_confidence_block(
     claims: list[dict[str, Any]],
     *,
     declined: bool = False,
+    keywords_only: bool = False,
     check_failed: bool = False,
     no_generator_reason: str | None = None,
     hallucination_pass: bool | None = None,
@@ -56,7 +57,8 @@ def build_confidence_block(
     elif not total:
         support = NOT_CHECKED
         reason = (
-            "The answer says the documents do not cover this, so there was nothing to check."
+            "Search ran without the embedding model and found no answer, so there was nothing to check."
+            if declined and keywords_only else "The answer says the documents do not cover this, so there was nothing to check."
             if declined else "The answer makes no statement that could be checked against a source."
         )
     elif supported == total:

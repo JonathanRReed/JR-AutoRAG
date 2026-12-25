@@ -856,7 +856,7 @@ function formatStageLabel(value?: string | null) {
         .join(" ");
 }
 
-function WhyAnswerPanel({
+export function WhyAnswerPanel({
     queryResult,
     sources,
     queryMode,
@@ -908,11 +908,14 @@ function WhyAnswerPanel({
     const citationStep = steps.find(step => step.name === "citation_verification");
     const support = supportLabel(queryResult?.confidence);
     const grounding = queryResult?.grounding;
-    const noEvidence = Boolean(grounding?.no_evidence_response || (!isQuerying && queryResult && sources.length === 0));
+    const keywordsOnly = grounding?.search_mode === "keywords_only";
+    const notFoundByKeywords = keywordsOnly && grounding?.grounded === false;
+    const noEvidence = !notFoundByKeywords && Boolean(grounding?.no_evidence_response || (!isQuerying && queryResult && sources.length === 0));
 
     const routingDetails = routingStep?.details ?? {};
     const retrievalDetails = retrievalStep?.details ?? {};
     const strategyBadges = [
+        keywordsOnly && !notFoundByKeywords ? "Keyword search only" : null,
         typeof retrievalDetails.dense_enabled === "boolean" ? `Dense ${retrievalDetails.dense_enabled ? "on" : "off"}` : null,
         typeof routingDetails.use_graph === "boolean" ? `GraphRAG ${routingDetails.use_graph ? "on" : "off"}` : null,
         typeof routingDetails.use_raptor === "boolean" ? `RAPTOR ${routingDetails.use_raptor ? "on" : "off"}` : null,
@@ -952,8 +955,8 @@ function WhyAnswerPanel({
                         )}
                     </div>
                 </div>
-                <Badge variant={noEvidence ? "destructive" : queryResult?.confidence?.support === "not_supported" ? "secondary" : "outline"}>
-                    {noEvidence ? "No evidence" : isQuerying ? "Streaming" : support ?? "Ready"}
+                <Badge variant={noEvidence ? "destructive" : notFoundByKeywords ? "secondary" : queryResult?.confidence?.support === "not_supported" ? "secondary" : "outline"}>
+                    {noEvidence ? "No evidence" : notFoundByKeywords ? "Keyword search only" : isQuerying ? "Streaming" : support ?? "Ready"}
                 </Badge>
             </div>
 
@@ -968,6 +971,16 @@ function WhyAnswerPanel({
                         <p className="text-xs text-muted-foreground">{progress.detail}</p>
                     )}
                 </div>
+            )}
+
+            {!isQuerying && notFoundByKeywords && (
+                <Alert variant="warning">
+                    <AlertTriangle data-icon="inline-start" />
+                    <AlertTitle>The answer may still be in your documents</AlertTitle>
+                    <AlertDescription>
+                        Search ran without the embedding model, so it only looked for the words of your question.
+                    </AlertDescription>
+                </Alert>
             )}
 
             {!isQuerying && noEvidence && (

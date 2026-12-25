@@ -472,10 +472,12 @@ export type PipelineStep = {
 // 3.0: Grounding info for answers
 export type GroundingInfo = {
     grounded: boolean;
-    docs_used: number;
-    citations_kept: number;
-    chunks_dropped: number;
+    docs_used?: number;
+    citations_kept?: number;
+    chunks_dropped?: number;
     mode?: QueryMode;
+    // Search ran without the embedding model, so it only found the words of the question.
+    search_mode?: "keywords_only";
     no_evidence_response?: {
         found_evidence: boolean;
         message: string;

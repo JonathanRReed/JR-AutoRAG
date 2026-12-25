@@ -2428,11 +2428,13 @@ class HybridRetrievalEngine:
 
         query_norm = np.linalg.norm(query_embedding)
         if not np.isfinite(query_norm) or query_norm <= 0:
+            self._last_cache = {"embedding_cache": "skipped"}
             return []
 
         if embeddings.ndim == 2 and (
             query_embedding.ndim != 1 or len(query_embedding) != embeddings.shape[1]
         ):
+            self._last_cache = {"embedding_cache": "skipped"}  # vectors of another model: nothing was compared
             return []
 
         num_vecs = len(embeddings)

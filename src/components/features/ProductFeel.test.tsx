@@ -16,7 +16,7 @@ const { createRoot } = await (async () => {
     }
 })();
 
-const { ChatInterface } = await import("./ChatInterface");
+const { ChatInterface, WhyAnswerPanel } = await import("./ChatInterface");
 const { CommandPalette } = await import("./CommandPalette");
 const { IngestPanel } = await import("./IngestPanel");
 const { TraceLog } = await import("./TraceLog");
@@ -115,6 +115,8 @@ describe("Product feel & trust-first citation inspection", () => {
             ],
         }));
 
+        // The Markdown reader is loaded with the first answer.
+        for (let i = 0; i < 50 && !container.querySelector('button[aria-label^="Citation 1"]'); i += 1) await settle();
         const citationButton = container.querySelector('button[aria-label^="Citation 1"]') as HTMLButtonElement;
         expect(citationButton).not.toBeNull();
 
@@ -1304,4 +1306,40 @@ test("PDF page buttons are not offered when original pages are off", async () =>
     } finally {
         globalThis.fetch = originalFetch;
     }
+});
+
+describe("Keyword search only", () => {
+    const panel = async (grounding: Record<string, unknown> | undefined, sources: unknown[] = [{ id: "a", title: "Leave Policy" }]) => {
+        await render(createElement(WhyAnswerPanel, {
+            queryResult: { answer: "Text", chunks: [], sources, trace_id: "t", metrics: {}, steps: [], grounding } as never,
+            sources: sources as never,
+            queryMode: "grounded",
+            isQuerying: false,
+        }));
+        return container.textContent ?? "";
+    };
+
+    test("a search without the embedding model that finds nothing is not called No evidence", async () => {
+        for (const sources of [[], [{ id: "a", title: "Leave Policy" }]]) {
+            const text = await panel({ grounded: false, search_mode: "keywords_only", no_evidence_response: sources.length ? undefined : {} }, sources);
+            expect(text).toContain("Keyword search only");
+            expect(text).toContain("The answer may still be in your documents");
+            expect(text).not.toContain("No evidence");
+            await act(async () => root!.unmount());
+            root = null;
+        }
+    });
+
+    test("an answer found that way says so, and other answers don't", async () => {
+        const found = await panel({ grounded: true, search_mode: "keywords_only" });
+        expect(found).toContain("Keyword search only");
+        expect(found).not.toContain("may still be in your documents");
+        await act(async () => root!.unmount());
+        root = null;
+        expect(await panel(undefined)).not.toContain("Keyword search only");
+    });
+
+    test("with the embedding model, finding nothing is still No evidence", async () => {
+        expect(await panel({ grounded: false, no_evidence_response: {} }, [])).toContain("No evidence");
+    });
 });

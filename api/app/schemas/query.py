@@ -156,6 +156,14 @@ class QueryResponse(BaseModel):
     trace_id: str
     metrics: dict[str, Any]  # Allow strings like query_type
     confidence: dict[str, Any] | None = None
+    grounding: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Present when no evidence was found, or when search ran without the embedding model "
+            "(search_mode 'keywords_only'). 'grounded' is false when no answer was found; with "
+            "'keywords_only' the answer may still be in the documents."
+        ),
+    )
     steps: list[PipelineStepOut] = Field(default_factory=list)
     trace_bundle_available: bool | None = None
     conflicts: list[ConflictOut] = Field(default_factory=list)

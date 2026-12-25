@@ -74,6 +74,8 @@ class AnswerRequest:
     on_progress: Callable[[dict], None] | None = None
     # What the search uses. A follow-up question carries the question it follows.
     search_query: str = ""
+    # The searches of this question had no embeddings to compare, so they only found shared words.
+    keywords_only: bool = False
     steps: list[PipelineStep] = field(default_factory=list)
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     _started: float = field(default_factory=time.perf_counter)

@@ -113,7 +113,8 @@ async def test_a_right_refusal_is_not_a_failed_check(pipeline):
     result = await pipeline.answer(QUESTION)
     assert result["confidence"]["hallucination_pass"] is not False
     assert result["claim_verifications"] == []
-    assert "documents do not cover this" in result["confidence"]["reason"]
+    # This index has no embeddings, so the refusal can only be about the words of the question.
+    assert "found no answer, so there was nothing to check" in result["confidence"]["reason"]
 
 
 @pytest.mark.asyncio

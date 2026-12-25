@@ -62,7 +62,7 @@ from .pii_detector import (
 )
 from .planner import Planner, PlanStep
 from .providers import LLMProvider, OllamaProvider, ProviderError, ProviderFactory
-from .query_mode import QueryMode, build_no_evidence_answer
+from .query_mode import KEYWORDS_ONLY, KEYWORDS_ONLY_MESSAGE, QueryMode, build_no_evidence_answer
 from .ragas_eval import RAGASEvaluator
 from .research import follow_references, follow_up_query
 from .retrieval import HybridRetrievalEngine, RetrievalEngine
@@ -1808,9 +1808,15 @@ class Orchestrator:
                               if semantic_status == "unavailable" else
                               "I couldn't verify every claim against the cited passages. Review the sources or narrow the question.")
 
+        declined = check is not None and check.declined
+        # "The documents do not say" is more than a search by shared words can know.
+        not_found_by_keywords = declined and req.keywords_only
+        if not_found_by_keywords:
+            answer = KEYWORDS_ONLY_MESSAGE
         confidence = build_confidence_block(
             claims,
-            declined=check is not None and check.declined,
+            declined=declined,
+            keywords_only=req.keywords_only,
             check_failed=check is None or semantic_status == "unavailable",
             no_generator_reason=no_generator_reason,
             hallucination_pass=passed,
@@ -1880,12 +1886,14 @@ class Orchestrator:
             conflicts=[conflict.to_dict() for conflict in conflicts.structured_conflicts],
             claim_verifications=claims,
             confidence=confidence,
+            **({} if generation_failed else self._grounding(req, found=not not_found_by_keywords)),
         )
         result = redactor.result(self._attach_screening(result, report))
         result["trace_bundle_available"] = self._publish_trace_bundle(result, req, cache, confidence, citation_check)
         self._save_answer(req, cache, result, unusable=(
             "generation_failed" if generation_failed
-            else "verification_unavailable" if semantic_status == "unavailable" else None
+            else "verification_unavailable" if semantic_status == "unavailable"
+            else KEYWORDS_ONLY if not_found_by_keywords else None
         ))
         return result
 
@@ -2107,6 +2115,8 @@ class Orchestrator:
             chunks = [*chunks, *overviews, *graph_chunks]
             req.redactor.register_chunks(chunks)
             embedding_cache = [sub_query["embedding_cache"] for sub_query in sub_queries]
+            # What these searches did, not what is configured: "skipped" means no embeddings were compared.
+            req.keywords_only = bool(embedding_cache) and set(embedding_cache) == {"skipped"}
             step.details = {
                 "sub_queries": sub_queries,
                 "searches": total + len(absent),
@@ -2523,8 +2533,10 @@ class Orchestrator:
             ),
             corpus_chunk_count=len(getattr(self._retrieval, "_chunks", None) or []),
             search_terms_tried=[plan_step.query for plan_step in plan.steps],
+            keywords_only=req.keywords_only,
         )
-        req.note("no_evidence", {"mode": "grounded", "reason": "no_supporting_documents"}, "no_evidence")
+        reason = KEYWORDS_ONLY if req.keywords_only else "no_supporting_documents"
+        req.note("no_evidence", {"mode": "grounded", "reason": reason}, "no_evidence")
         result = self._finish(req, base["answer"], metrics=base["metrics"], grounding=base["grounding"])
         result["metrics"]["total_duration_ms"] = result["metrics"]["duration_ms"]
         return result
@@ -2537,7 +2549,9 @@ class Orchestrator:
         req.note("abstention", {"reason": reason, **abstention.details}, "abstained")
         shown = [self._public_chunk(chunk) for chunk in chunks[:5]]
         return self._finish(
-            req, self._abstention_rules.format_abstention_response(abstention, req.query, include_details=False),
+            req,
+            KEYWORDS_ONLY_MESSAGE if req.keywords_only
+            else self._abstention_rules.format_abstention_response(abstention, req.query, include_details=False),
             metrics={
                 "chunks": len(chunks),
                 "coverage": abstention.details.get("coverage_ratio", 0.0),
@@ -2553,7 +2567,15 @@ class Orchestrator:
             confidence=build_confidence_block(
                 [], no_generator_reason="The passages found were too weak to answer from, so no answer was written."
             ),
+            **self._grounding(req, found=False),
         )
+
+    @staticmethod
+    def _grounding(req: AnswerRequest, *, found: bool) -> dict[str, Any]:
+        """The response's ``grounding`` when the search only found shared words, and whether that gave an answer."""
+        if not req.keywords_only:
+            return {}
+        return {"grounding": {"grounded": found, "search_mode": KEYWORDS_ONLY}}
 
     def get_trace_bundle(self) -> TraceBundle | None:
         """Get the last trace bundle for export (E1 requirement).
