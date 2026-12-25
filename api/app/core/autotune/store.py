@@ -276,10 +276,16 @@ class ExamStore:
         return [tuple(r) for r in self._rows(
             "SELECT document_id, start, end FROM passages WHERE status = 'waiting' ORDER BY position")]
 
-    def unheard_passages(self) -> set[tuple[str, int, int]]:
-        """Waiting passages that an earlier build stopped at."""
-        return {tuple(r) for r in self._rows(
-            "SELECT document_id, start, end FROM passages WHERE status = 'waiting' AND reason != ''")}
+    def unheard_passages(self) -> dict[tuple[str, int, int], str]:
+        """Waiting passages that have gone without a usable reply, and why."""
+        return {tuple(r[:3]): r[3] for r in self._rows(
+            "SELECT document_id, start, end, reason FROM passages WHERE status = 'waiting' AND reason != ''")}
+
+    def heard_passages(self, no_reply: str) -> list[tuple[str, int, int]]:
+        """Passages the model has replied about, those that gave a question first."""
+        return [tuple(r) for r in self._rows(
+            "SELECT document_id, start, end FROM passages WHERE status = 'written' "
+            "OR (status = 'dropped' AND reason != ?) ORDER BY status DESC, position", (no_reply,))]
 
     def forget_plans(self) -> None:
         """Drop the passages nobody has tried yet, so that the next plan is drawn from every document."""

@@ -41,7 +41,7 @@ from ..embedding_profiles import (
 from .cache import get_cache_manager
 from .chunking import Chunk, ChunkingStrategy, get_chunker
 from .documents import Document, DocumentStore
-from .markdown_text import is_markdown_upload
+from .markdown_text import uses_hash_headings
 from .hierarchy import DocumentTree
 from .paths import data_path
 from .secrets_vault import get_secrets_vault
@@ -1963,7 +1963,7 @@ class HybridRetrievalEngine:
             for doc in docs:
                 if not doc.text.strip():
                     continue
-                tree = hb.build(doc.text, doc.id, doc.title, hash_headings=not is_markdown_upload(doc.metadata))
+                tree = hb.build(doc.text, doc.id, doc.title, hash_headings=uses_hash_headings(doc.metadata))
                 doc_chunks = [c for did, c in new_chunks if did == doc.id]
                 hb.associate_chunks(tree, doc_chunks, doc.text)
                 with self._index_lock:
@@ -2321,7 +2321,7 @@ class HybridRetrievalEngine:
             idx, doc = idx_doc
             if on_progress:
                 on_progress("building_hierarchy", idx, len(docs))
-            tree = hb.build(doc.text, doc.id, doc.title, hash_headings=not is_markdown_upload(doc.metadata))
+            tree = hb.build(doc.text, doc.id, doc.title, hash_headings=uses_hash_headings(doc.metadata))
             doc_chunks = chunks_by_doc.get(doc.id, [])
             hb.associate_chunks(tree, doc_chunks, doc.text)
             return doc.id, tree

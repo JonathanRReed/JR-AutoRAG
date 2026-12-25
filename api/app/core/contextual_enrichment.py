@@ -346,7 +346,7 @@ Summary:"""
             title = heading_match.group(1).strip()
         else:
             first_line = document_text.split('\n', 1)[0].strip()
-            if len(first_line) < 100:
+            if len(first_line) < 100 and (hash_headings or not re.match(r'^#{1,6}[ \t]+', first_line)):
                 title = first_line
 
         if filename and (not title or self._names_one_part(title, document_text, hash_headings)):
