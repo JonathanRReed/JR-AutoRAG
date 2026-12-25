@@ -93,6 +93,29 @@ def test_public_recursive_config_rejects_invalid_overlap(size, overlap):
         RetrievalDefaults(chunking_strategy="recursive", chunk_size=size, chunk_overlap=overlap)
 
 
+def test_semantic_chunker_does_not_split_initials_or_abbreviations_and_breaks_at_references():
+    text = (
+        "[3] A. Smith and B. Jones, \"Harbour Tides,\" Journal of Ports, Vol. 12, No. 3, 2020, pp. 10-18. "
+        "[http://example.org/3](http://example.org/3)\n\n"
+        "[4] N. McKeown, T. Anderson, H. Balakrishnan, G. Parulkar, L. Peterson, J. Rexford, and S. Shenker, "
+        "\"OpenFlow,\" Vol. 38, No. 2, pp. 69-74. "
+        "[http://example.org/4](http://example.org/4) "
+        "[5] F. J. Del Gomez and M. R. Palacin, \"Storage Systems,\" Journal of Energy, 2021."
+    )
+    chunks = get_chunker("semantic", target_size=220, overlap=0).chunk(text)
+    assert len(chunks) >= 2
+    for chunk in chunks:
+        assert text[chunk.start_char:chunk.end_char] == chunk.text
+    # Reference [4] is kept intact without cutting after "J." or "Vol." or "No."
+    assert any(
+        "[4] N. McKeown, T. Anderson, H. Balakrishnan, G. Parulkar, L. Peterson, J. Rexford" in c.text
+        and "Vol. 38, No. 2, pp. 69-74." in c.text
+        for c in chunks
+    )
+    # Reference [5] starts cleanly after the markdown link without cutting after "F. J." or "M. R."
+    assert any("[5] F. J. Del Gomez and M. R. Palacin" in c.text for c in chunks)
+
+
 def test_recursive_default_and_explicit_small_nonoverlapping_sizes_are_valid():
     from app.core.chunking import RecursiveChunker
 
