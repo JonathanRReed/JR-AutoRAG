@@ -1,0 +1,630 @@
+"""Tests for optional darkline PDF extraction, safety limits, and Markdown handling."""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import logging
+import os
+import stat
+import sys
+import textwrap
+import time
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from PIL import Image, ImageDraw, ImageFont
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+from app.core import darkline, ocr, paths
+from app.core.document_parser import _blocks_from_markdown, build_preview_from_document_metadata
+from app.core.documents import DocumentStore
+from app.core.ingest import IngestPipeline
+from app.core.ocr import pdf_read_session
+from app.core.pdf_pages import PdfPage, needs_ocr
+
+REAL_DARKLINE = Path.home() / ".t3/projects/jr-autorag-nextgen/tools/darkline-1.5.14/x/darkline"
+REAL_SAMPLE_DIR = Path.home() / ".t3/projects/jr-autorag-nextgen/data/olmocr-dev-few"
+COVER = "Annual report of the harbour office. " * 18
+
+
+@pytest.fixture(autouse=True)
+def _clean_darkline_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.delenv(darkline.DARKLINE_PATH_ENV, raising=False)
+    monkeypatch.setenv("JR_DATA_DIR", str(tmp_path / "data"))
+    paths.set_active_data_dir(None)
+    darkline.reset_darkline_cache()
+    yield
+    paths.set_active_data_dir(None)
+    darkline.reset_darkline_cache()
+
+
+def typed_page(writer: PdfWriter, text: str) -> None:
+    page = writer.add_blank_page(width=612, height=792)
+    font = DictionaryObject({
+        NameObject("/Type"): NameObject("/Font"),
+        NameObject("/Subtype"): NameObject("/Type1"),
+        NameObject("/BaseFont"): NameObject("/Helvetica"),
+    })
+    page[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/Font"): DictionaryObject({NameObject("/F1"): font}),
+    })
+    stream = DecodedStreamObject()
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    lines = [escaped[i : i + 80] for i in range(0, len(escaped), 80)] or [""]
+    stream.set_data(("BT /F1 11 Tf 14 TL 60 720 Td " + " ".join(f"({line}) Tj T*" for line in lines) + " ET").encode())
+    page[NameObject("/Contents")] = writer._add_object(stream)
+
+
+def scanned_page(writer: PdfWriter, text: str) -> None:
+    image = Image.new("L", (1240, 1754), 255)
+    ImageDraw.Draw(image).multiline_text((120, 200), text, fill=0, font=ImageFont.load_default(size=40), spacing=20)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PDF", resolution=150)
+    writer.append(io.BytesIO(buffer.getvalue()))
+
+
+def make_pdf(*pages: tuple[str, str]) -> bytes:
+    writer = PdfWriter()
+    for kind, text in pages:
+        if kind == "typed":
+            typed_page(writer, text)
+        elif kind == "scan":
+            scanned_page(writer, text)
+        else:
+            writer.add_blank_page(width=612, height=792)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def make_fake_darkline(tmp_path: Path, body: str, *, name: str = "fake_darkline") -> Path:
+    script = tmp_path / name
+    script.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body).lstrip(), encoding="utf-8")
+    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return script
+
+
+def extract_pdf(content: bytes, policy: str = "off") -> tuple[str, dict[str, str], list[PdfPage]]:
+    pages: list[PdfPage] = []
+    pipeline = IngestPipeline(Mock(), Mock())
+    text, meta = pipeline._extract_text_with_metadata(content, {"filename": "sample.pdf", "ocr_policy": policy}, pages)
+    return text, meta, pages
+
+
+def test_missing_darkline_uses_builtin_reader():
+    content = make_pdf(("typed", COVER))
+    text, meta, pages = extract_pdf(content)
+    assert "harbour office" in text
+    assert meta["extraction_engine"] == "pypdf"
+    assert pages[0].engine == "pypdf"
+
+
+def test_wrong_checksum_refuses_to_run_and_falls_back(tmp_path: Path, caplog: pytest.LogCaptureFixture):
+    marker = tmp_path / "should_not_run.txt"
+    managed = paths.data_path("tools", "darkline")
+    managed.parent.mkdir(parents=True, exist_ok=True)
+    managed.write_text(
+        f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n",
+        encoding="utf-8",
+    )
+    managed.chmod(0o755)
+
+    with caplog.at_level(logging.WARNING, logger="app.core.darkline"):
+        text, meta, pages = extract_pdf(make_pdf(("typed", COVER)))
+
+    assert not marker.exists()
+    assert meta["extraction_engine"] == "pypdf"
+    assert pages[0].engine == "pypdf"
+    assert "harbour office" in text
+    assert any("checksum" in record.message.lower() for record in caplog.records)
+
+
+def test_checksum_is_verified_once_per_app_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    managed = paths.data_path("tools", "darkline")
+    managed.parent.mkdir(parents=True, exist_ok=True)
+    managed.write_text(
+        f"#!{sys.executable}\nimport json\nprint(json.dumps({{'pages': [1], 'content': '<!-- page 1 -->\\n\\n{COVER}'}}))\n",
+        encoding="utf-8",
+    )
+    managed.chmod(0o755)
+    real_hash = darkline.sha256_file(managed)
+    release = darkline.DarklineRelease("test", "test.tar.gz", "0" * 64, real_hash)
+    monkeypatch.setattr(darkline, "current_release", lambda **_: release)
+
+    hash_calls = 0
+    original_sha256 = darkline.sha256_file
+
+    def counting_sha256(path: Path) -> str:
+        nonlocal hash_calls
+        hash_calls += 1
+        return original_sha256(path)
+
+    monkeypatch.setattr(darkline, "sha256_file", counting_sha256)
+    assert darkline.resolve_darkline_binary() == managed.resolve()
+    assert darkline.resolve_darkline_binary() == managed.resolve()
+    assert hash_calls == 1
+
+
+def test_crash_falls_back_with_one_log_line_and_no_document_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    secret_phrase = "CONFIDENTIAL_HARBOUR_LEDGER_99182"
+    fake = make_fake_darkline(
+        tmp_path,
+        f"""
+        import sys
+        sys.stderr.write("fatal crash near {secret_phrase}\\n")
+        sys.exit(2)
+        """,
+    )
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+
+    with caplog.at_level(logging.WARNING, logger="app.core.darkline"):
+        text, meta, _ = extract_pdf(make_pdf(("typed", f"{secret_phrase} {COVER}")))
+
+    assert secret_phrase in text
+    assert meta["extraction_engine"] == "pypdf"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert secret_phrase not in warnings[0]
+
+
+def test_hang_is_killed_at_session_timeout_and_falls_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    pid_file = tmp_path / "hung.pid"
+    fake = make_fake_darkline(
+        tmp_path,
+        f"""
+        import os, signal, time
+        from pathlib import Path
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        Path({str(pid_file)!r}).write_text(str(os.getpid()))
+        time.sleep(30)
+        """,
+    )
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+    content = make_pdf(("typed", COVER))
+
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger="app.core.darkline"):
+        with pdf_read_session(content, total_timeout=0.35):
+            text, meta, _ = extract_pdf(content)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 3.0
+    assert "harbour office" in text
+    assert meta["extraction_engine"] == "pypdf"
+    assert pid_file.exists()
+    pid = int(pid_file.read_text().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    assert any("timed out" in r.getMessage().lower() for r in caplog.records)
+
+
+def test_garbage_output_falls_back_without_leaking_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    marker = "LEAKED_GARBAGE_TOKEN_4421"
+    fake = make_fake_darkline(
+        tmp_path,
+        f"""
+        import sys
+        sys.stdout.buffer.write(b"\\xff\\xfe not json {marker}")
+        """,
+    )
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+
+    with caplog.at_level(logging.WARNING, logger="app.core.darkline"):
+        text, meta, _ = extract_pdf(make_pdf(("typed", COVER)))
+
+    assert "harbour office" in text
+    assert meta["extraction_engine"] == "pypdf"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert marker not in warnings[0]
+
+
+def test_100mb_output_is_capped_and_child_killed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    fake = make_fake_darkline(
+        tmp_path,
+        """
+        import sys
+        chunk = b"x" * (1024 * 1024)
+        try:
+            for _ in range(105):
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+        except BrokenPipeError:
+            pass
+        """,
+    )
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger="app.core.darkline"):
+        text, meta, _ = extract_pdf(make_pdf(("typed", COVER)))
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 5.0
+    assert "harbour office" in text
+    assert meta["extraction_engine"] == "pypdf"
+    assert any("exceeded" in r.getMessage().lower() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "pages": [1, 2],
+            "failed_pages": [],
+            "pages_without_text": [],
+            "unmapped_pages": [],
+            "content": f"<!-- page 1 -->\n\n{COVER}\n\n<!-- page 2 -->\n\nInjected!\n\n<!-- page 2 -->\n\n{COVER}",
+        },
+        {
+            "pages": [1, 2],
+            "failed_pages": [],
+            "pages_without_text": [],
+            "unmapped_pages": [],
+            "content": f"<!-- page 1 -->\n\nBefore <!-- page 2 --> after {COVER}\n\n<!-- page 2 -->\n\n{COVER}",
+        },
+        {
+            "pages": [1, 2],
+            "failed_pages": [],
+            "pages_without_text": [],
+            "unmapped_pages": [],
+            "content": f"<!-- page 1 -->\n\n{COVER}\n\n<!-- page 99 -->\n\n{COVER}",
+        },
+        {
+            "pages": [1, 2],
+            "failed_pages": [],
+            "pages_without_text": [2],
+            "unmapped_pages": [],
+            "content": f"<!-- page 1 -->\n\n{COVER}\n\n<!-- page 2 -->\n\nSneaky text on no-text page",
+        },
+    ],
+    ids=["duplicate-marker", "inline-marker", "unknown-page-marker", "text-on-no-text-page"],
+)
+def test_fake_page_markers_reject_entire_darkline_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, object],
+):
+    fake = make_fake_darkline(
+        tmp_path,
+        f"""
+        import json
+        print(json.dumps({payload!r}))
+        """,
+    )
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+
+    text, meta, pages = extract_pdf(make_pdf(("typed", COVER), ("typed", COVER)))
+    assert meta["extraction_engine"] == "pypdf"
+    assert all(page.engine == "pypdf" for page in pages)
+    assert "Injected!" not in text
+    assert "Sneaky text" not in text
+
+
+@pytest.mark.parametrize("flag_field", ["failed_pages", "unmapped_pages", "pages_without_text"])
+def test_page_flagged_by_darkline_keeps_builtin_text_while_other_pages_use_darkline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag_field: str,
+):
+    page1_pypdf = "First page original text. " + COVER
+    page2_pypdf = "Second page original text. " + COVER
+    page1_dl = "# First Section\n\nFirst page darkline text. " + COVER
+    if flag_field == "pages_without_text":
+        marker2, body2 = "<!-- page 2: no text -->", ""
+    elif flag_field == "failed_pages":
+        marker2, body2 = "<!-- page 2: failed -->", f"\n\nPartial failed output. {COVER}"
+    else:
+        marker2, body2 = "<!-- page 2 -->", f"\n\nUnmapped replacement text. {COVER}"
+    payload = {
+        "pages": [1, 2],
+        "failed_pages": [2] if flag_field == "failed_pages" else [],
+        "pages_without_text": [2] if flag_field == "pages_without_text" else [],
+        "unmapped_pages": [2] if flag_field == "unmapped_pages" else [],
+        "content": f"<!-- page 1 -->\n\n{page1_dl}\n\n{marker2}{body2}",
+    }
+    fake = make_fake_darkline(tmp_path, f"import json\nprint(json.dumps({payload!r}))\n")
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+
+    text, meta, pages = extract_pdf(make_pdf(("typed", page1_pypdf), ("typed", page2_pypdf)))
+    assert pages[0].engine == "darkline"
+    assert pages[1].engine == "pypdf"
+    assert "First page darkline text." in pages[0].text
+    assert "Second page original text." in pages[1].text
+    assert meta["extraction_engine"] == "darkline,pypdf"
+    assert "Second page original text." in text
+
+
+def test_fewer_letters_keeps_builtin_text_while_stripped_running_head_keeps_darkline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    page1_pypdf = "Running Head Page 1. " + ("Body sentence about harbour berths and tides. " * 10)
+    page2_pypdf = "Running Head Page 2. " + ("Detailed ledger entries for summer moorings. " * 10)
+    # Page 1 drops only the running head (~95% kept -> accept darkline).
+    page1_dl = "Body sentence about harbour berths and tides. " * 10
+    # Page 2 drops over half the letters (~25% kept -> reject darkline, keep pypdf).
+    page2_dl = "Detailed ledger entries for summer moorings. " * 2
+
+    payload = {
+        "pages": [1, 2],
+        "failed_pages": [],
+        "pages_without_text": [],
+        "unmapped_pages": [],
+        "content": f"<!-- page 1 -->\n\n{page1_dl}\n\n<!-- page 2 -->\n\n{page2_dl}",
+    }
+    fake = make_fake_darkline(tmp_path, f"import json\nprint(json.dumps({payload!r}))\n")
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+
+    _, meta, pages = extract_pdf(make_pdf(("typed", page1_pypdf), ("typed", page2_pypdf)))
+    assert pages[0].engine == "darkline"
+    assert pages[1].engine == "pypdf"
+    assert "Running Head Page 1" not in pages[0].text
+    assert "Running Head Page 2" in pages[1].text
+    assert meta["extraction_engine"] == "darkline,pypdf"
+
+
+def test_mixed_typed_and_scanned_pdf_runs_darkline_once_and_preserves_ocr_and_states(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    calls_file = tmp_path / "calls.txt"
+    page1_dl = "# Harbour Schedule\n\n| Dock | Fee |\n| --- | --- |\n| North | 340 |\n\n" + COVER
+    payload = {
+        "pages": [1, 2, 3],
+        "failed_pages": [],
+        "pages_without_text": [2, 3],
+        "unmapped_pages": [],
+        "content": f"<!-- page 1 -->\n\n{page1_dl}\n\n<!-- page 2: no text -->\n\n<!-- page 3: no text -->",
+    }
+    fake = make_fake_darkline(
+        tmp_path,
+        f"""
+        import json
+        from pathlib import Path
+        with Path({str(calls_file)!r}).open("a") as f:
+            f.write("call\\n")
+        print(json.dumps({payload!r}))
+        """,
+    )
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+    monkeypatch.setattr(ocr, "_render_page", lambda *args, **kwargs: Image.new("L", (100, 100)))
+    monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
+    monkeypatch.setattr(
+        ocr.TesseractOCRProvider,
+        "read_page",
+        lambda self, image: ocr.OCRPage("Scanned mooring receipt 340 euros", 0.88, "dedicated_ocr", "tesseract"),
+    )
+
+    content = make_pdf(("typed", COVER), ("scan", "Mooring receipt"), ("blank", ""))
+    text, meta, pages = extract_pdf(content, policy="auto")
+
+    assert len(calls_file.read_text().splitlines()) == 1
+    assert [(p.number, p.state, p.engine) for p in pages] == [
+        (1, "text", "darkline"),
+        (2, "ocr", "tesseract"),
+        (3, "blank", "pypdf"),
+    ]
+    assert meta["extraction_engine"] == "darkline,tesseract"
+    assert meta["pages_ocr"] == "2"
+    assert meta["pages_blank"] == "3"
+    assert "pages_unread" not in meta
+    assert "| North | 340 |" in text
+    assert "Scanned mooring receipt 340 euros" in text
+
+
+def test_darkline_child_sees_clean_env_empty_cwd_and_absolute_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    report_file = tmp_path / "env_report.json"
+    fake = make_fake_darkline(
+        tmp_path,
+        f"""
+        import json, os, sys
+        from pathlib import Path
+        Path({str(report_file)!r}).write_text(json.dumps({{
+            "env": dict(os.environ),
+            "cwd": os.getcwd(),
+            "cwd_entries": os.listdir(os.getcwd()),
+            "argv": sys.argv,
+        }}))
+        print(json.dumps({{
+            "pages": [1],
+            "failed_pages": [],
+            "pages_without_text": [],
+            "unmapped_pages": [],
+            "content": "<!-- page 1 -->\\n\\n{COVER}",
+        }}))
+        """,
+    )
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-secret-anthropic")
+    monkeypatch.setenv("AUTORAG_API_KEYS", "admin-secret-key")
+    monkeypatch.setenv("HF_TOKEN", "hf-secret-token")
+
+    _, meta, _ = extract_pdf(make_pdf(("typed", COVER)))
+    assert meta["extraction_engine"] == "darkline"
+
+    report = json.loads(report_file.read_text(encoding="utf-8"))
+    child_env = report["env"]
+    for secret_key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AUTORAG_API_KEYS", "HF_TOKEN"):
+        assert secret_key not in child_env
+    assert "sk-secret" not in json.dumps(child_env)
+    assert "admin-secret-key" not in json.dumps(child_env)
+    assert report["cwd_entries"] == []
+    assert Path(report["argv"][-1]).is_absolute()
+    assert report["argv"][1:-1] == [
+        "export",
+        "--to",
+        "md",
+        "--ocr",
+        "off",
+        "--images",
+        "none",
+        "--page-markers",
+        "--no-cache",
+        "--json",
+    ]
+
+
+def test_markdown_headings_tables_and_unescaped_signs_arrive_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    rows = "\n".join(
+        f"| Berth {i:02d} | {100 + i * 10} euros | Active dock slip for vessel class {i:02d} |"
+        for i in range(1, 26)
+    )
+    darkline_md = (
+        "# Harbour Rules\n\n"
+        "Use `file\\_name` for people\\* and keep values &lt; 500 &amp; &gt; 0 \\[see note\\]. "
+        + ("Vessels entering the inner basin must register with the harbour master on arrival. " * 8)
+        + "\n\n## Small Tariff\n\n"
+        "| Kind | Fee |\n| --- | --- |\n| Dinghy | 80 |\n| Yacht | 340 |\n\n"
+        "## Large Berth Table\n\n"
+        "| Berth | Fee | Notes |\n| --- | --- | --- |\n"
+        f"{rows}\n"
+    )
+    payload = {
+        "pages": [1],
+        "failed_pages": [],
+        "pages_without_text": [],
+        "unmapped_pages": [],
+        "content": f"<!-- page 1 -->\n\n{darkline_md}",
+    }
+    fake = make_fake_darkline(tmp_path, f"import json\nprint(json.dumps({payload!r}))\n")
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+
+    # Source PDF has matching letter count so darkline is accepted.
+    pdf_bytes = make_pdf(("typed", darkline.clean_darkline_markdown(darkline_md)))
+    store = DocumentStore(tmp_path / "documents.db")
+    try:
+        pipeline = IngestPipeline(store, Mock())
+        pipeline._parser_router._prefer_docling = False
+        result = pipeline.ingest_file("harbour.pdf", pdf_bytes, {"ocr_policy": "off"}, sync=True)
+        doc = store.get(result.document_id)
+        assert doc is not None
+
+        # Escaped signs are unescaped before storage and search.
+        assert "file_name" in doc.text
+        assert "file\\_name" not in doc.text
+        assert "people*" in doc.text
+        assert "people\\*" not in doc.text
+        assert "< 500 & > 0 [see note]" in doc.text
+        assert "&lt;" not in doc.text
+        assert "\\[" not in doc.text
+
+        # Headings became sections and preview blocks kept headings and tables.
+        assert doc.metadata["extraction_engine"] == "darkline"
+        assert "Section: Harbour Rules" in doc.text
+        assert "Section: Small Tariff" in doc.text
+        assert "Section: Large Berth Table" in doc.text
+
+        preview = build_preview_from_document_metadata(doc.metadata, doc.text)
+        block_types = [b["type"] for b in preview["blocks"]]
+        assert "heading" in block_types
+        assert "table" in block_types
+        assert preview["parser_engine"] == "darkline"
+
+        # Small table stayed whole in one chunk; large table split by rows keeping its header row.
+        raw_chunks = pipeline._chunk(darkline.clean_darkline_markdown(darkline_md), target=800)
+        small_chunks = [c for c in raw_chunks if "| Dinghy | 80 |" in c]
+        assert len(small_chunks) == 1
+        assert "| Kind | Fee |" in small_chunks[0]
+        assert "| Yacht | 340 |" in small_chunks[0]
+
+        large_chunks = [c for c in raw_chunks if "| Berth " in c and "Active dock slip" in c]
+        assert len(large_chunks) >= 2
+        for chunk in large_chunks:
+            assert "| Berth | Fee | Notes |\n| --- | --- | --- |" in chunk
+        # Every continuation chunk of the large table still got its section header in stored text.
+        assert doc.text.count("---\n| Berth | Fee | Notes |\n| --- | --- | --- |") == len(large_chunks)
+        for chunk in large_chunks:
+            idx = doc.text.index(chunk)
+            header_slice = doc.text[max(0, idx - 220) : idx]
+            assert "Section: Large Berth Table" in header_slice
+    finally:
+        store.close()
+
+
+def test_blocks_from_markdown_splits_single_newline_headings_and_tables():
+    md = "Lead line\n# Heading One\nIntro\n| A | B |\n| --- | --- |\n| 1 | 2 |\nAfter"
+    blocks = _blocks_from_markdown(md, hash_headings=True, page=2)
+    assert [(b.type, b.text, b.page, b.metadata.get("heading_path")) for b in blocks] == [
+        ("text", "Lead line", 2, []),
+        ("heading", "Heading One", 2, ["Heading One"]),
+        ("text", "Intro", 2, ["Heading One"]),
+        ("table", "| A | B |\n| --- | --- |\n| 1 | 2 |", 2, ["Heading One"]),
+        ("text", "After", 2, ["Heading One"]),
+    ]
+
+
+def test_typed_darkline_table_page_does_not_flip_into_needs_ocr():
+    # A page with a drawn table whose Markdown border characters lower readable/visible ratio.
+    table = "| A | B | C |\n| --- | --- | --- |\n" + "| 1 | 2 | 3 |\n" * 12
+    page = PdfPage(1, table, drawn=True, engine="darkline")
+    assert not needs_ocr(page, threshold=0.65, min_characters=80)
+
+
+def test_sync_script_reports_windows_clearly(capsys: pytest.CaptureFixture[str], tmp_path: Path):
+    script_path = Path(__file__).resolve().parents[3] / "scripts" / "sync-darkline.py"
+    spec = importlib.util.spec_from_file_location("test_sync_darkline", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    rc = mod.sync_darkline(system="Windows", machine="AMD64", data_dir=tmp_path)
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "not on Windows yet" in captured.out
+
+
+@pytest.mark.skipif(not REAL_DARKLINE.is_file(), reason="real darkline 1.5.14 binary not present")
+def test_real_darkline_reads_sample_pdf(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    release = darkline.current_release()
+    assert release is not None
+    assert darkline.sha256_file(REAL_DARKLINE) == release.binary_sha256
+
+    sample_pdf = REAL_SAMPLE_DIR / "027c390510b2fd3364f5a382f2bc304af018_page_3_pg1.pdf"
+    if not sample_pdf.is_file():
+        pytest.skip("sample PDF not present")
+
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(REAL_DARKLINE))
+    store = DocumentStore(tmp_path / "documents.db")
+    try:
+        pipeline = IngestPipeline(store, Mock())
+        pipeline._parser_router._prefer_docling = False
+        result = pipeline.ingest_file(sample_pdf.name, sample_pdf.read_bytes(), {"ocr_policy": "off"}, sync=True)
+        doc = store.get(result.document_id)
+        assert doc is not None
+        assert doc.metadata["extraction_engine"] == "darkline"
+        assert "\\_" not in doc.text
+        assert "\\*" not in doc.text
+        assert "&lt;" not in doc.text
+        preview = build_preview_from_document_metadata(doc.metadata, doc.text)
+        assert preview["parser_engine"] == "darkline"
+        assert "table" in [b["type"] for b in preview["blocks"]]
+    finally:
+        store.close()
