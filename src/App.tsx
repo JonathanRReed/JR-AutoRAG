@@ -2315,7 +2315,6 @@ export function App() {
                       <ProviderCarousel
                         key={currentScope().generation}
                         config={config}
-                        setConfig={setConfig}
                         isSavingConfig={isSavingConfig}
                         handleSaveConfig={handleSaveConfig}
                         persistConfig={persistConfig}
@@ -2335,6 +2334,9 @@ export function App() {
                       <ProviderConfig
                         key={currentScope().generation}
                         config={config}
+                        apiBaseUrl={baseUrl}
+                        apiKey={apiKey}
+                        isConnected={isConnected}
                         setConfig={setConfig}
                         updateDeploymentProfile={updateDeploymentProfile}
                         piiRedaction={piiRedaction}
