@@ -6,8 +6,8 @@
 
 - **You can give out a key that is not an administrator.** Keys in the new settings `AUTORAG_READ_KEYS` and `AUTORAG_WRITE_KEYS` can read and ask, or also add documents. They see only the documents open to them. **On upgrade:** keys in `AUTORAG_API_KEYS` keep working and keep all rights, so move a key to one of the new settings if its holder should have less. `SECURITY.md` lists what each kind can do.
 - **Pages that show text, titles or folder names from every document need a key with all rights:** the graph and tree data, the corpus report, the watched folders, the detailed health report with its live stream, and the questions inside a test set.
-- **A damaged access file stops the API from starting.** The message names the file, which stays as it is, so you can repair it or put back a copy. If the file is missing while keys are required, the log says so at start.
-- **A new document has its access rule before anyone can open it.** The rule used to be written after the document was indexed.
+- **A damaged access file stops the API from starting.** The message names the file, which stays as it is, so you can repair it or put back a copy. While keys are required, each start logs how many documents have no rule and can be read by every key.
+- **A new document has its access rule before anyone can open it.** The rule used to be written after the document was indexed. A document added while all others are deleted keeps its rule.
 
 ### The web server serves the console and nothing else
 

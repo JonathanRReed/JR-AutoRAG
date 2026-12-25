@@ -143,12 +143,44 @@ def test_the_access_rule_is_there_before_the_document_is(env, monkeypatch) -> No
         assert rule is not None and not rule.is_public, title
 
 
-def test_a_start_with_keys_and_documents_but_no_access_file_says_so(env, monkeypatch, tmp_path, caplog) -> None:
+def test_every_start_says_how_many_documents_any_key_can_read(env, monkeypatch, tmp_path, caplog) -> None:
     client, container = env
-    client.post("/documents/text", json={"title": "Memo", "text": "First text.", "sync": True})
-    _keys(monkeypatch)
+    add = {"title": "Memo", "text": "First text.", "sync": True}
+    client.post("/documents/text", json=add)
+    ann, _ = _keys(monkeypatch)
     ServiceContainer(base_path=tmp_path / "data")
-    assert "no access file" not in caplog.text
+    assert "every key can read them" not in caplog.text
+
     document_acl.get_acl_store()._path.unlink()
+    monkeypatch.setattr(document_acl, "_acl_store", ACLStore(tmp_path / "document_acls.json"))
+    monkeypatch.setattr(document_acl, "_acl_enforcer", None)
+    # Adding a document makes a new access file. The first document is still open to all.
+    client.post("/documents/text", json={**add, "title": "Later"}, headers={"X-API-Key": ann})
+    assert document_acl.get_acl_store()._path.exists()
     ServiceContainer(base_path=tmp_path / "data")
-    assert "every key can read every document already here" in caplog.text
+    assert "1 stored documents have no access rule, so every key can read them" in caplog.text
+
+
+def test_a_document_added_during_delete_all_keeps_its_rule(env, monkeypatch) -> None:
+    client, container = env
+    client.post("/documents/text", json={"title": "Old", "text": "Old text.", "sync": True})
+    old_id = container.document_store.get_by_title("Old").id
+    ann, bob = _keys(monkeypatch)
+    admin, _ = auth_module._auth_instance.generate_key("owner", scopes=["read", "write", "admin"])
+    clear = container.document_store.clear
+
+    def clear_then_ann_uploads():
+        deleted = clear()
+        added = client.post(
+            "/documents/text", json={"title": "Ann's notes", "text": "Ann's private salary notes.", "sync": True},
+            headers={"X-API-Key": ann},
+        )
+        assert added.status_code == 200
+        return deleted
+
+    monkeypatch.setattr(container.document_store, "clear", clear_then_ann_uploads)
+    assert client.delete("/documents", headers={"X-API-Key": admin}).status_code == 204
+
+    titles = {key: [doc["title"] for doc in client.get("/documents", headers={"X-API-Key": key}).json()] for key in (ann, bob)}
+    assert titles == {ann: ["Ann's notes"], bob: []}
+    assert document_acl.get_acl_store().get(old_id) is None

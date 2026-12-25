@@ -16,6 +16,7 @@ import logging
 import os
 import tempfile
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -226,10 +227,6 @@ class ACLStore:
             Path(tmp).unlink(missing_ok=True)
             raise
 
-    def exists(self) -> bool:
-        """Whether any rule was ever saved."""
-        return self._path.exists()
-
     def get(self, document_id: str) -> DocumentACL | None:
         """Get ACL for a document."""
         return self._acls.get(document_id)
@@ -246,6 +243,12 @@ class ACLStore:
                 self._replace({key: acl for key, acl in self._acls.items() if key != document_id})
                 return True
             return False
+
+    def delete_all(self, document_ids: Iterable[str]) -> None:
+        """Delete the ACLs of these documents in one write."""
+        gone = set(document_ids)
+        with self._write_lock:
+            self._replace({key: acl for key, acl in self._acls.items() if key not in gone})
 
     def clear(self) -> None:
         """Delete all ACLs."""

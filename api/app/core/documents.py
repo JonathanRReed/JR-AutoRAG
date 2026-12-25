@@ -556,8 +556,10 @@ class DocumentStore:
                 del self._title_index[self._normalize_title(doc.title)]
             return True
 
-    def clear(self) -> None:
+    def clear(self) -> list[str]:
+        """Delete every document and return the ids that were deleted."""
         with self._lock:
+            deleted = [str(row["id"]) for row in self._conn.execute("SELECT id FROM documents")]
             self._conn.execute("DELETE FROM documents")
             self._conn.execute("DELETE FROM document_trust")
             self._conn.execute("DELETE FROM document_scans")
@@ -574,6 +576,7 @@ class DocumentStore:
             if self._legacy_json_path and self._legacy_json_path.exists():
                 with contextlib.suppress(Exception):
                     self._legacy_json_path.unlink()
+            return deleted
 
     def _current_text(self, doc_id: str) -> str | None:
         row = self._conn.execute("SELECT text FROM documents WHERE id = ?", (doc_id,)).fetchone()

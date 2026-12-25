@@ -639,7 +639,11 @@ Before deploying to production:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `AUTORAG_AUTH_ENABLED` | `false` | Enable API key authentication |
-| `AUTORAG_API_KEYS` | (none) | Comma-separated API keys |
+| `AUTORAG_API_KEYS` | (none) | Comma-separated API keys with all rights |
+| `AUTORAG_WRITE_KEYS` | (none) | Comma-separated keys that can ask questions and add documents |
+| `AUTORAG_READ_KEYS` | (none) | Comma-separated keys that can only read and ask questions |
+| `AUTORAG_ACL_NEW_DOC_PUBLIC` | `false` when keys are required | `true` lets every key read each new document |
+| `AUTORAG_ACL_DEFAULT_PUBLIC` | `true` | `false` closes documents that have no access rule to every key without all rights |
 | `AUTORAG_ALLOWED_ORIGINS` | localhost only | CORS allowed origins |
 | `AUTORAG_EXPOSE` | `false` | Allow non-localhost binding |
 | `AUTORAG_RATE_LIMIT_ENABLED` | `true` | Enable rate limiting |

@@ -614,12 +614,13 @@ def delete_all_documents(
     if auth_enabled and "admin" not in scopes:
         raise HTTPException(status_code=403, detail="Admin scope required to delete all documents")
 
-    count = len(container.document_store.list())
-    container.document_store.clear()
+    deleted = container.document_store.clear()
+    count = len(deleted)
     _forget_derived_at_once(container)
     cleared = _clean_up_after_delete(
         container,
-        remove_acls=lambda: get_acl_store().clear(),
+        # Only these: a document added just after the delete keeps its rule.
+        remove_acls=lambda: get_acl_store().delete_all(deleted),
         remove_artifacts=[lambda: container.ingest.remove_document_artifacts()],
     )
     audit_trail.record(request, AuditAction.DELETE, {"all_documents": True, "count": count, **cleared})
