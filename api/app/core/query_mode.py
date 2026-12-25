@@ -27,6 +27,17 @@ class QueryMode(str, Enum):
     Still prioritizes corpus evidence but can supplement with world knowledge."""
 
 
+KEYWORDS_ONLY = "keywords_only"
+KEYWORDS_ONLY_MESSAGE = (
+    "Search is running without the embedding model, so it only finds the same words as in your question. "
+    "The answer may still be in your documents. Try words that the document is likely to use, "
+    "or set up the embedding model in Settings."
+)
+INDEX_UPDATING_MESSAGE = (
+    "The search index is being updated, so this search could not run. Please ask again in a moment."
+)
+
+
 @dataclass
 class SuggestedAction:
     """A suggested action when no evidence is found."""
@@ -100,6 +111,7 @@ def build_no_evidence_answer(
     corpus_doc_count: int = 0,
     corpus_chunk_count: int = 0,
     search_terms_tried: list[str] | None = None,
+    keywords_only: bool = False,
 ) -> dict[str, Any]:
     """Build a complete answer response for no-evidence scenarios.
 
@@ -111,6 +123,7 @@ def build_no_evidence_answer(
         corpus_doc_count: Number of documents in corpus
         corpus_chunk_count: Number of chunks in corpus
         search_terms_tried: List of search variations attempted
+        keywords_only: The search had no embeddings, so finding nothing proves little
 
     Returns:
         Complete response dict compatible with QueryResponse schema
@@ -141,6 +154,8 @@ def build_no_evidence_answer(
                 action_type="corpus_action",
             ),
         ]
+    elif keywords_only:
+        no_evidence.message = KEYWORDS_ONLY_MESSAGE
     elif corpus_chunk_count < 10:
         no_evidence.message = (
             f"Limited corpus ({corpus_doc_count} docs, {corpus_chunk_count} chunks). "
@@ -158,6 +173,7 @@ def build_no_evidence_answer(
             "chunks_dropped": 0,
             "mode": QueryMode.GROUNDED.value,
             "no_evidence_response": no_evidence.to_dict(),
+            **({"search_mode": KEYWORDS_ONLY} if keywords_only else {}),
         },
         "metrics": {
             "grounded": False,
@@ -168,6 +184,9 @@ def build_no_evidence_answer(
 
 __all__ = [
     "QueryMode",
+    "KEYWORDS_ONLY",
+    "KEYWORDS_ONLY_MESSAGE",
+    "INDEX_UPDATING_MESSAGE",
     "SuggestedAction",
     "NoEvidenceResponse",
     "build_no_evidence_answer",

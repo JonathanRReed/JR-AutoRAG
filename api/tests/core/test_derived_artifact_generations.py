@@ -79,7 +79,7 @@ def build_orchestrator(tmp_path, monkeypatch, **retrieval_overrides) -> Orchestr
     settings = dict(
         embedding_model="", use_reranking=False, dense_k=6, sparse_k=6,
         rerank_pool=10, top_n=6, planner_mode="simple", multi_resolution=False,
-        enforce_evidence_contract=False, flare_generation=False,
+        enforce_evidence_contract=False,
     )
     settings.update(retrieval_overrides)
     config = AppConfig(retrieval=RetrievalDefaults(**settings))

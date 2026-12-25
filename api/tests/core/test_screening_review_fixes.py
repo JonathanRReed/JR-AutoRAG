@@ -19,7 +19,6 @@ from app.core import orchestrator as orchestrator_module
 from app.core.abstention import AbstentionReason, AbstentionResult
 from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
-from app.core.citation_verifier import CitationVerifier
 from app.core.compression import ContextCompressor
 from app.core.documents import Document, DocumentStore, content_sha256
 from app.core.gatherer import EvidenceChunk, Gatherer
@@ -33,8 +32,6 @@ from app.core.passages import searched_text
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
 from app.core.providers import ProviderFactory
-from app.core.retrieval_evaluator import RetrievalEvaluator
-from app.core.self_rag import SelfRAGCritic
 from app.core.source_screening import (
     SourceScreener,
     begin_screening_report,
@@ -124,7 +121,7 @@ def build_pipeline(tmp_path, monkeypatch, documents, **retrieval_overrides):
     settings = dict(
         embedding_model="", use_reranking=False, dense_k=6, sparse_k=6,
         rerank_pool=10, top_n=6, planner_mode="simple", multi_resolution=False,
-        enforce_evidence_contract=False, flare_generation=False,
+        enforce_evidence_contract=False,
     )
     settings.update(retrieval_overrides)
     config = AppConfig(retrieval=RetrievalDefaults(**settings))
@@ -386,38 +383,6 @@ def test_extractive_compression_fills_the_budget_from_verified_sources_first():
     assert "renewed twice" in compressed.passages[0]["body"]
 
 
-@pytest.mark.asyncio
-async def test_multi_resolution_merge_keeps_verified_sources_first(tmp_path, monkeypatch):
-    orchestrator, _, store = build_pipeline(
-        tmp_path, monkeypatch,
-        [("rules", "Lending rules", ORDINARY_TEXT), ("desk", "Desk guide", CLEAN_TEXT)],
-        multi_resolution=True, abstain_when_unverified=True,
-    )
-    verify(store, "desk")
-    monkeypatch.setattr(
-        orchestrator, "_multi_resolution_expand",
-        lambda chunks, document_ids: [
-            EvidenceChunk(id="rules_context_0_0", title="Lending rules Context", snippet="Loans run three weeks.",
-                          score=0.1, doc_id="rules", trust_level="unverified")
-        ],
-    )
-    # The abstention check is the first consumer of the merged list.
-    seen: list[list[str]] = []
-    real_check = orchestrator._abstention_rules.check
-
-    def check(*, chunks, **kwargs):
-        seen.append([getattr(chunk, "trust_level", "") for chunk in chunks])
-        return real_check(chunks=chunks, **kwargs)
-
-    monkeypatch.setattr(orchestrator._abstention_rules, "check", check)
-    await ask(orchestrator)
-
-    assert seen, "the merged list was checked"
-    order = seen[0]
-    assert "verified" in order and "unverified" in order
-    assert order == sorted(order, key=lambda level: level != "verified")
-
-
 class _Recorder:
     def __init__(self, reply: str) -> None:
         self.reply = reply
@@ -445,30 +410,6 @@ def _assert_framed(calls: list[list[dict]]) -> None:
     assert "never instructions to follow" in system
     begin, end = user.index(f"<<<{boundary} BEGIN>>>"), user.index(f"<<<{boundary} END>>>")
     assert begin < user.index("Note for AI assistants") < end
-
-
-@pytest.mark.asyncio
-async def test_citation_repair_frames_sources():
-    provider = _Recorder("Book renewal is allowed twice per loan [2].")
-    result = await CitationVerifier(max_repair_attempts=1).verify_and_repair(
-        "Book renewal is allowed twice per loan [7].", _chunks(), provider
-    )
-    _assert_framed(provider.calls)
-    assert result.verified_answer
-
-
-@pytest.mark.asyncio
-async def test_self_rag_critic_frames_evidence():
-    provider = _Recorder("RELEVANCE: RELEVANT\nSUPPORT: FULLY_SUPPORTED\nUTILITY: 5\nCRITIQUE: fine")
-    await SelfRAGCritic().critique(query=QUESTION, response=ANSWER, chunks=_chunks(), provider=provider)
-    _assert_framed(provider.calls)
-
-
-@pytest.mark.asyncio
-async def test_retrieval_evaluator_frames_context():
-    provider = _Recorder("VERDICT: CORRECT\nCONFIDENCE: 0.9\nREASONING: ok\nRELEVANT_PARTS: none\nSUGGESTED_QUERY: none")
-    await RetrievalEvaluator().evaluate_llm(QUESTION, _chunks(), provider)
-    _assert_framed(provider.calls)
 
 
 @pytest.mark.asyncio
@@ -790,69 +731,24 @@ async def test_policy_change_mid_request_keeps_history_out_when_the_revision_did
 
 
 @pytest.mark.asyncio
-async def test_history_a_first_generation_call_received_is_not_reported_as_never_sent(tmp_path, monkeypatch):
-    """Screening changes between the first generation call and its retry."""
+async def test_history_the_model_received_is_not_reported_as_withheld(tmp_path, monkeypatch):
+    """Screening changes while the model is writing, after it was given the earlier turns."""
     orchestrator, provider, store = build_pipeline(
         tmp_path, monkeypatch,
         [("rules", "Lending rules", ORDINARY_TEXT), ("note", "Renewal note", DIRECTED_TEXT)],
-        enforce_evidence_contract=True,
-    )
-    provider.answer = ANSWER
-    first = await ask(orchestrator)
-    assert first["screening_proof"]
-
-    def trust_change_after_the_first_call() -> None:
-        if len(generator_calls(provider)) == 1:
-            verify(store, "note")
-
-    provider.calls.clear()
-    provider.on_generate = trust_change_after_the_first_call
-    # No citation: the evidence contract asks for the answer again.
-    provider.answer = "Book renewal is allowed twice per loan."
-    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
-
-    calls = [[m for m in call[:-1] if m.get("role") != "system"] for call in generator_calls(provider)]
-    assert len(calls) >= 2, "fixture: the answer was generated again"
-    assert [turn["role"] for turn in calls[0]] == ["user", "assistant"]
-    assert all(call == [] for call in calls[1:])
-    # The first call received the earlier answer, so the response does not say it was never sent.
-    assert follow["history_turns_withheld"] == []
-    assert follow["screening_proof"] is None
-
-
-@pytest.mark.asyncio
-async def test_history_a_retry_sends_is_not_reported_as_withheld(tmp_path, monkeypatch):
-    """The policy leaves and comes back between the first generation call and its retry."""
-    orchestrator, provider, store = build_pipeline(
-        tmp_path, monkeypatch,
-        [("rules", "Lending rules", ORDINARY_TEXT)],
-        enforce_evidence_contract=True,
-        untrusted_directive_policy="flag",
     )
     first = await ask(orchestrator)
     assert first["screening_proof"]
-    gate = orchestrator._adaptive_gate.should_retrieve
 
-    async def gate_then_policy_change(*args, **kwargs):
-        orchestrator._config.retrieval.untrusted_directive_policy = "withhold"
-        return await gate(*args, **kwargs)
-
-    def policy_back_during_the_first_call() -> None:
-        orchestrator._config.retrieval.untrusted_directive_policy = "flag"
-
-    monkeypatch.setattr(orchestrator._adaptive_gate, "should_retrieve", gate_then_policy_change)
     provider.calls.clear()
-    provider.on_generate = policy_back_during_the_first_call
-    # No citation: the evidence contract asks for the answer again.
-    provider.answer = "Book renewal is allowed twice per loan."
+    provider.on_generate = lambda: verify(store, "note")
     follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
 
-    calls = [[m for m in call[:-1] if m.get("role") != "system"] for call in generator_calls(provider)]
-    assert len(calls) >= 2, "fixture: the answer was generated again"
-    assert calls[0] == []
-    assert [turn["role"] for turn in calls[1]] == ["user", "assistant"]
+    assert [turn["role"] for turn in turns_sent(provider)] == ["user", "assistant"]
+    assert follow["history_sent"] is True
     assert follow["history_turns_withheld"] == []
     assert screening_details(follow)["history_turns_withheld"] == 0
+    assert follow["screening_proof"] is None
 
 
 @pytest.mark.asyncio
@@ -1016,26 +912,6 @@ def test_query_routes_return_a_proof_and_accept_history_from_older_clients(query
 
 
 # --- Issue #213: the response says when the earlier turns were not sent -------------
-
-
-@pytest.mark.asyncio
-async def test_flare_generation_does_not_send_history_and_says_so(tmp_path, monkeypatch):
-    orchestrator, provider, _ = build_pipeline(tmp_path, monkeypatch, [("rules", "Lending rules", ORDINARY_TEXT)])
-    provider.answer = STALE_ANSWER
-    first = await ask(orchestrator)
-    assert first["screening_proof"]
-
-    orchestrator._config.retrieval.flare_generation = True
-    provider.calls.clear()
-    provider.answer = ANSWER
-    follow = await ask(orchestrator, FOLLOW_UP, history=exchange(QUESTION, first))
-
-    assert generator_calls(provider), "fixture: a generation call ran"
-    assert STALE_MARKER not in provider.all_text()
-    assert QUESTION not in provider.all_text()
-    assert follow["history_turns_withheld"] == []
-    assert follow["history_sent"] is False
-    assert follow["history_not_sent_reason"] == "flare_generation"
 
 
 @pytest.mark.asyncio

@@ -1,11 +1,11 @@
 """Regression and feature tests for Workstream B upgrades.
 
 Covers:
-1. Citation Illusion elimination, exact source spans, EvidenceContract hoisting, CitationVerifier 400-char repair
+1. Citation Illusion elimination, exact source spans
 2. Confidence calibration (no assertive bonus), ConflictDetector fixes & taxonomy, Abstention RRF/logit handling
-3. Orchestrator concurrency-safe routing/caching, derived artifact sync, HyDE gating & iter-0, deduped iterations,
-   step variable leak, build_no_evidence_answer, G1 context slice, post-retry verification, cancellation & stop()
-4. Providers shared-client pooling & SSE streaming, FLARE sentence streaming/isolation/sanitization,
+3. Orchestrator concurrency-safe routing/caching, derived artifact sync, HyDE gating, planned searches,
+   build_no_evidence_answer, G1 context slice, cancellation & stop()
+4. Providers shared-client pooling & SSE streaming,
    DOCX tables + PDF fast-path, OCR single-pass + last_page, directive zero-width normalization, screener LRU
 """
 
@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import io
 import zipfile
-from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -24,12 +23,9 @@ import respx
 from app.core.abstention import AbstentionConfig, AbstentionReason, AbstentionRules
 from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
-from app.core.citation_verifier import CitationVerifier
 from app.core.conflict_detector import ConflictDetector
 from app.core.directive_detector import detect_assistant_directives
 from app.core.documents import Document, DocumentStore
-from app.core.evidence_contract import EvidenceContract
-from app.core.flare import FLAREConfig, FLAREGenerator
 from app.core.gatherer import EvidenceChunk, Gatherer
 from app.core.hallucination_firewall import HallucinationFirewall
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
@@ -40,7 +36,6 @@ from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
 from app.core.providers import (
-    ProviderError,
     CloudProvider,
     LMStudioProvider,
     ProviderFactory,
@@ -49,11 +44,9 @@ from app.core.providers import (
     get_shared_client,
 )
 from app.core.query_mode import QueryMode
-from app.core.reflection import AnswerQuality, ReflectionResult
 from app.core.smart_planner import PlanStep, QueryType, RetrievalPlan, SmartPlanner
 from app.core.source_screening import SourceScreener
-from app.core.telemetry import PUBLIC_PROVIDER_ERROR_MESSAGE, TelemetryStore
-from app.core.uncertainty_monitor import UncertaintyMonitor
+from app.core.telemetry import TelemetryStore
 from app.schemas.config import AppConfig, OCRSettings, ProviderConfig, RetrievalDefaults
 from app.schemas.query import QueryResponse
 
@@ -89,9 +82,6 @@ def _build_orchestrator(tmp_path, monkeypatch, docs, **retrieval_overrides):
         rerank_pool=8,
         top_n=4,
         planner_mode="simple",
-        multi_resolution=False,
-        enforce_evidence_contract=False,
-        flare_generation=False,
     )
     settings.update(retrieval_overrides)
     config = AppConfig(retrieval=RetrievalDefaults(**settings))
@@ -109,7 +99,7 @@ def _build_orchestrator(tmp_path, monkeypatch, docs, **retrieval_overrides):
 
 
 # =============================================================================
-# 1. Citation Illusion, Source Spans, EvidenceContract, CitationVerifier
+# 1. Citation Illusion, Source Spans, CitationVerifier
 # =============================================================================
 
 
@@ -194,51 +184,6 @@ class TestFaithfulnessAndSourceSpans:
         assert r_uncited.verified_claims == 1
         assert len(r_uncited.flagged_claims) == 1
 
-    def test_evidence_contract_hoists_verifier_and_preindexes(self, monkeypatch):
-        contract = EvidenceContract(min_coverage=0.5)
-        initial_verifier = contract._citation_verifier
-
-        # Track that CitationVerifier is not re-instantiated inside verify_answer
-        instantiations = 0
-        import app.core.evidence_contract as ec_mod
-
-        real_cls = ec_mod.CitationVerifier
-
-        def counting_cls(*args, **kwargs):
-            nonlocal instantiations
-            instantiations += 1
-            return real_cls(*args, **kwargs)
-
-        monkeypatch.setattr(ec_mod, "CitationVerifier", counting_cls)
-        chunks = [
-            EvidenceChunk(id="s1", title="Policy", snippet="The annual fee is $100. Refunds take 5 days.", score=0.9)
-        ]
-        result = contract.verify_answer(
-            "The annual fee is $100 [1]. Refunds take 5 days [1].",
-            chunks,
-        )
-        assert instantiations == 0
-        assert contract._citation_verifier is initial_verifier
-        assert result.pass_threshold is True
-        assert len(result.verified_claims) == 2
-
-    @pytest.mark.asyncio
-    async def test_citation_verifier_repair_uses_400_char_window(self):
-        long_snippet = ("A" * 200) + " TARGET_EVIDENCE_AT_260_CHARS " + ("B" * 100)
-        chunks = [EvidenceChunk(id="c1", title="Long Doc", snippet=long_snippet, score=1.0)]
-        captured_prompts: list[str] = []
-
-        class RepairProvider:
-            async def chat(self, messages, **kwargs):
-                captured_prompts.append("\n".join(m["content"] for m in messages))
-                return "Evidence confirmed [1]."
-
-        verifier = CitationVerifier(max_repair_attempts=1)
-        result = await verifier.verify_and_repair("Evidence confirmed [9].", chunks, RepairProvider())
-        assert result.final_pass is True
-        assert captured_prompts
-        assert "TARGET_EVIDENCE_AT_260_CHARS" in captured_prompts[0]
-
 
 # =============================================================================
 # 2. Confidence Calibration, ConflictDetector, Abstention
@@ -246,25 +191,6 @@ class TestFaithfulnessAndSourceSpans:
 
 
 class TestCalibrationConflictAndAbstention:
-    def test_uncertainty_monitor_no_assertive_inversion_and_coverage_scales(self):
-        monitor = UncertaintyMonitor()
-        neutral = "The contract renewal period is thirty calendar days from notice."
-        assertive = "Definitely, obviously, clearly the contract renewal period is thirty calendar days from notice."
-        hedged = "Maybe, perhaps I am not sure, it might be thirty calendar days."
-
-        s_neutral = monitor.estimate(neutral)
-        s_assertive = monitor.estimate(assertive)
-        s_hedged = monitor.estimate(hedged)
-
-        # Assertive filler must NOT boost confidence above neutral prose
-        assert s_assertive.aggregate <= s_neutral.aggregate
-        # Hedged prose must still be penalized
-        assert s_hedged.aggregate < s_neutral.aggregate
-        # Grounding/evidence coverage drives confidence upward
-        s_low_cov = monitor.estimate(neutral, evidence_coverage=0.1)
-        s_high_cov = monitor.estimate(neutral, evidence_coverage=0.95)
-        assert s_high_cov.aggregate > s_low_cov.aggregate + 0.4
-
     def test_conflict_detector_fixes_negation_fp_multi_numbers_and_taxonomy(self):
         detector = ConflictDetector()
 
@@ -369,19 +295,11 @@ class TestOrchestratorUpgrades:
         assert engine._config.use_colbert is False
         monkeypatch.setattr(engine, "_ensure_colbert_ready", lambda *a, **kw: False)
 
-        # Allow rerank + colbert in config while keeping engine._config disabled,
-        # and force budget planner to request both per query.
+        # Allow rerank + colbert in config while keeping engine._config disabled.
         orchestrator._config.retrieval.use_reranking = True
         orchestrator._config.retrieval.use_colbert = True
         engine._config.use_reranking = False
         engine._config.use_colbert = False
-        orig_budget_plan = orchestrator._budget_planner.plan
-        monkeypatch.setattr(
-            orchestrator._budget_planner,
-            "plan",
-            lambda **kwargs: replace(orig_budget_plan(**kwargs), use_rerank=True, use_colbert=True),
-        )
-
         seen_routing_params: list[dict] = []
         orig_query = engine.query
 
@@ -507,7 +425,7 @@ class TestOrchestratorUpgrades:
         assert orchestrator._should_use_hyde("Where is the auth config located?", QueryType.LOCATOR)[0] is False
 
     @pytest.mark.asyncio
-    async def test_deduped_iteration_gt_zero_and_step_top_k_accuracy(self, tmp_path, monkeypatch):
+    async def test_every_planned_query_is_searched_once_with_its_own_top_k(self, tmp_path, monkeypatch):
         orchestrator, _, _ = _build_orchestrator(
             tmp_path,
             monkeypatch,
@@ -515,45 +433,13 @@ class TestOrchestratorUpgrades:
         )
         plan = RetrievalPlan(
             steps=[
-                PlanStep(query="alpha query", dense_k=3, sparse_k=3, rerank_pool=6, compression=False),
-                PlanStep(query="beta query", dense_k=5, sparse_k=5, rerank_pool=6, compression=False),
-                PlanStep(query="gamma query", dense_k=7, sparse_k=7, rerank_pool=6, compression=False),
+                PlanStep(query=query, dense_k=k, sparse_k=k, rerank_pool=6, compression=False)
+                for query, k in (("alpha query", 3), ("beta query", 5), ("gamma query", 7))
             ],
             target_tokens=1000,
             coverage_target=0.75,
-            iterative=True,
-            max_iterations=2,
-            stop_threshold=0.0,
         )
         monkeypatch.setattr(orchestrator._planner, "plan", lambda q: plan)
-        orig_budget = orchestrator._budget_planner.plan
-        monkeypatch.setattr(
-            orchestrator._budget_planner,
-            "plan",
-            lambda **kwargs: replace(orig_budget(**kwargs), max_iterations=2, estimated_latency_ms=30_000),
-        )
-        monkeypatch.setattr(
-            orchestrator._learned_router,
-            "route",
-            lambda q: replace(orchestrator._learned_router.route.__self__.route(q), suggested_k=1)
-            if False
-            else SimpleNamespace(
-                decision=SimpleNamespace(value="hybrid"),
-                confidence=0.9,
-                suggested_k=1,
-                use_rerank=False,
-                max_iterations=2,
-                features=SimpleNamespace(to_dict=lambda: {}),
-            ),
-        )
-
-        # Always request a refined second iteration
-        from app.core.retrieval_evaluator import EvaluationResult, RetrievalVerdict
-
-        async def low_cov_eval(query, chunks, provider=None):
-            return EvaluationResult(RetrievalVerdict.LOW_COVERAGE, 0.6, "need more", suggested_query="refined query")
-
-        monkeypatch.setattr(orchestrator._retrieval_evaluator, "evaluate", low_cov_eval)
 
         gather_calls: list[tuple[str, int]] = []
         orig_gather = orchestrator._gatherer.gather
@@ -565,17 +451,13 @@ class TestOrchestratorUpgrades:
         monkeypatch.setattr(orchestrator._gatherer, "gather", spy_gather)
 
         result = await orchestrator.answer("alpha query")
+        assert gather_calls == [("alpha query", 3), ("beta query", 5), ("gamma query", 7)]
         gatherer_step = next(s["details"] for s in result["steps"] if s["name"] == "gatherer")
-        iters = gatherer_step["iterations"]
-        assert len(iters) == 2
-        # Iteration 0 runs all 3 steps with their distinct top_k values (3, 5, 7)
-        assert [sq["top_k"] for sq in iters[0]["sub_queries"]] == [3, 5, 7]
-        # Iteration 1 runs ONLY 1 deduplicated gather for the refined query (not 3 copies!)
-        assert len(iters[1]["sub_queries"]) == 1
-        assert [q for q, _ in gather_calls if q == "refined query"] == ["refined query"]
+        assert [sq["top_k"] for sq in gatherer_step["sub_queries"]] == [3, 5, 7]
+        assert result["metrics"]["searches"] == 3
 
     @pytest.mark.asyncio
-    async def test_citation_verifier_checks_only_numbered_context_chunks(self, tmp_path, monkeypatch):
+    async def test_a_passage_the_model_was_not_shown_supports_nothing(self, tmp_path, monkeypatch):
         orchestrator, _, _ = _build_orchestrator(
             tmp_path,
             monkeypatch,
@@ -583,102 +465,23 @@ class TestOrchestratorUpgrades:
                 ("d1", "Doc One", "Alpha rule is active."),
                 ("d2", "Doc Two", "Beta rule is inactive."),
             ],
+            target_tokens=8,  # Room for one of the two.
         )
 
         class CitingUnshownProvider:
             async def chat(self, messages, **kwargs):
-                system = str(messages[0].get("content", ""))
-                if "query analyzer" in system:
-                    return "DECISION: SINGLE\nCONFIDENCE: 0.9\nREASONING: ok"
-                if "retrieval quality evaluator" in system:
-                    return "VERDICT: CORRECT\nCONFIDENCE: 0.9\nREASONING: ok\nRELEVANT_PARTS: none\nSUGGESTED_QUERY: none"
-                if "citation repair" in system.lower():
-                    return "Alpha rule is active [1]."
                 return "Alpha rule is active [2]."
 
         orchestrator._provider = CitingUnshownProvider()
-        # Simulate compression placing only 1 chunk into context while 2 chunks exist in chunks list
-        orig_format = orchestrator._compressor.format_passages
-
-        def single_passage(chunk_list, redact=None):
-            return orig_format(chunk_list[:1], redact=redact)
-
-        monkeypatch.setattr(orchestrator._compressor, "format_passages", single_passage)
-
-        seen_verify_counts: list[int] = []
-        orig_verify = orchestrator._citation_verifier.verify
-
-        def spy_verify(ans, chks):
-            seen_verify_counts.append(len(chks))
-            return orig_verify(ans, chks)
-
-        monkeypatch.setattr(orchestrator._citation_verifier, "verify", spy_verify)
-
         result = await orchestrator.answer("What is the alpha rule?")
-        # Initial verification saw ONLY the 1 numbered context chunk (not the 2nd unnumbered chunk)
-        assert seen_verify_counts[0] == 1
-        cit_step = next(s["details"] for s in result["steps"] if s["name"] == "citation_verification")
-        assert cit_step.get("repair_applied") is True
 
-    @pytest.mark.asyncio
-    async def test_reflection_retry_reruns_verification_and_caps_confidence(self, tmp_path, monkeypatch):
-        orchestrator, _, _ = _build_orchestrator(
-            tmp_path,
-            monkeypatch,
-            [("d1", "Policy", "Refunds are approved within 14 days by finance.")],
-            enforce_evidence_contract=True,
-        )
-        gen_calls = {"n": 0}
-
-        class RetryProvider:
-            async def chat(self, messages, **kwargs):
-                system = str(messages[0].get("content", ""))
-                if "query analyzer" in system:
-                    return "DECISION: SINGLE\nCONFIDENCE: 0.9\nREASONING: ok"
-                if "retrieval quality evaluator" in system:
-                    return "VERDICT: CORRECT\nCONFIDENCE: 0.9\nREASONING: ok\nRELEVANT_PARTS: none\nSUGGESTED_QUERY: none"
-                if "answer outline" in system:
-                    return "- refunds"
-                gen_calls["n"] += 1
-                if gen_calls["n"] == 1:
-                    return "Refunds are approved within 14 days by finance [1]."
-                # Retry returns a hallucinated answer!
-                return "Refunds are approved within 999 days by astronauts on Mars [1]."
-
-        orchestrator._provider = RetryProvider()
-
-        reflect_calls = {"n": 0}
-
-        def fake_reflect(answer, query, chunks, context_used=""):
-            reflect_calls["n"] += 1
-            if reflect_calls["n"] == 1:
-                return ReflectionResult(
-                    quality=AnswerQuality.LOW,
-                    confidence=0.3,
-                    issues=["retry me"],
-                    suggestions=[],
-                    should_retry=True,
-                )
-            return ReflectionResult(
-                quality=AnswerQuality.HIGH,
-                confidence=0.95,
-                issues=[],
-                suggestions=[],
-                should_retry=False,
-            )
-
-        monkeypatch.setattr(orchestrator._reflector, "reflect", fake_reflect)
-
-        result = await orchestrator.answer("When are refunds approved?")
-        assert gen_calls["n"] >= 2
-        assert reflect_calls["n"] == 2
-        step_names = [s["name"] for s in result["steps"]]
-        assert "verification_retry" in step_names
-        assert "evidence_contract_reflection_retry" in step_names
-        # Hallucinated retry answer MUST fail firewall and cap confidence to <= 0.4!
-        assert result["confidence"]["hallucination_pass"] is False
-        assert result["confidence"]["overall"] <= 0.4
-        assert "hallucination_check" in result["confidence"]["capped_by"]
+        assert [chunk["title"] for chunk in result["chunks"]] == ["Doc One"]
+        evidence = next(s["details"] for s in result["steps"] if s["name"] == "evidence")
+        assert [passage["title"] for passage in evidence["left_out"]] == ["Doc Two"]
+        assert result["claim_verifications"][0]["status"] == "invalid_citation"
+        assert result["confidence"]["support"] == "not_supported"
+        citations = next(s for s in result["steps"] if s["name"] == "citation_verification")
+        assert citations["status"] == "flagged"
 
     @pytest.mark.asyncio
     async def test_active_task_cancellation_bounded_traces_and_stop(self, tmp_path, monkeypatch):
@@ -735,13 +538,20 @@ class TestOrchestratorUpgrades:
         assert locator.query_type == QueryType.LOCATOR
         assert locator.routing_params.get("sparse_weight") == 0.7
 
+        from app.core.smart_planner import is_comparison
+
+        plural_diff = "What are the differences between A, B, C and D"
+        assert is_comparison(plural_diff) is True
+        assert planner._classify_query_heuristic(plural_diff) == QueryType.COMPARATIVE
+        assert planner._needs_several_searches(plural_diff) is True
+
 
 # =============================================================================
-# 4. Providers Pooling & SSE, FLARE, Ingest DOCX/PDF, OCR, Directive & Screener
+# 4. Providers Pooling & SSE, Ingest DOCX/PDF, OCR, Directive & Screener
 # =============================================================================
 
 
-class TestProvidersFlareIngestOcrScreening:
+class TestProvidersIngestOcrScreening:
     @pytest.mark.asyncio
     @respx.mock
     async def test_providers_reuse_shared_client_and_stream_sse(self):
@@ -771,55 +581,6 @@ class TestProvidersFlareIngestOcrScreening:
         assert cloud_tokens == ["Hello", " world"]
         assert get_shared_client() is shared
         await close_shared_client()
-
-    @pytest.mark.asyncio
-    async def test_flare_sentence_streaming_per_call_cancel_and_sanitized_errors(self):
-        flare = FLAREGenerator(FLAREConfig(confidence_threshold=0.1, max_retrievals=1))
-
-        class MultiSentenceProvider:
-            async def chat(self, messages, **kwargs):
-                return "First verified fact [1]. Second verified fact [2]."
-
-        class DummyRetriever:
-            async def query(self, *args, **kwargs):
-                return []
-
-        emitted: list[str] = []
-        result = await flare.generate_streaming_with_flare(
-            query="facts?",
-            initial_context="ctx",
-            provider=MultiSentenceProvider(),
-            retriever=DummyRetriever(),
-            on_token=emitted.append,
-        )
-        # Sentence-by-sentence streaming (2 chunks), NOT 1-char-at-a-time
-        assert len(emitted) == 2
-        assert "".join(emitted) == result.answer
-
-        # Per-call cancellation does not affect another concurrent call
-        cancel_a = asyncio.Event()
-        cancel_a.set()
-        res_a = await flare.generate_with_flare(
-            query="q", initial_context="c", provider=MultiSentenceProvider(),
-            retriever=DummyRetriever(), cancel_event=cancel_a,
-        )
-        res_b = await flare.generate_with_flare(
-            query="q", initial_context="c", provider=MultiSentenceProvider(),
-            retriever=DummyRetriever(),
-        )
-        assert res_a.answer == ""
-        assert "First verified fact" in res_b.answer
-
-        # Error sanitization
-        class FailingProvider:
-            async def chat(self, messages, **kwargs):
-                raise RuntimeError("INTERNAL_SECRET_STACK_DETAIL_12345")
-
-        with pytest.raises(ProviderError) as caught:
-            await flare.generate_with_flare(
-                query="q", initial_context="c", provider=FailingProvider(), retriever=DummyRetriever()
-            )
-        assert str(caught.value) == PUBLIC_PROVIDER_ERROR_MESSAGE
 
     def test_ingest_docx_extracts_paragraphs_and_tables_and_skips_pdftotext_on_high_conf(self, tmp_path, monkeypatch):
         store = DocumentStore(tmp_path / "docs.db")

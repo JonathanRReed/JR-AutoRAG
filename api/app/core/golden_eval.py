@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 import asyncio
 
-from .answer_confidence import CAPPED_BY_NO_GENERATOR
 from .config_snapshot import get_tool_versions
 from .paths import data_path
 from .persistence import _atomic_write_text, read_saved_json
@@ -28,6 +27,9 @@ from .telemetry import NO_PROVIDER_MESSAGE, is_provider_error_answer
 
 if TYPE_CHECKING:
     from .orchestrator import Orchestrator
+
+# How version 0.3.2 and older marked an answer that no model wrote.
+CAPPED_BY_NO_GENERATOR = "no_generator"
 
 
 @dataclass

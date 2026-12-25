@@ -19,7 +19,6 @@ from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
 from app.core.directive_detector import DirectiveScan
 from app.core.documents import Document, DocumentStore, content_sha256
-from app.core.evidence_contract import EvidenceContractResult
 from app.core.gatherer import EvidenceChunk, Gatherer
 from app.core.graph_rag import Community, Entity, EntityType, GraphRAG, Relationship
 from app.core.hierarchy import HierarchyBuilder
@@ -30,6 +29,7 @@ from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
 from app.core.providers import ProviderFactory
+from app.core.semantic_evidence import EvidenceRuntimeUnavailable
 from app.core.source_screening import (
     SourceScreener,
     begin_screening_report,
@@ -113,7 +113,7 @@ def build_pipeline(tmp_path, monkeypatch, documents, **retrieval_overrides):
     settings = dict(
         embedding_model="", use_reranking=False, dense_k=6, sparse_k=6,
         rerank_pool=10, top_n=6, planner_mode="simple", multi_resolution=False,
-        enforce_evidence_contract=False, flare_generation=False,
+        enforce_evidence_contract=False,
     )
     settings.update(retrieval_overrides)
     config = AppConfig(retrieval=RetrievalDefaults(**settings))
@@ -340,23 +340,19 @@ async def test_citation_numbers_match_across_prompt_verification_and_response(tm
     orchestrator, provider, store = build_pipeline(
         tmp_path, monkeypatch,
         [("kiosk-faq", "Kiosk FAQ", unverified_text), ("desk-policy", "Desk policy", verified_text)],
-        enforce_evidence_contract=True, compression=compression,
+        compression=compression,
     )
     store.set_trust("desk-policy", "verified", content_sha256(verified_text))
 
-    seen_by_contract: list[list[str]] = []
+    seen_by_answer_check: list[list[str]] = []
     seen_by_citation_check: list[list[str]] = []
-    checks = 0
+    real_check = orchestrator._hallucination_firewall.verify
 
-    def failing_once(answer, chunks):
-        nonlocal checks
-        checks += 1
-        seen_by_contract.append([chunk.id for chunk in chunks])
-        # The follow-up search favours the unverified source, so merging the
-        # retry evidence by retrieval rank would put it first again.
-        return EvidenceContractResult([], [], 0.0, checks > 1, ["kiosk badge scan"])
+    def recording_check(answer, chunks, query):
+        seen_by_answer_check.append([chunk.id for chunk in chunks])
+        return real_check(answer=answer, chunks=chunks, query=query)
 
-    monkeypatch.setattr(orchestrator._evidence_contract, "verify_answer", failing_once)
+    monkeypatch.setattr(orchestrator._hallucination_firewall, "verify", recording_check)
     real_verify = orchestrator._citation_verifier.verify
 
     def recording_verify(answer, chunks):
@@ -370,8 +366,7 @@ async def test_citation_numbers_match_across_prompt_verification_and_response(tm
     result = await ask(orchestrator)
 
     generations = provider.generator_calls()
-    assert len(generations) == 2, "first generation and one evidence-contract retry"
-    assert any(step["name"] == "generation_contract_retry_1" for step in result["steps"])
+    assert len(generations) == 1
 
     def prompt_numbers(call) -> dict[int, str]:
         user = call[-1]["content"]
@@ -381,16 +376,12 @@ async def test_citation_numbers_match_across_prompt_verification_and_response(tm
         assert trusts == sorted(trusts, key=lambda level: level != "verified"), "verified first"
         return {int(number): chunk_id for number, chunk_id, _ in found}
 
-    for generation, contract_view in zip(generations, seen_by_contract, strict=True):
-        shown = prompt_numbers(generation)
-        assert shown[1].startswith("desk-policy-")
-        for number, chunk_id in shown.items():
-            assert contract_view[number - 1] == chunk_id
-
-    final_shown = prompt_numbers(generations[-1])
+    final_shown = prompt_numbers(generations[0])
+    assert final_shown[1].startswith("desk-policy-")
     assert {int(s["citation_number"]): s["id"] for s in result["sources"]} == final_shown
     for number, chunk_id in final_shown.items():
         assert result["chunks"][number - 1]["id"] == chunk_id
+        assert seen_by_answer_check[-1][number - 1] == chunk_id
         assert seen_by_citation_check[-1][number - 1] == chunk_id
 
 
@@ -681,122 +672,19 @@ def test_index_time_graph_build_skips_withheld_documents(tmp_path, monkeypatch):
     assert set(engine._graph_rag.chunk_documents.values()) == {"desk"}
 
 
-@pytest.mark.asyncio
-async def test_flare_added_context_uses_the_evidence_framing(tmp_path, monkeypatch):
-    orchestrator, provider, _ = build_pipeline(
-        tmp_path, monkeypatch,
-        [("desk-guide", "Service desk guide", ORDINARY_TEXT), ("kiosk-note", "Kiosk note", DIRECTED_TEXT)],
-        flare_generation=True,
-    )
-    # Every sentence counts as uncertain, so FLARE retrieves mid-generation.
-    monkeypatch.setattr(orchestrator._flare_generator._monitor, "should_trigger", lambda signal: True)
-
-    await ask(orchestrator)
-
-    added = [
-        str(call[-1]["content"]) for call in provider.calls
-        if "Continue the answer after" in str(call[-1]["content"])
-    ]
-    assert added, "FLARE retrieved and regenerated at least once"
-    boundary = re.search(r"<<<(EVIDENCE-[0-9a-f]+) BEGIN>>>", added[0]).group(1)
-    blocks = re.findall(rf"<<<{boundary} BEGIN>>>.*?<<<{boundary} END>>>", added[0], re.DOTALL)
-    assert len(blocks) == 2, "the main context and FLARE's added passages, each framed"
-    assert re.search(rf"<<<{boundary} SOURCE \[\d+\] \| title: .*? \| chunk: \S+ \| trust: unverified>>>", blocks[1])
-    assert SIBLING_MARKER not in provider.all_text()
-
-
 RENEWAL_TEXT = "Badge renewal rules: the renewal limit is five weeks after expiry."
 
 
-class FlareProvider(RecordingProvider):
-    """Regenerated sentences cite the passage FLARE added, by the number shown."""
-
-    def _reply(self, messages: list[dict]) -> str:
-        user = str(messages[-1].get("content", ""))
-        if "Continue the answer after" in user:
-            number = re.search(r"SOURCE \[(\d+)\] \| title: Renewal rules", user).group(1)
-            return f"The renewal limit is five weeks [{number}]."
-        return super()._reply(messages)
-
-
 @pytest.mark.asyncio
-async def test_flare_added_passages_are_numbered_after_the_shown_sources(tmp_path, monkeypatch):
-    from app.core.hybrid_retrieval import RetrievalResult
-
-    orchestrator, _, store = build_pipeline(
-        tmp_path, monkeypatch,
-        [("desk-guide", "Service desk guide", ORDINARY_TEXT), ("renewal-rules", "Renewal rules", RENEWAL_TEXT)],
-        flare_generation=True, enforce_evidence_contract=True,
-    )
-    provider = FlareProvider()
-    orchestrator._provider = provider
-    monkeypatch.setattr(orchestrator._flare_generator._monitor, "should_trigger", lambda signal: True)
-
-    engine = orchestrator._retrieval
-    real_query = engine.query
-    renewal_result = RetrievalResult(
-        document=Document(id="renewal-rules-0", title="Renewal rules", text=RENEWAL_TEXT, metadata={}),
-        score=1.0, chunk_text=RENEWAL_TEXT, chunk_id="renewal-rules-0", source_document_id="renewal-rules",
-    )
-
-    async def query(text, *args, **kwargs):
-        if "routing_params" not in kwargs:
-            return [renewal_result]  # FLARE's mid-generation retrieval
-        results = await real_query(text, *args, **kwargs)
-        return [r for r in results if r.source_document_id != "renewal-rules"]
-
-    monkeypatch.setattr(engine, "query", query)
-
-    seen_by_contract: list[list[str]] = []
-
-    def contract(answer, chunks):
-        seen_by_contract.append([chunk.id for chunk in chunks])
-        return EvidenceContractResult([], [], 1.0, True, [])
-
-    monkeypatch.setattr(orchestrator._evidence_contract, "verify_answer", contract)
-    verified: list[tuple[str, list]] = []
-    real_verify = orchestrator._citation_verifier.verify
-
-    def recording_verify(answer, chunks):
-        verified.append((answer, list(chunks)))
-        return real_verify(answer, chunks)
-
-    monkeypatch.setattr(orchestrator._citation_verifier, "verify", recording_verify)
-
-    result = await ask(orchestrator)
-
-    first_prompt = str(provider.generator_calls()[0][-1]["content"])
-    shown = len(re.findall(r"SOURCE \[\d+\]", first_prompt))
-    assert shown >= 1 and "Renewal rules" not in first_prompt
-    added = shown + 1
-    regen = [str(c[-1]["content"]) for c in provider.calls if "Continue the answer after" in str(c[-1]["content"])]
-    assert regen and all(f"SOURCE [{added}] | title: Renewal rules" in prompt for prompt in regen)
-    assert f"[{added}]" in result["answer"]
-
-    sources = {int(s["citation_number"]): s for s in result["sources"]}
-    assert sorted(sources) == list(range(1, added + 1)), "the added passage continues the list; nothing moved"
-    assert sources[added]["id"] == "renewal-rules-0"
-    assert sources[added]["trust_level"] == "unverified"
-    assert result["chunks"][added - 1]["id"] == "renewal-rules-0"
-    assert result["chunks"][added - 1]["trust_level"] == "unverified"
-    assert seen_by_contract[0][added - 1] == "renewal-rules-0"
-
-    answer, chunks = verified[0]
-    check = real_verify(answer, chunks)
-    assert check.all_valid
-    assert any(c.citation_id == str(added) and c.matched_chunk_id == "renewal-rules-0" for c in check.citation_checks)
-    citation_step = next(step for step in result["steps"] if step["name"] == "citation_verification")
-    assert citation_step["status"] == "passed"
-
-    missing = real_verify(f"The renewal limit is five weeks [{added + 1}].", chunks)
-    assert not missing.all_valid
-
-
-@pytest.mark.asyncio
-async def test_unavailable_nli_withholds_unverified_draft_and_skips_cache(tmp_path, monkeypatch):
+@pytest.mark.parametrize("trouble", [ZeroDivisionError(), EvidenceRuntimeUnavailable("its packages are unavailable")])
+async def test_unavailable_nli_withholds_unverified_draft_and_skips_cache(tmp_path, monkeypatch, trouble):
     pipeline, provider, _ = build_pipeline(tmp_path, monkeypatch, [("desk", "Service desk", ORDINARY_TEXT)])
     monkeypatch.setenv("AUTORAG_NLI_MODEL_PATH", str(tmp_path / "missing"))
-    monkeypatch.setattr("app.core.semantic_evidence.verify_claims", lambda *args: 1 / 0)
+
+    def fail(*args):
+        raise trouble
+
+    monkeypatch.setattr("app.core.semantic_evidence.verify_claims", fail)
     emitted = []
     result = await ask(pipeline, on_token=emitted.append)
     assert emitted == [result["answer"]]

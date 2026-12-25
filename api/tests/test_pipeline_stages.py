@@ -7,7 +7,6 @@ Tests each stage:
 4. Retrieval - Hybrid retrieval with dense/sparse fusion
 5. Compression - Context compression strategies
 6. Generation - Provider integration
-7. Reflection - Self-reflection quality assessment
 """
 
 from __future__ import annotations
@@ -23,7 +22,6 @@ from app.core.cache import (
 from app.core.documents import Document, DocumentStore
 from app.core.gatherer import EvidenceChunk, Gatherer
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
-from app.core.reflection import AnswerQuality, ReflectionResult, SelfReflector
 from app.core.smart_planner import QueryType, SmartPlanner
 from app.schemas.config import AppConfig, RetrievalDefaults
 
@@ -318,118 +316,6 @@ class TestGenerationStage:
         provider = factory.build(config)
         assert isinstance(provider, OllamaCloudProvider)
         assert provider.base_url == "http://10.0.0.6:11434"
-
-
-class TestReflectionStage:
-    """Tests for the self-reflection stage."""
-
-    def test_reflector_high_quality_answer(self, sample_chunks):
-        """Test reflection identifies high-quality answers."""
-        reflector = SelfReflector()
-
-        good_answer = (
-            "Python is a high-level programming language known for its "
-            "simplicity and readability [1]. It supports multiple paradigms "
-            "including object-oriented and functional programming [2]. "
-            "Python has extensive libraries for data science and web development."
-        )
-
-        result = reflector.reflect(
-            answer=good_answer,
-            query="What is Python?",
-            chunks=sample_chunks,
-            context_used="Python context here",
-        )
-
-        assert isinstance(result, ReflectionResult)
-        assert result.confidence >= 0.5
-        assert result.quality in [AnswerQuality.HIGH, AnswerQuality.MEDIUM]
-
-    def test_reflector_detects_uncertainty(self, sample_chunks):
-        """Test reflection detects uncertainty language."""
-        reflector = SelfReflector()
-
-        uncertain_answer = (
-            "I'm not sure, but I think Python might be a programming language. "
-            "Maybe it's used for web development, perhaps for data science too. "
-            "I believe it could be popular."
-        )
-
-        result = reflector.reflect(
-            answer=uncertain_answer,
-            query="What is Python?",
-            chunks=sample_chunks,
-        )
-
-        assert result.confidence < 0.8
-        assert len(result.issues) > 0
-        assert any("uncertainty" in issue.lower() for issue in result.issues)
-
-    def test_reflector_detects_short_answer(self, sample_chunks):
-        """Test reflection flags very short answers."""
-        reflector = SelfReflector()
-
-        short_answer = "Python is a language."
-
-        result = reflector.reflect(
-            answer=short_answer,
-            query="Explain Python programming in detail",
-            chunks=sample_chunks,
-        )
-
-        assert any("short" in issue.lower() for issue in result.issues)
-
-    def test_reflector_detects_refusal(self, sample_chunks):
-        """Test reflection detects model refusals."""
-        reflector = SelfReflector()
-
-        refusal_answer = (
-            "I cannot find any information about this topic. "
-            "The context does not contain relevant information. "
-            "I'm unable to answer this question."
-        )
-
-        result = reflector.reflect(
-            answer=refusal_answer,
-            query="What is quantum computing?",
-            chunks=sample_chunks,
-        )
-
-        assert result.confidence < 0.5
-        assert result.quality in [AnswerQuality.LOW, AnswerQuality.INSUFFICIENT]
-
-    def test_reflector_retry_decision(self, sample_chunks):
-        """Test reflection correctly decides when to retry."""
-        reflector = SelfReflector(min_confidence_threshold=0.5)
-
-        bad_answer = "I don't know. Maybe?"
-
-        result = reflector.reflect(
-            answer=bad_answer,
-            query="What is machine learning?",
-            chunks=[],
-        )
-
-        if result.confidence < 0.5 and result.quality in [AnswerQuality.LOW, AnswerQuality.INSUFFICIENT]:
-            assert result.should_retry
-
-    def test_reflector_citation_check(self, sample_chunks):
-        """Test reflection checks for citations."""
-        reflector = SelfReflector()
-
-        no_citations = (
-            "Python is a programming language used for many purposes. "
-            "It has libraries for data science and web development. "
-            "Many developers prefer Python for its simplicity."
-        )
-
-        result = reflector.reflect(
-            answer=no_citations,
-            query="What is Python?",
-            chunks=sample_chunks,
-        )
-
-        assert any("citation" in issue.lower() for issue in result.issues)
 
 
 if __name__ == "__main__":

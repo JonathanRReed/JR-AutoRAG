@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
 
 import pytest
 
 from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
 from app.core.documents import DocumentStore
-from app.core.flare import FLAREGenerator
 from app.core.gatherer import Gatherer
 from app.core.golden_eval import _response_answered
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.memory import ConversationMemory
-from app.core.orchestrator import Orchestrator, _RequestRedactor
+from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
 from app.core.providers import ProviderError, ProviderFactory
@@ -74,8 +72,7 @@ class Pipeline:
         engine._cache_manager = CacheManager()
         engine.build()
         config = AppConfig(retrieval=RetrievalDefaults(**{
-            "embedding_model": "", "use_reranking": False, "planner_mode": "simple", "multi_resolution": False,
-            "enforce_evidence_contract": False, "flare_generation": False, **retrieval,
+            "embedding_model": "", "use_reranking": False, "planner_mode": "simple", **retrieval,
         }))
         self.memory = ConversationMemory()
         self.orchestrator = Orchestrator(
@@ -93,11 +90,9 @@ class Pipeline:
         return [row[0] if isinstance(row[0], str) else row[0].decode() for row in rows]
 
 
-@pytest.mark.parametrize("flare", [True, False])
-@pytest.mark.parametrize("contract", [True, False])
 @pytest.mark.parametrize("stream", [True, False])
-async def test_a_failure_is_shown_once_and_saved_nowhere(tmp_path, monkeypatch, flare, contract, stream):
-    pipeline = Pipeline(tmp_path, monkeypatch, flare_generation=flare, enforce_evidence_contract=contract)
+async def test_a_failure_is_shown_once_and_saved_nowhere(tmp_path, monkeypatch, stream):
+    pipeline = Pipeline(tmp_path, monkeypatch)
     tokens = (lambda token: None) if stream else None
     down = Provider(ProviderError("connection refused by 10.1.2.3"))
     failed = await pipeline.ask(down, conversation_id="c", on_token=tokens)
@@ -146,22 +141,15 @@ async def test_an_error_in_a_saved_chat_is_not_sent_to_the_model(tmp_path, monke
     assert not any(is_provider_error_answer(content) for content in sent)
 
 
-async def test_a_retry_that_fails_keeps_the_first_draft(tmp_path, monkeypatch):
-    pipeline = Pipeline(tmp_path, monkeypatch, enforce_evidence_contract=True)
+async def test_a_draft_that_fails_its_check_is_kept_and_no_second_request_is_made(tmp_path, monkeypatch):
+    pipeline = Pipeline(tmp_path, monkeypatch)
     provider = Provider(UNSUPPORTED, ProviderError("went down in between"))
     result = await pipeline.ask(provider)
-    assert len(provider.generations) > 1, "the retry must have run for this test to mean anything"
+    assert len(provider.generations) == 1
     assert result["answer"].startswith(UNSUPPORTED)
+    assert result["confidence"]["support"] != "supported"
     assert result["confidence"]["overall"] > 0.0, "a model wrote this answer"
     assert result["sources"]
-
-
-async def test_flare_raises_without_the_cause(tmp_path):
-    with pytest.raises(ProviderError) as caught:
-        await FLAREGenerator().generate_with_flare(
-            query="q", initial_context="c", provider=Provider(RuntimeError("SECRET_DETAIL")), retriever=None,
-        )
-    assert "SECRET_DETAIL" not in str(caught.value)
 
 
 async def test_empty_model_answer_stays_empty_and_is_not_cached(tmp_path, monkeypatch):
@@ -216,11 +204,59 @@ async def test_words_the_app_adds_do_not_make_a_blank_reply_an_answer(tmp_path, 
 
 async def test_a_question_answered_without_documents_counts_only_when_a_model_replied(tmp_path, monkeypatch):
     pipeline = Pipeline(tmp_path, monkeypatch)
-    steps: list = []
     for provider, answered in ((None, False), (Provider(ProviderError("down")), False), (Provider(""), False),
                                (Provider("Hello there."), True)):
         pipeline.orchestrator._provider = provider
-        result = await pipeline.orchestrator._generate_direct_answer(
-            "Hello?", datetime.now(UTC), steps, None, None, None, steps.append, redactor=_RequestRedactor(False),
-        )
+        result = await pipeline.orchestrator.answer("Hello")
+        assert result["metrics"]["mode"] == "direct_no_retrieval"
         assert _response_answered(result) is answered, result["answer"]
+
+
+async def test_saying_that_nothing_was_found_counts_as_an_answer(tmp_path, monkeypatch):
+    pipeline = Pipeline(tmp_path, monkeypatch)
+    pipeline.orchestrator._provider = Provider(ANSWER)
+    result = await pipeline.orchestrator.answer("Which moons does Jupiter have?", document_ids=["no-such-document"])
+    assert result["sources"] == []
+    assert _response_answered(result) is True
+
+
+async def test_blank_reply_is_not_kept_in_memory(tmp_path, monkeypatch):
+    pipeline = Pipeline(tmp_path, monkeypatch)
+    blank = await pipeline.ask(Provider(""), conversation_id="conv-blank")
+    assert blank["answer"] == ""
+    assert blank["metrics"]["memory_written"] is False
+    assert pipeline.memory.get_turns("conv-blank") == []
+
+    pipeline.orchestrator._provider = Provider("")
+    direct_blank = await pipeline.orchestrator.answer("Hello", conversation_id="conv-blank-direct")
+    assert direct_blank["metrics"]["memory_written"] is False
+    assert pipeline.memory.get_turns("conv-blank-direct") == []
+
+
+async def test_answered_is_in_both_query_and_query_stream(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    from app.services import ServiceContainer, get_container
+
+    monkeypatch.setattr(HybridRetrievalEngine, "_init_models", lambda engine: None)
+    container = ServiceContainer(base_path=tmp_path)
+    container.ingest.ingest_text("Payroll handbook", "Payroll questions go to the service desk in building two.", sync=True)
+    container.orchestrator._provider = Provider("")
+    app.dependency_overrides[get_container] = lambda: container
+    try:
+        client = TestClient(app)
+        plain = client.post("/query", json={"question": QUESTION}).json()
+        assert "answered" in plain
+        assert plain["answered"] is False
+
+        stream = client.post("/query/stream", json={"question": QUESTION}).text
+        result_events = [
+            json.loads(line[5:].strip())["data"]
+            for line in stream.splitlines()
+            if line.startswith("data:") and '"type": "result"' in line
+        ]
+        assert result_events
+        assert result_events[-1]["answered"] is False
+    finally:
+        app.dependency_overrides.clear()

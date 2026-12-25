@@ -17,6 +17,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from .answer_confidence import NOT_CHECKED, OVERALL
 from .paths import data_path
 from .pii_detector import PIIValueMemory, redact_payload
 
@@ -343,7 +344,7 @@ class TelemetryStore:
                 "p95_latency_ms": sorted(latencies)[int(len(latencies) * 0.95)] if latencies else 0,
                 "avg_chunks_per_query": sum(chunk_counts) / len(chunk_counts) if chunk_counts else 0,
                 "queries_per_hour": self._calculate_queries_per_hour(),
-                "quality_distribution": self._calculate_quality_distribution(),
+                "support_distribution": self._count_support(),
                 "rerank_usage_rate": self._calculate_rerank_usage(),
             }
 
@@ -360,21 +361,17 @@ class TelemetryStore:
         hours = (recent[-1] - recent[0]).total_seconds() / 3600.0
         return len(recent) / max(hours, 0.01)
 
-    def _calculate_quality_distribution(self) -> dict:
-        """Distribution of answer quality ratings (caller holds self._lock)."""
-        dist = {"high": 0, "medium": 0, "low": 0, "insufficient": 0, "unknown": 0}
-        for t in self._traces:
-            quality = t.metrics.get("quality_rating", "unknown")
-            if quality in dist:
-                dist[quality] += 1
-            else:
-                dist["unknown"] += 1
-        return dist
+    def _count_support(self) -> dict[str, int]:
+        """How many answers got each result of the check (caller holds self._lock)."""
+        counts = dict.fromkeys(OVERALL, 0)
+        for trace in self._traces:
+            support = trace.metrics.get("support", NOT_CHECKED)
+            counts[support if support in counts else NOT_CHECKED] += 1
+        return counts
 
-    def get_quality_distribution(self) -> dict[str, int]:
-        """Thread-safe distribution of answer quality ratings."""
+    def get_support_distribution(self) -> dict[str, int]:
         with self._lock:
-            return self._calculate_quality_distribution()
+            return self._count_support()
 
     def _calculate_rerank_usage(self) -> float:
         """Percentage of queries using reranking or advanced retrieval (caller holds self._lock)."""
@@ -460,24 +457,6 @@ class TelemetryStore:
 
             return dist
 
-    def get_flare_trigger_rate(self) -> float:
-        """Percentage of queries where FLARE triggered mid-generation retrieval."""
-        with self._lock:
-            if not self._traces:
-                return 0.0
-
-            flare_count = 0
-            for trace in self._traces:
-                for step in trace.steps:
-                    if step.name == "flare" and step.details.get("retrievals_triggered", 0) > 0:
-                        flare_count += 1
-                        break
-                    if trace.metrics.get("flare_retrievals", 0) > 0:
-                        flare_count += 1
-                        break
-
-            return flare_count / len(self._traces)
-
     def get_hallucination_pass_rate(self) -> float:
         """Average hallucination firewall pass rate."""
         with self._lock:
@@ -502,7 +481,6 @@ class TelemetryStore:
             "stage_latency_breakdown": self.get_stage_latency_breakdown(),
             "stage_latency_percentiles": self.get_stage_latency_percentiles(),
             "retrieval_mode_distribution": self.get_retrieval_mode_distribution(),
-            "flare_trigger_rate": self.get_flare_trigger_rate(),
             "hallucination_pass_rate": self.get_hallucination_pass_rate(),
         })
         return base

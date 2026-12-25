@@ -1,6 +1,5 @@
-"""Tests for final SOTA enhancements."""
+"""The conflict detector."""
 
-from app.core.budget_planner import BudgetClass, BudgetPlanner
 from app.core.conflict_detector import ConflictDetector
 from app.core.gatherer import EvidenceChunk
 
@@ -36,17 +35,3 @@ class TestConflictDetector:
         result = detector.detect(chunks)
         assert result.has_conflicts
         assert result.resolution_strategy == "prefer_verified"
-
-class TestBudgetPlanner:
-    def test_minimal_budget(self):
-        planner = BudgetPlanner()
-        plan = planner.plan(BudgetClass.MINIMAL)
-        assert plan.max_iterations <= 2
-        assert not plan.use_colbert
-        assert not plan.use_graph
-
-    def test_complexity_scaling(self):
-        planner = BudgetPlanner()
-        simple = planner.plan(BudgetClass.STANDARD, query_complexity=0.2)
-        complex_q = planner.plan(BudgetClass.STANDARD, query_complexity=0.9)
-        assert complex_q.suggested_k >= simple.suggested_k

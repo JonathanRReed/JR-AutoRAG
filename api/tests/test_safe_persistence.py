@@ -312,7 +312,7 @@ def test_runtime_persistence_has_no_pickle_import_or_calls():
         {"steps": [{"duration_ms": "1"}]},
         {"trace_id": False},
         {"confidence": []},
-        {"needs_clarification": "yes"},
+        {"from_cache": "yes"},
     ],
 )
 def test_query_known_fields_have_valid_shapes(query_cache, value):

@@ -1,7 +1,5 @@
 """Synthetic score contracts; no model downloads, user documents, or API calls."""
 
-from dataclasses import replace
-
 import numpy as np
 import pytest
 
@@ -9,49 +7,15 @@ from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
 from app.core.compression import ContextCompressor
 from app.core.documents import DocumentStore
-from app.core.evidence_contract import EvidenceContractResult
 from app.core.gatherer import EvidenceChunk, Gatherer, aggregate_evidence
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
 from app.core.providers import ProviderFactory
-from app.core.retrieval_evaluator import EvaluationResult, RetrievalEvaluator, RetrievalVerdict
-from app.core.smart_planner import PlanStep, RetrievalPlan, compute_marginal_gain
+from app.core.smart_planner import PlanStep, RetrievalPlan
 from app.core.telemetry import TelemetryStore
 from app.schemas.config import AppConfig, RetrievalDefaults
-
-
-@pytest.mark.parametrize("score", [0.02, -100.0])
-def test_marginal_gain_is_novelty_fraction_independent_of_raw_score(score):
-    old = [{"text": "Repeated evidence"}]
-    new = [{"text": "Repeated evidence", "score": score}] * 9
-    new.append({"text": "Unique evidence", "score": score})
-    assert compute_marginal_gain(old, new) == pytest.approx(0.1)
-
-
-@pytest.mark.parametrize("old,new,expected", [
-    ([], [], 0.0),
-    ([], [{"text": " "}, {}], 0.0),
-    ([], [{"text": "alpha"}] * 3, 1 / 3),
-    ([{"text": "ALPHA"}], [{"chunk_text": " alpha "}], 0.0),
-    ([{"id": "a", "text": "original"}], [{"id": "a", "text": "trimmed"}], 0.0),
-    ([{"text": "a" * 100 + "x"}], [{"text": "a" * 100 + "y"}], 1.0),
-    ([{"text": "old"}], [{"text": "new"}] * 3 + [{"text": ""}], 1 / 3),
-])
-def test_marginal_gain_handles_empty_duplicate_and_full_content(old, new, expected):
-    assert compute_marginal_gain(old, new) == pytest.approx(expected)
-
-
-def test_heuristic_verdict_does_not_use_raw_retrieval_scores():
-    evaluator = RetrievalEvaluator()
-    results = [evaluator.evaluate_heuristic("Orion launch date", [
-        EvidenceChunk("a", "A", "Orion launch.", score),
-    ]) for score in [0.02, 1.0, 10.0, -100.0]]
-    assert len({result.verdict for result in results}) == 1
-    assert len({result.confidence for result in results}) == 1
-    assert results[0].verdict == RetrievalVerdict.AMBIGUOUS
-    assert results[0].confidence == pytest.approx(0.4 * (2 / 3) + 0.3)
 
 
 def test_compression_uses_text_relevance_and_stable_evidence_order():
@@ -84,63 +48,16 @@ def pipeline(tmp_path, monkeypatch):
     engine.build()
     config = AppConfig(retrieval=RetrievalDefaults(
         embedding_model="", use_reranking=False, dense_k=2, sparse_k=2,
-        compression=False, multi_resolution=False, enforce_evidence_contract=False,
-        flare_generation=False,
+        compression=False,
     ))
     orchestrator = Orchestrator(Planner(config), engine, Gatherer(engine),
                               ProviderFactory(), TelemetryStore(tmp_path / "traces.json"))
     orchestrator.rebuild(config)
-    plan = RetrievalPlan([PlanStep("Orion launch", 2, 2, 20, False)],
-                         1600, 0.75, iterative=True, max_iterations=3, stop_threshold=0.1)
+    plan = RetrievalPlan(
+        [PlanStep(query, 2, 2, 20, False) for query in ("Orion launch", "launch Orion")], 1600, 0.75,
+    )
     monkeypatch.setattr(orchestrator._planner, "plan", lambda query: plan)
-    original_budget = orchestrator._budget_planner.plan
-    monkeypatch.setattr(orchestrator._budget_planner, "plan", lambda **kwargs: replace(
-        original_budget(**kwargs), max_iterations=3, use_colbert=False, use_rerank=False,
-        estimated_latency_ms=30_000,
-    ))
     return orchestrator, engine
-
-
-class RefiningEvaluator(RetrievalEvaluator):
-    async def evaluate(self, query, chunks, provider=None):
-        return EvaluationResult(RetrievalVerdict.LOW_COVERAGE, 0.6, "Synthetic refinement",
-                                suggested_query="launch Orion")
-
-
-@pytest.mark.parametrize("embedded_markers,changed_body", [(False, False), (True, False), (True, True)])
-@pytest.mark.asyncio
-async def test_novelty_compares_gathered_content_without_source_wrappers(
-    pipeline, monkeypatch, embedded_markers, changed_body,
-):
-    orchestrator, engine = pipeline
-    first_body = "Orion launch is approved."
-    if embedded_markers:
-        first_body += "\n<<<DOCUMENT_START:embedded>>>\nDetail A.\n<<<DOCUMENT_END:embedded>>>"
-    second_body = first_body.replace("Detail A.", "Detail B.") if changed_body else first_body
-    documents = engine._docs.list()
-    for document, body in zip(documents[:2], [first_body, second_body], strict=True):
-        document.text = body
-        engine._docs.upsert(document)
-    engine.build()
-    monkeypatch.setattr(engine, "_dense_search", lambda *args: [])
-    monkeypatch.setattr(engine, "_literal_search", lambda *args: ([], 0))
-    monkeypatch.setattr(engine, "_sparse_search", lambda query, *args: (
-        [(0, 10.0)] if query == "Orion launch" else [(1, 20.0)]
-    ))
-    first = await orchestrator._gatherer.gather("Orion launch", top_k=2)
-    second = await orchestrator._gatherer.gather("launch Orion", top_k=2)
-    assert first.chunks[0].id != second.chunks[0].id
-    # Snippets are no longer wrapped by the gatherer; framing happens at prompt assembly.
-    assert first.chunks[0].snippet == first_body
-    assert second.chunks[0].snippet == second_body
-    orchestrator._retrieval_evaluator = RefiningEvaluator()
-    result = await orchestrator.answer("Orion launch")
-    details = next(step["details"] for step in result["steps"] if step["name"] == "gatherer")
-    assert details["iterations"][1]["marginal_gain"] == (1.0 if changed_body else 0.0)
-    assert len(details["iterations"]) == (3 if changed_body else 2)
-    # Metadata keeps the complete source body, including marker-like text.
-    assert first.chunks[0].novelty_text == first_body
-    assert second.chunks[0].novelty_text == second_body
 
 
 @pytest.mark.parametrize("reranked,scale,shift", [
@@ -150,7 +67,7 @@ async def test_novelty_compares_gathered_content_without_source_wrappers(
     (True, 1.0, -100.0),
 ])
 @pytest.mark.asyncio
-async def test_actual_mixed_channel_iterations_keep_best_rank_and_raw_diagnostics(
+async def test_mixed_channel_searches_keep_best_rank_and_raw_diagnostics(
     pipeline, monkeypatch, reranked, scale, shift,
 ):
     orchestrator, engine = pipeline
@@ -169,25 +86,19 @@ async def test_actual_mixed_channel_iterations_keep_best_rank_and_raw_diagnostic
                 return np.array([scores[text.split()[2]] * scale + shift for _, text in pairs])
         engine._reranker = NumericalReranker()
         engine._config.use_reranking = True
-        original_budget = orchestrator._budget_planner.plan
-        monkeypatch.setattr(orchestrator._budget_planner, "plan", lambda **kwargs: replace(
-            original_budget(**kwargs), use_rerank=True,
-        ))
+        orchestrator._config.retrieval.use_reranking = True
     first = await engine.query("Orion launch", top_k=2)
     second = await engine.query("launch Orion", top_k=2)
     assert first[0].retrieval_method == "hybrid"
     assert second[0].retrieval_method == "sparse"
     assert second[0].score == pytest.approx(300.0 * scale + shift)
     first_score = first[0].score
-    orchestrator._retrieval_evaluator = RefiningEvaluator()
     result = await orchestrator.answer("Orion launch")
-    assert [chunk["title"] for chunk in result["chunks"]][:3] == ["alpha", "charlie", "beta"]
+    assert [chunk["title"] for chunk in result["chunks"]] == ["alpha", "charlie", "beta"]
     alpha = next(chunk for chunk in result["chunks"] if chunk["title"] == "alpha")
     assert alpha["score"] == pytest.approx(first_score)
     gatherer = next(step["details"] for step in result["steps"] if step["name"] == "gatherer")
-    assert len(gatherer["iterations"]) == 3
-    assert gatherer["iterations"][-1]["marginal_gain"] == 0.0
-    assert gatherer["total_iterations"] == len(gatherer["iterations"])
+    assert gatherer["searches"] == 2
 
 
 def test_aggregation_preserves_independent_list_ranks_and_supplement_fallback():
@@ -220,41 +131,6 @@ def test_unranked_corrective_context_is_available_without_reserved_token_budget(
 
 
 @pytest.mark.asyncio
-async def test_multi_resolution_context_cannot_reorder_ranked_evidence(pipeline, monkeypatch):
-    orchestrator, engine = pipeline
-    orchestrator._config.retrieval.multi_resolution = True
-    # Derived context names its source document; screening drops text without one.
-    source_id = engine._docs.list()[0].id
-    monkeypatch.setattr(orchestrator, "_multi_resolution_expand", lambda *args: [
-        EvidenceChunk("context", "Context", "Orion launch context.", 1000.0, doc_id=source_id),
-    ])
-    result = await orchestrator.answer("Orion launch")
-    assert result["chunks"][-1]["id"] == "context"
-    assert result["chunks"][0]["id"] != "context"
-
-
-@pytest.mark.asyncio
-async def test_contract_retry_uses_same_aggregation_policy(pipeline, monkeypatch):
-    orchestrator, engine = pipeline
-    orchestrator._config.retrieval.enforce_evidence_contract = True
-    monkeypatch.setattr(engine, "_dense_search", lambda *args: [])
-    monkeypatch.setattr(engine, "_literal_search", lambda *args: ([], 0))
-    monkeypatch.setattr(engine, "_sparse_search", lambda query, *args: (
-        [(0, 0.02), (1, 0.01)] if query == "Orion launch" else [(2, 500.0), (0, 400.0)]
-    ))
-    checks = 0
-    def verify(answer, chunks):
-        nonlocal checks
-        checks += 1
-        return EvidenceContractResult([], [], 1.0, checks > 1, ["launch Orion"])
-    monkeypatch.setattr(orchestrator._evidence_contract, "verify_answer", verify)
-    result = await orchestrator.answer("Orion launch")
-    assert checks == 2
-    assert [chunk["title"] for chunk in result["chunks"]] == ["alpha", "charlie", "beta"]
-    assert result["chunks"][0]["score"] == 0.02
-
-
-@pytest.mark.asyncio
 async def test_gatherer_and_aggregation_preserve_mmr_order(pipeline, monkeypatch):
     _, engine = pipeline
     engine._embeddings = np.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
@@ -265,48 +141,6 @@ async def test_gatherer_and_aggregation_preserve_mmr_order(pipeline, monkeypatch
     assert [chunk.score for chunk in evidence.chunks] == [0.9, 0.7, 0.8]
     assert [chunk.retrieval_rank for chunk in evidence.chunks] == [1, 2, 3]
     assert aggregate_evidence(evidence.chunks) == evidence.chunks
-
-
-@pytest.mark.parametrize("coverage_gap", [None, "query", "plan"])
-@pytest.mark.parametrize("empty_second", [False, True])
-@pytest.mark.asyncio
-async def test_novelty_stop_requires_query_and_plan_coverage(pipeline, monkeypatch, coverage_gap, empty_second):
-    orchestrator, engine = pipeline
-    class CoverageEvaluator(RefiningEvaluator):
-        def evaluate_coverage(self, query, chunks, **kwargs):
-            return RetrievalVerdict.CORRECT, (0.0 if coverage_gap == "query" else 1.0), []
-        def evaluate_plan_coverage(self, queries, chunks, **kwargs):
-            return (0.0 if coverage_gap == "plan" else 1.0), []
-    orchestrator._retrieval_evaluator = CoverageEvaluator()
-    monkeypatch.setattr(engine, "_dense_search", lambda *args: [])
-    monkeypatch.setattr(engine, "_literal_search", lambda *args: ([], 0))
-    monkeypatch.setattr(engine, "_sparse_search", lambda query, *args: (
-        [] if empty_second and query != "Orion launch" else [(0, 10.0)]
-    ))
-    result = await orchestrator.answer("Orion launch")
-    details = next(step["details"] for step in result["steps"] if step["name"] == "gatherer")
-    assert len(details["iterations"]) == (2 if coverage_gap is None else 3)
-    assert details["iterations"][1]["marginal_gain"] == 0.0
-    assert ("stopped_reason" in details["iterations"][1]) == (coverage_gap is None)
-
-
-@pytest.mark.parametrize("threshold,iterations", [(0.1, 3), (0.11, 2)])
-@pytest.mark.asyncio
-async def test_novelty_threshold_remains_strict_in_orchestration(pipeline, monkeypatch, threshold, iterations):
-    orchestrator, engine = pipeline
-    plan = orchestrator._planner.plan("Orion launch")
-    plan.stop_threshold = threshold
-    plan.steps[0].dense_k = 10
-    orchestrator._retrieval_evaluator = RefiningEvaluator()
-    monkeypatch.setattr(engine, "_dense_search", lambda *args: [])
-    monkeypatch.setattr(engine, "_literal_search", lambda *args: ([], 0))
-    monkeypatch.setattr(engine, "_sparse_search", lambda query, *args: (
-        [(0, 10.0)] if query == "Orion launch" else [(0, 10.0)] * 9 + [(2, 5.0)]
-    ))
-    result = await orchestrator.answer("Orion launch")
-    details = next(step["details"] for step in result["steps"] if step["name"] == "gatherer")
-    assert len(details["iterations"]) == iterations
-    assert details["iterations"][1]["marginal_gain"] == pytest.approx(0.1)
 
 
 @pytest.mark.asyncio

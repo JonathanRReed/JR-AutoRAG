@@ -16,7 +16,7 @@ const { createRoot } = await (async () => {
     }
 })();
 
-const { ChatInterface } = await import("./ChatInterface");
+const { ChatInterface, WhyAnswerPanel } = await import("./ChatInterface");
 const { CommandPalette } = await import("./CommandPalette");
 const { IngestPanel } = await import("./IngestPanel");
 const { TraceLog } = await import("./TraceLog");
@@ -1226,7 +1226,7 @@ describe("Product feel & trust-first citation inspection", () => {
         expect(document.activeElement).toBe(trigger);
     });
 
-    test("AdvancedRAGSettings surfaces all 5 Pass 2 frontier controls and shows non-default summary pills", async () => {
+    test("AdvancedRAGSettings surfaces the 4 Pass 2 frontier controls and shows non-default summary pills", async () => {
         const baseRetrieval = {
             hybrid: true,
             dense_k: 10,
@@ -1249,7 +1249,6 @@ describe("Product feel & trust-first citation inspection", () => {
             preset_id: "balanced",
             fusion_mode: "cc_dbsf" as const,
             bq_hybrid_shortlist: true,
-            thinking_outline_mode: "async" as const,
             datamark_unverified_evidence: true,
             corpus_poisoning_guard: "dedupe_cluster" as const,
         };
@@ -1276,7 +1275,6 @@ describe("Product feel & trust-first citation inspection", () => {
 
         // Collapsed summary pills surface non-default frontier controls
         expect(container.textContent).toContain("Fusion CC/DBSF");
-        expect(container.textContent).toContain("Outline async");
         expect(container.textContent).toContain("Datamark on");
         expect(container.textContent).toContain("Poison guard dedupe");
         expect(container.textContent).toContain("BQ shortlist");
@@ -1289,9 +1287,8 @@ describe("Product feel & trust-first citation inspection", () => {
         });
         await settle();
 
-        expect(container.textContent).toContain("Ranking, outline, and evidence guards");
+        expect(container.textContent).toContain("Ranking and evidence guards");
         expect(container.querySelector("#fusionMode")).not.toBeNull();
-        expect(container.querySelector("#thinkingOutlineMode")).not.toBeNull();
         expect(container.querySelector("#datamarkUnverified")).not.toBeNull();
         expect(container.querySelector("#corpusPoisoningGuard")).not.toBeNull();
         expect(container.querySelector("#bqHybridShortlist")).not.toBeNull();
@@ -1508,4 +1505,40 @@ test("PDF page buttons are not offered when original pages are off", async () =>
     } finally {
         globalThis.fetch = originalFetch;
     }
+});
+
+describe("Keyword search only", () => {
+    const panel = async (grounding: Record<string, unknown> | undefined, sources: unknown[] = [{ id: "a", title: "Leave Policy" }]) => {
+        await render(createElement(WhyAnswerPanel, {
+            queryResult: { answer: "Text", chunks: [], sources, trace_id: "t", metrics: {}, steps: [], grounding } as never,
+            sources: sources as never,
+            queryMode: "grounded",
+            isQuerying: false,
+        }));
+        return container.textContent ?? "";
+    };
+
+    test("a search without the embedding model that finds nothing is not called No evidence", async () => {
+        for (const sources of [[], [{ id: "a", title: "Leave Policy" }]]) {
+            const text = await panel({ grounded: false, search_mode: "keywords_only", no_evidence_response: sources.length ? undefined : {} }, sources);
+            expect(text).toContain("Keyword search only");
+            expect(text).toContain("The answer may still be in your documents");
+            expect(text).not.toContain("No evidence");
+            await act(async () => root!.unmount());
+            root = null;
+        }
+    });
+
+    test("an answer found that way says so, and other answers don't", async () => {
+        const found = await panel({ grounded: true, search_mode: "keywords_only" });
+        expect(found).toContain("Keyword search only");
+        expect(found).not.toContain("may still be in your documents");
+        await act(async () => root!.unmount());
+        root = null;
+        expect(await panel(undefined)).not.toContain("Keyword search only");
+    });
+
+    test("with the embedding model, finding nothing is still No evidence", async () => {
+        expect(await panel({ grounded: false, no_evidence_response: {} }, [])).toContain("No evidence");
+    });
 });

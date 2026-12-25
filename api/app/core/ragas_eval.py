@@ -16,7 +16,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .evidence_contract import EvidenceContract
+from .hallucination_firewall import HallucinationFirewall
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -40,27 +40,6 @@ class RAGASMetrics:
             "context_precision": round(self.context_precision, 3),
             "context_recall": round(self.context_recall, 3),
             "overall_score": round(self.overall_score, 3),
-        }
-
-
-@dataclass
-class InvocationMetrics:
-    """Metrics for retrieval invocation correctness."""
-    should_have_retrieved: bool
-    did_retrieve: bool
-    correct_invocation: bool
-    retrieval_helped: bool
-    unnecessary_retrieval: bool
-    missed_retrieval: bool
-
-    def to_dict(self) -> dict[str, bool]:
-        return {
-            "should_have_retrieved": self.should_have_retrieved,
-            "did_retrieve": self.did_retrieve,
-            "correct_invocation": self.correct_invocation,
-            "retrieval_helped": self.retrieval_helped,
-            "unnecessary_retrieval": self.unnecessary_retrieval,
-            "missed_retrieval": self.missed_retrieval,
         }
 
 
@@ -109,14 +88,15 @@ class RAGASEvaluator:
         chunks: list[EvidenceChunk],
     ) -> tuple[float, dict]:
         """Lexical support in the cited passages. No checkable claims earn no credit."""
-        result = EvidenceContract().verify_answer(answer, chunks)
-        claims = result.verified_claims
-        return result.coverage_ratio, {
-            "method": "lexical_evidence_contract",
+        result = HallucinationFirewall().verify(answer, chunks, query="")
+        claims = result.claim_verifications
+        return (result.verified_claims / len(claims) if claims else 0.0), {
+            "method": "lexical",
             "claims": len(claims),
-            "supported": sum(claim.supported for claim in claims),
+            "supported": result.verified_claims,
             "details": [
-                {"claim": claim.claim[:80], "supported": claim.supported, "overlap": round(claim.confidence, 3)}
+                {"claim": claim["claim"][:80], "supported": claim["status"] == "supported",
+                 "overlap": claim["term_overlap"]}
                 for claim in claims[:5]
             ],
         }
@@ -279,84 +259,7 @@ class RAGASEvaluator:
         )
 
 
-class InvocationEvaluator:
-    """Evaluate retrieval invocation correctness.
-
-    Determines if retrieval was necessary and helpful,
-    detecting both unnecessary retrieval and missed retrieval cases.
-    """
-
-    NO_RETRIEVAL_PATTERNS = [
-        r'^(hi|hello|hey|thanks?|bye|goodbye)\b',
-        r'^what can you (do|help)',
-        r'^who are you\b',
-        r'\b(calculate|compute|math)\b.*\d+',
-    ]
-
-    def __init__(self):
-        self._patterns = [re.compile(p, re.I) for p in self.NO_RETRIEVAL_PATTERNS]
-
-    def _should_have_retrieved(self, query: str, answer: str) -> bool:
-        """Determine if query required retrieval."""
-        for pattern in self._patterns:
-            if pattern.search(query):
-                return False
-
-        needs_retrieval_signals = [
-            r'\b(according to|based on|the document|source)\b',
-            r'\[\d+\]',
-            r'\b(states|mentions|describes|explains)\b',
-        ]
-
-        for pattern in needs_retrieval_signals:
-            if re.search(pattern, answer, re.I):
-                return True
-
-        return len(answer.split()) > 30
-
-    def evaluate(
-        self,
-        query: str,
-        answer: str,
-        did_retrieve: bool,
-        chunks_used: int,
-        answer_quality: float,
-    ) -> InvocationMetrics:
-        """Evaluate if retrieval invocation was correct.
-
-        Args:
-            query: User query
-            answer: Generated answer
-            did_retrieve: Whether retrieval was performed
-            chunks_used: Number of chunks used
-            answer_quality: Quality score of answer (0-1)
-
-        Returns:
-            InvocationMetrics with correctness assessment
-        """
-        should_retrieve = self._should_have_retrieved(query, answer)
-
-        correct = (should_retrieve == did_retrieve)
-
-        retrieval_helped = did_retrieve and answer_quality > 0.6 and chunks_used > 0
-
-        unnecessary = did_retrieve and not should_retrieve
-
-        missed = should_retrieve and not did_retrieve
-
-        return InvocationMetrics(
-            should_have_retrieved=should_retrieve,
-            did_retrieve=did_retrieve,
-            correct_invocation=correct,
-            retrieval_helped=retrieval_helped,
-            unnecessary_retrieval=unnecessary,
-            missed_retrieval=missed,
-        )
-
-
 __all__ = [
     "RAGASMetrics",
-    "InvocationMetrics",
     "RAGASEvaluator",
-    "InvocationEvaluator",
 ]

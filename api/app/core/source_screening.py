@@ -287,9 +287,7 @@ class ScreeningReport:
     history_left_out: bool = False
     # Set once a generation call of the request has received the history.
     history_sent: bool = False
-    # Set when a generation call that takes no history (FLARE or the
-    # uncertainty-monitored path) ran while the request had history to send.
-    history_skipped_by_flare: bool = False
+    history_too_long: bool = False
     # Optional cohort-level diversity & poisoning cluster summary.
     cohort_security: dict[str, Any] | None = None
 

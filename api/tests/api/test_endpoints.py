@@ -526,9 +526,9 @@ class QuotingProvider:
 
     async def chat(self, messages, **kwargs):
         prompt = messages[-1]["content"]
-        if "### KNOWLEDGE BASE" not in prompt:
+        if "### Knowledge base" not in prompt:
             return ""
-        passages = prompt.split(":\n", 1)[1].split("\n\n### USER QUESTION:")[0]
+        passages = prompt.split("### Knowledge base\n", 1)[1].split("\n\n### Question\n")[0]
         number, lines = "", []
         for line in passages.split("\n"):
             if line.startswith("<<<"):

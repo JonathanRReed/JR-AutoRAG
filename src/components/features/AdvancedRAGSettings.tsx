@@ -141,9 +141,6 @@ export function AdvancedRAGSettings({
         retrieval?.retrieval_mode === "binary" ? "Binary vectors" : null,
         retrieval?.bq_hybrid_shortlist ? "BQ shortlist" : null,
         retrieval?.fusion_mode === "cc_dbsf" ? "Fusion CC/DBSF" : null,
-        retrieval?.thinking_outline_mode && retrieval.thinking_outline_mode !== "off"
-            ? `Outline ${retrieval.thinking_outline_mode}`
-            : null,
         retrieval?.datamark_unverified_evidence ? "Datamark on" : null,
         retrieval?.corpus_poisoning_guard && retrieval.corpus_poisoning_guard !== "flag"
             ? `Poison guard ${retrieval.corpus_poisoning_guard === "dedupe_cluster" ? "dedupe" : "off"}`
@@ -457,7 +454,7 @@ export function AdvancedRAGSettings({
                             </div>
                             <div className="grid grid-cols-2 gap-4 lg:grid-cols-3 xl:grid-cols-4">
                                 <div className="space-y-1.5">
-                                    <Label htmlFor="targetTokens" className="text-xs text-muted-foreground">Target Tokens</Label>
+                                    <Label htmlFor="targetTokens" className="text-xs text-muted-foreground">Evidence size (tokens)</Label>
                                     <Select
                                         value={String(retrieval?.target_tokens ?? 1600)}
                                         onValueChange={(value) => handleRetrievalChange("target_tokens", Number(value))}
@@ -475,7 +472,7 @@ export function AdvancedRAGSettings({
                                     </Select>
                                 </div>
                                 <div className="space-y-1.5">
-                                    <Label htmlFor="maxContextTokens" className="text-xs text-muted-foreground">Max Context</Label>
+                                    <Label htmlFor="maxContextTokens" className="text-xs text-muted-foreground">Model window (tokens)</Label>
                                     <Select
                                         value={String(retrieval?.max_context_tokens ?? 4096)}
                                         onValueChange={(value) => handleRetrievalChange("max_context_tokens", Number(value))}
@@ -867,9 +864,9 @@ export function AdvancedRAGSettings({
 
                         <section className="space-y-4 rounded-lg border border-border/70 bg-muted/15 p-4">
                             <div>
-                                <h4 className="text-sm font-semibold text-foreground">Ranking, outline, and evidence guards</h4>
+                                <h4 className="text-sm font-semibold text-foreground">Ranking and evidence guards</h4>
                                 <p className="text-xs text-muted-foreground">
-                                    Adjust how hybrid scores merge, whether the model drafts a brief outline first, and how unverified or repeated passages are handled.
+                                    Adjust how hybrid scores merge and how unverified or repeated passages are handled.
                                 </p>
                             </div>
                             <div className="grid gap-4 sm:grid-cols-2">
@@ -889,26 +886,6 @@ export function AdvancedRAGSettings({
                                     </Select>
                                     <p className="text-[11px] leading-relaxed text-muted-foreground">
                                         Combine dense and sparse rankings by rank order or normalized score distribution.
-                                    </p>
-                                </div>
-
-                                <div className="space-y-1.5">
-                                    <Label htmlFor="thinkingOutlineMode" className="text-xs">Thinking outline</Label>
-                                    <Select
-                                        value={retrieval?.thinking_outline_mode ?? "off"}
-                                        onValueChange={(value) => handleRetrievalChange("thinking_outline_mode", value)}
-                                    >
-                                        <SelectTrigger id="thinkingOutlineMode" className="h-9">
-                                            <SelectValue placeholder="Select outline mode" />
-                                        </SelectTrigger>
-                                        <SelectContent>
-                                            <SelectItem value="off">Off (default)</SelectItem>
-                                            <SelectItem value="async">Async (background)</SelectItem>
-                                            <SelectItem value="sync">Sync (before answer)</SelectItem>
-                                        </SelectContent>
-                                    </Select>
-                                    <p className="text-[11px] leading-relaxed text-muted-foreground">
-                                        Draft a short plan before writing the final answer. Async keeps first-token latency lower.
                                     </p>
                                 </div>
 

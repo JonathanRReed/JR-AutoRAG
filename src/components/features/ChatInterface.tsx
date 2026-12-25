@@ -4,27 +4,18 @@ import {
     AlertTriangle,
     ArrowDown,
     ArrowUp,
-    Box,
-    Brain,
     Check,
     CheckCircle2,
     ChevronDown,
-    Database,
     FileSearch,
-    GitMerge,
     Loader2,
     MessageSquare,
     Scale,
-    Search,
-    Sparkles,
-    Target,
     FileText,
-    Network,
     PanelLeftClose,
     PanelLeftOpen,
     PanelRightClose,
     PanelRightOpen,
-    HelpCircle,
     UploadCloud,
     ShieldCheck,
     PlusCircle,
@@ -51,7 +42,7 @@ import type { CitationSource } from "./AnswerMarkdown";
 import { DocumentScope, comparisonPrompt, isSearchable } from "./DocumentScope";
 import { OriginalPage, type ReadPage } from "./OriginalPage";
 import { PresetSelector } from "./PresetSelector";
-import { ConfidenceIndicator } from "./ConfidenceIndicator";
+import { ConfidenceIndicator, resolveSupport, supportLabel } from "./ConfidenceIndicator";
 import { QueryModeToggle } from "./QueryModeToggle";
 import { FlaggedSourcesNote, RedactionNote, TrustLabel, WithheldSourcesNotice, type SetDocumentTrust } from "./SourceScreening";
 import { formatSourceScore } from "@/lib/utils";
@@ -307,9 +298,7 @@ const HistoryItem = ({
                     )}
                     {isAssistant && historyNotSent && historyNotSent !== "screening" && (
                         <p className="px-1 text-xs text-muted-foreground" data-testid="history-not-used">
-                            {historyNotSent === "flare_generation"
-                                ? "The earlier turns of this chat were not sent to the model with this question. FLARE generation takes each question on its own. The Turbo, Fast and Balanced presets turn FLARE off."
-                                : "The earlier turns of this chat were not sent to the model with this question."}
+                            The earlier turns of this chat were not sent to the model with this question{historyNotSent === "too_long" ? ", because the last one was too long to fit" : ""}.
                         </p>
                     )}
                 </div>
@@ -872,7 +861,7 @@ function formatStageLabel(value?: string | null) {
         .join(" ");
 }
 
-function WhyAnswerPanel({
+export function WhyAnswerPanel({
     queryResult,
     sources,
     queryMode,
@@ -920,16 +909,18 @@ function WhyAnswerPanel({
     const steps = queryResult?.steps ?? [];
     const routingStep = steps.find(step => step.name === "routing");
     const retrievalStep = steps.find(step => step.name === "retrieval");
-    const evidenceStep = steps.find(step => step.name === "evidence_contract");
+    const answerCheckStep = steps.find(step => step.name === "verification");
     const citationStep = steps.find(step => step.name === "citation_verification");
-    const confidence = queryResult?.confidence?.overall;
-    const confidencePercent = typeof confidence === "number" ? Math.round(confidence * 100) : null;
+    const support = supportLabel(queryResult?.confidence);
     const grounding = queryResult?.grounding;
-    const noEvidence = Boolean(grounding?.no_evidence_response || (!isQuerying && queryResult && sources.length === 0));
+    const keywordsOnly = grounding?.search_mode === "keywords_only";
+    const notFoundByKeywords = keywordsOnly && grounding?.grounded === false;
+    const noEvidence = !notFoundByKeywords && Boolean(grounding?.no_evidence_response || (!isQuerying && queryResult && sources.length === 0));
 
     const routingDetails = routingStep?.details ?? {};
     const retrievalDetails = retrievalStep?.details ?? {};
     const strategyBadges = [
+        keywordsOnly && !notFoundByKeywords ? "Keyword search only" : null,
         typeof retrievalDetails.dense_enabled === "boolean" ? `Dense ${retrievalDetails.dense_enabled ? "on" : "off"}` : null,
         typeof routingDetails.use_graph === "boolean" ? `GraphRAG ${routingDetails.use_graph ? "on" : "off"}` : null,
         typeof routingDetails.use_raptor === "boolean" ? `RAPTOR ${routingDetails.use_raptor ? "on" : "off"}` : null,
@@ -969,8 +960,8 @@ function WhyAnswerPanel({
                         )}
                     </div>
                 </div>
-                <Badge variant={noEvidence ? "destructive" : confidencePercent !== null && confidencePercent < 50 ? "secondary" : "outline"} className="font-mono tabular-nums">
-                    {noEvidence ? "No evidence" : confidencePercent !== null ? `${confidencePercent}%` : isQuerying ? "Streaming" : "Ready"}
+                <Badge variant={noEvidence ? "destructive" : notFoundByKeywords ? "secondary" : queryResult?.confidence?.support === "not_supported" ? "secondary" : "outline"}>
+                    {noEvidence ? "No evidence" : notFoundByKeywords ? "Keyword search only" : isQuerying ? "Streaming" : support ?? "Ready"}
                 </Badge>
             </div>
 
@@ -985,6 +976,16 @@ function WhyAnswerPanel({
                         <p className="text-xs text-muted-foreground">{progress.detail}</p>
                     )}
                 </div>
+            )}
+
+            {!isQuerying && notFoundByKeywords && (
+                <Alert variant="warning">
+                    <AlertTriangle data-icon="inline-start" />
+                    <AlertTitle>The answer may still be in your documents</AlertTitle>
+                    <AlertDescription>
+                        Search ran without the embedding model, so it only looked for the words of your question.
+                    </AlertDescription>
+                </Alert>
             )}
 
             {!isQuerying && noEvidence && (
@@ -1011,7 +1012,7 @@ function WhyAnswerPanel({
                 <div className="rounded-md bg-muted/45 p-2">
                     <p className="text-muted-foreground">Checks</p>
                     <p className="mt-0.5 font-mono text-sm tabular-nums text-foreground">
-                        {[evidenceStep, citationStep].filter(Boolean).length}/2
+                        {[answerCheckStep, citationStep].filter(Boolean).length}/2
                     </p>
                 </div>
             </div>
@@ -1384,22 +1385,17 @@ export function ChatInterface({
     }, [showSources, sourcesForDisplay, openSourcePreview]);
 
     const liveStages = useMemo(() => ([
-        { name: "cache", label: "Cache", icon: Database },
-        { name: "planning", label: "Planning", icon: Target },
-        { name: "gating", label: "Gating", icon: HelpCircle },
-        { name: "routing", label: "Routing", icon: GitMerge },
-        { name: "graph_build", label: "Graph Build", icon: Network },
-        { name: "gatherer", label: "Gatherer", icon: FileSearch },
-        { name: "graph_retrieval", label: "Graph Retrieval", icon: Network },
-        { name: "retrieval", label: "Retrieval", icon: Search },
-        { name: "compression", label: "Compression", icon: Box },
-        { name: "conflict_detection", label: "Conflict Check", icon: AlertTriangle },
-        { name: "thinking", label: "Thinking", icon: Brain },
-        { name: "generation", label: "Generation", icon: Sparkles },
-        { name: "verification", label: "Verification", icon: ShieldCheck },
-        { name: "evidence_contract", label: "Evidence Contract", icon: ShieldCheck },
-        { name: "citation_verification", label: "Citation Check", icon: ShieldCheck },
-        { name: "reflection", label: "Reflection", icon: Activity },
+        { name: "cache", label: "Saved answers" },
+        { name: "planning", label: "Planning" },
+        { name: "graph_build", label: "Building the graph", optional: true },
+        { name: "gatherer", label: "Searching" },
+        { name: "graph_retrieval", label: "Reading the graph", optional: true },
+        { name: "retrieval", label: "Reading results" },
+        { name: "second_step", label: "Looking for missing words", optional: true },
+        { name: "evidence", label: "Choosing passages" },
+        { name: "conflict_detection", label: "Comparing sources" },
+        { name: "generation", label: "Writing" },
+        { name: "verification", label: "Checking the answer" },
     ]), []);
 
     const anyQueryRunning = isAnyQueryRunning ?? isQuerying;
@@ -1588,6 +1584,7 @@ export function ChatInterface({
                             {liveStages.map((stage) => {
                                 const isActive = activeStage === stage.name || progress?.stage === stage.name;
                                 const isDone = completedStages.has(stage.name);
+                                if (stage.optional && !isActive && !isDone) return null;
                                 return (
                                     <div key={stage.name} className="flex items-center justify-between text-xs">
                                         <div className={`flex items-center gap-2 ${isActive ? "font-medium text-primary" : isDone ? "text-foreground/85" : "text-muted-foreground"}`}>
@@ -1634,15 +1631,7 @@ export function ChatInterface({
 
                 {!isQuerying && queryResult?.confidence && (
                     <div className="pt-1">
-                        <ConfidenceIndicator
-                            confidence={queryResult.confidence.overall}
-                            factors={queryResult.confidence.factors}
-                            hallucinationPass={queryResult.confidence.hallucination_pass}
-                            evidenceContractPass={queryResult.confidence.evidence_contract_pass}
-                            cappedBy={queryResult.confidence.capped_by}
-                            uncapped={queryResult.confidence.uncapped}
-                            reason={queryResult.confidence.reason}
-                        />
+                        <ConfidenceIndicator confidence={queryResult.confidence} />
                     </div>
                 )}
             </div>
@@ -2006,15 +1995,17 @@ export function ChatInterface({
                                     </Alert>
                                 )}
 
-                                {!isQuerying && queryResult?.confidence?.overall !== undefined && queryResult.confidence.overall < 0.5 && hasSources && (
-                                    <Alert variant="warning">
-                                        <ShieldCheck data-icon="inline-start" />
-                                        <AlertTitle>Low confidence answer</AlertTitle>
-                                        <AlertDescription>
-                                            Evidence was found, but confidence is below the review threshold. Check the cited passages before relying on this answer.
-                                        </AlertDescription>
-                                    </Alert>
-                                )}
+                                {(() => {
+                                    const resolved = resolveSupport(queryResult?.confidence);
+                                    if (isQuerying || resolved?.support !== "not_supported" || !hasSources) return null;
+                                    return (
+                                        <Alert variant="warning">
+                                            <ShieldCheck data-icon="inline-start" />
+                                            <AlertTitle>{supportLabel(queryResult?.confidence)}</AlertTitle>
+                                            <AlertDescription>{resolved.reason}</AlertDescription>
+                                        </Alert>
+                                    );
+                                })()}
 
                                 {/* Shaped skeleton while waiting for first token */}
                                 {isQuerying && !liveQueryResult?.answer && (

@@ -75,6 +75,45 @@ This applies to typed pages read with the optional Darkline reader. Where Darkli
 - **Tables with drawn lines are left to Darkline,** because it reads those well.
 - **Known limits:** tables on scanned pages are not read this way yet, two tables side by side can still be joined, and some cells that wrap over several lines still take a row for each line. Reading takes longer: 600 pages went from 0.5 to 2.8 seconds in Darkline's part of the work.
 
+### A plain question asks the model once
+
+With the shipped settings a plain question used to cost four model calls and two searches before the answer was done, and a question your documents do not answer cost eleven calls. Now a plain question, a follow-up and a refusal each take one search and one model call. A comparison, or a question in several parts, takes one more call to split it up, and one search per part.
+
+- **You see the answer as it is written.** The first words appear when the model writes them.
+- **The answer you saw is the answer you keep.** Answers are no longer rewritten after a check. One that does not match its sources stays and is marked. The exception is the optional local evidence model (`AUTORAG_NLI_MODEL_PATH`): with it, an answer is still held back until it passes.
+- **Without the embedding model, the app no longer says your documents don't cover a question.** Search then only finds the words of the question, so it cannot know. The answer now says that, suggests other words or setting up the model, and the console shows "Keyword search only". Such a reply is not saved, so it is gone once the model is there. API clients read `grounding.search_mode`, which is `keywords_only` in that case.
+- **When the first search is weak, the app looks once more.** If a name, number or quoted phrase of your question is missing from what was found, or too many of its words are, it looks for them in the text of the same documents. This asks no model. The trace says when it ran and why (`second_step`).
+- **What is gone.** The model call that decided whether to search, the learned router, the iterative search, evidence contract retries, reflection, Self-RAG, the thinking outline and the multi-resolution copies of passages. Their settings (`enforce_evidence_contract`, `multi_resolution`, `self_rag_critic`, `thinking_outline_mode`) are gone from the API, the presets and the console. A saved config that names them still loads.
+- **Saved answers from earlier versions are not reused.** Each question is answered again once.
+
+### The app says what it checked, not a percentage
+
+The confidence percentage looked measured and was not. Each statement is still compared with the passage it cites, and the result is now one of four words: **supported**, **partly supported**, **not supported** or **not checked**, with one sentence that says why.
+
+- **A correct "I cannot answer this" is not a failure.** It used to be flagged, and the model was asked up to eight times. It now reads "not checked", because there is nothing to compare.
+- **The check is stricter.** A statement had to share only a quarter of its words with its source to pass. It now needs half, the same numbers with the same units, and no name the source does not mention. A right answer in very different words reads "not checked".
+- **What it cannot do.** It compares words. It does not know whether a source is right, or whether a sentence built from the same words says something else.
+- **For API clients.** `confidence.support` has the word and `confidence.reason` the sentence. `confidence.overall` stays, as one fixed value per word: 0.7, 0.5, 0.4 and 0.4, and 0 when no model wrote the answer. It never says 1.0. `factors`, `capped_by`, `uncapped` and `evidence_contract_pass` are gone. In the monitoring endpoints, `support_distribution` replaces the quality distribution.
+
+### The model reads whole passages, and all of them
+
+- **Whole passages in reading order.** Passages of one document follow each other as they do in the document, near copies are dropped, and none is cut in the middle. If they do not fit the evidence size you set, the lowest ranked are left out and the trace lists them.
+- **Personal data in documents is hidden before the model sees it.** When redaction is active, every passage body and title, overview, and graph chunk is redacted before it is sent to the model provider, long or short, and the check after the answer compares against that same redacted text. Your own question and earlier turns are sent as before.
+- **Ollama is told how much it has to read.** It cuts off the start of a long prompt without an error, and the start holds the rules and the best passages. The app now sends the window size: your "Model window" setting, or more when a prompt needs it.
+- **Ollama uses the generator model you chose.** Answers were written by the planner model whenever the two differed.
+
+### Follow-up questions work, and lists stay lists
+
+With the shipped settings, a feature called FLARE sat between your question and the answer. It searched again in the middle of an answer and never saw the earlier turns of the chat. It is gone.
+
+- **Follow-up questions.** The earlier turns of the chat now reach the model and the search, so "and who do they ask for it?" is answered about the thing you just asked about. Before, a new install, Thorough and Ultra Accurate dropped them. An earlier answer still has to pass the screening proof first.
+- **Lists and tables.** Line breaks are kept. FLARE joined every sentence with a space, which turned a list or a table into one long line.
+- **Only documents the search found.** When the search result looked weak, the model was also given an overview of every document in the library. It now gets an overview only of documents the search found.
+- **The prompt keeps to its limit.** Passages, rules, the question and up to a quarter of earlier turns share `max_context_tokens`. When the last turn of a chat is too long to fit, the answer says that it was left out, and `history_not_sent_reason` is `too_long`.
+- **Half a comparison is not an answer.** When the index changes during one of its searches, the app asks you to try again in a moment, and keeps nothing.
+- **A year in brackets is not a source.** `[2024]` in an answer was read as a citation of source 2024 and reported as a broken one. A source number has at most three digits.
+- **Old settings still load.** A saved `flare_generation` is ignored. `metrics.flare_retrievals`, the FLARE trigger rate in the monitoring endpoints and the `flare_generation` value of `history_not_sent_reason` are gone.
+
 ### Small search models, and a start that does not wait for them
 
 - **Search can run without PyTorch.** Settings offers small embedding models (Bekko a8m and a25m, Granite 97M) and rerankers (Ettin, English only) that run on ONNX Runtime. Their files are pinned by revision, size and SHA-256 and checked before they are loaded. The settings still start with EmbeddingGemma 2 and the MiniLM reranker, and saved choices stay as they are.
@@ -237,7 +276,6 @@ When the model could not be reached, the text "Provider request failed; check se
 - **It is shown once and kept nowhere.** The text is not cached and not added to conversation memory. Ask again when the model is back and you get an answer. The trace still records the failed request.
 - **Its confidence is 0.** With the default settings it used to read 0.4. The console says that no model answered.
 - **A model that is down is asked once.** The checks after the answer no longer trigger more requests to it.
-- **A good draft survives.** If a second attempt to improve an answer fails, the first draft is returned with its own check results.
 - **Error texts saved by earlier versions are cleaned up.** One found in the answer cache is deleted and the question is answered again. One in a chat saved in the browser stays visible there, but is no longer sent to the model as an earlier answer.
 
 ### Spreadsheets, slide decks, emails and web pages are now read
@@ -280,8 +318,7 @@ The console now runs, builds and tests on Bun 1.5.0, and is checked with TypeScr
 When the hallucination firewall raised an error, the answer still went out, which is right, but the trace and `metrics.firewall_pass_rate` reported a pass rate of 1.0, the same as a clean pass. Now:
 
 - **No result instead of a pass.** `firewall_pass_rate` is `null`, and the trace has a `verification` step (or the retry step that crashed) with status `failed` and `pass_rate` `null`. The telemetry average already skips `null` rates.
-- **Confidence reads "medium" at most.** A crashed check leaves the answer unverified, so `confidence.overall` is capped at 0.7 and `capped_by` names `hallucination_check_error`. The console says the score was lowered by "a hallucination check that failed to run". A check that is turned off still caps nothing.
-- **The commented-out corrective retry is gone.** It stays off because it caused 20-minute delays; a short comment says so.
+- **The answer reads "not checked".** `confidence.support` is `not_checked` and `confidence.reason` says that the check failed to run.
 
 ### "Mark verified" approves only the text you loaded
 
