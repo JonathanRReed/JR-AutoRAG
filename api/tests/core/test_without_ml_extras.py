@@ -202,6 +202,17 @@ def test_without_onnx_runtime_nothing_is_downloaded_and_the_way_out_is_named(mon
         model_store.load_embedder(light)
 
 
+def test_get_reports_missing_onnx_runtime_even_when_model_files_exist(monkeypatch, tmp_path, capsys):
+    light = next(iter(model_store.LIGHT_MODELS))
+    monkeypatch.setattr(model_store, "_runtime_available", lambda: False)
+    monkeypatch.setattr(model_store, "verify_installed", lambda model, *, remember=True: tmp_path / "models")
+    assert model_store.main(["get", light]) == 1
+    captured = capsys.readouterr()
+    assert "already installed" not in captured.out
+    assert "ONNX Runtime" in captured.err
+    assert "bun run api:sync" in captured.err
+
+
 @pytest.mark.parametrize("trouble", [ImportError("onnxruntime"), model_store.ModelIntegrityError("changed")])
 def test_a_trial_leaves_out_a_light_model_that_cannot_run(monkeypatch, trouble):
     def refuse(*_args):

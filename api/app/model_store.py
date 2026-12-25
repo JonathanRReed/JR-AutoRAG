@@ -615,6 +615,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     for model_id in args.models or chosen_models():
         if model_id in LIGHT_MODELS:
+            if not _runtime_available():
+                print(f"{model_id}: {NEEDS_RUNTIME}", file=sys.stderr)
+                return 1
             try:
                 verify_installed(LIGHT_MODELS[model_id], remember=False)
                 print(f"{model_id}: already installed")
