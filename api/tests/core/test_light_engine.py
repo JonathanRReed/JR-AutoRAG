@@ -9,7 +9,7 @@ import time
 import numpy as np
 import pytest
 
-from app import embedding_profiles, model_store
+from app import embedding_profiles, light_runtime, model_store
 from app.core import hybrid_retrieval, paths
 from app.core.bq_hybrid_retrieval import BQHybridRetrievalEngine
 from app.core.documents import Document, DocumentStore
@@ -697,3 +697,61 @@ def test_query_builds_while_reranker_loads_and_does_not_double_build_on_start_lo
     assert dense_engine.wait_for_models(10)
     assert builds == 1
     assert "yeast" in ask(dense_engine, "bread yeast")[0].document.text
+
+
+def test_a_question_waits_for_the_first_document_and_finds_it(tmp_path, world):
+    _, _, network, monkeypatch = world
+    store = DocumentStore(tmp_path / "empty.db")
+    engine = make(store, tmp_path / "empty", load_models=True)
+    engine.build()
+    document = store.add(title="Bread", text=TEXTS[0])
+    entered, release = threading.Event(), threading.Event()
+    real = type(network).encode
+
+    def slow(self, texts, **kwargs):
+        if threading.current_thread() is writer:
+            entered.set()
+            assert release.wait(10)
+        return real(self, texts, **kwargs)
+
+    monkeypatch.setattr(type(network), "encode", slow)
+    writer = threading.Thread(target=engine.index_documents, args=([document],))
+    writer.start()
+    assert entered.wait(10)
+    threading.Timer(0.2, release.set).start()
+    hits = ask(engine, TEXTS[0])
+    writer.join(10)
+    store.close()
+    assert hits and hits[0].document.id.startswith(document.id)
+
+
+def test_a_question_gets_its_turn_while_files_are_indexed(monkeypatch):
+    """One model runs many batches. Another must not wait for all of them."""
+    class Session:
+        def run(self, _, feed):
+            time.sleep(0.02)
+            rows, width = feed["input_ids"].shape
+            return [np.ones((rows, width, 4), dtype=np.float32)]
+
+    def model(kind):
+        made = kind.__new__(kind)
+        made.session, made.inputs, made.output, made.pad_id = Session(), {"input_ids"}, "x", 0
+        return made
+
+    indexing, question = model(light_runtime.OnnxEmbedder), model(light_runtime.OnnxReranker)
+    done = threading.Event()
+    rows = [[1] * 400 for _ in range(300)]
+    assert len(indexing._batches([400] * 300)) > 40
+
+    def index():
+        out = indexing._run(rows, None, lambda hidden, mask: hidden[:, 0])
+        assert out.shape == (300, 4)
+        done.set()
+
+    thread = threading.Thread(target=index)
+    thread.start()
+    time.sleep(0.05)
+    question._run([[1] * 12], None, lambda hidden, mask: hidden[:, 0])
+    assert not done.is_set()
+    thread.join(20)
+    assert done.is_set()

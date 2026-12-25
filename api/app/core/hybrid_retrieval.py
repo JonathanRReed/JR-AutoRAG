@@ -3712,10 +3712,12 @@ class HybridRetrievalEngine:
 
         if top_k <= 0:
             return []
-        # Build on demand unless the loader or another writer is already building the index.
-        if not self._chunks and not self._loader_building and not self._index_building:
+        # Build on demand unless the loader is at it. Another writer may be indexing the first document: wait for it.
+        if not self._chunks and not self._loader_building:
             emit("Building retrieval index...", 0.0)
-            self.build()
+            with self._index_write_lock:
+                if not self._chunks:
+                    self.build()
 
         if not self._chunks or not text.strip():
             return []

@@ -13,8 +13,9 @@ import json
 import math
 import os
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from functools import cache
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
@@ -127,7 +128,13 @@ class OnnxEncoder:
             return batch, finish(self.session.run([self.output], feed)[0], mask)
 
         batches = self._batches([len(row) for row in rows])
-        parts = list(_workers().map(one, batches))
+        # Never more batches in the pool than it has threads, so a question gets its turn while files are indexed.
+        pool, waiting, parts = _workers(), iter(batches), []
+        running = {pool.submit(one, batch) for batch in islice(waiting, worker_count())}
+        while running:
+            done, running = wait(running, return_when=FIRST_COMPLETED)
+            parts.extend(job.result() for job in done)
+            running |= {pool.submit(one, batch) for batch in islice(waiting, len(done))}
         out = np.empty((len(rows), *parts[0][1].shape[1:]), dtype=np.float32)
         for batch, values in parts:
             out[batch] = values
