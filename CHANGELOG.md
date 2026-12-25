@@ -4,13 +4,17 @@
 
 ### A long scan no longer looks like a failed upload
 
-A PDF with many scanned pages can take up to 15 minutes to read, but the upload request gave up after 10. The console then showed an error while the app went on reading, so people uploaded the file again and it was read twice, or stored twice under another name. Now:
+A PDF with many scanned pages can take up to 15 minutes to read, but the upload request gave up after 10. The console showed an error while the app went on reading, so people uploaded the file again.
+
+- **An upload may now take 20 minutes,** longer than the time limit for one PDF. If it still runs out, the console says that the file is being read and may yet appear in the Library.
+- **A script that starts a folder scan is told that it is still running** when it takes longer than five minutes. It always went on, but the message only said that the request had timed out. The console stops waiting sooner and has its own message.
+
+### Long uploads are read in the background
 
 - **The upload answers at once and the pages are read in the background.** The console says that the file is being read, and for how long, until it is stored or has failed. A lost answer in between does not end it.
 - **A second upload with the same title is refused while the first is being read.** It used to be read as well, only to be refused at the end.
 - **If the app stops while it is reading a file, it says so after the restart.** The Library names the file and asks you to upload it again, until you dismiss the note or the file arrives.
 - **For scripts nothing changes unless they ask for it.** `POST /documents/upload` still waits and answers with the document, for up to 20 minutes, and after that with a message that the file may still appear in the Library. With `background=true` it answers at once with status 202 and an `upload_id`. `GET /documents/reading/{upload_id}` then says whether the file is being read, is stored or has failed.
-- **A folder scan that takes longer than five minutes says that it is still running.** It always went on, but the message only said that the request had timed out.
 
 If you reload the page during a long scan, the progress is no longer shown, but the file still arrives in the Library. If you close the app, it first finishes documents it is already storing. A file it was still reading has to be uploaded again.
 

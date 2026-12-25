@@ -350,6 +350,7 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     await waitGate(server.uploadGates?.[file.name]);
     const denied = authFailure();
     if (denied) return denied;
+    if (file.name === "endless.pdf") return new Response("Request timed out. The file is still being read.", { status: 504 });
     server.uploads = [...(server.uploads ?? []), file.name];
     if (server.uploadReading?.[file.name] && (init?.body as FormData).get("background") === "true") {
       return json(202, { upload_id: file.name, title: file.name, status: "reading" });
@@ -2081,6 +2082,14 @@ describe("Operation identity across a connection switch", () => {
     } finally {
       setAskEveryMsForTests(null);
     }
+  });
+
+  test("an upload that ran out of time shows what the server says about it", async () => {
+    await setup();
+    await uploadFiles(["endless.pdf"]);
+    await settle();
+    expect(uploadRows()).toEqual(["endless.pdf:error"]);
+    expect(container.textContent).toContain("The file is still being read.");
   });
 
   test("overlapping upload batches each keep their own rows and connection", async () => {

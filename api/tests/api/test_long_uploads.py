@@ -16,6 +16,7 @@ import uvicorn
 
 from app.core import ingest, security_middleware
 from app.core.folder_watcher import set_folder_watcher
+from app.core.ocr import PDF_TIMEOUT_SECONDS
 from app.core.uploads import TooManyUploadsError, Uploads
 from app.main import app
 from app.routers import documents
@@ -48,8 +49,9 @@ def short_wait(monkeypatch):
 
 
 @pytest_asyncio.fixture()
-async def client(env):  # noqa: F811
+async def client(env, monkeypatch):  # noqa: F811
     """A real server, because only there does an answer that comes too late leave the work behind it running."""
+    monkeypatch.setattr(documents, "uploads", Uploads())  # Not the files that an earlier test is still reading.
     server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="error", lifespan="off"))
     serving = asyncio.create_task(server.serve())
     while not server.started:
@@ -73,6 +75,10 @@ async def stored(client: httpx.AsyncClient, count: int = 1) -> list[dict]:
             return documents
         await asyncio.sleep(0.05)
     raise AssertionError("the document never came")
+
+
+def test_an_upload_may_take_longer_than_one_pdf():
+    assert security_middleware.ROUTE_TIMEOUTS["/documents/upload"] >= PDF_TIMEOUT_SECONDS + 300
 
 
 @pytest.mark.asyncio
