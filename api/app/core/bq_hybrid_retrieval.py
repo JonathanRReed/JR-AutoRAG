@@ -582,7 +582,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             _last_bq_debug.set(None)
             return []
         with self._index_lock:
-            if self._index_building:
+            # While there is no index yet, a question waits for it below, as every search does.
+            if self._index_building and not self._waits_for_first_index():
                 self._last_cache["index_changed"] = "retrieval_aborted"
                 return []
 
@@ -630,8 +631,12 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             finally:
                 _bq_hybrid_shortlist_active.reset(token)
 
-        if not self._chunks:
-            self.build()
+        if self._waits_for_first_index():
+            try:
+                await self._wait_for_first_index()
+            except _IndexChangedDuringQuery:
+                self._last_cache["index_changed"] = "retrieval_aborted"
+                return []
 
         with self._index_lock:
             binary_buildable = (

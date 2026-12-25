@@ -768,9 +768,10 @@ def test_a_question_gets_its_turn_while_files_are_indexed(monkeypatch):
     assert done.is_set()
 
 
-def test_questions_that_wait_for_the_first_document_hold_one_thread_and_can_be_cancelled(world, tmp_path):
+@pytest.mark.parametrize("cls", [HybridRetrievalEngine, BQHybridRetrievalEngine])
+def test_questions_that_wait_for_the_first_document_hold_one_thread_and_can_be_cancelled(world, tmp_path, cls):
     store, _, _, _ = world
-    engine = make(store, tmp_path)
+    engine = make(store, tmp_path, cls=cls)
     in_the_way, indexed = threading.Event(), threading.Event()
 
     def writer():
@@ -800,3 +801,34 @@ def test_questions_that_wait_for_the_first_document_hold_one_thread_and_can_be_c
         indexed.set()
         thread.join(5)
     assert [found[0].source_document_id for found in answers] == [store.list()[1].id] * 3
+
+
+@pytest.mark.parametrize("mode", [None, "binary"])
+def test_questions_asked_while_the_app_builds_the_first_index_are_all_answered(world, tmp_path, mode):
+    store, _, network, _ = world
+    engine = make(store, tmp_path, cls=BQHybridRetrievalEngine, load_models=True)
+    network.gate = threading.Event()
+    params = {"retrieval_mode": mode} if mode else None
+
+    async def many():
+        questions = [asyncio.create_task(engine.query("yeast bread", routing_params=params))]
+        assert await asyncio.to_thread(network.entered.wait, 5)  # The first question is building the index.
+        questions += [asyncio.create_task(engine.query("yeast bread", routing_params=params)) for _ in range(2)]
+        await asyncio.sleep(0.05)
+        assert not any(question.done() for question in questions)
+        network.gate.set()
+        return await asyncio.wait_for(asyncio.gather(*questions), 10)
+
+    assert [found[0].source_document_id for found in asyncio.run(many())] == [store.list()[1].id] * 3
+
+
+@pytest.mark.parametrize("cls", [HybridRetrievalEngine, BQHybridRetrievalEngine])
+def test_an_index_that_stays_empty_because_the_app_closes_is_no_empty_library(world, tmp_path, cls):
+    store, _, _, _ = world
+    engine = make(store, tmp_path, cls=cls)
+    engine.close()
+
+    async def one():
+        return await engine.query("yeast bread"), engine._last_cache.get("index_changed")
+
+    assert asyncio.run(one()) == ([], "retrieval_aborted")

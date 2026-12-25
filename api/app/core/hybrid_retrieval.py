@@ -3738,18 +3738,26 @@ class HybridRetrievalEngine:
             if not self._chunks and not self._closed.is_set():
                 self.build()
 
+    def _waits_for_first_index(self) -> bool:
+        """Whether there is no index to ask yet. The passages are there before their vectors are."""
+        building = self._first_index
+        return not self._loader_building and (not self._chunks or (building is not None and not building.done()))
+
     async def _wait_for_first_index(self) -> None:
         """Build the index if nobody has. Another writer may be at it with the first document.
 
         One thread waits for all questions, so they do not use up those that other work needs. A question that is
         cancelled leaves, and the others go on waiting.
         """
+        revision = self._docs.get_revision()
         with self._first_index_lock:
             if self._first_index is None or self._first_index.done():
                 context = contextvars.copy_context()
                 self._first_index = self._first_index_thread.submit(context.run, self._build_if_empty)
             waiting = asyncio.wrap_future(self._first_index)
         await asyncio.shield(waiting)
+        if not self._chunks and (self._closed.is_set() or self._docs.get_revision() != revision):
+            raise _IndexChangedDuringQuery("Documents changed while the index was built")
 
     async def _query_once(
         self,
@@ -3773,9 +3781,9 @@ class HybridRetrievalEngine:
 
         if top_k <= 0:
             return []
-        if not self._chunks:
-            if self._loader_building:
-                raise _IndexChangedDuringQuery("Retrieval index is updating")
+        if not self._chunks and self._loader_building:
+            raise _IndexChangedDuringQuery("Retrieval index is updating")
+        if self._waits_for_first_index():
             emit("Building retrieval index...", 0.0)
             await self._wait_for_first_index()
 
