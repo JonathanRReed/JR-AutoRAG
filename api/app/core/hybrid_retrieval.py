@@ -613,7 +613,7 @@ class HybridRetrievalEngine:
         self._index_mutation_depth = 0
         self._checked_revision: str | None = None  # Of the store, when all that is indexed was seen to be current.
         self._index_shared = False  # True when a copy of this engine reads the same word index.
-        self._questions = self._second_tries = self._hurried = 0
+        self._questions = self._second_tries = self._hurried = self._preparing = 0
         self._questions_done = threading.Condition(self._index_lock)
         self._taking_in = False  # A file is going into the index right now.
         self._unsaved_since: float | None = None
@@ -3366,11 +3366,12 @@ class HybridRetrievalEngine:
     ) -> list[RetrievalResult]:
         """Retrieve against one index generation, retrying one concurrent update."""
         for attempt in range(2):
+            await self._until_ready()
             # Build on demand unless the loader is at it. Another writer may be indexing the first document: wait for it.
             if top_k > 0 and not self._chunks and not self._loader_building:
                 if on_progress:
                     on_progress("Building retrieval index...", 0.0)
-                await asyncio.to_thread(self._build_if_empty)
+                await self._prepare(self._build_if_empty)
             try:
                 async with self._question(attempt):
                     results = await self._query_once(text, top_k, document_ids, routing_params, on_progress)
@@ -3400,16 +3401,30 @@ class HybridRetrievalEngine:
             if not self._chunks:
                 self.build()
 
-    async def _until_taken_in(self) -> None:
-        """Wait while a file goes into the index. That takes milliseconds, a full build is not waited for."""
+    async def _prepare(self, step: Callable[[], None]) -> None:
+        """Do what a question needs first, without stopping the app. Other questions wait until it is done."""
+
+        async def work() -> None:
+            try:
+                await asyncio.to_thread(step)
+            finally:
+                with self._index_lock:
+                    self._preparing -= 1
+
+        with self._index_lock:
+            self._preparing += 1
+        await asyncio.shield(asyncio.create_task(work()))  # It goes on when this question is cancelled.
+
+    async def _until_ready(self) -> None:
+        """Wait while a file goes into the index, which takes milliseconds, or for a build another question started."""
         give_up = time.monotonic() + WAIT_FOR_FILE
-        while self._taking_in and time.monotonic() < give_up:
-            await asyncio.sleep(0.002)
+        while self._preparing or (self._taking_in and time.monotonic() < give_up):
+            await asyncio.sleep(0.01 if self._preparing else 0.002)
 
     @asynccontextmanager
     async def _question(self, attempt: int = 0) -> AsyncIterator[None]:
         """Keep the next file out of the index until this question has its passages."""
-        await self._until_taken_in()
+        await self._until_ready()
         with self._index_lock:
             self._questions += 1
             self._second_tries += attempt
