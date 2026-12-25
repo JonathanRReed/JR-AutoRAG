@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 GET_COMMAND = "bun run models:get"
+EXTRA_COMMAND = "bun run api:sync:ml"
 
 
 class ModelMissing(RuntimeError):
@@ -134,7 +135,7 @@ def store_dir() -> Path:
 _DERIVED_FILES = ("model.onnx", "weights.bin")
 _HEX_CHARS = frozenset("0123456789abcdef")
 _verified_lock = threading.Lock()
-_verified: set[tuple[str, Path, str]] = set()
+_verified: set[tuple] = set()
 
 
 def _forget_verified(model_id: str) -> None:
@@ -250,15 +251,21 @@ def verify_installed(model: LightModel, *, remember: bool = True) -> Path:
                                and not (folder / "model.onnx").exists()):
         raise ModelMissing(f"{model.label} is not on this computer")
 
-    cache_key = (model.model_id, folder.resolve(), model.network.sha256)
+    derived = _parse_derived(model, folder)
+    if derived is None:
+        raise ModelIntegrityError(_repair_message(model, "ready.json is missing or invalid"))
+
+    # Taken before the check, so a file that changes later, or meanwhile, is checked again.
+    stamps = []
+    for name in (*(item.path for item in model.files), *derived):
+        with contextlib.suppress(OSError):
+            state = (folder / name).stat()
+            stamps.append((name, state.st_ino, state.st_size, state.st_mtime_ns))
+    cache_key = (model.model_id, folder.resolve(), model.network.sha256, tuple(stamps))
     if remember:
         with _verified_lock:
             if cache_key in _verified:
                 return folder
-
-    derived = _parse_derived(model, folder)
-    if derived is None:
-        raise ModelIntegrityError(_repair_message(model, "ready.json is missing or invalid"))
 
     for item in model.files:
         try:
@@ -319,7 +326,7 @@ def _download(client, url: str, target: Path, wanted: ModelFile, report: Callabl
     """Fetch one file to ``target``, continuing an earlier partial download."""
     import httpx
 
-    part = target.with_name(target.name + ".part")
+    part = _safe_path(target.parent, target.name + ".part")
     try:
         have = part.stat().st_size if part.exists() else 0
         if have > wanted.size:
@@ -465,7 +472,7 @@ def fetch(model_id: str, on_progress: Callable[[int, int], None] | None = None) 
                 _clear_damaged_files(folder)
             if os.environ.get("HF_HUB_OFFLINE", "").lower() in {"1", "true", "yes"}:
                 raise ModelDownloadError("HF_HUB_OFFLINE is set, so nothing was downloaded.")
-            raw = folder / "download"
+            raw = _safe_path(folder, "download")
             raw.mkdir(parents=True, exist_ok=True)
             base = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
             done = 0
@@ -491,7 +498,7 @@ def prepare(model_id: str) -> None:
     model = LIGHT_MODELS[model_id]
     folder = model_dir(model)
     _forget_verified(model_id)
-    raw = folder / "download"
+    raw = _safe_path(folder, "download")
     temporary = folder / "ready.json.tmp"
     try:
         _run_split(_safe_path(raw, model.network.path), folder)
@@ -522,10 +529,6 @@ def prepare(model_id: str) -> None:
 def remove(model_id: str) -> None:
     _forget_verified(model_id)
     shutil.rmtree(model_dir(LIGHT_MODELS[model_id]).parent, ignore_errors=True)
-
-
-def _folder_of(model: LightModel) -> Path:
-    return verify_installed(model, remember=True)
 
 
 # Sessions in use. Engines that want the same model share one.
@@ -560,7 +563,7 @@ def load_embedder(model_id: str):
     from .light_runtime import OnnxEmbedder
 
     model = LIGHT_MODELS[model_id]
-    folder = _folder_of(model)
+    folder = verify_installed(model)
     return shared_model(("embedder", model_id, folder), lambda: OnnxEmbedder(
         folder / "model.onnx", folder / "tokenizer.json", pad_id=model.pad_id, max_tokens=model.max_tokens,
         pooling=model.pooling, dimensions=model.dimensions, prepared=True, model_id=model_id))
@@ -570,7 +573,7 @@ def load_reranker(model_id: str):
     from .light_runtime import OnnxReranker
 
     model = LIGHT_MODELS[model_id]
-    folder = _folder_of(model)
+    folder = verify_installed(model)
     return shared_model(("reranker", model_id, folder), lambda: OnnxReranker(
         folder / "model.onnx", folder / "tokenizer.json", pad_id=model.pad_id, max_tokens=model.max_tokens,
         head_dir=folder if model.head else None, prepared=True, model_id=model_id))

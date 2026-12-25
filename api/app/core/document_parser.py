@@ -10,9 +10,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 
+from ..model_store import EXTRA_COMMAND
 from .archive_safety import validate_docx_archive
 
-EXTRA_COMMAND = "bun run api:sync:ml"
 DOCLING_ONLY_SUFFIXES = frozenset({".doc", ".pptx", ".png", ".jpg", ".jpeg", ".tiff", ".tif"})
 
 ParsedBlockType = Literal["text", "heading", "table", "image", "ocr", "metadata"]

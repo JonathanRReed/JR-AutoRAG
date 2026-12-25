@@ -57,9 +57,6 @@ class ConfigStore:
                 legacy_retrieval = data.setdefault("retrieval", {})
                 if isinstance(legacy_retrieval, dict):
                     legacy_retrieval.setdefault("embedding_model", "BAAI/bge-base-en-v1.5")
-                    legacy_retrieval.setdefault("reranker_model", "cross-encoder/ms-marco-MiniLM-L-6-v2")
-                    legacy_retrieval.setdefault("rerank_pool", 20)
-                    legacy_retrieval.setdefault("use_reranking", True)
             repaired = False
             retrieval = data.get("retrieval") if isinstance(data, dict) else None
             if isinstance(retrieval, dict) and retrieval.get("dense_k") == 0:

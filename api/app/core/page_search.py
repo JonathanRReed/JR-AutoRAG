@@ -10,11 +10,11 @@ import threading
 from functools import lru_cache
 from pathlib import Path
 
+from ..model_store import EXTRA_COMMAND
 from .pdf_evidence import MAX_PDF_BYTES, PDFEvidenceUnavailable
 
 _WINDOW = 12
 _MODEL_LOCK = threading.Lock()
-EXTRA_COMMAND = "bun run api:sync:ml"
 
 
 @lru_cache(maxsize=1)

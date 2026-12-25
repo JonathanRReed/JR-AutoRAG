@@ -166,11 +166,34 @@ def test_hash_check_runs_once_per_process(site, monkeypatch):
         return real_digest(path)
 
     monkeypatch.setattr(model_store, "_digest", counting_digest)
-    assert model_store._folder_of(MODEL) == folder
+    assert model_store.verify_installed(MODEL) == folder
     first_count = len(calls)
     assert first_count == 2  # tokenizer.json and model.onnx
-    assert model_store._folder_of(MODEL) == folder
+    assert model_store.verify_installed(MODEL) == folder
     assert len(calls) == first_count  # cached for this process
+
+    # Same size, other content: a file that changed after its check is checked again.
+    network = folder / "model.onnx"
+    replacement = folder / "other"
+    replacement.write_bytes(bytes(len(network.read_bytes())))
+    replacement.replace(network)
+    with pytest.raises(ModelIntegrityError):
+        model_store.verify_installed(MODEL)
+
+
+@pytest.mark.parametrize("planted", ["download", "download/onnx/model.onnx.part"])
+def test_a_download_never_follows_a_link_out_of_the_model_folder(site, tmp_path, planted):
+    outside = tmp_path / "outside"
+    link = model_store.model_dir(MODEL) / planted
+    link.parent.mkdir(parents=True)
+    if planted == "download":
+        outside.mkdir()
+    else:
+        outside.write_bytes(b"mine")
+    link.symlink_to(outside)
+    with pytest.raises(ModelIntegrityError):
+        model_store.fetch(MODEL.model_id)
+    assert list(outside.iterdir()) == [] if outside.is_dir() else outside.read_bytes() == b"mine"
 
 
 def test_paths_leaving_model_folder_are_refused(site, tmp_path):

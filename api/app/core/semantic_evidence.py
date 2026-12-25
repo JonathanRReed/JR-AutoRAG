@@ -8,10 +8,11 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 
+from ..model_store import EXTRA_COMMAND
+
 _LOCK = Lock()
 _LABELS = {"entailment", "contradiction", "neutral"}
 _MARKER = re.compile(r"\[(?:Source:\s*)?\d+\]")
-EXTRA_COMMAND = "bun run api:sync:ml"
 
 
 class EvidenceRuntimeUnavailable(RuntimeError):
