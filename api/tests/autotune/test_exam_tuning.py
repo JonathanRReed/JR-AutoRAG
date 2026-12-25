@@ -49,11 +49,11 @@ def scripted(container, model, monkeypatch):
             self.id = setup.id
 
         async def search(self, question, depth=10, document_ids=None, **routing):
-            q = by_text[question]
-            if routing.get("use_reranking") is not False:
+            q = by_text.get(question)  # None for one that a build wrote during the test.
+            if q and routing.get("use_reranking") is not False:
                 searched.append((self.id, q.id))
             miss = [Passage("elsewhere", "", 0, 4, "Nil.") for _ in range(depth)]
-            rank = script["place"](self.id, q) if q.answerable else 0
+            rank = script["place"](self.id, q) if q and q.answerable else 0
             if 0 < rank <= depth:
                 g = q.gold[0]
                 miss[rank - 1] = Passage(g.document_id, "", 0, len(g.quote), g.quote)
@@ -333,3 +333,33 @@ def test_a_third_use_that_could_not_decide_is_not_thrown_away(scripted, model, m
     again = tune(container)
     assert (again["id"], again["verdict"], again["compared_on"]) == (run["id"], "better", "sealed")
     assert exam.store.get("sealed_uses") == [], "now it was the last use, and they retire"
+
+
+def test_a_pair_written_after_the_third_use_does_not_cost_the_sealed_questions(scripted, model, monkeypatch):
+    container, script = scripted
+    exam, documents = container.exam, container.exam.sources()
+    exam.store.set("sealed_uses", ["one", "two"])
+    script["place"] = lambda setup, q: 1 if setup == "deeper" else 3
+    real = model.chat
+
+    async def broken(messages, **options):
+        raise ProviderError("busy")
+
+    monkeypatch.setattr(model, "chat", broken)
+    assert tune(container)["no_decision"]
+    monkeypatch.setattr(model, "chat", real)
+    ids = [q.origin_document_id for q in exam.store.questions() if q.split == "sealed" and q.answerable]
+    first, second = dict.fromkeys(ids[:6])
+
+    async def one_pair(job, model, sources, wanted):
+        exam._save_new([Question(
+            id="pair", text="Which of the two was completed first?", style="two_passage", answer="It", fact_id="pair", split="",
+            origin_document_id=first, writer="fake",
+            gold=[Gold(n, d, documents[d].text[: documents[d].text.index(".") + 1]) for n, d in enumerate((first, second))])], sources)
+
+    monkeypatch.setattr(exam, "_write_pairs", one_pair)
+    target = len(exam.store.questions())
+    finish(exam.build(target))
+    sealed = [q for q in exam.store.questions() if q.split == "sealed" and q.answerable]
+    uses = exam.store.get("sealed_uses")
+    assert uses == [] and len(sealed) >= round(target * exam_module.SEALED_PART), "or the next comparison throws them away"

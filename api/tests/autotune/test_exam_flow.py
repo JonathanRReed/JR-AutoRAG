@@ -446,7 +446,52 @@ def test_one_passage_the_model_cannot_handle_is_left_out_and_holds_nothing_up(co
     assert not container.exam.unfinished()
 
 
-def test_text_replaced_during_a_build_does_not_come_back(container, model, client, monkeypatch):
+def test_passages_without_a_question_in_them_cannot_stop_every_build(container, model, monkeypatch):
+    real, names = model.reply, [container.document_store.get(d).text.split()[1] for d in fill(container, 5, facts=1)]
+    monkeypatch.setattr(model, "reply", lambda fields, prompt: {} if any(n in prompt for n in names) else real(fields, prompt))
+    job = container.exam.build(20)
+    wait(job)
+    assert job.status == "failed" and not container.exam.store.skipped_passages()
+    for n in range(5, 20):
+        add(container, f"Record {n}", made_up(n))
+    finish(container.exam.build(20))
+    assert len(container.exam.store.questions()) >= 20
+    finish(container.exam.build(300))  # The model answers about all the others, so now those five are to blame.
+    assert container.exam.store.skipped_passages()["The model did not reply in the right form."] >= 5
+    assert not container.exam.store.waiting_passages()
+
+
+def test_new_text_in_the_place_of_a_passage_without_reply_gets_its_turn(container, model, monkeypatch):
+    old, new = (made_up(n, facts=1) for n in (0, 1))
+    size = max(len(old), len(new))
+    old, new = (text + "." * (size - len(text)) for text in (old, new))
+    document_id = add(container, "Record", old)
+    real, name = model.reply, old.split()[1]
+
+    def reply(fields, prompt):
+        if name in prompt:
+            replace_text(container, document_id, new)
+            return {}
+        return real(fields, prompt)
+
+    monkeypatch.setattr(model, "reply", reply)
+    finish(container.exam.build(5))
+    assert any(new.split()[1] in q.text for q in container.exam.store.questions())
+
+
+def test_a_question_written_from_text_that_is_gone_is_not_saved(container):
+    ids = fill(container, 3, facts=1)
+    sources, _ = container.exam._follow()
+    quotes = [sources[d].text[: sources[d].text.index(".") + 1] for d in ids]
+    pair = Question(text="Which of the two came first?", style="two_passage", answer="It", fact_id="p", split="practice",
+                    origin_document_id=ids[0], gold=[Gold(n, ids[n], quotes[n]) for n in (0, 1)])
+    replace_text(container, ids[1], made_up(70))
+    assert container.exam._save_new([pair], sources) == 0
+    assert container.exam.store.questions(status=None) == []
+
+
+@pytest.mark.parametrize("asked_meanwhile", [False, True])
+def test_text_replaced_during_a_build_does_not_come_back(container, model, client, monkeypatch, asked_meanwhile):
     fill(container, 12)
     real, gone = model.reply, []
 
@@ -456,7 +501,7 @@ def test_text_replaced_during_a_build_does_not_come_back(container, model, clien
             gone.append(reply["quote"])
             origin = next(d.id for d in container.document_store.list() if reply["quote"] in d.text)
             replace_text(container, origin, made_up(70))
-            assert client.get("/exam/questions").status_code == 200
+            assert not asked_meanwhile or client.get("/exam/questions").status_code == 200
         return reply
 
     monkeypatch.setattr(model, "reply", replaced_meanwhile)

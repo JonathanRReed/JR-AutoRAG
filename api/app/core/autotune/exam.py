@@ -10,9 +10,9 @@ import statistics
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import asdict, replace
-from typing import Any
+from typing import Any, NoReturn
 
 from ...schemas.config import AppConfig
 from ..documents import content_sha256
@@ -324,12 +324,14 @@ class Exam:
         model = self._model(config)
         searcher = Bench(self._container, config).searcher(Setup("current", ""), job)
         await self._recheck_refusals(job, searcher, model_decider(model))
-        enough = await self._write_until(job, model, searcher, sources, target)
-        sources, _ = self._follow()
-        if self._retire_used_up(config, sources):
-            # The new questions ended a comparison that could still have gone on, and its sealed questions with it.
+        while True:
             enough = await self._write_until(job, model, searcher, sources, target)
-        await self._write_pairs(job, model, sources, round(target * PAIR_SHARE))
+            sources, _ = self._follow()
+            await self._write_pairs(job, model, sources, round(target * PAIR_SHARE))
+            sources, _ = self._follow()
+            if not self._retire_used_up(config, sources):
+                break
+            # The new questions ended a comparison that could still have gone on, and its sealed questions with it.
         self.store.set("unfinished", None)
         questions = self.store.questions()
         to_answer = sum(q.answerable for q in questions)
@@ -347,7 +349,7 @@ class Exam:
         return True
 
     def _save_new(self, questions: Sequence[Question], sources: dict[str, Source]) -> int:
-        kept = not_repeated(questions, self.store.questions(status=None))
+        kept = [q for q in not_repeated(questions, self.store.questions(status=None)) if self._still_says(q, sources)]
         with self.store.writing():
             for q in kept:
                 side = self.store.side(q.documents)
@@ -356,6 +358,11 @@ class Exam:
                     continue
                 q.split = side
             return self.store.save(kept, sources)
+
+    def _still_says(self, question: Question, sources: dict[str, Source]) -> bool:
+        """Whether the documents a question was just written from still have the text that was read."""
+        docs = ((self._container.document_store.get(d), sources[d]) for d in question.documents if d in sources)
+        return all(doc is not None and content_sha256(doc.text) == source.digest for doc, source in docs)
 
     def _too_few_refusals(self, side: str | None) -> bool:
         """Each half needs its own questions to refuse, or the sealed half could never prove anything."""
@@ -376,12 +383,14 @@ class Exam:
             if seed is None:
                 seed = random.SystemRandom().randrange(2**31)
                 self.store.set("seed", seed)
-        silent: list[tuple[str, int, int]] = []  # Passages without a usable reply since the last one that had one.
+        # Passages without a usable reply since the last one that had one, and the text each was cut from.
+        silent: dict[tuple[str, int, int], str] = {}
         heard = False
         read = self._documents_now()
         while True:
             if (now := self._documents_now()) != read:
                 (sources, _), read = self._follow(), now
+                silent = {p: digest for p, digest in silent.items() if p[0] in sources and sources[p[0]].digest == digest}
             questions = self.store.questions()
             short = target - len(questions)
             sealed = sum(q.answerable and q.split == "sealed" for q in questions)
@@ -394,20 +403,24 @@ class Exam:
                 job.step("Writing questions", len(questions), target)
             if short <= 0:
                 return True
-            place = next((p for p in self.store.waiting_passages() if p not in silent and p[0] in sources
-                          and (not only_sealed or self.store.side([p[0]]) == "sealed")), None)
+            waiting = [p for p in self.store.waiting_passages() if p not in silent and p[0] in sources
+                       and (not only_sealed or self.store.side([p[0]]) == "sealed")]
+            unheard = self.store.unheard_passages()  # These go last, or they could stop every build.
+            place = next((p for p in waiting if p not in unheard), None)
             if place is None:
                 sides = self.store.sides()
                 pool_of = [s for s in sources.values() if not only_sealed or sides.get(s.id) != "practice"]
                 taken = self.store.all_passages()
                 # Roughly two and a half usable questions come out of each passage that works.
-                if not self.store.plan_passages(
+                if self.store.plan_passages(
                         sample_passages(pool_of, max(5, short // 2), seed + len(taken), taken, self._private)):
+                    continue
+                if not waiting:
                     if silent and not heard:
-                        raise ExamError(_NO_USE.format(len(silent)))
+                        self._stop_unheard(silent)
                     self._give_up(silent)
                     return False
-                continue
+                place = waiting[0]
             source = sources[place[0]]
             if place[2] > len(source.text):
                 self.store.finish_passage(place, "dropped", "The document changed.")
@@ -417,13 +430,17 @@ class Exam:
             if questions and (why := await self._why_not(job, searcher, model, questions[0])):
                 questions, draft.dropped = [], why
             if draft.dropped == NO_REPLY:
-                # It stays waiting. Only a usable reply later on shows that the passage was to blame.
-                silent.append(place)
+                # It stays waiting. Only a usable reply later on shows that the passage was to blame,
+                # or an earlier build that got none either, when the model does answer in this one.
+                if heard and place in unheard:
+                    self._give_up([place])
+                    continue
+                silent[place] = source.digest
                 if len(silent) >= MAX_SILENT:
-                    raise ExamError(_NO_USE.format(len(silent)))
+                    self._stop_unheard(silent)
                 continue
             self._give_up(silent)
-            silent, heard = [], True
+            silent, heard = {}, True
             side = self.store.side([source.id])
             need_refusal = self._too_few_refusals(side)
             if need_refusal and draft.missing and not self._private(draft.missing):
@@ -444,6 +461,13 @@ class Exam:
     def _give_up(self, places: Iterable[tuple[str, int, int]]) -> None:
         for place in places:
             self.store.finish_passage(place, "dropped", NO_REPLY)
+
+    def _stop_unheard(self, places: Collection[tuple[str, int, int]]) -> NoReturn:
+        """Stop the build, and have the next one begin with other passages."""
+        for place in places:
+            self.store.finish_passage(place, "waiting", NO_REPLY)
+        self.store.forget_plans()
+        raise ExamError(_NO_USE.format(len(places)))
 
     async def _add_missing(
         self, job: Job, searcher: Searcher, decider: Decider, model: LocalModel, source: Source, text: str
