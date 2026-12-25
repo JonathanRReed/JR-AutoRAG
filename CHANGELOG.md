@@ -33,6 +33,16 @@ When the model was down, returned a blank reply, or was not configured during a 
 - **It answers only this computer.** `bun start` and `bun dev` now listen on `127.0.0.1`. They used to listen on every network address. To open the console from another computer, follow the steps in `SECURITY.md`. The web container sets it itself; its port is still published to this computer only.
 - **Its `/api` pass-through is gone.** The console has always called the API directly, so nothing in the app used it. `BUN_PUBLIC_API_BASE_URL` and `VITE_API_BASE_URL` did nothing else and are no longer read. The address the browser uses is still `BUN_PUBLIC_BROWSER_API_BASE_URL`.
 
+### Each passage is named after the section it really sits in
+
+In one file with many numbered parts, such as the Federalist Papers, every passage was labelled "FEDERALIST No. 1", even one from No. 51. Now:
+
+- **The place is looked up, not estimated.** The app finds each passage in the document's text and uses the section that holds most of it. If a passage can't be found there, it gets no section name.
+- **Numbered headings are read.** "FEDERALIST No. 51", "Chapter 3" and "Article IV. Definitions" count as headings without any markup. A capital line under one keeps both names: "FEDERALIST No. 51 > MADISON".
+- **The first part no longer names the whole file.** A file with several such parts is named after the file.
+
+Names are written when a file is imported, so add an existing file again to get the new ones.
+
 ### "Show original pages" setting for original PDF pages
 
 Original PDF pages used to be blocked whenever personal-detail redaction was on, which is the default, so nobody saw an original page without turning redaction off. Now a separate `data_policy.show_original_pages` setting (and a **Show original pages** checkbox in Settings) decides whether `/documents/{id}/page` and `/documents/{id}/page-search` serve original PDF pages, while text redaction continues to run as before:
