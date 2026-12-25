@@ -29,7 +29,7 @@ Every hidden value used to make a new copy of the whole text, so the time grew f
 - **A badly pasted key is refused.** A key with a space or a line break inside can't work, so it is not saved, and the message says to copy it again.
 - **Saved keys can be removed.** Settings lists the keys the server holds, by name and never by value, with a Remove button. The key is deleted from the keychain, the vault and `config.json`, and the running provider, and search with an OpenAI embedding model, stop using it at once. An empty key field still means "keep the saved one". `GET /config/provider-keys` and `DELETE /config/provider-keys/{name}` do the same, for admin keys.
 - **An old key is not lost by accident.** While secure storage is broken, a change that would delete a provider's only key still in `config.json` is refused, with the way out. If the file holds two different keys for one provider, only one of them is kept. If removing a key fails half-way, the key stays in the list so you can try again.
-- **Search by meaning comes back with the key.** Documents added while the OpenAI key was missing are indexed when you save a working key again, without a restart. If you saved a wrong key first, restart the API after saving the right one.
+- **Search by meaning comes back with the key.** Documents added while the OpenAI key was missing or wrong are indexed when you save a working key, without a restart.
 - **A provider card sends only its own key.** Applying Ollama Cloud or OpenRouter with an empty key field now keeps the key saved for that provider.
 - **A failed write no longer damages the vault.** It is written beside the old file and moved into place. `cryptography`, which it needs, is now a declared dependency.
 

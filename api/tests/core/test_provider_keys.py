@@ -315,6 +315,37 @@ def test_search_by_meaning_comes_back_with_the_key(tmp_path, monkeypatch):
     assert len(engine._embeddings) == len(engine._chunks) == 2
 
 
+def test_search_by_meaning_comes_back_when_a_mistyped_key_is_corrected(keys, monkeypatch, tmp_path):
+    from app.core.hybrid_retrieval import RemoteEmbeddingClient
+
+    asked: list[str] = []
+
+    def encode(self, texts, **kwargs):
+        asked.append(self.api_key)
+        if self.api_key != "sk-right":
+            raise RuntimeError("401")
+        return np.ones((len(texts), 4), dtype=np.float32)
+
+    monkeypatch.setattr(RemoteEmbeddingClient, "encode", encode)
+    monkeypatch.setattr("app.core.hybrid_retrieval.get_secrets_vault", lambda: keys.vault)
+    keys.vault.set("OPENAI_API_KEY", "sk-wrong")
+    config = HybridConfig(embedding_model="text-embedding-3-large", use_reranking=False)
+    store = DocumentStore(tmp_path / "documents.db")
+    engine = HybridRetrievalEngine(store, config, persist_path=None)
+    store.add(title="One", text="Payroll questions go to the service desk.")
+    engine.build()
+    assert engine._embeddings is None
+
+    # Saving the settings again with the same key asks for nothing.
+    asked.clear()
+    engine.reconfigure(config)
+    assert asked == []
+
+    keys.vault.set("OPENAI_API_KEY", "sk-right")
+    engine.reconfigure(config)
+    assert len(engine._embeddings) == len(engine._chunks) == 1
+
+
 def test_search_lets_go_of_a_removed_openai_key(keys, monkeypatch, tmp_path):
     monkeypatch.setattr("app.core.hybrid_retrieval.get_secrets_vault", lambda: keys.vault)
     keys.vault.set("OPENAI_API_KEY", "sk-first")
