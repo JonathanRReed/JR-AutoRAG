@@ -929,3 +929,18 @@ def test_real_darkline_reads_sample_pdf(monkeypatch: pytest.MonkeyPatch, tmp_pat
         assert "table" in [b["type"] for b in preview["blocks"]]
     finally:
         store.close()
+
+
+SCORES = "The committee looked at twelve schools between 2019 and 2023. " * 4
+
+
+def test_an_unmapped_page_with_other_numbers_keeps_our_text():
+    """Its words agree. The numbers are what a font without a map gets wrong."""
+    def page(*scores: int) -> str:
+        return SCORES + "\n" + "\n".join(f"{name} score {n} of 9" for name, n in zip(("Reading", "Writing", "History"), scores))
+
+    ours = page(7, 2, 5) + "\nPage 38"
+    assert darkline.darkline_keeps_enough_letters(page(7, 2, 5), ours, unmapped=True)
+    assert not darkline.darkline_keeps_enough_letters(page(2, 7, 5), ours, unmapped=True)
+    # Digits of two scripts on one page: our text has the wrong ones.
+    assert darkline.darkline_keeps_enough_letters(page(7, 2, 5), page(7, 2, 5).replace("7", "\u0d6d"), unmapped=True)

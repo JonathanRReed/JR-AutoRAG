@@ -2026,8 +2026,8 @@ class HybridRetrievalEngine:
             "chunk_size": self._config.chunk_size,
             "chunk_overlap": self._config.chunk_overlap,
             "chunking_strategy": str(self._config.chunking_strategy),
-            # Rebuild legacy persisted chunks with reconstructed/invalid spans.
-            "chunking_version": "source_spans_v2",
+            # Raise this when the chunkers cut differently, so stored passages are made again.
+            "chunking_version": "source_spans_v3",
         }
         config_str = json.dumps(config_dict, sort_keys=True)
         config_hash = hashlib.sha256(config_str.encode()).hexdigest()[:16]

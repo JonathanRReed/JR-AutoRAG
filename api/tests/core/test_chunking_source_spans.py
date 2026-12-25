@@ -117,10 +117,20 @@ def test_semantic_chunker_does_not_split_initials_or_abbreviations_and_breaks_at
 
 
 def test_sentences_that_end_in_a_single_letter_do_not_grow_into_one_long_chunk():
-    text = " ".join(f"The students in group {i} all passed with grade A. Their teacher was pleased" for i in range(60))
-    chunks = get_chunker("semantic", target_size=400).chunk(text)
-    assert max(len(chunk.text) for chunk in chunks) < 1000
-    assert all(text[chunk.start_char:chunk.end_char] == chunk.text for chunk in chunks)
+    grades = " ".join(f"The students in group {i} all passed with grade A. Their teacher was pleased" for i in range(60))
+    names = " ".join(f"Smith{i} J. Jones{i} K. Brown{i} L." for i in range(200))
+    for text in (grades, names):
+        for size in (250, 400):
+            chunks = get_chunker("semantic", target_size=size).chunk(text)
+            assert max(len(chunk.text) for chunk in chunks) < 1.5 * size
+            assert sum(len(chunk.text) for chunk in chunks) < 1.6 * len(text)
+            assert all(text[chunk.start_char:chunk.end_char] == chunk.text for chunk in chunks)
+
+
+def test_no_and_p_are_short_for_something_only_in_front_of_a_number():
+    split = get_chunker("semantic")._split_sentences
+    assert split("Is it open? No. The pier is shut.") == ["Is it open?", "No.", "The pier is shut."]
+    assert split("See No. 5 and p. 12. It is shut.") == ["See No. 5 and p. 12.", "It is shut."]
 
 
 def test_recursive_default_and_explicit_small_nonoverlapping_sizes_are_valid():

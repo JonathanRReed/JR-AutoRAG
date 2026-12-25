@@ -519,7 +519,19 @@ def darkline_keeps_enough_letters(
             shared = sum((our_words & dl_words).values())
             if shared < sum(our_words.values()) * required_ratio:
                 return False
+        return _numbers_agree(darkline_text, our_clean)
     return True
+
+
+def _numbers_agree(darkline_text: str, our_text: str) -> bool:
+    """Whether darkline has our numbers in our order. It may leave some out, such as the page number.
+
+    Digits of several scripts on one page come from a font without a map. Then ours are the wrong ones.
+    """
+    if len({ord(ch) - int(ch) for ch in our_text if ch.isdecimal()}) > 1:
+        return True
+    ours = iter(re.findall(r"\d+", our_text))
+    return all(number in ours for number in re.findall(r"\d+", darkline_text))
 
 
 def _bare(text: str) -> str:
