@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { InlineHint } from "@/components/ui/shared";
+import { SavedProviderKeys } from "@/components/features/SavedProviderKeys";
 import { savedOriginalPages } from "@/lib/original-pages";
 import { Settings2 } from "lucide-react";
 import type {
@@ -19,6 +20,9 @@ import type {
 interface ProviderConfigProps {
   config: AppConfig | null;
   setConfig: React.Dispatch<React.SetStateAction<AppConfig | null>>;
+  apiBaseUrl: string;
+  apiKey: string;
+  isConnected: boolean;
   updateDeploymentProfile: (value: DeploymentProfile) => void;
   piiRedaction: PIIRedactionState | null;
   // An unsaved change to the checkbox, or null. Sent only by Save Configuration here.
@@ -218,6 +222,9 @@ export function ProviderConfig({
   handleSaveConfig,
   refreshAll,
   modelOptions,
+  apiBaseUrl,
+  apiKey,
+  isConnected,
 }: ProviderConfigProps) {
   const [localDirty, setLocalDirty] = useState(false);
 
@@ -262,6 +269,17 @@ export function ProviderConfig({
           }
         : cfg,
     );
+  };
+
+  // Otherwise the next save would send a key that was just removed.
+  const forgetKeys = (providers: string[]) => {
+    const withoutKey = <P extends ProviderConfigType | null | undefined>(provider: P): P =>
+      provider && providers.includes(provider.name) ? { ...provider, api_key: null } : provider;
+    setConfig(cfg => cfg && {
+      ...cfg,
+      provider: withoutKey(cfg.provider),
+      provider_profiles: cfg.provider_profiles?.map(profile => ({ ...profile, provider: withoutKey(profile.provider) })),
+    });
   };
 
   return (
@@ -426,6 +444,8 @@ export function ProviderConfig({
                 className="max-w-md"
               />
             </form>
+
+            <SavedProviderKeys apiBaseUrl={apiBaseUrl} apiKey={apiKey} isConnected={isConnected} saving={isSavingConfig} onRemoved={forgetKeys} />
 
             {config?.data_policy && (
               <>

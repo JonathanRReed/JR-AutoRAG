@@ -16,9 +16,25 @@ Whether to run OCR used to be decided once for a whole PDF. A file with a typed 
 - **Scanned pages stay on this computer unless you allow otherwise.** A page picture goes to a model in the cloud or on another machine only when **Send scanned pages to a model on another computer** is on in Settings (`ingest.ocr.allow_cloud_fallback`). It is off by default. The setting existed before but was not applied to scanned pages. If your vision model runs elsewhere, including on your home network or as an Ollama cloud model, turn it on to keep using it. Until then those pages are named as unread, with the reason. The local-only and client-safe profiles do not allow it.
 - **A PDF uploaded before this change keeps its old text.** Delete it and upload it again to read its scanned pages.
 
+### Keys with fewer rights, and an access file that fails closed
+
+- **You can give out a key that is not an administrator.** Keys in the new settings `AUTORAG_READ_KEYS` and `AUTORAG_WRITE_KEYS` can read and ask, or also add documents. They see only the documents open to them. **On upgrade:** keys in `AUTORAG_API_KEYS` keep working and keep all rights, so move a key to one of the new settings if its holder should have less. `SECURITY.md` lists what each kind can do.
+- **Pages that show text, titles or folder names from every document need a key with all rights:** the graph and tree data, the corpus report, the watched folders, the detailed health report with its live stream, and the questions inside a test set.
+- **A damaged access file stops the API from starting.** The message names the file, which stays as it is, so you can repair it or put back a copy. While keys are required, each start logs how many documents have no rule and can be read by every key.
+- **A new document has its access rule before anyone can open it.** The rule used to be written after the document was indexed. A document added while all others are deleted keeps its rule.
+
+### Provider keys stay where they belong
+
+- **A key is stored securely or not at all.** If secure storage failed, a key typed in the console was written to `config.json` as plain text, and nothing said so. Now the save is refused, the message says the key was not saved, and it names the environment variable you can use instead. A key that an older version left in `config.json` keeps working, moves to secure storage as soon as that works, and is named in the log until then. A key you type replaces it.
+- **Saved keys can be removed.** Settings lists the keys the server holds, by name and never by value, with a Remove button. The key is deleted from the keychain, the vault and `config.json`, and the running provider, and search with an OpenAI embedding model, stop using it at once. An empty key field still means "keep the saved one". `GET /config/provider-keys` and `DELETE /config/provider-keys/{name}` do the same, for admin keys.
+- **An old key is not lost by accident.** While secure storage is broken, a change that would delete a provider's only key still in `config.json` is refused, with the way out. If the file holds two different keys for one provider, only one of them is kept. If removing a key fails half-way, the key stays in the list so you can try again.
+- **Search by meaning comes back with the key.** Documents added while the OpenAI key was missing are indexed when you save a working key again, without a restart. If you saved a wrong key first, restart the API after saving the right one.
+- **A provider card sends only its own key.** Applying Ollama Cloud or OpenRouter with an empty key field now keeps the key saved for that provider.
+- **A failed write no longer damages the vault.** It is written beside the old file and moved into place. `cryptography`, which it needs, is now a declared dependency.
+
 ### The web server serves the console and nothing else
 
-- **It answers only this computer.** `bun start` and `bun dev` now listen on `127.0.0.1`. They used to listen on every network address. To open the console from another computer, set `WEB_HOST=0.0.0.0`. The web container sets it itself; its port is still published to this computer only.
+- **It answers only this computer.** `bun start` and `bun dev` now listen on `127.0.0.1`. They used to listen on every network address. To open the console from another computer, follow the steps in `SECURITY.md`. The web container sets it itself; its port is still published to this computer only.
 - **Its `/api` pass-through is gone.** The console has always called the API directly, so nothing in the app used it. `BUN_PUBLIC_API_BASE_URL` and `VITE_API_BASE_URL` did nothing else and are no longer read. The address the browser uses is still `BUN_PUBLIC_BROWSER_API_BASE_URL`.
 
 ### "Show original pages" setting for original PDF pages
