@@ -9,11 +9,12 @@ export function isSearchable(doc: DocumentOut) {
 
 export const comparisonPrompt = "Compare the selected documents. Where do they agree or disagree? Cite each document and flag any gaps.";
 
-export function DocumentScope({ documents, selected, onChange, disabled }: {
+export function DocumentScope({ documents, selected, onChange, disabled, missingSelectionCount = 0 }: {
     documents: DocumentOut[];
     selected: string[];
     onChange: (ids: string[]) => void;
     disabled: boolean;
+    missingSelectionCount?: number;
 }) {
     const [search, setSearch] = useState("");
     const ready = documents.filter(isSearchable);
@@ -22,11 +23,17 @@ export function DocumentScope({ documents, selected, onChange, disabled }: {
         (isSearchable(doc) || selected.includes(doc.id)) && doc.title.toLowerCase().includes(filter)
     );
     const atLimit = selected.length >= 100; // MAX_DOCUMENT_IDS in schemas/query.py
+    const showUseAll = selected.length > 0 || missingSelectionCount > 0;
+    const summaryLabel = selected.length
+        ? `${selected.length} selected`
+        : missingSelectionCount > 0
+            ? "No documents selected"
+            : `All documents (${ready.length})`;
     return (
         <fieldset disabled={disabled} className="min-w-0 space-y-2" aria-label="Search scope">
             <div className="flex items-center justify-between gap-2 text-xs">
-                <span aria-live="polite">{selected.length ? `${selected.length} selected` : `All documents (${ready.length})`}</span>
-                {selected.length > 0 && (
+                <span aria-live="polite">{summaryLabel}</span>
+                {showUseAll && (
                     <button type="button" onClick={() => onChange([])} className="font-medium text-primary hover:underline">Use all documents</button>
                 )}
             </div>
