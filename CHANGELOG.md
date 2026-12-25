@@ -7,7 +7,7 @@
 Printed columns split many words, and the app stored the halves: "labo-" on one line and "ratory" on the next. A search for "laboratory" missed them, and a quote showed them broken. Now:
 
 - **A split word is put back together,** in typed pages and in scanned ones. Whether the hyphen belongs to the word, as in "well-known", is looked up in the rest of the document first. A compound that appears only once, split at its own hyphen, can lose it. Addresses, file names, code, formulas and Markdown tables are left as they are.
-- **The page picture and page search know about it.** A quote with a repaired word is still marked on the original page.
+- **The original page shows a cited passage more often.** A quote with a repaired word is still marked. A passage is now looked up part by part, without the lines the app itself adds above it. Only words found exactly once are marked, and at least half of the passage must be found. One odd character in a file no longer turns all its highlights off.
 - **Letters that a font joins into one sign are letters again.** "Specifically" could be stored as "Speci/f_ically" or with one sign for "fi".
 - **A PDF uploaded before this change keeps its old text.** Delete it and upload it again to repair its words. Text read by Docling is not changed by this.
 

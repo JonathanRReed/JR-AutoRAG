@@ -1273,7 +1273,7 @@ def test_docling_does_not_drop_a_typed_line_from_a_page_nobody_could_read(monkey
     ("twenty-\nfour hours", "twenty-four\nhours"),
     ("Wir machen es. Sie mach-\nen es", "Wir machen es. Sie machen\nes"),
     ("the labo-\nratory\u2014a new one\u2014opened", "the laboratory\u2014a\nnew one\u2014opened"),
-    ("sti/f_f and Wi/f_i", "stiff and Wifi"),
+    ("sti/f_f, /f_lat and pro/f_ile", "stiff, flat and profile"),
 ])
 def test_words_that_typesetting_took_apart_are_put_together(before, after):
     pages = [PdfPage(1, before)]
@@ -1283,6 +1283,9 @@ def test_words_that_typesetting_took_apart_are_put_together(before, after):
 
 @pytest.mark.parametrize("text", [
     "see src/f_index.py and http://a.org/some-\npath",
+    "Open src/f_index now", "GET /f_info HTTP/1.1", "y = alpha/f_i + beta/f_j", "eta = 1 - Tc/T_hot",
+    "Alpha   pre-\nbeta    done", "West   North-\nSouth   East", "Col A | pre-\nfix | 10",
+    "x = width-\nheight", "delta = left-\nright;", "my-host-\nname:8080",
     "https://example.com/my-long-\npath/page",
     "Open src/my-config-\nfile.yaml now",
     "Mail mary-jane-\nsmith@example.com or info@my-long-\ndomain.org",
