@@ -74,10 +74,11 @@ test("a rebuild is offered for an older index, and starts only when asked", asyn
   expect(note.asked).toEqual(["GET /api/cache/older-index key"]);
 
   await note.press("Rebuild the library");
-  expect(note.box.querySelector("button")!.disabled).toBe(true);
-  finish(new Response("Request timed out after 3600 seconds. The library is still being rebuilt.", { status: 504 }));
+  await note.press("Rebuilding…");
+  expect(note.asked.length).toBe(2);
+  finish(new Response("The disk is full.", { status: 500 }));
   await settle();
-  expect(note.box.querySelector('[role="alert"]')!.textContent).toContain("still being rebuilt");
+  expect(note.box.querySelector('[role="alert"]')!.textContent).toContain("The disk is full.");
   expect(note.rebuilt()).toBe(0);
 
   await note.press("Rebuild the library");
@@ -85,6 +86,18 @@ test("a rebuild is offered for an older index, and starts only when asked", asyn
   await settle();
   expect(note.box.querySelector('[role="status"]')!.textContent).toBe("Your library is rebuilt.");
   expect(note.rebuilt()).toBe(1);
+  expect(document.activeElement).toBe(note.box.querySelector('[role="status"]'));
+});
+
+test("a rebuild that takes longer than the request is not offered a second time", async () => {
+  const slow = [() => Promise.resolve(new Response("Request timed out", { status: 504 })), () => Promise.reject(new Error("gone"))];
+  for (const rebuild of slow) {
+    const note = await show({ older: Response.json({ older: true, rebuild_seconds: 130 }), rebuild });
+    await note.press("Rebuild the library");
+    expect(note.box.querySelector('[role="status"]')!.textContent).toContain("may still be being rebuilt");
+    expect(note.box.textContent).not.toContain("Rebuild the library");
+    expect(note.rebuilt()).toBe(0);
+  }
 });
 
 test("a dismissed offer does not come back", async () => {

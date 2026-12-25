@@ -10,7 +10,7 @@ import pytest
 
 from app.core.chunking import Chunk, ChunkingStrategy, get_chunker
 from app.core.documents import Document, DocumentStore
-from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
+from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine, RemoteEmbeddingClient
 from app.core.ingest import IngestPipeline
 from app.core.added_lines import STORED_AS_READ, AddedLines, added_lines
 from app.core.passages import cut_passages, repeat_table_heads, searched_text
@@ -224,4 +224,7 @@ def test_settings_offer_a_rebuild_only_for_an_index_with_the_old_lines(engine):
     search.build()
     assert not search.indexed_by_older_version()
     search._embedder = None
+    assert search.rebuild_seconds() is None
+    search._embedder = RemoteEmbeddingClient(model="far-away", api_key="none", base_url="http://127.0.0.1:9")
+    search._embedder.encode = lambda *_, **__: pytest.fail("text was sent out for an estimate")
     assert search.rebuild_seconds() is None

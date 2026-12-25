@@ -1772,10 +1772,13 @@ class HybridRetrievalEngine:
         return any(doc is not None and added_lines(doc) for doc in map(self._docs.get, starts))
 
     def rebuild_seconds(self) -> float | None:
-        """About how long a rebuild takes here, from the time the search model needs for a few passages. None when unknown."""
+        """About how long a rebuild takes here, from the time the search model needs for a few passages. None when unknown.
+
+        A search model behind an API is not asked: that would send text out, and cost money, only for an estimate.
+        """
         with self._index_lock:
             embedder, texts = self._embedder, [chunk.text for _, chunk in self._chunks]
-        if embedder is None or not texts:
+        if embedder is None or isinstance(embedder, RemoteEmbeddingClient) or not texts:
             return None
         sample = texts[::max(1, len(texts) // 8)][:8]
         try:

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { buildApiUrl } from "@/lib/api-url";
@@ -13,7 +13,7 @@ const about = (seconds: number | null) => {
 /** Offers one rebuild when an older version made the search index. Nothing starts by itself. */
 export function OlderIndexNote({ baseUrl, apiKey, onRebuilt }: { baseUrl: string; apiKey: string; onRebuilt?: () => void }) {
   const [seconds, setSeconds] = useState<number | null>(null);
-  const [state, setState] = useState<"hidden" | "offered" | "working" | "done">("hidden");
+  const [state, setState] = useState<"hidden" | "offered" | "working" | "done" | "unsure">("hidden");
   const [problem, setProblem] = useState("");
   const headers = useMemo(() => new Headers(apiKey.trim() ? { "X-API-Key": apiKey.trim() } : undefined), [apiKey]);
   const dismissedKey = `jr-autorag:older-index-dismissed:${baseUrl}`;
@@ -37,7 +37,15 @@ export function OlderIndexNote({ baseUrl, apiKey, onRebuilt }: { baseUrl: string
     setState("hidden");
   };
 
+  const outcome = useRef<HTMLParagraphElement>(null);
+  const over = state === "done" || state === "unsure";
+  // The button is gone then, and with it the place of the keyboard.
+  useEffect(() => {
+    if (over) outcome.current?.focus();
+  }, [over]);
+
   const rebuild = async () => {
+    if (state === "working") return;
     setState("working");
     setProblem("");
     const answer = await fetch(buildApiUrl(baseUrl, "/api/cache/rebuild"), { method: "POST", headers }).catch(() => null);
@@ -46,7 +54,12 @@ export function OlderIndexNote({ baseUrl, apiKey, onRebuilt }: { baseUrl: string
       onRebuilt?.();
       return;
     }
-    setProblem(answer ? (await answer.text()).slice(0, 300) || `The app answered with error ${answer.status}.` : "The app did not answer.");
+    // The request ended, the work may not have. A second press would do all of it again.
+    if (!answer || answer.status === 504) {
+      setState("unsure");
+      return;
+    }
+    setProblem((await answer.text()).slice(0, 300) || `The app answered with error ${answer.status}.`);
     setState("offered");
   };
 
@@ -54,16 +67,19 @@ export function OlderIndexNote({ baseUrl, apiKey, onRebuilt }: { baseUrl: string
   return (
     <section aria-label="Search index from an older version" className="flex items-start gap-3 rounded-lg border border-border bg-muted/40 p-4 text-sm">
       <div className="min-w-0 flex-1 space-y-3">
-        {state === "done" ? (
-          <p role="status">Your library is rebuilt.</p>
-        ) : (
+        <p role="status" ref={outcome} tabIndex={-1} className={over ? "outline-none" : "sr-only"}>
+          {state === "working" && "Rebuilding your library."}
+          {state === "done" && "Your library is rebuilt."}
+          {state === "unsure" && "The app did not answer in time. Your library may still be being rebuilt, and questions find it again when that is done. Open Settings later: if a rebuild is still needed, this note comes back."}
+        </p>
+        {!over && (
           <>
             <p>
               <span className="font-medium">Your library was indexed by an older version.</span>{" "}
               Rebuild it for better search. Your files stay. {about(seconds)} Until it is done, questions can&apos;t be answered from the library.
             </p>
             {problem && <p role="alert" className="break-words text-destructive">Not rebuilt: {problem}</p>}
-            <Button size="sm" onClick={() => void rebuild()} disabled={state === "working"}>
+            <Button size="sm" onClick={() => void rebuild()} aria-disabled={state === "working"} className="aria-disabled:opacity-50">
               {state === "working" ? "Rebuilding…" : "Rebuild the library"}
             </Button>
           </>
