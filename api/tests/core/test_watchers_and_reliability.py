@@ -1170,9 +1170,10 @@ async def test_a_name_that_was_free_for_a_while_may_belong_to_another_file(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("watched_itself", [False, True])
 @pytest.mark.parametrize(("away_for", "both_kept"), [(600, False), (86400, True)])
 async def test_a_folder_that_is_made_again_much_later_may_hold_other_files(
-    isolated_env, tmp_path: Path, monkeypatch, away_for, both_kept
+    isolated_env, tmp_path: Path, monkeypatch, away_for, both_kept, watched_itself
 ) -> None:
     """An export makes its folder again within minutes. A new "inbox" next month is another one."""
     from app.core import folder_watcher
@@ -1180,17 +1181,40 @@ async def test_a_folder_that_is_made_again_much_later_may_hold_other_files(
     _, container, _, _ = isolated_env
     inbox = tmp_path / "watched" / "inbox"
     inbox.mkdir(parents=True)
+    root = inbox if watched_itself else inbox.parent
+    title = "scan.txt" if watched_itself else "inbox/scan.txt"
     (inbox / "scan.txt").write_text("The rent contract.", encoding="utf-8")
-    await _watcher(container, inbox.parent, tmp_path).scan_once(force=True)
+    await _watcher(container, root, tmp_path).scan_once(force=True)
     inbox.rename(tmp_path / "archive")
-    await _watcher(container, inbox.parent, tmp_path).scan_once(force=True)
+    await _watcher(container, root, tmp_path).scan_once(force=True)
     now = time.time
     monkeypatch.setattr(folder_watcher.time, "time", lambda: now() + away_for)
     inbox.mkdir()
     (inbox / "scan.txt").write_text("A recipe for soup.", encoding="utf-8")
-    await _watcher(container, inbox.parent, tmp_path).scan_once(force=True)
-    old = {"inbox/scan.txt": "The rent contract.", "inbox/scan.txt (2)": "A recipe for soup."}
-    assert _texts(container) == (old if both_kept else {"inbox/scan.txt": "A recipe for soup."})
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    old = {title: "The rent contract.", f"{title} (2)": "A recipe for soup."}
+    assert _texts(container) == (old if both_kept else {title: "A recipe for soup."})
+
+
+@pytest.mark.asyncio
+async def test_an_identical_file_that_comes_much_later_is_not_taken_for_the_first(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    """Such as the next copy of an empty form. What is written into it does not belong into the first one's document."""
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "form.txt").write_text("Empty form.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (root / "form.txt").rename(tmp_path / "form.txt")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    now = time.time
+    monkeypatch.setattr(folder_watcher.time, "time", lambda: now() + 600)
+    for text in ("Empty form.", "Filled in."):
+        (root / "form.txt").write_text(text, encoding="utf-8")
+        await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert _texts(container) == {"form.txt": "Empty form.", "form.txt (2)": "Filled in."}
+    assert _not_found(container) == ["form.txt"]
 
 
 @pytest.mark.asyncio
@@ -1264,8 +1288,12 @@ async def test_a_mark_that_could_not_be_cleared_is_cleared_by_the_next_scan(isol
     await _watcher(container, root, tmp_path).scan_once(force=True)
     (tmp_path / "a.txt").rename(root / "a.txt")
 
-    def locked(*args):
-        raise RuntimeError("database is locked")
+    real = container.document_store.update_metadata_fields
+
+    def locked(document_id, updates):
+        if "watch_missing" in updates:
+            raise RuntimeError("database is locked")
+        return real(document_id, updates)
 
     with monkeypatch.context() as patch:
         patch.setattr(container.document_store, "update_metadata_fields", locked)
@@ -1274,6 +1302,17 @@ async def test_a_mark_that_could_not_be_cleared_is_cleared_by_the_next_scan(isol
     assert _not_found(container) == ["a.txt"]
     await _watcher(container, root, tmp_path).scan_once(force=True)
     assert _not_found(container) == []
+
+    # Also when the mark is for a document that no file has any more.
+    watcher = _watcher(container, root, tmp_path)
+    (root / "a.txt").write_text("An older text.", encoding="utf-8")
+    os.utime(root / "a.txt", (1_600_000_000, 1_600_000_000))
+    with monkeypatch.context() as patch:
+        patch.setattr(container.document_store, "update_metadata_fields", locked)
+        await watcher.scan_once(force=True)
+    assert (sorted(_texts(container)), _not_found(container)) == (["a.txt", "a.txt (2)"], [])
+    await watcher.scan_once(force=True)
+    assert _not_found(container) == ["a.txt"]
 
 
 @pytest.mark.asyncio
