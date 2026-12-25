@@ -6,6 +6,7 @@ import hashlib
 import random
 import shutil
 import threading
+from datetime import datetime, timedelta
 
 import numpy as np
 import pytest
@@ -37,6 +38,19 @@ class Vectors:
         self.read += texts
         return np.stack([np.random.default_rng(int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "big"))
                          .standard_normal(16).astype(np.float32) for text in texts])
+
+
+@pytest.fixture(autouse=True)
+def one_moment(monkeypatch):
+    """Newer documents score higher by their age right now, so two engines are compared at the same moment."""
+    moment = datetime.now().astimezone() + timedelta(hours=1)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment.astimezone(tz)
+
+    monkeypatch.setattr(hybrid_retrieval, "datetime", Clock)
 
 
 @pytest.fixture(autouse=True)
@@ -78,7 +92,7 @@ def assert_like_a_full_build(engine, store, **config):
             for options in ({}, {"document_ids": [doc.id for doc in again.list()[::2]]}):
                 got, expected = found(engine, question, **options), found(fresh, question, **options)
                 assert [hit[0] for hit in got] == [hit[0] for hit in expected], question
-                assert [hit[1] for hit in got] == pytest.approx([hit[1] for hit in expected], abs=1e-9), question
+                assert [hit[1] for hit in got] == pytest.approx([hit[1] for hit in expected], abs=1e-11), question
                 assert [hit[2:] for hit in got] == [hit[2:] for hit in expected], question
     finally:
         again.close()
