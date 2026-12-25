@@ -320,6 +320,9 @@ export function AdvancedRAGSettings({
                                     <p className="text-xs leading-relaxed text-muted-foreground">
                                         Each model has to be downloaded first. The light ones need nothing else, and the others also need the optional PyTorch packages. Switching models rebuilds the index, and Qwen3 4B needs significantly more RAM.
                                     </p>
+                                    <p className="text-xs leading-relaxed text-muted-foreground">
+                                        Bekko a25m with the Ettin 32M reranker uses about a seventh of the memory of the default models while indexing and takes a third of the time. It finds the right passage slightly less often: among the first ten results for 94 of 100 questions, against 96.
+                                    </p>
                                 </div>
                                 <div className="space-y-1.5">
                                     <Label htmlFor="rerankerModel" className="text-xs">Cross-Encoder Reranker</Label>
