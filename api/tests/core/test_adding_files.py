@@ -1,0 +1,299 @@
+"""Adding a file costs what that file costs, and leaves the index a full build would make."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import random
+import shutil
+import threading
+
+import numpy as np
+import pytest
+from rank_bm25 import BM25Okapi
+
+from app.core import hybrid_retrieval
+from app.core.autotune.setups import live_view
+from app.core.bq_hybrid_retrieval import BQHybridRetrievalEngine
+from app.core.cache import CacheManager
+from app.core.documents import Document, DocumentStore
+from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
+from app.core.persistence import close_disk_caches
+from app.core.postings import WordIndex
+
+WORDS = ("harbour crane quay storm lamp keeper treaty bread yeast kitchen granite moss orion launch valve report "
+         "summary winter river bridge engine pump signal copper glass paper garden stone").split()
+QUESTIONS = ["harbour storm", "Which crane stands on the quay?", "orion launch report", "granite moss", "common",
+             "common summary bread", "the pump signal of the engine", "Section river", "file 3", "copper"]
+
+
+class Vectors:
+    model_id = "made-up"
+    supports_semantic_chunking = False
+
+    def __init__(self) -> None:
+        self.read: list[str] = []
+
+    def encode(self, texts, **_):
+        self.read += texts
+        return np.stack([np.random.default_rng(int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "big"))
+                         .standard_normal(16).astype(np.float32) for text in texts])
+
+
+@pytest.fixture(autouse=True)
+def own_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("JR_DATA_DIR", str(tmp_path / "data"))
+    close_disk_caches()
+    yield
+    close_disk_caches()
+
+
+def make(store, folder=None, vectors=True, cls=BQHybridRetrievalEngine, **config):
+    engine = cls(store, HybridConfig(embedding_model="", use_reranking=False, chunk_size=120, chunk_overlap=0, **config),
+                 persist_path=folder, load_models=False)
+    engine._cache_manager = CacheManager()
+    engine._embedder = Vectors() if vectors else None
+    return engine
+
+
+def write(rng: random.Random) -> str:
+    """A text with headings. "common" is in most passages, so its weight is the special one for frequent words."""
+    parts = []
+    for _ in range(rng.randint(1, 4)):
+        parts.append(f"## Section {rng.choice(WORDS)}\n\ncommon " + " ".join(rng.choices(WORDS, k=rng.randint(5, 30))) + ".")
+    return "\n\n".join(parts)
+
+
+def found(engine, question, **options):
+    return [(hit.chunk_id, hit.score, hit.chunk_text, hit.document.text, hit.retrieval_method)
+            for hit in asyncio.run(engine.query(question, top_k=8, **options))]
+
+
+def assert_like_a_full_build(engine, store, **config):
+    again = DocumentStore(store._path)  # Read from disk, as after a restart.
+    try:
+        fresh = make(again, vectors=engine._embedder is not None, **config)
+        fresh.build()
+        assert engine.get_chunk_records() == fresh.get_chunk_records()
+        for question in QUESTIONS:
+            for options in ({}, {"document_ids": [doc.id for doc in again.list()[::2]]}):
+                got, expected = found(engine, question, **options), found(fresh, question, **options)
+                assert [hit[0] for hit in got] == [hit[0] for hit in expected], question
+                assert [hit[1] for hit in got] == pytest.approx([hit[1] for hit in expected], abs=1e-9), question
+                assert [hit[2:] for hit in got] == [hit[2:] for hit in expected], question
+    finally:
+        again.close()
+
+
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("vectors", [False, True])
+@pytest.mark.parametrize("raptor", [False, True])
+def test_any_mix_of_changes_finds_what_a_full_build_finds(tmp_path, seed, vectors, raptor):
+    rng = random.Random(seed)
+    store, folder = DocumentStore(tmp_path / "docs.db"), tmp_path / "indexes"
+    engine = make(store, folder, vectors, raptor=raptor)
+    number = 0
+    for step in range(36):
+        kind = rng.choice(["add", "add", "add", "row", "replace", "rename", "same", "delete", "restart"])
+        docs = store.list()
+        if kind in ("add", "row") or not docs:
+            # A row: all are stored before the first of them is indexed.
+            added = []
+            for _ in range(3 if kind == "row" else 1):
+                added.append(store.add(title=f"File {number} {rng.choice(WORDS)}", text=write(rng) if rng.random() < 0.9 else " "))
+                number += 1
+            for doc in rng.sample(added, len(added)):
+                engine.index_documents([doc])
+        elif kind in ("replace", "rename", "same"):
+            old = rng.choice(docs)
+            new = Document(old.id, f"File {number} new" if kind == "rename" else old.title,
+                           write(rng) if kind == "replace" else old.text, dict(old.metadata))
+            number += 1
+            store.upsert(new)
+            engine.index_documents([new])
+        elif kind == "delete":
+            store.delete(rng.choice(docs).id)
+            engine.build()
+        else:
+            if rng.random() < 0.5:
+                engine.close()
+            engine = make(store, folder, vectors, raptor=raptor)
+            if not engine.load_index():
+                engine.build()
+        if step % 6 == 5:
+            assert_like_a_full_build(engine, store, raptor=raptor)
+    assert_like_a_full_build(engine, store, raptor=raptor)
+
+
+def test_the_word_index_scores_like_bm25_okapi():
+    rng = random.Random(1)
+    passages = [rng.choices([*WORDS, "common", "common", "common"], k=rng.randint(0, 40)) for _ in range(60)]
+    index = WordIndex(passages[:20])
+    for passage in passages[20:]:
+        index.add([passage])
+    reference = BM25Okapi(passages)
+    assert index.average_length == reference.avgdl
+    assert index.lengths.tolist() == reference.doc_len
+    assert reference.average_idf * reference.epsilon == pytest.approx(index.weight("common"), abs=1e-12)
+    for term in {*WORDS, "common"}:
+        assert index.weight(term) == pytest.approx(reference.idf[term], abs=1e-12)
+        rows, counts = index.get(term)
+        assert dict(zip(rows.tolist(), counts.tolist(), strict=True)) == {
+            row: found[term] for row, found in enumerate(reference.doc_freqs) if term in found}
+    assert index.get("absent") is None and index.weight("absent") == 0.0
+
+
+@pytest.mark.parametrize("vectors", [False, True])
+def test_an_added_file_reads_no_other_file_again(tmp_path, monkeypatch, vectors):
+    store, rng = DocumentStore(tmp_path / "docs.db"), random.Random(5)
+    engine = make(store, tmp_path / "indexes", vectors)
+    for number in range(40):
+        store.add(title=f"File {number}", text=write(rng))
+    engine.build()
+    if vectors:
+        engine._embedder.read.clear()
+    read: list[str] = []
+    for name in ("_tokenize", "compute_content_hash"):
+        inner = getattr(engine, name)
+        monkeypatch.setattr(engine, name, lambda text, inner=inner: read.append(text) or inner(text))
+    saved = []
+    monkeypatch.setattr(engine, "save_index", lambda *args: saved.append(args))
+    monkeypatch.setattr(hybrid_retrieval, "WordIndex", None)  # Nothing makes a new one.
+
+    new = store.add(title="Tram", text="The tram stops beside the market.")
+    engine.index_documents([new])
+
+    assert read and all("tram" in text.lower() for text in read)
+    assert not saved, "the whole index was written for one file"
+    if vectors:
+        assert len(engine._embedder.read) == 1
+    assert found(engine, "tram market")[0][2] == new.text
+
+
+def test_a_row_of_files_is_saved_once_and_opens_without_embedding_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(hybrid_retrieval, "SAVE_WHEN_QUIET_FOR", 0.2)
+    store, folder = DocumentStore(tmp_path / "docs.db"), tmp_path / "indexes"
+    engine, saved, done = make(store, folder), [], threading.Event()
+    store.add(title="First", text="The first file is saved at once.")
+    engine.build()
+    save = engine._save_index
+    monkeypatch.setattr(engine, "_save_index", lambda name: (saved.append(save(name)), done.set())[0])
+    for number in range(20):
+        engine.index_documents([store.add(title=f"File {number}", text=f"Quay {number} has a crane.")])
+    assert done.wait(10)
+    with engine._index_write_lock:
+        assert saved == [True] and engine._unsaved_since is None
+
+    again = make(store, folder)
+    assert again.load_index() and again._embedder.read == []
+    assert again.get_chunk_records() == engine.get_chunk_records()
+
+
+def test_files_added_all_the_time_are_saved_all_the_same(tmp_path, monkeypatch):
+    monkeypatch.setattr(hybrid_retrieval, "SAVE_WHEN_QUIET_FOR", 60.0)
+    monkeypatch.setattr(hybrid_retrieval, "SAVE_AT_LATEST_AFTER", 0.0)
+    store, done = DocumentStore(tmp_path / "docs.db"), threading.Event()
+    engine = make(store, tmp_path / "indexes")
+    save = engine._save_index
+    monkeypatch.setattr(engine, "_save_index", lambda name: (save(name), done.set())[0])
+    engine.index_documents([store.add(title="Tram", text="The tram stops beside the market.")])
+    assert done.wait(10)
+
+
+@pytest.mark.parametrize("stop", ["normal", "killed", "killed while writing"])
+def test_nothing_is_lost_when_the_app_stops_right_after_an_upload(tmp_path, monkeypatch, stop):
+    store, folder = DocumentStore(tmp_path / "docs.db"), tmp_path / "indexes"
+    engine = make(store, folder)
+    for number in range(5):
+        store.add(title=f"File {number}", text=f"Quay {number} has a crane.")
+    engine.build()
+    engine.index_documents([store.add(title="Tram", text="The tram stops beside the market.")])
+    if stop == "normal":
+        engine.close()
+    elif stop == "killed while writing":
+        from app.core import persistence
+
+        class PowerCut(BaseException):
+            pass
+
+        def cut(*_):
+            raise PowerCut
+
+        with monkeypatch.context() as patch:  # The vectors are new, the list of passages is not yet.
+            patch.setattr(persistence, "_atomic_write_text", cut)
+            with pytest.raises(PowerCut):
+                engine.save_index()
+    left = tmp_path / "left"
+    shutil.copytree(folder, left)  # What a killed app leaves. The timer of this one may still run.
+
+    again = make(store, left)
+    assert again.load_index() is (stop == "normal")
+    if stop != "normal":
+        again.build()
+    assert again._embedder.read == [], "vectors of stored passages were computed again"
+    assert found(again, "tram market")[0][2] == "The tram stops beside the market."
+    assert_like_a_full_build(again, store)
+
+
+@pytest.mark.parametrize("vectors", [False, True])
+def test_replaced_text_leaves_the_disk_at_once(tmp_path, vectors):
+    store, folder = DocumentStore(tmp_path / "docs.db"), tmp_path / "indexes"
+    engine = make(store, folder)
+    old = store.add(title="Memo", text="## Zebracode\n\nThe vault is behind the lamp.")
+    store.add(title="Other", text="The crane stands on the quay.")
+    engine.build()
+    on_disk = lambda: "".join(file.read_text(errors="ignore") for file in folder.iterdir())  # noqa: E731
+    assert "Zebracode" in on_disk()
+    if not vectors:
+        engine._embedder = None
+
+    new = Document(old.id, "Memo", "The vault has moved.", {})
+    store.upsert(new)
+    engine.index_documents([new])
+
+    assert "Zebracode" not in on_disk()
+    assert not any("behind the lamp" in hit[3] or "Zebracode" in hit[3] for hit in found(engine, "zebracode vault"))
+    assert make(store, folder).load_index() is vectors
+
+
+@pytest.mark.parametrize("cls", [HybridRetrievalEngine, BQHybridRetrievalEngine])
+@pytest.mark.parametrize("vectors", [False, True])
+def test_questions_are_answered_while_files_are_added(tmp_path, cls, vectors):
+    store = DocumentStore(tmp_path / "docs.db")
+    engine = make(store, tmp_path / "indexes", vectors, cls)
+    for number in range(30):
+        store.add(title=f"File {number}", text=f"Quay {number} has a crane. The storm bent it.")
+    engine.build()
+    errors: list[BaseException] = []
+
+    def add() -> None:
+        try:
+            for number in range(150):
+                engine.index_documents([store.add(title=f"Tram {number}", text=f"Tram {number} stops beside market {number}.")])
+        except BaseException as error:  # noqa: BLE001 - shown below
+            errors.append(error)
+
+    adding = threading.Thread(target=add)
+    adding.start()
+    asked = 0
+    while adding.is_alive():
+        hits = asyncio.run(engine.query("quay crane storm", top_k=5))
+        assert len(hits) == 5 and all("crane" in hit.chunk_text for hit in hits)
+        asked += 1
+    adding.join()
+    assert not errors and asked > 3
+    assert "Tram 149 stops beside market 149." in [hit[2] for hit in found(engine, "tram 149 market 149")]
+    assert_like_a_full_build(engine, store)
+
+
+def test_a_copy_of_the_engine_keeps_its_index_while_files_are_added(tmp_path):
+    store = DocumentStore(tmp_path / "docs.db")
+    engine = make(store)
+    for number in range(10):
+        store.add(title=f"File {number}", text=f"Quay {number} has a crane.")
+    engine.build()
+    view = live_view(engine, engine._config, None)
+    before = [hit[0] for hit in found(view, "quay crane")]
+    for number in range(10):
+        engine.index_documents([store.add(title=f"Crane {number}", text=f"Crane {number} left the quay.")])
+    assert [hit[0] for hit in found(view, "quay crane")] == before
+    assert_like_a_full_build(engine, store)
