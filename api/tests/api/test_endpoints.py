@@ -5,10 +5,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import re
+import shutil
 import tempfile
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.core import auth as auth_module
@@ -703,20 +705,49 @@ def test_scoped_conversation_id_is_bound_to_principal() -> None:
     assert _scoped_conversation_id("alice", None) is None
 
 
-def test_removing_a_model_deletes_its_files_and_no_others(tmp_path, monkeypatch):
-    import huggingface_hub
+MINILM = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
-    for name in ("models--sentence-transformers--all-MiniLM-L6-v2", "models--someone--else"):
-        repo = tmp_path / name
+
+@pytest.fixture
+def cached_models(tmp_path, monkeypatch):
+    """One model under its two names, so both hold the same revision."""
+    from huggingface_hub import constants
+
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+    repos = [tmp_path / f"models--{name.replace('/', '--')}" for name in (MINILM, "cross-encoder/ms-marco-MiniLM-L6-v2")]
+    for repo in repos:
         for folder in ("blobs", "refs", "snapshots/abc123"):
             (repo / folder).mkdir(parents=True)
         (repo / "blobs/f00d").write_bytes(b"weights")
         (repo / "refs/main").write_text("abc123")
         (repo / "snapshots/abc123/model.safetensors").symlink_to(repo / "blobs/f00d")
-    scan = huggingface_hub.scan_cache_dir
-    monkeypatch.setattr(huggingface_hub, "scan_cache_dir", lambda: scan(tmp_path))
+    return repos
 
-    config_router._delete_model_cache("sentence-transformers/all-MiniLM-L6-v2")
-    assert [folder.name for folder in tmp_path.iterdir() if folder.name.startswith("models--")] == ["models--someone--else"]
-    assert (tmp_path / "models--someone--else/snapshots/abc123/model.safetensors").read_bytes() == b"weights"
-    config_router._delete_model_cache("sentence-transformers/all-MiniLM-L6-v2")  # Nothing left to remove is not an error.
+
+def test_removing_a_model_deletes_its_files_and_no_others(cached_models):
+    chosen, other = cached_models
+    config_router._delete_model_cache(MINILM)
+    assert not chosen.exists()
+    assert (other / "snapshots/abc123/model.safetensors").read_bytes() == b"weights"
+    config_router._delete_model_cache(MINILM)  # Nothing left to remove is not an error.
+
+
+def test_a_half_downloaded_model_is_removed_too(cached_models):
+    chosen, other = cached_models
+    shutil.rmtree(chosen / "snapshots")
+    (chosen / "blobs/f00d").rename(chosen / "blobs/f00d.incomplete")
+    config_router._delete_model_cache(MINILM)
+    assert not chosen.exists() and other.exists()
+
+
+def test_a_model_that_could_not_be_removed_is_not_called_removed(cached_models, monkeypatch):
+    monkeypatch.setattr(config_router.shutil, "rmtree", lambda folder: (_ for _ in ()).throw(PermissionError("read-only folder")))
+    with pytest.raises(HTTPException, match="read-only folder"):
+        config_router._delete_model_cache(MINILM)
+
+
+@pytest.mark.parametrize("name", ["../../etc", "a/b/c", "/tmp/model", ""])
+def test_only_a_model_name_is_accepted_for_removal(cached_models, name):
+    with pytest.raises(HTTPException):
+        config_router._delete_model_cache(name)
+    assert all(repo.exists() for repo in cached_models)
