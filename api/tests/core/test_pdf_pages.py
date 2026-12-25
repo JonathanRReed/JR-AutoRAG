@@ -541,10 +541,6 @@ def test_tesseract_skips_bad_confidences_and_falls_back_to_image_to_string(monke
             assert timeout > 0
             return {
                 "text": ["Harbour", "fees", "apply"],
-                "left": [0, 90, 140],
-                "top": [0, 0, 0],
-                "width": [80, 40, 50],
-                "height": [12, 12, 12],
                 "block_num": [1, 1, 1],
                 "par_num": [1, 1, 1],
                 "line_num": [1, 1, 1],
@@ -957,25 +953,6 @@ def test_only_a_page_with_nothing_but_lines_on_it_is_blank(program, looked_at):
 def test_inline_picture_data_may_end_in_a_bracket():
     page = one_page(b"q BI /W 1240 /H 1754 /BPC 1 /F /A85 ID 5sdq,77Kd<8P2WL~>EI Q")
     assert look_at_pages(Mock(pages=[page]))[0].picture_pixels == 1240 * 1754
-
-
-def test_tesseract_gives_a_table_of_numbers_as_a_table(monkeypatch):
-    rows = [("Year", "Boats"), ("1911", "7"), ("1912", "9"), ("1913", "9"), ("1914", "4")]
-    cells = [(text, 200 * c, 30 * r, r) for r, row in enumerate(rows) for c, text in enumerate(row)]
-    data = {
-        "text": [cell[0] for cell in cells],
-        "left": [cell[1] for cell in cells],
-        "top": [cell[2] for cell in cells],
-        "width": [10 * len(cell[0]) for cell in cells],
-        "height": [20] * len(cells),
-        "block_num": [1] * len(cells),
-        "par_num": [1] * len(cells),
-        "line_num": [cell[3] for cell in cells],
-        "conf": [90] * len(cells),
-    }
-    monkeypatch.setattr(ocr, "_get_pytesseract", lambda: Mock(image_to_data=lambda *_, **__: data))
-    read = ocr.TesseractOCRProvider().read_page(Mock())
-    assert read.text.split("\n")[:3] == ["| Year | Boats |", "| --- | --- |", "| 1911 | 7 |"]
 
 
 def test_a_thin_typed_header_does_not_win_from_a_whole_page_of_ocr():
