@@ -32,6 +32,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import uuid
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -218,32 +219,54 @@ def _folders_above(rel: str) -> list[Path]:
     return list(Path(rel).parents)[::-1]
 
 
-def _file_state(root: Path, rel: str, read_from: Any) -> str:
+def _is_there(path: Path) -> bool:
+    """Whether a file is at this path. Raises OSError when that can't be found out."""
+    try:
+        return not stat.S_ISDIR(path.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _same_folders(root: Path, rel: str, entry: dict[str, Any], known_disks: set[str]) -> bool:
+    """Whether the folders are certainly the ones the file was read from, or were deleted along with it."""
+    folders, read_from = _folders_above(rel), entry.get("folders")
+    if not isinstance(read_from, list) or len(read_from) != len(folders):
+        return False
+    # Without a creation time (FAT and exFAT disks, most of Linux) two disks can look the same.
+    # Then it takes another file of that disk, still there and unchanged, to know that this is the one.
+    # The disk that holds the app's own data has not been swapped.
+    certain = (
+        all(created for *_, created in read_from)
+        or entry.get("disk") in known_disks
+        or read_from[-1][0] == get_data_dir().stat().st_dev
+    )
+    if not certain:
+        return False
+    for depth, folder in enumerate(folders):
+        try:
+            if _folder_id(root / folder) != read_from[depth]:
+                return False
+        except (FileNotFoundError, NotADirectoryError):
+            # The folder went with its files. If a disk was connected in it, that disk may come back.
+            disks = {device for device, *_ in read_from[max(depth - 1, 0):]}
+            return depth > 0 and len(disks) == 1
+    return True
+
+
+def _file_state(root: Path, rel: str, entry: dict[str, Any], known_disks: set[str]) -> str:
     """"there", "gone", or "unknown" when the folders are not the ones the file was read from.
 
     A disk that is unplugged takes all its files along, and none of them was deleted.
     """
     try:
-        if not stat.S_ISDIR((root / rel).lstat().st_mode):
+        if _is_there(root / rel):
             return "there"
-    except (FileNotFoundError, NotADirectoryError):
-        pass
+        if not _same_folders(root, rel, entry, known_disks):
+            return "unknown"
+        # The disk may have come back between the two looks.
+        return "there" if _is_there(root / rel) else "gone"
     except OSError:
         return "unknown"
-    folders = _folders_above(rel)
-    if not isinstance(read_from, list) or len(read_from) != len(folders):
-        return "unknown"
-    for depth, folder in enumerate(folders):
-        try:
-            if _folder_id(root / folder) != read_from[depth]:
-                return "unknown"
-        except (FileNotFoundError, NotADirectoryError):
-            # The folder went with its files. If it was a disk of its own, it may come back.
-            deleted = depth > 0 and read_from[depth][0] == read_from[depth - 1][0]
-            return "gone" if deleted else "unknown"
-        except OSError:
-            return "unknown"
-    return "gone"
 
 
 def _respelled(root: Path, missing: list[str], new: list[str]) -> dict[str, str]:
@@ -1417,10 +1440,19 @@ class FolderWatcher:
                     not_seen.remove(old_rel)
                     manifest_dirty = True
 
-                for rel_posix, candidate in scan_result.files.items():
-                    entry = root_manifest.get(rel_posix)
-                    if entry is not None and entry.get("folders") != candidate.folders:
-                        entry["folders"] = candidate.folders
+                # Another file under the same name says nothing about the folder the known one is in.
+                unchanged = [
+                    (entry, candidate) for rel_posix, candidate in scan_result.files.items()
+                    if (entry := root_manifest.get(rel_posix)) is not None
+                    and (entry.get("size"), entry.get("mtime_ns")) == (candidate.size, candidate.mtime_ns)
+                ]
+                # Each disk gets a name of our own, which it keeps for as long as one of its files is recognised.
+                disk_names = {candidate.folders[-1][0]: entry["disk"] for entry, candidate in unchanged if entry.get("disk")}
+                known_disks = {entry["disk"] for entry, _ in unchanged if entry.get("disk")}
+                for entry, candidate in unchanged:
+                    disk = entry.get("disk") or disk_names.setdefault(candidate.folders[-1][0], uuid.uuid4().hex)
+                    if (entry.get("folders"), entry.get("disk")) != (candidate.folders, disk):
+                        entry.update(folders=candidate.folders, disk=disk)
                         manifest_dirty = True
 
                 # Optionally delete documents whose files disappeared from a healthy root (batched).
@@ -1428,8 +1460,8 @@ class FolderWatcher:
                 missing_paths: list[str] = []
                 if self._config.delete_missing and not_seen:
                     states = await run_in_threadpool(
-                        lambda entries=root_manifest: {
-                            rel: _file_state(root_path, rel, entries[rel].get("folders")) for rel in not_seen
+                        lambda entries=root_manifest, disks=known_disks: {
+                            rel: _file_state(root_path, rel, entries[rel], disks) for rel in not_seen
                         }
                     )
                     unknown = [rel for rel in not_seen if states[rel] == "unknown"]
@@ -1441,7 +1473,7 @@ class FolderWatcher:
                     if kept:
                         root_state.last_warning = (
                             f"{len(kept)} {'file' if len(kept) == 1 else 'files'} in {configured_root} can't be found, "
-                            "but the folder isn't the one they were read from, or it can't be opened. Their documents are kept. "
+                            "but the folder may not be the one they were read from, or it can't be opened. Their documents are kept. "
                             "A disk may not be connected. Delete them in the Library if you no longer need them."
                         )
                         warnings.append(root_state.last_warning)
@@ -1618,6 +1650,7 @@ class FolderWatcher:
                         "size": candidate.size,
                         "mtime_ns": candidate.mtime_ns,
                         "folders": candidate.folders,
+                        "disk": disk_names.setdefault(candidate.folders[-1][0], uuid.uuid4().hex),
                         "ingested_at": datetime.now(UTC).isoformat(),
                     }
                     manifest_dirty = True

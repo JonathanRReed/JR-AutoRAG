@@ -794,6 +794,97 @@ async def test_a_disk_inside_a_watched_folder_may_be_unplugged(isolated_env, tmp
     assert (summary["deleted"], summary["warnings"]) == (0, [])
 
 
+def _ids_by_disk(monkeypatch, root: Path, disk_of, created: int) -> None:
+    """Give each folder the id that a disk of its own would give it."""
+    from app.core import folder_watcher
+
+    def folder_id(folder: Path) -> list[int]:
+        found = folder.stat()
+        return [disk_of(folder), 1 if folder == root else found.st_ino, created]
+
+    monkeypatch.setattr(folder_watcher, "_folder_id", folder_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sub", ["", "sub/"])
+async def test_two_disks_that_look_the_same_are_not_mixed_up(isolated_env, tmp_path: Path, monkeypatch, sub) -> None:
+    """FAT disks have no creation time, so one put in place of another has the same id."""
+    _, container, _, _ = isolated_env
+    root = tmp_path / "usb"
+    (root / sub).mkdir(parents=True)
+    _ids_by_disk(monkeypatch, root, lambda folder: 7, created=0)
+    for name in ("a.txt", "b.txt"):
+        (root / sub / name).write_text(f"Policy text in {name}.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    root.rename(tmp_path / "first disk")
+    root.mkdir()
+    (root / "other.txt").write_text("A file on the second disk.", encoding="utf-8")
+    for _ in range(2):
+        summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+        assert (summary["deleted"], len(container.document_store.list())) == (0, 3)
+        assert "2 files in" in " ".join(summary["warnings"])
+
+    # The first disk again, without one of its files. The other one shows which disk it is.
+    root.rename(tmp_path / "second disk")
+    (tmp_path / "first disk").rename(root)
+    (root / sub / "a.txt").unlink()
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert {doc.title for doc in container.document_store.list()} == {f"{sub}b.txt", "other.txt"}
+
+
+@pytest.mark.asyncio
+async def test_a_disk_goes_together_with_the_folder_it_was_connected_in(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    (root / "mounts" / "disk").mkdir(parents=True)
+    _ids_by_disk(monkeypatch, root, lambda folder: 7 + (folder.name == "disk"), created=5)
+    (root / "mounts" / "disk" / "a.txt").write_text("Policy text on the disk.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (root / "mounts" / "disk").rename(tmp_path / "unplugged")
+    (root / "mounts").rmdir()
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert (summary["deleted"], len(container.document_store.list())) == (0, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_disk_that_comes_back_while_its_folder_is_checked(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "disk"
+    root.mkdir()
+    (root / "a.txt").write_text("Policy text.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    root.rename(tmp_path / "unplugged")
+    root.mkdir()
+    real = folder_watcher._same_folders
+
+    def come_back_first(*args) -> bool:
+        root.rmdir()
+        (tmp_path / "unplugged").rename(root)
+        return real(*args)
+
+    monkeypatch.setattr(folder_watcher, "_same_folders", come_back_first)
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert (summary["deleted"], len(container.document_store.list())) == (0, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_file_of_the_same_name_in_the_empty_mount_point(isolated_env, tmp_path: Path) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "disk"
+    root.mkdir()
+    (root / "a.txt").write_text("Policy text.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    root.rename(tmp_path / "unplugged")
+    root.mkdir()
+    (root / "a.txt").write_text("Not read yet.", encoding="utf-8")
+    assert (await _watcher(container, root, tmp_path).scan_once())["updated"] == 0
+    (root / "a.txt").unlink()
+    summary = await _watcher(container, root, tmp_path).scan_once()
+    assert (summary["deleted"], len(container.document_store.list())) == (0, 1)
+
+
 @pytest.mark.asyncio
 async def test_a_file_renamed_only_in_capitals_stays_the_same_document(isolated_env, tmp_path: Path, monkeypatch) -> None:
     from app.core.document_acl import get_acl_store
