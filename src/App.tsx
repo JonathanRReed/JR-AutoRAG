@@ -34,6 +34,7 @@ import { requestDocumentTrust, type TrustUpdateResult } from "@/lib/document-tru
 import { unreadPages } from "@/lib/unread-pages";
 import { savedOriginalPages } from "@/lib/original-pages";
 import { waitUntilRead } from "@/lib/upload-reading";
+import { CutOffUploads } from "@/components/features/CutOffUploads";
 import { useMonitoringStream } from "@/lib/use-monitoring-stream";
 import { TrustLabel } from "@/components/features/TrustLabel";
 
@@ -2534,6 +2535,7 @@ export function App() {
 
                   <div className="grid min-h-0 min-w-0 max-w-full grid-cols-1 gap-6 lg:grid-cols-[380px_minmax(0,1fr)]">
                     <div className="flex min-w-0 flex-col gap-5">
+                      <CutOffUploads key={currentScope().generation} baseUrl={baseUrl} apiKey={apiKey} documentCount={documents.length} />
                       <Suspense fallback={<LoadingSpinner message="Loading ingest panel..." />}>
                         <IngestPanel
                           ingestTitle={ingestTitle}

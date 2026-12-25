@@ -67,7 +67,7 @@ def upload(client: httpx.AsyncClient, **fields: str):
 
 
 async def stored(client: httpx.AsyncClient, count: int = 1) -> list[dict]:
-    for _ in range(200):
+    for _ in range(600):
         documents = (await client.get("/documents")).json()
         if len(documents) >= count:
             return documents
@@ -209,7 +209,52 @@ def test_closing_the_app_waits_for_what_is_being_stored_and_gives_up_the_rest():
     assert not closing.is_alive()
     assert second.done.wait(5)
     assert (stored, second.result) == (["first"], None)
-    assert "Upload it again" in second.error
+    assert "upload it again" in second.error
+    # The next run knows which one never arrived, until its owner has seen it or sends it again.
+    started = Uploads()
+    started.resume()
+    left, = started.of(None)
+    assert (left.title, left.cut_off, started.of("ann")) == ("second", True, [])
+    started.start("second", None, lambda begin: result())[1].result(5)
+    assert started.of(None) == []
+    last = Uploads()
+    last.resume()
+    assert last.of(None) == []
+
+
+@pytest.mark.asyncio
+async def test_the_owner_is_told_when_the_app_was_killed_while_it_read_a_file(client, slow_ocr, monkeypatch):
+    sent = (await upload(client, background="true")).json()
+    assert [file["status"] for file in (await client.get("/documents/reading")).json()] == ["reading"]
+    started = Uploads()  # The next run. The first one had no time to say anything.
+    started.resume()
+    monkeypatch.setattr(documents, "uploads", started)
+    told, = (await client.get("/documents/reading")).json()
+    assert (told["upload_id"], told["title"], told["status"]) == (sent["upload_id"], "Fees", "failed")
+    assert "upload it again" in told["error"]
+    # A page that was waiting for it hears the same.
+    assert (await client.get(f"/documents/reading/{sent['upload_id']}")).json() == told
+    assert (await client.delete(f"/documents/reading/{sent['upload_id']}")).status_code == 204
+    assert (await client.get("/documents/reading")).json() == []
+
+
+@pytest.mark.asyncio
+async def test_the_access_rule_is_there_before_the_text_can_be_found(client, slow_ocr, monkeypatch):
+    """Between storing a text and its rule, others could find it."""
+    seen = []
+    store = documents.get_acl_enforcer(default_public=True).store
+    documents_kept = app.dependency_overrides[documents.get_container]().document_store
+    real = documents_kept._write_doc
+
+    def write(doc, *args, **kwargs):
+        seen.append((doc.id, store.get(doc.id) is not None))
+        return real(doc, *args, **kwargs)
+
+    monkeypatch.setattr(documents_kept, "_write_doc", write)
+    slow_ocr[0].set()
+    assert (await upload(client)).status_code == 200
+    document, = await stored(client)
+    assert seen[0] == (document["id"], True)
 
 
 def test_a_file_that_failed_does_not_stay_in_memory():

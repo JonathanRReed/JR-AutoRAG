@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import json
 import logging
 import threading
 import time
@@ -13,12 +14,16 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 
 from .ingest import IngestResult
+from .paths import data_path
+from .persistence import _atomic_write_text
 
 logger = logging.getLogger("autorag.uploads")
 
 AT_ONCE = 8  # The rest wait their turn. A short file should not have to wait for one or two long scans.
 IN_BACKGROUND = 32  # Each keeps its bytes in memory, and nobody notices when too many pile up.
 KEPT_SECONDS = 60 * 60.0  # How long the outcome can be asked for.
+UNFINISHED = "unfinished_uploads.json"  # The names of files being read, so that a restart can say which ones never arrived.
+CUT_OFF = "The app stopped while it was reading this file. If it is not in the Library, upload it again."
 
 
 class StillBeingReadError(RuntimeError):
@@ -46,6 +51,7 @@ class Upload:
     result: IngestResult | None = None
     error: str | None = None
     storing: bool = False
+    cut_off: bool = False  # by the end of the app. Kept until its owner has seen it.
     done_at: float | None = None
     done: threading.Event = field(default_factory=threading.Event)
 
@@ -71,19 +77,23 @@ class Uploads:
         with self._lock:
             now = time.monotonic()
             self._uploads = {
-                key: old for key, old in self._uploads.items() if old.done_at is None or now - old.done_at < KEPT_SECONDS
+                key: old for key, old in self._uploads.items() if old.done_at is None or old.cut_off or now - old.done_at < KEPT_SECONDS
             }
             unfinished = [old for old in self._uploads.values() if old.done_at is None]
             if any(old.title == title for old in unfinished):
                 raise StillBeingReadError(title)
             if background and len(unfinished) >= IN_BACKGROUND:
                 raise TooManyUploadsError
+            # Sent again, so nobody has to be told about the first try any more.
+            for old in [old for old in self._uploads.values() if old.cut_off and (old.title, old.user_id) == (title, user_id)]:
+                del self._uploads[old.id]
             self._uploads[upload.id] = upload
+            self._write_down()
 
         def begin_storing() -> None:
             with self._lock:
                 if self._stopping:
-                    raise RuntimeError("The app was closed before this file was read. Upload it again.")
+                    raise RuntimeError(CUT_OFF)
                 upload.storing = True
 
         def run(outcome: Future[IngestResult], read: Callable, record: Callable) -> None:
@@ -97,7 +107,8 @@ class Uploads:
                     raise NotRecordedError from exc
             except BaseException as exc:
                 if upload.result is None:
-                    upload.error = str(exc) or type(exc).__name__
+                    upload.cut_off = self._stopping and not upload.storing
+                    upload.error = CUT_OFF if upload.cut_off else str(exc) or type(exc).__name__
                 self._finish(upload)
                 outcome.set_exception(exc)
             else:
@@ -119,15 +130,56 @@ class Uploads:
         return upload, outcome
 
     def _finish(self, upload: Upload) -> None:
-        upload.done_at = time.monotonic()
+        with self._lock:
+            upload.done_at = time.monotonic()
+            self._write_down()
         upload.done.set()
+
+    def _write_down(self) -> None:
+        left = [
+            {"id": upload.id, "title": upload.title, "user_id": upload.user_id}
+            for upload in self._uploads.values() if upload.done_at is None or upload.cut_off
+        ]
+        try:
+            _atomic_write_text(data_path(UNFINISHED), json.dumps(left))
+        except OSError:
+            logger.warning("Could not note which files are being read", exc_info=True)
 
     def get(self, upload_id: str) -> Upload | None:
         with self._lock:
             return self._uploads.get(upload_id)
 
+    def of(self, user_id: str | None) -> list[Upload]:
+        """The files of this person that are being read, and those that a restart cut off."""
+        with self._lock:
+            return [
+                upload for upload in self._uploads.values()
+                if upload.user_id == user_id and (upload.done_at is None or upload.cut_off)
+            ]
+
+    def forget(self, upload: Upload) -> None:
+        with self._lock:
+            if upload.cut_off and self._uploads.pop(upload.id, None):
+                self._write_down()
+
     def resume(self) -> None:
-        self._stopping = False
+        """Start with what the last run did not finish."""
+        with self._lock:
+            self._stopping = False
+            try:
+                left = json.loads(data_path(UNFINISHED).read_text(encoding="utf-8"))
+                cut_off = [
+                    Upload(str(old["title"]), old["user_id"], str(old["id"]), error=CUT_OFF, cut_off=True, done_at=time.monotonic())
+                    for old in left
+                ]
+            except FileNotFoundError:
+                return
+            except (OSError, ValueError, TypeError, KeyError):
+                logger.warning("Could not read which files were left unfinished", exc_info=True)
+                return
+            for upload in cut_off:
+                upload.done.set()
+                self._uploads.setdefault(upload.id, upload)
 
     def stop_and_wait(self) -> None:
         """Let documents that are being stored get there. What is still being read is given up, with nothing stored."""

@@ -8,10 +8,11 @@ A PDF with many scanned pages can take up to 15 minutes to read, but the upload 
 
 - **The upload answers at once and the pages are read in the background.** The console says that the file is being read, and for how long, until it is stored or has failed. A lost answer in between does not end it.
 - **A second upload with the same title is refused while the first is being read.** It used to be read as well, only to be refused at the end.
-- **Programs that wait for the answer can keep doing so.** They get up to 20 minutes, and after that a message that the file may still appear in the Library. With `background=true` they get an `upload_id` for `GET /documents/reading/{upload_id}`.
+- **If the app stops while it is reading a file, it says so after the restart.** The Library names the file and asks you to upload it again, until you dismiss the note or the file arrives.
+- **For scripts nothing changes unless they ask for it.** `POST /documents/upload` still waits and answers with the document, for up to 20 minutes, and after that with a message that the file may still appear in the Library. With `background=true` it answers at once with status 202 and an `upload_id`. `GET /documents/reading/{upload_id}` then says whether the file is being read, is stored or has failed.
 - **A folder scan that takes longer than five minutes says that it is still running.** It always went on, but the message only said that the request had timed out.
 
-If you reload the page or restart the app during a long scan, the progress is no longer shown. After a reload the file still arrives in the Library. If you close the app, it first finishes documents it is already storing. A file it was still reading has to be uploaded again.
+If you reload the page during a long scan, the progress is no longer shown, but the file still arrives in the Library. If you close the app, it first finishes documents it is already storing. A file it was still reading has to be uploaded again.
 
 ### A golden-set run no longer counts an unanswered question as a wrong answer
 

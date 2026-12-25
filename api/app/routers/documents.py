@@ -36,7 +36,7 @@ from ..core.pii_detector import (
     redact_text,
 )
 from ..core.source_screening import effective_trust
-from ..core.uploads import NotRecordedError, StillBeingReadError, TooManyUploadsError, finished, uploads
+from ..core.uploads import NotRecordedError, StillBeingReadError, TooManyUploadsError, Upload, finished, uploads
 from ..schemas.documents import (
     DocumentOut,
     DocumentPreviewResponse,
@@ -709,12 +709,14 @@ async def ingest_file(
     return IngestResponse(document_id=result.document_id, title=result.title, chunk_count=result.chunk_count)
 
 
-@router.get("/reading/{upload_id}", response_model=UploadStatus)
-def upload_status(upload_id: str, request: Request):
-    """How far an upload with ``background`` is. Only for who sent it, and forgotten an hour after the end or on a restart."""
+def _own_upload(upload_id: str, request: Request) -> Upload:
     upload = uploads.get(upload_id)
     if upload is None or upload.user_id != getattr(request.state, "user_id", None):
         raise HTTPException(status_code=404, detail="Upload not found")
+    return upload
+
+
+def _upload_status(upload: Upload) -> UploadStatus:
     if not upload.done.is_set():
         return UploadStatus(upload_id=upload.id, title=upload.title, status="reading")
     if upload.result is None:
@@ -723,3 +725,21 @@ def upload_status(upload_id: str, request: Request):
         upload_id=upload.id, title=upload.result.title, status="stored",
         document_id=upload.result.document_id, chunk_count=upload.result.chunk_count,
     )
+
+
+@router.get("/reading", response_model=list[UploadStatus])
+def list_unfinished_uploads(request: Request):
+    """Your files that are being read, and as "failed" those that were cut off when the app stopped."""
+    return [_upload_status(upload) for upload in uploads.of(getattr(request.state, "user_id", None))]
+
+
+@router.get("/reading/{upload_id}", response_model=UploadStatus)
+def upload_status(upload_id: str, request: Request):
+    """How far an upload with ``background`` is. Only for who sent it, and forgotten an hour after the end."""
+    return _upload_status(_own_upload(upload_id, request))
+
+
+@router.delete("/reading/{upload_id}", status_code=204)
+def forget_cut_off_upload(upload_id: str, request: Request):
+    """Do not mention this file again. Only for one that was cut off when the app stopped."""
+    uploads.forget(_own_upload(upload_id, request))
