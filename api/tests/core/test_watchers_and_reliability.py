@@ -951,6 +951,26 @@ async def test_a_watched_folder_that_was_moved_keeps_its_documents(isolated_env,
     assert after.id == doc.id
     assert "twelve euros" in after.text
 
+    (root / "a.txt").unlink()
+    assert (await _watcher(container, root, tmp_path).scan_once(force=True))["deleted"] == 1
+    assert container.document_store.list() == []
+
+
+def test_a_watched_link_to_itself_does_not_break_the_status_page(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    _, container, _, _ = isolated_env
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    watcher = _watcher(container, loop, tmp_path)
+    real = Path.resolve
+
+    def resolve(path: Path, strict: bool = False) -> Path:
+        if path == loop:  # What Python 3.11 and 3.12 do.
+            raise RuntimeError(f"Symlink loop from {str(path)!r}")
+        return real(path, strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    assert watcher.get_status()["tracked_files"] == 0
+
 
 @pytest.mark.asyncio
 async def test_a_file_on_an_unplugged_disk_keeps_its_name(isolated_env, tmp_path: Path, monkeypatch) -> None:

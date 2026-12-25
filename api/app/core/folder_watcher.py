@@ -317,7 +317,7 @@ def _safe_resolve(path: Path) -> Path:
     """Resolve ``path`` without raising on missing trailing components."""
     try:
         return path.resolve()
-    except OSError:
+    except (OSError, RuntimeError):  # RuntimeError: a link to itself, before Python 3.13.
         return path.absolute()
 
 
@@ -1491,8 +1491,8 @@ class FolderWatcher:
                     leaving = {(scan_result.root_key, rel) for rel in missing_paths}
                     still_used = {
                         entry.get("document_id")
-                        for key, entries in self._manifest_roots.items()
-                        for rel, entry in entries.items()
+                        for key in self._active_root_keys()
+                        for rel, entry in self._manifest_roots.get(key, {}).items()
                         if (key, rel) not in leaving
                     }
                     delete_batch: list[tuple[str, str]] = []
