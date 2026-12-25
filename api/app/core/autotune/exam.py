@@ -15,7 +15,6 @@ from dataclasses import asdict, replace
 from typing import Any
 
 from ...schemas.config import AppConfig
-from ..document_acl import DocumentACL, get_acl_store
 from ..documents import content_sha256
 from ..source_screening import SourceScreener
 from . import job as jobs
@@ -67,11 +66,6 @@ def _digest(*parts: Any) -> str:
 
 def _is_ready(doc: Any) -> bool:
     return doc.metadata.get("processing_status", "ready") == "ready"
-
-
-def _access(rule: DocumentACL | None) -> str:
-    """Who may read or change a document, as one value to compare."""
-    return _digest(rule.owner, sorted(rule.readers), sorted(rule.writers)) if rule else ""
 
 
 def _positions(hits: Iterable[Passage]) -> list[list[Any]]:
@@ -161,7 +155,7 @@ class Exam:
         return usable
 
     def keep_in_step(self) -> Exam:
-        """Follow whatever happened to the documents since the last look: text, trust, screening or access.
+        """Follow whatever happened to the documents since the last look: text, trust or screening.
 
         Every request about the exam passes here before it is answered, so
         nothing from a document that was withdrawn is ever shown. Looking at
@@ -169,8 +163,8 @@ class Exam:
         and no other process can forget to tell.
         """
         with self._following:
-            store, rules = self._container.document_store, get_acl_store()
-            now = (store.get_revision(), store.get_screening_revision(), id(rules), rules.revision,
+            store = self._container.document_store
+            now = (store.get_revision(), store.get_screening_revision(),
                    self._container.config_store.read().retrieval.untrusted_directive_policy)
             if now != self._followed:
                 if self.store.document_ids():
@@ -181,10 +175,10 @@ class Exam:
     def _follow(self) -> tuple[dict[str, Source], Changes]:
         """Bring the exam to the documents as they are, and give the ones it may use."""
         with self._following:  # Read and followed as one step, or an older reading could bring a withdrawn document back.
-            sources, rules = self.sources(), get_acl_store()
+            sources = self.sources()
             busy = {d.id for d in self._container.document_store.list() if not _is_ready(d)}
             changes = self.store.follow({s.id: s.digest for s in sources.values()}, busy,
-                                        {s.id: (s.trust, _access(rules.get(s.id))) for s in sources.values()})
+                                        {s.id: s.trust for s in sources.values()})
             self._find_words(changes, busy)
             self.forget_deleted()  # One may have been deleted since ``sources`` was read.
         return sources, changes

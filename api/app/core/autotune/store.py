@@ -25,7 +25,7 @@ from .spans import Span
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
-    document_id TEXT PRIMARY KEY, content_sha256 TEXT NOT NULL, trust TEXT NOT NULL, access TEXT NOT NULL, side TEXT
+    document_id TEXT PRIMARY KEY, content_sha256 TEXT NOT NULL, trust TEXT NOT NULL, side TEXT
 );
 CREATE TABLE IF NOT EXISTS passages (
     document_id TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
@@ -329,24 +329,22 @@ class ExamStore:
         return {r["document_id"] for r in self._rows("SELECT document_id FROM documents")}
 
     def follow(
-        self, digests: dict[str, str], busy: Iterable[str] = (), standing: dict[str, tuple[str, str]] | None = None
+        self, digests: dict[str, str], busy: Iterable[str] = (), trust: dict[str, str] | None = None
     ) -> Changes:
         """Move the exam to the documents as they are now.
 
         ``digests`` maps each usable document id to the hash of its text. A
         document that is not in it was deleted, or is withheld, and goes the
         same way. ``busy`` documents are still being processed and wait.
-        ``standing`` holds each document's trust level and a hash of its access
-        rule. When trust was taken away or the rule changed, everything written
-        from the document goes too, and it starts again as a new one.
+        When a document's trust was taken away, everything written from it goes
+        too, and it starts again as a new one.
         """
-        standing = standing or {}
+        trust = trust or {}
 
         def withdrawn(row: sqlite3.Row) -> bool:
-            trust, access = standing.get(row["document_id"], ("", ""))
             # New text always loses its trust. That is a replacement, not a decision about the document.
             same_text = row["content_sha256"] == digests[row["document_id"]]
-            return row["access"] != access or (same_text and row["trust"] == "verified" != trust)
+            return same_text and row["trust"] == "verified" != trust.get(row["document_id"], "")
 
         changes = Changes()
         with self.writing() as conn:
@@ -356,12 +354,12 @@ class ExamStore:
             if changes.removed:
                 changes.deleted = self.forget(changes.removed)
             for document_id, digest in digests.items():
-                now = (digest, *standing.get(document_id, ("", "")))
+                now = (digest, trust.get(document_id, ""))
                 if document_id not in known or document_id in changes.removed:
                     changes.added.append(document_id)
-                    conn.execute("INSERT INTO documents VALUES (?, ?, ?, ?, NULL)", (document_id, *now))
+                    conn.execute("INSERT INTO documents VALUES (?, ?, ?, NULL)", (document_id, *now))
                     continue
-                conn.execute("UPDATE documents SET content_sha256 = ?, trust = ?, access = ? WHERE document_id = ?",
+                conn.execute("UPDATE documents SET content_sha256 = ?, trust = ? WHERE document_id = ?",
                              (*now, document_id))
                 if known[document_id]["content_sha256"] != digest:
                     changes.replaced.append(document_id)

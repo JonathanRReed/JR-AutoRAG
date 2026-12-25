@@ -175,8 +175,6 @@ class ACLStore:
     def __init__(self, path: Path | None = None) -> None:
         self._path = path or migrate_legacy_file("document_acls.json")
         self._acls: dict[str, DocumentACL] = {}
-        # Goes up with every change, so a reader can tell that a rule may have moved.
-        self.revision = 0
         # Ingest, delete and the retention purge write from different threads.
         self._write_lock = threading.Lock()
         self._load()
@@ -261,7 +259,6 @@ class ACLStore:
         """Save ``acls`` and only then use them: memory never holds an ACL the file does not."""
         self._save(acls)
         self._acls = acls
-        self.revision += 1
 
     def list_by_owner(self, owner: str) -> list[DocumentACL]:
         """List all ACLs owned by a user."""

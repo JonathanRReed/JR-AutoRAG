@@ -280,15 +280,11 @@ def test_taking_trust_away_takes_the_questions_from_the_next_reply(container, cl
     assert not any(victim in q.documents for q in container.exam.store.questions(status=None))
 
 
-def test_a_changed_access_rule_takes_the_questions_from_the_next_reply(built, client):
-    victim = next(q for q in built.exam.store.questions() if q.answerable).origin_document_id
-    rules = get_acl_store()
+def test_a_changed_access_rule_deletes_no_question(built, client):
+    """Only an admin reads the exam, whatever a document's rule says."""
     before = shown(client)
-    assert victim in before and before == shown(client)
-    rules.set(DocumentACL.create_public("doc_of_nobody", "x"))
-    assert victim in shown(client), "another document's rule changes nothing here"
-    rules.set(DocumentACL.create_private(victim, "owner"))
-    assert victim not in shown(client)
+    get_acl_store().set(DocumentACL.create_private(built.exam.store.questions()[0].origin_document_id, "owner"))
+    assert shown(client) == before
 
 
 def test_new_text_in_a_verified_document_is_a_replacement_and_keeps_what_still_stands(container, client):
