@@ -388,3 +388,26 @@ def test_saved_index_records_model_id_from_embedder_object_not_settings(world, t
     assert saved["model_name"] == MODEL
     reloaded = make(store, tmp_path, model=OTHER_MODEL)
     assert not reloaded.load_index()
+
+
+def test_delete_during_complete_vectors_stops_early_and_drops_deleted_doc(world, tmp_path):
+    store, documents, network, _ = world
+    # Add enough docs to span more than one 512-chunk int8 batch so early stop is observable.
+    for i in range(600):
+        store.add(title=f"Bulk {i}", text=f"Distinct passage number {i} about harbor tides.")
+    engine = make(store, tmp_path)
+    engine.build()
+    deleted_id = documents[0].id
+    network.gate = threading.Event()
+    engine.start_loading()
+    assert network.entered.wait(10)
+    store.delete(deleted_id)
+    network.gate.set()
+    assert engine.wait_for_models(10)
+
+    # Encoding stopped after the first batch instead of encoding all 603 chunks.
+    assert network.calls == 1
+    assert engine._embeddings is None
+    assert all(doc_id != deleted_id for doc_id, _ in engine._chunks)
+    hits = ask(engine, "lighthouse keeper lamp")
+    assert all(hit.source_document_id != deleted_id for hit in hits)

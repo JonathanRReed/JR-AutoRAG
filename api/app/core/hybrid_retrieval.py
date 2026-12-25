@@ -930,6 +930,13 @@ class HybridRetrievalEngine:
             loader.join(seconds)
         return not self.loading()
 
+    def _indexed_sources_changed(self, indexed_sources: dict[str, str]) -> bool:
+        """True when any document in ``indexed_sources`` was deleted or replaced."""
+        if not indexed_sources:
+            return False
+        current = self._source_hashes(self._docs.list())
+        return any(current.get(doc_id) != digest for doc_id, digest in indexed_sources.items())
+
     def _complete_vectors(self) -> bool:
         """Give an index built without the model its vectors. Search goes on meanwhile."""
         while not self._closed.is_set():
@@ -937,7 +944,9 @@ class HybridRetrievalEngine:
                 embedder = self._embedder
                 if embedder is None:
                     return False
-                generation, chunks = self._index_generation, list(self._chunks)
+                generation = self._index_generation
+                chunks = list(self._chunks)
+                indexed_sources = dict(self._indexed_source_hashes)
                 if not chunks or (self._embeddings is not None and len(self._embeddings) == len(chunks)):
                     return False
                 split_differs = (
@@ -945,19 +954,45 @@ class HybridRetrievalEngine:
                     and self._config.chunking_strategy == ChunkingStrategy.SEMANTIC
                     and getattr(embedder, "supports_semantic_chunking", True) is not False
                 )
+            if self._indexed_sources_changed(indexed_sources):
+                with self._index_write_lock, self._index_lock:
+                    if self._index_generation != generation:
+                        continue
+                    self._reset_index_data()
+                    self._index_generation += 1
+                    self.increment_corpus_version()
+                return True
             if split_differs:
                 self.build()  # This model also decides where passages end.
                 return True
             # Encoding is outside the write lock: documents can still be added, which
             # moves the generation and starts this over. Finished rows are cached.
+            stopped_by_delete = False
+
+            def should_stop() -> bool:
+                nonlocal stopped_by_delete
+                if self._closed.is_set() or self._index_generation != generation:
+                    return True
+                if self._indexed_sources_changed(indexed_sources):
+                    stopped_by_delete = True
+                    return True
+                return False
+
             rows = self._encode_documents_cached(
                 [chunk.text for _, chunk in chunks],
-                should_stop=lambda: self._closed.is_set() or self._index_generation != generation,
+                should_stop=should_stop,
                 embedder=embedder,
             )
             with self._index_write_lock:
                 with self._index_lock:
-                    if rows is None or self._index_generation != generation or self._embedder is not embedder:
+                    if self._index_generation != generation or self._embedder is not embedder:
+                        continue
+                    if stopped_by_delete or self._indexed_sources_changed(indexed_sources):
+                        self._reset_index_data()
+                        self._index_generation += 1
+                        self.increment_corpus_version()
+                        return True
+                    if rows is None:
                         continue
                     self._embeddings = rows
                     self._embeddings_model_name = self._embedder_model_id(embedder)
