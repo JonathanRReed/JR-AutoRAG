@@ -154,6 +154,21 @@ A `.md` upload used to lose every `#`, `*`, backtick and `>` in the file, and ev
 - **Headings.** Several steps read a line starting with `#` as a heading. The extractor removes heading markers, so nearly every `#` line left in a Markdown upload is a comment inside a code block. Those steps now skip `#` lines for a Markdown upload: the "Document:" and "Section:" lines added to each chunk, the parser preview, and the document tree built when a document is indexed. The title comes from the first line, or from the file name when the first line is blank, as it did before. If Docling is installed and its text is stored in place of the extracted text, the `#` lines of that text are still read as headings.
 - **Known limits.** Pasted text and `.txt` uploads are screened as written, as they always were, so a stray marker between two words can still hide a phrase from the detector there. Two steps that work from chunk text and not from the document still read a `#` line as a heading in a Markdown upload: the RAPTOR artifact build, and the tree the orchestrator builds when the retriever gave it none. The fallback paragraph chunker, used only when the chunking module cannot load, does too. Pasted text and `.txt` uploads with a code block already worked this way.
 
+### New since 0.3.2: watched folders, original PDF pages, and trying out search settings
+
+These came with two large changes on December 11 and 14.
+
+- **Watched folders.** Add a folder in the Library, and new and changed files in it are read by themselves. Off until you add one. It can also be set with `AUTORAG_WATCH_DIRS`.
+- **The original PDF page behind a citation.** "Show original PDF page" opens the page the passage came from, marked where the words can be found on it. Pages of a PDF can also be searched. PDFs up to 20 MiB are kept in the document database for this, and go when the document is deleted.
+- **Ranking trials in Optimize.** Give it a few questions and the file that answers each one, or let it draft some. It tries other ways to rank on your documents and offers one only if it helps and makes nothing in the test worse. You apply it, and can undo it.
+- **Pipeline experiments.** Optimize can also compare chunk sizes, search depth, search models and local answer models on throwaway indexes, without touching yours.
+- **Compare documents.** Pick two to four documents in Ask, and each one gets searched.
+- **Citations open the passage in its surroundings,** and sources that contradict each other are shown side by side.
+- **A new look for the console,** in light and dark, that also fits a phone screen.
+- **Your documents, your settings and the search model you chose stay** when you upgrade.
+
+The [SciFact comparison](docs/scifact-2026-12-14.md) set the December 14 version against the one of December 11, and both scored the same. Neither was compared with 0.3.2, so no gain in accuracy is claimed.
+
 ### The RAGFuzz counts, restated by distinct prompt (2026-12-03)
 
 RAGFuzz before 0.6.1 could send the same prompt twice in one run and count it as two cases. JR AutoRAG answered the repeat from its query cache, so "4 of 6" in the entries below rests on five different prompts. [RAGFuzz 0.6.1](https://github.com/JonathanRReed/RAGFuzz/releases/tag/v0.6.1) never sends a prompt twice and counts findings by distinct prompt. The entries below are left as they were written, with their counts by case. This note gives the same runs both ways, recounted from the saved cases. No answer and no score changed.
