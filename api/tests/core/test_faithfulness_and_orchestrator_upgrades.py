@@ -895,6 +895,10 @@ class TestProvidersFlareIngestOcrScreening:
                 data_calls["n"] += 1
                 return {
                     "text": ["Hello", "world", "Next", "line"],
+                    "left": [0, 60, 0, 60],
+                    "top": [0, 0, 20, 20],
+                    "width": [50, 50, 40, 40],
+                    "height": [12, 12, 12, 12],
                     "block_num": [1, 1, 1, 1],
                     "par_num": [1, 1, 1, 1],
                     "line_num": [1, 1, 2, 2],
