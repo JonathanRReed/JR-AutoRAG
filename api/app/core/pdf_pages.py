@@ -105,6 +105,8 @@ def text_score(text: str) -> float:
 
 
 def needs_ocr(page: PdfPage, *, threshold: float, min_characters: int) -> bool:
+    if page.engine == "darkline" and not page.failed and not is_garbled(page.text) and readable_characters(page.text):
+        return False
     if page.failed or is_garbled(page.text):
         return True
     readable = readable_characters(page.text)
