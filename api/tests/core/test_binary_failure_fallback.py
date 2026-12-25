@@ -17,11 +17,11 @@ class NumericalEmbedder:
         return np.ones((len(texts), 8), dtype=np.float32)
 
 
-def make_binary_engine(tmp_path, text="Orion launch date is October 11.", strategy=ChunkingStrategy.FIXED):
+def make_binary_engine(tmp_path, text="Orion launch date is October 11.", strategy=ChunkingStrategy.FIXED, chunk_size=400):
     store = DocumentStore(tmp_path / "documents.db")
     doc = store.add(title="Approved launch", text=text)
     engine = BQHybridRetrievalEngine(store, HybridConfig(
-        embedding_model="", use_reranking=False, chunking_strategy=strategy,
+        embedding_model="", use_reranking=False, chunking_strategy=strategy, chunk_size=chunk_size,
     ), BQRetrievalConfig(default_mode=RetrievalModeV2.BINARY, fallback_enabled=False),
         persist_path=str(tmp_path / "indexes"))
     engine._cache_manager = CacheManager()
@@ -128,7 +128,7 @@ async def test_incremental_recovery_rebuilds_all_binary_evidence(tmp_path, monke
 @pytest.mark.asyncio
 async def test_long_binary_chunk_preserves_exact_source_span(tmp_path, strategy):
     text = "Orion launch date is October 11. " + "Longterm " * 8000
-    engine, doc = make_binary_engine(tmp_path, text=text, strategy=strategy)
+    engine, doc = make_binary_engine(tmp_path, text=text, strategy=strategy, chunk_size=100_000)
     assert len(engine.get_chunk_records()[0][1].text) > 65535
 
     results = await engine.query("orion launch", top_k=1)
