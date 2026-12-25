@@ -83,6 +83,20 @@ def test_a_key_that_cannot_be_stored_securely_is_refused_and_written_nowhere(key
     assert keys.file() == before
 
 
+@pytest.mark.parametrize("key", ["sk-first\nhalf", "sk-first half", "sk-first\u200bhalf", "sk-first\u2026"])
+def test_a_key_that_was_pasted_badly_is_refused_and_not_repeated(keys, caplog, capsys, key):
+    before = keys.file()
+    response = keys.save({**OPENAI, "api_key": key})
+    assert response.status_code == 400
+    assert "Copy the key again" in response.json()["detail"]
+    printed = capsys.readouterr()
+    assert "sk-first" not in response.text + caplog.text + printed.out + printed.err
+    assert keys.file() == before
+    assert keys.vault.get("OPENAI_API_KEY") is None
+    assert keys.save({**OPENAI, "api_key": " sk-whole\n"}).status_code == 200, "a line break at the end does no harm"
+    assert keys.vault.get("OPENAI_API_KEY") == "sk-whole"
+
+
 def test_a_failed_write_keeps_the_old_keys_and_does_not_look_saved(keys, monkeypatch):
     assert keys.save({**OPENAI, "api_key": "sk-first"}).status_code == 200
     with monkeypatch.context() as broken:

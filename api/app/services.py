@@ -76,6 +76,14 @@ class ProviderKeyNotSavedError(RuntimeError):
         )
 
 
+class ProviderKeyDamagedError(RuntimeError):
+    def __init__(self, provider: str) -> None:
+        super().__init__(
+            f"The key for {provider} was not saved, because it holds a space, a line break or a sign that no key has. "
+            "Your other changes were not saved either. Copy the key again and paste it in one piece."
+        )
+
+
 class OldKeyWouldBeLostError(RuntimeError):
     def __init__(self, key_name: str) -> None:
         super().__init__(
@@ -223,6 +231,9 @@ class ServiceContainer:
         for name, provider, key in keys_in(cfg):
             if name in typed or key in left_over.get(name, ()):
                 continue
+            # Sent as it is, such a key fails with an error that repeats it, and errors go to the log.
+            if not all("!" <= sign <= "~" for sign in key):
+                raise ProviderKeyDamagedError(provider.name)
             try:
                 vault.set(name, key)
             except Exception as exc:
