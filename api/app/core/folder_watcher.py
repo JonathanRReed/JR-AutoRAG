@@ -10,10 +10,11 @@ Configuration (environment variables, overlaid by ``JR_DATA_DIR/watcher_config.j
   a new/modified file (default: 2.0).
 - ``AUTORAG_WATCH_RECURSIVE``: Watch subdirectories recursively (default: false).
 - ``AUTORAG_WATCH_MAX_FILE_BYTES``: Maximum file size in bytes (default: 25MB).
-- ``AUTORAG_WATCH_DELETE_MISSING``: Delete indexed documents when their source
-  file disappears from a healthy watched root (default: false).
 - ``AUTORAG_WATCH_ALLOWED_BASE_DIRS``: Optional comma/pathsep-separated base
   directories confining runtime-added watch directories.
+
+The watcher never deletes a document. A scan can meet a folder while its files are being replaced, or
+another disk in its place, so a file that can't be found is only marked, and its owner decides.
 """
 
 from __future__ import annotations
@@ -31,9 +32,11 @@ import stat
 import tempfile
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 from starlette.concurrency import run_in_threadpool
@@ -41,9 +44,8 @@ from starlette.concurrency import run_in_threadpool
 from .audit import AuditAction, AuditEntry, get_audit_log
 from .auth import get_auth
 from .cache import get_cache_manager
-from .decision_logger import get_decision_logger
-from .document_acl import get_acl_enforcer, get_acl_store, resolve_acl_defaults
-from .ingest import _INDEX_LOCK
+from .disks import SHARE, disk_of, mount_of
+from .document_acl import get_acl_enforcer, resolve_acl_defaults
 from .monitoring_events import publish_monitoring_event
 from .paths import bind_to_data_dir, data_path, get_data_dir, is_stale
 from .persistence import get_disk_query_cache
@@ -84,6 +86,8 @@ DEFAULT_MAX_CONCURRENT = 2
 DEFAULT_MAX_FAILURES = 3
 DEFAULT_BASE_BACKOFF_SECONDS = 30.0
 MAX_BACKOFF_SECONDS = 3600.0
+REPLACED_WITHIN_SECONDS = 60.0
+FOLDER_REPLACED_WITHIN_SECONDS = 3600.0  # An export may delete the whole folder and take a while.
 
 MAX_WATCH_DIRS = 32
 MIN_INTERVAL_SECONDS = 0.1
@@ -206,6 +210,129 @@ def _parse_watch_dirs(raw: str) -> list[Path]:
     return dirs
 
 
+def _folder_id(folder: Path, disks: dict[tuple[int, str], str | None]) -> list[Any]:
+    """Which folder this is, and on which disk. An empty folder left where a disk was connected has another id."""
+    found = folder.stat()
+    mount = mount_of(folder)
+    if mount not in disks:
+        disks[mount] = disk_of(folder, get_data_dir())
+    return [disks[mount], found.st_ino, int(getattr(found, "st_birthtime", 0))]
+
+
+def _mounted_on_its_own(file: Path, device: int, disks: dict[tuple[int, str], str | None]) -> list[list[Any]]:
+    """The disk of a file that is not on the disk of its folder. A container can get a single file from its host."""
+    return [] if device == file.parent.stat().st_dev else [_folder_id(file, disks)]
+
+
+def _same_place(before: Any, now: list[list[Any]]) -> bool:
+    """Whether a path leads to where it led before: the same path on the same disks.
+
+    A folder may be deleted and made again, as an export does. Only behind a share, where another disk
+    may have taken the place of the first one, must the watched folder itself be the same.
+    """
+    return (
+        isinstance(before, list) and len(before) == len(now)
+        and (before[0] == now[0] or not str(now[0][0]).startswith(SHARE))
+        and all(disk is not None and disk == known for (known, *_), (disk, *_) in zip(before, now, strict=True))
+    )
+
+
+def _folders_above(rel: str) -> list[Path]:
+    """The folders of a file inside the watched one, from the outside in."""
+    return list(Path(rel).parents)[::-1]
+
+
+def _is_there(path: Path) -> bool:
+    """Whether a file is at this path. Raises OSError when that can't be found out."""
+    try:
+        return not stat.S_ISDIR(path.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    try:  # What iCloud leaves when it takes a file off the disk to save space.
+        path.with_name(f".{path.name}.icloud").lstat()
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _may_be_there(path: Path) -> bool:
+    try:
+        return _is_there(path)
+    except OSError:
+        return True
+
+
+def _nearest_folder(folder: Path, disks: dict[tuple[int, str], str | None]) -> tuple[Path | None, str | None]:
+    """The folder itself, or the closest one above it that is there, and its disk."""
+    try:
+        for near in (folder, *folder.parents):
+            if near.is_dir():
+                return near, _folder_id(near, disks)[0]
+    except OSError:
+        pass
+    return None, None
+
+
+def _gone_from_disk(root: Path, entries: dict[str, dict[str, Any]], rels: Iterable[str]) -> set[str]:
+    """Those of these missing files that are gone from their disk. For the others the disk itself may be away."""
+    disks: dict[tuple[int, str], str | None] = {}
+    near: dict[Path, tuple[Path | None, str | None]] = {}  # There may be thousands of files in one folder.
+    gone = set()
+    for rel in rels:
+        folder = (root / rel).parent
+        if folder not in near:
+            near[folder] = _nearest_folder(folder, disks)
+        there, disk = near[folder]
+        read_from = entries[rel].get("folders")
+        if there is None or not isinstance(read_from, list):
+            continue
+        # Every folder from there on down was on the disk that is there now.
+        above = len(there.relative_to(root).parts) if there.is_relative_to(root) else 0
+        if all(known == disk for known, *_ in read_from[above:]) and not _may_be_there(root / rel):
+            gone.add(rel)
+    return gone
+
+
+def _can_be_used(entry: Any) -> bool:
+    """Whether a record about a file is whole. One damaged record must not stop the others."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("gone_since", 0), int | float):
+        return False
+    folders = entry.get("folders", [])
+    return isinstance(folders, list) and all(isinstance(folder, list) and folder for folder in folders)
+
+
+def _was_long_gone(entry: dict[str, Any], folders: list[list[Any]]) -> bool:
+    """Whether a name was free for so long that it may be used for something else now, such as the next scan.pdf."""
+    limit = REPLACED_WITHIN_SECONDS if entry.get("folders") == folders else FOLDER_REPLACED_WITHIN_SECONDS
+    return time.time() - entry.get("gone_since", time.time()) >= limit
+
+
+def _respelled(root: Path, missing: list[str], new: list[str]) -> dict[str, str]:
+    """Files whose name changed only in capitals or in how accents are written: old path to new path."""
+    by_name: dict[str, list[str]] = {}
+    for rel in new:
+        by_name.setdefault(_same_name(rel).casefold(), []).append(rel)
+    moved: dict[str, str] = {}
+    for old in missing:
+        found = by_name.get(_same_name(old).casefold(), [])
+        if len(found) != 1:
+            continue
+        try:
+            # A disk that ignores case still finds the file under its old name.
+            same = os.path.samefile(root / old, root / found[0])
+        except FileNotFoundError:
+            same = _same_name(old) == _same_name(found[0])
+        except OSError:
+            same = False
+        if same:
+            moved[old] = found.pop()
+    return moved
+
+
+def _same_name(rel: str) -> str:
+    return unicodedata.normalize("NFC", rel).lower()  # "Straße" and "Strasse" are two names, unless the disk says otherwise
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     """Atomically persist JSON to disk via temp file + fsync + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -235,7 +362,7 @@ def _safe_resolve(path: Path) -> Path:
     """Resolve ``path`` without raising on missing trailing components."""
     try:
         return path.resolve()
-    except OSError:
+    except (OSError, RuntimeError):  # RuntimeError: a link to itself, before Python 3.13.
         return path.absolute()
 
 
@@ -414,7 +541,6 @@ class FolderWatcherConfig:
     stability_seconds: float = 2.0
     recursive: bool = False
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
-    delete_missing: bool = False
     max_concurrent: int = DEFAULT_MAX_CONCURRENT
     max_failures: int = DEFAULT_MAX_FAILURES
     base_backoff_seconds: float = DEFAULT_BASE_BACKOFF_SECONDS
@@ -430,7 +556,6 @@ class FolderWatcherConfig:
             "stability_seconds": self.stability_seconds,
             "recursive": self.recursive,
             "max_file_bytes": self.max_file_bytes,
-            "delete_missing": self.delete_missing,
         }
 
     @classmethod
@@ -453,7 +578,6 @@ class FolderWatcherConfig:
             max_file_bytes=_parse_int_env(
                 "AUTORAG_WATCH_MAX_FILE_BYTES", DEFAULT_MAX_FILE_BYTES, minimum=MIN_MAX_FILE_BYTES
             ),
-            delete_missing=_parse_bool_env("AUTORAG_WATCH_DELETE_MISSING", False),
         )
 
     @classmethod
@@ -536,13 +660,6 @@ class FolderWatcherConfig:
             except WatchDirError as exc:
                 logger.warning("Ignoring invalid max_file_bytes in %s: %s", path, exc)
 
-        delete_missing = base.delete_missing
-        if "delete_missing" in raw:
-            if isinstance(raw["delete_missing"], bool):
-                delete_missing = raw["delete_missing"]
-            else:
-                logger.warning("Ignoring invalid delete_missing flag in %s", path)
-
         return replace(
             base,
             watch_dirs=watch_dirs,
@@ -550,7 +667,6 @@ class FolderWatcherConfig:
             stability_seconds=stability_seconds,
             recursive=recursive,
             max_file_bytes=max_file_bytes,
-            delete_missing=delete_missing,
         )
 
 
@@ -598,6 +714,16 @@ class _DiscoveredFile:
     resolved_path: Path
     mtime_ns: int
     size: int
+    folders: list[list[Any]] = field(default_factory=list)
+
+
+def _place_of(file: _DiscoveredFile) -> str:
+    """The path and the disks that a document was read from, for comparing only. Empty when a disk has no ID."""
+    disks = [disk for disk, *_ in file.folders]
+    if not disks or None in disks:
+        return ""
+    root = file.folders[0] if str(disks[0]).startswith(SHARE) else []  # As in _same_place.
+    return hashlib.sha256(json.dumps([file.root_key, file.rel_posix, disks, root]).encode()).hexdigest()
 
 
 @dataclass
@@ -644,6 +770,10 @@ class FolderWatcher:
         self._lifecycle_lock = asyncio.Lock()
         self._wake_event = asyncio.Event()
         self._semaphore = asyncio.Semaphore(max(1, self._config.max_concurrent))
+        self._title_lock = threading.Lock()
+        self._titles_taken: set[str] = set()  # by files that are being read
+        self._left_over: dict[tuple[str, str], str] = {}
+        self._not_marked: set[str] = set()  # documents without a file, when the marks could not be saved
         self._task: asyncio.Task[None] | None = None
         self._running = False
         self._last_scan_at: str | None = None
@@ -651,6 +781,7 @@ class FolderWatcher:
         self._warnings: list[str] = []
 
         self._load_manifest()
+        self._note_folders_that_are_gone()
 
     @property
     def config(self) -> FolderWatcherConfig:
@@ -673,7 +804,7 @@ class FolderWatcher:
             roots = raw.get("roots", {}) if isinstance(raw, dict) else {}
             if isinstance(roots, dict):
                 self._manifest_roots = {
-                    str(root_key): dict(entries)
+                    str(root_key): {rel: entry for rel, entry in entries.items() if _can_be_used(entry)}
                     for root_key, entries in roots.items()
                     if isinstance(entries, dict)
                 }
@@ -682,6 +813,18 @@ class FolderWatcher:
         except Exception as exc:
             logger.warning("Failed to load watcher manifest %s; starting fresh: %s", self._manifest_path, exc)
             self._manifest_roots = {}
+
+    def _note_folders_that_are_gone(self) -> None:
+        """A watched folder that is missing when the app starts is not in the list, so no scan would notice."""
+        active = self._active_root_keys()
+        noted = False
+        for root, entries in self._manifest_roots.items():
+            for rel in self._just_gone(Path(root), entries, list(entries)) if root not in active else ():
+                entries[rel]["gone_since"] = time.time()
+                noted = True
+        if noted:
+            with contextlib.suppress(OSError):
+                self._save_manifest()
 
     def _save_manifest(self) -> None:
         payload = {
@@ -853,7 +996,6 @@ class FolderWatcher:
         stability_seconds: float | None = None,
         recursive: bool | None = None,
         max_file_bytes: int | None = None,
-        delete_missing: bool | None = None,
     ) -> dict[str, Any]:
         """Validate, persist, and apply runtime watcher configuration updates."""
         updates: dict[str, Any] = {}
@@ -882,11 +1024,6 @@ class FolderWatcher:
                 minimum=MIN_MAX_FILE_BYTES,
                 maximum=MAX_MAX_FILE_BYTES,
             )
-        if delete_missing is not None:
-            if not isinstance(delete_missing, bool):
-                raise WatchDirError("delete_missing must be a boolean.")
-            updates["delete_missing"] = delete_missing
-
         async with self._scan_lock:
             new_config = replace(self._config, **updates) if updates else self._config
 
@@ -926,6 +1063,8 @@ class FolderWatcher:
                     warning=f"Watched path is not a directory: {configured_root}",
                 )
             resolved_root = configured_root.resolve(strict=True)
+            disks: dict[tuple[int, str], str | None] = {}
+            folder_ids = {resolved_root: _folder_id(resolved_root, disks)}
             # Probe readability right away so unmounted/unreadable roots fail cleanly.
             with os.scandir(resolved_root) as probe:
                 list(probe)
@@ -989,8 +1128,13 @@ class FolderWatcher:
                 if resolved_entry.suffix.lower() not in ALLOWED_EXTENSIONS:
                     continue
 
+                rel_posix = resolved_entry.relative_to(resolved_root).as_posix()
                 try:
                     stat_result = resolved_entry.stat()
+                    for folder in _folders_above(rel_posix):
+                        if resolved_root / folder not in folder_ids:
+                            folder_ids[resolved_root / folder] = _folder_id(resolved_root / folder, disks)
+                    on_its_own = _mounted_on_its_own(resolved_entry, stat_result.st_dev, disks)
                 except OSError:
                     continue
 
@@ -998,7 +1142,6 @@ class FolderWatcher:
                     skipped_oversized += 1
                     continue
 
-                rel_posix = resolved_entry.relative_to(resolved_root).as_posix()
                 files[rel_posix] = _DiscoveredFile(
                     root_key=root_key,
                     root_name=root_name,
@@ -1006,6 +1149,9 @@ class FolderWatcher:
                     resolved_path=resolved_entry,
                     mtime_ns=stat_result.st_mtime_ns,
                     size=stat_result.st_size,
+                    folders=[
+                        *(folder_ids[resolved_root / folder] for folder in _folders_above(rel_posix)), *on_its_own,
+                    ],
                 )
 
         try:
@@ -1049,6 +1195,74 @@ class FolderWatcher:
             return f"{candidate.root_name}/{candidate.rel_posix}"
         return candidate.rel_posix
 
+    def _paths_of(self, document_ids: set[Any]) -> list[tuple[str, str]]:
+        """The watched files that have these documents.
+
+        A folder that is no longer watched counts only while the file is still in it: it may have been moved.
+        """
+        active = self._active_root_keys()
+        return [
+            (root, rel)
+            for root, entries in list(self._manifest_roots.items())
+            for rel, entry in list(entries.items())
+            if entry.get("document_id") in document_ids and (root in active or _may_be_there(Path(root) / rel))
+        ]
+
+    @staticmethod
+    def _just_gone(root: Path, entries: dict[str, dict[str, Any]], rels: Iterable[str]) -> set[str]:
+        """Those of these files that are gone from their disk and were not known to be."""
+        return _gone_from_disk(root, entries, [rel for rel in rels if "gone_since" not in entries[rel]])
+
+    def _is_of_another_file(self, document_id: str, path: Path) -> bool:
+        """Whether a watched file other than this one, by whatever name, has this document."""
+        for root, rel in self._paths_of({document_id}):
+            try:
+                if not os.path.samefile(Path(root) / rel, path):
+                    return True
+            except OSError:  # Gone, or on a disk that is not connected.
+                return True
+        return False
+
+    def _find_title(self, candidate: _DiscoveredFile, file_sha256: str) -> tuple[str, str | None, str | None]:
+        """A title for a file whose document is not known for certain.
+
+        Returns the title, the id of a document that was read from the same bytes, and the title of a
+        document from other bytes that this file must not write over. The title stays taken until it is given back.
+        """
+        store = self._container.document_store
+        plain = self._compute_title(candidate)
+        taken = store.get_by_title(plain)
+        if taken is not None and taken.metadata.get("watch_source") != "folder_watcher":
+            plain = f"{plain} [watched:{candidate.root_name}]"
+        title, number, beside = plain, 1, None
+        with self._title_lock:
+            while True:
+                found = store.get_by_title(title)
+                if found is None and (left := store.get(self._left_over.pop((file_sha256, candidate.rel_posix), ""))):
+                    return left.title, left.id, None
+                if found is None and title.strip().casefold() not in self._titles_taken:
+                    self._titles_taken.add(title.strip().casefold())
+                    return title, None, beside
+                if found is not None and found.metadata.get("file_bytes_sha256") == file_sha256:
+                    return found.title, found.id, None
+                beside = beside or plain
+                number += 1
+                title = f"{plain} ({number})"
+
+    def _find_left_over(self) -> dict[tuple[str, str], str]:
+        """Documents that no watched file has, by their bytes and path: from a folder that may be added again.
+
+        Its titles change when the number of watched folders does. Two that look the same are left out.
+        """
+        documents = {d.id: d for d in self._container.document_store.list() if d.metadata.get("watch_source") == "folder_watcher"}
+        for root, rel in self._paths_of(set(documents)):
+            documents.pop(self._manifest_roots[root][rel]["document_id"], None)
+        by_file: dict[tuple[str, str], list[str]] = {}
+        for document in documents.values():
+            key = (document.metadata.get("file_bytes_sha256", ""), document.metadata.get("watch_relative_path", ""))
+            by_file.setdefault(key, []).append(document.id)
+        return {key: ids[0] for key, ids in by_file.items() if len(ids) == 1}
+
     def _existing_doc_ids_sync(self, doc_ids: set[str]) -> set[str]:
         """Check which document IDs still exist in the store (worker thread)."""
         return {
@@ -1057,51 +1271,20 @@ class FolderWatcher:
             if doc_id and self._container.document_store.get(doc_id) is not None
         }
 
-    def _clear_post_delete_state_sync(self, doc_ids: list[str]) -> dict[str, Any]:
-        """Rebuild index once and clear every cache, conversation, trace, and artifact."""
-        cleared: dict[str, Any] = {
-            "traces_cleared": 0,
-            "trace_bundle_cleared": False,
-            "training_log_files_cleared": 0,
-        }
+    def _mark_missing_sync(self, found: set[str], missing: set[str]) -> int:
+        """Say in the Library which documents have no file any more. The documents stay as they are."""
+        store = self._container.document_store
+        changed = 0
+        for doc_id, mark in [*((doc_id, "") for doc_id in found), *((doc_id, "yes") for doc_id in missing - self._with_a_file(missing))]:
+            document = store.get(doc_id)
+            if document is not None and document.metadata.get("watch_missing", "") != mark:
+                changed += store.update_metadata_fields(doc_id, {"watch_missing": mark})
+        return changed
 
-        with contextlib.suppress(Exception):
-            self._container.orchestrator.forget_derived_artifacts()
-
-        for doc_id in doc_ids:
-            with contextlib.suppress(Exception):
-                get_acl_store().delete(doc_id)
-
-        with _INDEX_LOCK:
-            try:
-                self._container.orchestrator.forget_derived_artifacts()
-            finally:
-                generation = self._container.orchestrator.derived_generation
-                self._container.retrieval_engine.build()
-                self._container.orchestrator.take_derived_artifacts_after_rebuild(generation)
-
-        with contextlib.suppress(Exception):
-            get_cache_manager().queries.invalidate_all()
-        with contextlib.suppress(Exception):
-            get_disk_query_cache().clear()
-
-        memory = getattr(self._container, "memory", None)
-        if memory is not None and hasattr(memory, "clear_all"):
-            with contextlib.suppress(Exception):
-                memory.clear_all()
-
-        with contextlib.suppress(Exception):
-            cleared["traces_cleared"] = self._container.telemetry.clear()
-        with contextlib.suppress(Exception):
-            cleared["trace_bundle_cleared"] = self._container.orchestrator.forget_trace_bundle()
-        with contextlib.suppress(Exception):
-            cleared["training_log_files_cleared"] = get_decision_logger().clear()
-
-        for doc_id in doc_ids:
-            with contextlib.suppress(Exception):
-                self._container.ingest.remove_document_artifacts(doc_id)
-
-        return cleared
+    def _with_a_file(self, document_ids: set[str]) -> set[str]:
+        """Those of these documents that a watched file still has."""
+        entries = [self._manifest_roots[root][rel] for root, rel in self._paths_of(document_ids)]
+        return {entry["document_id"] for entry in entries if not entry.get("missing")}
 
     def _ingest_candidate_sync(
         self,
@@ -1149,6 +1332,12 @@ class FolderWatcher:
                     return {"status": "skipped_unsafe"}
                 if st.st_size > self._config.max_file_bytes:
                     return {"status": "skipped_oversized"}
+                # While the file is open its disk stays connected, so this is where the bytes come from.
+                disks: dict[tuple[int, str], str | None] = {}
+                folders = [_folder_id(root_path / folder, disks) for folder in _folders_above(candidate.rel_posix)]
+                folders += _mounted_on_its_own(verified_path, st.st_dev, disks)
+                if folders != candidate.folders:
+                    return {"status": "skipped_unstable"}
                 raw_bytes = handle.read(self._config.max_file_bytes + 1)
         finally:
             if fd >= 0:
@@ -1156,6 +1345,10 @@ class FolderWatcher:
 
         if len(raw_bytes) > self._config.max_file_bytes:
             return {"status": "skipped_oversized"}
+
+        known = self._container.document_store.get(str((existing_entry or {}).get("document_id") or ""))
+        if not raw_bytes and known is not None:
+            return {"status": "emptied", "title": known.title}
 
         file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         if existing_entry and existing_entry.get("file_bytes_sha256") == file_sha256:
@@ -1165,16 +1358,47 @@ class FolderWatcher:
                     "status": "unchanged_hash",
                     "file_bytes_sha256": file_sha256,
                     "document_id": doc_id,
+                    "copy": existing_entry.get("copy", False) or _was_long_gone(existing_entry, candidate.folders),
                     "title": existing_entry.get("title") or self._compute_title(candidate),
                 }
 
-        title = (existing_entry or {}).get("title") or self._compute_title(candidate)
-        existing_doc = self._container.document_store.get_by_title(title)
-        if existing_doc is not None and existing_entry is None:
-            if existing_doc.metadata.get("watch_source") != "folder_watcher":
-                title = f"{title} [watched:{candidate.root_name}]"
-                existing_doc = self._container.document_store.get_by_title(title)
+        is_an_edit = (
+            existing_entry is not None and known is not None
+            and _same_place(existing_entry.get("folders"), candidate.folders)
+            # An edit is newer. An older file may be from another disk with the same ID.
+            and candidate.mtime_ns >= existing_entry.get("mtime_ns", 0)
+            # The document was read from another file, which only had the same bytes.
+            and not existing_entry.get("copy")
+            and not _was_long_gone(existing_entry, candidate.folders)
+            and not self._is_of_another_file(known.id, verified_path)
+        )
+        title, same_bytes, beside = self._find_title(candidate, file_sha256)
+        if same_bytes is not None:
+            if not is_an_edit or not self._is_of_another_file(same_bytes, verified_path):
+                document = self._container.document_store.get(same_bytes)
+                place = _place_of(candidate)
+                return {
+                    "status": "unchanged_hash", "file_bytes_sha256": file_sha256, "document_id": same_bytes, "title": title,
+                    "copy": (
+                        not place or document is None or document.metadata.get("watch_place") != place
+                        # On this disk the name had another text meanwhile, so this may be a second file with the first text.
+                        or (existing_entry is not None and _same_place(existing_entry.get("folders"), candidate.folders))
+                    ),
+                }
+            return self._store_candidate(candidate, verified_path, raw_bytes, file_sha256, known.title, replaces=True)
+        try:
+            if is_an_edit:
+                return self._store_candidate(candidate, verified_path, raw_bytes, file_sha256, known.title, replaces=True)
+            outcome = self._store_candidate(candidate, verified_path, raw_bytes, file_sha256, title, replaces=False)
+        finally:
+            with self._title_lock:
+                self._titles_taken.discard(title.strip().casefold())
+        return {**outcome, "beside": beside}
 
+    def _store_candidate(
+        self, candidate: _DiscoveredFile, verified_path: Path, raw_bytes: bytes, file_sha256: str, title: str, *, replaces: bool,
+    ) -> dict[str, Any]:
+        """Read the bytes into a document: a new one, or in place of the one with this title."""
         auth_enabled = get_auth().require_auth()
         default_public, new_doc_public = resolve_acl_defaults(auth_enabled)
         enforcer = get_acl_enforcer(default_public=default_public)
@@ -1194,10 +1418,13 @@ class FolderWatcher:
                 "content_type": content_type or "application/octet-stream",
                 "watch_source": "folder_watcher",
                 "watch_relative_path": candidate.rel_posix,
+                "watch_place": _place_of(candidate),
+                "watch_file": f"{candidate.root_name}/{candidate.rel_posix}, "
+                f"saved {datetime.fromtimestamp(candidate.mtime_ns / 1e9):%Y-%m-%d %H:%M}",
                 "file_bytes_sha256": file_sha256,
             },
             sync=True,
-            on_duplicate="replace",
+            on_duplicate="replace" if replaces else "reject",
             before_store=set_access_rule,
         )
 
@@ -1214,55 +1441,16 @@ class FolderWatcher:
                 "relative_path": candidate.rel_posix,
                 "file_bytes_sha256": file_sha256,
                 "chunk_count": result.chunk_count,
-                "updated": existing_entry is not None,
+                "updated": replaces,
             },
         ))
 
         return {
-            "status": "updated" if existing_entry is not None else "ingested",
+            "status": "updated" if replaces else "ingested",
             "file_bytes_sha256": file_sha256,
             "document_id": result.document_id,
             "title": result.title,
         }
-
-    def _delete_missing_batch_sync(
-        self,
-        items: list[tuple[str, str]],
-    ) -> list[tuple[str, str]]:
-        """Delete a batch of missing watched documents, clearing all derived state and rebuilding once."""
-        deleted_records: list[tuple[str, str, str]] = []
-        for doc_id, rel_posix in items:
-            existing = self._container.document_store.get(doc_id)
-            if existing is None:
-                continue
-            self._container.document_store.delete(doc_id)
-            deleted_records.append((doc_id, existing.title, rel_posix))
-
-        if not deleted_records:
-            return []
-
-        deleted_ids = [doc_id for doc_id, _, _ in deleted_records]
-        cleared = self._clear_post_delete_state_sync(deleted_ids)
-
-        audit_log = get_audit_log()
-        now = datetime.now(UTC)
-        for doc_id, title, rel_posix in deleted_records:
-            audit_log.log(AuditEntry(
-                timestamp=now,
-                action=AuditAction.DELETE,
-                details={
-                    "source": "folder_watcher",
-                    "document_id": doc_id,
-                    "title": title,
-                    "relative_path": rel_posix,
-                    **cleared,
-                },
-            ))
-        return [(doc_id, rel_posix) for doc_id, _, rel_posix in deleted_records]
-
-    def _delete_missing_sync(self, doc_id: str, rel_posix: str) -> bool:
-        """Delete a single document whose watched file disappeared from a healthy root."""
-        return bool(self._delete_missing_batch_sync([(doc_id, rel_posix)]))
 
     async def scan_once(self, *, force: bool = False, retry_failed: bool = False) -> dict[str, Any]:
         """Run one scan cycle across all configured roots."""
@@ -1281,7 +1469,7 @@ class FolderWatcher:
                 "skipped_unsafe": 0,
                 "skipped_oversized": 0,
                 "skipped_backoff": 0,
-                "deleted": 0,
+                "missing": 0,
                 "failed": 0,
                 "warnings": [],
                 "duration_ms": 0.0,
@@ -1298,6 +1486,11 @@ class FolderWatcher:
             }
 
             warnings: list[str] = []
+            found: set[str] = set()  # documents whose file is there again
+            missing = self._not_marked  # documents whose file can't be found
+            self._not_marked = set()
+            added_beside: dict[str, list[tuple[str, str]]] = {}
+            emptied: dict[str, list[str]] = {}
             manifest_dirty = False
             work_items: list[tuple[_DiscoveredFile, dict[str, Any] | None]] = []
 
@@ -1319,6 +1512,11 @@ class FolderWatcher:
                         warnings.append(scan_result.warning)
                         logger.warning(scan_result.warning)
                     # Unreadable/unmounted roots MUST preserve all indexed documents.
+                    root_path = Path(os.path.realpath(configured_root))
+                    entries = self._manifest_roots.get(str(root_path), {})
+                    for rel in await run_in_threadpool(self._just_gone, root_path, entries, list(entries)):
+                        entries[rel]["gone_since"] = time.time()
+                        manifest_dirty = True
                     continue
 
                 summary["scanned_roots"] += 1
@@ -1334,36 +1532,83 @@ class FolderWatcher:
                     if pending_key[0] == scan_result.root_key and pending_key[1] not in seen_rel_paths:
                         self._pending.pop(pending_key, None)
 
-                # Optionally delete documents whose files disappeared from a healthy root (batched).
-                missing_paths = [rel for rel in list(root_manifest.keys()) if rel not in seen_rel_paths]
-                if self._config.delete_missing and missing_paths:
-                    delete_batch: list[tuple[str, str]] = []
-                    no_doc_id_paths: list[str] = []
-                    for rel_posix in missing_paths:
-                        entry = root_manifest.get(rel_posix)
-                        doc_id = entry.get("document_id") if isinstance(entry, dict) else None
-                        if doc_id:
-                            delete_batch.append((str(doc_id), rel_posix))
-                        else:
-                            no_doc_id_paths.append(rel_posix)
+                root_path = Path(scan_result.root_key)
+                not_seen = [rel for rel in root_manifest if rel not in seen_rel_paths]
+                respelled = await run_in_threadpool(
+                    _respelled, root_path, not_seen, [rel for rel in seen_rel_paths if rel not in root_manifest],
+                ) if not_seen else {}
+                for old_rel, new_rel in respelled.items():
+                    if not _same_place(root_manifest[old_rel].get("folders"), scan_result.files[new_rel].folders):
+                        continue
+                    # Still the same document, with its access rule and its trust.
+                    root_manifest[new_rel] = root_manifest.pop(old_rel)
+                    not_seen.remove(old_rel)
+                    manifest_dirty = True
 
-                    for rel_posix in no_doc_id_paths:
-                        root_manifest.pop(rel_posix, None)
-                        self._failures.pop((scan_result.root_key, rel_posix), None)
+                elsewhere = 0
+                for rel_posix, candidate in scan_result.files.items():
+                    entry = root_manifest.get(rel_posix)
+                    # Another file under the same name says nothing about the folder the known one is in.
+                    if entry is None or (entry.get("size"), entry.get("mtime_ns")) != (candidate.size, candidate.mtime_ns):
+                        continue
+                    if entry.pop("gone_since", None):
                         manifest_dirty = True
+                    if entry.pop("missing", False):
+                        found.add(entry["document_id"])
+                        manifest_dirty = True
+                    if entry.get("folders") == candidate.folders:
+                        continue
+                    if entry.get("folders") and not _same_place(entry["folders"], candidate.folders):
+                        elsewhere += 1  # A copy. Its original may still exist, so an edit here must not reach the document.
+                        continue
+                    entry["folders"] = candidate.folders
+                    manifest_dirty = True
+                notes: list[str] = []
+                if elsewhere:
+                    notes.append(
+                        f"{configured_root} may not be the folder that {elsewhere} of its documents were read from. Another disk "
+                        "may be connected. Changes here are added beside them. If it is the right folder, "
+                        "for example on a new disk, remove it from Watched Folders and add it again."
+                    )
 
-                    if delete_batch:
-                        try:
-                            removed = await run_in_threadpool(self._delete_missing_batch_sync, delete_batch)
-                            summary["deleted"] += len(removed)
-                            for _, rel_posix in delete_batch:
-                                root_manifest.pop(rel_posix, None)
-                                self._failures.pop((scan_result.root_key, rel_posix), None)
+                # Nothing is deleted. The file may be back in a moment, or be on a disk that is not connected.
+                # One that the scan passed over, because it grew too large for example, is still there.
+                if not_seen:
+                    gone = await run_in_threadpool(
+                        lambda paths=not_seen, root=root_path: {rel for rel in paths if not _may_be_there(root / rel)}
+                    )
+                    just_gone = await run_in_threadpool(self._just_gone, root_path, root_manifest, gone)
+                    seen_names = {_same_name(rel).casefold() for rel in seen_rel_paths}
+                    gone |= {rel for rel in not_seen if _same_name(rel).casefold() in seen_names}  # Another file has the name now.
+                    for rel in not_seen:
+                        entry = root_manifest[rel]
+                        if rel not in gone and entry.pop("missing", False):  # Something is there, but not known what.
+                            found.add(entry["document_id"])
                             manifest_dirty = True
-                        except Exception as exc:
-                            warning = f"Failed to delete missing watched documents: {exc}"
-                            warnings.append(warning)
-                            logger.warning(warning)
+                        elif rel in gone and not entry.get("missing"):
+                            entry["missing"] = manifest_dirty = True
+                        if rel in just_gone:
+                            entry["gone_since"] = time.time()
+                            manifest_dirty = True
+                    no_file = {str(root_manifest[rel].get("document_id") or "") for rel in gone}
+                    left = await run_in_threadpool(self._existing_doc_ids_sync, no_file)
+                    left -= await run_in_threadpool(self._with_a_file, left)
+                    for rel in gone:
+                        if root_manifest[rel].get("document_id") not in left:  # Deleted in the Library, or another file has it.
+                            root_manifest.pop(rel)
+                            self._failures.pop((scan_result.root_key, rel), None)
+                            manifest_dirty = True
+                    missing |= left
+                    summary["missing"] += len(left)
+                    if left:
+                        notes.append(
+                            f"{len(left)} {'file' if len(left) == 1 else 'files'} in {configured_root} can't be found. "
+                            'The documents stay in the Library, marked "File not found". Delete them there if you no longer need them.'
+                        )
+                if notes:
+                    root_state.last_warning = " ".join(notes)
+                    warnings.append(root_state.last_warning)
+                    logger.warning(root_state.last_warning)
 
                 # Offload document existence check to worker thread (never block event loop on SQLite).
                 candidate_doc_ids: set[str] = set()
@@ -1450,6 +1695,7 @@ class FolderWatcher:
                         return candidate, None, exc
 
             if work_items:
+                self._left_over = await run_in_threadpool(self._find_left_over)
                 outcomes = await asyncio.gather(
                     *(_process_one(candidate, existing) for candidate, existing in work_items)
                 )
@@ -1490,9 +1736,26 @@ class FolderWatcher:
                     if status == "skipped_oversized":
                         summary["skipped_oversized"] += 1
                         continue
-                    if status == "skipped_unsafe":
-                        summary["skipped_unsafe"] += 1
+                    if status == "emptied":
+                        summary["skipped_unstable"] += 1
+                        emptied.setdefault(candidate.root_key, []).append(outcome["title"])
                         continue
+                    if status in ("skipped_unsafe", "skipped_unstable"):
+                        summary[status] += 1
+                        continue
+
+                    known_entry = root_manifest.get(candidate.rel_posix) or {}
+                    folders = candidate.folders
+                    if (
+                        known_entry.get("document_id") == outcome["document_id"] and known_entry.get("folders")
+                        and not _same_place(known_entry["folders"], folders)
+                    ):
+                        folders = known_entry["folders"]  # The same bytes elsewhere: a copy, as above.
+                    if outcome.get("beside"):
+                        added_beside.setdefault(candidate.root_key, []).append((outcome["title"], outcome["beside"]))
+                    found.add(outcome["document_id"])
+                    if known_entry.get("document_id"):
+                        missing.add(known_entry["document_id"])  # unless it is the same one, or another file has it
 
                     root_manifest[candidate.rel_posix] = {
                         "file_bytes_sha256": outcome["file_bytes_sha256"],
@@ -1500,6 +1763,8 @@ class FolderWatcher:
                         "title": outcome["title"],
                         "size": candidate.size,
                         "mtime_ns": candidate.mtime_ns,
+                        "folders": folders,
+                        "copy": outcome.get("copy", False),
                         "ingested_at": datetime.now(UTC).isoformat(),
                     }
                     manifest_dirty = True
@@ -1510,6 +1775,37 @@ class FolderWatcher:
                         summary["updated"] += 1
                     else:
                         summary["ingested"] += 1
+
+            for root_state in self._root_states.values():
+                notes = []
+                if new := added_beside.get(root_state.resolved_path or ""):
+                    title, earlier = new[0]
+                    more = f" and {len(new) - 1} more" if len(new) > 1 else ""
+                    notes.append(
+                        f'"{title}"{more} added as new, because it may not be the file that "{earlier}" was read from. Both are kept. '
+                        "Delete the earlier one in the Library if you no longer need it."
+                    )
+                if empty := emptied.get(root_state.resolved_path or ""):
+                    more = f" and {len(empty) - 1} more" if len(empty) > 1 else ""
+                    notes.append(
+                        f'The file of "{empty[0]}"{more} is empty now, which can happen when a sync program has not loaded it. '
+                        "The Library keeps the earlier text. Delete it there if you no longer need it."
+                    )
+                if notes:
+                    logger.warning(" ".join(notes))
+                    warnings.extend(notes)
+                    root_state.last_warning = " ".join(filter(None, [root_state.last_warning, *notes]))
+            try:
+                marked = await run_in_threadpool(self._mark_missing_sync, found, missing - found)
+            except Exception as exc:
+                marked = 0
+                self._not_marked = missing - found
+                for entries in self._manifest_roots.values():
+                    for entry in entries.values():
+                        if entry.get("document_id") in found:
+                            entry["missing"] = True  # so that the next scan tries again
+                warnings.append(f'Could not update the "File not found" marks: {exc}')
+                logger.warning(warnings[-1])
 
             if manifest_dirty:
                 await run_in_threadpool(self._save_manifest)
@@ -1525,8 +1821,8 @@ class FolderWatcher:
                 for root in self._config.watch_dirs
                 if str(root) in self._root_states
             }
-            work_occurred = any(
-                summary[key] > 0 for key in ("ingested", "updated", "deleted", "failed")
+            work_occurred = marked > 0 or any(
+                summary[key] > 0 for key in ("ingested", "updated", "failed")
             )
             if work_occurred or current_root_statuses != prev_root_statuses:
                 publish_monitoring_event(
@@ -1534,7 +1830,7 @@ class FolderWatcher:
                     {
                         "ingested": summary["ingested"],
                         "updated": summary["updated"],
-                        "deleted": summary["deleted"],
+                        "missing": summary["missing"],
                         "failed": summary["failed"],
                         "unavailable_roots": summary["unavailable_roots"],
                     },
@@ -1550,9 +1846,7 @@ class FolderWatcher:
             if state is not None and state.resolved_path:
                 keys.add(state.resolved_path)
             else:
-                keys.add(root_str)
-                if root.exists():
-                    keys.add(str(_safe_resolve(root)))
+                keys.update((root_str, str(_safe_resolve(root))))
         return keys
 
     def get_status(self) -> dict[str, Any]:
@@ -1607,7 +1901,6 @@ class FolderWatcher:
             "stability_seconds": self._config.stability_seconds,
             "recursive": self._config.recursive,
             "max_file_bytes": self._config.max_file_bytes,
-            "delete_missing": self._config.delete_missing,
             "tracked_files": tracked_files,
             "pending_stable_files": pending_stable_files,
             "dead_letter_count": len(dead_letters),
