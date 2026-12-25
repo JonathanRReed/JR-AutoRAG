@@ -44,3 +44,13 @@ def test_words_keep_their_vowel_signs_and_lose_their_accents():
     assert words("Größe, naïve ＡＢＣ") == ["grosse", "naive", "abc"]
     assert words("बंदरगाह खुला") == ["बंदरगाह", "खुला"]
     assert words("A4纸") == ["a4", "纸"]
+
+
+def test_signs_that_hold_letters_stand_apart_from_the_word_beside_them():
+    assert words("Zentrix™ deposit¹ №5 20℃ 2½") == ["zentrix", "tm", "deposit", "1", "no", "5", "20", "c", "2", "1", "2"]
+    assert words("בית־ספר") == ["בית", "ספר"]
+
+
+def test_what_cannot_be_seen_or_is_written_in_other_digits_makes_no_other_word():
+    assert words("Ver\u00adtrag \u0915\u094d\u200d\u0937") == words("Vertrag \u0915\u094d\u0937")
+    assert words("١٣٠ १३०") == ["130", "130"]

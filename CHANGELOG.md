@@ -7,8 +7,8 @@
 Keyword search knew only the letters a to z. A text in Russian, Greek, Arabic, Hindi, Chinese or Thai had no word it could find, only its numbers. A new install searches by keywords only until a search model is fetched, so people who write in these languages found next to nothing.
 
 - **Words are found in every alphabet.** Chinese, Japanese and Thai have no spaces between words, and Korean joins endings to them. There the search compares every two letters.
-- **Accents and vowel signs can be left out of a question.** "stationnement a la mer" finds "à la mer", and "елка" finds "ёлка".
-- **Measured on the same 1,190 questions in 12 languages** (XQuAD, translated by people), by keywords only. The right passage was among the first five results for 80 to 99 of 100 questions in Russian, Greek, Arabic, Hindi, Chinese and Thai, against 10 to 30 before. English stayed at 96. Vietnamese went from 72 to 92. German and Romanian may have lost one or two of 100.
+- **Accents and vowel signs can be left out of a question.** "stationnement a la mer" finds "à la mer", and "елка" finds "ёлка". Digits of other alphabets count as 0 to 9.
+- **Measured on the same 1,190 questions in 12 languages** (XQuAD, translated by people), by keywords only. The right passage was among the first five results for 80 to 99 of 100 questions in Russian, Greek, Arabic, Hindi, Chinese and Thai, against 10 to 30 before. English stayed at 96. Vietnamese went from 73 to 92. German and Romanian may have lost one or two of 100.
 - Nothing has to be uploaded again. The keyword index is built anew at every start.
 
 ### One text without full stops no longer switches off search by meaning
