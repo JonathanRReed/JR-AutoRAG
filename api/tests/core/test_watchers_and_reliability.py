@@ -1197,6 +1197,56 @@ async def test_a_folder_that_is_made_again_much_later_may_hold_other_files(
 
 
 @pytest.mark.asyncio
+async def test_a_watched_folder_that_was_gone_when_the_app_started_may_hold_other_files(
+    isolated_env, tmp_path: Path, monkeypatch
+) -> None:
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    root, settings = tmp_path / "Scans", tmp_path / "settings.json"
+    root.mkdir()
+    (root / "scan.txt").write_text("The rent contract.", encoding="utf-8")
+    settings.write_text(json.dumps({"watch_dirs": [str(root)], "stability_seconds": 0}), encoding="utf-8")
+
+    def started() -> folder_watcher.FolderWatcher:
+        return folder_watcher.FolderWatcher(container, manifest_path=tmp_path / "manifest.json", config_path=settings)
+
+    await started().scan_once(force=True)
+    root.rename(tmp_path / "Scans 2025")
+    assert started().config.watch_dirs == ()
+    now = time.time
+    monkeypatch.setattr(folder_watcher.time, "time", lambda: now() + 86400)
+    root.mkdir()
+    (root / "scan.txt").write_text("A recipe for soup.", encoding="utf-8")
+    await started().scan_once(force=True)
+    assert _texts(container) == {"scan.txt": "The rent contract.", "scan.txt (2)": "A recipe for soup."}
+
+
+@pytest.mark.asyncio
+async def test_a_newcomer_that_cannot_be_read_yet_is_still_another_file(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    """The name was free for a while. Then a file arrives that is too large, and later the limit is raised."""
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "scan.txt").write_text("The rent contract.", encoding="utf-8")
+    watcher = _watcher(container, root, tmp_path)
+    await watcher.scan_once(force=True)
+    (root / "scan.txt").unlink()
+    await watcher.scan_once(force=True)
+    now = time.time
+    monkeypatch.setattr(folder_watcher.time, "time", lambda: now() + 600)
+    (root / "scan.txt").write_text("A recipe for soup.", encoding="utf-8")
+    config = watcher._config
+    watcher._config = replace(config, max_file_bytes=5)
+    await watcher.scan_once(force=True)
+    watcher._config = config
+    await watcher.scan_once(force=True)
+    assert _texts(container) == {"scan.txt": "The rent contract.", "scan.txt (2)": "A recipe for soup."}
+
+
+@pytest.mark.asyncio
 async def test_an_identical_file_that_comes_much_later_is_not_taken_for_the_first(isolated_env, tmp_path: Path, monkeypatch) -> None:
     """Such as the next copy of an empty form. What is written into it does not belong into the first one's document."""
     from app.core import folder_watcher

@@ -757,6 +757,7 @@ class FolderWatcher:
         self._warnings: list[str] = []
 
         self._load_manifest()
+        self._note_folders_that_are_gone()
 
     @property
     def config(self) -> FolderWatcherConfig:
@@ -788,6 +789,18 @@ class FolderWatcher:
         except Exception as exc:
             logger.warning("Failed to load watcher manifest %s; starting fresh: %s", self._manifest_path, exc)
             self._manifest_roots = {}
+
+    def _note_folders_that_are_gone(self) -> None:
+        """A watched folder that is missing when the app starts is not in the list, so no scan would notice."""
+        active = self._active_root_keys()
+        noted = False
+        for root, entries in self._manifest_roots.items():
+            for rel in self._just_gone(Path(root), entries, list(entries)) if root not in active else ():
+                entries[rel]["gone_since"] = time.time()
+                noted = True
+        if noted:
+            with contextlib.suppress(OSError):
+                self._save_manifest()
 
     def _save_manifest(self) -> None:
         payload = {
@@ -1174,7 +1187,11 @@ class FolderWatcher:
     @staticmethod
     def _just_gone(root: Path, entries: dict[str, dict[str, Any]], rels: Iterable[str]) -> set[str]:
         """Those of these files that are gone from their disk and were not known to be."""
-        return {rel for rel in rels if "gone_since" not in entries[rel] and _is_gone(root, rel, entries[rel].get("folders"))}
+        return {
+            rel for rel in rels
+            if "gone_since" not in entries[rel] and not _may_be_there(root / rel)
+            and _is_gone(root, rel, entries[rel].get("folders"))
+        }
 
     def _is_of_another_file(self, document_id: str, path: Path) -> bool:
         """Whether a watched file other than this one, by whatever name, has this document."""
@@ -1545,9 +1562,7 @@ class FolderWatcher:
                     gone |= {rel for rel in not_seen if _same_name(rel).casefold() in seen_names}  # Another file has the name now.
                     for rel in not_seen:
                         entry = root_manifest[rel]
-                        if rel not in gone and entry.pop("gone_since", None):
-                            manifest_dirty = True
-                        if rel not in gone and entry.pop("missing", False):
+                        if rel not in gone and entry.pop("missing", False):  # Something is there, but not known what.
                             found.add(entry["document_id"])
                             manifest_dirty = True
                         elif rel in gone and not entry.get("missing"):
