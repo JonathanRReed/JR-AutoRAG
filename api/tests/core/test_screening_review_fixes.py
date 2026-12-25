@@ -9,6 +9,7 @@ lending desk).
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -331,7 +332,7 @@ def delete_api(tmp_path, monkeypatch):
     docs = [store.add(title="Lending rules", text=ORDINARY_TEXT), store.add(title="Renewal note", text=CLEAN_TEXT)]
     memory = ConversationMemory()
     container = SimpleNamespace(
-        document_store=store, memory=memory, retrieval_engine=SimpleNamespace(build=lambda: None),
+        document_store=store, memory=memory, retrieval_engine=SimpleNamespace(build=lambda: None, hurry=nullcontext),
         ingest=SimpleNamespace(remove_document_artifacts=lambda doc_id=None: None),
         orchestrator=SimpleNamespace(
             forget_derived_artifacts=lambda: None, derived_generation=0,
