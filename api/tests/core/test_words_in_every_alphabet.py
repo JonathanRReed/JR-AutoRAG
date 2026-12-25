@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import time
 
 import pytest
 
@@ -54,6 +55,20 @@ def test_signs_that_hold_letters_stand_apart_from_the_word_beside_them():
 
 def test_a_word_with_a_soft_hyphen_is_found_whole_and_in_parts():
     assert words("Ver\u00adtrag, non\u00adcompliance") == ["vertrag", "ver", "trag", "noncompliance", "non", "compliance"]
+    assert words("ver\u00ad\u00adtrag") == ["vertrag", "ver", "trag"]
+
+
+@pytest.mark.parametrize("word", ["अनु\u00adबंध", "U\u0308ber\u00adpru\u0308fung", "שָׁ\u00adלוֹם", "کتاب\u200cهای\u00adما"])
+def test_a_word_with_a_soft_hyphen_and_signs_on_its_letters_is_found_whole(word):
+    assert words(word)[0] == words(word.replace("\u00ad", ""))[0]
+
+
+@pytest.mark.parametrize("ending", ["", " a\u00adb"])
+@pytest.mark.parametrize("letter", ["ж", "合"])
+def test_a_long_text_without_spaces_is_cut_quickly(letter, ending):
+    started = time.perf_counter()
+    words(letter * 200_000 + ending)
+    assert time.perf_counter() - started < 5
 
 
 def test_a_word_beside_an_emoji_is_found():
