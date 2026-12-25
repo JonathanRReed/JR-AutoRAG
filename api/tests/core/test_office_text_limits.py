@@ -197,6 +197,28 @@ def test_a_row_with_too_much_in_it_is_refused(monkeypatch: pytest.MonkeyPatch) -
             extract_xlsx_text(_workbook(sheet))
 
 
+def test_a_sheet_with_too_many_different_attribute_names_is_refused() -> None:
+    def cells(count: int) -> str:
+        return "<row><c><v>7</v></c>" + "".join(f'<c a{i}=""/>' for i in range(count)) + "</row>"
+
+    assert extract_xlsx_text(_workbook(cells(9_000)))[0] == "Sheet: S1\n7"
+    for sheet in (cells(11_000), "<row " + " ".join(f'a{i}=""' for i in range(11_000)) + "/>"):
+        with pytest.raises(UnsafeArchiveError, match="too much content"):
+            extract_xlsx_text(_workbook(sheet))
+
+
+def test_looking_for_a_long_namespace_takes_time_with_the_length_of_the_part() -> None:
+    part = "<x><!--" + ("xmlns:" * 33 + " ") * 40_000 + "--></x>"
+    seconds, _ = _seconds(extract_xlsx_text, _changed(_workbook("<row/>"), **{"docProps__app.xml": part}))
+    assert seconds < 2
+
+
+@pytest.mark.parametrize("encoding", ["koi8-r", "euc-kr", "gb2312", "big5", "shift_jis"])
+def test_a_part_in_a_national_encoding_is_accepted(encoding: str) -> None:
+    part = f'<?xml version="1.0" encoding="{encoding}"?><a>x</a>'
+    assert extract_xlsx_text(_changed(_workbook("<row><c><v>7</v></c></row>"), **{"customXml__item1.xml": part}))[0] == "Sheet: S1\n7"
+
+
 def test_a_long_shared_string_is_cleaned_once() -> None:
     cells = ("<row>" + '<c t="s"><v>0</v></c>' * 100 + "</row>") * 300
     for string in (" " * 60_000, " " * 60_000 + "end"):

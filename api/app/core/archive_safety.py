@@ -33,13 +33,16 @@ _SHARED_STRING = re.compile(rb"<(?:[^<>\s/]+:)?SI[\s/>]")
 # A reader repeats the namespace in the name of every element, so a long one makes a small file huge.
 # The longest of Microsoft's has 80 characters. Written in capitals, as the scan does.
 _LONG_NAMESPACE = re.compile(
-    rb"""XMLNS(?::[^\s=<>"']{200}|(?::[^\s=<>"']{0,199})?(?:\s{100}|\s{0,99}=(?:\s{100}|\s{0,99}(?:"[^"<]{200}|'[^'<]{200}))))"""
+    rb"""(?<=\s)XMLNS(?::[^\s=<>"']{200}|(?::[^\s=<>"']{0,199})?(?:\s{100}|\s{0,99}=(?:\s{100}|\s{0,99}(?:"[^"<]{200}|'[^'<]{200}))))"""
 )
 _LONG_NAMESPACE_CARRY = 700  # More than the pattern can span, for one that stands across two pieces.
 # In other encodings the scan below would not see the elements. Office writes UTF-8 or UTF-16.
 _XML_START = re.compile(rb"""[\s\xef\xbb\xbf\xff\xfe]*(?:<\?XML([^>]*)\?>|<(?!\?XML))""")
 _XML_ENCODING = re.compile(rb"""ENCODING\s*=\s*["']([^"']*)""")
-_READABLE_ENCODING = re.compile(rb"UTF-?8|UTF-?16([LB]E)?|UTF-?32([LB]E)?|(US-)?ASCII|ISO-8859-\d+|WINDOWS-125\d")
+_READABLE_ENCODING = re.compile(
+    rb"UTF-?8|UTF-?16([LB]E)?|UTF-?32([LB]E)?|(US-)?ASCII|ISO-8859-\d+|WINDOWS-125\d"
+    rb"|KOI8-[RU]|EUC-(KR|JP|CN)|GB(2312|K|18030)|BIG5|SHIFT_JIS"
+)
 _OLE2_MAGIC = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"
 _OLE2_ENCRYPTION_MARKERS = (
     b"EncryptedPackage",
