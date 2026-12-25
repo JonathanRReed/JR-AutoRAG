@@ -11,11 +11,14 @@ Designed for local or internal company hosting, not public deployments.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+
+logger = logging.getLogger("autorag.auth")
 
 
 @dataclass
@@ -67,8 +70,14 @@ class APIKeyAuth:
     """
 
     ENV_AUTH_ENABLED = "AUTORAG_AUTH_ENABLED"
-    # Environment variable for admin key (comma-separated for multiple)
-    ENV_API_KEYS = "AUTORAG_API_KEYS"
+    # Comma-separated keys and what each may do. A separate setting for each
+    # right, not a suffix such as "key:read": a key may contain any character
+    # but a comma. From most to least: a key listed twice gets the later one.
+    ENV_KEY_SCOPES = {
+        "AUTORAG_API_KEYS": ("env_key", ["read", "write", "admin"]),
+        "AUTORAG_WRITE_KEYS": ("env_write_key", ["read", "write"]),
+        "AUTORAG_READ_KEYS": ("env_read_key", ["read"]),
+    }
 
     def __init__(self, enabled: bool | None = None) -> None:
         """Initialize authentication.
@@ -90,20 +99,20 @@ class APIKeyAuth:
         return hashlib.sha256(key.encode()).hexdigest()
 
     def _load_from_env(self) -> None:
-        """Load API keys from environment variable."""
-        env_keys = os.environ.get(self.ENV_API_KEYS, "")
-        if not env_keys:
-            return
-
-        for i, key in enumerate(env_keys.split(",")):
-            key = key.strip()
-            if key:
+        """Load the API keys and their rights from the environment."""
+        for setting, (label, scopes) in self.ENV_KEY_SCOPES.items():
+            for i, key in enumerate(os.environ.get(setting, "").split(",")):
+                key = key.strip()
+                if not key:
+                    continue
                 key_hash = self._hash_key(key)
-                self._keys[key_hash] = APIKey(
-                    key_hash=key_hash,
-                    name=f"env_key_{i}",
-                    scopes=["read", "write", "admin"],
-                )
+                before = self._keys.get(key_hash)
+                if before is not None and before.scopes != scopes:
+                    logger.warning(
+                        "%s is also listed in %s, so it only gets the rights that setting gives.",
+                        before.name, setting,
+                    )
+                self._keys[key_hash] = APIKey(key_hash=key_hash, name=f"{label}_{i}", scopes=list(scopes))
 
     @property
     def enabled(self) -> bool:
