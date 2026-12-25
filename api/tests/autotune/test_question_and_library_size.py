@@ -43,6 +43,19 @@ def test_a_question_takes_as_much_text_from_a_large_library_as_from_a_small_one(
     assert (small[2], large[2]) == (0, 0) if not raptor else 0 < large[2] <= 15
 
 
+def test_withheld_documents_do_not_use_up_the_places_of_the_overviews(container):
+    fill(container, 15)
+    orchestrator = container.orchestrator
+    orchestrator.sync_derived_from_retriever()
+    newest = list(orchestrator._document_trees)[-7:]
+    screen = orchestrator._screen_derived
+    orchestrator._screen_derived = lambda parts: [part for part in screen(parts) if part.doc_id not in newest]
+
+    overviews = asyncio.run(orchestrator._retrieve_with_raptor("What is this about?", None, []))
+
+    assert len({part.doc_id for part in overviews}) == 5 and not {part.doc_id for part in overviews} & set(newest)
+
+
 @pytest.mark.parametrize("raptor", [False, True])
 def test_a_question_about_the_whole_library_gets_a_few_overviews(container, raptor):
     config = container.config_store.read()

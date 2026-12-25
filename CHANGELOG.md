@@ -4,7 +4,7 @@
 
 ### A question no longer reads the whole library
 
-- **Overviews come only from documents the search found, and only when RAPTOR is on.** When the app judged that a search had found too little, it added an overview of every document in the library, even with RAPTOR off. All of them were sent to the answering model. With 400 short files that was about 390,000 letters for one question, and it is about 35,000 now. When a search finds nothing at all, as with "What is this about?" and no search model, the overviews of the five newest documents are used.
+- **Overviews come only from documents the search found, and only when RAPTOR is on.** When the app judged that a search had found too little, it added an overview of every document in the library, even with RAPTOR off. All of them were sent to the answering model. With 400 short files that was about 390,000 letters for one question, and it is about 35,000 now. When a search finds nothing at all, as with "What is this about?" and no search model, the overviews of the five newest documents are used. With fixed cutting and RAPTOR off the app makes no overviews.
 
 ### An uploaded text is cut into passages once
 

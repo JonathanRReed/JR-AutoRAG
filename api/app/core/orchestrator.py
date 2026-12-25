@@ -938,38 +938,30 @@ class Orchestrator:
 
         "What is this about?" shares no word with any document. When nothing was found, the newest few speak for the library.
         """
-        from .gatherer import EvidenceChunk
-        enhanced_chunks = []
         allowed = {doc_id: tree for doc_id, tree in self._document_trees.items() if not document_ids or doc_id in document_ids}
-
-        for doc_id in dict.fromkeys(chunk.doc_id for chunk in base_chunks) or list(allowed)[-_OVERVIEWS_WHEN_NOTHING_FOUND:]:
-            tree = allowed.get(doc_id)
-            if tree is None:
-                continue
-
-            root = tree.get_node(tree.root_id)
-            if root and root.summary:
-                enhanced_chunks.append(EvidenceChunk(
-                    id=f"{doc_id}_overview",
-                    title=f"{root.title} (Overview)",
-                    snippet=root.summary,
-                    score=0.85,
-                    doc_id=doc_id,
-                ))
-
-            for child_id in root.children[:2] if root else []:
-                child = tree.get_node(child_id)
-                if child and child.summary:
-                    enhanced_chunks.append(EvidenceChunk(
-                        id=f"{doc_id}_{child_id}_summary",
-                        title=f"{child.title} (Summary)",
-                        snippet=child.summary,
-                        score=0.75,
-                        doc_id=doc_id,
-                    ))
-
         # Summaries derive from one document and share its standing.
-        return self._screen_derived(enhanced_chunks)
+        if found := dict.fromkeys(chunk.doc_id for chunk in base_chunks):
+            return self._screen_derived([part for doc_id in found if doc_id in allowed for part in self._overviews(doc_id, allowed[doc_id])])
+        newest: list[list] = []
+        for doc_id in reversed(allowed):
+            if passed := self._screen_derived(self._overviews(doc_id, allowed[doc_id])):
+                newest.append(passed)
+            if len(newest) == _OVERVIEWS_WHEN_NOTHING_FOUND:
+                break
+        return [part for parts in reversed(newest) for part in parts]
+
+    def _overviews(self, doc_id: str, tree: Any) -> list:
+        from .gatherer import EvidenceChunk
+
+        root = tree.get_node(tree.root_id)
+        if root is None:
+            return []
+        nodes = [(root, "overview", "Overview", 0.85)]
+        nodes += [(tree.get_node(child_id), f"{child_id}_summary", "Summary", 0.75) for child_id in root.children[:2]]
+        return [
+            EvidenceChunk(id=f"{doc_id}_{part}", title=f"{node.title[:200]} ({kind})", snippet=node.summary, score=score, doc_id=doc_id)
+            for node, part, kind, score in nodes if node and node.summary
+        ]
 
     def _normalize_graph_scope(self, document_ids: list[str] | None) -> tuple[str, ...] | None:
         """Return a stable GraphRAG document scope, or None for all documents.
