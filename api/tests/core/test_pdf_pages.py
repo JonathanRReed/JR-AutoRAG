@@ -511,6 +511,53 @@ def test_overall_pdf_timeout_marks_remaining_pages_unread_not_lost(monkeypatch):
     assert pages[-1].state == "unread"
 
 
+class SlowSecondPage:
+    """Tesseract on a computer where page 2 needs a minute."""
+
+    def __init__(self, monkeypatch):
+        self.tries: list[tuple[int, float]] = []
+        monkeypatch.setattr(ocr, "_render_page", lambda source, number, timeout=None: Mock(number=number))
+        monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
+        monkeypatch.setattr(ocr.TesseractOCRProvider, "read_page", lambda _, image: self.read(image))
+
+    def read(self, image):
+        given = ocr._effective_page_timeout()
+        self.tries.append((image.number, round(given)))
+        if image.number == 2 and given < 60:
+            raise RuntimeError("Tesseract process timeout")
+        return ocr.OCRPage(f"Words of page {image.number}", 0.9, "dedicated_ocr", "tesseract")
+
+
+def test_a_page_that_ran_out_of_time_gets_a_longer_try_after_the_others(monkeypatch):
+    slow = SlowSecondPage(monkeypatch)
+    pages = ocr.OCRRouter(OCRSettings(policy="dedicated_ocr")).read(b"%PDF", [PdfPage(n, failed=True) for n in (1, 2, 3)])
+    assert [page.text for page in pages] == ["Words of page 1", "Words of page 2", "Words of page 3"]
+    assert [page.state for page in pages] == ["ocr"] * 3
+    assert slow.tries == [(1, 30), (2, 30), (3, 30), (2, 150)]
+
+
+def test_there_is_no_second_try_when_the_file_has_little_time_left(monkeypatch):
+    slow = SlowSecondPage(monkeypatch)
+    monkeypatch.setattr(ocr, "PDF_TIMEOUT_SECONDS", 80.0)
+    pages = ocr.OCRRouter(OCRSettings(policy="dedicated_ocr")).read(b"%PDF", [PdfPage(n, failed=True) for n in (1, 2, 3)])
+    assert [page.state for page in pages] == ["ocr", "unread", "ocr"]
+    assert slow.tries == [(1, 30), (2, 30), (3, 30)]
+
+
+def test_a_slow_page_that_the_vision_model_read_is_not_tried_again(monkeypatch):
+    slow = SlowSecondPage(monkeypatch)
+    seen: list[int] = []
+    monkeypatch.setattr(ocr.VisionModelOCRProvider, "available", lambda self: True)
+    monkeypatch.setattr(ocr.VisionModelOCRProvider, "is_local", lambda self: True)
+    monkeypatch.setattr(
+        ocr.VisionModelOCRProvider, "read_page",
+        lambda self, image: seen.append(image.number) or ocr.OCRPage("Seen by the model", 0.8, "vision_model", "vision_model"),
+    )
+    pages = ocr.OCRRouter(OCRSettings(policy="hybrid")).read(b"%PDF", [PdfPage(n, failed=True) for n in (1, 2)])
+    assert pages[1].text == "Seen by the model"
+    assert (seen, [number for number, _ in slow.tries]) == ([1, 2], [1, 2])
+
+
 def test_pdfinfo_has_timeout_and_kills_child(tmp_path, monkeypatch):
     pid_file = tmp_path / "pdfinfo.pid"
     fake_pdfinfo = tmp_path / "pdfinfo"
