@@ -23,9 +23,9 @@ import xml.etree.ElementTree as ET
 import zipfile
 from email import errors as email_errors
 from email import policy as email_policy
+from email.feedparser import BytesFeedParser
 from email.header import decode_header, make_header
 from email.message import Message
-from email.parser import BytesParser
 from email.utils import getaddresses
 from html.parser import HTMLParser
 from typing import Any
@@ -37,8 +37,9 @@ MAX_DOCUMENT_CHARS = 5_000_000
 BUDGET_EXCEEDED_NOTE = "The file is longer than the reader's limit; the rest was not read"
 MAX_READ_NOTES, MAX_NOTE_CHARS, MAX_NOTE_NAME_CHARS = 50, 200, 80
 MAX_XLSX_ROWS_PER_SHEET, MAX_XLSX_COLS_PER_ROW, MAX_XLSX_TOTAL_CELLS = 10_000, 200, 100_000
-MAX_PPTX_SLIDES, MAX_PPTX_TABLE_CELLS, MAX_PPTX_GROUP_DEPTH = 500, 100_000, 32
-MAX_EML_NESTING_DEPTH = 32
+MAX_PPTX_SLIDES, MAX_PPTX_GROUP_DEPTH = 500, 32
+MAX_EML_NESTING_DEPTH, MAX_EML_BYTES, MAX_EML_PARTS = 32, 20 * 1024 * 1024, 2000
+MAX_HTML_BYTES = 25 * 1024 * 1024
 HTML_CHARSET_SNIFF_BYTES = 65_536
 _HTML_FEED_CHUNK_CHARS = 65_536
 _SAFE_INTEGER_FLOAT_LIMIT = 1 << 53
@@ -482,8 +483,6 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
             sections: list[str] = []
             notes: list[str] = []
             budget = TextBudget()
-            total_table_cells = 0
-            table_cap_hit = False
 
             for slide_idx, slide in enumerate(prs.slides, start=1):
                 if budget.exhausted:
@@ -522,7 +521,7 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                         body_lines.append(taken)
 
                 def _walk(shapes: Any, depth: int = 0) -> None:
-                    nonlocal has_picture, shape_chart_count, total_table_cells, table_cap_hit
+                    nonlocal has_picture, shape_chart_count
                     if depth > MAX_PPTX_GROUP_DEPTH or budget.exhausted:
                         return
                     for shape in shapes:
@@ -547,17 +546,16 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                                 pass
                         if shape.has_table:
                             for row in shape.table.rows:
-                                if table_cap_hit or budget.exhausted:
+                                if budget.exhausted:
                                     break
-                                cells: list[str] = []
-                                for cell in row.cells:
-                                    total_table_cells += 1
-                                    if total_table_cells > MAX_PPTX_TABLE_CELLS:
-                                        table_cap_hit = True
-                                        notes.append(f"Presentation exceeded {MAX_PPTX_TABLE_CELLS} table cells; remaining table cells were not read")
-                                        break
-                                    raw_cell = " ".join(_frame_lines(cell.text_frame)) if cell.text_frame is not None else _clean_inline(cell.text or "")
-                                    cells.append(budget.cap_cell(raw_cell))
+                                cells = [
+                                    budget.cap_cell(
+                                        " ".join(_frame_lines(cell.text_frame))
+                                        if cell.text_frame is not None
+                                        else _clean_inline(cell.text or "")
+                                    )
+                                    for cell in row.cells
+                                ]
                                 if (row_text := " | ".join(cells)).strip(" |"):
                                     _add_body(row_text)
                         elif shape.has_text_frame:
@@ -940,6 +938,8 @@ def extract_html_text(
     """Extract readable plain text from HTML bytes while honouring declared charsets."""
     if not content or not content.strip():
         raise ValueError("HTML file is empty.")
+    if len(content) > MAX_HTML_BYTES:
+        raise ValueError("HTML file exceeds the size limit.")
     has_wide_bom = content.startswith(
         (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)
     )
@@ -1172,6 +1172,8 @@ def extract_eml_text(content: bytes) -> tuple[str, list[str]]:
     """Extract headers, body, forwarded messages, and delivery reports from an EML message."""
     if not content or not content.strip():
         raise ValueError("EML file is empty.")
+    if len(content) > MAX_EML_BYTES:
+        raise ValueError("EML file exceeds the size limit.")
     if b"\x00" in content[:1024]:
         raise ValueError("EML file is malformed or unreadable.")
     sep_match = re.search(rb"\r?\n\r?\n", content)
@@ -1180,8 +1182,23 @@ def extract_eml_text(content: bytes) -> tuple[str, list[str]]:
         re.sub(rb"\r(?!\n)", b" ", header_part) + (b"" if sep_match is None else content[sep_match.start() :])
         if b"\r" in header_part else content
     )
+    part_count = 0
+
+    def _bounded_factory(*args: Any, **kwargs: Any) -> Message:
+        nonlocal part_count
+        part_count += 1
+        if part_count > MAX_EML_PARTS:
+            raise ValueError(f"EML file contains too many parts (>{MAX_EML_PARTS}).")
+        return email_policy.default.message_factory(*args, **kwargs)
+
     try:
-        msg = BytesParser(policy=email_policy.default).parsebytes(sanitized)
+        parser = BytesFeedParser(_factory=_bounded_factory, policy=email_policy.default)
+        parser.feed(sanitized)
+        msg = parser.close()
+    except ValueError as exc:
+        if "too many parts" in str(exc):
+            raise
+        raise ValueError("EML file is malformed or unreadable.") from exc
     except Exception as exc:
         raise ValueError("EML file is malformed or unreadable.") from exc
     if not ({k.lower() for k in msg.keys()} & _RECOGNIZED_EMAIL_HEADERS):
@@ -1209,8 +1226,9 @@ def extract_eml_text(content: bytes) -> tuple[str, list[str]]:
 
 
 __all__ = [
-    "BUDGET_EXCEEDED_NOTE", "MAX_CELL_CHARS", "MAX_DOCUMENT_CHARS", "MAX_NOTE_CHARS",
-    "MAX_NOTE_NAME_CHARS", "MAX_PPTX_SLIDES", "MAX_PPTX_TABLE_CELLS", "MAX_READ_NOTES",
-    "MAX_XLSX_COLS_PER_ROW", "MAX_XLSX_ROWS_PER_SHEET", "MAX_XLSX_TOTAL_CELLS", "TextBudget",
-    "extract_eml_text", "extract_html_text", "extract_pptx_text", "extract_xlsx_text",
+    "BUDGET_EXCEEDED_NOTE", "MAX_CELL_CHARS", "MAX_DOCUMENT_CHARS", "MAX_EML_BYTES",
+    "MAX_EML_PARTS", "MAX_HTML_BYTES", "MAX_NOTE_CHARS", "MAX_NOTE_NAME_CHARS",
+    "MAX_PPTX_SLIDES", "MAX_READ_NOTES", "MAX_XLSX_COLS_PER_ROW", "MAX_XLSX_ROWS_PER_SHEET",
+    "MAX_XLSX_TOTAL_CELLS", "TextBudget", "extract_eml_text", "extract_html_text",
+    "extract_pptx_text", "extract_xlsx_text",
 ]

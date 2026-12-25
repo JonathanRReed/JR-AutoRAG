@@ -1683,3 +1683,71 @@ def test_spoofed_zip_header_size_refused_without_unbounded_read_or_500(tmp_path:
         assert "XLSX" in resp.json()["detail"]
 
 
+def test_memory_bounds_enforce_styles_diagrams_docx_eml_and_html_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Every sub-limit is strictly reachable below its parent cap
+    assert archive_safety.MAX_XLSX_STYLES_BYTES < archive_safety.MAX_ARCHIVE_MEMBER_BYTES
+    assert archive_safety.MAX_XLSX_SHARED_STRINGS_BYTES < archive_safety.MAX_ARCHIVE_MEMBER_BYTES
+    assert archive_safety.MAX_XLSX_WORKBOOK_BYTES < archive_safety.MAX_ARCHIVE_MEMBER_BYTES
+    assert archive_safety.MAX_PPTX_XML_PART_BYTES < archive_safety.MAX_PPTX_TOTAL_XML_BYTES
+    assert archive_safety.MAX_PPTX_TOTAL_XML_BYTES < archive_safety.MAX_ARCHIVE_UNCOMPRESSED_BYTES
+    assert archive_safety.MAX_DOCX_TOTAL_XML_BYTES < archive_safety.MAX_ARCHIVE_MEMBER_BYTES
+
+    def _stored_zip(entries: dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+            for k, v in entries.items():
+                zf.writestr(k, v)
+        return buf.getvalue()
+
+    # 1. XLSX styles.xml cap
+    monkeypatch.setattr(archive_safety, "MAX_XLSX_STYLES_BYTES", 512)
+    big_styles = _stored_zip({
+        "[Content_Types].xml": b"<Types/>",
+        "xl/workbook.xml": b"<workbook/>",
+        "xl/styles.xml": b"<styleSheet>" + b"a" * 600 + b"</styleSheet>",
+    })
+    with pytest.raises(UnsafeArchiveError, match="styles.xml"):
+        validate_xlsx_archive(big_styles)
+
+    # 2. PPTX diagram XML is bounded under PPTX XML part & total limits
+    monkeypatch.setattr(archive_safety, "MAX_PPTX_XML_PART_BYTES", 512)
+    big_diagram = _stored_zip({
+        "[Content_Types].xml": b"<Types/>",
+        "ppt/presentation.xml": b"<p:presentation/>",
+        "ppt/diagrams/data1.xml": b"<dgm:dataModel>" + b"a" * 600 + b"</dgm:dataModel>",
+    })
+    with pytest.raises(UnsafeArchiveError, match="size limit"):
+        validate_pptx_archive(big_diagram)
+
+    # 3. DOCX total XML cap
+    monkeypatch.setattr(archive_safety, "MAX_DOCX_TOTAL_XML_BYTES", 512)
+    big_docx = _stored_zip({
+        "[Content_Types].xml": b"<Types/>",
+        "word/document.xml": b"<w:document>" + b"a" * 600 + b"</w:document>",
+    })
+    with pytest.raises(UnsafeArchiveError, match="DOCX XML"):
+        archive_safety.validate_docx_archive(big_docx)
+
+    # 4. EML part count cap and byte cap; HTML byte cap
+    monkeypatch.setattr(office_text, "MAX_EML_PARTS", 5)
+    many_parts = (
+        b'From: a@example.test\r\nSubject: Many\r\nMIME-Version: 1.0\r\n'
+        b'Content-Type: multipart/mixed; boundary="B"\r\n\r\n'
+        + (b"--B\r\n\r\nx\r\n" * 10)
+        + b"--B--\r\n"
+    )
+    with pytest.raises(ValueError, match="too many parts"):
+        extract_eml_text(many_parts)
+
+    monkeypatch.setattr(office_text, "MAX_EML_BYTES", 100)
+    with pytest.raises(ValueError, match="size limit"):
+        extract_eml_text(b"From: a@example.test\r\nSubject: Big\r\n\r\n" + b"x" * 120)
+
+    monkeypatch.setattr(office_text, "MAX_HTML_BYTES", 100)
+    with pytest.raises(ValueError, match="size limit"):
+        extract_html_text(b"<p>" + b"x" * 120 + b"</p>")
+
+
+

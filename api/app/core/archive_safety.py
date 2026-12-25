@@ -8,21 +8,18 @@ import zlib
 from pathlib import PurePosixPath
 
 MAX_ARCHIVE_MEMBERS = 2048
-MAX_ARCHIVE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
+MAX_ARCHIVE_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
 MAX_ARCHIVE_MEMBER_BYTES = 32 * 1024 * 1024
 MAX_ARCHIVE_COMPRESSION_RATIO = 200
-MAX_PPTX_XML_PART_BYTES = 8 * 1024 * 1024
-MAX_PPTX_TOTAL_XML_BYTES = 32 * 1024 * 1024
-MAX_XLSX_SHARED_STRINGS_BYTES = 32 * 1024 * 1024
+MAX_OOXML_RELS_BYTES = 2 * 1024 * 1024
+MAX_PPTX_XML_PART_BYTES = 2 * 1024 * 1024
+MAX_PPTX_TOTAL_XML_BYTES = 5 * 1024 * 1024
+MAX_XLSX_SHARED_STRINGS_BYTES = 6 * 1024 * 1024
+MAX_XLSX_STYLES_BYTES = 1 * 1024 * 1024
+MAX_XLSX_WORKBOOK_BYTES = 2 * 1024 * 1024
+MAX_DOCX_TOTAL_XML_BYTES = 5 * 1024 * 1024
 XML_SCAN_CHUNK_BYTES = 64 * 1024
 FORBIDDEN_XML_MARKERS = (b"<!DOCTYPE", b"<!ENTITY")
-_PPTX_BOUNDED_XML_PREFIXES = (
-    "ppt/slides/",
-    "ppt/notesslides/",
-    "ppt/slidelayouts/",
-    "ppt/slidemasters/",
-    "ppt/notesmasters/",
-)
 _OLE2_MAGIC = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"
 _OLE2_ENCRYPTION_MARKERS = (
     b"EncryptedPackage",
@@ -47,9 +44,58 @@ def normalize_archive_member_name(filename: str, *, format_label: str = "Archive
     return "" if normalized == "." else normalized
 
 
-def _is_pptx_bounded_xml_part(normalized_name: str) -> bool:
+def _member_xml_limits(
+    format_label: str,
+    normalized_name: str,
+) -> tuple[int | None, str | None, int | None, str | None]:
+    """Return (member_limit, member_error, tracked_total_limit, tracked_total_error)."""
     lower = normalized_name.lower()
-    return lower.endswith(".xml") and lower.startswith(_PPTX_BOUNDED_XML_PREFIXES)
+    if lower.endswith(".rels"):
+        return (
+            MAX_OOXML_RELS_BYTES,
+            f"{format_label} archive relationships part exceeds the size limit.",
+            None,
+            None,
+        )
+    if not lower.endswith(".xml"):
+        return None, None, None, None
+    if format_label == "PPTX":
+        return (
+            MAX_PPTX_XML_PART_BYTES,
+            "PPTX XML part exceeds the size limit.",
+            MAX_PPTX_TOTAL_XML_BYTES,
+            "PPTX XML exceeds the total size limit.",
+        )
+    if format_label == "DOCX":
+        return (
+            MAX_DOCX_TOTAL_XML_BYTES,
+            "DOCX XML part exceeds the size limit.",
+            MAX_DOCX_TOTAL_XML_BYTES,
+            "DOCX XML exceeds the total size limit.",
+        )
+    if format_label == "XLSX":
+        if lower == "xl/sharedstrings.xml":
+            return (
+                MAX_XLSX_SHARED_STRINGS_BYTES,
+                "XLSX sharedStrings.xml exceeds the uncompressed size limit.",
+                None,
+                None,
+            )
+        if lower == "xl/styles.xml":
+            return (
+                MAX_XLSX_STYLES_BYTES,
+                "XLSX styles.xml exceeds the uncompressed size limit.",
+                None,
+                None,
+            )
+        if lower == "xl/workbook.xml":
+            return (
+                MAX_XLSX_WORKBOOK_BYTES,
+                "XLSX workbook.xml exceeds the uncompressed size limit.",
+                None,
+                None,
+            )
+    return None, None, None, None
 
 
 def _scan_archive_member(
@@ -134,8 +180,6 @@ def validate_ooxml_archive(
             f"{format_label} archive is malformed or an unsupported legacy format."
         )
 
-    is_pptx = format_label == "PPTX"
-    is_xlsx = format_label == "XLSX"
     normalized_required = normalize_archive_member_name(required_member, format_label=format_label)
 
     try:
@@ -150,7 +194,7 @@ def validate_ooxml_archive(
             names: set[str] = set()
             normalized_members: list[tuple[zipfile.ZipInfo, str]] = []
             total_uncompressed = 0
-            pptx_bounded_xml_declared = 0
+            tracked_xml_declared = 0
             for member in members:
                 normalized = normalize_archive_member_name(member.filename, format_label=format_label)
                 if normalized in names:
@@ -167,24 +211,23 @@ def validate_ooxml_archive(
                     raise UnsafeArchiveError(
                         f"{format_label} archive contains invalid member sizes."
                     )
+                member_limit, member_error, total_limit, total_error = _member_xml_limits(
+                    format_label, normalized
+                )
+                if member_limit is not None and member.file_size > member_limit:
+                    raise UnsafeArchiveError(
+                        member_error
+                        or f"{format_label} archive member exceeds the uncompressed size limit."
+                    )
                 if member.file_size > MAX_ARCHIVE_MEMBER_BYTES:
                     raise UnsafeArchiveError(
                         f"{format_label} archive member exceeds the uncompressed size limit."
                     )
-                if is_xlsx and normalized.lower() == "xl/sharedstrings.xml":
-                    if member.file_size > MAX_XLSX_SHARED_STRINGS_BYTES:
+                if total_limit is not None:
+                    tracked_xml_declared += member.file_size
+                    if tracked_xml_declared > total_limit:
                         raise UnsafeArchiveError(
-                            "XLSX sharedStrings.xml exceeds the uncompressed size limit."
-                        )
-                if is_pptx and _is_pptx_bounded_xml_part(normalized):
-                    if member.file_size > MAX_PPTX_XML_PART_BYTES:
-                        raise UnsafeArchiveError(
-                            "PPTX slide, notes, or layout XML part exceeds the size limit."
-                        )
-                    pptx_bounded_xml_declared += member.file_size
-                    if pptx_bounded_xml_declared > MAX_PPTX_TOTAL_XML_BYTES:
-                        raise UnsafeArchiveError(
-                            "PPTX slide, notes, and layout XML exceeds the total size limit."
+                            total_error or f"{format_label} archive exceeds the XML size limit."
                         )
 
                 total_uncompressed += member.file_size
@@ -206,24 +249,13 @@ def validate_ooxml_archive(
                 )
 
             total_read = 0
-            pptx_bounded_xml_read = 0
+            tracked_xml_read = 0
             for member, normalized in normalized_members:
                 lower = normalized.lower()
                 is_xml_like = lower.endswith((".xml", ".rels"))
-                member_limit: int | None = None
-                member_limit_error: str | None = None
-                tracked_total_limit: int | None = None
-                tracked_total_error: str | None = None
-                track_pptx_part = is_pptx and _is_pptx_bounded_xml_part(normalized)
-                if is_xlsx and lower == "xl/sharedstrings.xml":
-                    member_limit = MAX_XLSX_SHARED_STRINGS_BYTES
-                    member_limit_error = "XLSX sharedStrings.xml exceeds the uncompressed size limit."
-                elif track_pptx_part:
-                    member_limit = MAX_PPTX_XML_PART_BYTES
-                    member_limit_error = "PPTX slide, notes, or layout XML part exceeds the size limit."
-                    tracked_total_limit = MAX_PPTX_TOTAL_XML_BYTES
-                    tracked_total_error = "PPTX slide, notes, and layout XML exceeds the total size limit."
-
+                member_limit, member_error, total_limit, total_error = _member_xml_limits(
+                    format_label, normalized
+                )
                 with archive.open(member) as member_file:
                     total_read, updated_tracked = _scan_archive_member(
                         member_file,
@@ -233,13 +265,13 @@ def validate_ooxml_archive(
                         total_read=total_read,
                         scan_xml=is_xml_like,
                         member_limit=member_limit,
-                        member_limit_error=member_limit_error,
-                        tracked_total=pptx_bounded_xml_read if track_pptx_part else 0,
-                        tracked_total_limit=tracked_total_limit,
-                        tracked_total_error=tracked_total_error,
+                        member_limit_error=member_error,
+                        tracked_total=tracked_xml_read if total_limit is not None else 0,
+                        tracked_total_limit=total_limit,
+                        tracked_total_error=total_error,
                     )
-                if track_pptx_part:
-                    pptx_bounded_xml_read = updated_tracked
+                if total_limit is not None:
+                    tracked_xml_read = updated_tracked
     except UnsafeArchiveError:
         raise
     except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, RuntimeError) as exc:
@@ -276,9 +308,13 @@ def validate_pptx_archive(content: bytes) -> None:
 
 
 __all__ = [
+    "MAX_DOCX_TOTAL_XML_BYTES",
+    "MAX_OOXML_RELS_BYTES",
     "MAX_PPTX_TOTAL_XML_BYTES",
     "MAX_PPTX_XML_PART_BYTES",
     "MAX_XLSX_SHARED_STRINGS_BYTES",
+    "MAX_XLSX_STYLES_BYTES",
+    "MAX_XLSX_WORKBOOK_BYTES",
     "UnsafeArchiveError",
     "normalize_archive_member_name",
     "validate_docx_archive",
