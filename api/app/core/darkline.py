@@ -42,13 +42,17 @@ _INLINE_PAGE_MARKER_RE = re.compile(r"(?<!\\)<!--\s*page\s+\d+\b", re.IGNORECASE
 _BACKSLASH_ESCAPE_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
 _HEADING_RE = re.compile(r"#{1,6}[ \t]+\S")
 _ESCAPED_HASH_RE = re.compile(r"[ \t]*\\#{1,6}[ \t]")
-_PAGE_OF_RE = re.compile(r"\bpage\s*\d{1,5}\b(?:\s*(?:of|/)\s*\d{1,5}\b)?|^\W*\d{1,5}\s+of\s+\d{1,5}\W*$", re.IGNORECASE)
-# How a page number looks at either end of a line: 7, [7], - 7 - or |7|. Not (7), -7, .7 or 7%, which are values.
-_PAGE_NUMBER = r"(?:([-\u2013\u2014|])\s*(\d{1,5})\s*\1|\[(\d{1,5})\]|(\d{1,5}))"
-_FIRST_NUMBER_RE = re.compile(_PAGE_NUMBER + r"(?=[\s|]|$)")
-_LAST_NUMBER_RE = re.compile(r"(?:^|(?<=[\s|]))" + _PAGE_NUMBER + "$")
-_BETWEEN = " \t|-\u2013\u2014\u00b7\u2022"
-_SIGNS_OF_A_VALUE = frozenset("%\u2030\u2031\uff05\u00b0'\"\u2032\u2033")
+# The forms a page number has. Anything else, such as "$1", "10 kg" or "USD 5", may be a value and stays in the text.
+_PAGE_OF_RE = re.compile(
+    r"\bpage\s*\d{1,5}\s*(?:of|/)\s*\d{1,5}\b|^[\s|]*(?:page\s*\d{1,5}|\d{1,5}\s+of\s+\d{1,5})[\s|]*$", re.IGNORECASE
+)
+_ONLY_A_NUMBER_RE = re.compile(r"[\s|]*(?:([-\u2013\u2014])\s*(\d{1,5})\s*\1|\[(\d{1,5})\]|(\d{1,5}))[\s|]*")
+_HEAD_WORD = r"(?:[(\[]?[^\W\d_]{4,}[)\]]?|\((?:19|20)\d\d\))"  # Not "USD", "kg" or "May".
+_NUMBER_THEN_HEAD_RE = re.compile(rf"\s*(\d{{1,5}})(?:\s*\||\s)\s*(?={_HEAD_WORD}\s)")
+_HEAD_THEN_NUMBER_RE = re.compile(rf"(?:^|\s){_HEAD_WORD}(?:\s*\||\s)\s*(\d{{1,5}})$")
+# A page number stands in one of this many lines at the top or the bottom.
+_LINES_AT_AN_END = 3
+_LONGEST_HEAD_END = 200
 # Fewer pages than this can hold "Section 3" and "Section 4" by chance.
 _PAGES_WITH_HEAD = 3
 # pypdf emits font glyph names like /seven.tab or /f_i when a font lacks a ToUnicode map.
@@ -500,33 +504,21 @@ def _bare_words(text: str) -> list[str]:
     return [bare for word in text.split() if (bare := _bare(word))]
 
 
-def _numbers_at_the_ends(line: str) -> list[tuple[int, str]]:
-    """What may be the page number at the start or the end of a line, each with the rest of the line.
-
-    A value on the page must never pass for one, so a number that could be either is left out: a year, and one
-    beside a sign, a short word such as "USD", "kg" or "May", or a single word such as "miles".
-    """
-    line, found = line.strip(), []
-    for match, at_end in ((_FIRST_NUMBER_RE.match(line), False), (_LAST_NUMBER_RE.search(line), True)):
-        if match is None:
-            continue
+def _page_number(line: str) -> tuple[int, str] | None:
+    """What may be the page number in a line, and the words beside it. When it could be a value, None."""
+    line, rest = line.strip(), ""
+    if match := _ONLY_A_NUMBER_RE.fullmatch(line):
         value = int(match[2] or match[3] or match[4])
-        rest = line[:match.start()] if at_end else line[match.end():]
-        bare = rest.rstrip(_BETWEEN) if at_end else rest.lstrip(_BETWEEN)
-        words = bare.split()
-        if words:
-            word, touching = (words[-1], bare[-1]) if at_end else (words[0], bare[0])
-            near = len(rest) - len(bare) <= 2
-            if unicodedata.category(touching) == "Sc" or near and (
-                0 < sum(map(str.isalpha, word)) <= 3 or len(words) == 1 and not at_end
-                or any(sign in _SIGNS_OF_A_VALUE or unicodedata.category(sign) == "Sc" for sign in word)
-            ):
-                continue
-        elif rest.strip(" \t|"):  # "- 7"
-            continue
-        if not 1500 <= value < 2200:
-            found.append((value, " ".join(_bare_words(rest))))
-    return found[:1] if found and not found[0][1] else found
+    elif match := _NUMBER_THEN_HEAD_RE.match(line):
+        value, rest = int(match[1]), line[match.end():]
+    elif match := _HEAD_THEN_NUMBER_RE.search(line[-_LONGEST_HEAD_END:]):
+        value, rest = int(match[1]), line[: -len(match[1])]
+    else:
+        return None
+    words = _bare_words(rest)
+    if 1500 <= value < 2200 or len(words) == 1:  # A year, or "10 miles".
+        return None
+    return value, " ".join(words)
 
 
 def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
@@ -540,10 +532,13 @@ def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
     for number, text in pages.items():
         lines = [line for line in text.splitlines() if _bare(line)]
         for place, line in enumerate(lines):
-            if match := _PAGE_OF_RE.search(line):
+            if match := _PAGE_OF_RE.search(line) or re.search(rf"\bpage {number}\b(?![.,]\d)", line, re.IGNORECASE):
                 result[number, line] = " ".join(_bare_words(line[:match.start()] + " " + line[match.end():]))
                 continue
-            for value, rest in _numbers_at_the_ends(line):
+            if _LINES_AT_AN_END <= place < len(lines) - _LINES_AT_AN_END:
+                continue
+            if found := _page_number(line):
+                value, rest = found
                 if not rest and (value == number or place in (0, len(lines) - 1)):
                     result[number, line] = ""
                 moving.setdefault((rest, value - number), set()).add((number, line))
