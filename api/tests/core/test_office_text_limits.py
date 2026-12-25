@@ -9,8 +9,9 @@ import zipfile
 
 import pytest
 from pptx import Presentation
+from pptx.slide import NotesSlide
 
-from app.core import office_text
+from app.core import archive_safety, office_text
 from app.core.archive_safety import UnsafeArchiveError
 from app.core.office_text import extract_eml_text, extract_html_text, extract_pptx_text, extract_xlsx_text
 
@@ -101,16 +102,40 @@ def test_a_long_header_that_is_not_read_costs_nothing_and_says_nothing() -> None
     assert text.endswith("Body") and notes == [] and seconds < 1
 
 
+def _mail_with(part: bytes, count: int) -> bytes:
+    parts = b"".join(b"--B\n" + part % i + b"\n" for i in range(count))
+    return b"From: a@example.test\nContent-Type: multipart/mixed; boundary=B\n\n" + parts + b"--B--\n"
+
+
 @pytest.mark.parametrize("part", [
     b"Content-Type: text/plain; charset=utf-8; name=%d" + b"; a=b" * 1500 + b"\n\nx",
     b"Content-Type: text/plain\nContent-Disposition: attachment; filename=%d" + b"a" * 7500 + b"\n\nx",
-    b"Content-Type: message/rfc822\n\nSubject: %d " + b"word " * 1500 + b"\n\nx",
-], ids=["content types", "file names", "forwarded subjects"])
+], ids=["content types", "file names"])
 def test_all_headers_of_an_email_share_one_limit(part: bytes) -> None:
-    parts = b"".join(b"--B\n" + part % i + b"\n" for i in range(40))
-    mail = b"From: a@example.test\nContent-Type: multipart/mixed; boundary=B\n\n" + parts + b"--B--\n"
+    seconds, _ = _seconds(extract_eml_text, _mail_with(part, 40))
+    assert seconds < 3
     with pytest.raises(ValueError, match="too many long headers"):
-        extract_eml_text(mail)
+        extract_eml_text(_mail_with(part, 600))
+
+
+def test_the_more_long_headers_an_email_has_the_shorter_they_are_cut() -> None:
+    text, notes = extract_eml_text(_mail_with(b"Content-Type: message/rfc822\n\nSubject: %d " + b"word " * 1500 + b"\n\nbody", 400))
+    subjects = [line for line in text.splitlines() if line.startswith("Subject:")]
+    assert len(subjects) == 400 and text.count("body") == 400
+    assert len(subjects[0]) > 7_000 and len(subjects[-1]) <= 210
+    assert "A very long Subject header of this email was shortened" in notes
+
+
+def test_mail_forwarded_to_many_people_many_times_is_read() -> None:
+    people = b", ".join(b"Person %d <person%d@example.test>" % (i, i) for i in range(130))
+    text, _ = extract_eml_text(_mail_with(b"Content-Type: message/rfc822\n\nTo: first%d@example.test, " + people + b"\n\nbody", 60))
+    assert text.count("body") == 60 and "Person 129" in text
+
+
+def test_a_header_that_ends_the_standard_reader_does_not_cost_the_mail() -> None:
+    for name in (b"Content-Disposition", b"To", b"Content-Type"):
+        text, _ = extract_eml_text(b"From: a@example.test\n" + name + b": " + b"(" * 3_000 + b"\n\nbody")
+        assert text.startswith("From: a@example.test")
 
 
 def test_an_email_with_a_thousand_ordinary_parts_is_read() -> None:
@@ -193,6 +218,47 @@ def test_a_sheet_that_the_workbook_names_twice_is_read_once() -> None:
     assert notes == ["Sheet S2 could not be found in the file", "Sheet S3 could not be found in the file"]
 
 
+def _changed(content: bytes, **parts: str | bytes) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        old = {info.filename: archive.read(info) for info in archive.infolist()}
+    return _zip({**old, **{name.replace("__", "/"): data for name, data in parts.items()}})
+
+
+def test_a_very_long_namespace_is_refused_wherever_it_stands() -> None:
+    root = '<x xmlns{}="' + "u" * 60_000 + '"><a/></x>'
+    for name in ("[Content_Types].xml", "xl__sharedStrings.xml", "xl__worksheets__s0.xml", "xl__worksheets___rels__s0.xml.rels", "docProps__app.xml"):
+        for spaces, prefix in (("", ""), ("", ":p"), (" " * 900, ""), ("", ":" + "p" * 900)):
+            with pytest.raises(UnsafeArchiveError, match="namespace that is too long"):
+                extract_xlsx_text(_changed(_workbook("<row/>"), **{name: root.format(prefix + spaces)}))
+    # Also when it begins at the end of one piece of the scan.
+    late = "<x>" + " " * (archive_safety.XML_SCAN_CHUNK_BYTES - 20) + '<a xmlns="' + "u" * 400 + '"/></x>'
+    with pytest.raises(UnsafeArchiveError, match="namespace that is too long"):
+        extract_xlsx_text(_changed(_workbook("<row/>"), **{"docProps__app.xml": late}))
+
+
+def test_a_part_in_an_encoding_that_hides_its_elements_is_refused() -> None:
+    for start in ("<?xml version='1.0' encoding='UTF-7'?><x/>", "<?xml version='1.0'" + " " * 70_000 + "encoding='UTF-7'?><x/>", "+ADw-x/>"):
+        with pytest.raises(UnsafeArchiveError, match="unusual text encoding"):
+            extract_xlsx_text(_changed(_workbook("<row/>"), **{"xl__styles.xml": start}))
+    for start in ("<?xml version='1.0' encoding='utf-8' standalone='yes'?><x/>", "\ufeff<x/>", "\n<x/>"):
+        assert extract_xlsx_text(_changed(_workbook("<row/>"), **{"docProps__a.xml": start.encode("utf-16"), "docProps__b.xml": start}))
+
+
+def test_parts_beside_a_sheet_count_and_are_read_once_however_they_are_spelled(monkeypatch: pytest.MonkeyPatch) -> None:
+    rels = '<Relationships>' + "<a/>" * 3_000 + "".join(
+        f'<Relationship Id="d{i}" Type="{RELS}/drawing" Target="../{"drawings/d.xml" if i % 2 else "Drawings/d.xml"}"/>' for i in range(200)
+    ) + "</Relationships>"
+    book = _changed(_workbook("<row/>"), **{"xl__worksheets___rels__s0.xml.rels": rels, "xl__drawings__d.xml": "<d><t>words</t></d>"})
+    opened: list[str] = []
+    real_open = zipfile.ZipFile.open
+    monkeypatch.setattr(zipfile.ZipFile, "open", lambda self, name, *a, **k: (opened.append(getattr(name, "filename", name)), real_open(self, name, *a, **k))[1])
+    assert extract_xlsx_text(book)[1] == ["Sheet S1 has text boxes that were not read"]
+    assert opened.count("xl/drawings/d.xml") == 2  # once for the check, once to read it
+    monkeypatch.setattr(archive_safety, "MAX_XML_TREE_NODES", 2_000)
+    with pytest.raises(UnsafeArchiveError, match="too much content"):
+        extract_xlsx_text(book)
+
+
 def test_a_workbook_in_the_strict_format_is_read() -> None:
     book = _workbook(
         '<row><c t="s"><v>0</v></c><c s="1"><v>45000</v></c><c t="inlineStr"><is><r><t>in</t></r><r><t>line</t></r></is></c></row>',
@@ -228,6 +294,23 @@ def test_a_slide_that_is_named_many_times_is_read_once() -> None:
     assert notes[0] == "Slide 2 is the same as an earlier one and was not read again" and len(notes) == 2
 
 
+def test_notes_that_all_slides_share_are_looked_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    buffer = io.BytesIO()
+    deck = Presentation()
+    for _ in range(3):
+        deck.slides.add_slide(deck.slide_layouts[6]).notes_slide  # noqa: B018 (this makes the notes page)
+    deck.save(buffer)
+    with zipfile.ZipFile(io.BytesIO(buffer.getvalue())) as archive:
+        rels = {n: archive.read(n) for n in archive.namelist() if n.startswith("ppt/slides/_rels/")}
+    shared = {name: re.sub(rb"notesSlide\d+\.xml", b"notesSlide1.xml", data) for name, data in rels.items()}
+    content = _changed(buffer.getvalue(), **shared)
+    reads = []
+    real = NotesSlide.notes_text_frame
+    monkeypatch.setattr(NotesSlide, "notes_text_frame", property(lambda self: (reads.append(1), real.fget(self))[1]))
+    extract_pptx_text(content)
+    assert len(reads) == 1
+
+
 # Web pages
 
 
@@ -255,6 +338,12 @@ def test_a_tag_with_thousands_of_attributes_is_refused(tag: bytes) -> None:
 def test_a_page_that_never_closes_its_tags_is_refused() -> None:
     with pytest.raises(ValueError, match="nests its tags too deeply"):
         extract_html_text(b"<b>" * 200_001 + b"x")
+
+
+def test_a_page_with_very_many_tags_is_read_up_to_the_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(office_text, "MAX_HTML_TAGS", 100, raising=False)
+    text, notes = extract_html_text(b"<p>first</p>" + b"<p></p>" * 60 + b"<p>last</p>")
+    assert text == "first" and notes == [office_text.BUDGET_EXCEEDED_NOTE]
 
 
 def test_what_does_not_end_is_not_read_again_for_every_piece(monkeypatch: pytest.MonkeyPatch) -> None:

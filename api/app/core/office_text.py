@@ -33,7 +33,7 @@ from html import unescape
 from html.parser import HTMLParser
 from typing import Any
 
-from .archive_safety import UnsafeArchiveError, normalize_archive_member_name, validate_pptx_archive, validate_xlsx_archive
+from .archive_safety import XLSX_NOT_KEPT, UnsafeArchiveError, normalize_archive_member_name, validate_pptx_archive, validate_xlsx_archive
 
 MAX_CELL_CHARS = 32_767
 MAX_DOCUMENT_CHARS = 5_000_000
@@ -41,16 +41,19 @@ BUDGET_EXCEEDED_NOTE = "The file is longer than the reader's limit; the rest was
 MAX_READ_NOTES, MAX_NOTE_CHARS, MAX_NOTE_NAME_CHARS = 50, 200, 80
 MAX_XLSX_ROWS_PER_SHEET, MAX_XLSX_COLS_PER_ROW, MAX_XLSX_TOTAL_CELLS = 10_000, 200, 100_000
 # Empty cells cost time too. A full row of 16,384 cells has about 50,000 elements.
-MAX_XLSX_ELEMENTS, MAX_XLSX_ROW_ELEMENTS = 2_000_000, 200_000
-MAX_XLSX_FORMAT_CHARS = 1_000  # Excel allows 255. Looking for a date in one takes time with the square of the length.
+MAX_XLSX_ELEMENTS, MAX_XLSX_ROW_ELEMENTS = 4_000_000, 200_000
+MAX_XLSX_FORMAT_CHARS = 255  # As in Excel. Looking for a date in one takes time with the square of the length.
 MAX_PPTX_SLIDES, MAX_PPTX_GROUP_DEPTH = 500, 128
 MAX_EML_NESTING_DEPTH, MAX_EML_BYTES, MAX_EML_PARTS = 32, 20 * 1024 * 1024, 2000
-# Python's header reader takes time with the square of the length, and much memory.
-MAX_EML_HEADER_CHARS, MAX_EML_HEADER_WORK = 8_000, 300_000
+# Python's header reader takes time with the square of the length, and much memory. The more work
+# the headers of a file have taken, the shorter the next ones are cut: (work so far, length).
+MAX_EML_HEADER_CHARS, MAX_EML_HEADER_WORK = 8_000, 500_000
+_EML_HEADER_STEPS = ((300_000, 200), (150_000, 1_000), (0, MAX_EML_HEADER_CHARS))
 MAX_EML_LINES, MAX_EML_HEADERS, MAX_EML_OPEN_PARTS = 1_000_000, 100_000, 64
 MAX_HTML_BYTES = 25 * 1024 * 1024
 # A longer tag is read without the attributes that this reader does not use, and with this many at most.
-MAX_HTML_TAG_CHARS, MAX_HTML_TAG_PARTS, MAX_HTML_OPEN_TAGS = 16_384, 2_000, 200_000
+MAX_HTML_TAG_CHARS, MAX_HTML_TAG_PARTS, MAX_HTML_OPEN_TAGS = 16_384, 10_000, 200_000
+MAX_HTML_TAGS = 3_000_000
 HTML_CHARSET_SNIFF_BYTES = 65_536
 _HTML_FEED_CHUNK_CHARS = 65_536
 _SAFE_INTEGER_FLOAT_LIMIT = 1 << 53
@@ -109,7 +112,7 @@ class TextBudget:
     def __init__(self, max_chars: int | None = None, max_cell_chars: int | None = None) -> None:
         self.max_chars = MAX_DOCUMENT_CHARS if max_chars is None else max_chars
         self.max_cell_chars = MAX_CELL_CHARS if max_cell_chars is None else max_cell_chars
-        self.used = 0
+        self.used = self.tags = 0
         self.exhausted = False
         self.cell_truncated = False
 
@@ -252,6 +255,13 @@ def _zip_info(lookup: tuple[dict[str, zipfile.ZipInfo], dict[str, zipfile.ZipInf
     return lookup[0].get(norm) or lookup[1].get(norm.lower())
 
 
+def _tree_info(lookup: tuple[dict[str, zipfile.ZipInfo], dict[str, zipfile.ZipInfo]], path: str) -> zipfile.ZipInfo | None:
+    """A part that will be read as a whole. Only parts whose elements the archive check has counted are taken."""
+    info = _zip_info(lookup, path)
+    name = normalize_archive_member_name(info.filename).lower() if info else ""
+    return info if name.endswith(".xml") and not name.startswith(XLSX_NOT_KEPT) else None
+
+
 def _parse_ooxml_rels(
     zf: zipfile.ZipFile,
     lookup: tuple[dict[str, zipfile.ZipInfo], dict[str, zipfile.ZipInfo]],
@@ -373,8 +383,9 @@ class _XlsxSheets:
         number = held = 0
         for event, elem in ET.iterparse(stream, events=("start", "end")):
             if event == "start":
-                self.elements += 1
-                held += 1
+                # Every different name is kept until the sheet is read, so a long one counts for more.
+                self.elements += 1 + len(elem.tag) // 64
+                held += 1 + len(elem.tag) // 64
                 if held > MAX_XLSX_ROW_ELEMENTS:
                     raise UnsafeArchiveError("XLSX file has too much content to read safely. Split it and add the parts.")
                 if data is None and _xml_local_name(elem.tag) == "sheetData":
@@ -457,18 +468,16 @@ def _read_xlsx(zf: zipfile.ZipFile) -> tuple[str, list[str]]:
     rel_map = {rid: (kind.lower(), target) for rid, kind, target in rels}
 
     def _book_part(kind: str, usual: str) -> zipfile.ZipInfo | None:
-        return _zip_info(lookup, next((target for _, rel, target in rels if rel.lower().endswith(kind)), usual))
+        return _tree_info(lookup, next((target for _, rel, target in rels if rel.lower().endswith(kind)), usual))
 
     @lru_cache(maxsize=None)
     def _drawing(path: str) -> tuple[bool, int]:
         """Whether a drawing has text boxes, and its charts. Read once, however many sheets name it."""
-        if (info := _zip_info(lookup, path)) is None:
-            return False, 0
         charts = sum(
             kind.lower().endswith(("/chart", "/chartex")) or "/charts/chart" in target.lower()
             for _, kind, target in _parse_ooxml_rels(zf, lookup, path)
         )
-        return bool(_DRAWN_TEXT_RE.search(zf.read(info).replace(b"\x00", b""))), charts
+        return bool(_DRAWN_TEXT_RE.search(zf.read(path).replace(b"\x00", b""))), charts
 
     def _beside(path: str) -> tuple[bool, bool, int]:
         """Whether a sheet has comments and text boxes, and how many charts."""
@@ -477,7 +486,7 @@ def _read_xlsx(zf: zipfile.ZipFile) -> tuple[str, list[str]]:
             if kind.endswith(("/comments", "/threadedcomment")) or "comments" in posixpath.basename(target.lower()):
                 has_comments = True
             elif kind.endswith("/drawing"):
-                boxes, drawn = _drawing(target)
+                boxes, drawn = _drawing(info.filename) if (info := _tree_info(lookup, target)) else (False, 0)
                 has_boxes, charts = has_boxes or boxes, charts + drawn
             elif kind.endswith(("/chart", "/chartex")):
                 charts += 1
@@ -510,10 +519,11 @@ def _read_xlsx(zf: zipfile.ZipFile) -> tuple[str, list[str]]:
         if rel_type.endswith("/chartsheet") or "chartsheets/" in target.lower():
             notes.append(f"Sheet {safe_sheet} is a chart sheet and was not read")
             continue
-        if not target or target in seen or (info := _zip_info(lookup, target)) is None:
+        info = _zip_info(lookup, target) if target else None
+        if info is None or info.filename in seen or not info.filename.lower().endswith(".xml"):
             notes.append(f"Sheet {safe_sheet} could not be found in the file")
             continue
-        seen.add(target)
+        seen.add(info.filename)
         has_comments, has_boxes, charts = _beside(target)
         if has_comments:
             notes.append(f"Sheet {safe_sheet} has comments that were not read")
@@ -605,11 +615,9 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
         def _diagram_lines(path: str) -> list[str]:
             """The words of one SmartArt drawing. Read once, however many slides name it."""
             lines: list[str] = []
-            if (info := _zip_info(lookup, path)) is None:
-                return lines
             parts: list[str] | None = None
             try:
-                with zf.open(info) as stream:
+                with zf.open(path) as stream:
                     for event, elem in ET.iterparse(stream, events=("start", "end")):
                         local = _xml_local_name(elem.tag)
                         if event == "start" and local == "p":
@@ -655,7 +663,8 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                 for _, rel_type, target in (_parse_ooxml_rels(zf, lookup, slide_part_path) if slide_part_path else []):
                     rt, tl = rel_type.lower(), target.lower()
                     if (rt.endswith("/diagramdata") or (tl.startswith("ppt/diagrams/data") and tl.endswith(".xml"))):
-                        smartart_paths[target] = None
+                        if info := _tree_info(lookup, target):
+                            smartart_paths[info.filename] = None
                     elif rt.endswith("/comments"):
                         comment_rels += 1
                     elif rt.endswith(("/chart", "/chartex")):
@@ -732,15 +741,16 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
 
                 slide_lines.extend(body_lines)
                 speaker_notes: list[str] = []
+                notes_path = str(slide.notes_slide.part.partname) if slide.has_notes_slide else ""
+                notes_unread = bool(notes_path) and notes_path not in read_parts
+                read_parts.add(notes_path)
                 if (
                     not budget.exhausted
-                    and slide.has_notes_slide
-                    and (notes_path := str(slide.notes_slide.part.partname)) not in read_parts
+                    and notes_unread
                     and (notes_frame := slide.notes_slide.notes_text_frame) is not None
                     and (raw_notes := _frame_lines(notes_frame))
                     and (notes_hdr := budget.take("Notes:", sep_len=1)) is not None
                 ):
-                    read_parts.add(notes_path)
                     slide_lines.append(notes_hdr)
                     for line in raw_notes:
                         if (taken := budget.take(line, sep_len=1)):
@@ -852,6 +862,9 @@ class _PlainHTMLParser(HTMLParser):
         That parser needs hundreds of bytes for each attribute. A picture kept inside a
         page is one long value, and such a page has to stay readable.
         """
+        self._budget.tags += 1
+        if self._budget.tags > MAX_HTML_TAGS:
+            self._budget.exhausted = True
         rawdata = self.rawdata
         if len(rawdata) - i <= MAX_HTML_TAG_CHARS or not rawdata[name_at].isalpha():
             return parse(i)
@@ -1235,9 +1248,12 @@ class _HeaderLimits:
 
     def bounded(self, name: str, value: str) -> str:
         """Shorten one raw header, and count it towards the limit of the file."""
-        if len(value) > MAX_EML_HEADER_CHARS:
-            cut = max(value.rfind(mark, MAX_EML_HEADER_CHARS - 1_000, MAX_EML_HEADER_CHARS) for mark in " ,;\n")
-            value = value[: cut if cut > 0 else MAX_EML_HEADER_CHARS]
+        longest = next(chars for spent, chars in _EML_HEADER_STEPS if self.work >= spent)
+        if name.lower().startswith("content-"):
+            longest = max(longest, 1_000)  # What a part is matters more than a long list of names.
+        if len(value) > longest:
+            cut = max(value.rfind(mark, longest - longest // 4, longest) for mark in " ,;\n")
+            value = value[: cut if cut > 0 else longest]
             label = {"subject": "Subject ", "from": "From ", "to": "To ", "cc": "Cc "}.get(name.lower(), "")
             if (note := f"A very long {label}header of this email was shortened") not in self.notes:
                 self.notes.append(note)
@@ -1256,9 +1272,17 @@ class _BoundedPolicy(email_policy.EmailPolicy):
     def __init__(self) -> None:
         super().__init__()
         limits, parse = _HeaderLimits(), super().header_fetch_parse
+
+        def _read(name: str, value: str) -> str:
+            value = limits.bounded(name, value)
+            try:
+                return parse(name, value)
+            except Exception:  # Some broken headers end the standard reader, for example with too many brackets.
+                return _decode_raw_header(value)
+
         # A policy does not let its settings change, but these belong to one file.
         object.__setattr__(self, "limits", limits)
-        object.__setattr__(self, "parsed", lru_cache(maxsize=32)(lambda name, value: parse(name, limits.bounded(name, value))))
+        object.__setattr__(self, "parsed", lru_cache(maxsize=32)(_read))
 
     def header_source_parse(self, sourcelines: list[str]) -> tuple[str, str]:
         self.limits.count += 1

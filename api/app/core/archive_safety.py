@@ -21,7 +21,7 @@ MAX_XML_TREE_NODES = 800_000
 # A long formatted report has many more elements than a slide deck.
 MAX_DOCX_TREE_BYTES = 64 * 1024 * 1024
 MAX_DOCX_TREE_NODES = 2_000_000
-_XLSX_NOT_KEPT = ("xl/worksheets/", "xl/pivotcache/", "xl/calcchain.xml")
+XLSX_NOT_KEPT = ("xl/worksheets/", "xl/pivotcache/", "xl/calcchain.xml")
 XML_SCAN_CHUNK_BYTES = 64 * 1024
 MAX_CONTENT_TYPES_BYTES = 1024 * 1024
 # One tag with its attributes, or one text, in a worksheet. The longest cell takes about 230 KB.
@@ -30,6 +30,16 @@ FORBIDDEN_XML_MARKERS = (b"<!DOCTYPE", b"<!ENTITY")
 # Shared strings are kept in memory. No worksheet has this element, so a part that does
 # counts in full, wherever the archive puts it.
 _SHARED_STRING = re.compile(rb"<(?:[^<>\s/]+:)?SI[\s/>]")
+# A reader repeats the namespace in the name of every element, so a long one makes a small file huge.
+# The longest of Microsoft's has 80 characters. Written in capitals, as the scan does.
+_LONG_NAMESPACE = re.compile(
+    rb"""XMLNS(?::[^\s=<>"']{200}|(?::[^\s=<>"']{0,199})?(?:\s{100}|\s{0,99}=(?:\s{100}|\s{0,99}(?:"[^"<]{200}|'[^'<]{200}))))"""
+)
+_LONG_NAMESPACE_CARRY = 700  # More than the pattern can span, for one that stands across two pieces.
+# In other encodings the scan below would not see the elements. Office writes UTF-8 or UTF-16.
+_XML_START = re.compile(rb"""[\s\xef\xbb\xbf\xff\xfe]*(?:<\?XML([^>]*)\?>|<(?!\?XML))""")
+_XML_ENCODING = re.compile(rb"""ENCODING\s*=\s*["']([^"']*)""")
+_READABLE_ENCODING = re.compile(rb"UTF-?8|UTF-?16([LB]E)?|UTF-?32([LB]E)?|(US-)?ASCII|ISO-8859-\d+|WINDOWS-125\d")
 _OLE2_MAGIC = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"
 _OLE2_ENCRYPTION_MARKERS = (
     b"EncryptedPackage",
@@ -54,6 +64,14 @@ def normalize_archive_member_name(filename: str, *, format_label: str = "Archive
     return "" if normalized == "." else normalized
 
 
+def _is_readable_xml(start: bytes) -> bool:
+    """Whether a part starts as XML does, in an encoding whose signs the scan can count."""
+    if (first := _XML_START.match(start)) is None:
+        return not start.strip()
+    stated = _XML_ENCODING.search(first[1] or b"")
+    return stated is None or _READABLE_ENCODING.fullmatch(stated[1]) is not None
+
+
 def _scan_archive_member(
     member_file,
     *,
@@ -70,7 +88,6 @@ def _scan_archive_member(
     held in memory: none for a ``streamed`` part.
     """
     carry = b""
-    carry_size = max(len(marker) for marker in FORBIDDEN_XML_MARKERS) - 1
     member_read = nodes = since_tag = 0
     while chunk := member_file.read(XML_SCAN_CHUNK_BYTES):
         member_read += len(chunk)
@@ -91,6 +108,10 @@ def _scan_archive_member(
             plain = chunk.replace(b"\x00", b"")
             nodes += plain.count(b"<") - plain.count(b"</") + plain.count(b"=")
             scanned = carry + plain.upper()
+            if member_read == len(chunk) and not _is_readable_xml(scanned):
+                raise UnsafeArchiveError(f"{format_label} archive has a part in an unusual text encoding.")
+            if _LONG_NAMESPACE.search(scanned):
+                raise UnsafeArchiveError(f"{format_label} archive has a namespace that is too long to read safely.")
             if any(marker in scanned for marker in FORBIDDEN_XML_MARKERS):
                 raise UnsafeArchiveError(
                     f"{format_label} archive contains a forbidden XML declaration."
@@ -101,7 +122,7 @@ def _scan_archive_member(
                 raise UnsafeArchiveError(
                     f"{format_label} file has too much content to read safely. Split it and add the parts."
                 )
-            carry = scanned[-carry_size:]
+            carry = scanned[-_LONG_NAMESPACE_CARRY:]
     if member_read != declared_size:
         raise UnsafeArchiveError(
             f"{format_label} archive member size does not match its header."
@@ -117,7 +138,8 @@ def _part_kinds(archive: zipfile.ZipFile, members: list[tuple[zipfile.ZipInfo, s
         return None
     with archive.open(member) as file:  # The size in the header may be a lie.
         raw = file.read(MAX_CONTENT_TYPES_BYTES + 1)
-    if len(raw) > MAX_CONTENT_TYPES_BYTES or b"<!" in raw.replace(b"\x00", b"").replace(b"<!--", b""):
+    plain = raw.replace(b"\x00", b"")
+    if len(raw) > MAX_CONTENT_TYPES_BYTES or b"<!" in plain.replace(b"<!--", b"") or _LONG_NAMESPACE.search(plain.upper()):
         return None
     try:
         root = ET.fromstring(raw)
@@ -233,7 +255,7 @@ def validate_ooxml_archive(
                         compress_size=member.compress_size,
                         total_read=total_read,
                         scan_xml=is_xml,
-                        streamed=bool(not_kept) and lower.startswith(not_kept),
+                        streamed=bool(not_kept) and lower.startswith(not_kept) and "/_rels/" not in lower,
                     )
                 total_read += size
                 if nodes:
@@ -267,7 +289,7 @@ def validate_xlsx_archive(content: bytes) -> None:
         content,
         format_label="XLSX",
         required_member="xl/workbook.xml",
-        not_kept=_XLSX_NOT_KEPT,
+        not_kept=XLSX_NOT_KEPT,
     )
 
 
@@ -284,6 +306,7 @@ __all__ = [
     "MAX_DOCX_TREE_NODES",
     "MAX_XML_TREE_BYTES",
     "MAX_XML_TREE_NODES",
+    "XLSX_NOT_KEPT",
     "UnsafeArchiveError",
     "normalize_archive_member_name",
     "validate_docx_archive",
