@@ -152,8 +152,8 @@ class HallucinationFirewall:
         r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$|^\s*\|\s*:?-{3,}:?\s*\|\s*$"
     )
     _LEADING_MARKERS_RE = re.compile(r"(?:\[(?:Source:\s*)?\d{1,3}(?:\s*[-–,]\s*\d{1,3})*\]\s*)+")
-    _LIST_NUMBER_RE = re.compile(r"\W*\d{1,3}[.)](?:\s+|$)")  # "2." at the start of a list item is not a figure.
-    _LEAD_IN_RE = re.compile(r"\W*(?:here (?:is|are)|below|based on|according to|the following)\b", re.IGNORECASE)
+    _LIST_NUMBER_RE = re.compile(r"[\s*_#>-]*\d{1,3}[.)](?:\s+|$)")  # Only at the start of a line: "2." there is not a figure.
+    _LEAD_IN_RE = re.compile(r"\W*(?:here (?:is|are)|below|the following)\b", re.IGNORECASE)
     _YES_NO_RE = re.compile(r"\W*(?:yes|no)\W*", re.IGNORECASE)
     _CITATION_PATTERNS = (
         ("ref", re.compile(r"\(Doc:\s*([^\)]+)\)")),
@@ -489,7 +489,11 @@ class HallucinationFirewall:
             if in_table and "|" not in sentence:
                 in_table = False
 
-            if not self._tokenize(sentence) or self._LIST_NUMBER_RE.fullmatch(sentence):
+            if not self._tokenize(sentence):
+                continue
+            opens_line = part_idx == 0 or "\n" in parts[part_idx - 1]
+            if (opens_line and self._LIST_NUMBER_RE.fullmatch(sentence)
+                    and part_idx + 2 < len(parts) and "\n" not in parts[part_idx + 1] and parts[part_idx + 2].strip()):
                 continue
             if not in_table and self._is_meta_sentence(sentence):
                 skipped_count += 1
@@ -511,7 +515,7 @@ class HallucinationFirewall:
             citations = [(key, text) for _, key, text in typed_citations]
             has_citation = bool(citations)
             clean_sentence = self._strip_citations(sentence, citations) if has_citation else sentence
-            if numbered := self._LIST_NUMBER_RE.match(clean_sentence):
+            if opens_line and (numbered := self._LIST_NUMBER_RE.match(clean_sentence)):
                 clean_sentence = clean_sentence[numbered.end():]
             sentence_terms = self._terms(clean_sentence)
             if in_table and sentence_terms and not self._has_word_term(sentence_terms):

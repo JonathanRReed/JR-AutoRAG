@@ -427,8 +427,22 @@ def test_list_numbers_and_lead_ins_are_not_statements_of_their_own(answer):
     assert not any(claim["claim"].strip() in {"1.", "2."} for claim in result.claim_verifications)
 
 
-def test_a_number_that_opens_a_statement_is_still_checked():
-    assert verify("30 days is the refund period [1].", "The refund period is 45 days.").flagged_claims
+@pytest.mark.parametrize("answer", [
+    "90 days is the refund period for all customers [1].",
+    "(90) days refunds take for all customers [1].",
+    "Refunds take approx. 90. Refunds are for all customers [1].",
+    "Refunds are for all customers [1].\n$900.",
+    "Refunds are for all customers [1].\n90.",
+    "| Period | Fee |\n|---|---|\n| (900) | 45 [1] |",
+])
+def test_a_wrong_figure_is_not_taken_for_a_list_number(answer):
+    assert verify(answer, "Refunds take 45 days for all customers. The period is 45 and the fee is 45.").flagged_claims
+
+
+def test_according_to_opens_a_statement_and_not_a_lead_in():
+    texts = "According to the policy, refunds take 25 days.", "Shipping takes 5 business days.", "Parcels are insured."
+    result = verify("According to the policy, refunds take 25 days. [1] Shipping takes 5 business days. [2] Parcels are insured. [3]", *texts)
+    assert (result.verified_claims, result.total_claims) == (3, 3)
 
 
 def test_a_table_of_right_numbers_under_invented_headings_is_flagged():
