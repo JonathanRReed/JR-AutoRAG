@@ -15,6 +15,7 @@ from ..schemas.install import (
 from ..schemas.security import SecurityPostureResponse
 from ..services import ServiceContainer
 from . import retention
+from .golden_eval import unanswered_count
 
 CLIENT_READINESS_SET = "client_readiness"
 CLIENT_READINESS_REQUIRED_TAGS = {
@@ -109,6 +110,8 @@ def _client_readiness_state(evaluations: list[dict[str, Any]]) -> dict[str, Any]
         for name, threshold in CLIENT_READINESS_METRIC_THRESHOLDS.items()
         if metrics.get(name, 0.0) < threshold
     )
+    if unanswered_count(client_audit):
+        failed_metrics.append("questions_answered")
 
     ready = bool(client_eval.get("report_sha256")) and not missing_tags and not failed_metrics
     return {
