@@ -32,7 +32,6 @@ import tempfile
 import threading
 import time
 import unicodedata
-import uuid
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -227,20 +226,14 @@ def _is_there(path: Path) -> bool:
         return False
 
 
-def _same_folders(root: Path, rel: str, entry: dict[str, Any], known_disks: set[str]) -> bool:
+def _same_folders(root: Path, rel: str, read_from: Any) -> bool:
     """Whether the folders are certainly the ones the file was read from, or were deleted along with it."""
-    folders, read_from = _folders_above(rel), entry.get("folders")
+    folders = _folders_above(rel)
     if not isinstance(read_from, list) or len(read_from) != len(folders):
         return False
-    # Without a creation time (FAT and exFAT disks, most of Linux) two disks can look the same.
-    # Then it takes another file of that disk, still there and unchanged, to know that this is the one.
-    # The disk that holds the app's own data has not been swapped.
-    certain = (
-        all(created for *_, created in read_from)
-        or entry.get("disk") in known_disks
-        or read_from[-1][0] == get_data_dir().stat().st_dev
-    )
-    if not certain:
+    # Without a creation time (FAT and exFAT disks, Linux) one disk can look just like another.
+    # Only the disk that holds the app's own data has certainly not been swapped.
+    if not all(created for *_, created in read_from) and read_from[-1][0] != get_data_dir().stat().st_dev:
         return False
     for depth, folder in enumerate(folders):
         try:
@@ -253,7 +246,7 @@ def _same_folders(root: Path, rel: str, entry: dict[str, Any], known_disks: set[
     return True
 
 
-def _file_state(root: Path, rel: str, entry: dict[str, Any], known_disks: set[str]) -> str:
+def _file_state(root: Path, rel: str, read_from: Any) -> str:
     """"there", "gone", or "unknown" when the folders are not the ones the file was read from.
 
     A disk that is unplugged takes all its files along, and none of them was deleted.
@@ -261,7 +254,7 @@ def _file_state(root: Path, rel: str, entry: dict[str, Any], known_disks: set[st
     try:
         if _is_there(root / rel):
             return "there"
-        if not _same_folders(root, rel, entry, known_disks):
+        if not _same_folders(root, rel, read_from):
             return "unknown"
         # The disk may have come back between the two looks.
         return "there" if _is_there(root / rel) else "gone"
@@ -273,17 +266,17 @@ def _respelled(root: Path, missing: list[str], new: list[str]) -> dict[str, str]
     """Files whose name changed only in capitals or in how accents are written: old path to new path."""
     by_name: dict[str, list[str]] = {}
     for rel in new:
-        by_name.setdefault(_same_name(rel), []).append(rel)
+        by_name.setdefault(_same_name(rel).casefold(), []).append(rel)
     moved: dict[str, str] = {}
     for old in missing:
-        found = by_name.get(_same_name(old), [])
+        found = by_name.get(_same_name(old).casefold(), [])
         if len(found) != 1:
             continue
         try:
             # A disk that ignores case still finds the file under its old name.
             same = os.path.samefile(root / old, root / found[0])
         except FileNotFoundError:
-            same = True
+            same = _same_name(old) == _same_name(found[0])
         except OSError:
             same = False
         if same:
@@ -292,7 +285,7 @@ def _respelled(root: Path, missing: list[str], new: list[str]) -> dict[str, str]
 
 
 def _same_name(rel: str) -> str:
-    return unicodedata.normalize("NFC", rel).lower()  # not casefold(): "Straße" and "Strasse" are two names
+    return unicodedata.normalize("NFC", rel).lower()  # "Straße" and "Strasse" are two names, unless the disk says otherwise
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -1144,6 +1137,19 @@ class FolderWatcher:
             return f"{candidate.root_name}/{candidate.rel_posix}"
         return candidate.rel_posix
 
+    def _is_of_another_file(self, document_id: str, path: Path) -> bool:
+        """Whether a watched file other than this one, by whatever name, has this document."""
+        for root, entries in self._manifest_roots.items():
+            for rel, entry in entries.items():
+                if entry.get("document_id") != document_id:
+                    continue
+                try:
+                    if not os.path.samefile(Path(root) / rel, path):
+                        return True
+                except OSError:  # Gone, or on a disk that is not connected.
+                    return True
+        return False
+
     def _existing_doc_ids_sync(self, doc_ids: set[str]) -> set[str]:
         """Check which document IDs still exist in the store (worker thread)."""
         return {
@@ -1270,9 +1276,8 @@ class FolderWatcher:
                 title = f"{title} [watched:{candidate.root_name}]"
                 existing_doc = self._container.document_store.get_by_title(title)
             # A file renamed in capitals keeps its title, and this one may have taken its old name.
-            taken = {entry.get("document_id") for entry in self._manifest_roots.get(candidate.root_key, {}).values()}
             plain_title, number = title, 1
-            while existing_doc is not None and existing_doc.id in taken:
+            while existing_doc is not None and self._is_of_another_file(existing_doc.id, verified_path):
                 number += 1
                 title = f"{plain_title} ({number})"
                 existing_doc = self._container.document_store.get_by_title(title)
@@ -1447,19 +1452,13 @@ class FolderWatcher:
                     not_seen.remove(old_rel)
                     manifest_dirty = True
 
-                # Another file under the same name says nothing about the folder the known one is in.
-                unchanged = [
-                    (entry, candidate) for rel_posix, candidate in scan_result.files.items()
-                    if (entry := root_manifest.get(rel_posix)) is not None
-                    and (entry.get("size"), entry.get("mtime_ns")) == (candidate.size, candidate.mtime_ns)
-                ]
-                # Each disk gets a name of our own, which it keeps for as long as one of its files is recognised.
-                disk_names = {candidate.folders[-1][0]: entry["disk"] for entry, candidate in unchanged if entry.get("disk")}
-                known_disks = {entry["disk"] for entry, _ in unchanged if entry.get("disk")}
-                for entry, candidate in unchanged:
-                    disk = entry.get("disk") or disk_names.setdefault(candidate.folders[-1][0], uuid.uuid4().hex)
-                    if (entry.get("folders"), entry.get("disk")) != (candidate.folders, disk):
-                        entry.update(folders=candidate.folders, disk=disk)
+                for rel_posix, candidate in scan_result.files.items():
+                    entry = root_manifest.get(rel_posix)
+                    # Another file under the same name says nothing about the folder the known one is in.
+                    if entry is None or (entry.get("size"), entry.get("mtime_ns")) != (candidate.size, candidate.mtime_ns):
+                        continue
+                    if entry.get("folders") != candidate.folders:
+                        entry["folders"] = candidate.folders
                         manifest_dirty = True
 
                 # Optionally delete documents whose files disappeared from a healthy root (batched).
@@ -1467,8 +1466,8 @@ class FolderWatcher:
                 missing_paths: list[str] = []
                 if self._config.delete_missing and not_seen:
                     states = await run_in_threadpool(
-                        lambda entries=root_manifest, disks=known_disks: {
-                            rel: _file_state(root_path, rel, entries[rel], disks) for rel in not_seen
+                        lambda entries=root_manifest: {
+                            rel: _file_state(root_path, rel, entries[rel].get("folders")) for rel in not_seen
                         }
                     )
                     unknown = [rel for rel in not_seen if states[rel] == "unknown"]
@@ -1657,7 +1656,6 @@ class FolderWatcher:
                         "size": candidate.size,
                         "mtime_ns": candidate.mtime_ns,
                         "folders": candidate.folders,
-                        "disk": disk_names.setdefault(candidate.folders[-1][0], uuid.uuid4().hex),
                         "ingested_at": datetime.now(UTC).isoformat(),
                     }
                     manifest_dirty = True

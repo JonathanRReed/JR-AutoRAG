@@ -7,6 +7,7 @@ import csv
 import dataclasses
 import io
 import json
+import shutil
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -835,17 +836,13 @@ async def test_two_disks_that_look_the_same_are_not_mixed_up(isolated_env, tmp_p
     root.rename(tmp_path / "first disk")
     root.mkdir()
     (root / "other.txt").write_text("A file on the second disk.", encoding="utf-8")
+    # A copy of the same file on both disks proves nothing.
+    (root / sub).mkdir(exist_ok=True)
+    shutil.copy2(tmp_path / "first disk" / sub / "a.txt", root / sub / "a.txt")
     for _ in range(2):
         summary = await _watcher(container, root, tmp_path).scan_once(force=True)
         assert (summary["deleted"], len(container.document_store.list())) == (0, 3)
-        assert "2 files in" in " ".join(summary["warnings"])
-
-    # The first disk again, without one of its files. The other one shows which disk it is.
-    root.rename(tmp_path / "second disk")
-    (tmp_path / "first disk").rename(root)
-    (root / sub / "a.txt").unlink()
-    await _watcher(container, root, tmp_path).scan_once(force=True)
-    assert {doc.title for doc in container.document_store.list()} == {f"{sub}b.txt", "other.txt"}
+        assert "1 file in" in " ".join(summary["warnings"])
 
 
 @pytest.mark.asyncio
@@ -933,6 +930,38 @@ async def test_a_file_renamed_only_in_capitals_stays_the_same_document(isolated_
             await _watcher(container, root, tmp_path).scan_once(force=True)
             assert sorted("soup" in doc.text for doc in container.document_store.list()) == [False, True]
         assert "summer" in container.document_store.get(doc.id).text
+
+
+@pytest.mark.asyncio
+async def test_two_spellings_that_the_disk_takes_for_one_are_one_document(isolated_env, tmp_path: Path) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "Straße.txt").write_text("The plan for spring.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    before, = container.document_store.list()
+    one_name = (root / "Strasse.txt").exists()
+    (root / "Straße.txt").rename(root / "Strasse.txt")
+    (root / "Strasse.txt").write_text("The new plan for summer.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    after, = container.document_store.list()
+    assert "summer" in after.text
+    assert (after.id == before.id) is one_name
+
+
+@pytest.mark.asyncio
+async def test_files_of_two_watched_folders_with_one_title_stay_apart(isolated_env, tmp_path: Path) -> None:
+    _, container, _, _ = isolated_env
+    first, second = tmp_path / "docs", tmp_path / "manuals"
+    (first / "manuals").mkdir(parents=True)
+    second.mkdir()
+    (first / "manuals" / "a.txt").write_text("The pump manual.", encoding="utf-8")
+    await _watcher(container, first, tmp_path).scan_once(force=True)
+    (second / "a.txt").write_text("The boiler manual.", encoding="utf-8")
+    config = FolderWatcherConfig(watch_dirs=(first, second), stability_seconds=0.0, recursive=True)
+    for _ in range(2):
+        await FolderWatcher(container, config, manifest_path=tmp_path / "m.json", config_path=tmp_path / "c.json").scan_once(force=True)
+        assert sorted("boiler" in doc.text for doc in container.document_store.list()) == [False, True]
 
 
 @pytest.mark.asyncio
