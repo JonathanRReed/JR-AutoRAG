@@ -23,7 +23,7 @@ import asyncio
 from .answer_confidence import CAPPED_BY_NO_GENERATOR
 from .config_snapshot import get_tool_versions
 from .paths import data_path
-from .telemetry import is_provider_error_answer
+from .telemetry import NO_PROVIDER_MESSAGE, is_provider_error_answer
 
 if TYPE_CHECKING:
     from .orchestrator import Orchestrator
@@ -180,6 +180,9 @@ def unanswered_count(audit: dict[str, Any]) -> int:
 
 def _response_answered(response: dict[str, Any]) -> bool:
     """True when a model produced a non-empty answer for this question."""
+    # The app knows this best: it may add a notice to a blank reply.
+    if isinstance(response.get("answered"), bool):
+        return response["answered"]
     answer = response.get("answer")
     if not isinstance(answer, str) or not answer.strip():
         return False
@@ -203,9 +206,7 @@ def _saved_result_answered(item: TestCaseResult | dict[str, Any]) -> bool:
         return False
     if is_provider_error_answer(answer):
         return False
-    if answer.startswith("(No provider configured.)"):
-        return False
-    return True
+    return not answer.startswith(("(No provider configured.)", NO_PROVIDER_MESSAGE))
 
 
 def _run_unanswered_count(run: EvalRunResult, raw: dict[str, Any] | None = None) -> int:

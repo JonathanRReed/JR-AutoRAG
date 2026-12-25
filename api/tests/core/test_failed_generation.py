@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from datetime import UTC, datetime
+
 import pytest
 
 from app.core.cache import CacheManager
@@ -9,12 +12,15 @@ from app.core.chunking import ChunkingStrategy
 from app.core.documents import DocumentStore
 from app.core.flare import FLAREGenerator
 from app.core.gatherer import Gatherer
+from app.core.golden_eval import _response_answered
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.memory import ConversationMemory
-from app.core.orchestrator import Orchestrator
+from app.core.orchestrator import Orchestrator, _RequestRedactor
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
 from app.core.providers import ProviderError, ProviderFactory
+from app.core.query_mode import QueryMode
+from app.core.source_screening import ScreeningReport
 from app.core.telemetry import PUBLIC_PROVIDER_ERROR_MESSAGE, TelemetryStore, is_provider_error_answer
 from app.schemas.config import AppConfig, RetrievalDefaults
 
@@ -170,3 +176,51 @@ async def test_empty_model_answer_stays_empty_and_is_not_cached(tmp_path, monkey
     answered = await pipeline.ask(Provider(ANSWER))
     assert answered["answer"].strip().startswith(ANSWER)
     assert not answered.get("from_cache")
+
+
+async def test_a_blank_answer_saved_by_an_older_version_is_dropped(tmp_path, monkeypatch):
+    pipeline = Pipeline(tmp_path, monkeypatch)
+    await pipeline.ask(Provider(ANSWER))
+    conn = pipeline.disk_cache._get_conn()
+    old = json.loads(pipeline.cached()[0])
+    conn.execute("UPDATE query_cache SET result = ?", (json.dumps({**old, "answer": "  "}).encode(),))
+    conn.commit()
+
+    result = await pipeline.ask(Provider(ANSWER))
+    assert result["answer"].strip().startswith(ANSWER)
+    assert not result.get("from_cache")
+
+
+@pytest.mark.parametrize("adds", ["screening notice", "evidence model message"])
+async def test_words_the_app_adds_do_not_make_a_blank_reply_an_answer(tmp_path, monkeypatch, adds):
+    pipeline = Pipeline(tmp_path, monkeypatch)
+    if adds == "screening notice":
+        monkeypatch.setattr(ScreeningReport, "anything_withheld", property(lambda self: True))
+        monkeypatch.setattr(ScreeningReport, "notice", lambda self: "Note: 1 retrieved source was withheld.")
+    else:
+        monkeypatch.setattr("app.core.semantic_evidence.model_path", lambda: tmp_path)
+        monkeypatch.setattr(
+            "app.core.semantic_evidence.verify_claims", lambda claims, chunks: {"passed": False, "claims": 0}
+        )
+    blank = await pipeline.ask(Provider(""), query_mode=QueryMode.GROUNDED)
+
+    assert blank["answer"].strip(), "the app's own words are shown"
+    assert blank["answered"] is False
+    assert _response_answered(blank) is False
+    assert blank["metrics"]["cache_write_skipped"] == "empty_answer"
+
+    real = await pipeline.ask(Provider(ANSWER), query_mode=QueryMode.GROUNDED)
+    assert real["answered"] is True
+    assert _response_answered(real) is True
+
+
+async def test_a_question_answered_without_documents_counts_only_when_a_model_replied(tmp_path, monkeypatch):
+    pipeline = Pipeline(tmp_path, monkeypatch)
+    steps: list = []
+    for provider, answered in ((None, False), (Provider(ProviderError("down")), False), (Provider(""), False),
+                               (Provider("Hello there."), True)):
+        pipeline.orchestrator._provider = provider
+        result = await pipeline.orchestrator._generate_direct_answer(
+            "Hello?", datetime.now(UTC), steps, None, None, None, steps.append, redactor=_RequestRedactor(False),
+        )
+        assert _response_answered(result) is answered, result["answer"]

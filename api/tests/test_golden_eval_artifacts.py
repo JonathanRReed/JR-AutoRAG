@@ -492,5 +492,6 @@ async def test_blank_reply_and_no_generator_fallback_count_as_not_answered(tmp_p
     assert result.audit["golden_set"]["answered_count"] == 0
     assert unanswered_count(result.audit) == 2
     assert result.retrieval_metrics.recall_at_k == 1.0
+    assert result.retrieval_metrics.recall_at_k == 1.0
     assert "questions_answered" in gated.failed_gates
-    assert not gated.all_passed
+    assert "p95_latency" not in [check.name for check in gated.gate_checks], "no answers, so no answer time"

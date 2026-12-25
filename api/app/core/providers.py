@@ -127,16 +127,29 @@ def _extract_stream_error(data: Any) -> str | None:
     return str(err)
 
 
+def _message_text(message: Any, error: str) -> str:
+    """Text of a chat reply. Null content is a blank reply; some servers send a list of text parts."""
+    if not isinstance(message, dict) or "content" not in message:
+        raise ProviderError(error)
+    content = message["content"]
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str)
+        )
+    raise ProviderError(error)
+
+
 def _extract_ollama_chat_content(data: Any) -> str:
     """Extract reply content from Ollama /api/chat JSON, raising on missing fields."""
     if not isinstance(data, dict):
         raise ProviderError("Ollama returned an invalid reply.")
     if err_msg := _extract_stream_error(data):
         raise ProviderError(f"Ollama error: {err_msg}")
-    message = data.get("message")
-    if not isinstance(message, dict) or not isinstance(message.get("content"), str):
-        raise ProviderError("Ollama returned no reply message.")
-    return message["content"]
+    return _message_text(data.get("message"), "Ollama returned no reply message.")
 
 
 def _extract_ollama_generate_text(data: Any) -> str:
@@ -161,9 +174,7 @@ def _extract_openai_chat_content(data: Any, provider_name: str = "Provider") -> 
         raise ProviderError(f"{provider_name} returned no choices.")
     first = choices[0]
     message = first.get("message") if isinstance(first, dict) else None
-    if not isinstance(message, dict) or not isinstance(message.get("content"), str):
-        raise ProviderError(f"{provider_name} returned no reply message.")
-    return message["content"]
+    return _message_text(message, f"{provider_name} returned no reply message.")
 
 
 def _extract_openai_completion_text(data: Any, provider_name: str = "Provider") -> str:

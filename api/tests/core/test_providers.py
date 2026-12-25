@@ -165,3 +165,16 @@ async def test_genuine_empty_reply_returns_empty_string():
     assert await LMStudioProvider("http://localhost:1234", "m").chat([{"role": "user", "content": "hi"}]) == ""
     assert await OllamaProvider("http://localhost:11434", "m").chat([{"role": "user", "content": "hi"}]) == ""
     assert await OllamaProvider("http://localhost:11434", "m").complete("hi") == ""
+
+
+@pytest.mark.parametrize(("content", "expected"), [
+    (None, ""),
+    ([{"type": "text", "text": "Sixty "}, {"type": "text", "text": "days."}], "Sixty days."),
+])
+@pytest.mark.asyncio
+@respx.mock
+async def test_null_content_is_blank_and_text_parts_are_joined(content, expected):
+    respx.post("http://localhost:1234/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": content}}]})
+    )
+    assert await LMStudioProvider("http://localhost:1234", "m").chat([{"role": "user", "content": "hi"}]) == expected

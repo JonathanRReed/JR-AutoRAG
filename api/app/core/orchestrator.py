@@ -116,6 +116,7 @@ from .telemetry import (
     PipelineStep,
     Trace,
     TelemetryStore,
+    NO_PROVIDER_MESSAGE,
     is_provider_error_answer,
     pipeline_step_to_public_dict,
 )
@@ -4225,6 +4226,8 @@ For each question:
                 context_used=context,
             )
 
+        # Read before the app adds words of its own below: they are not the model's answer.
+        answer_is_empty = not answer.strip()
         semantic_status = "disabled"
         if semantic_evidence.model_path() and no_generator_reason is None:
             started = time.perf_counter()
@@ -4298,7 +4301,6 @@ For each question:
         # Before the answer, memory, trace and cache are redacted below.
         self._register_screened_sources(redactor, screening_report)
         record_step(self._source_screening_step(screening_report))
-        answer_is_empty = not answer.strip()
         if screening_report.anything_withheld:
             notice = f"\n\n{screening_report.notice()}"
             answer = f"{answer}{notice}"
@@ -4440,6 +4442,7 @@ For each question:
 
         result = {
             "answer": answer,
+            "answered": not (generation_failed or no_generator_reason or answer_is_empty),
             "chunks": chunks_out,
             "sources": citations,  # New: structured citation info
             "conflicts": conflicts_out,
@@ -4631,7 +4634,7 @@ For each question:
         }
 
         if provider is None:
-            answer = "No provider configured. Please select an LLM provider."
+            answer = NO_PROVIDER_MESSAGE
             gen_details["provider"] = "none"
             gen_details["status"] = "error"
         else:
@@ -4721,6 +4724,7 @@ Be helpful, accurate, and concise."""
 
         result = {
             "answer": answer,
+            "answered": gen_details["status"] != "error" and bool(answer.strip()),
             "chunks": [],
             "sources": [],
             "conflicts": [],
