@@ -277,10 +277,14 @@ def _load_in_background(engine_ref: weakref.ref, build: bool) -> None:
     while True:
         try:
             engine = engine_ref()
-            if engine is not None and build and not engine._closed.is_set():
+            if engine is not None and build:
                 build = False
-                engine.build()
-                engine._index_changed()
+                try:
+                    if not engine._closed.is_set():
+                        engine.build()
+                        engine._index_changed()
+                finally:
+                    engine._loader_building = False
             del engine
             if not _take_load_lock(engine_ref):
                 return
@@ -546,6 +550,7 @@ class HybridRetrievalEngine:
         self._loader_lock = threading.Lock()  # Guards the next three. Never held during a load.
         self._loader: threading.Thread | None = None
         self._loader_ending = False
+        self._loader_building = False
         self._retry_wanted = False
         self._on_index_changed: Callable[[], None] | None = None
         self._closed = threading.Event()
@@ -879,6 +884,7 @@ class HybridRetrievalEngine:
                 self._forget_failures()
             self._on_index_changed = on_index_changed
             self._loader_ending = False
+            self._loader_building = build
             # A weak reference: a waiting loader must not keep a discarded engine alive.
             self._loader = threading.Thread(
                 target=_load_in_background, args=(weakref.ref(self), build), name="autorag-model-loader", daemon=True)
@@ -3706,8 +3712,8 @@ class HybridRetrievalEngine:
 
         if top_k <= 0:
             return []
-        # With the model loaded, the loader is only making vectors, and a build does not wait for it.
-        if not self._chunks and (self._embedder is not None or not self.loading()):
+        # Build on demand unless the loader or another writer is already building the index.
+        if not self._chunks and not self._loader_building and not self._index_building:
             emit("Building retrieval index...", 0.0)
             self.build()
 

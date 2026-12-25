@@ -641,3 +641,54 @@ def test_old_sparse_and_pickle_files_are_removed_with_and_without_embedder(world
     assert not kw_engine.load_index()
     assert not any(file.exists() for file in legacy)
     assert all(file.exists() for file in bystanders)
+
+
+def test_query_builds_while_reranker_loads_and_does_not_double_build_on_start_loading(world, tmp_path):
+    store, _, _, monkeypatch = world
+    reranker_id = next(m.model_id for m in model_store.LIGHT_MODELS.values() if not m.dimensions)
+    loading_started, release_reranker = threading.Event(), threading.Event()
+
+    def slow_reranker(model_id):
+        loading_started.set()
+        assert release_reranker.wait(10)
+        return type("R", (), {"model_id": model_id, "predict": lambda self, pairs: [0.5] * len(pairs)})()
+
+    monkeypatch.setattr(hybrid_retrieval, "load_reranker", slow_reranker)
+    kw_engine = HybridRetrievalEngine(
+        store,
+        HybridConfig(embedding_model="", reranker_model=reranker_id, use_reranking=True),
+        persist_path=None,
+        load_models=False,
+    )
+    kw_engine.start_loading()
+    assert loading_started.wait(10)
+    hits = ask(kw_engine, "bread yeast")
+    release_reranker.set()
+    assert kw_engine.wait_for_models(10)
+    assert hits and "yeast" in hits[0].document.text
+
+    dense_engine = make(store, tmp_path, load_models=True)
+    builds = 0
+    build_entered, release_build = threading.Event(), threading.Event()
+    real_build = dense_engine._build_index
+
+    def slow_build(*args, **kwargs):
+        nonlocal builds
+        builds += 1
+        build_entered.set()
+        assert release_build.wait(10)
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(dense_engine, "_build_index", slow_build)
+    dense_engine.start_loading(build=True)
+    assert build_entered.wait(10)
+    query_done = threading.Event()
+    query_thread = threading.Thread(target=lambda: (ask(dense_engine, "bread yeast"), query_done.set()))
+    query_thread.start()
+    query_done.wait(0.2)
+    release_build.set()
+    query_thread.join(10)
+    assert not query_thread.is_alive()
+    assert dense_engine.wait_for_models(10)
+    assert builds == 1
+    assert "yeast" in ask(dense_engine, "bread yeast")[0].document.text
