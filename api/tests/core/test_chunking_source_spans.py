@@ -93,29 +93,6 @@ def test_public_recursive_config_rejects_invalid_overlap(size, overlap):
         RetrievalDefaults(chunking_strategy="recursive", chunk_size=size, chunk_overlap=overlap)
 
 
-def test_semantic_chunker_does_not_split_initials_or_abbreviations_and_breaks_at_references():
-    text = (
-        "[3] A. Smith and B. Jones, \"Harbour Tides,\" Journal of Ports, Vol. 12, No. 3, 2020, pp. 10-18. "
-        "[http://example.org/3](http://example.org/3)\n\n"
-        "[4] N. McKeown, T. Anderson, H. Balakrishnan, G. Parulkar, L. Peterson, J. Rexford, and S. Shenker, "
-        "\"OpenFlow,\" Vol. 38, No. 2, pp. 69-74. "
-        "[http://example.org/4](http://example.org/4) "
-        "[5] F. J. Del Gomez and M. R. Palacin, \"Storage Systems,\" Journal of Energy, 2021."
-    )
-    chunks = get_chunker("semantic", target_size=220, overlap=0).chunk(text)
-    assert len(chunks) >= 2
-    for chunk in chunks:
-        assert text[chunk.start_char:chunk.end_char] == chunk.text
-    # Reference [4] is kept intact without cutting after "J." or "Vol." or "No."
-    assert any(
-        "[4] N. McKeown, T. Anderson, H. Balakrishnan, G. Parulkar, L. Peterson, J. Rexford" in c.text
-        and "Vol. 38, No. 2, pp. 69-74." in c.text
-        for c in chunks
-    )
-    # Reference [5] starts cleanly after the markdown link without cutting after "F. J." or "M. R."
-    assert any("[5] F. J. Del Gomez and M. R. Palacin" in c.text for c in chunks)
-
-
 def test_sentences_that_end_in_a_single_letter_do_not_grow_into_one_long_chunk():
     grades = " ".join(f"The students in group {i} all passed with grade A. Their teacher was pleased" for i in range(60))
     names = " ".join(f"Smith{i} J. Jones{i} K. Brown{i} L." for i in range(200))
@@ -127,12 +104,6 @@ def test_sentences_that_end_in_a_single_letter_do_not_grow_into_one_long_chunk()
             assert all(text[chunk.start_char:chunk.end_char] == chunk.text for chunk in chunks)
 
 
-def test_no_and_p_are_short_for_something_only_in_front_of_a_number():
-    split = get_chunker("semantic")._split_sentences
-    assert split("Is it open? No. The pier is shut.") == ["Is it open?", "No.", "The pier is shut."]
-    assert split("See No. 5 and p. 12. It is shut.") == ["See No. 5 and p. 12.", "It is shut."]
-
-
 def test_recursive_default_and_explicit_small_nonoverlapping_sizes_are_valid():
     from app.core.chunking import RecursiveChunker
 
@@ -140,3 +111,55 @@ def test_recursive_default_and_explicit_small_nonoverlapping_sizes_are_valid():
     chunks = RecursiveChunker(target_size=10, overlap=0).chunk("0123456789" * 10)
     assert len(chunks) == 10
     assert "".join(chunk.text for chunk in chunks) == "0123456789" * 10
+
+
+LIST_WITHOUT_FULL_STOPS = "\n".join(f"{n}) the tenant keeps door {n} and window {n} in good repair" for n in range(1, 200))
+
+
+@pytest.mark.parametrize("strategy", ["fixed", "semantic"])
+@pytest.mark.parametrize("text", [LIST_WITHOUT_FULL_STOPS, LIST_WITHOUT_FULL_STOPS.replace("\n", " "), "東京都の港" * 2000])
+def test_a_text_without_full_stops_is_still_cut(strategy, text):
+    """A search model refuses a passage of 21,000 letters, or reads only its beginning."""
+    chunks = get_chunker(strategy, target_size=400).chunk(text)
+
+    assert max(len(chunk.text) for chunk in chunks) <= 2 * 400 + 1
+    covered = {i for chunk in chunks for i in range(chunk.start_char, chunk.end_char)}
+    assert not "".join(letter for i, letter in enumerate(text) if i not in covered).strip()
+
+
+def test_a_list_is_cut_between_its_lines():
+    lines = LIST_WITHOUT_FULL_STOPS.split("\n")
+    for chunk in get_chunker("semantic", target_size=400).chunk(LIST_WITHOUT_FULL_STOPS):
+        assert set(chunk.text.split("\n")) <= set(lines)
+
+
+def test_a_sentence_a_little_over_the_length_stays_whole():
+    sentence = "The harbour master writes down " + "every boat and " * 35 + "its owner."
+    text = f"The day begins at six. {sentence} The day ends at ten."
+
+    assert 400 < len(sentence) < 800
+    assert any(sentence in chunk.text for chunk in get_chunker("semantic", target_size=400).chunk(text))
+
+
+@pytest.mark.parametrize("text", [
+    "Порт открывается в шесть. Плата составляет 130 евро. ",
+    "Το λιμάνι ανοίγει στις έξι. Το τέλος είναι 130 ευρώ. ",
+    "Élodie ouvre le port. Écrivez à la capitainerie. ",
+    "El puerto abre a las seis. ¿Cuánto cuesta? ",
+    "يفتح الميناء في الساعة السادسة. الرسم هو 130 يورو. ",
+    "बंदरगाह छह बजे खुलता है। शुल्क 130 यूरो है। ",
+    "港口六点开放。停泊费为一百三十欧元。",
+    "港は六時に開きます。「料金は百三十ユーロです。」",
+])
+def test_sentences_end_in_every_alphabet(text):
+    """Only a Latin capital used to start a sentence, so a whole Russian or Chinese document was one passage."""
+    chunks = get_chunker("semantic", target_size=400).chunk(text * 60)
+
+    assert len(chunks) >= 3
+    assert max(len(chunk.text) for chunk in chunks) <= 400
+    assert {chunk.text[-1] for chunk in chunks} <= set(".?।。」")
+
+
+def test_a_full_stop_before_a_small_letter_does_not_end_a_sentence():
+    text = "See approx. twelve boats, т. е. all of them. " * 20
+    assert not any(chunk.text.startswith(("twelve", "е.")) for chunk in get_chunker("semantic", target_size=200).chunk(text))

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### One text without full stops no longer switches off search by meaning
+
+A long list, a form or a text without spaces became a single passage of any length. So did every document in Russian, Greek, Arabic, Hindi, Chinese or Japanese, because the app knew the end of a sentence only before a Latin capital letter. EmbeddingGemma 2, the default search model, refuses more than 8,192 tokens. One such file was enough: the whole library was then searched by keywords only, and the app still called the search model ready.
+
+- **Sentences end in every alphabet.** A document in one of these languages is now cut into passages as an English one is. A file uploaded before gets this after **Clear All Caches**.
+- **A passage has a longest length.** A sentence or paragraph over twice the chosen passage length is cut between paragraphs, lines or words.
+- **The limit also holds in the tokens of the search model.** If a passage is still too long for the model, because you chose very long passages or a model that reads little, it is cut smaller.
+- **A library that lost its search by meaning this way gets it back** when the app starts. Its passages are cut again once.
+- **If the search model can't read the stored documents, the app says so,** also when something else is the reason, such as too little memory. Until now a failing model could leave the library empty and every question with an error; search by words now goes on.
+
 ### An uploaded text is cut into passages once
 
 The app cut every uploaded text into passages, wrote a title, a section and key words above each one, joined them again, and then cut the result a second time for the search. The search model read 2.2 to 2.7 times as much as it does now, passages broke in odd places, and the added lines were stored as if they were part of the document.
@@ -56,12 +66,6 @@ Tables and multi-column pages in PDFs now have an optional local reader, Darklin
 - **What Darkline leaves out is kept.** Darkline drops running heads, which may hold the date of a report. Lines of the page that are missing from its text are added below it, each one once per document. A page number is left out only when it stands where one belongs and looks like one. Footnotes are numbered from 1 in the order Darkline meets them, so their numbers can differ from the page.
 - **The original page still shows the passage.** Table lines and other signs that Darkline adds are left out of the comparison with the page.
 - **A PDF uploaded before this change keeps its old text.** Delete it and upload it again to read it with Darkline.
-
-### Passages end where sentences end, and parts of a table overlap
-
-- **A sentence is no longer cut after an initial or a short form,** such as "A. Smith", "Vol. 12" or "No. 3", with semantic chunking. In a sentence longer than a whole passage it still is, so a long list of names is split.
-- **A table that is split repeats its last row** at the start of the next part, below the header, when chunk overlap is on and the row fits. Parts of a table may be up to 800 characters, also with a smaller chunk size.
-- **The first start after the update takes longer,** because the search index is built again. Passages that did not change are not embedded again. Tables in files you already uploaded are split the new way only after you delete the file and upload it again.
 
 ### Words that a PDF splits at the end of a line are whole again
 

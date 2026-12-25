@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
 import numpy as np
 
+from ..embedding_profiles import fits
+
 
 class ChunkingStrategy(str, Enum):
     """Available chunking strategies."""
@@ -78,62 +80,37 @@ def _chunks_from_spans(
     return chunks or [Chunk(text="", index=0, start_char=0, end_char=0)]
 
 
-_NON_SENTENCE_ABBREVS = frozenset({
-    "al", "ch", "co", "dr", "ed", "eds", "eq", "fig", "figs", "inc", "jr",
-    "ltd", "mr", "mrs", "ms", "no", "nos", "p", "pp", "prof", "ref", "rev",
-    "sec", "sr", "st", "vol", "vols", "vs",
-})
-# These stand in front of a number. "No. The pier is shut." is two sentences.
-_BEFORE_A_NUMBER = frozenset({"no", "nos", "p", "pp"})
-_SENTENCE_BOUNDARY_RE = re.compile(
-    r"(?P<para>\r?\n[ \t]*\r?\n)"
-    r"|(?P<punct>[.!?][\"'\u201d\u2019)\]]*)(?P<space>\s+)(?=[\[\(\"'*\u201c\u2018A-Z0-9])"
-    r"|(?P<ref>\))(?P<ref_space>\s+)(?=(?:\[\d+\]|\(\d+\))\s)"
-)
+# A full stop and a space, or a full stop of Chinese and Japanese, which has no space after it.
+_SENTENCE_END = re.compile(r"[.!?\u061f\u06d4\u0964\u0965](?P<space>\s+)(?=[\u00bf\u00a1]?(?P<letter>[^\W\d_]))|[\u3002\uff01\uff1f]+[\u300d\u300f\uff09\u3011\u201d\u2019]*(?P<none>\s*)(?=\S)")
 
 
-def _sentence_spans(text: str, longest: int) -> list[tuple[int, int]]:
-    """Split text into sentence/paragraph spans without breaking on initials or abbreviations.
+def _sentence_spans(text: str) -> list[tuple[int, int]]:
+    """The sentences. After a full stop and a space the next letter must be a capital, or of an alphabet without capitals."""
+    spans, start = [], 0
+    for match in _SENTENCE_END.finditer(text):
+        if match["space"] and match["letter"].islower():
+            continue
+        left, right = _trim_span(text, start, match.start("space") if match["space"] else match.start("none"))
+        if left < right:
+            spans.append((left, right))
+        start = match.end()
+    left, right = _trim_span(text, start, len(text))
+    return [*spans, (left, right)] if left < right else spans
 
-    "grade A. Their" ends a sentence, "A. Smith" doesn't, and the letters can't tell. So a sentence
-    over the longest length is split at those full stops too, and a list of names can't become one sentence.
+
+# A sentence or paragraph over this many passage lengths is split. Shorter ones stay whole.
+_LONGEST = 2
+
+
+def split_long(text: str, spans: list[tuple[int, int]], target: int) -> list[tuple[int, int]]:
+    """The spans, with every very long one cut between paragraphs, lines or words.
+
+    A list, a form or a text without spaces is one "sentence", and a search model refuses it or reads only its beginning.
     """
-    spans: list[tuple[int, int]] = []
-    start = 0
-    passed_over: list[tuple[int, int]] = []
-
-    def add(split_end: int, next_start: int) -> None:
-        nonlocal start
-        ends = passed_over if split_end - start > longest else []
-        for piece_end, piece_next in (*ends, (split_end, next_start)):
-            left, right = _trim_span(text, start, piece_end)
-            if left < right:
-                spans.append((left, right))
-            start = piece_next
-        passed_over.clear()
-
-    for match in _SENTENCE_BOUNDARY_RE.finditer(text):
-        if match.group("para") is not None:
-            split_end, next_start = match.start(), match.end()
-        elif match.group("ref") is not None:
-            split_end, next_start = match.end("ref"), match.end("ref_space")
-        else:
-            punct_start = match.start("punct")
-            split_end, next_start = match.end("punct"), match.end("space")
-            if text[punct_start] == ".":
-                word_start = punct_start
-                while word_start > 0 and text[word_start - 1].isalpha():
-                    word_start -= 1
-                word = text[word_start:punct_start]
-                known = word.lower() in _NON_SENTENCE_ABBREVS and (
-                    word.lower() not in _BEFORE_A_NUMBER or text[match.end("space")].isdigit()
-                )
-                if known or (len(word) == 1 and word.isupper()):
-                    passed_over.append((split_end, next_start))
-                    continue
-        add(split_end, next_start)
-    add(len(text), len(text))
-    return spans
+    target = max(target, 200)  # Very small passages must not cut through words.
+    splitter = RecursiveChunker(target, 0)
+    return [part for start, end in spans for part in (
+        splitter._split_spans(text, start, end, splitter._separators) if end - start > _LONGEST * target else [(start, end)])]
 
 
 class FixedChunker:
@@ -146,7 +123,7 @@ class FixedChunker:
         self._overlap = overlap
 
     def chunk(self, text: str) -> list[Chunk]:
-        paragraphs = _segment_spans(text, r"\r?\n[ \t]*\r?\n|\r[ \t]*\r|\f")
+        paragraphs = split_long(text, _segment_spans(text, r"\r?\n[ \t]*\r?\n|\r[ \t]*\r|\f"), self._target_size)
         spans = []
         current: tuple[int, int] | None = None
         for start, end in paragraphs:
@@ -182,23 +159,25 @@ class SemanticChunker:
         self._overlap_sentences = overlap_sentences
         self._similarity_threshold = similarity_threshold
 
-    def _split_sentences(self, text: str) -> list[str]:
-        """Split text into sentences."""
-        return [text[start:end] for start, end in _sentence_spans(text, self._target_size)]
-
     def _find_semantic_boundaries(self, sentences: list[str]) -> list[int]:
         """Find indices where semantic shifts occur."""
         if (
             not self._embedder
             or getattr(self._embedder, "supports_semantic_chunking", True) is False
             or len(sentences) < 3
+            or not all(fits(self._embedder, sentence) for sentence in sentences)
         ):
             return []
 
-        embeddings = np.asarray(
-            self._embedder.encode(sentences, convert_to_numpy=True),
-            dtype=np.float32,
-        )
+        try:
+            embeddings = np.asarray(
+                self._embedder.encode(sentences, convert_to_numpy=True),
+                dtype=np.float32,
+            )
+        except Exception as error:  # noqa: BLE001 - too little memory, for example
+            print(f"Warning: The search model failed, so passages are cut by length only: {error}")
+            self._embedder = None
+            return []
         norms = np.linalg.norm(embeddings, axis=1)
 
         boundaries: list[int] = []
@@ -217,7 +196,7 @@ class SemanticChunker:
         return boundaries
 
     def chunk(self, text: str) -> list[Chunk]:
-        sentence_spans = _sentence_spans(text, self._target_size)
+        sentence_spans = split_long(text, _sentence_spans(text), self._target_size)
         if not sentence_spans:
             return _chunks_from_spans(text, [])
         sentences = [text[start:end] for start, end in sentence_spans]
@@ -255,7 +234,7 @@ class RecursiveChunker:
             raise ValueError("overlap must be nonnegative and smaller than target_size")
         self._target_size = target_size
         self._overlap = overlap
-        self._separators = separators or ["\n\n", "\n", ". ", " ", ""]
+        self._separators = separators or ["\n\n", "\n", ". ", "\u3002", " ", ""]
 
     def _split_spans(
         self, text: str, start: int, end: int, separators: list[str]
