@@ -373,3 +373,20 @@ def test_an_exam_that_stopped_halfway_stays_unfinished_after_a_restart(container
     finish(container.exam.job)
     seen = client.get("/exam").json()
     assert seen["unfinished"] == "" and seen["sealed"]["ready"] is True and seen["counts"]["active"] >= 70
+
+
+def test_a_question_with_two_answers_in_the_documents_is_dropped(container, model):
+    from app.core.documents import Document
+
+    fill(container, 6)
+    text = container.document_store.get("doc000").text
+    names = {" ".join(line.split()[1:3]) for line in text.split("\n\n")}
+    other = text
+    for person in ("Almeida", "Brandt", "Castellan", "Dvorak", "Eriksen", "Farkas", "Grimaldi", "Haugen", "Ibsen", "Jankowski"):
+        other = other.replace(f"engineer {person}", "engineer Zellweger")
+    container.document_store.upsert(Document(id="other", title="Another view", text=other, metadata={}))
+    container.retrieval_engine.build()
+    finish(container.exam.build(20))
+    with_answer = [q for q in container.exam.store.questions(status=None) if q.answer]
+    assert with_answer and not any(name in q.text for q in with_answer for name in names)
+    assert "Your documents give more than one answer." in container.exam.store.skipped_passages()

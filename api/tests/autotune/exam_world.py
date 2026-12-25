@@ -76,6 +76,13 @@ class FakeModel:
                 "keyword": f"{name} engineer",
                 "missing": f"What did the {name} cost to paint?",
             }
+        if fields == {"answer"}:
+            return {"answer": "NOT FOUND"}
+        if "found" in fields:
+            question = prompt.split("Question: ")[-1].split("\n")[0]
+            bodies = re.split(r"SOURCE \[\d+\][^\n]*\n", prompt)[1:]
+            return {"found": [{"passage": n, "answer": m.group(3)} for n, body in enumerate(bodies, 1)
+                              for m in _FACT.finditer(body) if m.group(1) in question]}
         if "answers" in fields:
             asked = re.findall(r"^\d+\. (.+)$", prompt.split("Questions:\n")[1], re.M)
             return {"answers": [

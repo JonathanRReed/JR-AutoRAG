@@ -22,7 +22,7 @@ from . import job as jobs
 from .job import ExamError, Job
 from .judge import Decider, model_decider, rule_on
 from .model import LocalModel, NoReply, Passage, local_model
-from .scoring import FOUND_WITHIN, clusters, found, pool, score
+from .scoring import FOUND_WITHIN, clusters, covers, found, pool, score
 from .setups import DEPTH, Bench, Searcher, Setup, candidates, milliseconds, ready_for_exam, ready_to_tune, with_setup
 from .spans import content_words, find_all, find_quote, forget_texts, has_answer, own_words, sentences, share
 from .stats import (
@@ -42,6 +42,7 @@ from .store import Changes, ExamStore, Gold, Question
 from .writer import (
     Source,
     answers_from,
+    disputed,
     linked_pairs,
     not_repeated,
     sample_passages,
@@ -262,23 +263,23 @@ class Exam:
             return None
         return [d.id for d in self._container.document_store.list() if d.id != question.origin_document_id]
 
-    async def _answered_elsewhere(
-        self, job: Job, searcher: Searcher, question: Question, decider: Decider, within: list[str] | None
-    ) -> list[Gold] | None:
-        """Passages that answer a question meant to be unanswerable. None when nobody could tell.
-
-        Looks with keywords alone, with meaning alone and with live search, so
-        a miss by one kind of search is not taken for a missing answer.
-        """
+    async def _look_everywhere(self, searcher: Searcher, text: str, within: list[str] | None) -> list[Passage]:
+        """The top passages of live search, keywords alone and meaning alone, so a miss by one kind is no miss."""
         seen: dict[tuple[str, int, int], Passage] = {}
         for routing in (
             {},
             {"dense_weight": 0.0, "sparse_weight": 1.0, "use_reranking": False},
             {"dense_weight": 1.0, "sparse_weight": 0.0, "literal_weight": 0.0, "use_reranking": False},
         ):
-            for hit in self._own(await searcher.search(question.text, 4, within, **routing))[:4]:
+            for hit in self._own(await searcher.search(text, 4, within, **routing))[:4]:
                 seen.setdefault((hit.document_id, hit.start, hit.end), hit)
-        passages = list(seen.values())[:8]
+        return list(seen.values())[:8]
+
+    async def _answered_elsewhere(
+        self, job: Job, searcher: Searcher, question: Question, decider: Decider, within: list[str] | None
+    ) -> list[Gold] | None:
+        """Passages that answer a question meant to be unanswerable. None when nobody could tell."""
+        passages = await self._look_everywhere(searcher, question.text, within)
         rulings = await rule_on(job, question.text, question.answer, passages, decider)
         gold = [
             self._located(Gold(0, p.document_id, p.text[slice(*r.span)], r.by))
@@ -287,6 +288,15 @@ class Exam:
         if gold:
             return gold
         return None if any(r is None for r in rulings) else []
+
+    async def _why_not(self, job: Job, searcher: Searcher, model: LocalModel, question: Question) -> str:
+        """Why a new question has no one right answer in the documents, or empty."""
+        gold = [self._located(g) for g in question.gold]
+        others = [p for p in await self._look_everywhere(searcher, question.text, None) if not any(covers(p, g) for g in gold)]
+        verdict = await disputed(job, model, question.text, question.answer, others)
+        if verdict is None:
+            return "The model did not reply in the right form."
+        return "Your documents give more than one answer." if verdict else ""
 
     # --- building ---
 
@@ -313,8 +323,8 @@ class Exam:
         if len(self.store.get("sealed_uses", [])) >= SEALED_USES:
             self.store.retire_sealed()
 
-    def _save_new(self, questions: Sequence[Question], existing: Iterable[Question]) -> int:
-        kept = not_repeated(questions, existing)
+    def _save_new(self, questions: Sequence[Question]) -> int:
+        kept = not_repeated(questions, self.store.questions(status=None))
         with self.store.writing():
             for q in kept:
                 side = self.store.side(q.documents)
@@ -375,13 +385,15 @@ class Exam:
             side = self.store.side([source.id])
             need_refusal = self._too_few_refusals(side)
             questions = [q for q in draft.questions if not self._private(f"{q.text} {q.answer}")]
+            if questions and (why := await self._why_not(job, searcher, model, questions[0])):
+                questions, draft.dropped = [], why
             if need_refusal and draft.missing and not self._private(draft.missing):
                 await self._add_missing(job, searcher, decider, model, source, draft.missing)
                 need_refusal = self._too_few_refusals(side)
             if need_refusal and questions:
                 await self._hold_out(job, searcher, decider, source, questions)
             with self.store.writing():
-                saved = self._save_new(questions, self.store.questions())
+                saved = self._save_new(questions)
                 self.store.finish_passage(
                     place, "written" if saved else "dropped",
                     "" if saved else draft.dropped or "It repeated another question or held personal data.")
@@ -394,7 +406,7 @@ class Exam:
             origin_document_id=source.id, writer=model.name,
         )
         if await self._answered_elsewhere(job, searcher, question, decider, None) == []:
-            self._save_new([question], self.store.questions())
+            self._save_new([question])
 
     async def _hold_out(
         self, job: Job, searcher: Searcher, decider: Decider, source: Source, questions: list[Question]
@@ -428,7 +440,7 @@ class Exam:
             tried.add(key)
             self.store.set("tried_pairs", sorted(tried))
             if question is not None and not self._private(f"{question.text} {question.answer}"):
-                have += self._save_new([question], questions)
+                have += self._save_new([question])
 
     # --- the user's own questions ---
 

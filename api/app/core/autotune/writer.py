@@ -13,8 +13,8 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from ..directive_detector import detect_assistant_directives
 from ..prompt_guard import ThreatLevel, get_prompt_guard
+from ..source_screening import scan_document_text
 from .job import Job
 from .model import LocalModel, Passage, text_of
 from .spans import (
@@ -27,6 +27,7 @@ from .spans import (
     passages,
     same_answer,
     same_question,
+    sentences,
     share,
     stands_alone,
 )
@@ -56,10 +57,15 @@ class Draft:
     dropped: str = ""
 
 
-def _gives_orders(text: str) -> bool:
-    """Text written to steer a model, by the same two checks documents go through."""
-    return detect_assistant_directives(text).detected or get_prompt_guard().get_threat_level(text) in (
+def gives_orders(text: str, title: str = "") -> bool:
+    """Text written to steer a model, by the same two checks documents go through, also under any markup."""
+    return scan_document_text(text, title, True).detected or get_prompt_guard().get_threat_level(f"{title}\n{text}") in (
         ThreatLevel.HIGH, ThreatLevel.CRITICAL)
+
+
+def _place_gives_orders(source: Source, start: int, end: int) -> bool:
+    """Reads a little past both ends, because an order can stand across the cut between two passages."""
+    return gives_orders(source.text[max(0, start - 200) : end + 200], source.title)
 
 
 def sample_passages(
@@ -92,7 +98,7 @@ def sample_passages(
             while free:
                 start, end = free.pop()
                 text = source.text[start:end]
-                if private(text) or _gives_orders(text) or not pieces.add(text):
+                if private(text) or _place_gives_orders(source, start, end) or not pieces.add(text):
                     continue
                 chosen.append((source.id, start, end))
                 counts[source.id] += 1
@@ -127,8 +133,10 @@ Do not put the answer in any question."""
 
 
 async def write(job: Job, model: LocalModel, source: Source, place: tuple[str, int, int]) -> Draft:
-    """Two calls: one to write, one to check."""
+    """One call to write, one to check, and one per question to see that it needs the document at all."""
     _, start, end = place
+    if _place_gives_orders(source, start, end):
+        return Draft([], dropped="The passage speaks to the model.")
     text = source.text[start:end]
     passage = Passage(source.id, source.title, start, end, text, source.trust)
     reply = await model.ask(job, _WRITE_TASK, [passage], _WRITE_REQUEST, _WRITE_SCHEMA)
@@ -136,7 +144,7 @@ async def write(job: Job, model: LocalModel, source: Source, place: tuple[str, i
         return Draft([], dropped="The model did not reply in the right form.")
     missing = text_of(reply.get("missing"), 200)
     # A line lifted from the passage is something the passage says, not something it leaves open.
-    if not asks(missing) or not stands_alone(missing) or _gives_orders(missing) or find_quote(text, missing):
+    if not asks(missing) or not stands_alone(missing) or gives_orders(missing) or find_quote(text, missing):
         missing = ""
     answer = text_of(reply.get("answer"), 160)
     span = find_quote(text, text_of(reply.get("quote"), 700))
@@ -149,6 +157,9 @@ async def write(job: Job, model: LocalModel, source: Source, place: tuple[str, i
     questions, why = _kept_wordings(reply, ("natural", "reworded", "keyword"), answer, quote)
     if questions:
         questions, why = await _round_trip(job, model, source, quote, answer, questions)
+    for _, wording in questions:
+        if why := await _needs_no_document(job, model, wording, answer):
+            return Draft([], missing, why)
     if not questions:
         return Draft([], missing, why)
     fact_id = uuid.uuid4().hex
@@ -171,7 +182,7 @@ def _kept_wordings(
         wording = text_of(reply.get(style), 200)
         if not wording:
             continue
-        if _gives_orders(wording) or (style != "keyword" and not asks(wording)):
+        if gives_orders(wording) or (style != "keyword" and not asks(wording)):
             why = "The question reads like an instruction."
         elif not stands_alone(wording):
             why = "The question makes no sense without the passage."
@@ -181,8 +192,8 @@ def _kept_wordings(
             why = "The question is not about the quote."
         elif style == "keyword" and len(wording.split()) > 9:
             why = "The keyword version is a full sentence."
-        elif any(wording.casefold() == other.casefold() for _, other in kept):
-            why = "No usable question."
+        elif any(content_words(wording) == content_words(other) for _, other in kept):
+            why = "No usable question."  # The same one, but for punctuation and little words.
         else:
             kept.append((style, wording))
     return kept, why
@@ -197,6 +208,67 @@ async def _round_trip(
     )
     kept = [q for q, reply in zip(questions, given, strict=True) if reply and same_answer(answer, reply)]
     return kept, "The quote alone does not answer the question."
+
+
+async def _needs_no_document(job: Job, model: LocalModel, question: str, answer: str) -> str:
+    """Why a question tests what the model already knows and not the search. Empty when it does not."""
+    reply = await model.ask(
+        job, "You answer questions from what you already know.", [],
+        f"Question: {question}\nGive the short answer you think is right. If you have no idea, the answer is {NOT_FOUND}.",
+        {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}, max_tokens=60)
+    given = _read(reply.get("answer")) if reply else None
+    if given is None:
+        return "The model did not reply in the right form."
+    return "The model knows the answer without your documents." if same_answer(answer, given) else ""
+
+
+_OTHERS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "found": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"passage": {"type": "integer"}, "answer": {"type": "string"}},
+                "required": ["passage", "answer"],
+            },
+        }
+    },
+    "required": ["found"],
+}
+
+
+async def disputed(job: Job, model: LocalModel, question: str, answer: str, passages: Sequence[Passage]) -> bool | None:
+    """Whether one of these passages gives another answer to the question. None when the model gave no usable reply."""
+    subject = content_words(question) - content_words(answer)
+    names = {w for word in question.split()[1:] if word[:1].isupper() for w in content_words(word)}
+
+    def about(text: str, title: str) -> bool:
+        told = content_words(f"{title} {text}")
+        return names <= told and share(subject, told) >= 0.5
+
+    near = [p for p in passages if about(p.text, p.title) and not gives_orders(p.text, p.title)]
+    if not near:
+        return False
+    reply = await model.ask(
+        job, "You collect every answer that a set of passages gives to one question, also when they disagree.", near,
+        f"Question: {question}\nFor every passage that answers this exact question, give "
+        '{"passage": number, "answer": "the short answer, copied word for word from that passage"}. '
+        "Leave out passages about something else. If none answers it, return an empty list.",
+        _OTHERS_SCHEMA)
+    if reply is None or not isinstance(reply.get("found"), list):
+        return None
+    for item in reply["found"]:
+        number = item.get("passage") if isinstance(item, dict) else None
+        if not isinstance(number, int) or not 1 <= number <= len(near):
+            continue
+        passage, given = near[number - 1], text_of(item.get("answer"), 160)
+        # Only what the passage says about this very subject counts, whatever the model claims.
+        said = any(has_answer(passage.text[slice(*s)], given) and about(passage.text[slice(*s)], passage.title)
+                   for s in sentences(passage.text))
+        if given and said and not (same_answer(answer, given) or same_answer(given, answer)):
+            return True
+    return False
 
 
 async def answers_from(job: Job, model: LocalModel, passages: Sequence[Passage], questions: Sequence[str]) -> list[str | None]:
@@ -287,7 +359,7 @@ async def write_pair(
     wording, answer = text_of(reply.get("question"), 250), text_of(reply.get("answer"), 160)
     if (
         not wording or not answer or not asks(wording) or not stands_alone(wording) or has_answer(wording, answer)
-        or _gives_orders(wording)
+        or gives_orders(wording) or any(gives_orders(p.text, p.title) for p in shown)
         or not any(has_answer(g.quote, answer) for g in golds)
         or any(find_quote(g.quote, text_of(reply.get(key), 700)) is None
                for g, key in zip(golds, ("quote_1", "quote_2"), strict=True))
@@ -298,7 +370,7 @@ async def write_pair(
         return None
     holder = next(p for p in shown if has_answer(p.text, answer))
     from_one = (await answers_from(job, model, [holder], [wording]))[0]
-    if from_one is None or same_answer(answer, from_one):
+    if from_one is None or same_answer(answer, from_one) or await _needs_no_document(job, model, wording, answer):
         return None
     return Question(
         text=wording, style="two_passage", answer=answer, fact_id=uuid.uuid4().hex, split=a.split,

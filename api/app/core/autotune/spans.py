@@ -115,14 +115,52 @@ def find_quote(text: str, quote: str) -> Span | None:
     return next(iter(find_all(text, quote)), None)
 
 
+_ARTICLES = frozenset({"a", "an", "the"})
+_HYPHEN = "-\u2010\u2011"
+_COMPOUND = re.compile(rf"\w+(?:[{_HYPHEN}]\w+)+")
+# What ends a sentence, or a paragraph that has no full stop.
+_BREAK = re.compile(r"[.!?][\"'”’)\]]*\s|\n[ \t]*\n")
+
+
+def _pieces(text: str) -> list[tuple[str, int, int]]:
+    """Each word with its place, without articles."""
+    found = [(m.group().casefold().replace("’", "'").removesuffix("'s"), *m.span()) for m in _WORD.finditer(text)]
+    return [piece for piece in found if piece[0] not in _ARTICLES]
+
+
+def _part_of_a_word(text: str, start: int, end: int) -> bool:
+    """Whether a hyphen or a decimal point ties these words to more, as "toxic" in "non-toxic" or "3" in "1.3"."""
+    before, after = text[max(0, start - 2) : start], text[end : end + 2]
+    return (
+        len(before) == 2 and (before[1] in _HYPHEN and before[0].isalnum() or before[1] in ".," and before[0].isdigit()
+                              and text[start].isdigit())
+        or len(after) == 2 and (after[0] in _HYPHEN and after[1].isalnum() or after[0] in ".," and after[1].isdigit()
+                                and text[end - 1].isdigit())
+    )
+
+
 def has_answer(text: str, answer: str) -> bool:
-    """The answer's words stand together in the text, and all its numbers are there."""
-    wanted = [w for w in words(answer) if w not in {"a", "an", "the"}]
+    """The answer stands in the text as whole words within one sentence, and all its numbers are there."""
+    wanted = _pieces(answer)
     if not wanted or not numbers(answer) <= numbers(text):
         return False
-    present = [w for w in words(text) if w not in {"a", "an", "the"}]
+    present = _pieces(text)
     size = len(wanted)
-    return any(present[i : i + size] == wanted for i in range(len(present) - size + 1))
+    # An answer such as "Dr. Brandt" holds a full stop of its own.
+    stops = [bool(_BREAK.search(answer[a[2] : b[1]])) for a, b in zip(wanted, wanted[1:], strict=False)]
+    for i in range(len(present) - size + 1):
+        here = present[i : i + size]
+        if [p[0] for p in here] != [w[0] for w in wanted] or _part_of_a_word(text, here[0][1], here[-1][2]):
+            continue
+        if all(stop or not _BREAK.search(text[a[2] : b[1]]) for a, b, stop in zip(here, here[1:], stops, strict=False)):
+            return True
+    return False
+
+
+def _cuts_a_compound(whole: str, part: str) -> bool:
+    """Whether ``part`` has only a piece of a hyphenated word in ``whole``: "toxic" is not "non-toxic"."""
+    there = set(words(part))
+    return any(there & pieces and not pieces <= there for pieces in (set(words(c)) for c in _COMPOUND.findall(whole)))
 
 
 def same_answer(expected: str, given: str) -> bool | None:
@@ -133,6 +171,8 @@ def same_answer(expected: str, given: str) -> bool | None:
         return False
     if has_answer(given, expected) or has_answer(expected, given):
         return True
+    if _cuts_a_compound(expected, given) or _cuts_a_compound(given, expected):
+        return False
     left, right = content_words(expected), content_words(given)
     if not left or not right:
         return None
