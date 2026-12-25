@@ -318,3 +318,16 @@ async def test_stream_with_end_mark_and_no_finish_reason_counts_as_complete():
     ollama = OllamaProvider("http://localhost:11434", "m")
     assert [t async for t in ollama.chat_stream([{"role": "user", "content": "hi"}])] == ["Done"]
     assert ollama.last_finish_reason is None
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_with_a_finish_reason_and_no_end_mark_counts_as_complete():
+    respx.post("http://localhost:1234/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200, text='data: {"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]}\n\n'
+        )
+    )
+    lm = LMStudioProvider("http://localhost:1234", "m")
+    assert [t async for t in lm.chat_stream([{"role": "user", "content": "hi"}])] == ["Done"]
+    assert lm.last_finish_reason == "stop"

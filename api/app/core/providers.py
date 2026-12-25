@@ -530,8 +530,9 @@ class _HTTPProvider(LLMProvider):
                                 )
                                 if joined:
                                     yield joined
-            if not saw_done:
-                raise ProviderError(f"{error_prefix} stream ended before [DONE].")
+            # Some servers close the stream after the finish reason and never send [DONE].
+            if not saw_done and finish_reason is None:
+                raise ProviderError(f"{error_prefix} stream ended before the answer was complete.")
             if not saw_choice:
                 raise ProviderError(f"{error_prefix} stream returned no choices.")
             self._set_finish_reason(finish_reason)
