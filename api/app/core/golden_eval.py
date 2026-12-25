@@ -20,8 +20,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 import asyncio
 
+from .answer_confidence import CAPPED_BY_NO_GENERATOR
 from .config_snapshot import get_tool_versions
 from .paths import data_path
+from .telemetry import NO_PROVIDER_MESSAGE, is_provider_error_answer
 
 if TYPE_CHECKING:
     from .orchestrator import Orchestrator
@@ -101,6 +103,9 @@ class TestCaseResult:
     answer_metrics: AnswerMetrics
     duration_ms: float = 0.0
     trace_id: str = ""
+    # False when the model request failed. Such a question is not a wrong
+    # answer: it is left out of every answer score.
+    answered: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -112,6 +117,7 @@ class TestCaseResult:
             "answer_metrics": self.answer_metrics.to_dict(),
             "duration_ms": self.duration_ms,
             "trace_id": self.trace_id,
+            "answered": self.answered,
         }
 
 
@@ -157,6 +163,61 @@ class EvalRunResult:
             report_path=data.get("report_path", ""),
             report_sha256=data.get("report_sha256", ""),
         )
+
+
+def unanswered_count(audit: dict[str, Any]) -> int:
+    """How many questions of a run got no answer.
+
+    Runs saved before this was recorded return 0.
+    """
+    golden_set = audit.get("golden_set") or {}
+    cases = int(golden_set.get("case_count") or len(golden_set.get("case_ids") or ()) or 0)
+    answered = golden_set.get("answered_count")
+    if answered is None:
+        return 0
+    return max(0, cases - int(answered))
+
+
+def _response_answered(response: dict[str, Any]) -> bool:
+    """True when a model produced a non-empty answer for this question."""
+    # The app knows this best: it may add a notice to a blank reply.
+    if isinstance(response.get("answered"), bool):
+        return response["answered"]
+    answer = response.get("answer")
+    if not isinstance(answer, str) or not answer.strip():
+        return False
+    if is_provider_error_answer(answer):
+        return False
+    confidence = response.get("confidence")
+    if isinstance(confidence, dict):
+        capped_by = confidence.get("capped_by")
+        if isinstance(capped_by, list) and CAPPED_BY_NO_GENERATOR in capped_by:
+            return False
+    return True
+
+
+def _saved_result_answered(item: TestCaseResult | dict[str, Any]) -> bool:
+    if isinstance(item, TestCaseResult):
+        return item.answered
+    if "answered" in item:
+        return bool(item["answered"])
+    answer = item.get("answer")
+    if not isinstance(answer, str) or not answer.strip():
+        return False
+    if is_provider_error_answer(answer):
+        return False
+    return not answer.startswith(("(No provider configured.)", NO_PROVIDER_MESSAGE))
+
+
+def _run_unanswered_count(run: EvalRunResult, raw: dict[str, Any] | None = None) -> int:
+    """Count unanswered questions for a run, falling back to saved case results on older runs."""
+    golden_set = (run.audit or {}).get("golden_set") or {}
+    if golden_set.get("answered_count") is not None:
+        return unanswered_count(run.audit)
+    items = run.individual_results or (raw or {}).get("individual_results") or []
+    if items:
+        return sum(1 for item in items if not _saved_result_answered(item))
+    return 0
 
 
 class GoldenSetStore:
@@ -349,7 +410,7 @@ class EvalRunStore:
         golden_set = audit.get("golden_set")
         safe_golden_set = {}
         if isinstance(golden_set, dict):
-            for key in ("name", "case_count", "source_label_count", "tag_counts", "fingerprint"):
+            for key in ("name", "case_count", "source_label_count", "answered_count", "tag_counts", "fingerprint"):
                 if key in golden_set:
                     safe_golden_set[key] = golden_set[key]
         safe = {}
@@ -571,6 +632,7 @@ class GoldenSetEvaluator:
                 answer_metrics=answer_metrics,
                 duration_ms=case_duration,
                 trace_id=response.get("trace_id", ""),
+                answered=_response_answered(response),
             )
 
             completed_count += 1
@@ -585,7 +647,8 @@ class GoldenSetEvaluator:
                 await asyncio.gather(*(process_case(case) for case in batch))
             )
 
-        n = len(individual_results)
+        answered = [r for r in individual_results if r.answered]
+        n = max(1, len(answered))
         labeled = [r.retrieval_metrics for case, r in zip(test_cases, individual_results, strict=True)
                    if case.expected_source_ids]
         # The numeric API uses zero for unavailable measurements. Keep the
@@ -595,13 +658,13 @@ class GoldenSetEvaluator:
             recall_at_k=sum(r.recall_at_k for r in labeled) / denominator,
             mrr=sum(r.mrr for r in labeled) / denominator,
             ndcg=sum(r.ndcg for r in labeled) / denominator,
-            citation_coverage=sum(r.retrieval_metrics.citation_coverage for r in individual_results) / n,
+            citation_coverage=sum(r.retrieval_metrics.citation_coverage for r in answered) / n,
         )
         agg_answer = AnswerMetrics(
-            faithfulness=sum(r.answer_metrics.faithfulness for r in individual_results) / n,
-            completeness=sum(r.answer_metrics.completeness for r in individual_results) / n,
-            refusal_accuracy=sum(r.answer_metrics.refusal_accuracy for r in individual_results) / n,
-            coherence=sum(r.answer_metrics.coherence for r in individual_results) / n,
+            faithfulness=sum(r.answer_metrics.faithfulness for r in answered) / n,
+            completeness=sum(r.answer_metrics.completeness for r in answered) / n,
+            refusal_accuracy=sum(r.answer_metrics.refusal_accuracy for r in answered) / n,
+            coherence=sum(r.answer_metrics.coherence for r in answered) / n,
         )
 
         total_duration = (time.perf_counter() - start_time) * 1000
@@ -611,6 +674,7 @@ class GoldenSetEvaluator:
             test_cases=test_cases,
             run_id=run_id,
             duration_ms=total_duration,
+            answered_count=len(answered),
         )
 
         result = EvalRunResult(
@@ -635,6 +699,7 @@ class GoldenSetEvaluator:
         test_cases: list[GoldenTestCase],
         run_id: str,
         duration_ms: float,
+        answered_count: int,
     ) -> dict[str, Any]:
         """Build a deterministic audit snapshot for a golden eval run."""
         context: dict[str, Any] = {}
@@ -660,6 +725,7 @@ class GoldenSetEvaluator:
                 "name": set_name,
                 "case_count": len(test_cases),
                 "source_label_count": sum(bool(case.expected_source_ids) for case in test_cases),
+                "answered_count": answered_count,
                 "case_ids": [case.id for case in test_cases],
                 "case_tags": {case.id: case.tags for case in test_cases},
                 "tag_counts": dict(sorted(tag_counts.items())),
@@ -672,6 +738,22 @@ class GoldenSetEvaluator:
             "tool_versions": get_tool_versions(),
             "context_error": context.get("audit_context_error", ""),
         }
+
+    def _unanswered_for_run(self, run: EvalRunResult) -> int:
+        golden_set = (run.audit or {}).get("golden_set") or {}
+        if golden_set.get("answered_count") is not None:
+            return unanswered_count(run.audit)
+        raw = self.run_store._runs.get(run.run_id)
+        if raw and raw.get("individual_results"):
+            return _run_unanswered_count(run, raw)
+        report = self.run_store.get_report(run.run_id)
+        if report:
+            report_audit = report.get("audit") or {}
+            if (report_audit.get("golden_set") or {}).get("answered_count") is not None:
+                return unanswered_count(report_audit)
+            if report.get("individual_results"):
+                return _run_unanswered_count(run, report)
+        return _run_unanswered_count(run)
 
     def compare_runs(
         self,
@@ -693,6 +775,21 @@ class GoldenSetEvaluator:
                 "delta_pct": ((b - a) / a * 100) if a > 0 else 0,
             }
 
+        unanswered_a = self._unanswered_for_run(run_a)
+        unanswered_b = self._unanswered_for_run(run_b)
+        compare_answers = unanswered_a == 0 and unanswered_b == 0
+        not_compared = (
+            None
+            if compare_answers
+            else {
+                "reason": (
+                    "Answer scores were not compared because one or both runs "
+                    "have unanswered questions, so their averages cover different questions."
+                ),
+                "unanswered": {"a": unanswered_a, "b": unanswered_b},
+            }
+        )
+
         return {
             "run_a": run_id_a,
             "run_b": run_id_b,
@@ -709,22 +806,40 @@ class GoldenSetEvaluator:
                     run_a.retrieval_metrics.ndcg,
                     run_b.retrieval_metrics.ndcg,
                 ),
-                "citation_coverage": diff(
-                    run_a.retrieval_metrics.citation_coverage,
-                    run_b.retrieval_metrics.citation_coverage,
+                "citation_coverage": (
+                    diff(
+                        run_a.retrieval_metrics.citation_coverage,
+                        run_b.retrieval_metrics.citation_coverage,
+                    )
+                    if compare_answers
+                    else None
                 ),
             },
             "answer": {
-                "faithfulness": diff(
-                    run_a.answer_metrics.faithfulness,
-                    run_b.answer_metrics.faithfulness,
+                "faithfulness": (
+                    diff(
+                        run_a.answer_metrics.faithfulness,
+                        run_b.answer_metrics.faithfulness,
+                    )
+                    if compare_answers
+                    else None
                 ),
-                "completeness": diff(
-                    run_a.answer_metrics.completeness,
-                    run_b.answer_metrics.completeness,
+                "completeness": (
+                    diff(
+                        run_a.answer_metrics.completeness,
+                        run_b.answer_metrics.completeness,
+                    )
+                    if compare_answers
+                    else None
                 ),
             },
-            "regressions": self._detect_regressions(run_a, run_b),
+            "regressions": self._detect_regressions(
+                run_a,
+                run_b,
+                unanswered_before=unanswered_a,
+                unanswered_after=unanswered_b,
+            ),
+            "not_compared": not_compared,
         }
 
     def _detect_regressions(
@@ -732,6 +847,9 @@ class GoldenSetEvaluator:
         before: EvalRunResult,
         after: EvalRunResult,
         threshold: float = 0.05,  # 5% regression threshold
+        *,
+        unanswered_before: int | None = None,
+        unanswered_after: int | None = None,
     ) -> list[str]:
         """Detect significant regressions."""
         regressions = []
@@ -739,9 +857,15 @@ class GoldenSetEvaluator:
         checks = [
             ("recall_at_k", before.retrieval_metrics.recall_at_k, after.retrieval_metrics.recall_at_k),
             ("mrr", before.retrieval_metrics.mrr, after.retrieval_metrics.mrr),
-            ("faithfulness", before.answer_metrics.faithfulness, after.answer_metrics.faithfulness),
-            ("completeness", before.answer_metrics.completeness, after.answer_metrics.completeness),
         ]
+        missing_before = _run_unanswered_count(before) if unanswered_before is None else unanswered_before
+        missing_after = _run_unanswered_count(after) if unanswered_after is None else unanswered_after
+        # Answer averages over different subsets of questions are not comparable.
+        if missing_before == 0 and missing_after == 0:
+            checks += [
+                ("faithfulness", before.answer_metrics.faithfulness, after.answer_metrics.faithfulness),
+                ("completeness", before.answer_metrics.completeness, after.answer_metrics.completeness),
+            ]
 
         for name, before_val, after_val in checks:
             if before_val > 0 and (before_val - after_val) / before_val > threshold:
@@ -761,6 +885,7 @@ __all__ = [
     "GoldenSetStore",
     "EvalRunStore",
     "GoldenSetEvaluator",
+    "unanswered_count",
     "compute_recall_at_k",
     "compute_mrr",
     "compute_ndcg",
