@@ -1,4 +1,5 @@
 """Downloads: agreed, resumed, checked. Served by a local web server, no internet."""
+import errno
 import hashlib
 import json
 import os
@@ -265,3 +266,105 @@ def test_two_processes_fetching_same_model_download_once(tmp_path):
         assert requests == ["onnx/model.onnx", "tokenizer.json"]
     finally:
         server.shutdown()
+
+
+def test_unwritable_model_folder_returns_plain_message_without_host_paths(site, tmp_path, monkeypatch):
+    locked_root = tmp_path / "readonly"
+    locked_root.mkdir()
+    locked_root.chmod(0o555)
+    monkeypatch.setenv("JR_MODEL_DIR", str(locked_root / "models"))
+    try:
+        with pytest.raises(ModelDownloadError) as exc_info:
+            model_store.fetch(MODEL.model_id)
+        msg = str(exc_info.value)
+        assert "not writable" in msg.lower()
+        assert str(tmp_path) not in msg
+        assert str(locked_root) not in msg
+    finally:
+        locked_root.chmod(0o755)
+
+
+def test_full_disk_returns_plain_message_and_leaves_no_half_file(site, tmp_path, monkeypatch):
+    real_open = Path.open
+    triggered = False
+
+    class FullDiskWriter:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def write(self, data):
+            nonlocal triggered
+            if not triggered:
+                triggered = True
+                self._inner.write(data[:100])
+                raise OSError(errno.ENOSPC, "No space left on device", str(tmp_path / "secret.part"))
+            return self._inner.write(data)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+    def fake_open(self, mode="r", *args, **kwargs):
+        handle = real_open(self, mode, *args, **kwargs)
+        if self.name.endswith(".part") and "b" in mode and ("w" in mode or "a" in mode):
+            return FullDiskWriter(handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", fake_open)
+    with pytest.raises(ModelDownloadError) as exc_info:
+        model_store.fetch(MODEL.model_id)
+    msg = str(exc_info.value)
+    assert "disk space" in msg.lower()
+    assert str(tmp_path) not in msg
+    assert not list(model_store.store_dir().rglob("*.part"))
+    # Next try succeeds cleanly now that space is available.
+    model_store.fetch(MODEL.model_id)
+    assert model_store.installed(MODEL.model_id)
+
+
+def test_reply_larger_than_pinned_is_refused_and_leaves_no_part_file(site, tmp_path, monkeypatch):
+    # Case 1: server declares larger Content-Length than pinned size
+    monkeypatch.setitem(site.files, "onnx/model.onnx", NETWORK + b"extra-bytes")
+    with pytest.raises(ModelDownloadError) as exc_info:
+        model_store.fetch(MODEL.model_id)
+    msg = str(exc_info.value)
+    assert "more data than expected" in msg.lower()
+    assert str(tmp_path) not in msg
+    assert not list(model_store.store_dir().rglob("*.part"))
+
+    # Case 2: server omits Content-Length and streams more bytes than pinned size
+    class OversizedStream:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def raise_for_status(self):
+            pass
+
+        def iter_bytes(self, _size):
+            yield NETWORK[:1000]
+            yield NETWORK[1000:] + b"overflow"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeClient:
+        def stream(self, *_args, **_kwargs):
+            return OversizedStream()
+
+    target = model_store.model_dir(MODEL) / "download" / "onnx" / "model.onnx"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(ModelDownloadError) as exc_info2:
+        model_store._download(FakeClient(), "http://example.invalid/model", target, MODEL.onnx, lambda _n: None)
+    assert "more data than expected" in str(exc_info2.value).lower()
+    assert str(tmp_path) not in str(exc_info2.value)
+    assert not list(model_store.store_dir().rglob("*.part"))
+
+    # Next try with valid data succeeds cleanly.
+    monkeypatch.setitem(site.files, "onnx/model.onnx", NETWORK)
+    model_store.fetch(MODEL.model_id)
+    assert model_store.installed(MODEL.model_id)

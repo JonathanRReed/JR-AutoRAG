@@ -10,6 +10,8 @@ that ONNX Runtime maps into memory. That halves the memory of a loaded model.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -289,38 +291,88 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _storage_error(error: OSError, action: str = "save the model") -> ModelDownloadError:
+    """Plain message for filesystem failures without exposing paths on this computer."""
+    if error.errno == errno.ENOSPC:
+        return ModelDownloadError(f"Not enough free disk space to {action}. Free some space and try again.")
+    if isinstance(error, PermissionError) or error.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
+        return ModelDownloadError(
+            f"Cannot {action} because the model folder is not writable. "
+            "Check folder permissions or set JR_MODEL_DIR to a writable folder."
+        )
+    return ModelDownloadError(f"Could not {action} because of a storage error ({type(error).__name__}). Try again.")
+
+
+def _cleanup_derived(folder: Path) -> None:
+    for name in (*_DERIVED_FILES, "ready.json.tmp"):
+        with contextlib.suppress(OSError):
+            (folder / name).unlink(missing_ok=True)
+
+
 def _download(client, url: str, target: Path, wanted: ModelFile, report: Callable[[int], None]) -> None:
     """Fetch one file to ``target``, continuing an earlier partial download."""
     import httpx
 
     part = target.with_name(target.name + ".part")
-    have = part.stat().st_size if part.exists() else 0
-    if have > wanted.size:
-        part.unlink()
-        have = 0
-    if have < wanted.size:
-        headers = {"Range": f"bytes={have}-"} if have else {}
-        try:
-            with client.stream("GET", url, headers=headers) as reply:
-                reply.raise_for_status()
-                if reply.status_code != 206:
-                    have = 0  # The server sent the whole file again.
-                with part.open("ab" if have else "wb") as stream:
-                    for block in reply.iter_bytes(1 << 20):
-                        have += len(block)
-                        if have > wanted.size:
-                            break
-                        stream.write(block)
-                        report(have)
-        except httpx.HTTPError as error:
-            raise ModelDownloadError(
-                f"The download of {target.name} stopped ({type(error).__name__}). Run it again to continue.") from error
-    if part.stat().st_size < wanted.size:
-        raise ModelDownloadError(f"The download of {target.name} is incomplete. Run it again to continue.")
-    if part.stat().st_size != wanted.size or _digest(part) != wanted.sha256:
-        part.unlink()
-        raise ModelDownloadError(f"{target.name} does not match its known hash, so it was deleted. Run it again.")
-    os.replace(part, target)
+    try:
+        have = part.stat().st_size if part.exists() else 0
+        if have > wanted.size:
+            part.unlink(missing_ok=True)
+            have = 0
+        if have < wanted.size:
+            headers = {"Range": f"bytes={have}-"} if have else {}
+            oversized = False
+            try:
+                with client.stream("GET", url, headers=headers) as reply:
+                    if reply.status_code == 416:
+                        part.unlink(missing_ok=True)
+                        raise ModelDownloadError(
+                            f"Could not resume {target.name}, so the partial file was removed. Run it again."
+                        )
+                    reply.raise_for_status()
+                    if reply.status_code != 206:
+                        have = 0  # The server sent the whole file again.
+                    declared = reply.headers.get("Content-Length")
+                    if declared is not None:
+                        try:
+                            expected_more = int(declared)
+                        except ValueError:
+                            expected_more = None
+                        if expected_more is not None and have + expected_more > wanted.size:
+                            part.unlink(missing_ok=True)
+                            raise ModelDownloadError(
+                                f"The server sent more data than expected for {target.name}, "
+                                "so the download was stopped. Run it again."
+                            )
+                    with part.open("ab" if have else "wb") as stream:
+                        for block in reply.iter_bytes(1 << 20):
+                            if have + len(block) > wanted.size:
+                                oversized = True
+                                break
+                            stream.write(block)
+                            have += len(block)
+                            report(have)
+            except httpx.HTTPError as error:
+                raise ModelDownloadError(
+                    f"The download of {target.name} stopped ({type(error).__name__}). Run it again to continue."
+                ) from error
+            if oversized:
+                part.unlink(missing_ok=True)
+                raise ModelDownloadError(
+                    f"The server sent more data than expected for {target.name}, "
+                    "so the download was stopped. Run it again."
+                )
+        size = part.stat().st_size
+        if size < wanted.size:
+            raise ModelDownloadError(f"The download of {target.name} is incomplete. Run it again to continue.")
+        if size != wanted.size or _digest(part) != wanted.sha256:
+            part.unlink(missing_ok=True)
+            raise ModelDownloadError(f"{target.name} does not match its known hash, so it was deleted. Run it again.")
+        os.replace(part, target)
+    except OSError as error:
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+        raise _storage_error(error, f"save {target.name}") from error
 
 
 def _split_weights(source: Path, folder: Path) -> None:
@@ -343,7 +395,16 @@ def _run_split(source: Path, folder: Path) -> None:
          "_split_weights(Path(sys.argv[1]), Path(sys.argv[2]))", str(source), str(folder)],
         cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
     if result.returncode:
-        raise ModelDownloadError(f"The model was downloaded but could not be prepared: {result.stderr.strip()[-300:]}")
+        _cleanup_derived(folder)
+        stderr = result.stderr
+        if "No space left on device" in stderr or "ENOSPC" in stderr:
+            raise ModelDownloadError("Not enough free disk space to prepare the model. Free some space and try again.")
+        if "Permission denied" in stderr or "Read-only file system" in stderr or "EACCES" in stderr:
+            raise ModelDownloadError(
+                "Cannot prepare the model because the model folder is not writable. "
+                "Check folder permissions or set JR_MODEL_DIR to a writable folder."
+            )
+        raise ModelDownloadError("The model was downloaded but could not be prepared.")
 
 
 _folder_locks_guard = threading.Lock()
@@ -380,36 +441,43 @@ def fetch(model_id: str, on_progress: Callable[[int, int], None] | None = None) 
 
     model = LIGHT_MODELS[model_id]
     folder = model_dir(model)
-    folder.mkdir(parents=True, exist_ok=True)
-    with _thread_lock_for(folder), FileLock(str(folder / ".lock")):
-        try:
-            return verify_installed(model, remember=False)
-        except ModelMissing:
-            pass
-        except ModelIntegrityError:
-            _forget_verified(model_id)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        file_lock = FileLock(str(folder / ".lock"))
+    except OSError as error:
+        raise _storage_error(error) from error
+    try:
+        with _thread_lock_for(folder), file_lock:
+            try:
+                return verify_installed(model, remember=False)
+            except ModelMissing:
+                pass
+            except ModelIntegrityError:
+                _forget_verified(model_id)
+                if os.environ.get("HF_HUB_OFFLINE", "").lower() in {"1", "true", "yes"}:
+                    raise ModelDownloadError("HF_HUB_OFFLINE is set, so nothing was downloaded.")
+                _clear_damaged_files(folder)
             if os.environ.get("HF_HUB_OFFLINE", "").lower() in {"1", "true", "yes"}:
                 raise ModelDownloadError("HF_HUB_OFFLINE is set, so nothing was downloaded.")
-            _clear_damaged_files(folder)
-        if os.environ.get("HF_HUB_OFFLINE", "").lower() in {"1", "true", "yes"}:
-            raise ModelDownloadError("HF_HUB_OFFLINE is set, so nothing was downloaded.")
-        raw = folder / "download"
-        raw.mkdir(parents=True, exist_ok=True)
-        base = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
-        done = 0
-        with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30, read=60)) as client:
-            for item in model.downloads:
-                target = _safe_path(raw, item.path)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if not (target.exists() and _digest(target) == item.sha256):
-                    before = done
-                    _download(client, f"{base}/{model.model_id}/resolve/{model.revision}/{item.path}", target, item,
-                              lambda n, before=before: on_progress(before + n, model.size) if on_progress else None)
-                done += item.size
-                if on_progress:
-                    on_progress(done, model.size)
-        prepare(model_id)
-        return folder
+            raw = folder / "download"
+            raw.mkdir(parents=True, exist_ok=True)
+            base = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+            done = 0
+            with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30, read=60)) as client:
+                for item in model.downloads:
+                    target = _safe_path(raw, item.path)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if not (target.exists() and _digest(target) == item.sha256):
+                        before = done
+                        _download(client, f"{base}/{model.model_id}/resolve/{model.revision}/{item.path}", target, item,
+                                  lambda n, before=before: on_progress(before + n, model.size) if on_progress else None)
+                    done += item.size
+                    if on_progress:
+                        on_progress(done, model.size)
+            prepare(model_id)
+            return folder
+    except OSError as error:
+        raise _storage_error(error) from error
 
 
 def prepare(model_id: str) -> None:
@@ -418,24 +486,31 @@ def prepare(model_id: str) -> None:
     folder = model_dir(model)
     _forget_verified(model_id)
     raw = folder / "download"
-    _run_split(_safe_path(raw, model.network.path), folder)
-    derived: dict[str, dict[str, Any]] = {}
-    for name in _DERIVED_FILES:
-        path = _safe_path(folder, name)
-        if path.exists():
-            derived[name] = {"size": path.stat().st_size, "sha256": _digest(path)}
-    if "model.onnx" not in derived:
-        raise ModelDownloadError("The model was downloaded but could not be prepared.")
-    for item in model.files:
-        source = _safe_path(raw, item.path)
-        target = _safe_path(folder, item.path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(source, target)
-    state = {"source": model.network.sha256, "derived": derived}
     temporary = folder / "ready.json.tmp"
-    temporary.write_text(json.dumps(state), encoding="utf-8")
-    os.replace(temporary, folder / "ready.json")
-    shutil.rmtree(raw)
+    try:
+        _run_split(_safe_path(raw, model.network.path), folder)
+        derived: dict[str, dict[str, Any]] = {}
+        for name in _DERIVED_FILES:
+            path = _safe_path(folder, name)
+            if path.exists():
+                derived[name] = {"size": path.stat().st_size, "sha256": _digest(path)}
+        if "model.onnx" not in derived:
+            raise ModelDownloadError("The model was downloaded but could not be prepared.")
+        state = {"source": model.network.sha256, "derived": derived}
+        temporary.write_text(json.dumps(state), encoding="utf-8")
+        for item in model.files:
+            source = _safe_path(raw, item.path)
+            target = _safe_path(folder, item.path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(source, target)
+        os.replace(temporary, folder / "ready.json")
+    except OSError as error:
+        _cleanup_derived(folder)
+        raise _storage_error(error, "prepare the model") from error
+    except BaseException:
+        _cleanup_derived(folder)
+        raise
+    shutil.rmtree(raw, ignore_errors=True)
 
 
 def remove(model_id: str) -> None:
