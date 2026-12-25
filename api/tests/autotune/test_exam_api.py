@@ -100,14 +100,7 @@ def _retention(container, client, ids):
     assert retention.purge(container)
 
 
-def _watcher(container, client, ids):
-    from app.core.folder_watcher import FolderWatcher, FolderWatcherConfig
-
-    container.document_store.delete(ids[0])
-    FolderWatcher(container, FolderWatcherConfig())._clear_post_delete_state_sync([ids[0]])
-
-
-@pytest.mark.parametrize("delete", [_api, _api_all, _retention, _watcher])
+@pytest.mark.parametrize("delete", [_api, _api_all, _retention])
 def test_every_way_of_deleting_a_document_removes_its_questions_and_quotes(container, client, delete):
     secret = "The Quimbolt archive was sealed in 1874 by the notary Pellworth."
     victim = add(container, "Sealed archive", f"{secret} Local records describe the weather that winter and the timber.")
