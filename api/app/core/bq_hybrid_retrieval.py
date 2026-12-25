@@ -40,6 +40,7 @@ from .hybrid_retrieval import (
     _IndexChangedDuringQuery,
     _ReconfigurationRejected,
 )
+from .passages import searched_text
 
 _last_bq_debug: contextvars.ContextVar[RetrievalDebug | None] = contextvars.ContextVar(
     "last_bq_debug", default=None
@@ -877,7 +878,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         return sorted(by_id.values(), key=lambda r: r.distance)
 
     def _rerank_binary(self, query: str, results: list[MilvusSearchResult]) -> dict[str, float]:
-        pairs = [(query, r.text) for r in results]
+        pairs = [(query, searched_text(r)) for r in results]
         scores = self._reranker.predict(pairs)
         return {result.chunk_id: float(score) for result, score in zip(results, scores, strict=False)}
 

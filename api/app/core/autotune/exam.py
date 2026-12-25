@@ -168,7 +168,7 @@ class Exam:
                 continue
             if verdict.withheld or (verdict.assistant_directed and verdict.trust_level != "verified"):
                 continue
-            usable[doc.id] = Source(doc.id, doc.title, own_words(doc.text), content_sha256(doc.text), verdict.trust_level)
+            usable[doc.id] = Source(doc.id, doc.title, own_words(doc), content_sha256(doc.text), verdict.trust_level)
         return usable, unsure
 
     def keep_in_step(self) -> Exam:
@@ -237,7 +237,7 @@ class Exam:
 
     def _text(self, document_id: str) -> str:
         doc = self._container.document_store.get(document_id)
-        return own_words(doc.text) if doc else ""
+        return own_words(doc) if doc else ""
 
     def _located(self, gold: Gold) -> Gold:
         return replace(gold, spans=find_all(self._text(gold.document_id), gold.quote))

@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
+from ..core.added_lines import added_lines
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.cache import get_cache_manager
@@ -435,7 +436,7 @@ def get_document_page(
     if not 0 <= start_char < end_char or end_char - start_char > 4000:
         raise HTTPException(422, "Citation range is invalid or too large")
     return _read_pdf(document_id, request, container,
-                     lambda data, text: render_pdf_evidence(data, text, start_char, end_char))
+                     lambda data, doc: render_pdf_evidence(data, doc.text, start_char, end_char, added_lines(doc)))
 
 
 class PageSearch(BaseModel):
@@ -488,7 +489,7 @@ def _read_pdf(document_id, request, container, render):
         raise HTTPException(status_code=404, detail="Original PDF is unavailable; upload the PDF again")
     revision = store.get_revision()
     try:
-        payload = render(content, doc.text)
+        payload = render(content, doc)
     except PDFEvidenceUnavailable as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     check_allowed()
