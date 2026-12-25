@@ -984,6 +984,11 @@ def test_a_part_is_xml_when_the_file_says_so(monkeypatch) -> None:
     for types in (f'<Override PartName="/xl/worksheets/book.wbx" ContentType="{main}"/>', f'<Default Extension="wbx" ContentType="{main}"/>'):
         with pytest.raises(UnsafeArchiveError, match="too much content"):
             validate_xlsx_archive(workbook(types, "xl/worksheets/book.wbx"))
+    # Two answers for one part: openpyxl takes the first, others the last.
+    for name, first, last in (("xl/worksheets/book.xml", main, "application/x+xml"), ("xl/sharedStrings.dat", "application/x+xml", "application/octet-stream")):
+        twice = "".join(f'<Override PartName="/{name}" ContentType="{kind}"/>' for kind in (first, last))
+        with pytest.raises(UnsafeArchiveError, match="too much content"):
+            validate_xlsx_archive(workbook(twice, name))
     # Microsoft's own toolkit gives every .xml the kind of the workbook and then names the others one by one.
     sheet = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
     validate_xlsx_archive(workbook(f'<Default Extension="xml" ContentType="{main}"/><Override PartName="/xl/worksheets/sheet1.xml" '
@@ -1019,17 +1024,29 @@ def _zip_with(types: bytes) -> bytes:
     return out.getvalue()
 
 
-def test_a_stray_zero_byte_does_not_cost_the_whole_mail() -> None:
-    text, _ = extract_eml_text(b"From: a@example.test\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
-                               b"<p>Caf\xe9\x00 menu for tomorrow</p>")
-    assert "Caf\u00e9 menu for tomorrow" in text
+@pytest.mark.parametrize("page", [b"<p>Caf\xe9\x00 menu</p>", b"<p>Menu caf\xe9\x00</p>", b"<p>Menu  caf\xe9\x00</p>"])
+def test_a_stray_zero_byte_does_not_cost_the_whole_mail(page: bytes) -> None:
+    text, _ = extract_eml_text(b"From: a@example.test\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + page)
+    assert "af\u00e9" in text and "enu" in text
 
 
-@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32-le", "ucs-2"])
+_BYTE_ORDERS = {"ucs-2": "utf-16-le", "ucs-2le": "utf-16-le", "ucs-2be": "utf-16-be", "ucs-4le": "utf-32-le", "ucs-4be": "utf-32-be"}
+
+
+@pytest.mark.parametrize("charset", ["ucs-2", "iso-10646-ucs-2", "utf-16", "ucs-4", "utf-32"])
+def test_the_byte_order_is_seen_when_a_mail_does_not_tell_it(charset: str) -> None:
+    for order in ("le", "be"):
+        body = base64.encodebytes("<p>Hello from the harbour</p>".encode(f"utf-{32 if charset in ('ucs-4', 'utf-32') else 16}-{order}"))
+        text, _ = extract_eml_text(b"From: a@example.test\r\nContent-Type: text/html; charset=" + charset.encode()
+                                   + b"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + body)
+        assert "Hello from the harbour" in text
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32-le", *_BYTE_ORDERS])
 def test_html_mail_in_utf_16_is_read(encoding: str) -> None:
     # Mostly letters outside Latin, so few zero bytes: they are still half of a letter.
     page = "<p>" + "Договор аренды " * 40 + "</p>"
-    body = base64.encodebytes(page.encode("utf-16-le" if encoding == "ucs-2" else encoding))
+    body = base64.encodebytes(page.encode(_BYTE_ORDERS.get(encoding, encoding)))
     text, _ = extract_eml_text(b"From: a@example.test\r\nContent-Type: text/html; charset=" + encoding.encode()
                                + b"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + body)
     assert "Договор аренды Договор" in text

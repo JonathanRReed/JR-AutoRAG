@@ -120,9 +120,13 @@ def _part_kinds(archive: zipfile.ZipFile, members: list[tuple[zipfile.ZipInfo, s
     for part in root:
         kind = (part.get("ContentType") or "").lower()
         if name := part.get("PartName"):
-            by_name[str(PurePosixPath(name.replace("\\", "/").lstrip("/"))).lower()] = kind
-        elif ending := part.get("Extension"):
-            by_ending[ending.lower()] = kind
+            known, key = by_name, str(PurePosixPath(name.replace("\\", "/").lstrip("/"))).lower()
+        elif key := (part.get("Extension") or "").lower():
+            known = by_ending
+        else:
+            continue
+        if known.setdefault(key, kind) != kind:
+            return None  # Two answers for one part. Readers differ in which of them they take.
     return {name: by_name.get(name) or by_ending.get(name.rpartition(".")[2], "") for name in names}
 
 

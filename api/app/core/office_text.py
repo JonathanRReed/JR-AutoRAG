@@ -56,7 +56,10 @@ _CHARSET_ALIASES: dict[str, str] = {
     "iso-8859-1": "cp1252", "iso8859-1": "cp1252", "iso_8859-1": "cp1252", "l1": "cp1252",
     "ansi_x3.4-1968": "ascii",
     "ucs-2": "utf-16", "ucs2": "utf-16", "iso-10646-ucs-2": "utf-16", "ucs-4": "utf-32", "ucs4": "utf-32", "iso-10646-ucs-4": "utf-32",
+    "ucs-2le": "utf-16-le", "ucs-2be": "utf-16-be", "ucs-4le": "utf-32-le", "ucs-4be": "utf-32-be",
 }
+# Markup in UTF-16, in either byte order: every plain letter comes with a zero byte.
+_UTF16_TAG = re.compile(rb"<\x00[!-~]\x00|\x00<\x00[!-~]")
 
 _META_CHARSET_RE = re.compile(r"""<meta\b[^<>]{0,1024}\bcharset\s{0,16}=\s{0,16}["']?\s{0,16}([A-Za-z0-9._-]+)""", re.IGNORECASE)
 _META_CONTENT_TYPE_RE = re.compile(r"""<meta\b[^<>]{0,1024}\bhttp-equiv\s{0,16}=\s{0,16}["']?content-type["']?[^<>]{0,1024}>""", re.IGNORECASE)
@@ -188,6 +191,8 @@ def _decode_bytes(raw: bytes, declared_charset: str | None = None) -> tuple[str,
                     codec = info.name
             except LookupError:
                 pass
+        if codec in {"utf-16", "utf-32"} and raw[::2].count(0) > raw[1::2].count(0):
+            codec += "-be"  # Without a mark in front, the zero bytes show the byte order.
         if codec is not None:
             try:
                 return raw.decode(codec), None
@@ -1144,7 +1149,7 @@ def _mail_html_bytes(raw: bytes, charset: str | None) -> bytes:
         try:
             cleaned.decode("utf-8")
         except UnicodeDecodeError:
-            if b"<\x00" in raw or b"\x00<" in raw:
+            if _UTF16_TAG.search(raw):
                 return raw  # UTF-16 that nobody declared.
     return cleaned
 
