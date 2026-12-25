@@ -325,6 +325,8 @@ Rate limits are applied per API key (if authenticated) or per IP address.
 | `/evaluation/run` | 900s |
 | Default | 60s |
 
+For `/documents/upload`, 1200s is how long a waiting request stays open before it answers 504 while reading goes on in the background. With `background=true`, the upload answers 202 at once and reading is not cut off by this route timeout.
+
 ## Audit Logging
 
 The audit log is JSONL, one file per day, under `audit/` in the data directory (`data/audit/` unless `JR_DATA_DIR` says otherwise).
@@ -360,7 +362,7 @@ The audit log is JSONL, one file per day, under `audit/` in the data directory (
 
 Entries hold ids, titles, levels and section names. They never hold question text, answer text, document text or secret values. The trace holds the question and answer, redacted when the data policy requires it.
 
-A state-changing route writes its entry before it reports success. If the write fails, the route fails. Queries are the exception: a failed audit write is logged and the answer still goes out.
+A state-changing route writes its entry before it reports success. If the write fails, the route fails. Two exceptions log the failed write and keep going: queries still return their answer, and a background upload still reports `stored` once the document is written. The same write can fail after a waiting upload has already answered 504; then the document is stored and the failure is only in the log.
 
 Before version 0.2.0 this section said all operations were logged. Only auth events and startup lines were (#186).
 

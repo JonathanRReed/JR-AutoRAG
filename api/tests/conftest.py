@@ -48,6 +48,18 @@ def _fresh_rate_limit_buckets():
     yield
 
 
+@pytest.fixture(autouse=True)
+def _uploads_are_open():
+    """Closing an app stops the one list of uploads in this process, and only starting an app opens it again.
+
+    A test that calls the upload route without starting an app would otherwise get a 503 from an earlier test's app.
+    """
+    from app.core.uploads import uploads
+
+    uploads._stopping = False
+    yield
+
+
 MEMORY_LIMIT_GB = 2.0  # The suite needs about 0.5 GB without a real model.
 
 
