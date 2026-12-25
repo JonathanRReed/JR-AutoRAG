@@ -347,6 +347,11 @@ LAW = "Title I. Government\nArticle I. Legislative Power\nSection 1. Vesting\nTe
     ),
     # Nothing shows that this number is a page.
     ("Chapter 5. The Crisis of 1929\n\nPrices fell.", ["Chapter 5. The Crisis of 1929"]),
+    # A year is not a page number only because the same part also stands there without a title.
+    (
+        "Contents\nChapter 5\nChapter 6\n\nPreface.\n\nChapter 5. The Crisis of 1929\n\nText.\n\nChapter 6. After 1945\n\nText.",
+        ["Chapter 5. The Crisis of 1929", "Chapter 6. After 1945"],
+    ),
     # Contents lined up with spaces, and one of only two chapters.
     ("Chapter 1. Intro    1\n1.1 Background    2\nChapter 2. Results    28\n\nAbstract\n\nChapter 1. Intro\nBody.", ["Chapter 1. Intro"]),
     ("Chapter 1. Intro\nChapter 2. End\n\nPreface\n\nChapter 1. Intro\nBody.", ["Chapter 1. Intro"]),

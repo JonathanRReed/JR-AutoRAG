@@ -102,14 +102,16 @@ def _ends_in_a_page_number(headings: list[re.Match[str]]) -> set[int]:
     """Where the lines start that are a heading with a page number behind it, as in a page header or a contents list.
 
     "Chapter 2. Methods 13" is one when "Chapter 2. Methods" or a bare "Chapter 2" is there too.
+    With only the bare one, four digits are more likely a year: "Chapter 5. The Crisis of 1929".
     """
     subtitles: dict[tuple[str, str], set[str]] = {}
     for match in headings:
         subtitles.setdefault(_part_key(match), set()).add(_same(match["sep_title"] or match["space_title"] or ""))
     found: set[int] = set()
     for match in headings:
-        name = re.fullmatch(r"(.+?)\s+\d{1,4}", _same(match["sep_title"] or match["space_title"] or ""))
-        if name and not match["mark"] and subtitles[_part_key(match)] & {name[1], ""}:
+        name = re.fullmatch(r"(.+?)\s+(\d{1,4})", _same(match["sep_title"] or match["space_title"] or ""))
+        known = subtitles[_part_key(match)]
+        if name and not match["mark"] and (name[1] in known or ("" in known and len(name[2]) < 4)):
             found.add(match.start())
     return found
 
