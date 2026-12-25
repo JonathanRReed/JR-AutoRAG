@@ -11,6 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .pdf_evidence import MAX_PDF_BYTES, PDFEvidenceUnavailable
+from .pdf_pages import PdfPage, tidy_text_layers
 
 _WINDOW = 12
 _MODEL_LOCK = threading.Lock()
@@ -67,8 +68,10 @@ def search_pages(content: bytes, question: str, first_page: int) -> dict:
         if reader.is_encrypted or not 1 <= first_page <= count:
             raise PDFEvidenceUnavailable("Unavailable page range")
         last = min(count, first_page + _WINDOW - 1)
-        texts = [(reader.pages[i].extract_text(extraction_mode="layout") or "")[:50000]
+        pages = [PdfPage(i + 1, (reader.pages[i].extract_text(extraction_mode="layout") or "")[:50000], engine="pypdf")
                  for i in range(first_page - 1, last)]
+        tidy_text_layers(pages)  # As the stored text, so that a word split over two lines is found here too.
+        texts = [page.text for page in pages]
         path = os.environ.get("AUTORAG_CLIP_MODEL_PATH", "").strip()
         visual = None
         if path:

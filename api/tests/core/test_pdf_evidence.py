@@ -16,6 +16,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from app.core.config_store import ConfigStore
 from app.core.documents import DocumentStore
 from app.core.local_first import LocalFirstRegistry, original_pages_state
+from app.core import pdf_evidence
 from app.core.pdf_evidence import PDFEvidenceUnavailable, render_pdf_evidence
 from app.core.pii_detector import pii_redaction_state
 from app.routers import audit_trail
@@ -88,6 +89,133 @@ def test_original_page_png_has_highlight_and_page_number():
             render_pdf_evidence(content, selected, 0, len(selected))
     with pytest.raises(PDFEvidenceUnavailable, match="unique"):
         render_pdf_evidence(pdf_bytes(("Repeated phrase.", "Repeated phrase.")), "Repeated phrase.", 0, 16)
+
+
+def two_lines(first, second):
+    """One page with a word split over two lines."""
+    return pdf_bytes((f"{first}) Tj 0 -16 Td ({second}",))
+
+
+@pytest.mark.skipif(not shutil.which("pdftotext") or not shutil.which("pdftoppm"), reason="Poppler unavailable")
+def test_a_word_put_back_together_is_still_found_on_its_page():
+    content = two_lines("In the old brick labo-", "ratory behind the mill they work twenty-four hours")
+    for quote in ("brick laboratory\nbehind the mill", "laboratory", "work twenty-four hours"):
+        assert render_pdf_evidence(content, quote, 0, len(quote))["page_number"] == 1
+    for quote in ("brick lab", "oratory behind", "ratory behind the hill", "-4 hours"):
+        with pytest.raises(PDFEvidenceUnavailable):
+            render_pdf_evidence(content, quote, 0, len(quote))
+
+
+@pytest.mark.skipif(not shutil.which("pdftotext") or not shutil.which("pdftoppm"), reason="Poppler unavailable")
+def test_page_search_finds_a_word_split_over_two_lines():
+    from app.core.page_search import search_pages
+
+    found = search_pages(two_lines("In the old brick labo-", "ratory behind the mill"), "laboratory", 1)
+    assert [page["page_number"] for page in found["pages"]] == [1]
+
+
+needs_poppler = pytest.mark.skipif(not shutil.which("pdftotext") or not shutil.which("pdftoppm"), reason="Poppler unavailable")
+
+
+def on_page(content, text, selected=None):
+    start = text.index(selected) if selected else 0
+    return render_pdf_evidence(content, text, start, start + len(selected or text))["page_number"]
+
+
+@needs_poppler
+def test_a_passage_with_markdown_signs_and_added_lines_is_found():
+    content = pdf_bytes(("Other page.", "Harbour fees) Tj 0 -16 Td (Dinghy 80) Tj 0 -16 Td (Yacht 340) Tj 0 -16 Td (Pay on arrival at the office."))
+    passage = (
+        "Document: fees.pdf\nSection: Fees\nContext: something else. Key topics: Boat\n---\n"
+        "## **Harbour fees**\n\n| Dinghy | 80 |\n| --- | --- |\n| Yacht | 340 |\n\n"
+        "Document: fees.pdf\nSection: Paying\n---\n- Pay on *arrival* at the office."
+    )
+    assert on_page(content, passage) == 2
+    assert on_page(content, passage, "topics: Boat\n---\n## **Harbour fees**\n\n| Dinghy | 80 |") == 2
+
+
+@needs_poppler
+def test_text_that_is_mostly_not_on_the_page_gets_no_highlight():
+    content = pdf_bytes(("Harbour fees for the summer",))
+    for text in ("Harbour fees\n\nThis long paragraph is nowhere in the file at all.", "| --- | --- |", "- \n\n**"):
+        with pytest.raises(PDFEvidenceUnavailable):
+            on_page(content, text)
+
+
+@needs_poppler
+def test_a_number_is_never_taken_for_another_one():
+    content = pdf_bytes(("The dose is 15 mg, given 3 times",))
+    assert on_page(content, "dose is 15 mg") == 1
+    for text in ("dose is 1.5 mg", "dose is 1,5 mg", "dose is 1-5 mg", "dose is -15 mg", "dose is .15 mg"):
+        with pytest.raises(PDFEvidenceUnavailable):
+            on_page(content, text)
+    for page, text in (("Kept at -15 degrees", "at 15 degrees"), ("Add .5 grams", "Add 5 grams"), ("Only if x != 10 holds", "if x = 10 holds"),
+                       ("Only if x < 10 holds", "if x > 10 holds"), ("Only if x >= 10 holds", "if x > 10 holds")):
+        assert on_page(pdf_bytes((page,)), page) == 1
+        with pytest.raises(PDFEvidenceUnavailable):
+            on_page(pdf_bytes((page,)), text)
+
+
+@needs_poppler
+def test_signs_that_compare_are_not_taken_for_each_other():
+    for page, text in (("Then x>=y holds", "x<=y"), ("Then x>=-5 holds", "x<=-5"), ("Here p>.05 was seen", "p<.05"), ("At temp>-5 it runs", "temp<-5"),
+                       ("Then x>y holds", "x<y"), ("Then x >= y holds", "x <= y"), ("From A > B it follows", "A -> B"), ("From A > B it follows", "A < B"),
+                       ("Then \\(x\\)>\\(y\\) holds", "(x)<(y)"), ("Here p >x was seen", "p <x")):
+        assert on_page(pdf_bytes((page,)), page.replace("\\", "")) == 1
+        with pytest.raises(PDFEvidenceUnavailable):
+            on_page(pdf_bytes((page,)), text)
+
+
+@needs_poppler
+def test_the_same_sign_in_another_spelling_is_found():
+    for page, text in (("Kept at -15 degrees", "at \u221215 degrees"), ("Kept at -15 degrees", "at \u201315 degrees"), ("Kept <= 10 days", "Kept \u2264 10 days"),
+                       ("Kept != 10 days", "Kept \u2260 10 days"), ("Go from A -> B now", "from A \u2192 B now"), ("The years 1940-1945", "years 1940\u20131945"),
+                       ("Write to <alice@example.com> soon", "Write to alice@example.com soon"),
+                       ("The contract ends in May", "> The contract ends\n> in May"),
+                       ("The contract ends in May", "> The contract\n>\n> ends in May"), ("> The contract ends in May", "> The contract ends in May")):
+        assert on_page(pdf_bytes((page,)), text) == 1
+    with pytest.raises(PDFEvidenceUnavailable):
+        on_page(pdf_bytes(("Add 10 grams",)), "> 10 grams")
+
+
+def test_a_page_of_one_repeated_letter_does_not_hold_up_the_app():
+    page = pdf_evidence._Line(["a"] * 100_000)
+    for quote in (["aa"] * 1333, ["aa"] * 200, ["a"] * 1900 + ["aa"] * 130):
+        started = time.process_time()
+        with pytest.raises(PDFEvidenceUnavailable, match="too much like"):
+            pdf_evidence._find_words(pdf_evidence._Line(quote), page, [pdf_evidence.MAX_STEPS])
+        assert time.process_time() - started < 3
+
+
+@needs_poppler
+def test_two_rows_that_stand_together_on_one_page_only_are_found():
+    rows = ("1. Check the doors", "2. Close the windows", "3. Lock the gate")
+    content = pdf_bytes((f"{rows[0]}) Tj 0 -16 Td ({rows[2]}", f"{rows[0]}) Tj 0 -16 Td ({rows[1]}", f"{rows[1]}) Tj 0 -16 Td ({rows[2]}"))
+    assert on_page(content, f"{rows[0]}\n{rows[1]}") == 2
+
+
+@needs_poppler
+def test_rows_that_repeat_count_as_not_found():
+    content = pdf_bytes(("The repeated row", "The repeated row) Tj 0 -16 Td (A short tail"))
+    with pytest.raises(PDFEvidenceUnavailable):
+        on_page(content, "The repeated row\n\n" * 20 + "A short tail")
+
+
+@needs_poppler
+def test_only_the_same_words_are_marked():
+    for page, text in (("The car pet sat on the rug.", "carpet"), ("See section a-1 below.", "a1"),
+                       ("They resign today.", "re-sign"), ("They re-sign today.", "resign")):
+        with pytest.raises(PDFEvidenceUnavailable):
+            on_page(pdf_bytes((page,)), text)
+    assert on_page(pdf_bytes(("The child began walkin g at the age of twelve months or so.",)),
+                   "The child began walking at the age of twelve months or so.") == 1
+    assert on_page(pdf_bytes(("Step in to check.", "Walk into the room.")), "into") == 2
+    assert on_page(pdf_bytes(("They re-sign today.", "They resign today.")), "resign") == 2
+
+
+@needs_poppler
+def test_one_control_character_does_not_end_all_highlights():
+    assert on_page(pdf_bytes(("The clinic \\001 opens at eight.",)), "opens at eight") == 1
 
 
 def test_missing_renderer_and_bad_range(monkeypatch):
