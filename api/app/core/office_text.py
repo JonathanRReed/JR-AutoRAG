@@ -21,12 +21,15 @@ import posixpath
 import re
 import xml.etree.ElementTree as ET
 import zipfile
+from collections.abc import Callable, Iterator
 from email import errors as email_errors
 from email import policy as email_policy
 from email.feedparser import BytesFeedParser
 from email.header import decode_header, make_header
 from email.message import Message
 from email.utils import getaddresses
+from functools import lru_cache
+from html import unescape
 from html.parser import HTMLParser
 from typing import Any
 
@@ -37,9 +40,16 @@ MAX_DOCUMENT_CHARS = 5_000_000
 BUDGET_EXCEEDED_NOTE = "The file is longer than the reader's limit; the rest was not read"
 MAX_READ_NOTES, MAX_NOTE_CHARS, MAX_NOTE_NAME_CHARS = 50, 200, 80
 MAX_XLSX_ROWS_PER_SHEET, MAX_XLSX_COLS_PER_ROW, MAX_XLSX_TOTAL_CELLS = 10_000, 200, 100_000
+# Empty cells cost time too. A full row of 16,384 cells has about 50,000 elements.
+MAX_XLSX_ELEMENTS, MAX_XLSX_ROW_ELEMENTS = 2_000_000, 200_000
 MAX_PPTX_SLIDES, MAX_PPTX_GROUP_DEPTH = 500, 128
 MAX_EML_NESTING_DEPTH, MAX_EML_BYTES, MAX_EML_PARTS = 32, 20 * 1024 * 1024, 2000
+# Python's header reader takes time with the square of the length, and much memory.
+MAX_EML_HEADER_CHARS, MAX_EML_HEADER_WORK = 8_000, 300_000
+MAX_EML_LINES, MAX_EML_HEADERS, MAX_EML_OPEN_PARTS = 1_000_000, 100_000, 64
 MAX_HTML_BYTES = 25 * 1024 * 1024
+# A longer tag is read without the attributes that this reader does not use, and with this many at most.
+MAX_HTML_TAG_CHARS, MAX_HTML_TAG_PARTS, MAX_HTML_OPEN_TAGS = 16_384, 2_000, 200_000
 HTML_CHARSET_SNIFF_BYTES = 65_536
 _HTML_FEED_CHUNK_CHARS = 65_536
 _SAFE_INTEGER_FLOAT_LIMIT = 1 << 53
@@ -58,6 +68,8 @@ _CHARSET_ALIASES: dict[str, str] = {
     "ucs-2": "utf-16", "ucs2": "utf-16", "iso-10646-ucs-2": "utf-16", "ucs-4": "utf-32", "ucs4": "utf-32", "iso-10646-ucs-4": "utf-32",
     "ucs-2le": "utf-16-le", "ucs-2be": "utf-16-be", "ucs-4le": "utf-32-le", "ucs-4be": "utf-32-be",
 }
+# Encodings of internet names, not of pages. Reading them takes time with the square of the length.
+_SLOW_CODECS = frozenset({"punycode", "idna"})
 # Markup in UTF-16, in either byte order: every plain letter comes with a zero byte.
 _UTF16_TAG = re.compile(rb"<\x00[!-~]\x00|\x00<\x00[!-~]")
 
@@ -84,6 +96,10 @@ _HEADER_BREAK_DEFECTS = (
     email_errors.FirstHeaderLineIsContinuationDefect,
     email_errors.MisplacedEnvelopeHeaderDefect,
 )
+
+
+class _ShortenedText(str):
+    """A shared string that was longer than one cell may be."""
 
 
 class TextBudget:
@@ -186,7 +202,7 @@ def _decode_bytes(raw: bytes, declared_charset: str | None = None) -> tuple[str,
         if norm:
             try:
                 info = codecs.lookup(norm)
-                if getattr(info, "_is_text_encoding", True):
+                if getattr(info, "_is_text_encoding", True) and info.name not in _SLOW_CODECS:
                     b"".decode(info.name)
                     codec = info.name
             except LookupError:
@@ -284,6 +300,9 @@ def _format_xlsx_cell(value: Any, budget: TextBudget) -> str:
         if math.isfinite(value) and value.is_integer() and abs(value) < _SAFE_INTEGER_FLOAT_LIMIT:
             return str(int(value))
         return str(value)
+    if isinstance(value, _ShortenedText):
+        budget.cell_truncated = True
+        return value
     raw_str = value if isinstance(value, str) else str(value)
     if len(raw_str) > budget.max_cell_chars:
         cleaned = _clean_inline(raw_str[: budget.max_cell_chars + 1024])
@@ -295,199 +314,272 @@ def _format_xlsx_cell(value: Any, budget: TextBudget) -> str:
     return budget.cap_cell(_clean_inline(raw_str))
 
 
+def _xlsx_text(element: Any) -> str:
+    """The words of a shared or inline string: its own text, then that of its runs. Reading aids are left out."""
+    texts: list[str] = []
+    for child in element:
+        local = _xml_local_name(child.tag)
+        if local == "t":
+            texts.append(child.text or "")
+        elif local == "r":
+            texts.extend(part.text or "" for part in child if _xml_local_name(part.tag) == "t")
+    return "".join(texts)
+
+
+def _xlsx_shared_strings(stream: Any, budget: TextBudget) -> list[str]:
+    """Every shared string, cleaned once: a sheet can name the same long string a hundred thousand times."""
+    strings: list[str] = []
+    for _, elem in ET.iterparse(stream):
+        if _xml_local_name(elem.tag) == "si":
+            own = TextBudget(max_cell_chars=budget.max_cell_chars)
+            text = _format_xlsx_cell(_xlsx_text(elem).replace("x005F_", ""), own)
+            strings.append(_ShortenedText(text) if own.cell_truncated else text)
+            elem.clear()
+    return strings
+
+
+def _xlsx_date_styles(raw: bytes) -> tuple[set[int], set[int]]:
+    """Which cell styles show a number as a date, and which as a length of time."""
+    from openpyxl.styles.numbers import BUILTIN_FORMATS, is_date_format, is_timedelta_format
+
+    root = ET.fromstring(raw)
+    formats: dict[int, str | None] = dict(BUILTIN_FORMATS)
+    formats.update((int(fmt.get("numFmtId", "")), fmt.get("formatCode")) for fmt in root.iterfind("{*}numFmts/{*}numFmt"))
+    dates = {key for key, code in formats.items() if is_date_format(code)}
+    lengths = {key for key, code in formats.items() if is_timedelta_format(code)}
+    styles = [int(xf.get("numFmtId") or 0) for xf in root.iterfind("{*}cellXfs/{*}xf")]
+    return {i for i, key in enumerate(styles) if key in dates}, {i for i, key in enumerate(styles) if key in lengths}
+
+
+class _XlsxSheets:
+    """Reads the rows of all sheets, with one limit on the work for the whole workbook.
+
+    Cells are taken as they stand in the file. Nothing is made for the empty places
+    between them, so one cell far to the right costs no more than one next to it.
+    """
+
+    def __init__(self, strings: list[str], styles: tuple[set[int], set[int]], epoch: datetime.datetime) -> None:
+        self.strings, (self.dates, self.lengths), self.epoch = strings, styles, epoch
+        self.elements = 0
+
+    @property
+    def spent(self) -> bool:
+        return self.elements > MAX_XLSX_ELEMENTS
+
+    def rows(self, stream: Any) -> Iterator[tuple[int, Any]]:
+        """Yield each row's number and element. A row is gone once the next one is asked for."""
+        data = None
+        number = held = 0
+        for event, elem in ET.iterparse(stream, events=("start", "end")):
+            if event == "start":
+                self.elements += 1
+                held += 1
+                if held > MAX_XLSX_ROW_ELEMENTS:
+                    raise UnsafeArchiveError("XLSX file has too much content to read safely. Split it and add the parts.")
+                if data is None and _xml_local_name(elem.tag) == "sheetData":
+                    data = elem
+            elif elem is data:
+                return  # What follows the cells is not text, and some of it is costly to read.
+            elif data is not None and _xml_local_name(elem.tag) == "row":
+                stated = elem.get("r")
+                number = int(float(stated)) if stated else number + 1
+                yield number, elem
+                data.clear()
+                held = 0
+                if self.spent:
+                    return
+
+    def cells(self, row: Any) -> Iterator[tuple[int, Any, bool]]:
+        """Yield each cell's column, value, and whether it is a formula whose value was not saved."""
+        from openpyxl.utils.cell import column_index_from_string
+
+        column = -1
+        for cell in row:
+            if _xml_local_name(cell.tag) != "c":
+                continue
+            try:
+                column = column_index_from_string((cell.get("r") or "").rstrip("0123456789")) - 1
+            except ValueError:
+                column += 1
+            kind, raw, inline, formula = cell.get("t", "n"), None, None, False
+            for child in cell:
+                local = _xml_local_name(child.tag)
+                if local == "v":
+                    raw = raw or child.text or None
+                elif local == "is":
+                    inline = child
+                elif local == "f":
+                    formula = True
+            value = self._value(cell, kind, raw) if kind != "inlineStr" else _xlsx_text(inline) if inline is not None else None
+            yield column, value, formula and raw is None
+
+    def _value(self, cell: Any, kind: str, raw: str | None) -> Any:
+        from openpyxl.utils.datetime import from_excel, from_ISO8601
+
+        if raw is None:
+            return None
+        if kind == "s":
+            return self.strings[int(raw)]
+        if kind == "b":
+            return bool(int(raw))
+        if kind == "d":
+            return from_ISO8601(raw)
+        if kind != "n":
+            return raw
+        number = float(raw) if any(mark in raw for mark in ".eE") else int(raw)
+        if (style := int(cell.get("s") or 0)) in self.dates:
+            try:
+                return from_excel(number, self.epoch, timedelta=style in self.lengths)
+            except (OverflowError, ValueError):
+                return "#VALUE!"
+        return number
+
+
 def extract_xlsx_text(content: bytes) -> tuple[str, list[str]]:
-    """Extract sheet names and cell rows from an XLSX workbook using a single workbook load."""
+    """Extract sheet names and cell rows from an XLSX workbook, sheet by sheet as a stream."""
     validate_xlsx_archive(content)
-    import openpyxl
-    from openpyxl.utils.cell import column_index_from_string
-
     with zipfile.ZipFile(io.BytesIO(content)) as zf:
-        lookup = _zip_lookup(zf)
-        if (wb_info := _zip_info(lookup, "xl/workbook.xml")) is None:
-            raise UnsafeArchiveError("XLSX archive is malformed or unreadable.")
         try:
-            wb_root = ET.fromstring(zf.read(wb_info))
-        except ET.ParseError as exc:
-            raise UnsafeArchiveError("XLSX archive is malformed or unreadable.") from exc
-
-        rel_map = {rid: (rt, tgt) for rid, rt, tgt in _parse_ooxml_rels(zf, lookup, "xl/workbook.xml")}
-        info_by_name: dict[str, tuple[str, bool, bool, int, bool]] = {}
-        for idx, elem in enumerate((e for e in wb_root.iter() if _xml_local_name(e.tag) == "sheet"), start=1):
-            name = elem.attrib.get("name") or f"Sheet{idx}"
-            rel_id = next((v for k, v in elem.attrib.items() if _xml_local_name(k) == "id"), "")
-            rel_type, target = rel_map.get(rel_id, ("", ""))
-            is_chartsheet = rel_type.lower().endswith("/chartsheet") or "chartsheets/" in target.lower()
-            has_comments, charts, has_boxes = False, 0, False
-            if target and not is_chartsheet:
-                for _, st_raw, s_tgt in _parse_ooxml_rels(zf, lookup, target):
-                    st = st_raw.lower()
-                    if st.endswith(("/comments", "/threadedcomment")) or "comments" in posixpath.basename(s_tgt.lower()):
-                        has_comments = True
-                    elif st.endswith("/drawing"):
-                        if (d_info := _zip_info(lookup, s_tgt)) is not None:
-                            has_boxes = has_boxes or bool(_DRAWN_TEXT_RE.search(zf.read(d_info).replace(b"\x00", b"")))
-                        charts += sum(
-                            1 for _, dt, d_tgt in _parse_ooxml_rels(zf, lookup, s_tgt)
-                            if dt.lower().endswith(("/chart", "/chartex")) or "/charts/chart" in d_tgt.lower()
-                        )
-                    elif st.endswith(("/chart", "/chartex")):
-                        charts += 1
-            info_by_name[name] = (target, is_chartsheet, has_comments, charts, has_boxes)
-
-        def _count_uncached_formulas(sheet_path: str, max_rows: int) -> tuple[int, bool]:
-            if not sheet_path or (s_info := _zip_info(lookup, sheet_path)) is None:
-                return 0, False
-            missing, extra_cols, row_num, cur_col = 0, False, 0, 0
-            try:
-                with zf.open(s_info) as stream:
-                    for event, elem in ET.iterparse(stream, events=("start", "end")):
-                        local = _xml_local_name(elem.tag)
-                        if event == "start" and local == "row":
-                            r_attr = elem.attrib.get("r")
-                            row_num = int(r_attr) if (r_attr and r_attr.isdigit()) else row_num + 1
-                            cur_col = 0
-                            if row_num > max_rows:
-                                break
-                        elif event == "end" and local == "c":
-                            if row_num <= max_rows:
-                                letters = (elem.attrib.get("r") or "").rstrip("0123456789")
-                                try:
-                                    col_idx = column_index_from_string(letters) - 1 if letters.isalpha() else cur_col
-                                except ValueError:
-                                    col_idx = cur_col
-                                cur_col = col_idx + 1
-                                ctype = elem.attrib.get("t") or ""
-                                has_f = any(_xml_local_name(ch.tag) == "f" for ch in elem)
-                                has_v = any(
-                                    _xml_local_name(ch.tag) == "v" and ch.text is not None and (ch.text != "" or ctype == "str")
-                                    for ch in elem
-                                )
-                                if has_f and not has_v:
-                                    if col_idx < MAX_XLSX_COLS_PER_ROW:
-                                        missing += 1
-                                    else:
-                                        extra_cols = True
-                            elem.clear()
-                        elif event == "end" and local == "row":
-                            elem.clear()
-            except ET.ParseError:
-                pass
-            return missing, extra_cols
-
-        def _read_with_openpyxl(raw_bytes: bytes, initial_notes: list[str]) -> tuple[str, list[str]]:
-            wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
-            try:
-                budget = TextBudget()
-                sections: list[str] = []
-                notes = list(initial_notes)
-                total_cells, cell_cap_hit = 0, False
-
-                for sheet_name in wb.sheetnames:
-                    ws = wb[sheet_name]
-                    info = info_by_name.get(sheet_name)
-                    safe_sheet = _sanitize_note_text(sheet_name, MAX_NOTE_NAME_CHARS) or "Sheet"
-
-                    if getattr(ws, "sheet_state", "visible") != "visible":
-                        notes.append(f"Sheet {safe_sheet} is hidden")
-                    if not hasattr(ws, "iter_rows") or (info is not None and info[1]):
-                        notes.append(f"Sheet {safe_sheet} is a chart sheet and was not read")
-                        continue
-                    if info is not None:
-                        if info[2]:
-                            notes.append(f"Sheet {safe_sheet} has comments that were not read")
-                        if info[4]:
-                            notes.append(f"Sheet {safe_sheet} has text boxes that were not read")
-                        if info[3] > 0:
-                            notes.append(f"Sheet {safe_sheet} has {info[3]} chart{'s' if info[3] != 1 else ''} that {'was' if info[3] == 1 else 'were'} not read")
-                    if budget.exhausted:
-                        break
-                    if cell_cap_hit:
-                        notes.append(f"Sheet {safe_sheet} was not read because the workbook exceeded {MAX_XLSX_TOTAL_CELLS} cells")
-                        continue
-                    clean_sheet = _clean_inline(sheet_name) or "Sheet"
-                    if (header_line := budget.take(f"Sheet: {clean_sheet}", sep_len=2 if sections else 0)) is None:
-                        break
-
-                    ws.reset_dimensions()  # The size a file states can be wrong, and rows past it would be lost.
-                    sheet_lines = [header_line]
-                    non_empty_rows = rows_scanned = 0
-                    cols_capped = rows_capped = False
-
-                    for row_idx, val_row in enumerate(ws.iter_rows(values_only=True), start=1):
-                        if row_idx > MAX_XLSX_ROWS_PER_SHEET:
-                            rows_capped = True
-                            notes.append(f"Sheet {safe_sheet} exceeded {MAX_XLSX_ROWS_PER_SHEET} rows; remaining rows were not read")
-                            break
-                        rows_scanned = row_idx
-                        if len(val_row) > MAX_XLSX_COLS_PER_ROW and any(c is not None for c in val_row[MAX_XLSX_COLS_PER_ROW:]):
-                            cols_capped = True
-
-                        cells: list[str] = []
-                        row_chars = 0
-                        row_limit = max(0, budget.remaining - 1)
-                        for val_cell in val_row[:MAX_XLSX_COLS_PER_ROW]:
-                            if val_cell is not None:
-                                total_cells += 1
-                                if total_cells > MAX_XLSX_TOTAL_CELLS:
-                                    cell_cap_hit = True
-                                    notes.append(f"Workbook exceeded {MAX_XLSX_TOTAL_CELLS} cells; remaining cells were not read")
-                                    break
-                            cell_str = _format_xlsx_cell(val_cell, budget)
-                            cells.append(cell_str)
-                            if cell_str:
-                                row_chars += len(cell_str) + 3
-                                if row_chars > row_limit + 3:
-                                    break
-                        while cells and not cells[-1]:
-                            cells.pop()
-                        if cells and (taken := budget.take(" | ".join(cells), sep_len=1)):
-                            sheet_lines.append(taken)
-                            non_empty_rows += 1
-                        if cell_cap_hit or budget.exhausted:
-                            break
-
-                    f_rows = rows_scanned if (rows_capped or cell_cap_hit or budget.exhausted) else MAX_XLSX_ROWS_PER_SHEET
-                    missing_formulas = 0
-                    if info is not None and info[0]:
-                        missing_formulas, extra_f_cols = _count_uncached_formulas(info[0], max(f_rows, 1) if not budget.exhausted else f_rows)
-                        cols_capped = cols_capped or extra_f_cols
-
-                    if cols_capped:
-                        notes.append(f"Sheet {safe_sheet} had rows wider than {MAX_XLSX_COLS_PER_ROW} columns; extra cells were not read")
-                    if missing_formulas > 0:
-                        notes.append(f"Sheet {safe_sheet} has {missing_formulas} formula{'s' if missing_formulas != 1 else ''} with no saved value")
-                    if not (non_empty_rows or missing_formulas or cell_cap_hit or rows_capped or budget.exhausted or (info is not None and (info[2] or info[3] > 0 or info[4]))):
-                        notes.append(f"Sheet {safe_sheet} is empty")
-                    sections.append("\n".join(sheet_lines))
-                    if budget.exhausted:
-                        break
-
-                budget.add_notes(notes)
-                return "\n\n".join(sections), _finalize_notes(notes)
-            finally:
-                try:
-                    wb.close()
-                except Exception:
-                    pass
-
-        try:
-            return _read_with_openpyxl(content, [])
+            return _read_xlsx(zf)
         except UnsafeArchiveError:
             raise
         except Exception as exc:
-            if _zip_info(lookup, "xl/styles.xml") is not None:
-                out = io.BytesIO()
-                with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-                    for item in zf.infolist():
-                        if normalize_archive_member_name(item.filename).lower() != "xl/styles.xml":
-                            zout.writestr(item.filename, zf.read(item))
-                try:
-                    return _read_with_openpyxl(out.getvalue(), ["Spreadsheet styles could not be read; dates may appear as numbers"])
-                except UnsafeArchiveError:
-                    raise
-                except Exception as retry_exc:
-                    raise UnsafeArchiveError("XLSX archive is malformed or unreadable.") from retry_exc
             raise UnsafeArchiveError("XLSX archive is malformed or unreadable.") from exc
+
+
+def _read_xlsx(zf: zipfile.ZipFile) -> tuple[str, list[str]]:
+    from openpyxl.utils.datetime import CALENDAR_MAC_1904, WINDOWS_EPOCH
+
+    lookup = _zip_lookup(zf)
+    book = ET.fromstring(zf.read(_zip_info(lookup, "xl/workbook.xml")))
+    rels = _parse_ooxml_rels(zf, lookup, "xl/workbook.xml")
+    rel_map = {rid: (kind.lower(), target) for rid, kind, target in rels}
+
+    def _book_part(kind: str, usual: str) -> zipfile.ZipInfo | None:
+        return _zip_info(lookup, next((target for _, rel, target in rels if rel.lower().endswith(kind)), usual))
+
+    @lru_cache(maxsize=None)
+    def _drawing(path: str) -> tuple[bool, int]:
+        """Whether a drawing has text boxes, and its charts. Read once, however many sheets name it."""
+        if (info := _zip_info(lookup, path)) is None:
+            return False, 0
+        charts = sum(
+            kind.lower().endswith(("/chart", "/chartex")) or "/charts/chart" in target.lower()
+            for _, kind, target in _parse_ooxml_rels(zf, lookup, path)
+        )
+        return bool(_DRAWN_TEXT_RE.search(zf.read(info).replace(b"\x00", b""))), charts
+
+    def _beside(path: str) -> tuple[bool, bool, int]:
+        """Whether a sheet has comments and text boxes, and how many charts."""
+        has_comments, has_boxes, charts = False, False, 0
+        for kind, target in dict.fromkeys((kind.lower(), target) for _, kind, target in _parse_ooxml_rels(zf, lookup, path)):
+            if kind.endswith(("/comments", "/threadedcomment")) or "comments" in posixpath.basename(target.lower()):
+                has_comments = True
+            elif kind.endswith("/drawing"):
+                boxes, drawn = _drawing(target)
+                has_boxes, charts = has_boxes or boxes, charts + drawn
+            elif kind.endswith(("/chart", "/chartex")):
+                charts += 1
+        return has_comments, has_boxes, charts
+
+    budget = TextBudget()
+    sections: list[str] = []
+    notes: list[str] = []
+    strings: list[str] = []
+    styles: tuple[set[int], set[int]] = (set(), set())
+    if (info := _book_part("/sharedstrings", "xl/sharedStrings.xml")) is not None:
+        with zf.open(info) as stream:
+            strings = _xlsx_shared_strings(stream, budget)
+    if (info := _book_part("/styles", "xl/styles.xml")) is not None:
+        try:
+            styles = _xlsx_date_styles(zf.read(info))
+        except (ET.ParseError, ValueError):
+            notes.append("Spreadsheet styles could not be read; dates may appear as numbers")
+    in_1904 = any((elem.get("date1904") or "").lower() in {"1", "true", "on"} for elem in book.iterfind("{*}workbookPr"))
+    reader = _XlsxSheets(strings, styles, CALENDAR_MAC_1904 if in_1904 else WINDOWS_EPOCH)
+
+    seen: set[str] = set()
+    total_cells, stopped_at = 0, ""
+    for idx, elem in enumerate(book.iterfind("{*}sheets/{*}sheet"), start=1):
+        name = elem.get("name") or f"Sheet{idx}"
+        safe_sheet = _sanitize_note_text(name, MAX_NOTE_NAME_CHARS) or "Sheet"
+        rel_type, target = rel_map.get(next((v for k, v in elem.attrib.items() if _xml_local_name(k) == "id"), ""), ("", ""))
+        if (elem.get("state") or "visible") != "visible":
+            notes.append(f"Sheet {safe_sheet} is hidden")
+        if rel_type.endswith("/chartsheet") or "chartsheets/" in target.lower():
+            notes.append(f"Sheet {safe_sheet} is a chart sheet and was not read")
+            continue
+        if not target or target in seen or (info := _zip_info(lookup, target)) is None:
+            notes.append(f"Sheet {safe_sheet} could not be found in the file")
+            continue
+        seen.add(target)
+        has_comments, has_boxes, charts = _beside(target)
+        if has_comments:
+            notes.append(f"Sheet {safe_sheet} has comments that were not read")
+        if has_boxes:
+            notes.append(f"Sheet {safe_sheet} has text boxes that were not read")
+        if charts:
+            notes.append(f"Sheet {safe_sheet} has {charts} chart{'s' if charts != 1 else ''} that {'was' if charts == 1 else 'were'} not read")
+        if budget.exhausted:
+            break
+        if stopped_at:
+            notes.append(f"Sheet {safe_sheet} was not read because the workbook exceeded {stopped_at}")
+            continue
+        if (header_line := budget.take(f"Sheet: {_clean_inline(name) or 'Sheet'}", sep_len=2 if sections else 0)) is None:
+            break
+
+        sheet_lines = [header_line]
+        missing_formulas, cols_capped, rows_capped = 0, False, False
+        with zf.open(info) as stream:
+            for number, row in reader.rows(stream):
+                if number > MAX_XLSX_ROWS_PER_SHEET:
+                    rows_capped = True
+                    notes.append(f"Sheet {safe_sheet} exceeded {MAX_XLSX_ROWS_PER_SHEET} rows; remaining rows were not read")
+                    break
+                values: dict[int, Any] = {}
+                for column, value, unsaved in reader.cells(row):
+                    if column >= MAX_XLSX_COLS_PER_ROW:
+                        cols_capped = cols_capped or unsaved or value is not None
+                        continue
+                    missing_formulas += unsaved
+                    if value is not None:
+                        values[column] = value
+
+                cells: list[str] = []
+                row_chars = 0
+                for column, value in sorted(values.items()):
+                    total_cells += 1
+                    if total_cells > MAX_XLSX_TOTAL_CELLS:
+                        stopped_at = f"{MAX_XLSX_TOTAL_CELLS} cells"
+                        break
+                    if cell_str := _format_xlsx_cell(value, budget):
+                        cells.extend([""] * (column - len(cells)))
+                        cells.append(cell_str)
+                        row_chars += len(cell_str) + 3
+                        if row_chars > budget.remaining + 2:
+                            break
+                if cells and (taken := budget.take(" | ".join(cells), sep_len=1)):
+                    sheet_lines.append(taken)
+                if stopped_at or budget.exhausted:
+                    break
+        if stopped_at:
+            notes.append(f"Workbook exceeded {stopped_at}; remaining cells were not read")
+        elif reader.spent:
+            stopped_at = "the reader's limit"
+            notes.append("Workbook has more cells, with the empty ones, than the reader's limit; remaining cells were not read")
+
+        if cols_capped:
+            notes.append(f"Sheet {safe_sheet} had rows wider than {MAX_XLSX_COLS_PER_ROW} columns; extra cells were not read")
+        if missing_formulas:
+            notes.append(f"Sheet {safe_sheet} has {missing_formulas} formula{'s' if missing_formulas != 1 else ''} with no saved value")
+        if not (len(sheet_lines) > 1 or missing_formulas or stopped_at or rows_capped or budget.exhausted or has_comments or has_boxes or charts):
+            notes.append(f"Sheet {safe_sheet} is empty")
+        sections.append("\n".join(sheet_lines))
+        if budget.exhausted:
+            break
+
+    budget.add_notes(notes)
+    return "\n\n".join(sections), _finalize_notes(notes)
 
 
 # ---------------------------------------------------------------------------
@@ -500,12 +592,41 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
     validate_pptx_archive(content)
     from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE_TYPE
+    from pptx.table import _Cell
 
     def _frame_lines(tf: Any) -> list[str]:
         return [line for p in tf.paragraphs if (line := _clean_inline(p.text or ""))]
 
     with zipfile.ZipFile(io.BytesIO(content)) as zf:
         lookup = _zip_lookup(zf)
+
+        @lru_cache(maxsize=None)
+        def _diagram_lines(path: str) -> list[str]:
+            """The words of one SmartArt drawing. Read once, however many slides name it."""
+            lines: list[str] = []
+            if (info := _zip_info(lookup, path)) is None:
+                return lines
+            parts: list[str] | None = None
+            try:
+                with zf.open(info) as stream:
+                    for event, elem in ET.iterparse(stream, events=("start", "end")):
+                        local = _xml_local_name(elem.tag)
+                        if event == "start" and local == "p":
+                            parts = []
+                        elif event == "end":
+                            if parts is not None and local == "t" and elem.text:
+                                parts.append(elem.text)
+                            elif local == "p" and parts is not None:
+                                if text := _clean_inline("".join(parts)):
+                                    lines.append(text)
+                                parts = None
+                                elem.clear()
+                            elif local in {"pt", "cxn"}:
+                                elem.clear()
+            except ET.ParseError:
+                pass
+            return lines
+
         try:
             prs = Presentation(io.BytesIO(content))
             if len(prs.slides) == 0:
@@ -514,6 +635,7 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
             sections: list[str] = []
             notes: list[str] = []
             budget = TextBudget()
+            read_parts: set[str] = set()
 
             for slide_idx, slide in enumerate(prs.slides, start=1):
                 if budget.exhausted:
@@ -523,12 +645,16 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                     break
 
                 slide_part_path = str(getattr(slide.part, "partname", "") or "").lstrip("/")
-                smartart_paths: list[str] = []
+                if slide_part_path in read_parts:
+                    notes.append(f"Slide {slide_idx} is the same as an earlier one and was not read again")
+                    continue
+                read_parts.add(slide_part_path)
+                smartart_paths: dict[str, None] = {}
                 comment_rels = rel_chart_count = 0
                 for _, rel_type, target in (_parse_ooxml_rels(zf, lookup, slide_part_path) if slide_part_path else []):
                     rt, tl = rel_type.lower(), target.lower()
-                    if (rt.endswith("/diagramdata") or (tl.startswith("ppt/diagrams/data") and tl.endswith(".xml"))) and target not in smartart_paths:
-                        smartart_paths.append(target)
+                    if (rt.endswith("/diagramdata") or (tl.startswith("ppt/diagrams/data") and tl.endswith(".xml"))):
+                        smartart_paths[target] = None
                     elif rt.endswith("/comments"):
                         comment_rels += 1
                     elif rt.endswith(("/chart", "/chartex")):
@@ -552,21 +678,18 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                         body_lines.append(taken)
 
                 group_capped = False
-                stack: list[tuple[list[Any], int]] = [(list(slide.shapes), 0)]
+                stack = [iter(slide.shapes)]
                 while stack and not budget.exhausted:
-                    shapes_list, depth = stack.pop()
-                    if depth > MAX_PPTX_GROUP_DEPTH:
-                        group_capped = True
-                        continue
-                    for idx_s, shape in enumerate(shapes_list):
+                    for shape in stack[-1]:
                         if budget.exhausted:
                             break
                         if title_el is not None and shape._element is title_el:
                             continue
                         if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
-                            if idx_s + 1 < len(shapes_list):
-                                stack.append((shapes_list[idx_s + 1 :], depth))
-                            stack.append((list(shape.shapes), depth + 1))
+                            if len(stack) > MAX_PPTX_GROUP_DEPTH:
+                                group_capped = True
+                                continue
+                            stack.append(iter(shape.shapes))
                             break
                         if getattr(shape, "has_chart", False):
                             shape_chart_count += 1
@@ -581,61 +704,39 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                             except (AttributeError, ValueError):
                                 pass
                         if shape.has_table:
-                            for row in shape.table.rows:
+                            table = shape.table
+                            # table.rows finds all rows again for each row that is asked for.
+                            for row in table._tbl.tr_lst:
                                 if budget.exhausted:
                                     break
-                                cells = [
-                                    budget.cap_cell(
-                                        " ".join(_frame_lines(cell.text_frame))
-                                        if cell.text_frame is not None
-                                        else _clean_inline(cell.text or "")
-                                    )
-                                    for cell in row.cells
-                                ]
+                                cells = [budget.cap_cell(" ".join(_frame_lines(_Cell(cell, table).text_frame))) for cell in row.tc_lst]
                                 if (row_text := " | ".join(cells)).strip(" |"):
                                     _add_body(row_text)
                         elif shape.has_text_frame:
                             for line in _frame_lines(shape.text_frame):
                                 _add_body(line)
+                    else:
+                        stack.pop()
                 if newer_shapes := _has_text_in_newer_shapes(slide._element):
                     notes.append(f"Slide {slide_idx} has shapes in a newer format that were not read")
                 if group_capped:
                     notes.append(f"Slide {slide_idx} has deeply nested groups that were not read")
 
                 for diagram_path in smartart_paths:
-                    if budget.exhausted or (d_info := _zip_info(lookup, diagram_path)) is None:
-                        continue
-                    try:
-                        with zf.open(d_info) as stream:
-                            para_parts: list[str] | None = None
-                            for event, elem in ET.iterparse(stream, events=("start", "end")):
-                                if budget.exhausted:
-                                    break
-                                local = _xml_local_name(elem.tag)
-                                if event == "start" and local == "p":
-                                    para_parts = []
-                                elif event == "end":
-                                    if para_parts is not None and local == "t" and elem.text:
-                                        para_parts.append(elem.text)
-                                    elif local == "p" and para_parts is not None:
-                                        if (text := _clean_inline("".join(para_parts))):
-                                            _add_body(text)
-                                        para_parts = None
-                                        elem.clear()
-                                    elif local in {"pt", "cxn"}:
-                                        elem.clear()
-                    except ET.ParseError:
-                        pass
+                    for line in _diagram_lines(diagram_path) if not budget.exhausted else ():
+                        _add_body(line)
 
                 slide_lines.extend(body_lines)
                 speaker_notes: list[str] = []
                 if (
                     not budget.exhausted
                     and slide.has_notes_slide
-                    and slide.notes_slide.notes_text_frame is not None
-                    and (raw_notes := _frame_lines(slide.notes_slide.notes_text_frame))
+                    and (notes_path := str(slide.notes_slide.part.partname)) not in read_parts
+                    and (notes_frame := slide.notes_slide.notes_text_frame) is not None
+                    and (raw_notes := _frame_lines(notes_frame))
                     and (notes_hdr := budget.take("Notes:", sep_len=1)) is not None
                 ):
+                    read_parts.add(notes_path)
                     slide_lines.append(notes_hdr)
                     for line in raw_notes:
                         if (taken := budget.take(line, sep_len=1)):
@@ -669,6 +770,16 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
 # HTML (streaming HTMLParser kept over lxml.html because libxml2 silently drops
 # text past nesting depth 256/2048 and builds an unbounded DOM before budget)
 # ---------------------------------------------------------------------------
+
+
+# The same tags as the standard parser finds, but these patterns never step back, so they need no memory for it.
+_ATTRIBUTE = r"""(?<=['"\t\n\r\f /])(?P<name>[^\t\n\r\f />][^\t\n\r\f /=>]*+)
+    (?:[\t\n\r\f ]*+=[\t\n\r\f ]*(?:'[^']*+'|"[^"]*+"|(?!['"])[^>\t\n\r\f ]*+))?+[\t\n\r\f /]*+"""
+_ATTRIBUTE_RE = re.compile(r"[\t\n\r\f /]*+" + _ATTRIBUTE, re.VERBOSE)
+_TAG_RE = re.compile(rf"(?P<name>[a-zA-Z][^\t\n\r\f />]*+)[\t\n\r\f /]*+(?:{_ATTRIBUTE.replace('?P<name>', '?:')})*+>?+", re.VERBOSE)
+
+
+_LONG_TAG = "HTML file has a tag that is too long to read safely."
 
 
 class _PlainHTMLParser(HTMLParser):
@@ -717,6 +828,50 @@ class _PlainHTMLParser(HTMLParser):
         self._cell_active: list[bool] = []
         self._blocks: list[str] = []
 
+    def pass_on_waiting_text(self) -> None:
+        """Hand over long text that the standard parser holds back because a sign like ``&amp;`` may be cut in half."""
+        if len(self.rawdata) > _HTML_FEED_CHUNK_CHARS and self.rawdata[0] != "<" and not self.cdata_elem:
+            # The longest name of a sign has 33 characters, so an earlier one is complete.
+            cut = max(self.rawdata.rfind("&", 0, -34), 0)
+            self.handle_data(unescape(self.rawdata[:cut]))
+            self.rawdata = self.rawdata[cut:]
+
+    def parse_starttag(self, i: int) -> int:
+        return self._parse_tag(i, i + 1, super().parse_starttag)
+
+    def parse_endtag(self, i: int) -> int:
+        return self._parse_tag(i, i + 2, super().parse_endtag)
+
+    def _parse_tag(self, i: int, name_at: int, parse: Callable[[int], int]) -> int:
+        """Give the standard parser a very long tag without what this reader has no use for.
+
+        That parser needs hundreds of bytes for each attribute. A picture kept inside a
+        page is one long value, and such a page has to stay readable.
+        """
+        rawdata = self.rawdata
+        if len(rawdata) - i <= MAX_HTML_TAG_CHARS or not rawdata[name_at].isalpha():
+            return parse(i)
+        end = (match := _TAG_RE.match(rawdata, name_at)).end()
+        if rawdata[end - 1] != ">":
+            return -1  # The rest of the tag is still to come.
+        if end - i <= MAX_HTML_TAG_CHARS:
+            return parse(i)
+        kept, position = [rawdata[i : match.end("name")]], match.end("name")
+        for _ in range(MAX_HTML_TAG_PARTS + 1):
+            if (attribute := _ATTRIBUTE_RE.match(rawdata, position)) is None:
+                break
+            if attribute["name"].lower() in {"hidden", "style"}:
+                kept.append(attribute[0].strip("/ \t\n\r\f"))
+            position = attribute.end()
+        else:
+            raise ValueError(_LONG_TAG)
+        self.rawdata = " ".join(kept) + (" />" if rawdata[end - 2] == "/" else " >")
+        try:
+            parse(0)
+        finally:
+            self.rawdata = rawdata
+        return end
+
     @staticmethod
     def _is_hidden(attrs: list[tuple[str, str | None]]) -> bool:
         for raw_key, raw_val in attrs:
@@ -724,6 +879,8 @@ class _PlainHTMLParser(HTMLParser):
             if key == "hidden":
                 return True
             if key == "style" and raw_val:
+                if raw_val.count(";") > MAX_HTML_TAG_PARTS:
+                    raise ValueError(_LONG_TAG)
                 for decl in _CSS_COMMENT_RE.sub("", raw_val).split(";"):
                     if ":" not in decl:
                         continue
@@ -879,6 +1036,8 @@ class _PlainHTMLParser(HTMLParser):
             return
 
         is_hidden = self._is_hidden(attrs)
+        if len(self._open) >= MAX_HTML_OPEN_TAGS:
+            raise ValueError("HTML file nests its tags too deeply to read safely.")
         self._tag_pos.setdefault(tag, []).append(len(self._open))
         self._open.append((tag, is_hidden))
         if tag == "svg":
@@ -1026,10 +1185,14 @@ def extract_html_text(
     standalone = _budget is None
     budget = TextBudget() if _budget is None else _budget
     parser = _PlainHTMLParser(budget=budget)
-    for offset in range(0, len(html_str), _HTML_FEED_CHUNK_CHARS):
-        if budget.exhausted:
-            break
-        parser.feed(html_str[offset : offset + _HTML_FEED_CHUNK_CHARS])
+    offset = 0
+    while offset < len(html_str) and not budget.exhausted:
+        # The parser starts again at a tag, comment or script that has not ended. When each
+        # piece is as long as what is waiting, that adds up to a few readings and no more.
+        size = max(_HTML_FEED_CHUNK_CHARS, len(parser.rawdata))
+        parser.feed(html_str[offset : offset + size])
+        offset += size
+        parser.pass_on_waiting_text()
     parser.close()
 
     text = parser.get_text()
@@ -1051,6 +1214,58 @@ def extract_html_text(
 # ---------------------------------------------------------------------------
 
 
+class _UnsafeEmailError(ValueError):
+    """An email that would take too much work or memory to read."""
+
+
+class _HeaderLimits:
+    """How much work the headers of one email may take, each and all together.
+
+    Names and subjects count, and so do content types and file names, also in forwarded
+    messages. A header that nobody reads costs nothing.
+    """
+
+    def __init__(self) -> None:
+        self.work = self.count = 0
+        self.notes: list[str] = []
+
+    def bounded(self, name: str, value: str) -> str:
+        """Shorten one raw header, and count it towards the limit of the file."""
+        if len(value) > MAX_EML_HEADER_CHARS:
+            cut = max(value.rfind(mark, MAX_EML_HEADER_CHARS - 1_000, MAX_EML_HEADER_CHARS) for mark in " ,;\n")
+            value = value[: cut if cut > 0 else MAX_EML_HEADER_CHARS]
+            label = {"subject": "Subject ", "from": "From ", "to": "To ", "cc": "Cc "}.get(name.lower(), "")
+            if (note := f"A very long {label}header of this email was shortened") not in self.notes:
+                self.notes.append(note)
+        self.work += 10 + len(value) + len(value) ** 2 // 6_000
+        if self.work > MAX_EML_HEADER_WORK:
+            raise _UnsafeEmailError("EML file has too many long headers to read safely.")
+        return value
+
+
+class _BoundedPolicy(email_policy.EmailPolicy):
+    """The standard rules for reading an email. Every header that is read passes through here."""
+
+    limits: _HeaderLimits
+    parsed: Callable[[str, str], Any]
+
+    def __init__(self) -> None:
+        super().__init__()
+        limits, parse = _HeaderLimits(), super().header_fetch_parse
+        # A policy does not let its settings change, but these belong to one file.
+        object.__setattr__(self, "limits", limits)
+        object.__setattr__(self, "parsed", lru_cache(maxsize=32)(lambda name, value: parse(name, limits.bounded(name, value))))
+
+    def header_source_parse(self, sourcelines: list[str]) -> tuple[str, str]:
+        self.limits.count += 1
+        if self.limits.count > MAX_EML_HEADERS:
+            raise _UnsafeEmailError("EML file has too many headers to read safely.")
+        return super().header_source_parse(sourcelines)
+
+    def header_fetch_parse(self, name: str, value: Any) -> Any:
+        return value if hasattr(value, "name") else self.parsed(name, value)
+
+
 def _decode_raw_header(raw_value: str) -> str:
     return _clean_inline("".join(
         _decode_bytes(chunk, charset)[0] if isinstance(chunk, bytes) else chunk
@@ -1062,16 +1277,22 @@ def _extract_email_headers(
     msg: Message, *, header_order: tuple[str, ...], notes: list[str], budget: TextBudget, sep_before_first: int = 0
 ) -> list[str]:
     lines: list[str] = []
+    limits: _HeaderLimits = msg.policy.limits
     for name in header_order:
         if budget.exhausted:
             break
         try:
             values = [c for item in (msg.get_all(name) or []) if (c := _clean_inline(str(item)))]
+        except _UnsafeEmailError:
+            raise
         except Exception:
             values = []
         if not values:
             try:
-                values = [c for k, raw in msg.raw_items() if k.lower() == name.lower() and (c := _decode_raw_header(raw))]
+                raws = [limits.bounded(k, raw) for k, raw in msg.raw_items() if k.lower() == name.lower()]
+                values = [c for raw in raws if (c := _decode_raw_header(raw))]
+            except _UnsafeEmailError:
+                raise
             except Exception:
                 values = []
         if not values:
@@ -1107,6 +1328,8 @@ def _part_bytes(part: Message) -> bytes:
         return raw
     try:
         content = part.get_content()
+    except _UnsafeEmailError:
+        raise
     except Exception:
         return b""
     return content if isinstance(content, bytes) else (content.encode("utf-8", errors="replace") if isinstance(content, str) else b"")
@@ -1120,6 +1343,8 @@ def _part_filename(part: Message) -> str | None:
             return _clean_inline(str(make_header(decode_header(fname))))
         except Exception:
             return _decode_raw_header(fname)
+    except _UnsafeEmailError:
+        raise
     except Exception:
         return None
 
@@ -1282,26 +1507,31 @@ def extract_eml_text(content: bytes) -> tuple[str, list[str]]:
         raise ValueError("EML file exceeds the size limit.")
     if b"\x00" in re.split(rb"\r?\n\r?\n", content[:1024], maxsplit=1)[0]:
         raise ValueError("EML file is malformed or unreadable.")
+    if content.count(b"\n") > MAX_EML_LINES:
+        raise ValueError("EML file has too many lines to read safely.")
     part_count = 0
+    policy = _BoundedPolicy()
+    parser: BytesFeedParser | None = None
 
     def _bounded_factory(*args: Any, **kwargs: Any) -> Message:
         nonlocal part_count
         part_count += 1
         if part_count > MAX_EML_PARTS:
-            raise ValueError(f"EML file contains too many parts (>{MAX_EML_PARTS}).")
-        return email_policy.default.message_factory(*args, **kwargs)
+            raise _UnsafeEmailError(f"EML file contains too many parts (>{MAX_EML_PARTS}).")
+        # Each line is compared with the end mark of every part that is still open.
+        if parser is not None and len(parser._input._eofstack) > MAX_EML_OPEN_PARTS:
+            raise _UnsafeEmailError("EML file nests its parts too deeply to read safely.")
+        return policy.message_factory(*args, **kwargs)
 
     try:
-        parser = BytesFeedParser(_factory=_bounded_factory, policy=email_policy.default)
+        parser = BytesFeedParser(_factory=_bounded_factory, policy=policy)
         # Split lines only on LF (covering CRLF), so a bare CR never starts a new header
         # in the outer email or in any forwarded message/rfc822 part.
         parser._input._partial = io.StringIO(newline="\n")
         parser.feed(content)
         msg = parser.close()
-    except ValueError as exc:
-        if "too many parts" in str(exc):
-            raise
-        raise ValueError("EML file is malformed or unreadable.") from exc
+    except _UnsafeEmailError:
+        raise
     except Exception as exc:
         raise ValueError("EML file is malformed or unreadable.") from exc
     if not ({k.lower() for k in msg.keys()} & _RECOGNIZED_EMAIL_HEADERS):
@@ -1324,6 +1554,7 @@ def extract_eml_text(content: bytes) -> tuple[str, list[str]]:
         raise ValueError("EML file contains no readable headers or body.")
     elif not budget.exhausted:
         notes.append("Email message had no readable text body")
+    notes[:0] = policy.limits.notes
     budget.add_notes(notes)
     return "\n\n".join(sections), _finalize_notes(notes)
 

@@ -1190,10 +1190,10 @@ def test_a_deck_with_many_photos_and_a_long_report_are_accepted() -> None:
     archive_safety.validate_docx_archive(_stored_zip("word/document.xml", {"word/body.xml": page * 35 * 1500}))
 
 
-def test_xlsx_opens_workbook_once(
+def test_xlsx_reads_each_sheet_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Single workbook load even with uncached formulas
+    # One pass over a sheet, also when it has uncached formulas
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Calc"
@@ -1201,17 +1201,17 @@ def test_xlsx_opens_workbook_once(
     ws.append([10, "=A2*2"])
     raw = _save_workbook(wb)
 
-    load_calls = 0
-    real_load = openpyxl.load_workbook
+    opened: list[str] = []
+    real_open = zipfile.ZipFile.open
 
-    def _counting_load(*args, **kwargs):
-        nonlocal load_calls
-        load_calls += 1
-        return real_load(*args, **kwargs)
+    def _counting_open(self, name, *args, **kwargs):
+        opened.append(getattr(name, "filename", name))
+        return real_open(self, name, *args, **kwargs)
 
-    monkeypatch.setattr(openpyxl, "load_workbook", _counting_load)
+    monkeypatch.setattr(office_text, "validate_xlsx_archive", lambda content: None)
+    monkeypatch.setattr(zipfile.ZipFile, "open", _counting_open)
     text, notes = extract_xlsx_text(raw)
-    assert load_calls == 1
+    assert opened.count("xl/worksheets/sheet1.xml") == 1
     assert "10" in text
     assert "Sheet Calc has 1 formula with no saved value" in notes
 
@@ -1803,11 +1803,9 @@ def test_zip_backslashes_normalized_in_duplicate_and_required_member_checks() ->
             for item in zin.infolist():
                 zout.writestr(item.filename.replace("/", "\\"), zin.read(item.filename))
 
-    # Backslash-only XLSX passes archive validation (normalized paths),
-    # and if openpyxl cannot open it, extract_xlsx_text refuses with a plain message.
     validate_xlsx_archive(win_buf.getvalue())
-    with pytest.raises(UnsafeArchiveError, match="malformed or unreadable"):
-        extract_xlsx_text(win_buf.getvalue())
+    text, notes = extract_xlsx_text(win_buf.getvalue())
+    assert "Alpha | BackslashOk" in text and notes == []
 
 
 def test_http_upload_route_ingests_each_format_into_chunks(tmp_path: Path) -> None:
