@@ -1367,9 +1367,9 @@ async def test_two_spellings_that_the_disk_takes_for_one_are_one_document(isolat
     (root / "Straße.txt").rename(root / "Strasse.txt")
     (root / "Strasse.txt").write_text("The new plan for summer.", encoding="utf-8")
     await _watcher(container, root, tmp_path).scan_once(force=True)
-    after, = container.document_store.list()
-    assert "summer" in after.text
+    after, = (doc for doc in container.document_store.list() if "summer" in doc.text)
     assert (after.id == before.id) is one_name
+    assert _not_found(container) == ([] if one_name else ["Straße.txt"])
 
 
 @pytest.mark.asyncio
