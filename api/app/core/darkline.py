@@ -46,8 +46,12 @@ _BACKSLASH_ESCAPE_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])"
 _HEADING_RE = re.compile(r"#{1,6}[ \t]+\S")
 _ESCAPED_HASH_RE = re.compile(r"[ \t]*\\#{1,6}[ \t]")
 _PAGE_OF_RE = re.compile(r"\bpage\s*\d{1,5}\b(?:\s*(?:of|/)\s*\d{1,5}\b)?|^\W*\d{1,5}\s+of\s+\d{1,5}\W*$", re.IGNORECASE)
-# A whole number at either end of a line, not a percentage, a decimal or a part of a word.
-_END_NUMBER_RE = re.compile(r"(?:^\W*|(?<![\w.,])(?=\d+[^\w%]*$))(\d{1,5})(?![\w%]|[.,]\d|\s*%)")
+# How a page number looks at either end of a line: 7, [7], - 7 - or |7|. Not (7), -7, .7 or 7%, which are values.
+_PAGE_NUMBER = r"(?:([-\u2013\u2014|])\s*(\d{1,5})\s*\1|\[(\d{1,5})\]|(\d{1,5}))"
+_FIRST_NUMBER_RE = re.compile(_PAGE_NUMBER + r"(?=[\s|]|$)")
+_LAST_NUMBER_RE = re.compile(r"(?:^|(?<=[\s|]))" + _PAGE_NUMBER + "$")
+_BETWEEN = " \t|-\u2013\u2014\u00b7\u2022"
+_SIGNS_OF_A_VALUE = frozenset("%\u2030\u2031\uff05\u00b0'\"\u2032\u2033")
 # Fewer pages than this can hold "Section 3" and "Section 4" by chance.
 _PAGES_WITH_HEAD = 3
 # pypdf emits font glyph names like /seven.tab, /f_i, /C176, or /BY/CX/CV when a font lacks a ToUnicode map.
@@ -518,10 +522,33 @@ def _bare_words(text: str) -> list[str]:
     return [bare for word in text.split() if (bare := _bare(word))]
 
 
-def _is_amount(line: str, start: int, end: int) -> bool:
-    """Whether a currency sign stands right before or after the number in this place."""
-    beside = line[:start].rstrip()[-1:] + line[end:].lstrip()[:1]
-    return any(unicodedata.category(sign) == "Sc" for sign in beside)
+def _numbers_at_the_ends(line: str) -> list[tuple[int, str]]:
+    """What may be the page number at the start or the end of a line, each with the rest of the line.
+
+    A value on the page must never pass for one, so a number that could be either is left out: a year, and one
+    beside a sign, a short word such as "USD", "kg" or "May", or a single word such as "miles".
+    """
+    line, found = line.strip(), []
+    for match, at_end in ((_FIRST_NUMBER_RE.match(line), False), (_LAST_NUMBER_RE.search(line), True)):
+        if match is None:
+            continue
+        value = int(match[2] or match[3] or match[4])
+        rest = line[:match.start()] if at_end else line[match.end():]
+        bare = rest.rstrip(_BETWEEN) if at_end else rest.lstrip(_BETWEEN)
+        words = bare.split()
+        if words:
+            word, touching = (words[-1], bare[-1]) if at_end else (words[0], bare[0])
+            near = len(rest) - len(bare) <= 2
+            if unicodedata.category(touching) == "Sc" or near and (
+                0 < sum(map(str.isalpha, word)) <= 3 or len(words) == 1 and not at_end
+                or any(sign in _SIGNS_OF_A_VALUE or unicodedata.category(sign) == "Sc" for sign in word)
+            ):
+                continue
+        elif rest.strip(" \t|"):  # "- 7"
+            continue
+        if not 1500 <= value < 2200:
+            found.append((value, " ".join(_bare_words(rest))))
+    return found[:1] if found and not found[0][1] else found
 
 
 def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
@@ -538,11 +565,7 @@ def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
             if match := _PAGE_OF_RE.search(line):
                 result[number, line] = " ".join(_bare_words(line[:match.start()] + " " + line[match.end():]))
                 continue
-            for match in _END_NUMBER_RE.finditer(line):
-                value = int(match[1])
-                if 1900 <= value < 2100 or _is_amount(line, *match.span(1)):
-                    continue
-                rest = " ".join(_bare_words(line[:match.start(1)] + " " + line[match.end(1):]))
+            for value, rest in _numbers_at_the_ends(line):
                 if not rest and (value == number or place in (0, len(lines) - 1)):
                     result[number, line] = ""
                 moving.setdefault((rest, value - number), set()).add((number, line))
