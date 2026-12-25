@@ -42,7 +42,7 @@ MAX_READ_NOTES, MAX_NOTE_CHARS, MAX_NOTE_NAME_CHARS = 50, 200, 80
 MAX_XLSX_ROWS_PER_SHEET, MAX_XLSX_COLS_PER_ROW, MAX_XLSX_TOTAL_CELLS = 10_000, 200, 100_000
 # Empty cells cost time too. A full row of 16,384 cells has about 50,000 elements.
 MAX_XLSX_ELEMENTS, MAX_XLSX_ROW_ELEMENTS = 4_000_000, 200_000
-MAX_XLSX_ATTRIBUTE_NAMES = 10_000  # Different ones in one sheet. Excel knows about 150.
+MAX_XLSX_ATTRIBUTE_NAMES = 10_000  # Different ones in one sheet. The most in 32 real sheets was 68.
 MAX_XLSX_FORMAT_CHARS = 255  # As in Excel. Looking for a date in one takes time with the square of the length.
 MAX_PPTX_SLIDES, MAX_PPTX_GROUP_DEPTH = 500, 128
 MAX_EML_NESTING_DEPTH, MAX_EML_BYTES, MAX_EML_PARTS = 32, 20 * 1024 * 1024, 2000
