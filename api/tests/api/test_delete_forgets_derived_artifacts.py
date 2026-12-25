@@ -201,7 +201,7 @@ def test_derived_text_is_forgotten_before_any_other_cleanup_runs(env, monkeypatc
     else:
         store = document_acl._acl_store
         monkeypatch.setattr(store, "delete", spy(store.delete))
-        monkeypatch.setattr(store, "clear", spy(store.clear))
+        monkeypatch.setattr(store, "delete_all", spy(store.delete_all))
     _delete(client, container, route)
 
     assert seen, "fixture: the first cleanup step ran"
@@ -313,7 +313,7 @@ def test_a_failed_acl_removal_still_forgets_the_derived_text(env, monkeypatch, r
         raise OSError("acl file is read-only")
 
     monkeypatch.setattr(document_acl._acl_store, "delete", fail)
-    monkeypatch.setattr(document_acl._acl_store, "clear", fail)
+    monkeypatch.setattr(document_acl._acl_store, "delete_all", fail)
     with pytest.raises(OSError):
         _delete(client, container, route)
 
