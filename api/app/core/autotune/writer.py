@@ -133,15 +133,28 @@ _WRITE_REQUEST = """Pick one specific fact from the passage and reply with:
 Do not put the answer in any question."""
 
 
+async def _fact_from(
+    job: Job, model: LocalModel, source: Source, place: tuple[str, int, int]
+) -> dict[str, Any] | None:
+    _, start, end = place
+    passage = Passage(source.id, source.title, start, end, source.text[start:end], source.trust)
+    reply = await model.ask(job, _WRITE_TASK, [passage], _WRITE_REQUEST, _WRITE_SCHEMA)
+    return reply if reply and (text_of(reply.get("quote"), 700) or text_of(reply.get("answer"))) else None
+
+
+async def replies_about(job: Job, model: LocalModel, source: Source, place: tuple[str, int, int]) -> bool:
+    """One call, to see that the model still replies in the right form."""
+    return not _place_gives_orders(source, *place[1:]) and await _fact_from(job, model, source, place) is not None
+
+
 async def write(job: Job, model: LocalModel, source: Source, place: tuple[str, int, int]) -> Draft:
     """One call to write, one to check, and one per question to see that it needs the document at all."""
     _, start, end = place
     if _place_gives_orders(source, start, end):
         return Draft([], dropped="The passage speaks to the model.")
     text = source.text[start:end]
-    passage = Passage(source.id, source.title, start, end, text, source.trust)
-    reply = await model.ask(job, _WRITE_TASK, [passage], _WRITE_REQUEST, _WRITE_SCHEMA)
-    if reply is None or not (text_of(reply.get("quote"), 700) or text_of(reply.get("answer"))):
+    reply = await _fact_from(job, model, source, place)
+    if reply is None:
         return Draft([], dropped=NO_REPLY)
     missing = text_of(reply.get("missing"), 200)
     # A line lifted from the passage is something the passage says, not something it leaves open.
