@@ -476,6 +476,9 @@ class _UnlessDeletedWriter:
         return call
 
 
+_OVERVIEWS_WHEN_NOTHING_FOUND = 5
+
+
 class Orchestrator:
     """Agentic RAG orchestrator with iterative retrieval and self-correction.
 
@@ -931,13 +934,17 @@ class Orchestrator:
         document_ids: list[str] | None,
         base_chunks: list,
     ) -> list:
-        """Overviews of the documents that ``base_chunks`` come from, never of the whole library."""
+        """Overviews of the documents that ``base_chunks`` come from, never of the whole library.
+
+        "What is this about?" shares no word with any document. When nothing was found, the newest few speak for the library.
+        """
         from .gatherer import EvidenceChunk
         enhanced_chunks = []
+        allowed = {doc_id: tree for doc_id, tree in self._document_trees.items() if not document_ids or doc_id in document_ids}
 
-        for doc_id in dict.fromkeys(chunk.doc_id for chunk in base_chunks):
-            tree = self._document_trees.get(doc_id)
-            if tree is None or (document_ids and doc_id not in document_ids):
+        for doc_id in dict.fromkeys(chunk.doc_id for chunk in base_chunks) or list(allowed)[-_OVERVIEWS_WHEN_NOTHING_FOUND:]:
+            tree = allowed.get(doc_id)
+            if tree is None:
                 continue
 
             root = tree.get_node(tree.root_id)
@@ -2492,7 +2499,7 @@ class Orchestrator:
         rerank_enabled = False
 
         cfg_use_graph = bool(getattr(cfg_retrieval, "graph", False))
-        # Only the setting switches overviews on. They cost time and letters in every call to the model.
+        # Only the setting switches overviews on, or a search that found nothing. They cost time and letters in every call to the model.
         base_use_raptor = bool(getattr(cfg_retrieval, "raptor", False))
         base_use_graph = (
             learned_route.decision == RouteDecision.GRAPH
@@ -2843,7 +2850,7 @@ class Orchestrator:
                 if not use_graph and self._graph_rag is not None:
                     use_graph = True
                     iteration_details["policy_enable_graph"] = True
-                if use_raptor and self._document_trees and iteration_details.get("raptor_chunks_added") is None:
+                if (use_raptor or not iteration_chunks) and self._document_trees and iteration_details.get("raptor_chunks_added") is None:
                     try:
                         raptor_chunks = await self._retrieve_with_raptor(
                             current_query, document_ids, iteration_chunks
