@@ -23,6 +23,8 @@ _FIRST = re.compile(r"Document: (?P<title>[^\n]*)" + _SECTION_AND_CONTEXT)
 _DATE_AND_AUTHOR = r" \[Date: [^\]\n]*\](?: \[Author: [^\n]*\])?\n"
 # A summary holds at most 100 letters of the text, so no more lines "---" than this.
 _MOST_RULES = 30
+_NAME = r"[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*"
+_KEY_TOPICS = re.compile(f"{_NAME}(?:, {_NAME}){{0,2}}")
 _RULE = re.compile(r"\n---(?=\n)")
 
 
@@ -62,7 +64,8 @@ def added_lines(doc: Document) -> list[AddedLines]:
 def _is_summary(summary: str, piece: str) -> bool:
     """True when ``summary`` was made from ``piece``: its first sentence, cut off when it was over 100 letters."""
     piece = piece.strip()
-    for said in (summary.rpartition(". Key topics: ")[0], summary):
+    before, _, topics = summary.rpartition(". Key topics: ")
+    for said in (before if _KEY_TOPICS.fullmatch(topics) else "", summary):
         if said and piece.startswith(said) and piece[len(said):].lstrip()[:1] in ("", ".", "!", "?"):
             return True
         words = said.removesuffix("...")

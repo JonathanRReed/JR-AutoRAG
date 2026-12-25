@@ -150,6 +150,7 @@ def test_headings_that_an_older_version_took_for_one_are_left_out_too():
 @pytest.mark.parametrize("text", [
     LEASE, "Document: Deed\n---\nIt was signed.", "[Document: Deed]\nIt was signed.", "Document: Deed\nContext: \n---\nIt was signed.",
     "Document: Deed\nContext: It...\n---\nIt was signed.", "Document: Deed\nContext: It was\n---\nIt was signed.", f"\n{_before('Deed', 'It was signed.')}",
+    "Document: Lease\nContext: The rent. Key topics: the rent and who pays it.\nEach tenant pays on the first day.\n---\nThe rent. It is 900 euros.",
 ])
 def test_a_text_that_no_older_version_wrote_keeps_every_line(text):
     assert added_lines(Document("d", "Harbour", text, {})) == []
