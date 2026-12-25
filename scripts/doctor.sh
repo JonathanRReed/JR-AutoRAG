@@ -188,6 +188,37 @@ PY
   )
 }
 
+check_search_model() {
+  local py status
+  py="$(python_bin 2>/dev/null || true)"
+  [[ -n "${py}" ]] || return 0
+  status="$(cd "${API_DIR}" && "${py}" - <<'PY' 2>/dev/null || true
+from importlib.util import find_spec
+from pathlib import Path
+
+from app.model_store import LIGHT_MODELS, chosen_models, installed
+
+name = chosen_models()[0]
+if name in LIGHT_MODELS:
+    print("ready" if installed(name) else "bun run models:get", name, sep="|")
+else:
+    from huggingface_hub import try_to_load_from_cache
+
+    from app.embedding_profiles import EMBEDDING_PROFILES
+
+    profile = EMBEDDING_PROFILES.get(name)
+    config = try_to_load_from_cache(name, "config.json", revision=profile.revision if profile else None)
+    here = isinstance(config, str) and any(Path(config).parent.glob("*.safetensors"))
+    steps = ([] if find_spec("sentence_transformers") else ["bun run api:sync:ml"]) + ([] if here else ["bun run models:get"])
+    print(", then ".join(steps) or "ready", name, sep="|")
+PY
+  )"
+  case "${status}" in
+    ready\|*) add_check "search_model" "pass" "The search model is on this computer" "${status#*|}" ;;
+    *\|*) add_check "search_model" "warn" "The search model is not ready on this computer, so search goes by keywords only" "For ${status#*|} run: ${status%%|*}" ;;
+  esac
+}
+
 check_command() {
   local id="$1"
   local label="$2"
@@ -523,6 +554,7 @@ check_python
 check_uv
 check_api_dependencies
 check_ml_extras
+check_search_model
 check_command "ocr_tesseract" "Tesseract OCR" "tesseract" "Install tesseract for scanned PDF OCR."
 check_command "ocr_poppler" "Poppler PDF tools" "pdftotext" "Install poppler for PDF text extraction and preview."
 check_darkline

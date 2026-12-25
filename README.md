@@ -10,20 +10,35 @@ In the [December 14 SciFact comparison](docs/scifact-2026-12-14.md), hybrid retr
 
 ## Start locally
 
-Requires Bun 1.5+, Python 3.11+, and uv 0.12+.
+Requires Bun 1.5+, Python 3.11+, and uv 0.12+. Pick one of two search engines. You can change it later in Settings, which rebuilds the index.
+
+**Full engine, the default.** It took up to 5.6 GB of memory while indexing 200 short files.
 
 ```bash
 bun install
-bun run api:sync
+bun run api:sync:ml
+bun run models:get
 bun run doctor
 bun run dev:all
 ```
 
+**Light engine.** It took under 0.8 GB for the same files and a third of the time, without PyTorch. It finds the right passage slightly less often: among the first ten results for 94 of 100 questions, against 96.
+
+```bash
+bun install
+bun run api:sync
+bun run models:get hotchpotch/bekko-embedding-v1-a25m cross-encoder/ettin-reranker-32m-v1
+bun run doctor
+bun run dev:all
+```
+
+Then choose the same two models in Settings, under **Models and reranking**, and save. Until you do, search uses keywords only and `doctor` still asks for the default model.
+
 Open the console at `http://localhost:3000`; the API uses `http://localhost:8000`. Ollama normally uses port `11434`, and LM Studio uses `1234`.
 
-`api:sync` installs the core packages, which include the runtime for the light search models. `bun run api:sync:ml` adds PyTorch, Docling and Sentence Transformers for layout-aware document parsing and the larger models. Neither command removes packages you already have.
+`api:sync` installs the core packages, which include the runtime for the light search models. `api:sync:ml` adds PyTorch, Docling and Sentence Transformers for layout-aware document parsing and the larger models. Neither command removes packages you already have.
 
-Nothing downloads a search model until you ask. `bun run models:get` fetches the ones your settings use; the Download button in Settings does the same. Until a model is there, search uses keywords only, and `/readyz` says so. The API answers while models load.
+Nothing downloads a search model until you ask. `bun run models:get` without a name fetches the ones your settings use; the download buttons in Settings do the same. Until a model is there, search uses keywords only, and `/readyz` says so. The API answers while models load.
 
 For better reading of tables and multi-column PDFs without installing Docling, you can add the optional Darkline 1.5.14 reader (a single local program, no network or account, tried on a public practice set):
 
