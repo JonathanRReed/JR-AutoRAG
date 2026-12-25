@@ -3,8 +3,8 @@
 Needs numpy, tokenizers and onnxruntime. Import it lazily: the API must start,
 and search by keywords, on a machine where onnxruntime has no build.
 
-Several small batches run side by side on one session, each on a single thread.
-That keeps the memory of a batch small.
+A few small batches run side by side, each on a single thread. All models share these
+threads: the system keeps the memory a thread has used, so every thread counts.
 """
 
 from __future__ import annotations
@@ -14,24 +14,36 @@ import math
 import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 from pathlib import Path
 
 import numpy as np
 
-# Tokens (padding included) in one batch. It bounds the memory of a run.
+# The most tokens (padding included) and the most memory of one batch.
 BATCH_TOKENS = 2048
+BATCH_BYTES = 120_000_000
 # Longer texts are embedded in windows of this many tokens and averaged, so no
 # text is cut off and attention memory, which grows with the square, stays small.
 WINDOW_TOKENS = 1024
 
 
+def batch_bytes(rows: int, width: int) -> int:
+    """Measured with Bekko a25m: 2,048 tokens took 60, 115 and 215 MB at 100, 400 and 1,024 tokens to a row."""
+    return rows * width * (20_000 + 90 * width)
+
+
+@cache
+def _workers() -> ThreadPoolExecutor:
+    return ThreadPoolExecutor(worker_count(), thread_name_prefix="autorag-onnx")
+
+
 def worker_count() -> int:
-    """Batches to run side by side: AUTORAG_ONNX_THREADS, or most of the cores."""
+    """Batches to run side by side: AUTORAG_ONNX_THREADS, or two. Eight were not twice as fast as two."""
     try:
         chosen = int(os.environ.get("AUTORAG_ONNX_THREADS", "0"))
     except ValueError:
         chosen = 0
-    return max(1, chosen) if chosen else max(1, min(8, (os.cpu_count() or 2) - 1))
+    return max(1, chosen) if chosen else 2
 
 
 def read_safetensors(path: Path) -> dict[str, np.ndarray]:
@@ -54,7 +66,7 @@ class OnnxEncoder:
     """A tokenizer and an ONNX session. Subclasses turn hidden states into numbers."""
 
     def __init__(self, model_path: Path, tokenizer_path: Path, *, pad_id: int, max_tokens: int,
-                 output: str | None = None, threads: int | None = None, prepared: bool = False,
+                 output: str | None = None, prepared: bool = False,
                  model_id: str = "") -> None:
         import onnxruntime as ort
         from tokenizers import Tokenizer
@@ -64,7 +76,6 @@ class OnnxEncoder:
         self.tokenizer.no_padding()
         self.tokenizer.no_truncation()
         self.pad_id, self.max_tokens = pad_id, max_tokens
-        self.threads = threads or worker_count()
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
         options.inter_op_num_threads = 1
@@ -77,7 +88,6 @@ class OnnxEncoder:
         self.session = ort.InferenceSession(str(model_path), options, providers=["CPUExecutionProvider"])
         self.inputs = {item.name for item in self.session.get_inputs()}
         self.output = output or self.session.get_outputs()[0].name
-        self._pool = ThreadPoolExecutor(self.threads, thread_name_prefix="autorag-onnx")
 
     def _batches(self, lengths: Sequence[int]) -> list[list[int]]:
         """Group rows of similar length so little work goes into padding."""
@@ -86,7 +96,8 @@ class OnnxEncoder:
         current: list[int] = []
         for index in order:
             longest = lengths[current[0]] if current else lengths[index]
-            if current and longest * (len(current) + 1) > BATCH_TOKENS:
+            rows_now = len(current) + 1
+            if current and (longest * rows_now > BATCH_TOKENS or batch_bytes(rows_now, longest) > BATCH_BYTES):
                 batches.append(current)
                 current = []
             current.append(index)
@@ -114,7 +125,7 @@ class OnnxEncoder:
             return batch, finish(self.session.run([self.output], feed)[0], mask)
 
         batches = self._batches([len(row) for row in rows])
-        parts = [one(batches[0])] if len(batches) == 1 else list(self._pool.map(one, batches))
+        parts = list(_workers().map(one, batches))
         out = np.empty((len(rows), *parts[0][1].shape[1:]), dtype=np.float32)
         for batch, values in parts:
             out[batch] = values
