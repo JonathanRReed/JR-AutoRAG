@@ -55,6 +55,7 @@ from .passages import cut_passages, searched_text
 from .paths import data_path
 from .postings import Postings, best
 from .secrets_vault import get_secrets_vault
+from .words import words
 
 if TYPE_CHECKING:
     from sentence_transformers import CrossEncoder, SentenceTransformer
@@ -1282,7 +1283,7 @@ class HybridRetrievalEngine:
         tokenizer is used for both corpus indexing and query parsing, so
         normalizing here keeps the two sides aligned.
         """
-        return [t for t in re.findall(r"[a-z0-9]+", text.lower()) if t]
+        return words(text)
 
     _QUESTION_FILLERS = frozenset(
         "a an the is are was were do does did what when where how which who why of on in to for and".split()
@@ -1300,7 +1301,7 @@ class HybridRetrievalEngine:
 
     def _tokenize_terms(self, text: str) -> list[str]:
         """Tokenize text into alphanumeric terms for scoring boosts."""
-        return [t for t in re.findall(r"[a-z0-9]+", text.lower()) if t]
+        return words(text)
 
     def _parse_timestamp(self, value: str) -> datetime | None:
         """Parse common timestamp formats into timezone-aware UTC datetime."""
