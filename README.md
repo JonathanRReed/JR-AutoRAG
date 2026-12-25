@@ -225,7 +225,8 @@ Version 0.3.2 closes the four limits 0.3.1 left open as issues. An index rebuild
 | `GET /config/policy` | The data policy as it is running: redaction, original PDF pages, retention and what is past it, and the fields that are recorded only |
 | `POST /retention/purge` | What is past the retention periods. Deletes it with `dry_run=false` |
 | `GET /providers/local` | Discover Ollama and LM Studio |
-| `POST /documents/upload`, `POST /documents/text` | Import files or text |
+| `POST /documents/upload`, `POST /documents/text` | Import files or text. With `background=true` an upload answers at once with an `upload_id` |
+| `GET /documents/reading/{upload_id}` | Whether that file is still being read, stored, or failed |
 | `GET /documents`, `DELETE /documents/{id}` | List documents with their trust level, or delete one |
 | `GET /documents/{id}/page`, `POST /documents/{id}/page-search` | Highlight a citation or search original pages when policy permits |
 | `POST /experiments/drafts`, `POST /experiments/pipeline` | Generate review questions or compare disposable pipelines |

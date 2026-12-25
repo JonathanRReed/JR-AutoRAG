@@ -1,5 +1,6 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterAll, afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { setAskEveryMsForTests } from "./lib/upload-reading";
 
 // Full DOM lifecycle scenarios can exceed Bun's 5s unit-test default on CPU
 // runners. Keep application deadlines short and asserted inside each test.
@@ -100,6 +101,8 @@ type Server = {
   uploads?: string[];
   // Per-file-name hold on POST /documents/upload. Ignores abort like a server mid-write.
   uploadGates?: Record<string, Promise<unknown>>;
+  // Files read in the background: what GET /documents/reading/:name answers, the last one from then on. null is a lost answer.
+  uploadReading?: Record<string, Array<Record<string, unknown> | null>>;
   // Saved data_policy (defaults to the API's). PUT /config bodies are recorded.
   dataPolicy?: Record<string, unknown>;
   configPuts?: Array<Record<string, unknown>>;
@@ -348,9 +351,22 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const denied = authFailure();
     if (denied) return denied;
     server.uploads = [...(server.uploads ?? []), file.name];
+    if (server.uploadReading?.[file.name] && (init?.body as FormData).get("background") === "true") {
+      return json(202, { upload_id: file.name, title: file.name, status: "reading" });
+    }
     const id = `up-${file.name}`;
     server.docs = [...server.docs, { id, title: file.name, text: "", metadata: { processing_status: "ready" } }];
     return json(200, { document_id: id, title: file.name, chunk_count: 1 });
+  }
+  if (url.pathname.startsWith("/documents/reading/")) {
+    const name = decodeURIComponent(url.pathname.split("/")[3] ?? "");
+    const answers = server.uploadReading?.[name] ?? [];
+    const answer = answers.length > 1 ? answers.shift() : answers[0];
+    if (!answer) throw new TypeError("synthetic lost answer");
+    if (answer.status === "stored") {
+      server.docs = [...server.docs, { id: answer.document_id, title: name, text: "", metadata: { processing_status: "ready" } }];
+    }
+    return json(200, { upload_id: name, title: name, ...answer });
   }
   if (method === "POST" && url.pathname === "/documents/text") {
     const denied = authFailure();
@@ -2020,6 +2036,47 @@ describe("Operation identity across a connection switch", () => {
     expect(uploadRequests().every(entry => entry.origin === ORIGIN_A && entry.key === GOOD_KEY)).toBe(true);
     expect(uploadRows()).toEqual(["one.txt:done", "two.txt:done"]);
     expect(statusLog).toContain("two.txt ready");
+  });
+
+  test("a file that is read in the background is done when it is stored, and says why when it is not", async () => {
+    setAskEveryMsForTests(1);
+    try {
+      await setup();
+      serverA.uploadReading = {
+        "scan.pdf": [{ status: "reading" }, null, { status: "reading" }, { status: "stored", document_id: "up-scan", chunk_count: 3 }],
+        "bad.pdf": [{ status: "failed", error: "This PDF is locked." }],
+      };
+      await uploadFiles(["scan.pdf", "bad.pdf"]);
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
+      await settle();
+
+      expect(uploadRequests()).toHaveLength(2);
+      expect(statusLog).toContain("Reading scan.pdf...");
+      expect(statusLog).toContain("scan.pdf ready");
+      expect(uploadRows()).toEqual(["scan.pdf:done", "bad.pdf:error"]);
+      expect(container.textContent).toContain("This PDF is locked.");
+    } finally {
+      setAskEveryMsForTests(null);
+    }
+  });
+
+  test("switching the connection during a long read asks neither server again", async () => {
+    setAskEveryMsForTests(20);
+    try {
+      await setup();
+      serverA.uploadReading = { "scan.pdf": [{ status: "reading" }] };
+      await uploadFiles(["scan.pdf", "two.txt"]);
+      await switchToB();
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+      const before = snapshot();
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)); });
+
+      expect(since(before.requests).filter(entry => entry.path.startsWith("/documents/"))).toEqual([]);
+      expect(serverA.uploads).toEqual(["scan.pdf"]);
+      expect(uploadRows()).toEqual(["scan.pdf:cancelled", "two.txt:cancelled"]);
+    } finally {
+      setAskEveryMsForTests(null);
+    }
   });
 
   test("overlapping upload batches each keep their own rows and connection", async () => {

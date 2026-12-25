@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### A long scan no longer looks like a failed upload
+
+A PDF with many scanned pages can take up to 15 minutes to read, but the upload request gave up after 10. The console then showed an error while the app went on reading, so people uploaded the file again and it was read twice, or stored twice under another name. Now:
+
+- **The upload answers at once and the pages are read in the background.** The console says that the file is being read, and for how long, until it is stored or has failed. It keeps asking when an answer is lost.
+- **The same file is not read twice at the same time.** A second upload with the same title gets the answer that the first is still being read.
+- **Programs that wait for the answer can keep doing so.** They get up to 20 minutes, and after that a message that the file may still appear in the Library. With `background=true` they get an `upload_id` for `GET /documents/reading/{upload_id}`.
+- **A folder scan that takes longer than five minutes says that it is still running.** It always went on, but the message only said that the request had timed out.
+
+If you reload the page or restart the app during a long scan, the progress is no longer shown. After a reload the file still arrives in the Library. After a restart it has to be uploaded again.
+
 ### A golden-set run no longer counts an unanswered question as a wrong answer
 
 When the model was down, returned a blank reply, or was not configured during a run, each question without a real answer was scored like a bad answer. Now:

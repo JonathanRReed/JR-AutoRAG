@@ -33,6 +33,7 @@ import {
 import { requestDocumentTrust, type TrustUpdateResult } from "@/lib/document-trust";
 import { unreadPages } from "@/lib/unread-pages";
 import { savedOriginalPages } from "@/lib/original-pages";
+import { waitUntilRead } from "@/lib/upload-reading";
 import { useMonitoringStream } from "@/lib/use-monitoring-stream";
 import { TrustLabel } from "@/components/features/TrustLabel";
 
@@ -59,6 +60,7 @@ import type {
   DocumentOut,
   DocumentSpanResponse,
   IngestResponse,
+  UploadStatus,
   InstallReportResponse,
   LocalProviderInfo,
   ModelStatus,
@@ -2120,6 +2122,8 @@ export function App() {
       formData.append("title", title || file.name);
       formData.append("file", file);
       formData.append("sync", String(ingestSync));
+      // A long scan takes longer than a browser waits for an answer.
+      formData.append("background", "true");
       if (config?.ingest?.ocr?.policy) {
         formData.append("ocr_policy", config.ingest.ocr.policy);
       }
@@ -2138,7 +2142,12 @@ export function App() {
         const err = await resp.json().catch(() => ({ detail: resp.statusText }));
         throw new Error(err.detail || "Upload failed");
       }
-      const result: IngestResponse = await resp.json();
+      const answer: IngestResponse | UploadStatus = await resp.json();
+      const result = "upload_id" in answer
+        ? await waitUntilRead(answer, file.name, path => fetchJson<UploadStatus>(scope, path), () => {
+            if (!isCurrentScope(scope)) throw new StaleConnectionError();
+          }, setStatus)
+        : answer;
       if (!isCurrentScope(scope)) throw new StaleConnectionError();
       setStatus(`Processing ${file.name}...`);
       return result;

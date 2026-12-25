@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
@@ -23,6 +24,7 @@ from ..core.documents import (
     TrustRecord,
     content_sha256,
 )
+from ..core.ingest import IngestResult
 from ..core.local_first import current_original_pages_state
 from ..core.persistence import get_disk_query_cache
 from ..core.pii_detector import (
@@ -34,6 +36,7 @@ from ..core.pii_detector import (
     redact_text,
 )
 from ..core.source_screening import effective_trust
+from ..core.uploads import StillBeingReadError, finished, uploads
 from ..schemas.documents import (
     DocumentOut,
     DocumentPreviewResponse,
@@ -42,6 +45,7 @@ from ..schemas.documents import (
     DocumentTrustUpdate,
     IngestResponse,
     IngestTextRequest,
+    UploadStatus,
 )
 from ..services import ServiceContainer, get_container
 from . import audit_trail
@@ -634,7 +638,7 @@ def delete_all_documents(
     _emit_document_change_event("delete_all", {"count": count})
 
 
-@router.post("/upload", response_model=IngestResponse)
+@router.post("/upload", response_model=IngestResponse | UploadStatus)
 async def ingest_file(
     request: Request,
     file: UploadFile = File(...),
@@ -643,8 +647,14 @@ async def ingest_file(
     ocr_policy: str | None = Form(None),
     langextract_profile_override: str | None = Form(None),
     langextract_prompt_override: str | None = Form(None),
+    background: bool = Form(False),
     container: ServiceContainer = Depends(get_container),
 ):
+    """Read a file and store it.
+
+    A long scan takes longer than browsers wait for an answer. With ``background`` the answer
+    comes at once, with status 202 and an ``upload_id`` to ask ``/documents/reading/`` about.
+    """
     auth_enabled = get_auth().require_auth()
     scopes = getattr(request.state, "scopes", [])
     user_id = getattr(request.state, "user_id", None)
@@ -660,9 +670,8 @@ async def ingest_file(
 
     content = await file.read()
 
-    try:
-        result = await run_in_threadpool(
-            container.ingest.ingest_file,
+    def read() -> IngestResult:
+        result = container.ingest.ingest_file(
             title=effective_title,
             content=content,
             metadata={
@@ -675,8 +684,35 @@ async def ingest_file(
             langextract_prompt_override=langextract_prompt_override,
             before_store=lambda document_id: create_acl_for_new_document(document_id, request),
         )
+        _record_ingest(request, result, existing, source="upload")
+        _emit_document_change_event("ingest_upload", {"document_id": result.document_id})
+        return result
+
+    try:
+        upload = uploads.start(effective_title, user_id, read)
+    except StillBeingReadError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if background:
+        return JSONResponse(UploadStatus(upload_id=upload.id, title=effective_title, status="reading").model_dump(), 202)
+    try:
+        result = await finished(upload)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    await run_in_threadpool(_record_ingest, request, result, existing, source="upload")
-    _emit_document_change_event("ingest_upload", {"document_id": result.document_id})
     return IngestResponse(document_id=result.document_id, title=result.title, chunk_count=result.chunk_count)
+
+
+@router.get("/reading/{upload_id}", response_model=UploadStatus)
+def upload_status(upload_id: str, request: Request):
+    """How far an upload with ``background`` is. Only for who sent it, and forgotten an hour after the end or on a restart."""
+    upload = uploads.get(upload_id)
+    if upload is None or upload.user_id != getattr(request.state, "user_id", None):
+        raise HTTPException(status_code=404, detail="Upload not found")
+    status = UploadStatus(upload_id=upload.id, title=upload.title, status="reading")
+    if upload.outcome.done():
+        if error := upload.outcome.exception():
+            return status.model_copy(update={"status": "failed", "error": str(error)})
+        result = upload.outcome.result()
+        return status.model_copy(update={
+            "status": "stored", "document_id": result.document_id, "title": result.title, "chunk_count": result.chunk_count,
+        })
+    return status
