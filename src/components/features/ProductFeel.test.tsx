@@ -1296,6 +1296,43 @@ describe("Product feel & trust-first citation inspection", () => {
         expect(container.querySelector("#corpusPoisoningGuard")).not.toBeNull();
         expect(container.querySelector("#bqHybridShortlist")).not.toBeNull();
     });
+
+    test("Settings say in plain words what each search model still needs", async () => {
+        await render(createElement(AdvancedRAGSettings, {
+            retrieval: undefined,
+            backends: {},
+            fallbacks: {},
+            updateBackend: () => {},
+            updateRetrieval: () => {},
+            onSave: () => true,
+            isSaving: false,
+            modelStatus: {
+                embedding: "needs_extra",
+                reranker: "missing",
+                embedding_message: "Install them with: bun run api:sync:ml.",
+                reranker_message: "The download is 74 MB.",
+            },
+            isCheckingModels: false,
+            modelActionMessage: "",
+            onRefreshModelStatus: () => {},
+            onDownloadEmbedding: () => {},
+            onDownloadReranker: () => {},
+            onDeleteEmbedding: () => {},
+            onDeleteReranker: () => {},
+            isDownloadingEmbedding: false,
+            isDownloadingReranker: false,
+        }));
+        expect(container.textContent).toContain("Embedding model: needs the optional PyTorch packages");
+        expect(container.textContent).toContain("Reranker: not downloaded");
+
+        const open = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Edit settings"));
+        await act(async () => open?.click());
+        await settle();
+
+        expect(container.textContent).toContain("Embedding model: Install them with: bun run api:sync:ml.");
+        expect(container.textContent).toContain("Reranker: The download is 74 MB.");
+        expect(container.textContent).not.toContain("needs_extra");
+    });
 });
 
 describe("Search optimizer", () => {
