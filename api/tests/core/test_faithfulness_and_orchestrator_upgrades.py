@@ -34,7 +34,8 @@ from app.core.gatherer import EvidenceChunk, Gatherer
 from app.core.hallucination_firewall import HallucinationFirewall
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.ingest import IngestPipeline
-from app.core.ocr import TesseractOCRProvider, VisionModelOCRProvider
+from app.core.ocr import OCRRouter, TesseractOCRProvider, VisionModelOCRProvider
+from app.core.pdf_pages import PdfPage
 from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
@@ -53,7 +54,7 @@ from app.core.smart_planner import PlanStep, QueryType, RetrievalPlan, SmartPlan
 from app.core.source_screening import SourceScreener
 from app.core.telemetry import PUBLIC_PROVIDER_ERROR_MESSAGE, TelemetryStore
 from app.core.uncertainty_monitor import UncertaintyMonitor
-from app.schemas.config import AppConfig, ProviderConfig, RetrievalDefaults
+from app.schemas.config import AppConfig, OCRSettings, ProviderConfig, RetrievalDefaults
 from app.schemas.query import QueryResponse
 
 
@@ -857,7 +858,7 @@ class TestProvidersFlareIngestOcrScreening:
         # PDF fast-path: skip pdftotext when pypdf already got confidence >= 0.9
         pdftotext_called = {"n": 0}
         long_clean_text = "Quarterly enterprise architecture review report. " * 25
-        monkeypatch.setattr(pipeline, "_extract_pdf_text", lambda content: long_clean_text)
+        monkeypatch.setattr("app.core.ingest.read_pdf_pages", lambda reader, content: [PdfPage(1, long_clean_text)])
 
         def fail_if_called(content):
             pdftotext_called["n"] += 1
@@ -869,7 +870,7 @@ class TestProvidersFlareIngestOcrScreening:
         assert "Quarterly enterprise architecture" in text
         assert float(meta["extraction_confidence"]) >= 0.9
 
-    def test_ocr_tesseract_single_pass_and_vision_last_page(self, monkeypatch):
+    def test_ocr_tesseract_single_pass_and_vision_page_limit(self, monkeypatch):
         import app.core.ocr as ocr_mod
 
         class FakeImage:
@@ -890,7 +891,7 @@ class TestProvidersFlareIngestOcrScreening:
                 tesseract_cmd = "tesseract"
 
             @staticmethod
-            def image_to_data(image, output_type=None):
+            def image_to_data(image, output_type=None, timeout=0):
                 data_calls["n"] += 1
                 return {
                     "text": ["Hello", "world", "Next", "line"],
@@ -901,34 +902,29 @@ class TestProvidersFlareIngestOcrScreening:
                 }
 
             @staticmethod
-            def image_to_string(image):
+            def image_to_string(image, timeout=0):
                 string_calls["n"] += 1
                 return "fallback"
 
-        monkeypatch.setattr(ocr_mod, "convert_from_bytes", lambda content, **kwargs: [FakeImage()])
         monkeypatch.setattr(ocr_mod, "pytesseract", FakePytesseract)
 
-        tess = TesseractOCRProvider()
-        res = tess.extract(b"%PDF")
+        res = TesseractOCRProvider().read_page(FakeImage())
         assert data_calls["n"] == 1
         assert string_calls["n"] == 0
         assert res.text == "Hello world\nNext line"
         assert res.confidence == pytest.approx(0.9)
 
-        # VisionModelOCRProvider passes last_page=max_pages to convert_from_bytes
-        seen_kwargs: list[dict] = []
-
-        def fake_convert(content, **kwargs):
-            seen_kwargs.append(kwargs)
-            return []
-
-        monkeypatch.setattr(ocr_mod, "convert_from_bytes", fake_convert)
-        vision = VisionModelOCRProvider(
-            ProviderConfig(name="Ollama", base_url="http://localhost:11434", generator_model="llava"),
-            max_pages=4,
+        # The vision model takes no more than its limit; the rest are named as unread.
+        monkeypatch.setattr(ocr_mod, "_render_page", lambda source, number, timeout=None: FakeImage())
+        monkeypatch.setattr(VisionModelOCRProvider, "available", lambda self: True)
+        monkeypatch.setattr(
+            VisionModelOCRProvider, "read_page",
+            lambda self, image: ocr_mod.OCRPage("Words from the picture", 0.8, "vision_model", "vision_model:llava"),
         )
-        vision.extract(b"%PDF")
-        assert seen_kwargs and seen_kwargs[0].get("last_page") == 4
+        here = ProviderConfig(name="Ollama", base_url="http://127.0.0.1:11434")
+        router = OCRRouter(OCRSettings(policy="vision_model"), provider_config=here, vision_max_pages=4)
+        pages = router.read(b"%PDF", [PdfPage(n, picture_pixels=4_000_000) for n in range(1, 7)])
+        assert [page.state for page in pages] == ["ocr"] * 4 + ["unread"] * 2
 
     def test_directive_detector_strips_zero_width_and_screener_lru_invalidate(self, tmp_path):
         # Zero-width spaces & bidi overrides inserted into addressee/directive are normalized
