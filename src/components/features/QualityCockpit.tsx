@@ -37,6 +37,17 @@ type BenchmarkCase = {
 
 const sourceLabelCount = (run?: EvalRunSummary) => asRecord(run?.audit?.golden_set).source_label_count;
 
+const caseCount = (run?: EvalRunSummary) => Number(asRecord(run?.audit?.golden_set).case_count ?? 0);
+const answeredCount = (run?: EvalRunSummary) => {
+  const goldenSet = asRecord(run?.audit?.golden_set);
+  const cases = caseCount(run);
+  return Number(goldenSet.answered_count ?? cases);
+};
+/** Questions the model failed to answer. They are left out of the answer scores. */
+const unansweredCount = (run?: EvalRunSummary) => Math.max(0, caseCount(run) - answeredCount(run));
+const nothingAnswered = (run?: EvalRunSummary) =>
+  unansweredCount(run) > 0 && answeredCount(run) <= 0;
+
 const FETCH_TIMEOUT_MS = 15_000;
 const RANKING_TIMEOUT_MS = 130_000;
 const BENCHMARK_TIMEOUT_MS = 900_000;
@@ -348,6 +359,7 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
   );
   const clientReadinessReady =
     Boolean(clientReadinessEval?.report_sha256) && Number(sourceLabelCount(clientReadinessEval)) > 0 &&
+    unansweredCount(clientReadinessEval) === 0 &&
     missingClientReadinessTags.length === 0 &&
     failedClientReadinessMetrics.length === 0;
   const latestCorpusFingerprint = auditString(latestEval, "corpus", "fingerprint");
@@ -585,14 +597,16 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
                     {Object.entries(clientReadinessMetrics).map(([name, value]) => (
                       <div key={name} className="flex items-center justify-between gap-3 rounded-md border border-border/50 px-3 py-2">
                         <span className="text-xs text-muted-foreground">{name}</span>
-                        <span className="font-mono text-xs font-semibold tabular-nums">{name === "Recall" && !sourceLabelCount(clientReadinessEval) ? "Unscored" : formatScore(value)}</span>
+                        <span className="font-mono text-xs font-semibold tabular-nums">{(name === "Recall" ? !sourceLabelCount(clientReadinessEval) : nothingAnswered(clientReadinessEval)) ? "Unscored" : formatScore(value)}</span>
                       </div>
                     ))}
                   </div>
                 ) : null}
                 {!clientReadinessReady ? (
                   <div className="mt-3 text-xs text-muted-foreground">
-                    {clientReadinessEval && !sourceLabelCount(clientReadinessEval)
+                    {unansweredCount(clientReadinessEval) > 0
+                      ? `The model failed to answer ${unansweredCount(clientReadinessEval)} of ${asRecord(clientReadinessEval?.audit?.golden_set).case_count} questions. They are left out of the answer scores. Check the model, then run the benchmark again.`
+                      : clientReadinessEval && !sourceLabelCount(clientReadinessEval)
                       ? "Choose expected files to measure retrieval recall."
                       : missingClientReadinessTags.length > 0
                       ? `Missing coverage: ${missingClientReadinessTags.join(", ")}`
@@ -653,9 +667,14 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
                     </div>
                     <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 bg-background p-3">
                       <span className="text-sm text-muted-foreground">Faithfulness</span>
-                      <span className="font-mono text-sm font-semibold tabular-nums">{formatScore(latestEval.answer_metrics.faithfulness)}</span>
+                      <span className="font-mono text-sm font-semibold tabular-nums">{nothingAnswered(latestEval) ? "Unscored" : formatScore(latestEval.answer_metrics.faithfulness)}</span>
                     </div>
                   </div>
+                  {unansweredCount(latestEval) > 0 ? (
+                    <div className="text-xs text-muted-foreground">
+                      {answeredCount(latestEval)} of {caseCount(latestEval)} questions answered. Unanswered questions are left out of answer scores.
+                    </div>
+                  ) : null}
                 </>
               )}
             </CardContent>

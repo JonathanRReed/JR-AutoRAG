@@ -8,6 +8,16 @@
 - **Client Readiness benchmarks can run up to 15 minutes.** Both `/evaluation/batch/...` (and `/evaluation/gates/...`) on the server and the Run Client Readiness button now wait 900 seconds instead of timing out at 60 or 120 seconds while the run continues in the background. The unused `/evaluation/run` timeout entry was removed.
 - **Quick Text Ingest keeps your draft.** Uploading a file no longer clears the Quick Text title or snippet, and finishing a text ingest clears those fields only when they still match what was sent.
 
+### A golden-set run no longer counts an unanswered question as a wrong answer
+
+When the model was down, returned a blank reply, or was not configured during a run, each question without a real answer was scored like a bad answer. Now:
+
+- **Unanswered questions are left out of the answer scores.** Failed model requests, blank replies, and the summary of the passages shown when no model is configured all set `answered` to `false`. A blank reply stays unanswered when the app adds a notice to it. Retrieval scores still count those questions, because the search ran. The run records `answered_count` beside `case_count`.
+- **Malformed provider replies raise an error, and empty answers are not cached.** Outside streaming, a provider reply without `choices` (or Ollama's reply message or response text) raises `ProviderError` instead of returning `""`. A blank reply that a model really sent stays blank and is not saved in the answer cache. Blank answers saved by earlier versions are dropped when they are next asked for. A reply sent as a list of text parts is now read.
+- **A run with missing answers cannot pass.** The quality gates have a new check, `questions_answered`, and the install report and the handoff gate refuse such a run too. When nothing was answered there is no answer time, so the latency gate is left out instead of passing at 0 ms. A run saved by an earlier version has no such count, and the install report still judges it by its scores: run it again.
+- **Optimize says what happened.** The latest-run card shows "x of y questions answered" for any partly answered run, the client-readiness card explains missing answers, and answer scores show "Unscored" when no questions were answered.
+- **Comparing two runs skips answer scores when either run has unanswered questions.** `citation_coverage`, `faithfulness` and `completeness` are `null` with no answer regression or gain, and `not_compared` gives the reason and each run's unanswered count. Search scores (`recall_at_k`, `mrr`, `ndcg`) are still compared. For an older saved run without `answered_count`, unanswered questions are counted from its saved case results when present; otherwise it is compared as before.
+
 ### Keys with fewer rights, and an access file that fails closed
 
 - **You can give out a key that is not an administrator.** Keys in the new settings `AUTORAG_READ_KEYS` and `AUTORAG_WRITE_KEYS` can read and ask, or also add documents. They see only the documents open to them. **On upgrade:** keys in `AUTORAG_API_KEYS` keep working and keep all rights, so move a key to one of the new settings if its holder should have less. `SECURITY.md` lists what each kind can do.
