@@ -33,7 +33,7 @@ SMALLEST_PAGE = 50  # pixels. At the usual 200 dots per inch this is a quarter o
 MAX_RENDER_PIXELS = 2200  # caps a giant page (e.g. 14,400 pt) while keeping ~200 DPI for Letter/A4
 PAGE_TIMEOUT_SECONDS = 30.0
 # A dense page on a slow computer takes longer. It gets a second try once the other pages are read, as long as the
-# file has time left. The rest of the reading keeps this much of it.
+# file has time left. No second try starts unless more than this much stays over for the rest of the reading.
 SLOW_PAGE_SECONDS = 150.0
 KEPT_FOR_THE_REST_SECONDS = 60.0
 MODEL_TIMEOUT_SECONDS = 90.0  # a model on this computer needs longer for a page than Tesseract
