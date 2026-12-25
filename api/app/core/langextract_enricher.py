@@ -7,7 +7,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from typing import Any
 
-from ..schemas.config import AppConfig, ProviderConfig
+from ..schemas.config import AppConfig, ProviderConfig, is_local_provider_url
 from .langextract_profiles import resolve_profile
 from .paths import get_data_dir
 from .providers import DAMAGED_KEY, key_is_whole, resolve_provider_api_key
@@ -86,9 +86,8 @@ class LangExtractEnricher:
                 "base_url": base_url,
                 "model_url": base_url,
                 "timeout": 60,
+                "api_key": resolved_key,  # Also when there is none: left out, the library looks for one itself.
             }
-            if resolved_key:
-                kwargs["api_key"] = resolved_key
             return {
                 "status": "ready",
                 "reason": None,
@@ -105,9 +104,9 @@ class LangExtractEnricher:
         if openai_compat_name or openai_compat_url:
             kwargs = {
                 "base_url": base_url,
+                # The library insists on a key. A server on this computer needs none.
+                "api_key": resolved_key or ("not needed" if is_local_provider_url(base_url) else ""),
             }
-            if resolved_key:
-                kwargs["api_key"] = resolved_key
             return {
                 "status": "ready",
                 "reason": None,

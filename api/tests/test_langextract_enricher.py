@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -64,6 +66,32 @@ def test_a_damaged_key_is_never_repeated(tmp_path, caplog, capsys, name, base_ur
     assert "Copy the key again" in result["error"]
     printed = capsys.readouterr()
     assert "made-up" not in str(result) + caplog.text + printed.out + printed.err
+
+
+@pytest.mark.parametrize("name, path", [("Ollama", ""), ("LM Studio", "/v1")])
+def test_a_provider_without_a_key_is_not_sent_the_key_of_another(tmp_path, monkeypatch, name, path) -> None:
+    sent = []
+
+    class Server(BaseHTTPRequestHandler):
+        def log_message(self, *args) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            sent.append(str(self.headers))
+            self.send_error(400)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "made-up-openai-key")
+    monkeypatch.setenv("LANGEXTRACT_API_KEY", "made-up-other-key")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Server) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        provider = ProviderConfig(name=name, base_url=f"http://127.0.0.1:{server.server_port}{path}", gatherer_model="gpt-oss:20b")
+        LangExtractEnricher(data_dir=tmp_path).extract(
+            text="Ann works at the harbour office.", provider=provider, profile="generic_entities_v1", prompt_override=None,
+            timeout=10, model_source="gatherer", max_chars=1000, max_synthetic_facts=5,
+        )
+        server.shutdown()
+    assert sent
+    assert "made-up" not in "".join(sent)
 
 
 def test_resolve_model_unsupported_provider_skips() -> None:
