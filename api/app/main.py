@@ -23,8 +23,9 @@ import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from . import __version__
 from .core import ingest as ingest_module
@@ -35,7 +36,7 @@ from .core.audit import AuditAction, AuditEntry, get_audit_log
 from .core.decision_logger import get_decision_logger
 from .core.folder_watcher import FolderWatcher, FolderWatcherConfig, set_folder_watcher
 from .core.paths import bind_to_data_dir, warn_about_legacy_leftovers
-from .core.persistence import close_disk_caches
+from .core.persistence import SavedFileUnreachableError, close_disk_caches
 from .core.providers import close_shared_client
 from .core.security_middleware import (
     SecurityHeadersMiddleware,
@@ -196,6 +197,13 @@ app = FastAPI(
     description="Production-ready RAG workbench with security, evaluation gates, and reproducibility",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(SavedFileUnreachableError)
+async def saved_file_unreachable(request: Request, exc: SavedFileUnreachableError) -> JSONResponse:
+    logger.warning("%s", exc, exc_info=exc)
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
 
 # Use safe defaults instead of wildcard origins
 allowed_origins = get_allowed_origins()

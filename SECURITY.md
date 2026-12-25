@@ -321,7 +321,7 @@ Rate limits are applied per API key (if authenticated) or per IP address.
 | Endpoint | Timeout |
 |----------|---------|
 | `/query`, `/query/stream` | 300s |
-| `/documents/upload` | 600s |
+| `/documents/upload` | 1200s |
 | `/evaluation/run` | 900s |
 | Default | 60s |
 

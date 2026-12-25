@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .paths import bind_to_data_dir, is_stale, migrate_legacy_file
+from .persistence import _atomic_write_text, read_saved_json
 
 def get_tool_versions() -> dict[str, str]:
     """Get versions of key libraries for reproducibility."""
@@ -267,19 +268,13 @@ class ConfigSnapshotStore:
 
     def _load(self) -> None:
         """Load snapshots from disk."""
-        if self._path.exists():
-            try:
-                with open(self._path) as f:
-                    self._snapshots = json.load(f)
-            except Exception as e:
-                print(f"Warning: Could not load snapshots: {e}")
-                self._snapshots = {}
+        self._snapshots = read_saved_json(
+            self._path, lambda data: {snapshot_id: dict(snapshot) for snapshot_id, snapshot in data.items()}
+        ) or {}
 
     def _save(self) -> None:
         """Save snapshots to disk."""
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._path, "w") as f:
-            json.dump(self._snapshots, f, indent=2)
+        _atomic_write_text(self._path, json.dumps(self._snapshots, indent=2))
 
     def save(self, snapshot: ConfigSnapshot) -> str:
         """Save a snapshot and return its ID."""

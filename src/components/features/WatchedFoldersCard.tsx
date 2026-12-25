@@ -186,9 +186,6 @@ export function WatchedFoldersCard({
     const [intervalDraft, setIntervalDraft] = useState<string>(
         String(streamWatchers?.interval_seconds ?? 5),
     );
-    const [deleteMissingDraft, setDeleteMissingDraft] = useState<boolean>(
-        streamWatchers?.delete_missing ?? false,
-    );
     const [settingsDirty, setSettingsDirty] = useState(false);
     const [isSavingSettings, setIsSavingSettings] = useState(false);
     const [settingsSaved, setSettingsSaved] = useState(false);
@@ -218,9 +215,6 @@ export function WatchedFoldersCard({
         }
         if (typeof status.interval_seconds === "number" && Number.isFinite(status.interval_seconds)) {
             setIntervalDraft(String(status.interval_seconds));
-        }
-        if (typeof status.delete_missing === "boolean") {
-            setDeleteMissingDraft(status.delete_missing);
         }
     }, [status, settingsDirty]);
 
@@ -494,7 +488,6 @@ export function WatchedFoldersCard({
         const payload: WatcherConfigUpdatePayload = {
             recursive: recursiveDraft,
             interval_seconds: parsedInterval,
-            delete_missing: deleteMissingDraft,
         };
 
         const operation = requests.start("watchers-config-patch", {
@@ -800,25 +793,9 @@ export function WatchedFoldersCard({
                             </p>
                         </div>
 
-                        <div className="space-y-2">
-                            <ToggleSwitch
-                                id="watcher-delete-missing"
-                                checked={deleteMissingDraft}
-                                disabled={configUnsupported || isSavingSettings}
-                                label="Remove deleted files from the index"
-                                description="Keep the corpus in sync when files leave a watched folder."
-                                onToggle={next => {
-                                    setDeleteMissingDraft(next);
-                                    setSettingsDirty(true);
-                                    setSettingsSaved(false);
-                                }}
-                            />
-                            {deleteMissingDraft && (
-                                <p className="rounded-md border border-warning/35 bg-warning/10 px-2.5 py-2 text-[11px] leading-relaxed text-warning">
-                                    Deleting a file from disk will also delete its indexed document and clear cached answers.
-                                </p>
-                            )}
-                        </div>
+                        <p className="text-[11px] leading-relaxed text-muted-foreground">
+                            When a file leaves a watched folder, its document stays in the Library, marked &ldquo;File not found&rdquo;. Delete it there if you no longer need it.
+                        </p>
 
                         {settingsError && (
                             <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
