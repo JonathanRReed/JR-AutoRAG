@@ -1,3 +1,4 @@
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -69,3 +70,22 @@ def test_legacy_pickle_fallback_rebuilds_without_unpickling(tmp_path):
     assert engine._bm25 is not None
     scores = engine._bm25.get_scores(["python"])
     assert len(scores) == 2
+
+
+def test_an_old_file_that_cannot_be_deleted_is_logged_and_does_not_stop_the_rest(tmp_path, monkeypatch, caplog):
+    persistence = IndexPersistence(tmp_path)
+    stuck, other = tmp_path / "main_bm25.json", tmp_path / "main_bm25.pkl"
+    stuck.write_text("{}")
+    other.write_text("old")
+    unlink = Path.unlink
+
+    def refuse(path, missing_ok=False):
+        if path == stuck:
+            raise PermissionError("read-only folder")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    persistence.remove_legacy_sparse_files("main")
+
+    assert not other.exists()
+    assert str(stuck) in caplog.text

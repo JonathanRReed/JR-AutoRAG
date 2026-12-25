@@ -1049,7 +1049,10 @@ class IndexPersistence:
     def remove_legacy_sparse_files(self, index_name: str) -> None:
         """Remove obsolete sparse and pickle index files for ``index_name``."""
         for path in self._legacy_sparse_paths(index_name):
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Could not delete the old index file %s: %s", path, exc)
 
     def compute_config_hash(self, config: dict) -> str:
         """Compute hash of config for invalidation."""
