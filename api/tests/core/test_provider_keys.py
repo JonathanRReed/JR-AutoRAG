@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from app.core import secrets_vault
 from app.core.config_store import ConfigStore
 from app.core.documents import DocumentStore
-from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
+from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine, RemoteEmbeddingClient
 from app.core.providers import ProviderError, ProviderFactory, _infer_secret_key_name
 from app.core.secrets_vault import EncryptedVaultBackend, SecretsVault
 from app.routers import audit_trail
@@ -81,6 +81,48 @@ def test_a_key_that_cannot_be_stored_securely_is_refused_and_written_nowhere(key
     assert "OPENAI_API_KEY" in response.json()["detail"]
     assert "sk-typed" not in response.text
     assert keys.file() == before
+
+
+@pytest.mark.parametrize("key", ["sk-first\nhalf", "sk-first\thalf", "sk-first\u200bhalf", "sk-first\u2026"])
+def test_a_key_that_was_pasted_badly_is_refused_and_not_repeated(keys, caplog, capsys, key):
+    before = keys.file()
+    response = keys.save({**OPENAI, "api_key": key})
+    assert response.status_code == 400
+    assert "Copy the key again" in response.json()["detail"]
+    printed = capsys.readouterr()
+    assert "sk-first" not in response.text + caplog.text + printed.out + printed.err
+    assert keys.file() == before
+    assert keys.vault.get("OPENAI_API_KEY") is None
+    assert keys.save({**OPENAI, "api_key": " sk-whole\n"}).status_code == 200, "a line break at the end does no harm"
+    assert keys.vault.get("OPENAI_API_KEY") == "sk-whole"
+
+
+def test_one_badly_pasted_key_keeps_the_good_one_from_being_saved_too(keys):
+    assert keys.save({**OPENAI, "api_key": "sk-old"}).status_code == 200
+    profiles = [{"name": "house", "provider": {**HOUSE, "api_key": "house\nhalf"}}]
+    assert keys.save({**OPENAI, "api_key": "sk-new"}, provider_profiles=profiles).status_code == 400
+    assert keys.vault.get("OPENAI_API_KEY") == "sk-old"
+
+
+def test_words_in_place_of_a_key_are_fine_for_a_local_server(keys):
+    assert keys.save({**HOUSE, "api_key": "not needed"}).status_code == 200
+
+
+@pytest.mark.parametrize("name", ["OpenAI", "Ollama Cloud", "OpenRouter"])
+def test_a_damaged_key_that_was_saved_before_is_never_repeated(keys, monkeypatch, caplog, capsys, name):
+    provider = {
+        "OpenAI": OPENAI, "Ollama Cloud": OLLAMA_CLOUD, "OpenRouter": {"name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1"},
+    }[name]
+    keys.vault.set(_infer_secret_key_name(**provider), "made-up-first\nhalf")
+    monkeypatch.setattr("httpx.AsyncHTTPTransport.handle_async_request", lambda *args: pytest.fail("it was sent"))
+    built = ProviderFactory().build(ProviderConfig(**provider, generator_model="model"))
+    with pytest.raises(ProviderError, match="Copy the key again") as refused:
+        asyncio.run(built.chat([{"role": "user", "content": "hello"}]))
+    assert "made-up" not in str(refused.value)
+    with pytest.raises(ProviderError, match="Copy the key again"):
+        RemoteEmbeddingClient(model="text-embedding-3-small", api_key="made-up-first\nhalf").encode(["hello"])
+    printed = capsys.readouterr()
+    assert "made-up" not in caplog.text + printed.out + printed.err
 
 
 def test_a_failed_write_keeps_the_old_keys_and_does_not_look_saved(keys, monkeypatch):

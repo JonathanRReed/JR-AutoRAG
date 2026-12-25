@@ -22,7 +22,7 @@ import httpx
 
 from ..schemas.config import OCRPolicy, OCRSettings, ProviderConfig, is_local_provider_url
 from .pdf_pages import USABLE_WITHOUT_A_SCORE, PdfPage, is_garbled, needs_ocr, readable_characters, text_score
-from .providers import resolve_provider_api_key
+from .providers import bearer, resolve_provider_api_key
 
 logger = logging.getLogger(__name__)
 
@@ -320,7 +320,7 @@ class VisionModelOCRProvider(BaseOCRProvider):
         headers = {"Content-Type": "application/json"}
         api_key = resolve_provider_api_key(provider.name, str(provider.base_url), provider.api_key)
         if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+            headers["Authorization"] = bearer(api_key)
         content = [
             {"type": "text", "text": self.PROMPT},
             {"type": "image_url", "image_url": self._image_to_data_url(image)},
