@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Hiding personal data stays quick in long texts
+
+Every hidden value used to make a new copy of the whole text, so the time grew far faster than the text did. The values are now replaced in one pass. What is hidden has not changed.
+
 ### A golden-set run no longer counts an unanswered question as a wrong answer
 
 When the model was down, returned a blank reply, or was not configured during a run, each question without a real answer was scored like a bad answer. Now:

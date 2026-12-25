@@ -434,18 +434,7 @@ class PIIDetector:
         # from the end garbles the text and can leave part of a value.
         matches = _value_matches(text, self) if matches is None else _merge_spans(text, matches)
 
-        if not matches:
-            return text
-
-        # Sort matches by position (reverse order to preserve positions)
-        sorted_matches = sorted(matches, key=lambda m: m.start, reverse=True)
-
-        redacted = text
-        for match in sorted_matches:
-            repl = f"[{match.pii_type.value.upper()}_REDACTED]"
-            redacted = redacted[:match.start] + repl + redacted[match.end:]
-
-        return redacted
+        return _replace_spans(text, matches, lambda match: f"[{match.pii_type.value.upper()}_REDACTED]")
 
     def mask(
         self,
@@ -467,22 +456,13 @@ class PIIDetector:
         """
         matches = _value_matches(text, self) if matches is None else _merge_spans(text, matches)
 
-        if not matches:
-            return text
+        def masked(match: PIIMatch) -> str:
+            value = match.text
+            if len(value) > show_last:
+                return mask_char * (len(value) - show_last) + value[-show_last:]
+            return mask_char * len(value)
 
-        sorted_matches = sorted(matches, key=lambda m: m.start, reverse=True)
-
-        masked = text
-        for match in sorted_matches:
-            pii_text = match.text
-            if len(pii_text) > show_last:
-                masked_pii = mask_char * (len(pii_text) - show_last) + pii_text[-show_last:]
-            else:
-                masked_pii = mask_char * len(pii_text)
-
-            masked = masked[:match.start] + masked_pii + masked[match.end:]
-
-        return masked
+        return _replace_spans(text, matches, masked)
 
 
 PII_REDACT_ENV = "AUTORAG_PII_REDACT"
@@ -582,6 +562,16 @@ def _merge_spans(text: str, matches: list[PIIMatch]) -> list[PIIMatch]:
         merged.append(match)
         longest.append(match)
     return [replace(span, pii_type=top.pii_type) for span, top in zip(merged, longest, strict=True)]
+
+
+def _replace_spans(text: str, spans: list[PIIMatch], new_text: Callable[[PIIMatch], str]) -> str:
+    """Put new text in the place of spans that are in order and do not overlap (see ``_merge_spans``)."""
+    parts: list[str] = []
+    position = 0
+    for span in spans:
+        parts += (text[position:span.start], new_text(span))
+        position = span.end
+    return "".join(parts) + text[position:]
 
 
 def _value_matches(
