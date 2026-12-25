@@ -8,7 +8,6 @@ from ..core import retention
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
-from ..core.hybrid_retrieval import EXTRA_COMMAND
 from .. import model_store
 from ..core.local_first import current_original_pages_state
 from ..embedding_profiles import EMBEDDING_PROFILES
@@ -27,6 +26,8 @@ from ..services import ServiceContainer, get_container
 from . import audit_trail
 
 router = APIRouter()
+NEEDS_EXTRA = (f"This model needs the optional PyTorch packages. Install them with: {model_store.EXTRA_COMMAND}, "
+               "or choose a light model.")
 
 
 def _model_revision(model_id: str) -> dict[str, str]:
@@ -43,10 +44,7 @@ def _check_model_cached(model_id: str) -> tuple[str, str | None]:
             return "installed", None
         return "missing", f"Not on this computer. The download is {light.size / 1e6:.0f} MB."
     if importlib.util.find_spec("sentence_transformers") is None:
-        return (
-            "needs_extra",
-            f"This model needs the optional PyTorch packages. Install them with: {EXTRA_COMMAND}, or choose a light model.",
-        )
+        return "needs_extra", NEEDS_EXTRA
     try:
         from huggingface_hub import scan_cache_dir, snapshot_download
     except Exception as exc:
@@ -73,6 +71,8 @@ def _download_model(model_id: str) -> None:
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return
+    if importlib.util.find_spec("sentence_transformers") is None:
+        raise HTTPException(status_code=409, detail=NEEDS_EXTRA)
     try:
         from huggingface_hub import snapshot_download
     except Exception as exc:
@@ -279,7 +279,7 @@ def quality_recommendations(
             "priority": "high",
             "detail": (
                 "The parser adapter is ready and will prefer Docling when the package is installed locally. "
-                f"Install it with: {EXTRA_COMMAND}"
+                f"Install it with: {model_store.EXTRA_COMMAND}"
             ),
             "action": "parser",
         })

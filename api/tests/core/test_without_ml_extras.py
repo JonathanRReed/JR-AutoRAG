@@ -10,9 +10,10 @@ import sys
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 
 from app import model_store
-from app.core import page_search, semantic_evidence
+from app.core import page_search, pipeline_trials, semantic_evidence
 from app.core.document_parser import DoclingDocumentParser, DocumentParserRouter
 from app.core.documents import DocumentStore
 from app.core.gatherer import EvidenceChunk
@@ -87,6 +88,9 @@ def test_models_that_cannot_run_are_not_called_installed(monkeypatch, capsys):
     ("photo.jpg", b"\xff\xd8\xffraw-jpg-bytes"),
     ("page.tiff", b"II*\x00raw-tiff-bytes"),
     ("no_extension", b"\x89PNG\r\n\x1a\nraw-png-bytes"),
+    ("scan.bin", b"\x89PNG\r\n\x1a\nraw-png-bytes"),
+    ("scan.dat", b"\xff\xd8\xffraw-jpg-bytes"),
+    ("letter.bin", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1" + "WordDocument".encode("utf-16-le")),
 ])
 def test_docling_only_files_are_refused_with_sync_command_never_stored(tmp_path, monkeypatch, filename, payload):
     _block_imports(monkeypatch, {"docling"})
@@ -101,6 +105,53 @@ def test_docling_only_files_are_refused_with_sync_command_never_stored(tmp_path,
         assert store.list() == []
     finally:
         store.close()
+
+
+def test_a_file_that_is_not_text_is_refused_and_a_document_is_read_whatever_its_ending(tmp_path):
+    import io
+
+    from docx import Document as Docx
+
+    letter = io.BytesIO()
+    docx = Docx()
+    docx.add_paragraph("The ferry leaves at nine.")
+    docx.save(letter)
+    store = DocumentStore(tmp_path / "docs.db")
+    try:
+        engine = HybridRetrievalEngine(
+            store, HybridConfig(embedding_model="", use_reranking=False), persist_path=None, load_models=False,
+        )
+        pipeline = IngestPipeline(store, engine)
+        for name, content in (("data.bin", b"\x00\xff\xfe\x81"), ("sheet.xls", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1Workbook")):
+            with pytest.raises(ValueError, match="could not be read"):
+                pipeline.ingest_file(name, content, {"filename": name}, sync=True)
+        assert store.list() == []
+        pipeline.ingest_file("letter.dat", letter.getvalue(), {"filename": "letter.dat"}, sync=True)
+        assert len(store.list()) == 1 and store.list()[0].text.endswith("The ferry leaves at nine.")
+        assert store.list()[0].metadata["filename"] == "letter.dat"
+    finally:
+        store.close()
+
+
+def test_without_pytorch_a_download_is_refused_and_says_what_to_install(monkeypatch):
+    find_spec = config_router.importlib.util.find_spec
+    monkeypatch.setattr(config_router.importlib.util, "find_spec",
+                        lambda name, *args: None if name == "sentence_transformers" else find_spec(name, *args))
+    downloads = []
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda **kwargs: downloads.append(kwargs))
+    with pytest.raises(HTTPException, match=r"bun run api:sync:ml"):
+        config_router._download_model("google/embeddinggemma-2")
+    assert downloads == []
+
+
+@pytest.mark.parametrize("trouble", [ImportError("onnxruntime"), model_store.ModelIntegrityError("changed")])
+def test_a_trial_leaves_out_a_light_model_that_cannot_run(monkeypatch, trouble):
+    def refuse(*_args):
+        raise trouble
+
+    monkeypatch.setattr(pipeline_trials, "installed", lambda _model: True)
+    monkeypatch.setattr(pipeline_trials, "load_profiled_embedder", refuse)
+    assert pipeline_trials._cached_encoder(next(iter(model_store.LIGHT_MODELS))) is None
 
 
 def test_docling_parser_and_router_say_api_sync_ml_when_missing(monkeypatch):

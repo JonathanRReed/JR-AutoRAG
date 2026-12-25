@@ -64,9 +64,9 @@ def _points(answer, points):
 
 def _cached_encoder(model):
     """Resolve cached files only. Never let a model loader contact a hub."""
-    if model in LIGHT_MODELS:
-        return load_profiled_embedder(None, model) if installed(model) else None
     try:
+        if model in LIGHT_MODELS:
+            return load_profiled_embedder(None, model) if installed(model) else None
         from huggingface_hub import snapshot_download
         from sentence_transformers import SentenceTransformer
 
