@@ -59,6 +59,10 @@ When the model was down, returned a blank reply, or was not configured during a 
 - **Optimize says what happened.** The latest-run card shows "x of y questions answered" for any partly answered run, the client-readiness card explains missing answers, and answer scores show "Unscored" when no questions were answered.
 - **Comparing two runs skips answer scores when either run has unanswered questions.** `citation_coverage`, `faithfulness` and `completeness` are `null` with no answer regression or gain, and `not_compared` gives the reason and each run's unanswered count. Search scores (`recall_at_k`, `mrr`, `ndcg`) are still compared. For an older saved run without `answered_count`, unanswered questions are counted from its saved case results when present; otherwise it is compared as before.
 
+### A dense scanned page gets more time
+
+- **A page that Tesseract could not finish in 30 seconds is tried once more, after the other pages, with up to 150 seconds.** A full dictionary page on a slow computer used to be named as not read. The limit of 15 minutes for the whole file stays, and near it there is no second try.
+
 ### A PDF is read page by page, and pages that cannot be read are named
 
 Whether to run OCR used to be decided once for a whole PDF. A file with a typed cover and scanned pages behind it counted as fully read once the cover held about 600 letters, and the scans were dropped without a word. Now:
