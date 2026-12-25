@@ -12,9 +12,10 @@ import pytest
 from app import embedding_profiles, model_store
 from app.core import hybrid_retrieval
 from app.core.bq_hybrid_retrieval import BQHybridRetrievalEngine
-from app.core.documents import DocumentStore
-from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
+from app.core.documents import Document, DocumentStore
+from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine, _ReconfigurationRejected
 from app.core.persistence import IndexPersistence, close_disk_caches
+from app.model_store import ModelMissing
 
 MODELS = [m.model_id for m in model_store.LIGHT_MODELS.values() if m.dimensions]
 MODEL, OTHER_MODEL = MODELS[0], MODELS[1]
@@ -500,39 +501,41 @@ def test_sparse_search_matches_main_with_title_boost_and_negative_idf(tmp_path):
         store.close()
 
 
-def test_sparse_search_small_filter_out_of_2000_is_fast_and_exact(tmp_path):
-    store = DocumentStore(tmp_path / "big.db")
-    try:
-        for i in range(2000):
-            store.add(
-                title=f"Policy document {i}",
-                text=f"System policy review manual entry {i} with shared operations guidance.",
-            )
-        engine = HybridRetrievalEngine(
-            store, HybridConfig(embedding_model="", use_reranking=False), persist_path=None, load_models=False,
-        )
-        engine.build()
-        allowed = {10, 42, 500, 1200, 1999}
-        got = engine._sparse_search(
-            "system policy review", top_k=5, title_boost=0.6, heading_boost=0.4,
-            proximity_weight=0.5, allowed_indices=allowed,
-        )
-        expected = _main_sparse_reference(
-            engine, "system policy review", 5, title_boost=0.6, heading_boost=0.4,
-            proximity_weight=0.5, allowed_indices=allowed,
-        )
-        assert [idx for idx, _ in got] == [idx for idx, _ in expected]
-        for (_, gs), (_, es) in zip(got, expected, strict=True):
-            assert gs == pytest.approx(es, abs=1e-12)
+@pytest.mark.parametrize("moment", ["before saving", "after saving"])
+def test_a_replacement_while_vectors_are_saved_leaves_every_document_findable(world, tmp_path, moment):
+    store, documents, _, monkeypatch = world
+    engine = make(store, tmp_path)
+    engine.build()
+    save = engine.save_index
+    moved = Document(documents[0].id, "Doc 0", "The harbour office moved to a new street.", {})
 
-        t0 = time.perf_counter()
-        for _ in range(100):
-            engine._sparse_search(
-                "system policy review", top_k=5, title_boost=0.6, heading_boost=0.4,
-                proximity_weight=0.5, allowed_indices=allowed,
-            )
-        elapsed_ms = (time.perf_counter() - t0) * 1000
-        # 100 filtered queries over 5 of 2,000 docs should stay well under 100 ms total.
-        assert elapsed_ms < 250.0, f"Filtered search too slow: {elapsed_ms:.1f} ms for 100 calls"
-    finally:
-        store.close()
+    def replace_around_save(*args):
+        monkeypatch.setattr(engine, "save_index", save)
+        if moment == "before saving":
+            store.upsert(moved)
+            return save(*args)
+        saved = save(*args)
+        store.upsert(moved)
+        return saved
+
+    monkeypatch.setattr(engine, "save_index", replace_around_save)
+    engine.start_loading()
+    assert engine.wait_for_models(10)
+    assert "yeast" in ask(engine, "bread yeast gas")[0].document.text
+    assert "new street" in ask(engine, "harbour office street")[0].document.text
+    assert not any("lamp" in chunk.text for _, chunk in engine._chunks)
+    assert_rows_match_passages(engine)
+
+
+def test_a_missing_light_model_is_refused_before_the_first_index_is_built(world, tmp_path):
+    store, _, _, monkeypatch = world
+    engine = make(store, tmp_path, load_models=True)
+    assert not engine._chunks
+
+    def missing(model_id):
+        raise ModelMissing(model_id)
+
+    monkeypatch.setattr(embedding_profiles, "load_embedder", missing)
+    with pytest.raises(_ReconfigurationRejected, match="bun run models:get"):
+        engine.reconfigure(HybridConfig(embedding_model=OTHER_MODEL, use_reranking=False))
+    assert engine._config.embedding_model == MODEL

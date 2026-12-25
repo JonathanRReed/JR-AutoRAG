@@ -42,7 +42,9 @@ from ..embedding_profiles import (
     stored_as_int8,
     to_int8,
 )
-from ..model_store import GET_COMMAND, LIGHT_MODELS, LOAD_LOCK, ModelMissing, can_load_again, load_reranker, shared_model
+from ..model_store import (
+    EXTRA_COMMAND, GET_COMMAND, LIGHT_MODELS, LOAD_LOCK, ModelMissing, can_load_again, load_reranker, shared_model,
+)
 from .cache import get_cache_manager
 from .chunking import Chunk, ChunkingStrategy, get_chunker
 from .documents import Document, DocumentStore
@@ -237,8 +239,6 @@ class _ReconfigurationRejected(ValueError):
 class _IndexChangedDuringQuery(RuntimeError):
     """Abort ordinal ranking when its source index has changed."""
 
-
-EXTRA_COMMAND = "bun run api:sync:ml"
 
 # What a person reads in /readyz, by model state. No names or paths: that endpoint is public.
 MODEL_MESSAGES = {
@@ -937,6 +937,16 @@ class HybridRetrievalEngine:
         current = self._source_hashes(self._docs.list())
         return any(current.get(doc_id) != digest for doc_id, digest in indexed_sources.items())
 
+    def _drop_index_if_stale(self, indexed_sources: dict[str, str]) -> bool:
+        """Empty an index that holds a deleted or replaced document. The next search rebuilds it."""
+        with self._index_lock:
+            if not self._indexed_sources_changed(indexed_sources):
+                return False
+            self._reset_index_data()
+            self._index_generation += 1
+            self.increment_corpus_version()
+            return True
+
     def _complete_vectors(self) -> bool:
         """Give an index built without the model its vectors. Search goes on meanwhile."""
         while not self._closed.is_set():
@@ -954,29 +964,16 @@ class HybridRetrievalEngine:
                     and self._config.chunking_strategy == ChunkingStrategy.SEMANTIC
                     and getattr(embedder, "supports_semantic_chunking", True) is not False
                 )
-            if self._indexed_sources_changed(indexed_sources):
-                with self._index_write_lock, self._index_lock:
-                    if self._index_generation != generation:
-                        continue
-                    self._reset_index_data()
-                    self._index_generation += 1
-                    self.increment_corpus_version()
-                return True
+                if self._drop_index_if_stale(indexed_sources):
+                    return True
             if split_differs:
                 self.build()  # This model also decides where passages end.
                 return True
             # Encoding is outside the write lock: documents can still be added, which
             # moves the generation and starts this over. Finished rows are cached.
-            stopped_by_delete = False
-
             def should_stop() -> bool:
-                nonlocal stopped_by_delete
-                if self._closed.is_set() or self._index_generation != generation:
-                    return True
-                if self._indexed_sources_changed(indexed_sources):
-                    stopped_by_delete = True
-                    return True
-                return False
+                return (self._closed.is_set() or self._index_generation != generation
+                        or self._indexed_sources_changed(indexed_sources))
 
             rows = self._encode_documents_cached(
                 [chunk.text for _, chunk in chunks],
@@ -985,14 +982,7 @@ class HybridRetrievalEngine:
             )
             with self._index_write_lock:
                 with self._index_lock:
-                    if self._index_generation != generation or self._embedder is not embedder:
-                        continue
-                    if stopped_by_delete or self._indexed_sources_changed(indexed_sources):
-                        self._reset_index_data()
-                        self._index_generation += 1
-                        self.increment_corpus_version()
-                        return True
-                    if rows is None:
+                    if rows is None or self._index_generation != generation or self._embedder is not embedder:
                         continue
                     self._embeddings = rows
                     self._embeddings_model_name = self._embedder_model_id(embedder)
@@ -1000,6 +990,8 @@ class HybridRetrievalEngine:
                 self._vectors_added()
                 if self._persist_path:
                     self.save_index()
+                # Last, because a document can change at any moment up to here.
+                self._drop_index_if_stale(indexed_sources)
                 return True
         return False
 
@@ -1224,7 +1216,7 @@ class HybridRetrievalEngine:
         self._init_models()
         if (previous.embedding_model != config.embedding_model
                 and config.embedding_model in EMBEDDING_PROFILES
-                and self._embedder is None and self._chunks):
+                and self._embedder is None and (self._chunks or self._docs.list())):
             # Do not discard a working collection when an optional model/runtime
             # is unavailable. The caller can install it and retry explicitly.
             with self._index_lock:
@@ -1237,7 +1229,8 @@ class HybridRetrievalEngine:
             outcome = ("previous model restored" if "_embedder" not in freed or self._embedder is not None else
                        "the previous model could not be loaded again, so search uses keywords only")
             help_text = (f"Download it first in Settings, or run: {GET_COMMAND} {config.embedding_model}"
-                         if config.embedding_model in LIGHT_MODELS else "Install the ML extra and selected model first.")
+                         if config.embedding_model in LIGHT_MODELS else
+                         f"It needs the optional PyTorch packages ({EXTRA_COMMAND}) and a download in Settings.")
             raise _ReconfigurationRejected(f"Selected embedding model could not load; {outcome} and source "
                                            f"documents retained. {help_text}")
 
@@ -3018,48 +3011,6 @@ class HybridRetrievalEngine:
             k1_b_over_avgdl = k1 * b / avgdl
             chunks_len = len(chunks)
 
-            if allowed_indices is not None and len(allowed_indices) * 4 < chunks_len:
-                doc_freqs = bm25.doc_freqs
-                num_docs = len(doc_freqs)
-                q_items = [
-                    (term, float(idf) * repeats)
-                    for term, repeats in Counter(query_tokens).items()
-                    if (idf := idf_map.get(term) or 0.0) != 0.0 and postings.get(term) is not None
-                ]
-                adjusted: list[tuple[int, float]] = []
-                for idx in allowed_indices:
-                    if not (0 <= idx < chunks_len):
-                        continue
-                    base_score = 0.0
-                    if idx < num_docs:
-                        freqs = doc_freqs[idx]
-                        dl = doc_lens[idx]
-                        for term, weight in q_items:
-                            tf = freqs.get(term)
-                            if tf:
-                                base_score += weight * (
-                                    tf * k1_plus_1 / (tf + k1_one_minus_b + k1_b_over_avgdl * dl)
-                                )
-                    base_score += self._field_boost(
-                        idx,
-                        query_terms,
-                        title_boost=title_boost,
-                        heading_boost=heading_boost,
-                        chunks=chunks,
-                        doc_title_tokens=doc_title_tokens,
-                        chunk_heading_tokens=chunk_heading_tokens,
-                    )
-                    if proximity_weight > 0 and len(query_terms) > 1 and idx < num_docs:
-                        freqs = doc_freqs[idx]
-                        if all(freqs.get(term) for term in query_terms):
-                            base_score += proximity_weight * self._term_proximity(
-                                query_terms, tokenized_corpus[idx]
-                            )
-                    if base_score > 0:
-                        adjusted.append((idx, base_score))
-                adjusted.sort(key=lambda item: (-item[1], item[0]))
-                return adjusted[:top_k]
-
             scores = np.zeros(chunks_len, dtype=np.float64)
             for term, repeats in Counter(query_tokens).items():
                 idf = idf_map.get(term) or 0.0
@@ -3281,29 +3232,6 @@ class HybridRetrievalEngine:
         exact_phrase_indices: set[int] = set()
 
         if postings is not None and tokens:
-            if allowed_indices is not None and len(allowed_indices) * 4 < chunks_len:
-                doc_freqs = getattr(bm25, "doc_freqs", None)
-                num_freqs = len(doc_freqs) if doc_freqs is not None else 0
-                for idx in sorted(i for i in allowed_indices if 0 <= i < chunks_len):
-                    if idx < num_freqs:
-                        freqs = doc_freqs[idx]
-                        hit_count = sum(1 for token in tokens if freqs.get(token))
-                    else:
-                        tok_set = set(tokenized_corpus[idx])
-                        hit_count = sum(1 for token in tokens if token in tok_set)
-                    if not hit_count:
-                        continue
-                    score = float(hit_count)
-                    if hit_count == len(tokens):
-                        text = chunks[idx][1].text.lower()
-                        phrase_hits = len(phrase_pattern.findall(text)) if cleaned in text else 0
-                        if phrase_hits:
-                            exact_phrase_indices.add(idx)
-                            score += 5.0 + phrase_hits
-                    scores.append((idx, score))
-                self._last_literal_phrase_indices = exact_phrase_indices
-                scores.sort(key=lambda item: (-item[1], item[0]))
-                return scores[:top_k], len(scores)
             # Postings-prefiltered path: any chunk with a phrase match or token
             # match must appear in the union of postings for `tokens`.
             hits = np.zeros(chunks_len, dtype=np.float64)
