@@ -22,8 +22,8 @@ import threading
 import time
 import weakref
 from collections import Counter
-from collections.abc import Callable
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -54,7 +54,7 @@ from .markdown_text import uses_hash_headings
 from .hierarchy import DocumentTree
 from .passages import cut_passages, searched_text
 from .paths import data_path
-from .postings import Postings, best
+from .postings import WordIndex, best, with_all
 from .secrets_vault import get_secrets_vault
 
 if TYPE_CHECKING:
@@ -72,7 +72,6 @@ _transformers_import_attempted = False
 # Lazy imports for optional dependencies
 _sentence_transformer = None
 _cross_encoder = None
-_bm25_class = None
 
 
 def _ensure_torch_loaded() -> tuple[Any, Any]:
@@ -141,19 +140,6 @@ def _get_cross_encoder():
         except ImportError:
             _cross_encoder = False
     return _cross_encoder if _cross_encoder else None
-
-
-def _get_bm25():
-    """Lazy load BM25."""
-    global _bm25_class
-    if _bm25_class is None:
-        try:
-            from rank_bm25 import BM25Okapi
-
-            _bm25_class = BM25Okapi
-        except ImportError:
-            _bm25_class = False
-    return _bm25_class if _bm25_class else None
 
 
 class RemoteEmbeddingClient:
@@ -306,6 +292,25 @@ def _load_in_background(engine_ref: weakref.ref, build: bool) -> None:
         if engine is None or not engine._loads_again():
             return
         del engine
+
+
+# Added files are saved together: this many seconds after the last one, and at the latest this many after the first.
+SAVE_WHEN_QUIET_FOR, SAVE_AT_LATEST_AFTER = 2.0, 30.0
+# A file waits this long for running questions before it goes into the index, and a question this long for a file.
+# A question that a file has cut off once gets more time for its second try.
+WAIT_FOR_QUESTIONS, WAIT_FOR_SECOND_TRY, WAIT_FOR_FILE = 2.0, 30.0, 10.0
+
+
+def _save_in_background(engine_ref: weakref.ref) -> None:
+    engine = engine_ref()
+    if engine is None or engine._closed.is_set():
+        return
+    try:
+        with engine._index_write_lock:
+            if engine._unsaved_since is not None:
+                engine.save_index()
+    except Exception as error:
+        print(f"Warning: the index was not saved: {type(error).__name__}")
 
 
 def _is_missing(error: Exception) -> bool:
@@ -561,16 +566,12 @@ class HybridRetrievalEngine:
 
         self._chunks: list[tuple[str, Chunk]] = []  # (doc_id, chunk)
         self._embeddings: np.ndarray | None = None
+        self._vector_room: np.ndarray | None = None  # The array that _embeddings is the first part of.
         self._embeddings_model_name: str = ""
-        self._bm25 = None
+        self._bm25: WordIndex | None = None
         self._tokenized_corpus: list[list[str]] = []
-        self._sparse_postings = Postings()
-        self._sparse_doc_lens = np.empty(0)
-        self._sparse_postings_key: tuple[int, int, int] | None = None
         self._title_term_doc_ids: dict[str, list[str]] = {}
-        self._title_term_key: tuple[int, int] | None = None
         self._heading_term_chunk_indices: dict[str, list[int]] = {}
-        self._heading_term_key: tuple[int, int] | None = None
         self._last_cache_var: ContextVar[dict[str, Any] | None] = ContextVar(
             f"hybrid_retrieval_last_cache_{id(self)}", default=None
         )
@@ -600,6 +601,7 @@ class HybridRetrievalEngine:
             str, str
         ] = {}  # doc_id -> content_hash for incremental
         self._indexed_source_hashes: dict[str, str] = {}
+        self._digests: dict[str, tuple[str, str]] = {}  # doc_id -> (text, its hash)
         self._index_lock = threading.RLock()
         self._index_write_lock = threading.RLock()
         self._index_generation = 0
@@ -609,10 +611,16 @@ class HybridRetrievalEngine:
         self._mrl_embeddings: np.ndarray | None = None
         self._index_building = False
         self._index_mutation_depth = 0
+        self._checked_revision: str | None = None  # Of the store, when all that is indexed was seen to be current.
+        self._index_shared = False  # True when a copy of this engine reads the same word index.
+        self._questions = self._second_tries = self._hurried = 0
+        self._questions_done = threading.Condition(self._index_lock)
+        self._taking_in = False  # A file is going into the index right now.
+        self._unsaved_since: float | None = None
+        self._save_timer: threading.Timer | None = None
 
         # Phase 4/6/5: Hierarchical & Graph structures
         self._trees: dict[str, Any] = {}  # doc_id -> DocumentTree
-        self._graph: dict[str, set[int]] = {}  # term -> set of chunk indices
         self._graph_rag: Any | None = None
         self._graph_ready: bool = False
         self._graph_failed: bool = False
@@ -919,6 +927,15 @@ class HybridRetrievalEngine:
         """
         self._closed.set()
         self.wait_for_models(seconds)
+        if self._save_timer is not None:
+            self._save_timer.cancel()
+        if self._unsaved_since is not None and self._index_write_lock.acquire(timeout=seconds):
+            try:
+                self.save_index()
+            except Exception as error:  # The next start builds what is not saved.
+                print(f"Warning: the index was not saved: {type(error).__name__}")
+            finally:
+                self._index_write_lock.release()
         self._on_index_changed = None
         self._release_models()
 
@@ -1347,125 +1364,39 @@ class HybridRetrievalEngine:
                 best = parsed
         return best
 
-    def _build_field_tokens(self, docs: list[Document]) -> None:
-        """Precompute title and heading tokens for field-aware scoring."""
-        self._doc_title_tokens = {
-            doc.id: set(self._tokenize_terms(doc.title)) for doc in docs if doc.title
-        }
-        self._doc_chunk_indices = {}
-        for idx, (doc_id, _) in enumerate(self._chunks):
+    def _describe_documents(self, docs: Iterable[Document], start: int = 0) -> None:
+        """Keep the dates, title words and heading words of ``docs``, whose passages begin at ``start``."""
+        places: dict[str, dict[int, int]] = {}
+        for idx in range(start, len(self._chunks)):
+            doc_id, chunk = self._chunks[idx]
             self._doc_chunk_indices.setdefault(doc_id, []).append(idx)
-        self._chunk_heading_tokens = {}
-        if self._trees:
-            chunk_index_map: dict[tuple[str, int], int] = {}
-            for idx, (doc_id, chunk) in enumerate(self._chunks):
-                chunk_index_map[(doc_id, chunk.index)] = idx
-            for doc_id, tree in self._trees.items():
-                for node in tree.nodes.values():
-                    if not node.chunk_ids:
-                        continue
-                    headings = [node.title]
-                    for ancestor in tree.get_ancestors(node.id):
-                        headings.append(ancestor.title)
-                    heading_tokens: set[str] = set()
-                    for heading in headings:
-                        heading_tokens.update(self._tokenize_terms(heading))
-                    if not heading_tokens:
-                        continue
-                    for chunk_id in node.chunk_ids:
-                        try:
-                            chunk_index = int(chunk_id)
-                        except ValueError:
-                            continue
-                        global_idx = chunk_index_map.get((doc_id, chunk_index))
-                        if global_idx is None:
-                            continue
-                        existing = self._chunk_heading_tokens.get(global_idx, set())
-                        self._chunk_heading_tokens[global_idx] = existing | heading_tokens
+            places.setdefault(doc_id, {})[chunk.index] = idx
+        for doc in docs:
+            timestamp = self._extract_doc_timestamp(doc.metadata or {})
+            if timestamp:
+                self._doc_timestamps[doc.id] = timestamp
+            if doc.title:
+                self._doc_title_tokens[doc.id] = set(self._tokenize_terms(doc.title))
+                for term in self._doc_title_tokens[doc.id]:
+                    self._title_term_doc_ids.setdefault(term, []).append(doc.id)
+            headings: dict[int, set[str]] = {}
+            tree = self._trees.get(doc.id)
+            for node in tree.nodes.values() if tree is not None else ():
+                if not node.chunk_ids:
+                    continue
+                words = {word for heading in (node, *tree.get_ancestors(node.id))
+                         for word in self._tokenize_terms(heading.title)}
+                for chunk_id in node.chunk_ids if words else ():
+                    with suppress(ValueError, KeyError):
+                        headings.setdefault(places[doc.id][int(chunk_id)], set()).update(words)
+            for idx, words in headings.items():
+                self._chunk_heading_tokens[idx] = words
+                for term in words:
+                    self._heading_term_chunk_indices.setdefault(term, []).append(idx)
 
-        title_term_doc_ids: dict[str, list[str]] = {}
-        for doc_id, terms in self._doc_title_tokens.items():
-            for term in terms:
-                title_term_doc_ids.setdefault(term, []).append(doc_id)
-        self._title_term_doc_ids = title_term_doc_ids
-        self._title_term_key = (id(self._doc_title_tokens), len(self._doc_title_tokens))
-
-        heading_term_chunk_indices: dict[str, list[int]] = {}
-        for idx, terms in self._chunk_heading_tokens.items():
-            for term in terms:
-                heading_term_chunk_indices.setdefault(term, []).append(idx)
-        self._heading_term_chunk_indices = heading_term_chunk_indices
-        self._heading_term_key = (
-            id(self._chunk_heading_tokens),
-            len(self._chunk_heading_tokens),
-        )
-
-    @staticmethod
-    def _build_sparse_postings_from_corpus(
-        bm25: Any,
-        tokenized_corpus: list[list[str]],
-    ) -> tuple[Postings, np.ndarray]:
-        """Build inverted postings and passage lengths."""
-        if (
-            bm25 is not None
-            and hasattr(bm25, "doc_freqs")
-            and hasattr(bm25, "doc_len")
-            and len(bm25.doc_freqs) == len(tokenized_corpus)
-            and len(bm25.doc_len) == len(tokenized_corpus)
-        ):
-            return Postings(bm25.doc_freqs), np.asarray(bm25.doc_len, dtype=np.float64)
-        lengths = np.fromiter(map(len, tokenized_corpus), dtype=np.float64, count=len(tokenized_corpus))
-        return Postings([Counter(tokens) for tokens in tokenized_corpus]), lengths
-
-    def _refresh_sparse_postings(self) -> None:
-        """Rebuild inverted postings from current _bm25 / _tokenized_corpus."""
-        if not self._tokenized_corpus:
-            self._sparse_postings = Postings()
-            self._sparse_doc_lens = np.empty(0)
-            self._sparse_postings_key = None
-            return
-        postings, doc_lens = self._build_sparse_postings_from_corpus(
-            self._bm25, self._tokenized_corpus
-        )
-        self._sparse_postings = postings
-        self._sparse_doc_lens = doc_lens
-        self._sparse_postings_key = (
-            id(self._bm25),
-            id(self._tokenized_corpus),
-            len(self._tokenized_corpus),
-        )
-
-    @staticmethod
-    def _can_use_postings_bm25(
-        bm25: Any,
-        tokenized_corpus: list[list[str]],
-        chunks_len: int,
-    ) -> bool:
-        """Check whether bm25 matches standard BM25Okapi and current corpus size."""
-        if bm25 is None:
-            return False
-        if type(bm25).__name__ != "BM25Okapi":
-            return False
-        doc_freqs = getattr(bm25, "doc_freqs", None)
-        doc_len = getattr(bm25, "doc_len", None)
-        idf = getattr(bm25, "idf", None)
-        avgdl = getattr(bm25, "avgdl", None)
-        k1 = getattr(bm25, "k1", None)
-        b = getattr(bm25, "b", None)
-        if (
-            doc_freqs is None
-            or doc_len is None
-            or idf is None
-            or avgdl is None
-            or k1 is None
-            or b is None
-        ):
-            return False
-        return (
-            avgdl > 0
-            and len(doc_freqs) == len(tokenized_corpus) == chunks_len
-            and len(doc_len) == chunks_len
-        )
+    def _forget_descriptions(self) -> None:
+        self._doc_title_tokens, self._title_term_doc_ids, self._doc_timestamps = {}, {}, {}
+        self._doc_chunk_indices, self._chunk_heading_tokens, self._heading_term_chunk_indices = {}, {}, {}
 
     def _normalize_routing_params(
         self, routing_params: dict[str, Any] | None
@@ -1897,8 +1828,11 @@ class HybridRetrievalEngine:
     ) -> None:
         # Serialize mutations and mark both boundaries. Queries may run while
         # an index is being built, but must never reuse its old ordinal scores.
-        with self._mutating_index():
-            self._build_index(on_progress)
+        with self._index_write_lock:
+            with self._mutating_index():
+                self._build_index(on_progress)
+            while self._indexed_source_hashes and (added := self._waiting()):
+                self._take_in(added)
 
     def _build_index(
         self,
@@ -2030,20 +1964,9 @@ class HybridRetrievalEngine:
 
         emit("building_sparse_index", 0, 1)
 
-        # Tokenize corpus for sparse retrieval (BM25 or fallback overlap scoring)
         self._tokenized_corpus = [self._tokenize(text) for text in corpus_texts]
 
-        BM25Class = _get_bm25()
-        if BM25Class:
-            try:
-                self._bm25 = BM25Class(self._tokenized_corpus)
-            except Exception as e:
-                print(f"Warning: BM25 indexing failed: {e}")
-                self._bm25 = None
-        elif not self._tokenized_corpus:
-            self._bm25 = None
-
-        self._refresh_sparse_postings()
+        self._bm25 = WordIndex(self._tokenized_corpus)
 
         emit("building_sparse_index", 1, 1)
 
@@ -2138,27 +2061,9 @@ class HybridRetrievalEngine:
                 self._graph_failed = True
             emit("building_knowledge_graph", 1, 1)
 
-        emit("building_keyword_graph", 0, 1)
-
-        if self._tokenized_corpus:
-            self._graph = {}
-            for i, tokens in enumerate(self._tokenized_corpus):
-                # Focus on significant terms (nouns/entities - simplified)
-                for token in set(tokens):
-                    if len(token) > 4:  # Heuristic for keywords
-                        if token not in self._graph:
-                            self._graph[token] = set()
-                        self._graph[token].add(i)
-
-        emit("building_keyword_graph", 1, 1)
         emit("building_metadata_cache", 0, 1)
 
-        self._doc_timestamps = {}
-        for doc in docs:
-            ts = self._extract_doc_timestamp(doc.metadata or {})
-            if ts:
-                self._doc_timestamps[doc.id] = ts
-        self._build_field_tokens(docs)
+        self._describe_documents(docs)
 
         emit("building_metadata_cache", 1, 1)
 
@@ -2170,263 +2075,246 @@ class HybridRetrievalEngine:
             emit("saving_index", 1, 1)
 
     def index_documents(self, docs: list[Document]) -> None:
+        """Index new and replaced documents, and any other stored document that is not in the index as it is stored."""
         if not docs:
             return
-        # Wait for a loading model here, not inside the update: search answers
-        # nothing while an update runs.
+        # Wait for a loading model here, not while others wait for the write lock.
         self._init_models()
-        with self._mutating_index():
-            self._index_documents(docs)
+        with self._index_write_lock:
+            if self._loader_building and not self._indexed_source_hashes:
+                return  # The build that is about to start reads the store, with these documents.
+            waiting = self._waiting(docs)
+            while waiting:
+                self._take_in(waiting)
+                # Nothing is left after a delete or a replacement came in between: the next build starts over.
+                waiting = self._waiting() if self._indexed_source_hashes else []
 
-    def _index_documents(self, docs: list[Document]) -> None:
-        """Incrementally index new/updated documents without full rebuild."""
-        if not docs:
-            return
-        docs = [Document(doc.id, doc.title, doc.text, dict(doc.metadata)) for doc in docs]
-        # A document deleted or replaced since it was handed in is not
-        # stamped, chunked or embedded (#209). If the index still holds its old
-        # chunks, the mutation boundary sees the mismatch and discards it.
-        docs = self._still_stored(docs)
-        if not docs:
-            return
+    def _waiting(self, docs: Iterable[Document] = ()) -> list[Document]:
+        """Stored documents to index, in stored order: new, replaced, or one of ``docs`` and still as given there."""
+        revision = self._docs.get_revision()
+        if not docs and revision == self._checked_revision:
+            return []
+        given = {doc.id: doc.text for doc in docs}
+        stored, digests, indexed = self._docs.list(), self._digests, self._indexed_source_hashes
+        # Most texts are the ones seen last time. Only the others are hashed.
+        odd = [doc for doc in stored if doc.id in given or (seen := digests.get(doc.id)) is None
+               or seen[0] is not doc.text or indexed.get(doc.id) != seen[1]]
+        hashes = self._source_hashes(odd)
+        new = sum(doc.id not in indexed for doc in odd)
+        replaced = any(indexed.get(doc.id, hashes[doc.id]) != hashes[doc.id] for doc in odd)
+        self._checked_revision = None if replaced or len(indexed) != len(stored) - new else revision
+        return [Document(doc.id, doc.title, doc.text, dict(doc.metadata)) for doc in odd
+                if indexed.get(doc.id) != hashes[doc.id] or given.get(doc.id) == doc.text]
 
-        doc_ids = {doc.id for doc in docs if doc.id}
-        with self._index_lock:
-            self._indexed_source_hashes.update(self._source_hashes(docs))
-            if doc_ids and self._chunks:
-                keep_indices = [
-                    i
-                    for i, (doc_id, _) in enumerate(self._chunks)
-                    if doc_id not in doc_ids
-                ]
-                if len(keep_indices) != len(self._chunks):
-                    self._chunks = [self._chunks[i] for i in keep_indices]
-                    if self._embeddings is not None:
-                        try:
-                            self._embeddings = self._embeddings[keep_indices]
-                        except Exception:
-                            self._embeddings = None
-                    if self._tokenized_corpus:
-                        self._tokenized_corpus = [
-                            self._tokenized_corpus[i] for i in keep_indices
-                        ]
-                    BM25Class = _get_bm25()
-                    if BM25Class and self._tokenized_corpus:
-                        try:
-                            self._bm25 = BM25Class(self._tokenized_corpus)
-                        except Exception as e:
-                            print(
-                                f"Warning: BM25 rebuild failed after doc removal: {e}"
-                            )
-                            self._bm25 = None
-                    else:
-                        self._bm25 = None
-                    self._refresh_sparse_postings()
-                    self._graph = {}
-                    for i, tokens in enumerate(self._tokenized_corpus):
-                        for token in set(tokens):
-                            if len(token) > 4:
-                                self._graph.setdefault(token, set()).add(i)
-                    for doc_id in doc_ids:
-                        self._trees.pop(doc_id, None)
-                        self._doc_timestamps.pop(doc_id, None)
-                        self._doc_content_hashes.pop(doc_id, None)
-                    self._chunk_heading_tokens = {}
+    def _take_in(self, docs: list[Document]) -> None:
+        """Put these documents into the index, in the place a full build gives them.
 
-        self._init_models()
+        Reading and embedding them comes first. Search goes on with the index as it was meanwhile.
+        """
+        first = not self._indexed_source_hashes
         chunker = get_chunker(
             strategy=self._config.chunking_strategy,
             embedder=self._embedder,
             target_size=self._config.chunk_size,
             overlap=self._config.chunk_overlap,
         )
-
-        self._chunked_without_embedder |= self._embedder is None
-        new_chunks: list[tuple[str, Chunk]] = []
-        new_texts: list[str] = []
-
+        cut: dict[str, list[tuple[str, Chunk]]] = {}
         for doc in docs:
-            if not doc.text.strip():
-                continue
-            # A semantic chunker sends the text to the embedder. A document
-            # deleted or replaced while an earlier one was chunked is skipped,
-            # and its stamped hash makes the mutation boundary discard this index.
+            # A semantic chunker sends the text to the embedder, so not that of a document deleted meanwhile (#209).
             stored = self._docs.get(doc.id)
-            if stored is None or stored.text != doc.text:
-                continue
-            chunks = cut_passages(doc, chunker, self._config.chunk_size)
-            for chunk in chunks:
-                new_chunks.append((doc.id, chunk))
-                new_texts.append(searched_text(chunk))
-
-        if not new_texts:
-            with self._index_lock:
-                self._build_field_tokens(self._docs.list())
-                self._graph_ready = False
-                self._graph_rag = None
-                self._graph_failed = False
-            if self._persist_path:
-                self.save_index()
+            if stored is not None and stored.text == doc.text:
+                cut[doc.id] = ([(doc.id, chunk) for chunk in cut_passages(doc, chunker, self._config.chunk_size)]
+                               if doc.text.strip() else [])
+        docs = [doc for doc in docs if doc.id in cut and not self._same_as_indexed(doc, cut[doc.id])]
+        if not docs:
+            self._drop_index_if_stale(self._indexed_source_hashes)
             return
 
-        # Recover the complete dense index after a prior embedding failure.
-        # Encoding only new texts would map their rows onto old chunk ordinals.
-        with self._index_lock:
-            replace_dense = self._embeddings is None or len(self._embeddings) != len(self._chunks)
-            dense_texts = ([searched_text(chunk) for _, chunk in self._chunks] + new_texts
-                           if replace_dense else new_texts)
-            dense_sources = {doc_id for doc_id, _ in self._chunks} if replace_dense else set()
-            dense_sources.update(doc.id for doc in docs)
-            expected_hashes = {doc_id: self._indexed_source_hashes.get(doc_id) for doc_id in dense_sources}
-        embedder = self._embedder
-        if embedder and replace_dense and self._chunks and self.loading():
-            # _complete_vectors is encoding this index and starts over with these passages.
-            with self._index_lock:
-                self._embeddings = None
-                self._embeddings_model_name = ""
-        elif embedder:
-            # Every document whose text would be sent must still be stored
-            # with the text this index holds for it.
-            stored = [doc for doc in self._docs.list() if doc.id in dense_sources]
-            if self._source_hashes(stored) != expected_hashes:
-                with self._index_lock:
-                    self._reset_index_data()
-                print("HybridRetrievalEngine: a document was deleted or replaced before embedding; "
-                      "the update stopped")
-                return
-            stopped = False
+        ids = {doc.id for doc in docs}
+        replaced = ids & self._indexed_source_hashes.keys()
+        passages = [passage for doc in docs for passage in cut[doc.id]]
+        words = [self._tokenize(searched_text(chunk)) for _, chunk in passages]
+        kept = [row for row, (doc_id, _) in enumerate(self._chunks) if doc_id not in ids] if replaced else None
+        vectors = self._vectors_with(passages, docs, kept)
+        if self._docs.get_revision() != self._checked_revision and len(self._still_stored(docs)) != len(docs):
+            # Deleted or replaced while it was read. It has to go from the index too, if that holds an earlier text.
+            self._drop_index_if_stale(self._indexed_source_hashes)
+            return
 
-            def _check_incremental_stopped() -> bool:
-                nonlocal stopped
-                current = [doc for doc in self._docs.list() if doc.id in dense_sources]
-                if self._source_hashes(current) != expected_hashes:
-                    with self._index_lock:
-                        self._reset_index_data()
-                    print("HybridRetrievalEngine: a document was deleted or replaced during embedding; "
-                          "the update stopped")
-                    stopped = True
-                    return True
-                return False
-
-            existing_dim = (
-                int(self._embeddings.shape[1])
-                if not replace_dense
-                and self._embeddings is not None
-                and self._embeddings.ndim == 2
-                else None
-            )
-            try:
-                batch_embeddings = self._encode_documents_cached(
-                    dense_texts,
-                    batch_size=64,
-                    should_stop=_check_incremental_stopped,
-                    expected_dim=existing_dim,
-                    embedder=embedder,
-                )
-                if stopped:
-                    return
-                with self._index_lock:
-                    if batch_embeddings is None or len(batch_embeddings) != len(dense_texts):
-                        raise ValueError("Embedding rows do not match indexed chunks")
-                    if replace_dense:
-                        self._embeddings = np.array(batch_embeddings)
-                    else:
-                        if (
-                            self._embeddings is not None
-                            and self._embeddings.ndim == 2
-                            and batch_embeddings.shape[1] != self._embeddings.shape[1]
-                        ):
-                            raise ValueError("Embedding dimensions do not match existing index")
-                        self._embeddings = np.vstack(
-                            [self._embeddings, batch_embeddings]
-                        )
-                    self._embeddings_model_name = self._embedder_model_id(embedder)
-            except Exception as e:
-                print(f"Warning: Incremental embedding failed: {e}")
-                with self._index_lock:
-                    self._embeddings = None
-                    self._embeddings_model_name = ""
-        else:
-            with self._index_lock:
-                self._embeddings = None
-                self._embeddings_model_name = ""
-
-        new_tokenized = [self._tokenize(text) for text in new_texts]
-        with self._index_lock:
-            start_index = len(self._tokenized_corpus)
-            updated_tokenized = self._tokenized_corpus + new_tokenized
-            self._tokenized_corpus = updated_tokenized
-
-        BM25Class = _get_bm25()
-        if BM25Class:
-            try:
-                bm25 = BM25Class(updated_tokenized)
-            except Exception as e:
-                print(f"Warning: BM25 incremental rebuild failed: {e}")
-                bm25 = None
-        else:
-            bm25 = None
-        new_postings, new_doc_lens = self._build_sparse_postings_from_corpus(
-            bm25, updated_tokenized
-        )
-        with self._index_lock:
-            self._bm25 = bm25
-            self._sparse_postings = new_postings
-            self._sparse_doc_lens = new_doc_lens
-            self._sparse_postings_key = (
-                id(bm25),
-                id(updated_tokenized),
-                len(updated_tokenized),
-            )
-
-        with self._index_lock:
-            if self._tokenized_corpus:
-                if not self._graph:
-                    self._graph = {}
-                for offset, tokens in enumerate(new_tokenized):
-                    idx = start_index + offset
-                    for token in set(tokens):
-                        if len(token) > 4:
-                            self._graph.setdefault(token, set()).add(idx)
-
-        if (
-            self._config.raptor
-            or self._config.chunking_strategy != ChunkingStrategy.FIXED
-        ):
+        trees = {}
+        if self._config.raptor or self._config.chunking_strategy != ChunkingStrategy.FIXED:
             from .hierarchy import HierarchyBuilder
 
-            hb = HierarchyBuilder()
+            builder = HierarchyBuilder()
             for doc in docs:
-                if not doc.text.strip():
-                    continue
-                tree = hb.build(doc.text, doc.id, doc.title, hash_headings=uses_hash_headings(doc.metadata))
-                doc_chunks = [c for did, c in new_chunks if did == doc.id]
-                hb.associate_chunks(tree, doc_chunks, doc.text)
-                with self._index_lock:
-                    self._trees[doc.id] = tree
+                if doc.text.strip():
+                    trees[doc.id] = builder.build(doc.text, doc.id, doc.title, hash_headings=uses_hash_headings(doc.metadata))
+                    builder.associate_chunks(trees[doc.id], [chunk for _, chunk in cut[doc.id]], doc.text)
 
-        if self._config.graph:
+        with self._questions_done:
+            self._questions_done.wait_for(lambda: not self._questions, WAIT_FOR_QUESTIONS)
+            self._questions_done.wait_for(lambda: not self._second_tries or self._hurried, WAIT_FOR_SECOND_TRY)
+            self._taking_in = True
+        try:
+            with self._mutating_index():
+                with self._index_lock:
+                    self._chunked_without_embedder |= self._embedder is None
+                    self._indexed_source_hashes.update(self._source_hashes(docs))
+                    self._embeddings = vectors
+                    if vectors is None:
+                        self._vector_room = None
+                    self._embeddings_model_name = self._embedder_model_id(self._embedder) if vectors is not None else ""
+                    if replaced or self._index_shared or not self._follows_the_rest(ids):
+                        self._put_in_order(passages, words, ids, trees)
+                    else:
+                        start = len(self._chunks)
+                        # In place: a question that is reading them finds the earlier passages where they were.
+                        self._chunks.extend(passages)
+                        self._tokenized_corpus.extend(words)
+                        if self._bm25 is None:
+                            self._bm25 = WordIndex()
+                        self._bm25.add(words)
+                        self._trees.update(trees)
+                        self._describe_documents(docs, start)
+                    self._graph_ready = False
+                    self._graph_rag = None
+                    self._graph_failed = False
+                    for doc in docs:
+                        if content_hash := (doc.metadata or {}).get("content_hash"):
+                            self.register_doc_hash(doc.id, content_hash)
+                self._documents_changed(ids)
+        finally:
             with self._index_lock:
-                self._graph_ready = False
-                self._graph_rag = None
-                self._graph_failed = False
+                self._taking_in = False
+        if self._persist_path:
+            if replaced or first:
+                # The saved files hold titles and headings of the text that was replaced, maybe before this start.
+                self._get_persistence().delete_index("default")
+                self.save_index()
+            else:
+                self._save_soon()
 
-        for doc in docs:
-            ts = self._extract_doc_timestamp(doc.metadata or {})
-            if ts:
-                with self._index_lock:
-                    self._doc_timestamps[doc.id] = ts
-            content_hash = (doc.metadata or {}).get("content_hash")
-            if content_hash:
-                with self._index_lock:
-                    self.register_doc_hash(doc.id, content_hash)
-
+    def _same_as_indexed(self, doc: Document, passages: list[tuple[str, Chunk]]) -> bool:
+        """True when the index has this very document, so that indexing it again would change nothing."""
         with self._index_lock:
-            self._chunks = self._chunks + new_chunks
-            self._build_field_tokens(self._docs.list())
+            if self._indexed_source_hashes.get(doc.id) != self.compute_content_hash(doc.text) or (
+                    self._embedder is not None and self._embeddings is None):
+                return False
+            rows = self._doc_chunk_indices.get(doc.id, [])
+            tree = self._trees.get(doc.id)
+            same = ([self._chunks[row] for row in rows] == passages
+                    and (tree is None or tree.nodes[tree.root_id].title == doc.title)  # a tree keeps the title as it was typed
+                    and self._doc_title_tokens.get(doc.id, set()) == set(self._tokenize_terms(doc.title)))
+            timestamp = self._extract_doc_timestamp(doc.metadata or {})
+            if same and timestamp:
+                self._doc_timestamps[doc.id] = timestamp
+            return same
 
-        if self._persist_path and self._chunks:
-            self.save_index()
+    def _follows_the_rest(self, ids: set[str]) -> bool:
+        """True when these new documents are stored after every indexed one."""
+        left = set(ids)
+        for doc in reversed(self._docs.list()):
+            if not left:
+                break
+            if doc.id in self._indexed_source_hashes and doc.id not in ids:
+                return False
+            left.discard(doc.id)
+        return True
+
+    def _put_in_order(
+        self, passages: list[tuple[str, Chunk]], words: list[list[str]], ids: set[str], trees: dict[str, Any],
+    ) -> None:
+        """Merge ``passages`` of the documents ``ids`` in stored order. ``_embeddings`` holds kept rows, then new ones."""
+        kept = [row for row, (doc_id, _) in enumerate(self._chunks) if doc_id not in ids]
+        chunks = [self._chunks[row] for row in kept] + passages
+        tokenized = [self._tokenized_corpus[row] for row in kept] + words
+        docs = [doc for doc in self._docs.list() if doc.id in self._indexed_source_hashes]
+        place = {doc.id: number for number, doc in enumerate(docs)}
+        # A document that is gone keeps some place here. The mutation boundary drops this index.
+        order = sorted(range(len(chunks)), key=lambda row: place.get(chunks[row][0], -1))
+        self._chunks = [chunks[row] for row in order]
+        self._tokenized_corpus = [tokenized[row] for row in order]
+        if self._embeddings is not None:
+            self._embeddings, self._vector_room = self._embeddings[order], None
+        self._bm25 = WordIndex(self._tokenized_corpus)
+        self._trees = {doc_id: tree for doc_id, tree in self._trees.items() if doc_id not in ids} | trees
+        self._forget_descriptions()
+        self._describe_documents(docs)
+        self._index_shared = False
+
+    def _vectors_with(
+        self, passages: list[tuple[str, Chunk]], docs: list[Document], kept: list[int] | None,
+    ) -> np.ndarray | None:
+        """The rows of the ``kept`` passages (None: of all), then those of the new ``passages``. None without a model."""
+        with self._index_lock:
+            embedder, rows = self._embedder, self._embeddings
+            chunks = self._chunks if kept is None else [self._chunks[row] for row in kept]
+            complete = not self._chunks or (rows is not None and len(rows) == len(self._chunks))
+        if embedder is None:
+            return None
+        if complete and rows is not None and kept is not None:
+            rows = rows[kept]
+        if not complete:
+            if self.loading():
+                return None  # _complete_vectors is encoding this index and starts over with these passages.
+            # An embedding failed before. Rows of the new texts alone would belong to the wrong passages.
+            passages, rows = chunks + passages, None
+        if not passages:
+            return rows
+        # Every document whose text is sent must still be stored with the text it had when it was read.
+        expected = {doc_id: self._indexed_source_hashes.get(doc_id) for doc_id, _ in passages} | self._source_hashes(docs)
+        stopped = False
+
+        def should_stop() -> bool:
+            nonlocal stopped
+            stopped = stopped or self._indexed_sources_changed(expected)
+            return stopped
+
+        try:
+            made = self._encode_documents_cached(
+                [searched_text(chunk) for _, chunk in passages], batch_size=64, should_stop=should_stop,
+                expected_dim=None if rows is None or not len(rows) else int(rows.shape[1]), embedder=embedder,
+            )
+            if made is None:
+                return None  # Stopped: the caller sees the change too, and leaves the index alone or drops it.
+            if len(made) != len(passages):
+                raise ValueError("Embedding rows do not match indexed chunks")
+            return made if rows is None or not len(rows) else self._rows_and(rows, made)
+        except Exception as e:
+            print(f"Warning: Incremental embedding failed: {e}")
+            return None
+
+    def _rows_and(self, rows: np.ndarray, made: np.ndarray) -> np.ndarray:
+        """``rows`` followed by ``made``. There is room for an eighth more, so that not every file copies all rows."""
+        if made.dtype != rows.dtype or made.shape[1] != rows.shape[1]:
+            raise ValueError("Embedding dimensions do not match existing index")
+        total = len(rows) + len(made)
+        if self._vector_room is None or rows.base is not self._vector_room or total > len(self._vector_room):
+            self._vector_room = np.empty((total + total // 8 + 64, rows.shape[1]), dtype=rows.dtype)
+            self._vector_room[:len(rows)] = rows
+        self._vector_room[len(rows):total] = made
+        return self._vector_room[:total]
+
+    def _documents_changed(self, doc_ids: set[str]) -> None:
+        """Hook for engines that derive more data from the passages. Runs inside the mutation."""
+
+    def _save_soon(self) -> None:
+        """Save the index once for a row of added files.
+
+        Stopped before that, the next start builds it again: the documents are stored, and their vectors cached.
+        """
+        if self._embeddings is None:
+            return
+        with self._index_lock:
+            now = time.monotonic()
+            if self._unsaved_since is None:
+                self._unsaved_since = now
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+            wait = min(SAVE_WHEN_QUIET_FOR, max(0.0, self._unsaved_since + SAVE_AT_LATEST_AFTER - now))
+            self._save_timer = threading.Timer(wait, _save_in_background, (weakref.ref(self),))
+            self._save_timer.daemon = True
+            self._save_timer.start()
 
     def _get_persistence(self):
         """Lazy-load persistence manager."""
@@ -2444,7 +2332,14 @@ class HybridRetrievalEngine:
         return [doc for doc in docs if stored.get(doc.id) == doc.text]
 
     def _source_hashes(self, docs: list[Document]) -> dict[str, str]:
-        return {doc.id: self.compute_content_hash(doc.text) for doc in docs}
+        """The hash of each text. A text that was hashed before is not read again."""
+        known, hashes = self._digests, {}
+        for doc in docs:
+            seen = known.get(doc.id)
+            if seen is None or seen[0] is not doc.text:
+                seen = known[doc.id] = (doc.text, self.compute_content_hash(doc.text))
+            hashes[doc.id] = seen[1]
+        return hashes
 
     def _compute_versions(self, source_hashes: dict[str, str] | None = None) -> tuple[str, str]:
         """Compute corpus version and config hash for cache invalidation."""
@@ -2485,11 +2380,7 @@ class HybridRetrievalEngine:
             embeddings = self._embeddings
             embeddings_model_name = self._embeddings_model_name or self._embedder_model_id(self._embedder)
             indexed_sources = dict(self._indexed_source_hashes)
-            trees = (
-                {id: t.to_dict() for id, t in self._trees.items()}
-                if self._trees
-                else {}
-            )
+            trees = dict(self._trees)
             graph_data = (
                 self._graph_rag.to_dict()
                 if self._graph_rag and self._graph_ready
@@ -2523,6 +2414,7 @@ class HybridRetrievalEngine:
         )
 
         try:
+            self._unsaved_since = None
             persistence.save_dense_index(
                 index_name=index_name,
                 embeddings=embeddings,
@@ -2551,7 +2443,7 @@ class HybridRetrievalEngine:
             try:
                 persistence.save_trees(
                     index_name=index_name,
-                    trees=trees,
+                    trees={doc_id: tree.to_dict() for doc_id, tree in trees.items()},
                     metadata=metadata,
                 )
                 print("HybridRetrievalEngine: Saved document trees")
@@ -2610,6 +2502,7 @@ class HybridRetrievalEngine:
                 self._corpus_version = corpus_version
                 self._config_hash = config_hash
                 self._indexed_source_hashes = source_hashes
+                self._checked_revision = None
                 self._chunked_without_embedder = False
             print(f"HybridRetrievalEngine: Loaded dense index ({len(chunks)} chunks)")
         except Exception as e:
@@ -2617,34 +2510,14 @@ class HybridRetrievalEngine:
             return False
 
         tokenized = [self._tokenize(searched_text(chunk)) for _, chunk in chunks]
-        BM25Class = _get_bm25()
         with self._index_lock:
             self._tokenized_corpus = tokenized
-            self._bm25 = BM25Class(tokenized) if BM25Class and tokenized else None
-
-        if self._tokenized_corpus:
-            postings, doc_lens = self._build_sparse_postings_from_corpus(
-                self._bm25, self._tokenized_corpus
-            )
-            keyword_graph: dict[str, set[int]] = {}
-            for i, tokens in enumerate(self._tokenized_corpus):
-                for token in set(tokens):
-                    if len(token) > 4:
-                        keyword_graph.setdefault(token, set()).add(i)
-            with self._index_lock:
-                self._sparse_postings = postings
-                self._sparse_doc_lens = doc_lens
-                self._sparse_postings_key = (
-                    id(self._bm25),
-                    id(self._tokenized_corpus),
-                    len(self._tokenized_corpus),
-                )
-                self._graph = keyword_graph
+            self._bm25 = WordIndex(tokenized)
 
         if self._config.graph:
             try:
-                graph_data, _ = persistence.load_graph(index_name)
-                if graph_data:
+                graph_data, graph_metadata = persistence.load_graph(index_name)
+                if graph_data and graph_metadata.corpus_version == metadata.corpus_version:
                     from .graph_rag import GraphRAG
 
                     with self._index_lock:
@@ -2659,8 +2532,9 @@ class HybridRetrievalEngine:
             or self._config.chunking_strategy != ChunkingStrategy.FIXED
         ):
             try:
-                trees_data, _ = persistence.load_trees(index_name)
-                if trees_data:
+                trees_data, trees_metadata = persistence.load_trees(index_name)
+                # Stopped between saving the passages and the trees, the trees are those of the save before.
+                if trees_data and trees_metadata.corpus_version == metadata.corpus_version:
                     from .hierarchy import DocumentTree
 
                     with self._index_lock:
@@ -2682,12 +2556,8 @@ class HybridRetrievalEngine:
                 self._reset_index_data()
             return False
         with self._index_lock:
-            self._doc_timestamps = {}
-            for doc in docs:
-                ts = self._extract_doc_timestamp(doc.metadata or {})
-                if ts:
-                    self._doc_timestamps[doc.id] = ts
-            self._build_field_tokens(docs)
+            self._forget_descriptions()
+            self._describe_documents(docs)
 
         return True
 
@@ -2748,16 +2618,15 @@ class HybridRetrievalEngine:
                 # mutation boundary, after optional binary stages finish, even
                 # when persistence or embeddings are disabled.
                 with self._index_lock:
-                    if (
-                        self._index_mutation_depth == 1
-                        and self._indexed_source_hashes != self._source_hashes(self._docs.list())
-                    ):
+                    # A document stored meanwhile is no reason: whoever added it, or this writer, takes it in next.
+                    if (self._index_mutation_depth == 1 and self._docs.get_revision() != self._checked_revision
+                            and self._indexed_sources_changed(self._indexed_source_hashes)):
                         self._reset_index_data()
             except _ReconfigurationRejected:
                 # Preflight failures did not change chunks or vectors. Preserve
                 # the working index only if its source snapshot is still valid.
                 with self._index_lock:
-                    if self._indexed_source_hashes != self._source_hashes(self._docs.list()):
+                    if self._indexed_sources_changed(self._indexed_source_hashes):
                         self._reset_index_data()
                 raise
             except BaseException:
@@ -2778,6 +2647,7 @@ class HybridRetrievalEngine:
         """Reset every ordinal-dependent structure while holding _index_lock."""
         self._chunks = []
         self._embeddings = None
+        self._vector_room = None
         self._embeddings_model_name = ""
         self._embedding_norms = None
         self._embedding_norms_key = None
@@ -2785,24 +2655,16 @@ class HybridRetrievalEngine:
         self._mrl_embeddings = None
         self._bm25 = None
         self._tokenized_corpus = []
-        self._sparse_postings = Postings()
-        self._sparse_doc_lens = np.empty(0)
-        self._sparse_postings_key = None
         self._trees = {}
-        self._graph = {}
         self._graph_rag = None
         self._graph_ready = False
         self._graph_failed = False
         self._doc_content_hashes = {}
         self._indexed_source_hashes = {}
-        self._doc_title_tokens = {}
-        self._doc_chunk_indices = {}
-        self._chunk_heading_tokens = {}
-        self._title_term_doc_ids = {}
-        self._title_term_key = None
-        self._heading_term_chunk_indices = {}
-        self._heading_term_key = None
-        self._doc_timestamps = {}
+        self._checked_revision = None
+        self._digests = {}  # They hold the texts, also those of deleted documents.
+        self._unsaved_since = None
+        self._forget_descriptions()
 
     def _check_index_generation(self, expected: int | None) -> None:
         with self._index_lock:
@@ -2965,234 +2827,51 @@ class HybridRetrievalEngine:
         allowed_indices: set[int] | None = None,
         expected_generation: int | None = None,
     ) -> list[tuple[int, float]]:
-        """BM25 keyword search using scoped inverted postings when synced."""
-        with self._index_lock:
-            self._check_index_generation(expected_generation)
-            bm25 = self._bm25
-            chunks = self._chunks
-            tokenized_corpus = self._tokenized_corpus
-            doc_title_tokens = self._doc_title_tokens
-            doc_chunk_indices = self._doc_chunk_indices
-            chunk_heading_tokens = self._chunk_heading_tokens
-
-            postings_key = (id(bm25), id(tokenized_corpus), len(tokenized_corpus))
-            if (
-                bm25 is not None
-                and self._can_use_postings_bm25(bm25, tokenized_corpus, len(chunks))
-            ):
-                if self._sparse_postings_key != postings_key:
-                    self._sparse_postings, self._sparse_doc_lens = (
-                        self._build_sparse_postings_from_corpus(bm25, tokenized_corpus)
-                    )
-                    self._sparse_postings_key = postings_key
-                postings = self._sparse_postings
-                doc_lens = self._sparse_doc_lens
-                use_postings = True
-            else:
-                postings = None
-                doc_lens = None
-                use_postings = False
-
-            title_key = (id(doc_title_tokens), len(doc_title_tokens))
-            if title_boost > 0 and doc_title_tokens:
-                if self._title_term_key != title_key:
-                    tt_map: dict[str, list[str]] = {}
-                    for did, terms in doc_title_tokens.items():
-                        for term in terms:
-                            tt_map.setdefault(term, []).append(did)
-                    self._title_term_doc_ids = tt_map
-                    self._title_term_key = title_key
-                title_term_doc_ids = self._title_term_doc_ids
-            else:
-                title_term_doc_ids = {}
-
-            heading_key = (id(chunk_heading_tokens), len(chunk_heading_tokens))
-            if heading_boost > 0 and chunk_heading_tokens:
-                if self._heading_term_key != heading_key:
-                    ht_map: dict[str, list[int]] = {}
-                    for cidx, terms in chunk_heading_tokens.items():
-                        for term in terms:
-                            ht_map.setdefault(term, []).append(cidx)
-                    self._heading_term_chunk_indices = ht_map
-                    self._heading_term_key = heading_key
-                heading_term_chunk_indices = self._heading_term_chunk_indices
-            else:
-                heading_term_chunk_indices = {}
-
-        if bm25 is None:
-            return self._fallback_sparse_search(
-                query,
-                top_k,
-                title_boost=title_boost,
-                heading_boost=heading_boost,
-                proximity_weight=proximity_weight,
-                allowed_indices=allowed_indices,
-                expected_generation=expected_generation,
-            )
-
-        if top_k <= 0:
-            return []
-
+        """BM25 keyword search, with extra points for words in the title, in the headings, and close together."""
         query_tokens = self._lexical_query_tokens(query)
         query_terms = {t for t in query_tokens if len(t) > 2}
-
-        if use_postings and postings is not None and doc_lens is not None:
-            idf_map = bm25.idf
-            k1 = float(bm25.k1)
-            b = float(bm25.b)
-            avgdl = float(bm25.avgdl)
-            k1_plus_1 = k1 + 1.0
-            k1_one_minus_b = k1 * (1.0 - b)
-            k1_b_over_avgdl = k1 * b / avgdl
-            chunks_len = len(chunks)
-
-            scores = np.zeros(chunks_len, dtype=np.float64)
-            for term, repeats in Counter(query_tokens).items():
-                idf = idf_map.get(term) or 0.0
-                found = postings.get(term)
-                if idf == 0.0 or found is None:
-                    continue
-                rows, tf = found
-                weight = float(idf) * repeats
-                scores[rows] += weight * (tf * k1_plus_1 / (tf + k1_one_minus_b + k1_b_over_avgdl * doc_lens[rows]))
-
-            if title_boost > 0 and query_terms and title_term_doc_ids and doc_chunk_indices:
-                title_hits = np.zeros(chunks_len, dtype=np.int32)
-                for term in query_terms:
-                    for doc_id in title_term_doc_ids.get(term, ()):
-                        cidxs = doc_chunk_indices.get(doc_id)
-                        if cidxs:
-                            title_hits[cidxs] += 1
-                scores += title_hits * title_boost
-            if heading_boost > 0 and query_terms and heading_term_chunk_indices:
-                heading_hits = np.zeros(chunks_len, dtype=np.int32)
-                for term in query_terms:
-                    cidxs = heading_term_chunk_indices.get(term)
-                    if cidxs:
-                        heading_hits[cidxs] += 1
-                scores += heading_hits * heading_boost
-            if proximity_weight > 0 and len(query_terms) > 1:
-                # Only a passage with every query term has a term window.
-                for idx in postings.with_all(list(query_terms)):
-                    if allowed_indices is None or int(idx) in allowed_indices:
-                        scores[idx] += proximity_weight * self._term_proximity(query_terms, tokenized_corpus[idx])
-            np.maximum(scores, 0.0, out=scores)
-            if allowed_indices is not None:
-                inside = np.zeros(chunks_len, dtype=bool)
-                inside[[i for i in allowed_indices if 0 <= i < chunks_len]] = True
-                scores[~inside] = 0.0
-            return best(scores, top_k)
-
-        # Graceful fallback for custom/mocked bm25 or unsynced corpus lengths.
-        scores = bm25.get_scores(query_tokens)
-        indices = set(np.flatnonzero(np.asarray(scores) > 0).tolist())
-        if title_boost > 0 and query_terms:
-            if title_term_doc_ids and doc_chunk_indices:
-                for term in query_terms:
-                    for doc_id in title_term_doc_ids.get(term, ()):
-                        indices.update(doc_chunk_indices.get(doc_id, ()))
-            else:
-                for doc_id, terms in doc_title_tokens.items():
-                    if not query_terms.isdisjoint(terms):
-                        indices.update(doc_chunk_indices.get(doc_id, []))
-        if heading_boost > 0 and query_terms:
-            if heading_term_chunk_indices:
-                for term in query_terms:
-                    indices.update(heading_term_chunk_indices.get(term, ()))
-            else:
-                indices.update(
-                    idx
-                    for idx, terms in chunk_heading_tokens.items()
-                    if not query_terms.isdisjoint(terms)
-                )
-        if proximity_weight > 0 and len(query_terms) > 1:
-            term_records = getattr(bm25, "doc_freqs", tokenized_corpus)
-            candidates = (
-                range(len(scores)) if allowed_indices is None else allowed_indices
-            )
-            indices.update(
-                idx
-                for idx in candidates
-                if idx not in indices
-                and idx < len(term_records)
-                and all(term in term_records[idx] for term in query_terms)
-            )
-        if allowed_indices is not None:
-            indices.intersection_update(allowed_indices)
-        adjusted = []
-        chunks_len = len(chunks)
-        for idx in sorted(indices):
-            base_score = float(scores[idx])
-            base_score += self._field_boost(
-                int(idx),
-                query_terms,
-                title_boost=title_boost,
-                heading_boost=heading_boost,
-                chunks=chunks,
-                doc_title_tokens=doc_title_tokens,
-                chunk_heading_tokens=chunk_heading_tokens,
-            )
-            if proximity_weight > 0 and query_terms:
-                chunk_idx = int(idx)
-                if chunk_idx < chunks_len and chunk_idx < len(tokenized_corpus):
-                    chunk_terms = tokenized_corpus[chunk_idx]
-                    base_score += proximity_weight * self._term_proximity(
-                        query_terms, chunk_terms
-                    )
-            if base_score > 0:
-                adjusted.append((int(idx), base_score))
-        adjusted.sort(key=lambda item: (-item[1], item[0]))
-        return adjusted[:top_k]
-
-    def _fallback_sparse_search(
-        self,
-        query: str,
-        top_k: int,
-        title_boost: float = 0.0,
-        heading_boost: float = 0.0,
-        proximity_weight: float = 0.0,
-        allowed_indices: set[int] | None = None,
-        expected_generation: int | None = None,
-    ) -> list[tuple[int, float]]:
-        """Fallback sparse search using token overlap when BM25 isn't available."""
         with self._index_lock:
             self._check_index_generation(expected_generation)
-            tokenized_corpus = self._tokenized_corpus
-            chunks = self._chunks
-            doc_title_tokens = self._doc_title_tokens
-            chunk_heading_tokens = self._chunk_heading_tokens
-        if not tokenized_corpus or top_k <= 0:
-            return []
-        query_tokens = set(self._lexical_query_tokens(query))
-        query_terms = {t for t in query_tokens if len(t) > 2}
-        if not query_tokens:
-            return []
-        scores = []
-        chunks_len = len(chunks)
-        for idx, tokens in enumerate(tokenized_corpus):
-            if allowed_indices is not None and idx not in allowed_indices:
+            words, tokenized_corpus, passages = self._bm25, self._tokenized_corpus, len(self._chunks)
+            if words is None or top_k <= 0:
+                return []
+            # Read under the lock: the next added file extends these numbers in place.
+            found = {term: words.get(term) for term in query_tokens}
+            weights = {term: words.weight(term) for term in found}
+            lengths, average_length = words.lengths, words.average_length
+            boosts = np.zeros(passages)
+            if title_boost > 0:
+                hits = np.zeros(passages, dtype=np.int32)
+                for term in query_terms:
+                    for doc_id in self._title_term_doc_ids.get(term, ()):
+                        hits[self._doc_chunk_indices.get(doc_id, [])] += 1
+                boosts += hits * title_boost
+            if heading_boost > 0:
+                hits = np.zeros(passages, dtype=np.int32)
+                for term in query_terms:
+                    hits[self._heading_term_chunk_indices.get(term, [])] += 1
+                boosts += hits * heading_boost
+
+        k1, b = words.k1, words.b
+        scores = np.zeros(passages)
+        for term, repeats in Counter(query_tokens).items():
+            if found[term] is None or weights[term] == 0.0:
                 continue
-            overlap = query_tokens.intersection(tokens)
-            base_score = float(len(overlap))
-            base_score += self._field_boost(
-                idx,
-                query_terms,
-                title_boost=title_boost,
-                heading_boost=heading_boost,
-                chunks=chunks,
-                doc_title_tokens=doc_title_tokens,
-                chunk_heading_tokens=chunk_heading_tokens,
-            )
-            if base_score > 0:
-                if proximity_weight > 0 and query_terms and idx < chunks_len:
-                    base_score += proximity_weight * self._term_proximity(
-                        query_terms, tokens
-                    )
-                scores.append((idx, base_score))
-        if not scores:
-            return []
-        scores.sort(key=lambda x: x[1], reverse=True)
-        return scores[:top_k]
+            rows, counts = found[term]
+            scores[rows] += weights[term] * repeats * (
+                counts * (k1 + 1.0) / (counts + k1 * (1.0 - b) + k1 * b / average_length * lengths[rows]))
+        scores += boosts
+        if proximity_weight > 0 and len(query_terms) > 1:
+            # Only a passage with every query term has a term window.
+            for idx in with_all([found[term] for term in query_terms]):
+                if allowed_indices is None or int(idx) in allowed_indices:
+                    scores[idx] += proximity_weight * self._term_proximity(query_terms, tokenized_corpus[idx])
+        np.maximum(scores, 0.0, out=scores)
+        if allowed_indices is not None:
+            inside = np.zeros(passages, dtype=bool)
+            inside[[i for i in allowed_indices if 0 <= i < passages]] = True
+            scores[~inside] = 0.0
+        return best(scores, top_k)
 
     def set_source_screener(self, source_screener: Any) -> None:
         """Screener used before index-time graph extraction sends chunks to a model."""
@@ -3213,13 +2892,10 @@ class HybridRetrievalEngine:
             return dict(self._trees)
 
     def get_keyword_graph_index(self) -> dict[str, set[int]]:
-        """Expose keyword graph index (term -> chunk indices)."""
+        """Every longer word with the numbers of the passages that hold it."""
         with self._index_lock:
-            return (
-                {term: set(indices) for term, indices in self._graph.items()}
-                if self._graph
-                else {}
-            )
+            return {} if self._bm25 is None else {
+                term: rows for term, rows in self._bm25.terms().items() if len(term) > 4}
 
     def get_chunk_records(self) -> list[tuple[str, Chunk]]:
         """Return chunk records for downstream multi-resolution retrieval."""
@@ -3234,46 +2910,30 @@ class HybridRetrievalEngine:
         with self._index_lock:
             self._check_index_generation(expected_generation)
             chunks = self._chunks
-            tokenized_corpus = self._tokenized_corpus
-            bm25 = self._bm25
             chunks_len = len(chunks)
-            postings_synced = (
-                chunks_len > 0
-                and len(tokenized_corpus) == chunks_len
-            )
-            if postings_synced:
-                postings_key = (id(bm25), id(tokenized_corpus), len(tokenized_corpus))
-                if self._sparse_postings_key != postings_key:
-                    self._sparse_postings, self._sparse_doc_lens = (
-                        self._build_sparse_postings_from_corpus(bm25, tokenized_corpus)
-                    )
-                    self._sparse_postings_key = postings_key
-                postings = self._sparse_postings
-            else:
-                postings = None
+            cleaned = query.strip().lower()
+            all_tokens = self._lexical_query_tokens(cleaned)
+            found = {} if self._bm25 is None else {token: self._bm25.get(token) for token in all_tokens}
 
         if not chunks or top_k <= 0:
             self._last_literal_phrase_indices = set()
             return [], 0
-        cleaned = query.strip().lower()
         if not cleaned:
             self._last_literal_phrase_indices = set()
             return [], 0
 
-        all_tokens = self._lexical_query_tokens(cleaned)
         tokens = [t for t in all_tokens if len(t) > 2]
         phrase_pattern = re.compile(r"(?<!\w)" + re.escape(cleaned) + r"(?!\w)")
         scores: list[tuple[int, float]] = []
         exact_phrase_indices: set[int] = set()
 
-        if postings is not None and tokens:
+        if tokens:
             # Postings-prefiltered path: any chunk with a phrase match or token
             # match must appear in the union of postings for `tokens`.
             hits = np.zeros(chunks_len, dtype=np.float64)
             for token in tokens:
-                found = postings.get(token)
-                if found is not None:
-                    hits[found[0]] += 1
+                if found.get(token) is not None:
+                    hits[found[token][0]] += 1
             if allowed_indices is not None:
                 inside = np.zeros(chunks_len, dtype=bool)
                 inside[[i for i in allowed_indices if 0 <= i < chunks_len]] = True
@@ -3287,10 +2947,10 @@ class HybridRetrievalEngine:
                     hits[idx] += 5.0 + phrase_hits
             self._last_literal_phrase_indices = exact_phrase_indices
             return best(hits, top_k), int(np.count_nonzero(hits))
-        elif postings is not None and all_tokens:
+        elif all_tokens:
             # Short-token / symbol query (e.g. "c++", "a.b"): only exact phrase
             # matches can score, and every such chunk must contain all ASCII tokens.
-            for idx in postings.with_all(list(dict.fromkeys(all_tokens))).tolist():
+            for idx in with_all([found.get(token) for token in dict.fromkeys(all_tokens)]).tolist():
                 if allowed_indices is None or idx in allowed_indices:
                     text = chunks[idx][1].text.lower()
                     phrase_hits = len(phrase_pattern.findall(text)) if cleaned in text else 0
@@ -3298,7 +2958,7 @@ class HybridRetrievalEngine:
                         exact_phrase_indices.add(idx)
                         scores.append((idx, 5.0 + phrase_hits))
         else:
-            # Non-ASCII / punctuation-only query or unsynced postings: full scan fallback.
+            # Non-ASCII / punctuation-only query: every passage is read.
             candidate_iter = (
                 range(len(chunks))
                 if allowed_indices is None
@@ -3313,9 +2973,6 @@ class HybridRetrievalEngine:
                 if phrase_hits:
                     exact_phrase_indices.add(idx)
                     score += 5.0 + phrase_hits
-                if tokens and idx < len(tokenized_corpus):
-                    chunk_tokens = set(tokenized_corpus[idx])
-                    score += sum(1.0 for token in tokens if token in chunk_tokens)
                 if score > 0:
                     scores.append((idx, score))
 
@@ -3706,8 +3363,14 @@ class HybridRetrievalEngine:
     ) -> list[RetrievalResult]:
         """Retrieve against one index generation, retrying one concurrent update."""
         for attempt in range(2):
+            # Build on demand unless the loader is at it. Another writer may be indexing the first document: wait for it.
+            if top_k > 0 and not self._chunks and not self._loader_building:
+                if on_progress:
+                    on_progress("Building retrieval index...", 0.0)
+                await asyncio.to_thread(self._build_if_empty)
             try:
-                results = await self._query_once(text, top_k, document_ids, routing_params, on_progress)
+                async with self._question(attempt):
+                    results = await self._query_once(text, top_k, document_ids, routing_params, on_progress)
                 if attempt:
                     self._last_cache["index_changed"] = "retrieval_retried"
                 return results
@@ -3716,6 +3379,44 @@ class HybridRetrievalEngine:
                     self._last_cache["index_changed"] = "retrieval_aborted"
                     return []
         return []
+
+    @contextmanager
+    def hurry(self) -> Iterator[None]:
+        """For a delete or a cleared cache: files that go in before it don't wait for slow questions."""
+        with self._questions_done:
+            self._hurried += 1
+            self._questions_done.notify_all()
+        try:
+            yield
+        finally:
+            with self._questions_done:
+                self._hurried -= 1
+
+    def _build_if_empty(self) -> None:
+        with self._index_write_lock:
+            if not self._chunks:
+                self.build()
+
+    async def _until_taken_in(self) -> None:
+        """Wait while a file goes into the index. That takes milliseconds, a full build is not waited for."""
+        give_up = time.monotonic() + WAIT_FOR_FILE
+        while self._taking_in and time.monotonic() < give_up:
+            await asyncio.sleep(0.002)
+
+    @asynccontextmanager
+    async def _question(self, attempt: int = 0) -> AsyncIterator[None]:
+        """Keep the next file out of the index until this question has its passages."""
+        await self._until_taken_in()
+        with self._index_lock:
+            self._questions += 1
+            self._second_tries += attempt
+        try:
+            yield
+        finally:
+            with self._questions_done:
+                self._questions -= 1
+                self._second_tries -= attempt
+                self._questions_done.notify_all()
 
     async def _query_once(
         self,
@@ -3739,13 +3440,6 @@ class HybridRetrievalEngine:
 
         if top_k <= 0:
             return []
-        # Build on demand unless the loader is at it. Another writer may be indexing the first document: wait for it.
-        if not self._chunks and not self._loader_building:
-            emit("Building retrieval index...", 0.0)
-            with self._index_write_lock:
-                if not self._chunks:
-                    self.build()
-
         if not self._chunks or not text.strip():
             return []
 
@@ -3819,8 +3513,6 @@ class HybridRetrievalEngine:
             (literal_results, literal_hits, exact_phrase_indices),
         ) = await asyncio.gather(dense_task, sparse_task, literal_task)
         self._check_index_generation(generation)
-        if self._docs.get_revision() != source_revision:
-            raise _IndexChangedDuringQuery("Source documents changed during retrieval")
 
         if dense_cache:
             self._last_cache.update(dense_cache)
@@ -3937,18 +3629,6 @@ class HybridRetrievalEngine:
 
         with self._index_lock:
             self._check_index_generation(generation)
-            if self._docs.get_revision() != source_revision:
-                raise _IndexChangedDuringQuery("Source documents changed during retrieval")
-            # Hierarchy/Graph Expansion (Phase 4/6)
-            expanded_indices = {idx for idx, _ in final_results}
-
-            if self._config.graph and allowed_ids is None:
-                query_tokens = self._tokenize(text)
-                for token in query_tokens:
-                    if token in self._graph:
-                        # Add top related chunks for each keyword
-                        expanded_indices.update(list(self._graph[token])[:2])
-
             retrieval_method = (
                 "hybrid"
                 if len(result_lists) > 1
@@ -4005,9 +3685,18 @@ class HybridRetrievalEngine:
                         )
                     )
 
-        if self._docs.get_revision() != source_revision:
+        if self._sources_changed(results, source_revision):
             raise _IndexChangedDuringQuery("Source documents changed during retrieval")
         return results
+
+    def _sources_changed(self, results: list[RetrievalResult], revision: str) -> bool:
+        """True when a document behind these results was deleted or replaced since ``revision``. Other uploads don't matter."""
+        if self._docs.get_revision() == revision:
+            return False
+        ids = {result.source_document_id for result in results}
+        stored = self._fetch_documents_by_id(ids)
+        return any(doc_id not in stored or self._indexed_source_hashes.get(doc_id) != self.compute_content_hash(stored[doc_id].text)
+                   for doc_id in ids)
 
     def get_last_cache_info(self) -> dict[str, Any]:
         return dict(self._last_cache)

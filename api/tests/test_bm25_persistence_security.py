@@ -68,8 +68,7 @@ def test_legacy_pickle_fallback_rebuilds_without_unpickling(tmp_path):
             assert mock_pickle_load.call_count == 0
 
     assert engine._bm25 is not None
-    scores = engine._bm25.get_scores(["python"])
-    assert len(scores) == 2
+    assert len(engine._bm25) == 2
 
 
 def test_an_old_file_that_cannot_be_deleted_is_logged_and_does_not_stop_the_rest(tmp_path, monkeypatch, caplog):

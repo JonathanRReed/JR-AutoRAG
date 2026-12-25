@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -833,6 +834,7 @@ async def test_cache_rebuild_syncs_orchestrator_and_clears_query_caches(tmp_path
 
         class FakeRetrieval:
             _chunks = [("d1", None)]
+            hurry = nullcontext
 
             def clear_cache(self, include_disk: bool = True):
                 events.append(f"clear:{include_disk}")

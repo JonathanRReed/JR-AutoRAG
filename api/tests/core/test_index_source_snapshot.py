@@ -56,11 +56,16 @@ async def test_changed_build_snapshot_is_discarded_and_next_query_recovers(
         engine.build()
 
     assert embedder.on_encode is None, "The source mutation must run during embedding"
-    assert not engine.get_chunk_records(), "Stale in-memory chunks remained installed"
-    assert engine._embeddings is None and engine._bm25 is None
-    assert not engine._indexed_source_hashes
-    if isinstance(engine, BQHybridRetrievalEngine):
-        assert not engine._bq_ready
+    if mutation == "add":
+        # Nothing in the index is stale, so it is kept, and the new document is in it too.
+        assert engine._indexed_source_hashes == engine._source_hashes(store.list())
+        assert len(engine._embeddings) == len(engine.get_chunk_records()) == 3
+    else:
+        assert not engine.get_chunk_records(), "Stale in-memory chunks remained installed"
+        assert engine._embeddings is None and engine._bm25 is None
+        assert not engine._indexed_source_hashes
+        if isinstance(engine, BQHybridRetrievalEngine):
+            assert not engine._bq_ready
 
     results = await engine.query("deployment launches evidence", top_k=10)
     assert results
