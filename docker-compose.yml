@@ -29,8 +29,6 @@ services:
       api:
         condition: service_healthy
     environment:
-      AUTORAG_AUTH_ENABLED: "true"
-      BUN_PUBLIC_API_BASE_URL: http://api:8000
       BUN_PUBLIC_BROWSER_API_BASE_URL: http://127.0.0.1:8000
     healthcheck:
       test: ["CMD", "bun", "-e", "const res = await fetch('http://127.0.0.1:3000/'); if (!res.ok) process.exit(1)"]
