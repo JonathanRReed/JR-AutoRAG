@@ -42,6 +42,12 @@ Original PDF pages used to be blocked whenever personal-detail redaction was on,
 - **`AUTORAG_PII_REDACT` always wins.** When forced on by the server owner, original pages are always refused and the checkbox is locked off.
 - **Enforced by the server, takes effect at once, deletes nothing.** When off, both routes return HTTP 403 and the console hides the page buttons. Each shown page carries a note that personal details are not hidden on it.
 
+### What you saved is no longer lost by accident
+
+- **The folder watcher deletes a document only when its file is gone.** With "delete missing" on, it also deleted documents whose files were still there: files that grew past the size limit, files it could not look at for a moment, and files in subfolders after you turned subfolders off. Those documents now stay in the library with the text that was last read.
+- **A damaged file is moved aside, not written over.** If the saved question sets, evaluation runs or settings snapshots could not be read, the app started empty and the next save destroyed the old file. Now it is kept next to the new one as `<name>.corrupt.<time>.json`, and the log says so. Saving also no longer leaves a half-written file when it is interrupted.
+- **A document change that fails half-way is undone.** The database used to stay locked for every other program until a later change went through.
+
 ### Opening the console contacts nobody else
 
 - **Answers no longer load pictures.** An answer that names one shows "Picture not loaded" and its description. The page also carries a content policy that accepts pictures, fonts and scripts only from the console itself, both under `bun start` and when `dist/` is served by another host.

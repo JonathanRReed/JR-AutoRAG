@@ -31,6 +31,7 @@ import stat
 import tempfile
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -204,6 +205,27 @@ def _parse_watch_dirs(raw: str) -> list[Path]:
             seen.add(key)
             dirs.append(expanded)
     return dirs
+
+
+def _gone_from_disk(root: Path, rel_paths: list[str], seen: set[str]) -> list[str]:
+    """The files that no longer exist. One that cannot be looked at may exist."""
+    renamed = {_same_name(rel) for rel in seen}
+    gone = []
+    for rel in rel_paths:
+        try:
+            # On a disk that ignores case, the old name of a renamed file still finds it.
+            exists = not stat.S_ISDIR((root / rel).lstat().st_mode) and _same_name(rel) not in renamed
+        except (FileNotFoundError, NotADirectoryError):
+            exists = False
+        except OSError:
+            exists = True
+        if not exists:
+            gone.append(rel)
+    return gone
+
+
+def _same_name(rel: str) -> str:
+    return unicodedata.normalize("NFC", rel).casefold()
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -1335,8 +1357,12 @@ class FolderWatcher:
                         self._pending.pop(pending_key, None)
 
                 # Optionally delete documents whose files disappeared from a healthy root (batched).
-                missing_paths = [rel for rel in list(root_manifest.keys()) if rel not in seen_rel_paths]
-                if self._config.delete_missing and missing_paths:
+                # A file the scan passed over, such as one that grew too large, is still there and stays.
+                missing_paths = await run_in_threadpool(
+                    _gone_from_disk, Path(scan_result.root_key), [rel for rel in root_manifest if rel not in seen_rel_paths],
+                    seen_rel_paths,
+                ) if self._config.delete_missing else []
+                if missing_paths:
                     delete_batch: list[tuple[str, str]] = []
                     no_doc_id_paths: list[str] = []
                     for rel_posix in missing_paths:

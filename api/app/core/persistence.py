@@ -11,11 +11,13 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +46,8 @@ from .persistence_validation import (
 if TYPE_CHECKING:
     from rank_bm25 import BM25Okapi
 
+logger = logging.getLogger(__name__)
+
 
 def _atomic_write_text(path: Path, text: str) -> None:
     """Atomically write UTF-8 text via a temp file in the same directory."""
@@ -58,6 +62,23 @@ def _atomic_write_text(path: Path, text: str) -> None:
     except BaseException:
         Path(tmp_path).unlink(missing_ok=True)
         raise
+
+
+def read_saved_json(path: Path, check: Callable[[Any], dict[str, Any]]) -> dict[str, Any] | None:
+    """What ``check`` makes of a saved JSON file, or None if there is no file.
+
+    A file that is damaged, or that ``check`` refuses, is moved aside, so the
+    next save does not write over what someone may still want to rescue.
+    """
+    if not path.exists():
+        return None
+    try:
+        return check(json.loads(path.read_text(encoding="utf-8")))
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        aside = path.with_name(f"{path.stem}.corrupt.{time.time_ns()}{path.suffix}")
+        os.replace(path, aside)
+        logger.warning("%s could not be read (%s). It was moved to %s, and a new one is started.", path, exc, aside)
+        return None
 
 
 def _atomic_save_npy(path: Path, array: np.ndarray) -> None:

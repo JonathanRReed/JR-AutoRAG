@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import dataclasses
 import io
 import json
 import os
@@ -646,6 +647,54 @@ def test_monitoring_health_cache_clear_audit_and_traces_redaction(
 # ---------------------------------------------------------------------------
 # 9. FolderWatcher + Watcher & SSE Endpoints
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_delete_missing_deletes_only_files_that_are_gone(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    (root / "sub").mkdir(parents=True)
+    names = ["gone.txt", "grows.txt", "locked.txt", "becomes-folder.txt", "sub/inner.txt", "sub/gone.txt"]
+    for name in names:
+        (root / name).write_text(f"Policy text in {name}.", encoding="utf-8")
+
+    def watcher(**changes: Any) -> FolderWatcher:
+        config = FolderWatcherConfig(
+            watch_dirs=(root,), stability_seconds=0.0, recursive=True, delete_missing=True, max_file_bytes=100
+        )
+        return FolderWatcher(
+            container, dataclasses.replace(config, **changes), manifest_path=tmp_path / "m.json", config_path=tmp_path / "c.json"
+        )
+
+    def titles() -> set[str]:
+        return {doc.title for doc in container.document_store.list()}
+
+    assert (await watcher().scan_once(force=True))["ingested"] == len(names)
+    (root / "gone.txt").unlink()
+    (root / "sub" / "gone.txt").unlink()
+    (root / "grows.txt").write_text("X" * 200, encoding="utf-8")
+    (root / "becomes-folder.txt").unlink()
+    (root / "becomes-folder.txt").mkdir()
+    real_lstat, real_stat = Path.lstat, Path.stat
+
+    def refuse(real):
+        def look(self, *args, **kwargs):
+            if self.name == "locked.txt":
+                raise PermissionError(13, "not now")
+            return real(self, *args, **kwargs)
+        return look
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", refuse(real_lstat))
+        patch.setattr(Path, "stat", refuse(real_stat))
+        summary = await watcher(recursive=False).scan_once(force=True)
+    assert summary["deleted"] == 3
+    assert titles() == {"grows.txt", "locked.txt", "sub/inner.txt"}
+
+    # A new name for the same file is one document, also on a disk that ignores case.
+    (root / "locked.txt").rename(root / "Locked.txt")
+    await watcher().scan_once(force=True)
+    assert titles() == {"grows.txt", "Locked.txt", "sub/inner.txt"}
 
 
 @pytest.mark.asyncio
