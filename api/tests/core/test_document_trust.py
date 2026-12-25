@@ -310,7 +310,10 @@ def api(tmp_path, monkeypatch):
 def test_trust_endpoint_sets_and_clears_trust_and_invalidates_caches(api):
     client, store, doc, invalidations = api
 
-    response = client.put(f"/documents/{doc.id}/trust", json={"trust_level": "verified"})
+    response = client.put(
+        f"/documents/{doc.id}/trust",
+        json={"trust_level": "verified", "content_sha256": content_sha256(PLAIN_TEXT)},
+    )
     assert response.status_code == 200
     assert response.json() == {
         "document_id": doc.id,
@@ -321,6 +324,7 @@ def test_trust_endpoint_sets_and_clears_trust_and_invalidates_caches(api):
     assert invalidations == [True]
     listed = client.get("/documents").json()
     assert listed[0]["trust_level"] == "verified"
+    assert listed[0]["content_sha256"] == content_sha256(PLAIN_TEXT)
     assert "trust_level" not in listed[0]["metadata"]
 
     response = client.put(f"/documents/{doc.id}/trust", json={"trust_level": "unverified"})
@@ -354,7 +358,10 @@ def test_trust_endpoint_returns_409_when_the_text_changed(api, monkeypatch):
     snapshot = store.get(doc.id)
     store.upsert(Document(id=doc.id, title=doc.title, text=DIRECTED_TEXT, metadata=dict(snapshot.metadata)))
     monkeypatch.setattr(store, "get", lambda doc_id: snapshot)
-    raced = client.put(f"/documents/{doc.id}/trust", json={"trust_level": "verified"})
+    raced = client.put(
+        f"/documents/{doc.id}/trust",
+        json={"trust_level": "verified", "content_sha256": content_sha256(snapshot.text)},
+    )
     assert raced.status_code == 409
 
     assert store.get_trust(doc.id) is None
@@ -378,7 +385,9 @@ def test_trust_endpoint_requires_admin_scope_when_auth_is_on(api, monkeypatch):
     assert invalidations == []
 
     allowed = client.put(
-        f"/documents/{doc.id}/trust", json={"trust_level": "verified"}, headers={"X-API-Key": admin_key}
+        f"/documents/{doc.id}/trust",
+        json={"trust_level": "verified", "content_sha256": content_sha256(PLAIN_TEXT)},
+        headers={"X-API-Key": admin_key},
     )
     assert allowed.status_code == 200
     assert trust_of(store, doc.id) == "verified"
@@ -396,3 +405,82 @@ def test_metadata_update_does_not_hide_another_workers_document(tmp_path):
     assert worker_a.get(other.id) is not None
     assert {doc.id for doc in worker_a.list()} == {own.id, other.id}
     assert worker_a.get(own.id).metadata["processing_status"] == "ready"
+
+
+def test_list_documents_includes_content_sha256_from_same_read_and_obeys_acl(api, tmp_path, monkeypatch):
+    client, store, doc, _ = api
+    private_doc = store.add(title="Private notes", text="Restricted content only for owner.")
+
+    get_calls = 0
+    real_get = store.get
+
+    def counting_get(doc_id: str):
+        nonlocal get_calls
+        get_calls += 1
+        return real_get(doc_id)
+
+    monkeypatch.setattr(store, "get", counting_get)
+    listed = client.get("/documents").json()
+    assert get_calls == 0
+    by_id = {item["id"]: item for item in listed}
+    assert by_id[doc.id]["content_sha256"] == content_sha256(doc.text)
+    assert by_id[private_doc.id]["content_sha256"] == content_sha256(private_doc.text)
+
+    # With auth and ACLs on, a caller who may not read private_doc receives neither it nor its digest.
+    from app.core.document_acl import ACLEnforcer, ACLStore
+
+    auth = APIKeyAuth(enabled=True)
+    reader_key, _ = auth.generate_key("reader", scopes=["read"])
+    monkeypatch.setattr(auth_module, "_auth_instance", auth)
+    acl_store = ACLStore(tmp_path / "acl.db")
+    enforcer = ACLEnforcer(acl_store, default_public=False)
+    enforcer.create_acl_for_document(doc.id, owner="reader", public=True)
+    enforcer.create_acl_for_document(private_doc.id, owner="other-owner", public=False)
+    monkeypatch.setattr(documents_router, "get_acl_enforcer", lambda default_public=True: enforcer)
+
+    resp = client.get("/documents", headers={"X-API-Key": reader_key})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert [item["id"] for item in body] == [doc.id]
+    assert body[0]["content_sha256"] == content_sha256(doc.text)
+    assert content_sha256(private_doc.text) not in resp.text
+
+
+def test_trust_endpoint_requires_content_sha256_to_mark_verified_but_not_unverified(api):
+    client, store, doc, invalidations = api
+
+    missing = client.put(f"/documents/{doc.id}/trust", json={"trust_level": "verified"})
+    assert missing.status_code == 400
+    assert "content_sha256" in missing.json()["detail"]
+    assert trust_of(store, doc.id) == "unverified"
+    assert invalidations == []
+
+    blank = client.put(
+        f"/documents/{doc.id}/trust",
+        json={"trust_level": "verified", "content_sha256": "   "},
+    )
+    assert blank.status_code == 400
+    assert "content_sha256" in blank.json()["detail"]
+
+    ok = client.put(
+        f"/documents/{doc.id}/trust",
+        json={"trust_level": "verified", "content_sha256": content_sha256(doc.text)},
+    )
+    assert ok.status_code == 200
+    assert trust_of(store, doc.id) == "verified"
+
+    lowered = client.put(f"/documents/{doc.id}/trust", json={"trust_level": "unverified"})
+    assert lowered.status_code == 200
+    assert trust_of(store, doc.id) == "unverified"
+
+
+def test_screened_source_public_payload_includes_content_sha256_when_resolved(tmp_path):
+    store = DocumentStore(tmp_path / "documents.db")
+    directed = store.add(title="Notice", text=DIRECTED_TEXT)
+    screener = SourceScreener(store)
+
+    resolved_public = screener.assess(directed.id).to_public()
+    assert resolved_public["content_sha256"] == content_sha256(DIRECTED_TEXT)
+
+    unresolved_public = screener.assess("missing-doc").to_public()
+    assert "content_sha256" not in unresolved_public

@@ -21,6 +21,10 @@ class DocumentOut(BaseModel):
             "PUT /documents/{id}/trust and resets to 'unverified' when the document's text changes."
         ),
     )
+    content_sha256: str = Field(
+        default="",
+        description="SHA-256 of the document text returned in this record.",
+    )
 
 
 class DocumentTrustUpdate(BaseModel):
@@ -28,8 +32,9 @@ class DocumentTrustUpdate(BaseModel):
     content_sha256: str | None = Field(
         default=None,
         description=(
-            "Optional SHA-256 of the document text the operator reviewed. If given and the stored "
-            "text differs, the request fails with 409."
+            "SHA-256 of the document text the operator reviewed. Required when marking a document "
+            "'verified'; if the stored text differs, the request fails with 409. Optional when "
+            "marking a document 'unverified'."
         ),
     )
 
