@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import math
 import re
 import time
 from collections import Counter
@@ -12,9 +13,9 @@ from urllib.parse import urlsplit
 
 import httpx
 import numpy as np
-from sklearn.feature_extraction.text import TfidfVectorizer
 
-from ..embedding_profiles import EMBEDDING_PROFILES, ProfiledEmbedder, encode_query
+from ..embedding_profiles import EMBEDDING_PROFILES, ProfiledEmbedder, encode_query, load_profiled_embedder
+from ..model_store import LIGHT_MODELS, installed
 from ..schemas.experiments import PipelineCandidate, PipelineExperiment, PipelineResult
 from .chunking import RecursiveChunker
 from .experiments import improves, mrr
@@ -47,6 +48,10 @@ def _tokens(text):
     return re.findall(r"\w+", text.casefold())
 
 
+def _words(text):
+    return re.findall(r"\w+", text.lower())
+
+
 def _points(answer, points):
     if not points:
         return None
@@ -60,6 +65,8 @@ def _points(answer, points):
 def _cached_encoder(model):
     """Resolve cached files only. Never let a model loader contact a hub."""
     try:
+        if model in LIGHT_MODELS:
+            return load_profiled_embedder(None, model) if installed(model) else None
         from huggingface_hub import snapshot_download
         from sentence_transformers import SentenceTransformer
 
@@ -104,11 +111,36 @@ def _local_ollama_url(config):
     return f"http://{parsed.netloc}"
 
 
+class KeywordIndex:
+    """TF-IDF with cosine scores: smoothed idf log((1 + n) / (1 + df)) + 1."""
+
+    def __init__(self, texts):
+        counts = [Counter(_words(text)) for text in texts]
+        seen = Counter(term for count in counts for term in count)
+        self.size = len(texts)
+        self.idf = {term: math.log((1 + self.size) / (1 + n)) + 1 for term, n in seen.items()}
+        self.postings = {}
+        for row, count in enumerate(counts):
+            for term, weight in self._weights(count).items():
+                self.postings.setdefault(term, []).append((row, weight))
+
+    def _weights(self, count):
+        weights = {term: n * self.idf[term] for term, n in count.items() if term in self.idf}
+        length = math.sqrt(sum(w * w for w in weights.values()))
+        return {term: w / length for term, w in weights.items()}
+
+    def scores(self, question):
+        out = np.zeros(self.size)
+        for term, weight in self._weights(Counter(_words(question))).items():
+            for row, other in self.postings[term]:
+                out[row] += weight * other
+        return out
+
+
 @dataclass
 class TrialIndex:
     chunks: list[tuple[str, str]]
-    vectorizer: object
-    sparse: object
+    sparse: KeywordIndex
     dense: object = None
     encoder: object = None
 
@@ -123,11 +155,9 @@ class TrialIndex:
             raise PipelineTrialError(
                 "The screened collection exceeds the trial chunk budget or contains no text."
             )
-        vectorizer = TfidfVectorizer(token_pattern=r"(?u)\b\w+\b", max_features=20_000)
-        try:
-            sparse = vectorizer.fit_transform([text for _, text in chunks])
-        except ValueError as exc:
-            raise PipelineTrialError("The collection has no searchable terms.") from exc
+        sparse = KeywordIndex([text for _, text in chunks])
+        if not sparse.postings:
+            raise PipelineTrialError("The collection has no searchable terms.")
         dense = None
         if encoder is not None:
             dense = encoder.encode(
@@ -136,12 +166,10 @@ class TrialIndex:
                 normalize_embeddings=True,
                 show_progress_bar=False,
             )
-        return cls(chunks, vectorizer, sparse, dense, encoder)
+        return cls(chunks, sparse, dense, encoder)
 
     def retrieve(self, question, settings):
-        sparse = (
-            (self.sparse @ self.vectorizer.transform([question]).T).toarray().ravel()
-        )
+        sparse = self.sparse.scores(question)
         scores = sparse.copy()
         if self.encoder is not None:
             query = encode_query(

@@ -10,18 +10,37 @@ In the [December 14 SciFact comparison](docs/scifact-2026-12-14.md), hybrid retr
 
 ## Start locally
 
-Requires Bun 1.5+, Python 3.11+, and uv 0.12+.
+Requires Bun 1.5+, Python 3.11+, and uv 0.12+. Pick one of two search engines. You can change it later in Settings, which rebuilds the index.
+
+**Full engine, the default.** It took up to 5.6 GB of memory while indexing 200 short files.
 
 ```bash
 bun install
-bun run api:sync
+bun run api:sync:ml
+bun run models:get
 bun run doctor
 bun run dev:all
 ```
 
+**Light engine.** It took under 0.8 GB for the same files and a third of the time, without PyTorch. It finds the right passage slightly less often: among the first ten results for 94 of 100 questions, against 96.
+
+```bash
+bun install
+bun run api:sync
+bun run models:get hotchpotch/bekko-embedding-v1-a25m cross-encoder/ettin-reranker-32m-v1
+bun run doctor
+bun run dev:all
+```
+
+Then choose the same two models in Settings, under **Models and reranking**, and save. Until you do, search uses keywords only and `doctor` still asks for the default model.
+
 Open the console at `http://localhost:3000`; the API uses `http://localhost:8000`. Ollama normally uses port `11434`, and LM Studio uses `1234`.
 
-`api:sync` includes ML extras for Docling and local embeddings. For better reading of tables and multi-column PDFs without installing Docling, you can add the optional Darkline 1.5.14 reader (a single local program, no network or account, tried on a public practice set):
+`api:sync` installs the core packages, which include the runtime for the light search models. `api:sync:ml` adds PyTorch, Docling and Sentence Transformers for layout-aware document parsing and the larger models. Neither command removes packages you already have.
+
+Nothing downloads a search model until you ask. `bun run models:get` without a name fetches the ones your settings use; the download buttons in Settings do the same. Until a model is there, search uses keywords only, and `/readyz` says so. The API answers while models load.
+
+For better reading of tables and multi-column PDFs without installing Docling, you can add the optional Darkline 1.5.14 reader (a single local program, no network or account, tried on a public practice set):
 
 ```bash
 bun run pdf:sync
@@ -134,17 +153,22 @@ preserving query-local retrieval scores for diagnostics.
 
 Embeddings power semantic retrieval: the encoder turns source chunks and queries
 into comparable vectors. They are separate from the chat/generation model and
-run locally through the optional ML runtime installed by `bun run api:sync`.
+run locally. The light models (Bekko a8m and a25m, Granite 97M, and the Ettin
+rerankers, which are English only) are int8 files for ONNX Runtime and need no
+PyTorch. Their files are pinned by revision, size and SHA-256, a broken download
+continues where it stopped, and they work offline afterwards. They are kept in
+`~/.cache/jr-autorag/models` (`%LOCALAPPDATA%\jr-autorag\models` on Windows), or
+in `JR_MODEL_DIR`. All other models need `bun run api:sync:ml`.
 
 New configurations use the pinned EmbeddingGemma 2 text profile. Settings also offers
 Harrier 0.6B as an alternative and Qwen3 Embedding 4B for higher-memory
 machines. These are curated options, not a guarantee of best quality on every
 corpus. Existing saved model selections, including legacy BGE, are preserved.
 Switching models requires rebuilding vectors; source documents are retained.
-The three profiles pin revisions, query/document prompts, dimensions, and
+Built-in profiles pin revisions, query/document prompts, dimensions, and
 normalization so incompatible vectors cannot share an index or cache.
 
-Built-in profiles use FP32 and automatic device selection. Set
+The larger built-in profiles use FP32 and automatic device selection. Set
 `AUTORAG_EMBEDDING_DEVICE=cpu` to force CPU. Qwen4B needs substantial memory
 (roughly 16 GB for FP32 weights alone, plus runtime/index overhead) and has not
 been inference-tested on this development machine. EmbeddingGemma 2 is text-only

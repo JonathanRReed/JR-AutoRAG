@@ -381,10 +381,17 @@ def get_corpus_health_checker(
     return _health_checker
 
 
+def forget_corpus_health_checker() -> None:
+    """Drop the shared checker, which holds on to an engine."""
+    global _health_checker
+    _health_checker = None
+
+
 __all__ = [
     "CorpusStats",
     "HealthCheck",
     "CorpusHealthReport",
     "CorpusHealthChecker",
+    "forget_corpus_health_checker",
     "get_corpus_health_checker",
 ]

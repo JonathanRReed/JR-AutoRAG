@@ -10,6 +10,8 @@ import os
 
 import numpy as np
 
+from .model_store import LIGHT_MODELS, load_embedder, shared_model
+
 DEFAULT_EMBEDDING_MODEL = "google/embeddinggemma-2"
 LEGACY_EMBEDDING_MODEL = "BAAI/bge-base-en-v1.5"
 
@@ -43,7 +45,24 @@ EMBEDDING_PROFILES = {
         "Qwen3 Embedding 4B · high memory", 2560, 32768,
         "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:",
     ),
+    # Small int8 models that run on ONNX Runtime, without PyTorch.
+    **{
+        model.model_id: EmbeddingProfile(
+            model.model_id, model.revision, model.label, model.dimensions, model.max_tokens, "", "", True)
+        for model in LIGHT_MODELS.values() if model.dimensions
+    },
 }
+
+
+def stored_as_int8(model_id: str) -> bool:
+    """Light models keep their vectors as int8 rows. Other models keep float32, as their saved indexes do."""
+    return model_id in LIGHT_MODELS
+
+
+def to_int8(vectors: np.ndarray) -> np.ndarray:
+    """Scale each row to the int8 range. Search divides by row length, so the scale drops out."""
+    peak = np.abs(vectors).max(axis=1, keepdims=True)
+    return np.rint(vectors * (127 / np.maximum(peak, 1e-12))).astype(np.int8)
 
 
 def embedding_fingerprint(model_id: str) -> str:
@@ -51,6 +70,10 @@ def embedding_fingerprint(model_id: str) -> str:
     if profile is None:
         return model_id  # Preserve existing custom and legacy index identities.
     payload = {**asdict(profile), "normalization": "l2", "dtype": "float32"}
+    light = LIGHT_MODELS.get(model_id)
+    if light is not None:
+        # onnx, not network: this is the file embedders use on every machine.
+        payload.update(dtype="int8", pooling=light.pooling, files=[light.onnx.sha256, *(f.sha256 for f in light.files)])
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -107,11 +130,21 @@ of caching NaNs, mixing dimensions, or silently truncating long source text.
         return vectors[0] if single else vectors
 
 
-def load_profiled_embedder(factory, model_id: str):
-    """Load a pinned built-in model without executing remote model code."""
+def load_profiled_embedder(factory, model_id: str, **extra):
+    """Load a pinned built-in model without executing remote model code.
+
+    ``factory`` is SentenceTransformer; light models do not use it.
+    """
     profile = EMBEDDING_PROFILES[model_id]
+    if model_id in LIGHT_MODELS:
+        embedder = ProfiledEmbedder(load_embedder(model_id), profile)
+        # Passages are built from whole sentences by length. Asking the model where
+        # topics change embeds every sentence once more.
+        embedder.supports_semantic_chunking = False
+        return embedder
     options = dict(device=os.environ.get("AUTORAG_EMBEDDING_DEVICE") or None, revision=profile.revision, trust_remote_code=False,
-                   model_kwargs={"dtype": "float32"})
+                   model_kwargs={"dtype": "float32"}, **extra)
     if profile.text_only:
         options["config_kwargs"] = {"vision_config": None, "audio_config": None}
-    return ProfiledEmbedder(factory(model_id, **options), profile)
+    key = ("embedder", model_id, factory, profile.revision, options["device"])
+    return ProfiledEmbedder(shared_model(key, lambda: factory(model_id, **options)), profile)

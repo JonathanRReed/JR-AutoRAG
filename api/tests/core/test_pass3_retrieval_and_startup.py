@@ -83,12 +83,15 @@ def test_ensure_colbert_ready_is_thread_safe_no_double_load(tmp_path, monkeypatc
         load_counts = {"tok": 0, "model": 0}
         load_guard = threading.Lock()
 
+        seen_kwargs: list[dict] = []
+
         class FakeTok:
             @classmethod
-            def from_pretrained(cls, name):
+            def from_pretrained(cls, name, **kwargs):
                 time.sleep(0.05)
                 with load_guard:
                     load_counts["tok"] += 1
+                    seen_kwargs.append(kwargs)
                 return SimpleNamespace(name=name)
 
         class FakeModel:
@@ -99,10 +102,11 @@ def test_ensure_colbert_ready_is_thread_safe_no_double_load(tmp_path, monkeypatc
                 return self
 
             @classmethod
-            def from_pretrained(cls, name):
+            def from_pretrained(cls, name, **kwargs):
                 time.sleep(0.05)
                 with load_guard:
                     load_counts["model"] += 1
+                    seen_kwargs.append(kwargs)
                 return cls()
 
         fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
@@ -131,6 +135,7 @@ def test_ensure_colbert_ready_is_thread_safe_no_double_load(tmp_path, monkeypatc
         assert not errors
         assert results == [True] * 6
         assert load_counts == {"tok": 1, "model": 1}
+        assert seen_kwargs == [{"local_files_only": True}, {"local_files_only": True}]
     finally:
         store.close()
 

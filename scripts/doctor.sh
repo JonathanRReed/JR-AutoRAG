@@ -133,7 +133,7 @@ check_python() {
 
 check_uv() {
   if ! command -v uv >/dev/null 2>&1; then
-    add_check "uv" "warn" "uv is not installed" "Install uv, then run uv sync --project api --all-groups."
+    add_check "uv" "warn" "uv is not installed" "Install uv, then run uv sync --project api --all-groups --inexact."
     return
   fi
   local version
@@ -146,19 +146,19 @@ check_api_dependencies() {
   local py
   py="$(python_bin 2>/dev/null || true)"
   if [[ -z "${py}" ]]; then
-    add_check "api_dependencies" "fail" "Cannot check API dependencies without Python" "Install Python dependencies with uv sync --project api --all-groups."
+    add_check "api_dependencies" "fail" "Cannot check API dependencies without Python" "Install Python dependencies with uv sync --project api --all-groups --inexact."
     return
   fi
   if (cd "${API_DIR}" && "${py}" - <<'PY' >/dev/null 2>&1
 import importlib
 
-for module in ("fastapi", "pydantic", "httpx", "numpy", "sklearn"):
+for module in ("fastapi", "pydantic", "httpx", "numpy", "tokenizers"):
     importlib.import_module(module)
 PY
   ); then
-    add_check "api_dependencies" "pass" "Core API dependencies import successfully" "Checked FastAPI, Pydantic, httpx, NumPy, and scikit-learn."
+    add_check "api_dependencies" "pass" "Core API dependencies import successfully" "Checked FastAPI, Pydantic, httpx, NumPy, and tokenizers."
   else
-    add_check "api_dependencies" "fail" "Core API dependencies are missing" "Run uv sync --project api --all-groups."
+    add_check "api_dependencies" "fail" "Core API dependencies are missing" "Run uv sync --project api --all-groups --inexact."
   fi
 }
 
@@ -166,7 +166,7 @@ check_ml_extras() {
   local py
   py="$(python_bin 2>/dev/null || true)"
   if [[ -z "${py}" ]]; then
-    add_check "ml_extras" "warn" "Skipped optional ML extras check without Python" "Install optional ML extras with uv sync --project api --extra ml."
+    add_check "ml_extras" "warn" "Skipped optional ML extras check without Python" "Install optional ML extras with uv sync --project api --all-groups --inexact --extra ml (or bun run api:sync:ml)."
     return
   fi
   local extra_name extra_status
@@ -175,7 +175,7 @@ check_ml_extras() {
     if [[ "${extra_status}" == "installed" ]]; then
       add_check "ml_${extra_name}" "pass" "Optional ML extra ${extra_name} is installed" "Detected via Python importlib."
     else
-      add_check "ml_${extra_name}" "warn" "Optional ML extra ${extra_name} is not installed" "Core readiness is unaffected; install with uv sync --project api --extra ml."
+      add_check "ml_${extra_name}" "warn" "Optional ML extra ${extra_name} is not installed" "Core readiness is unaffected; install with uv sync --project api --all-groups --inexact --extra ml (or bun run api:sync:ml)."
     fi
   done < <(
     cd "${API_DIR}" && "${py}" - <<'PY' 2>/dev/null || true
@@ -186,6 +186,37 @@ for module in ("sentence_transformers", "docling"):
     print(f"{module}={status}")
 PY
   )
+}
+
+check_search_model() {
+  local py status
+  py="$(python_bin 2>/dev/null || true)"
+  [[ -n "${py}" ]] || return 0
+  status="$(cd "${API_DIR}" && "${py}" - <<'PY' 2>/dev/null || true
+from importlib.util import find_spec
+from pathlib import Path
+
+from app.model_store import LIGHT_MODELS, chosen_models, installed
+
+name = chosen_models()[0]
+if name in LIGHT_MODELS:
+    print("ready" if installed(name) else "bun run models:get", name, sep="|")
+else:
+    from huggingface_hub import try_to_load_from_cache
+
+    from app.embedding_profiles import EMBEDDING_PROFILES
+
+    profile = EMBEDDING_PROFILES.get(name)
+    config = try_to_load_from_cache(name, "config.json", revision=profile.revision if profile else None)
+    here = isinstance(config, str) and any(Path(config).parent.glob("*.safetensors"))
+    steps = ([] if find_spec("sentence_transformers") else ["bun run api:sync:ml"]) + ([] if here else ["bun run models:get"])
+    print(", then ".join(steps) or "ready", name, sep="|")
+PY
+  )"
+  case "${status}" in
+    ready\|*) add_check "search_model" "pass" "The search model is on this computer" "${status#*|}" ;;
+    *\|*) add_check "search_model" "warn" "The search model is not ready on this computer, so search goes by keywords only" "For ${status#*|} run: ${status%%|*}" ;;
+  esac
 }
 
 check_command() {
@@ -523,6 +554,7 @@ check_python
 check_uv
 check_api_dependencies
 check_ml_extras
+check_search_model
 check_command "ocr_tesseract" "Tesseract OCR" "tesseract" "Install tesseract for scanned PDF OCR."
 check_command "ocr_poppler" "Poppler PDF tools" "pdftotext" "Install poppler for PDF text extraction and preview."
 check_darkline

@@ -194,22 +194,6 @@ def validate_chunk_records(data: Any) -> list[dict[str, Any]]:
     return records
 
 
-def validate_sparse(params: Any, corpus: Any, chunk_count: int) -> None:
-    require(isinstance(params, dict), "Expected BM25 parameter object")
-    for key, default in (("k1", 1.5), ("b", 0.75), ("epsilon", 0.25)):
-        require(finite_number(params.get(key, default)), f"Invalid BM25 {key}")
-    require(params.get("k1", 1.5) > 0, "BM25 k1 must be positive")
-    require(0 <= params.get("b", 0.75) <= 1, "BM25 b must be in [0, 1]")
-    require(params.get("epsilon", 0.25) >= 0, "BM25 epsilon must be nonnegative")
-    require(isinstance(corpus, list) and bool(corpus), "Expected nonempty tokenized corpus")
-    require(len(corpus) == chunk_count, "Sparse corpus row count mismatch")
-    require(
-        all(isinstance(doc, list) and all(isinstance(tok, str) for tok in doc) for doc in corpus),
-        "Invalid tokenized corpus",
-    )
-    require(any(corpus), "Tokenized corpus contains no tokens")
-
-
 def string_list(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
 

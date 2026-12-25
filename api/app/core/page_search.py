@@ -10,6 +10,7 @@ import threading
 from functools import lru_cache
 from pathlib import Path
 
+from ..model_store import EXTRA_COMMAND
 from .pdf_evidence import MAX_PDF_BYTES, PDFEvidenceUnavailable
 from .pdf_pages import PdfPage, tidy_text_layers
 
@@ -19,7 +20,12 @@ _MODEL_LOCK = threading.Lock()
 
 @lru_cache(maxsize=1)
 def _load_clip(path):
-    from transformers import CLIPImageProcessor, CLIPModel, CLIPTokenizer
+    try:
+        from transformers import CLIPImageProcessor, CLIPModel, CLIPTokenizer
+    except ImportError as exc:
+        raise PDFEvidenceUnavailable(
+            f"Picture search needs the optional PyTorch packages. Install them with: {EXTRA_COMMAND}"
+        ) from exc
 
     if not Path(path).is_dir():
         raise ValueError("Missing local CLIP directory")
@@ -30,7 +36,12 @@ def _load_clip(path):
 
 
 def visual_scores(path, images, question):
-    import torch
+    try:
+        import torch
+    except ImportError as exc:
+        raise PDFEvidenceUnavailable(
+            f"Picture search needs the optional PyTorch packages. Install them with: {EXTRA_COMMAND}"
+        ) from exc
 
     with _MODEL_LOCK, torch.inference_mode():
         model, tokenizer, processor = _load_clip(path)
