@@ -13,6 +13,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -930,6 +931,46 @@ async def test_a_file_renamed_only_in_capitals_stays_the_same_document(isolated_
             await _watcher(container, root, tmp_path).scan_once(force=True)
             assert sorted("soup" in doc.text for doc in container.document_store.list()) == [False, True]
         assert "summer" in container.document_store.get(doc.id).text
+
+
+@pytest.mark.asyncio
+async def test_a_watched_folder_that_was_moved_keeps_its_documents(isolated_env, tmp_path: Path) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "old"
+    root.mkdir()
+    (root / "a.txt").write_text("The fee is ten euros.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    doc, = container.document_store.list()
+
+    # Moved, and the new path given in AUTORAG_WATCH_DIRS.
+    root = root.rename(tmp_path / "new")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (root / "a.txt").write_text("The fee is twelve euros.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    after, = container.document_store.list()
+    assert after.id == doc.id
+    assert "twelve euros" in after.text
+
+
+@pytest.mark.asyncio
+async def test_a_file_on_an_unplugged_disk_keeps_its_name(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    """Also when the disk is watched through a link, and the app starts without it."""
+    _, container, _, _ = isolated_env
+    disk, notes, link = tmp_path / "disk", tmp_path / "notes", tmp_path / "link"
+    (disk / "notes").mkdir(parents=True)
+    notes.mkdir()
+    link.symlink_to(disk)
+    (disk / "notes" / "a.txt").write_text("On the disk.", encoding="utf-8")
+    await _watcher(container, link, tmp_path).scan_once(force=True)
+
+    disk.rename(tmp_path / "unplugged")
+    (notes / "a.txt").write_text("On this computer.", encoding="utf-8")
+    watcher = _watcher(container, link, tmp_path)
+    watcher._config = replace(watcher._config, watch_dirs=(link, notes))
+    await watcher.scan_once(force=True)
+    texts = {doc.title: doc.text for doc in container.document_store.list()}
+    assert sorted(texts) == ["notes/a.txt", "notes/a.txt (2)"]
+    assert "On the disk." in texts["notes/a.txt"]
 
 
 @pytest.mark.asyncio

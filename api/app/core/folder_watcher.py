@@ -1138,9 +1138,12 @@ class FolderWatcher:
         return candidate.rel_posix
 
     def _is_of_another_file(self, document_id: str, path: Path) -> bool:
-        """Whether a watched file other than this one, by whatever name, has this document."""
-        for root, entries in self._manifest_roots.items():
-            for rel, entry in entries.items():
+        """Whether a watched file other than this one, by whatever name, has this document.
+
+        A folder that is no longer watched has no say: it may be this one, moved.
+        """
+        for root in self._active_root_keys():
+            for rel, entry in self._manifest_roots.get(root, {}).items():
                 if entry.get("document_id") != document_id:
                     continue
                 try:
@@ -1706,9 +1709,7 @@ class FolderWatcher:
             if state is not None and state.resolved_path:
                 keys.add(state.resolved_path)
             else:
-                keys.add(root_str)
-                if root.exists():
-                    keys.add(str(_safe_resolve(root)))
+                keys.update((root_str, str(_safe_resolve(root))))
         return keys
 
     def get_status(self) -> dict[str, Any]:
