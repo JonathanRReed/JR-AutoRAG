@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 
 from ..schemas.config import OCRPolicy, OCRSettings, ProviderConfig, is_local_provider_url
+from .darkline import read_scan_with_darkline, scan_reader_installed
 from .pdf_pages import USABLE_WITHOUT_A_SCORE, PdfPage, is_garbled, needs_ocr, readable_characters, text_score
 from .providers import bearer, resolve_provider_api_key
 
@@ -280,6 +281,21 @@ class TesseractOCRProvider(BaseOCRProvider):
             )
 
 
+class DarklineOCRProvider(BaseOCRProvider):
+    """Reads the page from the file itself, so it needs no picture of it."""
+
+    backend_id = "ocr.local.darkline"
+    method = "dedicated_ocr"
+    engine = "darkline-scan"
+
+    def available(self) -> bool:
+        return scan_reader_installed()
+
+    def read_pdf_page(self, path: Path, number: int, *, timeout: float) -> OCRPage:
+        text, confidence = read_scan_with_darkline(path, number, timeout=timeout)
+        return OCRPage(text=text, confidence=confidence, method=self.method, engine=self.engine)
+
+
 class VisionModelOCRProvider(BaseOCRProvider):
     backend_id = "ocr.local.vision"
     method = "vision_model"
@@ -494,6 +510,7 @@ class OCRRouter:
         self._settings = settings
         self._providers: dict[str, BaseOCRProvider] = {
             "ocr.local.tesseract": TesseractOCRProvider(),
+            "ocr.local.darkline": DarklineOCRProvider(),
             "ocr.local.vision": VisionModelOCRProvider(
                 provider_config,
                 model=vision_model,
@@ -501,6 +518,8 @@ class OCRRouter:
             ),
         }
         self._render_unavailable = False
+        # darkline's reader: pages it has read, the seconds that took, and the scanned pages still to come.
+        self._scans_read, self._scan_seconds, self._scans_left = 0, 0.0, 0
         self.attempted: list[str] = []
 
     def read(self, content: bytes, pages: list[PdfPage]) -> list[PdfPage]:
@@ -510,12 +529,11 @@ class OCRRouter:
                 count = _count_pages(session.temp_pdf.path, timeout=session.page_timeout_remaining())
                 pages = [PdfPage(number, failed=True) for number in range(1, count + 1)]
             slow: list[tuple[PdfPage, list[OCRPage]]] = []
+            limits = {"threshold": self._settings.extractable_text_threshold, "min_characters": self._settings.min_characters}
+            scans = {page.number for page in pages if needs_ocr(page, **limits)}
+            self._scans_left = len(scans)
             for page in pages:
-                if needs_ocr(
-                    page,
-                    threshold=self._settings.extractable_text_threshold,
-                    min_characters=self._settings.min_characters,
-                ):
+                if page.number in scans:
                     if session.remaining() <= 0 or self._render_unavailable:
                         self._mark_unread(page)
                     else:
@@ -524,6 +542,7 @@ class OCRRouter:
                             self._settle(page, results)
                         else:
                             slow.append((page, results))
+                    self._scans_left -= 1
                 elif not page.text.strip():
                     page.state = "blank"
             for page, results in slow:
@@ -536,6 +555,34 @@ class OCRRouter:
             return pages
 
     def _backends(self) -> list[str]:
+        chosen = self._backends_of_policy()
+        if self._settings.scan_reader != "darkline" or "ocr.local.tesseract" not in chosen:
+            return chosen
+        at = chosen.index("ocr.local.tesseract")  # Tesseract stays behind it, for a page darkline can't read.
+        return [*chosen[:at], "ocr.local.darkline", *chosen[at:]]
+
+    def _seconds_for_darkline(self, session: PdfReadSession) -> float:
+        """How long it may take for the next page. None left when the file would not be finished at its pace."""
+        left = session.remaining() - KEPT_FOR_THE_REST_SECONDS
+        if self._scans_read and self._scan_seconds / self._scans_read * self._scans_left > left:
+            return 0.0
+        return min(SLOW_PAGE_SECONDS, left)
+
+    def _read_with_darkline(self, reader: DarklineOCRProvider, page: PdfPage, session: PdfReadSession) -> OCRPage | None:
+        seconds = self._seconds_for_darkline(session)
+        if seconds <= 0:
+            return None
+        started = time.monotonic()
+        try:
+            return reader.read_pdf_page(session.temp_pdf.path, page.number, timeout=seconds)
+        except Exception:
+            logger.info("darkline could not read scanned page %d", page.number, exc_info=True)
+            return None
+        finally:
+            self._scans_read += 1
+            self._scan_seconds += time.monotonic() - started
+
+    def _backends_of_policy(self) -> list[str]:
         policy = self._settings.policy
         if policy == OCRPolicy.OFF:
             return []
@@ -571,8 +618,16 @@ class OCRRouter:
                 ):
                     page.not_sent = True
                     continue
+                if backend_id == "ocr.local.tesseract" and any(r.engine == DarklineOCRProvider.engine and is_usable_ocr(r) for r in results):
+                    continue
                 if backend_id not in self.attempted:
                     self.attempted.append(backend_id)
+                if isinstance(provider, DarklineOCRProvider):
+                    if result := self._read_with_darkline(provider, page, session):
+                        results.append(result)
+                        if self._settings.policy != OCRPolicy.HYBRID and is_usable_ocr(result):
+                            break
+                    continue
                 if image is None:
                     try:
                         image = _render_page(session.temp_pdf.path, page.number, timeout=session.page_timeout_remaining())

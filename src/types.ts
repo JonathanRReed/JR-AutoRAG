@@ -62,6 +62,8 @@ export type OCRPolicy = "off" | "auto" | "vision_model" | "dedicated_ocr" | "hyb
 
 export type OCRSettings = {
     policy: OCRPolicy;
+    /** Missing when the API is older than this setting. */
+    scan_reader?: "tesseract" | "darkline";
     extractable_text_threshold: number;
     min_characters: number;
     allow_cloud_fallback: boolean;

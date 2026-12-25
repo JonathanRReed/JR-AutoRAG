@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { InlineHint } from "@/components/ui/shared";
+import { ScanReaderSetting } from "@/components/features/ScanReaderSetting";
 import { SavedProviderKeys } from "@/components/features/SavedProviderKeys";
 import { savedOriginalPages } from "@/lib/original-pages";
 import { Settings2 } from "lucide-react";
@@ -474,6 +475,18 @@ export function ProviderConfig({
                     ...cfg,
                     ingest: { ...cfg.ingest, ocr: { ...cfg.ingest.ocr, allow_cloud_fallback: value } },
                   });
+                }}
+              />
+            )}
+
+            {config?.ingest?.ocr?.scan_reader && (
+              <ScanReaderSetting
+                reader={config.ingest.ocr.scan_reader}
+                apiBaseUrl={apiBaseUrl}
+                apiKey={apiKey}
+                onChange={value => {
+                  setLocalDirty(true);
+                  setConfig(cfg => cfg && { ...cfg, ingest: { ...cfg.ingest, ocr: { ...cfg.ingest.ocr, scan_reader: value } } });
                 }}
               />
             )}
