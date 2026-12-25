@@ -34,11 +34,6 @@ def disk_of(path: Path, data_dir: Path) -> str | None:
     return disk and disk + part
 
 
-def can_miss_files(disk: str | None) -> bool:
-    """Whether a file that can't be found there may still exist. A server may hide its files for a moment."""
-    return disk is None or disk.startswith(SHARE)
-
-
 def _own_name(path: Path) -> tuple[str | None, str]:
     """The name of the disk, and which part of it can be reached here when that is not all of it."""
     if sys.platform == "darwin":
