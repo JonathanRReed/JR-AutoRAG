@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import time
 
@@ -16,7 +17,7 @@ from app.core.autotune.store import Gold, Question
 from app.core.document_acl import DocumentACL, get_acl_store
 from app.core.documents import content_sha256
 from app.core.hybrid_retrieval import HybridRetrievalEngine
-from app.core.passages import STORED_AS_READ
+from app.core.added_lines import STORED_AS_READ
 
 FILLER = " Local records describe the weather that winter, the price of timber and the long wait for permits."
 
@@ -118,8 +119,10 @@ def test_questions_survive_the_text_being_stored_another_way(container, model: F
     for document_id in originals:
         doc = container.document_store.get(document_id)
         doc.metadata.pop(STORED_AS_READ)
-        doc.text = "\n\n".join(f"Document: {doc.title}\nSection: Notes\nContext: Key topics: records\n---\n{piece}"
-                               for piece in doc.text.split("\n\n"))
+        firsts = {piece: re.split(r"[.!?]", piece)[0].strip() for piece in doc.text.split("\n\n")}
+        doc.text = "\n\n".join(
+            f"Document: {doc.title}\nSection: Notes\nContext: {first if len(first) <= 100 else first[:97] + '...'}. Key topics: Records\n---\n{piece}"
+            for piece, first in firsts.items())
         container.document_store.upsert(doc)
     container.retrieval_engine.build()
     finish(container.exam.build(20))

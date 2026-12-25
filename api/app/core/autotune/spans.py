@@ -7,7 +7,9 @@ import zlib
 from collections.abc import Iterable
 from functools import lru_cache
 
+from ..added_lines import added_lines
 from ..chunking import RecursiveChunker
+from ..documents import Document
 
 Span = tuple[int, int]
 
@@ -39,10 +41,6 @@ _ASKING = re.compile(
     r"(?:who|whom|whose|what|when|where|which|why|how|is|are|was|were|do|does|did|can|could|has|have|had|will|would|should)\b",
     re.I,
 )
-
-# What ingestion writes before each piece of a document. None of it is the user's text.
-_ADDED_HEADER = re.compile(
-    r"(?:\A|(?<=\n\n))(?:(?:Document|Section|Context): .{0,900}?\n---\n|\[Document: [^\n]*\]\n)", re.S)
 
 SKETCH_SIZE = 64
 _SKETCH_CHARS = 200_000
@@ -81,13 +79,16 @@ def sentences(text: str) -> list[Span]:
     return spans
 
 
-@lru_cache(maxsize=256)
-def own_words(text: str) -> str:
-    """The document's own text, with the headers ingestion puts before each piece blanked out.
+def own_words(doc: Document) -> str:
+    """The document's own text, with the lines that an older version put before each piece blanked out.
 
     Blanked, not cut, so every position still matches the stored text.
     """
-    return _ADDED_HEADER.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+    text, parts, at = doc.text, [], 0
+    for lines in added_lines(doc):
+        parts += [text[at:lines.start], re.sub(r"[^\n]", " ", text[lines.start:lines.end])]
+        at = lines.end
+    return "".join([*parts, text[at:]])
 
 
 @lru_cache(maxsize=4096)
@@ -106,8 +107,7 @@ def find_all(text: str, quote: str) -> tuple[Span, ...]:
 
 
 def forget_texts() -> None:
-    """Drop the texts the two lookups above keep in memory."""
-    own_words.cache_clear()
+    """Drop the texts the lookup above keeps in memory."""
     find_all.cache_clear()
 
 

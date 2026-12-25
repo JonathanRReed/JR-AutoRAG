@@ -6,7 +6,8 @@ import pytest
 from app.core.chunking import get_chunker
 from app.core.contextual_enrichment import ContextualEnricher
 from app.core.documents import Document
-from app.core.passages import STORED_AS_READ, cut_passages
+from app.core.added_lines import STORED_AS_READ
+from app.core.passages import cut_passages
 
 
 def _essay(number: int, author: str) -> str:
