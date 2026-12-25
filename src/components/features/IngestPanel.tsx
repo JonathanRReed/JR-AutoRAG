@@ -24,6 +24,7 @@ interface UploadProgress {
     index: number;
     filename: string;
     status: "pending" | "uploading" | "processing" | "done" | "error" | "cancelled";
+    readingMinutes?: number;
     error?: string;
 }
 
@@ -157,7 +158,7 @@ export function IngestPanel({
 
                 update(i, { status: "uploading" });
                 try {
-                    const result = await batch.upload(file);
+                    const result = await batch.upload(file, readingMinutes => update(i, { readingMinutes }));
                     if (!batch.isCurrent()) {
                         cancelFrom(i, true);
                         break;
@@ -339,7 +340,9 @@ export function IngestPanel({
                                         item.status === "error" ? "text-destructive" :
                                             "text-muted-foreground"
                                         }`}>
-                                        {item.status}
+                                        {item.status === "uploading" && item.readingMinutes !== undefined
+                                            ? `reading${item.readingMinutes ? `, ${item.readingMinutes} min` : ""}`
+                                            : item.status}
                                     </span>
                                     {item.status === "error" && (
                                         <Button

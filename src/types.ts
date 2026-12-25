@@ -449,7 +449,8 @@ export type UploadStatus = {
 // lets the caller stop the rest of the batch without inspecting errors.
 export type UploadBatch = Readonly<{
     isCurrent: () => boolean;
-    upload: (file: File) => Promise<IngestResponse>;
+    // `reading` is called while the server reads the file, with the whole minutes so far.
+    upload: (file: File, reading?: (minutes: number) => void) => Promise<IngestResponse>;
     waitUntilReady: (upload: IngestResponse, label?: string) => Promise<void>;
 }>;
 

@@ -1,38 +1,36 @@
 import type { IngestResponse, UploadStatus } from "../types";
 
-const LOST_ANSWERS_ALLOWED = 10;
+const LOST_FOR_AT_MOST_MS = 10 * 60_000;
 
 let askEveryMs = 1500;
 export const setAskEveryMsForTests = (ms: number | null) => {
   askEveryMs = ms ?? 1500;
 };
 
-/** Ask until the server has read and stored the file. A scan may take many minutes, so there is no time limit here. */
+/** Ask until the server has read and stored the file. A scan may take many minutes, so the reading has no time limit here. */
 export async function waitUntilRead(
   upload: UploadStatus,
   fileName: string,
-  ask: (path: string) => Promise<UploadStatus>,
+  ask: (path: string) => Promise<Response>,
   ensureCurrent: () => void,
-  tell: (status: string) => void,
+  reading: (minutes: number) => void,
 ): Promise<IngestResponse> {
   const began = Date.now();
   let now = upload;
-  let lost = 0;
+  let answered = began;
   while (now.status === "reading") {
+    reading(Math.floor((Date.now() - began) / 60_000));
     await new Promise(resolve => setTimeout(resolve, askEveryMs));
     ensureCurrent();
-    const minutes = Math.floor((Date.now() - began) / 60_000);
-    tell(`Reading ${fileName}...${minutes ? ` ${minutes} min so far. Scanned pages take a while.` : ""}`);
-    try {
-      now = await ask(`/documents/reading/${encodeURIComponent(upload.upload_id)}`);
-      lost = 0;
-    } catch (error) {
-      ensureCurrent();
-      if (++lost < LOST_ANSWERS_ALLOWED) continue;
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(
-        `The app no longer says how far ${fileName} is (${reason}). It may still appear in the Library, so look there before you upload it again.`,
-      );
+    const answer = await ask(`/documents/reading/${encodeURIComponent(upload.upload_id)}`).catch(() => null);
+    ensureCurrent();
+    if (answer?.ok) {
+      now = await answer.json();
+      answered = Date.now();
+    } else if (answer?.status === 404) {
+      throw new Error(`The app was started again and no longer reads ${fileName}. If it is not in the Library, upload it again.`);
+    } else if (Date.now() - answered > LOST_FOR_AT_MOST_MS) {
+      throw new Error(`The app has not answered for 10 minutes. ${fileName} may still appear in the Library, so look there before you upload it again.`);
     }
   }
   if (now.status === "failed" || !now.document_id) throw new Error(now.error || "Upload failed");

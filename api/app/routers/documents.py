@@ -36,7 +36,7 @@ from ..core.pii_detector import (
     redact_text,
 )
 from ..core.source_screening import effective_trust
-from ..core.uploads import StillBeingReadError, finished, uploads
+from ..core.uploads import NotRecordedError, StillBeingReadError, TooManyUploadsError, finished, uploads
 from ..schemas.documents import (
     DocumentOut,
     DocumentPreviewResponse,
@@ -652,8 +652,7 @@ async def ingest_file(
 ):
     """Read a file and store it.
 
-    A long scan takes longer than browsers wait for an answer. With ``background`` the answer
-    comes at once, with status 202 and an ``upload_id`` to ask ``/documents/reading/`` about.
+    A long scan can take 15 minutes. With ``background`` the answer comes at once, with status 202 and an ``upload_id`` to ask ``/documents/reading/`` about.
     """
     auth_enabled = get_auth().require_auth()
     scopes = getattr(request.state, "scopes", [])
@@ -670,8 +669,12 @@ async def ingest_file(
 
     content = await file.read()
 
-    def read() -> IngestResult:
-        result = container.ingest.ingest_file(
+    def read(begin_storing: Callable[[], None]) -> IngestResult:
+        def before_store(document_id: str) -> None:
+            begin_storing()
+            create_acl_for_new_document(document_id, request)
+
+        return container.ingest.ingest_file(
             title=effective_title,
             content=content,
             metadata={
@@ -682,20 +685,25 @@ async def ingest_file(
             sync=sync,
             langextract_profile_override=langextract_profile_override,
             langextract_prompt_override=langextract_prompt_override,
-            before_store=lambda document_id: create_acl_for_new_document(document_id, request),
+            before_store=before_store,
         )
+
+    def record(result: IngestResult) -> None:
         _record_ingest(request, result, existing, source="upload")
         _emit_document_change_event("ingest_upload", {"document_id": result.document_id})
-        return result
 
     try:
-        upload = uploads.start(effective_title, user_id, read)
+        upload, outcome = uploads.start(effective_title, user_id, read, record, background=background)
     except StillBeingReadError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except TooManyUploadsError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     if background:
         return JSONResponse(UploadStatus(upload_id=upload.id, title=effective_title, status="reading").model_dump(), 202)
     try:
-        result = await finished(upload)
+        result = await finished(outcome)
+    except NotRecordedError:
+        raise  # Our fault, not the file's.
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return IngestResponse(document_id=result.document_id, title=result.title, chunk_count=result.chunk_count)
@@ -707,12 +715,11 @@ def upload_status(upload_id: str, request: Request):
     upload = uploads.get(upload_id)
     if upload is None or upload.user_id != getattr(request.state, "user_id", None):
         raise HTTPException(status_code=404, detail="Upload not found")
-    status = UploadStatus(upload_id=upload.id, title=upload.title, status="reading")
-    if upload.outcome.done():
-        if error := upload.outcome.exception():
-            return status.model_copy(update={"status": "failed", "error": str(error)})
-        result = upload.outcome.result()
-        return status.model_copy(update={
-            "status": "stored", "document_id": result.document_id, "title": result.title, "chunk_count": result.chunk_count,
-        })
-    return status
+    if not upload.done.is_set():
+        return UploadStatus(upload_id=upload.id, title=upload.title, status="reading")
+    if upload.result is None:
+        return UploadStatus(upload_id=upload.id, title=upload.title, status="failed", error=upload.error)
+    return UploadStatus(
+        upload_id=upload.id, title=upload.result.title, status="stored",
+        document_id=upload.result.document_id, chunk_count=upload.result.chunk_count,
+    )

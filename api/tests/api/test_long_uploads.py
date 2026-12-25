@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
+import time
+import weakref
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -12,8 +16,9 @@ import uvicorn
 
 from app.core import ingest, security_middleware
 from app.core.folder_watcher import set_folder_watcher
-from app.core.uploads import Uploads
+from app.core.uploads import TooManyUploadsError, Uploads
 from app.main import app
+from app.routers import documents
 from tests.api.test_document_delete_artifacts import env  # noqa: F401
 from tests.core.test_pdf_pages import pdf
 
@@ -32,10 +37,14 @@ def slow_ocr(monkeypatch):
         return pages
 
     monkeypatch.setattr(ingest.OCRRouter, "read", read)
-    for route in ("/documents/upload", "/monitoring/watchers/scan"):
-        monkeypatch.setitem(security_middleware.ROUTE_TIMEOUTS, route, 1)
     yield release, reads
     release.set()
+
+
+@pytest.fixture()
+def short_wait(monkeypatch):
+    for route in ("/documents/upload", "/monitoring/watchers/scan"):
+        monkeypatch.setitem(security_middleware.ROUTE_TIMEOUTS, route, 1)
 
 
 @pytest_asyncio.fixture()
@@ -104,7 +113,7 @@ async def test_a_file_that_cannot_be_stored_says_why(client, slow_ocr):
 
 
 @pytest.mark.asyncio
-async def test_a_request_that_waits_too_long_says_that_the_reading_goes_on(client, slow_ocr):
+async def test_a_request_that_waits_too_long_says_that_the_reading_goes_on(client, slow_ocr, short_wait):
     release, reads = slow_ocr
     late = await upload(client)
     assert late.status_code == 504
@@ -116,7 +125,7 @@ async def test_a_request_that_waits_too_long_says_that_the_reading_goes_on(clien
 
 
 @pytest.mark.asyncio
-async def test_a_folder_scan_that_waits_too_long_says_that_it_goes_on(client, slow_ocr, tmp_path):
+async def test_a_folder_scan_that_waits_too_long_says_that_it_goes_on(client, slow_ocr, short_wait, tmp_path):
     release, reads = slow_ocr
     folder = tmp_path / "scans"
     folder.mkdir()
@@ -132,16 +141,126 @@ async def test_a_folder_scan_that_waits_too_long_says_that_it_goes_on(client, sl
     assert reads == [2]
 
 
+async def outcome(client: httpx.AsyncClient, answer: httpx.Response) -> dict:
+    for _ in range(200):
+        status = (await client.get(f"/documents/reading/{answer.json()['upload_id']}")).json()
+        if status["status"] != "reading":
+            return status
+        await asyncio.sleep(0.05)
+    raise AssertionError("the reading never ended")
+
+
+@pytest.mark.asyncio
+async def test_a_stored_document_is_not_called_failed_when_the_audit_log_is_full(client, slow_ocr, monkeypatch):
+    slow_ocr[0].set()
+
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device", "/private/place")
+
+    monkeypatch.setattr(documents, "_record_ingest", full)
+    assert (await outcome(client, await upload(client, background="true")))["status"] == "stored"
+    direct = await client.post("/documents/upload", data={"title": "More"}, files={"file": ("a.txt", b"More text.", "text/plain")})
+    assert direct.status_code == 500
+    assert "/private/place" not in direct.text
+
+
+def result() -> ingest.IngestResult:
+    return ingest.IngestResult("doc", "Fees", 1)
+
+
 def test_only_who_sent_a_file_can_ask_about_it(monkeypatch):
-    from types import SimpleNamespace
-
-    from app.routers import documents
-
     mine = Uploads()
     monkeypatch.setattr(documents, "uploads", mine)
-    sent = mine.start("Fees", "ann", lambda: ingest.IngestResult("doc", "Fees", 1))
-    sent.outcome.result(5)
+    sent, done = mine.start("Fees", "ann", lambda begin: result())
+    done.result(5)
     asks = lambda user: SimpleNamespace(state=SimpleNamespace(user_id=user))  # noqa: E731
     assert documents.upload_status(sent.id, asks("ann")).status == "stored"
     with pytest.raises(documents.HTTPException):
         documents.upload_status(sent.id, asks("bob"))
+
+
+def test_closing_the_app_waits_for_what_is_being_stored_and_gives_up_the_rest():
+    uploads, storing, reading, go = Uploads(), threading.Event(), threading.Event(), threading.Event()
+    stored = []
+
+    def store(begin):
+        begin()
+        storing.set()
+        assert go.wait(5)
+        stored.append("first")
+        return result()
+
+    def still_read(begin):
+        reading.set()
+        assert go.wait(5)
+        begin()
+        stored.append("second")
+        return result()
+
+    uploads.start("first", None, store)
+    second, _ = uploads.start("second", None, still_read)
+    assert storing.wait(5) and reading.wait(5)
+    closing = threading.Thread(target=uploads.stop_and_wait)
+    closing.start()
+    closing.join(0.2)
+    assert closing.is_alive()
+    go.set()
+    closing.join(5)
+    assert not closing.is_alive()
+    assert second.done.wait(5)
+    assert (stored, second.result) == (["first"], None)
+    assert "Upload it again" in second.error
+
+
+def test_a_file_that_failed_does_not_stay_in_memory():
+    class Content(bytes):
+        pass
+
+    def start(uploads: Uploads):
+        content = Content(b"x")
+
+        def read(begin):
+            here = content  # noqa: F841
+            try:
+                raise ValueError("inner")
+            except ValueError as exc:
+                raise RuntimeError("This file is damaged.") from exc
+
+        upload, _ = uploads.start("Fees", None, read)
+        return upload, weakref.ref(read)
+
+    uploads = Uploads()
+    gc.disable()
+    try:
+        upload, held = start(uploads)
+        assert upload.done.wait(5)
+        for _ in range(100):
+            if held() is None:
+                break
+            time.sleep(0.02)
+        assert held() is None
+    finally:
+        gc.enable()
+    assert uploads.get(upload.id).error == "This file is damaged."
+
+
+def test_waiting_uploads_have_a_limit_and_a_thread_that_cannot_start_leaves_nothing_behind(monkeypatch):
+    uploads, go = Uploads(), threading.Event()
+
+    def wait(begin):
+        go.wait(5)
+        return result()
+
+    monkeypatch.setattr("app.core.uploads.IN_BACKGROUND", 3)
+    for number in range(3):
+        uploads.start(f"file {number}", None, wait, background=True)
+    with pytest.raises(TooManyUploadsError):
+        uploads.start("one more", None, wait, background=True)
+    uploads.start("somebody waits for this one", None, wait)
+    go.set()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", lambda self: (_ for _ in ()).throw(RuntimeError("can't start new thread")))
+        with pytest.raises(RuntimeError):
+            uploads.start("Fees", None, wait)
+    assert uploads.start("Fees", None, wait)[1].result(5)

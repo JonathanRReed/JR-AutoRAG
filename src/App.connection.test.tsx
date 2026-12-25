@@ -2046,12 +2046,16 @@ describe("Operation identity across a connection switch", () => {
         "scan.pdf": [{ status: "reading" }, null, { status: "reading" }, { status: "stored", document_id: "up-scan", chunk_count: 3 }],
         "bad.pdf": [{ status: "failed", error: "This PDF is locked." }],
       };
+      const rowsSeen: string[] = [];
+      observeStatusForTests(status => { statusLog.push(status); rowsSeen.push(...uploadRows()); });
       await uploadFiles(["scan.pdf", "bad.pdf"]);
+      rowsSeen.push(...uploadRows());
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
       await settle();
 
       expect(uploadRequests()).toHaveLength(2);
       expect(statusLog).toContain("Reading scan.pdf...");
+      expect(rowsSeen).toContain("scan.pdf:reading");
       expect(statusLog).toContain("scan.pdf ready");
       expect(uploadRows()).toEqual(["scan.pdf:done", "bad.pdf:error"]);
       expect(container.textContent).toContain("This PDF is locked.");

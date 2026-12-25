@@ -2112,7 +2112,11 @@ export function App() {
 
   // Sends one file on the batch's scope. Refuses to send once that connection
   // has been replaced, so a stale batch can never reach the new destination.
-  const uploadFileIn = async (scope: ConnectionScope, file: File): Promise<IngestResponse> => {
+  const uploadFileIn = async (
+    scope: ConnectionScope,
+    file: File,
+    reading: (minutes: number) => void = () => {},
+  ): Promise<IngestResponse> => {
     if (!isCurrentScope(scope)) throw new StaleConnectionError();
     const finishActivity = activities.begin(scope, setIsUploadingFile);
     setStatus(`Uploading ${file.name}...`);
@@ -2122,7 +2126,7 @@ export function App() {
       formData.append("title", title || file.name);
       formData.append("file", file);
       formData.append("sync", String(ingestSync));
-      // A long scan takes longer than a browser waits for an answer.
+      // A long scan can take 15 minutes. Meanwhile the page can say how it goes.
       formData.append("background", "true");
       if (config?.ingest?.ocr?.policy) {
         formData.append("ocr_policy", config.ingest.ocr.policy);
@@ -2144,9 +2148,12 @@ export function App() {
       }
       const answer: IngestResponse | UploadStatus = await resp.json();
       const result = "upload_id" in answer
-        ? await waitUntilRead(answer, file.name, path => fetchJson<UploadStatus>(scope, path), () => {
+        ? await waitUntilRead(answer, file.name, path => scopedFetch(scope, path), () => {
             if (!isCurrentScope(scope)) throw new StaleConnectionError();
-          }, setStatus)
+          }, minutes => {
+            reading(minutes);
+            setStatus(`Reading ${file.name}...${minutes ? ` ${minutes} min so far. Scanned pages take a while.` : ""}`);
+          })
         : answer;
       if (!isCurrentScope(scope)) throw new StaleConnectionError();
       setStatus(`Processing ${file.name}...`);
@@ -2168,7 +2175,7 @@ export function App() {
     const scope = currentScope();
     return Object.freeze({
       isCurrent: () => isCurrentScope(scope),
-      upload: (file: File) => uploadFileIn(scope, file),
+      upload: (file, reading) => uploadFileIn(scope, file, reading),
       waitUntilReady: (upload: IngestResponse, label?: string) =>
         waitForDocumentReady(scope, upload.document_id, label),
     });

@@ -37,6 +37,7 @@ from .core.folder_watcher import FolderWatcher, FolderWatcherConfig, set_folder_
 from .core.paths import bind_to_data_dir, warn_about_legacy_leftovers
 from .core.persistence import close_disk_caches
 from .core.providers import close_shared_client
+from .core.uploads import uploads
 from .core.security_middleware import (
     SecurityHeadersMiddleware,
     configure_security,
@@ -105,6 +106,7 @@ async def lifespan(app: FastAPI):
     # Retention runs now and hourly. Each run reads the stored config and
     # deletes only when data_policy.retention_enforcement is "enforce".
     retention.resume()
+    uploads.resume()
     retention_task = asyncio.create_task(retention.run_periodically(container))
 
     # Opt-in local folder watcher (loads watcher_config.json overlaid on env defaults).
@@ -125,6 +127,7 @@ async def lifespan(app: FastAPI):
     # going, so stop new ones and give that one time to finish before the
     # stores it writes to are closed.
     await asyncio.to_thread(retention.stop_and_wait)
+    await asyncio.to_thread(uploads.stop_and_wait)
 
     logger.info("Stopping FolderWatcher...")
     with contextlib.suppress(Exception):
