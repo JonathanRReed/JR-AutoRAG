@@ -334,24 +334,32 @@ class IngestPipeline:
                     else readable_characters(text)
                 )
                 docling_has_more = docling_readable > our_readable
+                # Only a page Docling itself puts enough words on counts as read by it.
+                docling_read_pages = {
+                    page.number
+                    for page in parser_result.pages
+                    if parser_result.pages_known
+                    and not is_garbled(page.text)
+                    and readable_characters(re.sub(r"<!--.*?-->", "", page.text, flags=re.DOTALL)) >= USABLE_WITHOUT_A_SCORE
+                }
+                # Its text takes the place of ours, so it must hold every page we read.
+                # Without page numbers from Docling, only pages read by OCR are known to be at risk.
+                pages_we_read = {
+                    page.number
+                    for page in pdf_pages
+                    if (page.state == "ocr" or (page.state == "text" and parser_result.pages_known))
+                    and readable_characters(page.text) >= USABLE_WITHOUT_A_SCORE
+                }
                 if (
                     parser_result.provider == "docling"
                     and parser_result.text.strip()
                     and parser_result.confidence >= extraction_confidence
                     and (not has_unread or docling_has_more)
+                    and pages_we_read <= docling_read_pages
                 ):
                     text = parser_result.text
                     preview_result = parser_result
                     unread_numbers = parse_page_ranges(extraction_metadata.get("pages_unread", ""))
-                    # Only a page Docling itself puts enough words on is taken off the list.
-                    docling_read_pages = {
-                        page.number
-                        for page in parser_result.pages
-                        if parser_result.pages_known
-                        and not is_garbled(page.text)
-                        and readable_characters(re.sub(r"<!--.*?-->", "", page.text, flags=re.DOTALL))
-                        >= USABLE_WITHOUT_A_SCORE
-                    }
                     still_unread = sorted(unread_numbers - docling_read_pages)
                     for key in ("pages_ocr", "pages_unread", "pages_without_words", "pages_blank"):
                         meta.pop(key, None)

@@ -42,7 +42,7 @@ afterAll(async () => {
 
 test("QualityCockpit preview shows preview.warnings and the PDF's real page_count", async () => {
     const originalFetch = globalThis.fetch;
-    const warning = "Pages 2-5 of 5 hold text that was not read. Answers cannot use them.";
+    const warning = "Pages 2-5 of 5 could not be fully read, so answers may miss what is on them.";
 
     globalThis.fetch = (async (input: RequestInfo | URL) => {
         const url = String(input);

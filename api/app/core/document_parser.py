@@ -167,17 +167,32 @@ def _pages_from_blocks(blocks: list[ParsedBlock], fallback_text: str) -> list[Pa
     return pages
 
 
+def _in_a_picture(item: dict[str, object], document: dict[str, object]) -> bool:
+    for _ in range(32):  # a list or a group may stand in between
+        parent = item.get("parent")
+        reference = parent.get("$ref") if isinstance(parent, dict) else None
+        kind, _, index = str(reference or "").removeprefix("#/").partition("/")
+        if kind == "pictures":
+            return True
+        above = document.get(kind)
+        if not isinstance(above, list) or not index.isdigit() or int(index) >= len(above) or not isinstance(above[int(index)], dict):
+            return False
+        item = above[int(index)]
+    return True
+
+
 def _docling_page_texts(document: dict[str, object]) -> dict[int, list[str]]:
     """The texts of each page, from the places ("prov") Docling gives for its items.
 
     Empty when the shape is not the one we know: then nobody knows what was on which page.
-    Running headers and page numbers ("furniture") don't count as reading a page.
+    Only the body counts. Docling leaves its other layers, and the words it saw inside a
+    picture, out of the Markdown that is stored, so those pages are not read.
     """
     pages: dict[int, list[str]] = {}
     for kind in ("texts", "tables"):
         items = document.get(kind)
         for item in items if isinstance(items, list) else []:
-            if not isinstance(item, dict) or item.get("content_layer") == "furniture":
+            if not isinstance(item, dict) or item.get("content_layer", "body") != "body" or _in_a_picture(item, document):
                 continue
             data = item.get("data")
             cells = data.get("table_cells") if isinstance(data, dict) else None

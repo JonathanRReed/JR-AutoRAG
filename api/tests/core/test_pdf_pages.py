@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
+from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
 from app.core import ocr
 from app.core.ingest import IngestPipeline
@@ -94,7 +94,7 @@ def test_scans_that_nothing_can_read_are_named_and_lower_the_confidence(policy, 
     assert "harbour office" in text
     assert meta["pages_unread"] == "2-5"
     assert float(meta["extraction_confidence"]) == pytest.approx(0.95 / 5, abs=0.001)
-    assert reading_warnings(meta) == ["Pages 2-5 of 5 hold text that was not read. Answers cannot use them."]
+    assert reading_warnings(meta) == ["Pages 2-5 of 5 could not be fully read, so answers may miss what is on them."]
 
 
 def test_a_typed_file_keeps_its_text_and_never_starts_ocr(monkeypatch):
@@ -201,7 +201,7 @@ def test_the_preview_of_a_half_read_file_does_not_claim_full_confidence(monkeypa
         doc = store.get(result.document_id)
         assert float(doc.metadata["parser_confidence"]) < 0.5
         preview = build_preview_from_document_metadata(doc.metadata, doc.text)
-        assert preview["warnings"] == ["Page 2 of 2 holds text that was not read. Answers cannot use it."]
+        assert preview["warnings"] == ["Page 2 of 2 could not be fully read, so answers may miss what is on it."]
     finally:
         store.close()
 
@@ -634,7 +634,7 @@ def test_no_page_leaves_this_computer_without_permission(model_calls, policy, ur
     assert {page.state for page in pages} == {"unread"}
     report = reading_report(pages)
     assert reading_warnings(report) == [
-        "Pages 1-3 of 3 hold text that was not read. Answers cannot use them. "
+        "Pages 1-3 of 3 could not be fully read, so answers may miss what is on them. "
         "Cloud reading is off, so no page was sent to a model on another computer."
     ]
 
@@ -784,7 +784,7 @@ def with_docling(monkeypatch, markdown: str, document: dict) -> None:
 
 FEE_PAGE = "The mooring fee is 340 euros for every boat longer than eight metres."
 MORE = "Additional text extracted from the document body."
-UNREAD_2 = "Page 2 of 2 holds text that was not read. Answers cannot use it."
+UNREAD_2 = "Page 2 of 2 could not be fully read, so answers may miss what is on it."
 
 
 @pytest.mark.parametrize(("cover_read", "markdown", "document", "unread"), [
@@ -990,7 +990,7 @@ def test_ingest_file_parser_exception_keeps_reading_warnings_and_page_count(tmp_
         result = pipeline.ingest_file("broken-parser.pdf", content, {"ocr_policy": "off"}, sync=True)
         doc = store.get(result.document_id)
         preview = build_preview_from_document_metadata(doc.metadata, doc.text)
-        assert preview["warnings"] == ["Page 2 of 3 holds text that was not read. Answers cannot use it."]
+        assert preview["warnings"] == ["Page 2 of 3 could not be fully read, so answers may miss what is on it."]
         assert preview["page_count"] == 3
         assert doc.metadata["parser_page_count"] == "3"
     finally:
@@ -1031,3 +1031,132 @@ def test_unopenable_pdf_and_multipage_preview_page_count(tmp_path):
         assert doc5.metadata["parser_page_count"] == "5"
     finally:
         store.close()
+
+
+def resources(kind: str, name: str, item) -> DictionaryObject:
+    return DictionaryObject({NameObject(kind): DictionaryObject({NameObject(name): item})})
+
+
+def drawn_stream(program: bytes, uses: DictionaryObject | None = None, **entries: str) -> DecodedStreamObject:
+    stream = DecodedStreamObject()
+    stream.set_data(program)
+    stream.update({NameObject(f"/{key}"): NameObject(value) for key, value in entries.items()})
+    if uses is not None:
+        stream[NameObject("/Resources")] = uses
+    return stream
+
+
+def noted_page(look, program: bytes = b"", subtype: str = "/Stamp", **entries):
+    page = one_page(program)
+    note = DictionaryObject({
+        NameObject("/Subtype"): NameObject(subtype),
+        NameObject("/AP"): DictionaryObject({NameObject("/N"): look}),
+        **{NameObject(f"/{key}"): value for key, value in entries.items()},
+    })
+    page[NameObject("/Annots")] = ArrayObject([note])
+    return page
+
+
+SCAN = resources("/XObject", "/Im0", picture())
+
+
+def test_a_scan_painted_as_a_pattern_is_not_blank():
+    tile = drawn_stream(b"q 612 0 0 792 0 0 cm /Im0 Do Q", SCAN, Type="/Pattern")
+    tile[NameObject("/PatternType")] = NumberObject(1)
+    fill = b"/Pattern cs /P0 scn 0 0 612 792 re f"
+    assert goes_to_ocr(one_page(fill, resources("/Pattern", "/P0", tile)))
+    gradient = DictionaryObject({NameObject("/PatternType"): NumberObject(2)})
+    assert not goes_to_ocr(one_page(fill, resources("/Pattern", "/P0", gradient)))
+
+
+def test_a_scan_placed_as_a_stamp_is_not_blank():
+    look = drawn_stream(b"/Im0 Do", SCAN, Subtype="/Form")
+    assert goes_to_ocr(noted_page(look))
+    states = DictionaryObject({NameObject("/On"): look, NameObject("/Off"): drawn_stream(b"")})
+    assert goes_to_ocr(noted_page(states, AS=NameObject("/On")))
+    assert not goes_to_ocr(noted_page(states, AS=NameObject("/Off")))
+    assert goes_to_ocr(noted_page(drawn_stream(b"BT /F1 12 Tf (Approved) Tj ET", Subtype="/Form")))
+    # What nobody sees on the page is not on it.
+    assert not goes_to_ocr(noted_page(look, subtype="/Link"))
+    assert not goes_to_ocr(noted_page(look, F=NumberObject(2)))
+
+
+def test_a_picture_is_found_by_its_escaped_name_and_a_missing_one_is_not_called_blank():
+    scan = resources("/XObject", "/Im 0", picture(800, 1000))
+    assert look_at_pages(Mock(pages=[one_page(b"/Im#200 Do", scan)]))[0].picture_pixels == 800_000
+    assert goes_to_ocr(one_page(b"/Im1 Do", scan))
+    assert goes_to_ocr(one_page(b"/Im1 Do"))
+
+
+def test_commands_that_never_end_are_not_blank_and_take_no_time():
+    started = time.monotonic()
+    assert goes_to_ocr(one_page(b"BI /W 1 ID x " * 20_000 + b"(EI)"))
+    assert goes_to_ocr(one_page(b"(" * 200_000 + b" /Im0 Do"))
+    assert time.monotonic() - started < 2.0
+
+
+def test_text_commands_are_not_drawings():
+    writer = PdfWriter()
+    typed_page(writer, "x")
+    page = writer.pages[0]
+    letters = "The meeting is moved to Friday, please bring the signed papers with you."
+    stream = DecodedStreamObject()
+    stream.set_data(" ".join(
+        f"BT /F1 11 Tf 1 0 0 1 {60 + 6 * i}.0000 720.0000 Tm 0.00000 Tc 0.00000 Tw ({letter}) Tj ET" for i, letter in enumerate(letters)
+    ).encode())
+    page[NameObject("/Contents")] = stream
+    assert len(stream.get_data()) > 4_000
+    assert not goes_to_ocr(page)
+
+
+def test_signs_without_one_letter_are_not_read_text():
+    assert is_garbled("!\"#$%&'*+,-./" * 10)
+    assert not is_garbled("_" * 200)
+    assert not is_garbled(". . . . -- . . .")
+
+
+@pytest.mark.parametrize(("typed", "confidence", "state"), [
+    ("Page 2", 0.42, "unread"), ("", 0.42, "ocr"), ("Page 2", 0.9, "ocr"), (COVER, 0.42, "text"),
+])
+def test_a_typed_stamp_does_not_hide_a_poor_scan(typed, confidence, state):
+    page = settle(PdfPage(2, typed, picture_pixels=2_000_000), "The mooring fee is 340 euros and refunds need a receipt. " * 4, confidence)
+    assert page.state == state
+    assert (page.text == typed) is (state != "ocr")
+
+
+def ingest_with_docling(monkeypatch, tmp_path, content, markdown, document, policy="off"):
+    from app.core.documents import DocumentStore
+
+    with_docling(monkeypatch, markdown, document)
+    store = DocumentStore(tmp_path / "documents.db")
+    try:
+        result = IngestPipeline(store, Mock()).ingest_file("report.pdf", content, {"ocr_policy": policy}, sync=True)
+        return store.get(result.document_id)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("change", [
+    {"parent": {"$ref": "#/pictures/0"}}, {"parent": {"$ref": "#/groups/0"}}, {"content_layer": "background"}, {"content_layer": "notes"},
+], ids=["in-a-picture", "in-a-list-in-a-picture", "background", "notes"])
+def test_words_docling_leaves_out_of_its_text_do_not_make_a_page_read(monkeypatch, tmp_path, change):
+    document = docling_document([COVER], [FEE_PAGE], [MORE])
+    document["texts"][2].update(change)
+    document["groups"] = [{"parent": {"$ref": "#/pictures/0"}}]
+    document["pictures"] = [{"parent": {"$ref": "#/body"}}]
+    content = pdf(("typed", COVER), ("scan", FEE_PAGE), ("scan", MORE))
+    doc = ingest_with_docling(monkeypatch, tmp_path, content, f"{COVER}\n\n{FEE_PAGE}\n\n<!-- image -->", document)
+    assert doc.metadata["parser_provider"] == "docling"
+    assert doc.metadata["pages_unread"] == "3"
+
+
+@pytest.mark.parametrize("pages_known", [True, False])
+def test_docling_does_not_replace_a_page_we_read_and_it_did_not(monkeypatch, tmp_path, pages_known):
+    monkeypatch.setattr(ocr, "_render_page", lambda *args, **kwargs: Image.new("L", (10, 10)))
+    monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
+    monkeypatch.setattr(ocr.TesseractOCRProvider, "read_page", lambda self, image: ocr.OCRPage(FEE_PAGE, 0.86, "dedicated_ocr", "tesseract"))
+    document = docling_document([COVER], []) if pages_known else {}
+    content = pdf(("typed", COVER), ("scan", FEE_PAGE))
+    doc = ingest_with_docling(monkeypatch, tmp_path, content, f"{COVER}\n\n<!-- image -->", document, policy="auto")
+    assert "340 euros" in doc.text
+    assert doc.metadata["pages_ocr"] == "2"

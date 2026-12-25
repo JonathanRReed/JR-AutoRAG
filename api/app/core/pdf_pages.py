@@ -33,14 +33,23 @@ UNREADABLE_PDF_WARNING = (
 )
 
 PageState = Literal["text", "ocr", "blank", "picture", "unread"]
-_PDF_WHITESPACE = frozenset(b" \t\r\n\f\x00")
-_PDF_DELIMITERS = frozenset(b" \t\r\n\f\x00()<>[]{}/%")
+# Where a string, a comment or a picture written into the drawing commands begins.
+_DATA_RE = re.compile(rb"[(%]|(?<![^\s\x00()<>\[\]{}%])BI(?=[\s\x00/])")
+_STRING_PART_RE = re.compile(rb"\\.|[()]", re.DOTALL)
 _INLINE_ID_RE = re.compile(rb"[\s()<>[\]{}/%]ID(?=[ \t\r\n\f])")
 # Encoded picture data may end in ">" with "EI" right behind it.
 _INLINE_EI_RE = re.compile(rb"[ \t\r\n\f>]EI(?=$|[ \t\r\n\f()<>[\]{}/%])")
-_PATH_RE = re.compile(rb"(?<![^\s\])>])(re|[lcvynsSF]|[fbB]\*?)(?![^\s\[(<%/])")
 _INLINE_WIDTH_RE = re.compile(rb"/(?:Width|W)\s+(\d+)\b")
 _INLINE_HEIGHT_RE = re.compile(rb"/(?:Height|H)\s+(\d+)\b")
+_PATH_RE = re.compile(rb"(?<![^\s\])>])(re|[lcvynsSF]|[fbB]\*?)(?![^\s\[(<%/])")
+_TEXT_PART_RE = re.compile(rb"(?<![^\s\])>])(BT|ET)(?![^\s\[(<%/])")
+_USES = (
+    ("/XObject", re.compile(rb"/([^\s/<>\[\]()]+)\s+Do\b")),
+    ("/Pattern", re.compile(rb"/([^\s/<>\[\]()]+)\s+(?:scn|SCN)\b")),
+)
+# Notes that show no text of their own on the page.
+_NOT_PAINTED_NOTES = ("/Link", "/Popup")
+_HIDDEN_NOTE = 0b100010  # the flags Hidden and NoView
 
 
 @dataclass
@@ -75,7 +84,10 @@ def is_garbled(text: str) -> bool:
         return False
     lost = sum(1 for ch in text if ch == "\ufffd" or "\ue000" <= ch <= "\uf8ff" or _is_control(ch))
     lost += sum(len(match) for match in re.findall(r"\(cid:\d+\)", text))
-    return lost / visible > 0.2
+    if lost / visible > 0.2:
+        return True
+    # Many different signs and not one letter or digit: the font gives the wrong ones.
+    return not readable_characters(text) and len({ch for ch in text if not ch.isspace()}) >= 8
 
 
 def text_score(text: str) -> float:
@@ -114,8 +126,13 @@ def look_at_pages(reader: Any) -> list[PdfPage]:
         except Exception:
             logger.info("The text layer of PDF page %d could not be read", number, exc_info=True)
             page.failed = True
-        if readable_characters(page.text) < FULL_PAGE_CHARACTERS:
-            page.picture_pixels, page.drawn, page.painted = _what_is_drawn(source)
+        readable = readable_characters(page.text)
+        if readable < FULL_PAGE_CHARACTERS:
+            drawing = _what_is_drawn(source)
+            page.picture_pixels = drawing.pixels
+            # Commands that show text say nothing new once their letters are known.
+            page.drawn = (drawing.shape_bytes if readable else drawing.total_bytes) >= DRAWN_PAGE_BYTES
+            page.painted = drawing.strokes > DECORATIVE_STROKES or drawing.text_in_notes
         pages.append(page)
     return pages
 
@@ -130,22 +147,112 @@ def _page_resources(source: Any) -> Any:
     raise ValueError("the page tree does not end")
 
 
-def _what_is_drawn(source: Any) -> tuple[int, bool, bool]:
+def _what_is_drawn(source: Any) -> _Drawing:
+    drawing = _Drawing()
     try:
         contents = source.get_contents()
-        program = contents.get_data() if contents is not None else b""
-        pixels, size, strokes = _picture_pixels(program, _page_resources(source))
-        return pixels, size >= DRAWN_PAGE_BYTES, strokes > DECORATIVE_STROKES
+        resources = _page_resources(source)
+        drawing.add(contents.get_data() if contents is not None else b"", resources)
+        drawing.add_notes(source.get("/Annots"), resources)
     except Exception:
         # Not knowing is a reason to look at the page, not to call it blank.
         logger.info("The drawing commands of a PDF page could not be read", exc_info=True)
-        return LARGE_PICTURE_PIXELS, True, True
+        drawing.not_known()
+    return drawing
 
 
-def _painted_strokes(program: bytes) -> int:
+class _Drawing:
+    """What a page draws, with the forms, patterns and notes it uses.
+
+    Only what the page uses counts: many files list every picture of the
+    document in the resources of each page.
+    """
+
+    def __init__(self) -> None:
+        self.pixels = 0
+        self.total_bytes = 0  # The drawing commands, without picture data.
+        self.shape_bytes = 0  # The same without strings and text commands.
+        self.strokes = 0
+        self.text_in_notes = False
+        self._seen: set[tuple[Any, ...]] = set()
+
+    def not_known(self) -> None:
+        """Something here could not be followed, so the page may hold a scan."""
+        self.pixels = max(self.pixels, LARGE_PICTURE_PIXELS)
+
+    def add(self, program: bytes, resources: Any) -> None:
+        commands, pixels, picture_bytes, complete = _without_data(program)
+        self.pixels += pixels
+        if not complete:
+            self.not_known()
+        self.total_bytes += len(program) - picture_bytes
+        self.shape_bytes += len(commands) - _text_bytes(commands)
+        if self.total_bytes < DRAWN_PAGE_BYTES:  # A longer program counts by its length alone.
+            self.strokes += _painted_strokes(commands)
+        for kind, use in _USES:
+            names = sorted(set(use.findall(commands)))
+            listed = resources.get_object().get(kind) if names and resources is not None else None
+            listed = listed.get_object() if listed is not None else {}
+            for name in names:
+                item = listed.get("/" + _plain_name(name))
+                if item is None:
+                    self.not_known()
+                else:
+                    self._follow(item, resources)
+
+    def add_notes(self, notes: Any, resources: Any) -> None:
+        """Stamps, form fields and other notes that are painted on top of the page."""
+        for note in (item.get_object() for item in (notes.get_object() if notes is not None else ())):
+            if note is None or note.get("/Subtype") in _NOT_PAINTED_NOTES or int(note.get("/F", 0)) & _HIDDEN_NOTE:
+                continue
+            looks = note.get("/AP")
+            look = looks.get_object().get("/N") if looks is not None else None
+            if look is not None and not hasattr(look.get_object(), "get_data"):
+                look = look.get_object().get(note.get("/AS"))  # One look for each state, such as a ticked box.
+            if look is not None:
+                before = self.total_bytes - self.shape_bytes
+                self._follow(look, resources)
+                self.text_in_notes |= self.total_bytes - self.shape_bytes > before
+
+    def _follow(self, reference: Any, resources: Any) -> None:
+        item = reference.get_object()
+        if item.get("/Subtype") == "/Image":
+            self.pixels += int(item.get("/Width", 0)) * int(item.get("/Height", 0)) or LARGE_PICTURE_PIXELS
+        elif hasattr(item, "get_data"):  # A form or a tile. A pattern without data is a colour gradient.
+            key = _form_key(reference, item)
+            if key in self._seen:
+                return
+            if len(self._seen) >= MAX_FORM_VISITS:
+                self.not_known()
+                return
+            self._seen.add(key)
+            self.add(item.get_data(), item.get("/Resources", resources))
+
+
+def _plain_name(name: bytes) -> str:
+    """"/Im#200" in the commands is the name "Im 0"."""
+    raw = re.sub(rb"#([0-9A-Fa-f]{2})", lambda match: bytes([int(match[1], 16)]), name)
+    try:
+        return raw.decode()
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
+def _text_bytes(commands: bytes) -> int:
+    """The length of the parts that show text (BT ... ET)."""
+    total, start = 0, None
+    for match in _TEXT_PART_RE.finditer(commands):
+        if match[1] == b"BT":
+            start = match.start() if start is None else start
+        elif start is not None:
+            total, start = total + match.end() - start, None
+    return total
+
+
+def _painted_strokes(commands: bytes) -> int:
     """How many path segments a page paints. A path that only clips paints nothing."""
     painted = waiting = 0
-    for match in _PATH_RE.finditer(program):
+    for match in _PATH_RE.finditer(commands):
         operator = match[1]
         if operator in (b"re", b"l", b"c", b"v", b"y"):
             waiting += 1
@@ -163,119 +270,53 @@ def _form_key(raw_item: Any, item: Any) -> tuple[Any, ...]:
     return ("id", id(item))
 
 
-def _inline_pictures(program: bytes) -> tuple[int, int]:
-    """Pixels and binary payload size of inline images (BI ... ID ... EI)."""
-    if b"BI" not in program or b"ID" not in program or b"EI" not in program:
-        return 0, 0
-    pixels = 0
-    payload_bytes = 0
-    pos = 0
-    length = len(program)
-    while pos < length:
-        byte = program[pos]
-        if byte == 0x28:  # '(' PDF literal string
-            depth = 1
-            pos += 1
-            while pos < length and depth > 0:
-                ch = program[pos]
-                if ch == 0x5C:  # '\\'
-                    pos += 2
-                    continue
-                if ch == 0x28:
-                    depth += 1
-                elif ch == 0x29:
-                    depth -= 1
-                pos += 1
-            continue
-        if byte == 0x25:  # '%' PDF comment
-            end = program.find(b"\n", pos)
-            pos = length if end == -1 else end + 1
-            continue
-        if (
-            byte == 0x42  # 'B'
-            and pos + 2 < length
-            and program[pos + 1] == 0x49  # 'I'
-            and (pos == 0 or program[pos - 1] in _PDF_DELIMITERS)
-            and (program[pos + 2] in _PDF_WHITESPACE or program[pos + 2] == 0x2F)
-        ):
-            id_match = _INLINE_ID_RE.search(program, pos + 2, min(length, pos + 4096))
-            if id_match is not None:
-                header = program[pos + 2 : id_match.start() + 1]
-                if b"/" in header:
-                    id_end = id_match.end() + 1
-                    ei_match = _INLINE_EI_RE.search(program, id_end)
-                    if ei_match is not None:
-                        width_m = _INLINE_WIDTH_RE.search(header)
-                        height_m = _INLINE_HEIGHT_RE.search(header)
-                        if width_m and height_m:
-                            w, h = int(width_m.group(1)), int(height_m.group(1))
-                            pixels += w * h if w > 0 and h > 0 else LARGE_PICTURE_PIXELS
-                        else:
-                            pixels += LARGE_PICTURE_PIXELS
-                        payload_bytes += max(0, ei_match.start() - id_end)
-                        pos = ei_match.end()
-                        continue
-        pos += 1
-    return pixels, payload_bytes
+def _string_end(program: bytes, start: int) -> int | None:
+    depth = 0
+    for match in _STRING_PART_RE.finditer(program, start):
+        if match[0] == b"(":
+            depth += 1
+        elif match[0] == b")":
+            depth -= 1
+            if not depth:
+                return match.end()
+    return None
 
 
-def _picture_pixels(
-    program: bytes,
-    resources: Any,
-    depth: int = 0,
-    *,
-    seen: set[tuple[Any, ...]] | None = None,
-    visits: list[int] | None = None,
-) -> tuple[int, int, int]:
-    """Pixels of the pictures a page draws, the length of its drawing commands, and its painted strokes.
+def _without_data(program: bytes) -> tuple[bytes, int, int, bool]:
+    """The bare commands, the pixels and bytes of the pictures written into them, and whether all could be followed.
 
-    Only pictures the page draws count: many files list every picture of the
-    document in the resources of each page.
+    A string or a picture without an end stops the reading: what follows may be anything.
     """
-    if seen is None:
-        seen = set()
-    if visits is None:
-        visits = [0]
-    inline_pixels, inline_payload = _inline_pictures(program)
-    pixels, size = inline_pixels, max(0, len(program) - inline_payload)
-    # A long program counts as drawn by its length alone.
-    strokes = _painted_strokes(program) if size < DRAWN_PAGE_BYTES else 0
-    objects = resources.get_object().get("/XObject") if resources is not None else None
-    names = sorted(set(re.findall(rb"/([^\s/<>\[\]()]+)\s+Do\b", program)))
-    if objects is None or not names:
-        return pixels, size, strokes
-    if depth > 3:
-        return max(pixels, LARGE_PICTURE_PIXELS), size, strokes  # too deep to follow, so not known to be blank
-    objects = objects.get_object()
-    for name in names:
-        if visits[0] > MAX_FORM_VISITS:
-            return max(pixels, LARGE_PICTURE_PIXELS), size, strokes
-        raw_item = objects.get("/" + name.decode("latin-1"))
-        if raw_item is None:
-            continue
-        item = raw_item.get_object()
-        if item.get("/Subtype") == "/Image":
-            pixels += int(item.get("/Width", 0)) * int(item.get("/Height", 0))
-        elif item.get("/Subtype") == "/Form":
-            key = _form_key(raw_item, item)
-            if key in seen:
+    kept: list[bytes] = []
+    pixels = picture_bytes = pos = 0
+    complete = True
+    while found := _DATA_RE.search(program, pos):
+        kept.append(program[pos:found.start()])
+        if found[0] == b"%":
+            line_end = re.compile(rb"[\r\n]").search(program, found.end())
+            end = line_end.end() if line_end else len(program)
+        elif found[0] == b"(":
+            end = _string_end(program, found.start())
+        else:
+            head = _INLINE_ID_RE.search(program, found.end(), found.end() + 4096)
+            header = program[found.end():head.start() + 1] if head else b""
+            if b"/" not in header:  # not a picture after all
+                kept.append(found[0])
+                pos = found.end()
                 continue
-            if visits[0] >= MAX_FORM_VISITS:
-                visits[0] = MAX_FORM_VISITS + 1
-                return max(pixels, LARGE_PICTURE_PIXELS), size, strokes
-            seen.add(key)
-            visits[0] += 1
-            inner = _picture_pixels(
-                item.get_data(),
-                item.get("/Resources", resources),
-                depth + 1,
-                seen=seen,
-                visits=visits,
-            )
-            pixels, size, strokes = pixels + inner[0], size + inner[1], strokes + inner[2]
-            if visits[0] > MAX_FORM_VISITS:
-                return max(pixels, LARGE_PICTURE_PIXELS), size, strokes
-    return pixels, size, strokes
+            data_end = _INLINE_EI_RE.search(program, head.end() + 1)
+            end = data_end.end() if data_end else None
+            if data_end:
+                width, height = _INLINE_WIDTH_RE.search(header), _INLINE_HEIGHT_RE.search(header)
+                pixels += (int(width[1]) * int(height[1]) if width and height else 0) or LARGE_PICTURE_PIXELS
+                picture_bytes += max(0, data_end.start() - head.end() - 1)
+        if end is None:
+            complete, pos = False, len(program)
+            break
+        kept.append(b" ")
+        pos = end
+    kept.append(program[pos:])
+    return b"".join(kept), pixels, picture_bytes, complete
 
 
 def read_pdf_pages(reader_cls: Any, content: bytes) -> list[PdfPage]:
@@ -342,7 +383,7 @@ def reading_warnings(metadata: dict[str, str]) -> list[str]:
     one = unread.isdigit()
     warning = (
         f"{'Page' if one else 'Pages'} {unread} of {metadata.get('pages_total', '?')} "
-        f"{'holds' if one else 'hold'} text that was not read. Answers cannot use {'it' if one else 'them'}."
+        f"could not be fully read, so answers may miss what is on {'it' if one else 'them'}."
     )
     if metadata.get("cloud_reading") == "off":
         warning += " Cloud reading is off, so no page was sent to a model on another computer."

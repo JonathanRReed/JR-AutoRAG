@@ -615,3 +615,8 @@ class OCRRouter:
         elif not typed:
             page.text = ""
             page.state = "unread" if (page.failed or garbled) else "picture"
+        elif not prefer_typed:
+            # A poor scan with a typed stamp: far more words were seen than typed, but none to rely on.
+            seen = max(0 if is_garbled(result.text) else readable_characters(result.text) for result in results)
+            if seen >= max(typed * 1.5, USABLE_WITHOUT_A_SCORE):
+                page.state = "unread"
