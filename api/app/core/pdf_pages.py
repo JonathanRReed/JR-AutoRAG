@@ -170,8 +170,8 @@ def _what_is_drawn(source: Any) -> _Drawing:
 def _commands_are_whole(source: Any) -> bool:
     """False if a part of the page's commands is missing from the file or cannot be unpacked."""
     listed = source.get("/Contents")
-    if listed is None:
-        return True
+    if listed is None or (_present(listed) is None and not hasattr(source.raw_get("/Contents"), "idnum")):
+        return True  # no commands at all, or a plain "null"
     for item in listed if isinstance(listed, list) else [listed]:
         part = item.get_object()
         if not hasattr(part, "get_data"):

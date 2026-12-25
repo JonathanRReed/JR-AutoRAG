@@ -1160,6 +1160,7 @@ def test_commands_missing_from_the_file_are_not_blank():
     assert goes_to_ocr(with_contents(ArrayObject([drawn_stream(b"q Q"), packed(b"\x00damaged" * 20)])))
     assert goes_to_ocr(with_contents(lost))
     assert not goes_to_ocr(with_contents(drawn_stream(b"").flate_encode())), "an empty page packs to a few bytes"
+    assert not goes_to_ocr(with_contents(NullObject()))
 
 
 def test_a_note_that_is_empty_does_not_make_a_page_suspect():
@@ -1227,3 +1228,19 @@ def test_docling_must_hold_about_as_much_of_a_page_as_we_do(monkeypatch, tmp_pat
     doc = ingest_with_docling(monkeypatch, tmp_path, content, f"{COVER}\n\n{docling_text}\n\n{MORE * 20}", document, policy="auto")
     assert (doc.metadata["parser_provider"] != "docling") is keeps_ours
     assert doc.metadata.get("pages_unread") == unread
+
+
+def test_docling_does_not_drop_a_typed_line_from_a_page_nobody_could_read(monkeypatch, tmp_path):
+    typed = "Received by the harbour office on 3 March, see case 4471 for the reply."
+    writer = PdfWriter()
+    typed_page(writer, COVER)
+    typed_page(writer, typed)
+    page = writer.pages[1]
+    page["/Resources"][NameObject("/XObject")] = DictionaryObject({NameObject("/Im0"): picture()})
+    page["/Contents"].get_object().set_data(page["/Contents"].get_object().get_data() + b" /Im0 Do")
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    document = docling_document([COVER, MORE], [])
+    doc = ingest_with_docling(monkeypatch, tmp_path, buffer.getvalue(), f"{COVER}\n\n{MORE * 3}\n\n<!-- image -->", document)
+    assert "case 4471" in doc.text
+    assert doc.metadata["pages_unread"] == "2"

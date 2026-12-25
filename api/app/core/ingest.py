@@ -339,34 +339,35 @@ class IngestPipeline:
                     else readable_characters(text)
                 )
                 docling_has_more = docling_readable > our_readable
-                # Only a page Docling itself puts enough words on counts as read by it: about
-                # as many as we have, and clearly more where we could not read the page.
-                needed = {
-                    page.number: readable_characters(page.text) * (1.5 if page.state == "unread" else 0.67)
-                    for page in pdf_pages
-                }
-                docling_read_pages = {
-                    page.number
+                docling_letters = {
+                    page.number: readable_characters(re.sub(r"<!--.*?-->", "", page.text, flags=re.DOTALL))
                     for page in parser_result.pages
-                    if parser_result.pages_known
-                    and not is_garbled(page.text)
-                    and readable_characters(re.sub(r"<!--.*?-->", "", page.text, flags=re.DOTALL))
-                    >= max(USABLE_WITHOUT_A_SCORE, needed.get(page.number, 0))
+                    if parser_result.pages_known and not is_garbled(page.text)
                 }
-                # Its text takes the place of ours, so it must hold every page we read.
-                # Without page numbers from Docling, only pages read by OCR are known to be at risk.
-                pages_we_read = {
-                    page.number
+
+                def docling_holds(page: PdfPage, share: float) -> bool:
+                    wanted = max(USABLE_WITHOUT_A_SCORE, readable_characters(page.text) * share)
+                    return docling_letters.get(page.number, 0) >= wanted
+
+                # A page we could not read counts as read by Docling if it found clearly more there.
+                docling_read_pages = {
+                    page.number for page in pdf_pages if docling_holds(page, 1.5 if page.state == "unread" else 0.67)
+                }
+                # Its text takes the place of ours, so it must hold about as much of every page, also of
+                # the few typed lines on a page we could not read. Without page numbers from Docling,
+                # only pages read by OCR are known to be at risk.
+                keeps_our_text = all(
+                    docling_holds(page, 0.67)
                     for page in pdf_pages
-                    if (page.state == "ocr" or (page.state == "text" and parser_result.pages_known))
+                    if (page.state == "ocr" or parser_result.pages_known)
                     and readable_characters(page.text) >= USABLE_WITHOUT_A_SCORE
-                }
+                )
                 if (
                     parser_result.provider == "docling"
                     and parser_result.text.strip()
                     and parser_result.confidence >= extraction_confidence
                     and (not has_unread or docling_has_more)
-                    and pages_we_read <= docling_read_pages
+                    and keeps_our_text
                 ):
                     text = parser_result.text
                     preview_result = parser_result
