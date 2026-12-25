@@ -103,7 +103,6 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _CSS_IMPORTANT_RE = re.compile(r"\s*!important\s*$", re.IGNORECASE)
 _CSS_ZERO_LENGTH_RE = re.compile(r"^[+-]?(?:0+(?:\.0+)?|\.0+)(?:[a-z%]+)?$")
-_CELL_REF_COL_RE = re.compile(r"^([A-Za-z]+)")
 
 _RECOGNIZED_EMAIL_HEADERS = frozenset({
     "from",
@@ -309,116 +308,75 @@ def _decode_bytes(
 
 
 # ---------------------------------------------------------------------------
-# Normalized OOXML zip helper
+# OOXML zip helpers
 # ---------------------------------------------------------------------------
 
 
 def _xml_local_name(tag: str) -> str:
-    if "}" in tag:
-        return tag.rsplit("}", 1)[1]
-    return tag
+    return tag.rsplit("}", 1)[1] if "}" in tag else tag
 
 
-def _resolve_ooxml_target(base_part: str, target: str) -> str:
-    cleaned = target.replace("\\", "/")
-    if cleaned.startswith("/"):
-        return posixpath.normpath(cleaned.lstrip("/"))
-    parent = posixpath.dirname(base_part)
-    joined = posixpath.join(parent, cleaned) if parent else cleaned
-    return posixpath.normpath(joined)
+def _build_zip_lookup(
+    zf: zipfile.ZipFile,
+) -> tuple[dict[str, zipfile.ZipInfo], dict[str, zipfile.ZipInfo]]:
+    by_norm: dict[str, zipfile.ZipInfo] = {}
+    by_lower: dict[str, zipfile.ZipInfo] = {}
+    for info in zf.infolist():
+        norm = normalize_archive_member_name(info.filename)
+        by_norm[norm] = info
+        by_lower[norm.lower()] = info
+    return by_norm, by_lower
 
 
-class _NormalizedZip:
-    """ZipFile wrapper that resolves member names with backslashes or mixed case."""
+def _zip_info(
+    lookup: tuple[dict[str, zipfile.ZipInfo], dict[str, zipfile.ZipInfo]],
+    path: str,
+) -> zipfile.ZipInfo | None:
+    norm = normalize_archive_member_name(path)
+    return lookup[0].get(norm) or lookup[1].get(norm.lower())
 
-    def __init__(self, content: bytes) -> None:
-        self._zf = zipfile.ZipFile(io.BytesIO(content))
-        self._by_norm: dict[str, zipfile.ZipInfo] = {}
-        self._by_lower: dict[str, zipfile.ZipInfo] = {}
-        self.has_backslashes = False
-        for info in self._zf.infolist():
-            if "\\" in info.filename:
-                self.has_backslashes = True
-            norm = normalize_archive_member_name(info.filename)
-            self._by_norm[norm] = info
-            self._by_lower[norm.lower()] = info
 
-    def __enter__(self) -> _NormalizedZip:
-        return self
-
-    def __exit__(self, *exc_info: object) -> None:
-        self._zf.close()
-
-    def get_info(self, path: str) -> zipfile.ZipInfo | None:
-        norm = normalize_archive_member_name(path)
-        info = self._by_norm.get(norm)
-        if info is not None:
-            return info
-        return self._by_lower.get(norm.lower())
-
-    def open(self, path: str):
-        info = self.get_info(path)
-        if info is None:
-            raise KeyError(path)
-        return self._zf.open(info)
-
-    def read_bytes(self, path: str) -> bytes | None:
-        info = self.get_info(path)
-        if info is None:
-            return None
-        return self._zf.read(info)
-
-    def parse_rels(self, part_path: str) -> list[tuple[str, str, str]]:
-        norm_part = normalize_archive_member_name(part_path)
-        parent = posixpath.dirname(norm_part)
-        basename = posixpath.basename(norm_part)
-        rels_path = posixpath.join(parent, "_rels", f"{basename}.rels") if parent else f"_rels/{basename}.rels"
-        raw = self.read_bytes(rels_path)
-        if not raw:
-            return []
-        try:
-            root = ET.fromstring(raw)
-        except ET.ParseError:
-            return []
-        rels: list[tuple[str, str, str]] = []
-        for elem in root:
-            if _xml_local_name(elem.tag) != "Relationship":
-                continue
-            if (elem.attrib.get("TargetMode") or "").strip().lower() == "external":
-                continue
-            rel_id = elem.attrib.get("Id") or ""
-            rel_type = elem.attrib.get("Type") or ""
-            target = elem.attrib.get("Target") or ""
-            if not target:
-                continue
-            resolved = _resolve_ooxml_target(norm_part, target)
-            rels.append((rel_id, rel_type, resolved))
-        return rels
-
-    def repacked_bytes(self) -> bytes:
-        """Rebuild the zip with normalized forward-slash names for libraries that require them."""
-        out = io.BytesIO()
-        with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            for norm, info in self._by_norm.items():
-                if not norm:
-                    continue
-                zout.writestr(norm, self._zf.read(info))
-        return out.getvalue()
+def _parse_ooxml_rels(
+    zf: zipfile.ZipFile,
+    lookup: tuple[dict[str, zipfile.ZipInfo], dict[str, zipfile.ZipInfo]],
+    part_path: str,
+) -> list[tuple[str, str, str]]:
+    norm_part = normalize_archive_member_name(part_path)
+    parent = posixpath.dirname(norm_part)
+    basename = posixpath.basename(norm_part)
+    rels_path = posixpath.join(parent, "_rels", f"{basename}.rels") if parent else f"_rels/{basename}.rels"
+    info = _zip_info(lookup, rels_path)
+    if info is None:
+        return []
+    raw = zf.read(info)
+    if not raw:
+        return []
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return []
+    rels: list[tuple[str, str, str]] = []
+    for elem in root:
+        if _xml_local_name(elem.tag) != "Relationship":
+            continue
+        if (elem.attrib.get("TargetMode") or "").strip().lower() == "external":
+            continue
+        target = elem.attrib.get("Target") or ""
+        if not target:
+            continue
+        cleaned = target.replace("\\", "/")
+        if cleaned.startswith("/"):
+            resolved = posixpath.normpath(cleaned.lstrip("/"))
+        else:
+            joined = posixpath.join(parent, cleaned) if parent else cleaned
+            resolved = posixpath.normpath(joined)
+        rels.append((elem.attrib.get("Id") or "", elem.attrib.get("Type") or "", resolved))
+    return rels
 
 
 # ---------------------------------------------------------------------------
 # XLSX
 # ---------------------------------------------------------------------------
-
-
-def _col_ref_to_index(cell_ref: str) -> int | None:
-    match = _CELL_REF_COL_RE.match(cell_ref)
-    if not match:
-        return None
-    col = 0
-    for ch in match.group(1).upper():
-        col = col * 26 + (ord(ch) - ord("A") + 1)
-    return col - 1
 
 
 def _format_xlsx_cell(value: Any, budget: TextBudget) -> str:
@@ -430,18 +388,12 @@ def _format_xlsx_cell(value: Any, budget: TextBudget) -> str:
         if (value.hour, value.minute, value.second, value.microsecond) == (0, 0, 0, 0):
             return value.date().isoformat()
         return value.isoformat()
-    if isinstance(value, datetime.date):
-        return value.isoformat()
-    if isinstance(value, datetime.time):
+    if isinstance(value, (datetime.date, datetime.time)):
         return value.isoformat()
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
-        if (
-            math.isfinite(value)
-            and value.is_integer()
-            and abs(value) < _SAFE_INTEGER_FLOAT_LIMIT
-        ):
+        if math.isfinite(value) and value.is_integer() and abs(value) < _SAFE_INTEGER_FLOAT_LIMIT:
             return str(int(value))
         return str(value)
     raw_str = value if isinstance(value, str) else str(value)
@@ -457,95 +409,60 @@ def _format_xlsx_cell(value: Any, budget: TextBudget) -> str:
     return budget.cap_cell(_clean_inline(raw_str))
 
 
-class _XlsxSheetInfo:
-    __slots__ = ("name", "state", "target_path", "is_chartsheet", "has_comments", "chart_count")
-
-    def __init__(
-        self,
-        *,
-        name: str,
-        state: str,
-        target_path: str,
-        is_chartsheet: bool,
-        has_comments: bool,
-        chart_count: int,
-    ) -> None:
-        self.name = name
-        self.state = state
-        self.target_path = target_path
-        self.is_chartsheet = is_chartsheet
-        self.has_comments = has_comments
-        self.chart_count = chart_count
-
-
-def _inspect_xlsx_sheets(nz: _NormalizedZip) -> list[_XlsxSheetInfo]:
-    """Read workbook.xml and sheet rels to locate sheets, chart sheets, comments, and charts."""
-    wb_raw = nz.read_bytes("xl/workbook.xml")
-    if wb_raw is None:
+def _inspect_xlsx_sheets(
+    zf: zipfile.ZipFile,
+    lookup: tuple[dict[str, zipfile.ZipInfo], dict[str, zipfile.ZipInfo]],
+) -> dict[str, tuple[str, bool, bool, int]]:
+    """Read workbook.xml and sheet rels to locate sheet paths, chart sheets, comments, and charts."""
+    wb_info = _zip_info(lookup, "xl/workbook.xml")
+    if wb_info is None:
         raise UnsafeArchiveError("XLSX archive is malformed or unreadable.")
     try:
-        wb_root = ET.fromstring(wb_raw)
+        wb_root = ET.fromstring(zf.read(wb_info))
     except ET.ParseError as exc:
         raise UnsafeArchiveError("XLSX archive is malformed or unreadable.") from exc
 
-    rel_map: dict[str, tuple[str, str]] = {}
-    for rel_id, rel_type, target in nz.parse_rels("xl/workbook.xml"):
-        rel_map[rel_id] = (rel_type, target)
-
-    sheets: list[_XlsxSheetInfo] = []
+    rel_map = {rel_id: (rel_type, target) for rel_id, rel_type, target in _parse_ooxml_rels(zf, lookup, "xl/workbook.xml")}
+    info_by_name: dict[str, tuple[str, bool, bool, int]] = {}
+    sheet_num = 0
     for elem in wb_root.iter():
         if _xml_local_name(elem.tag) != "sheet":
             continue
-        name = elem.attrib.get("name") or f"Sheet{len(sheets) + 1}"
-        state = elem.attrib.get("state") or "visible"
-        rel_id = ""
-        for attr_key, attr_val in elem.attrib.items():
-            if _xml_local_name(attr_key) == "id":
-                rel_id = attr_val
-                break
+        sheet_num += 1
+        name = elem.attrib.get("name") or f"Sheet{sheet_num}"
+        rel_id = next((v for k, v in elem.attrib.items() if _xml_local_name(k) == "id"), "")
         rel_type, target_path = rel_map.get(rel_id, ("", ""))
-        rel_type_lower = rel_type.lower()
-        target_lower = target_path.lower()
-        is_chartsheet = rel_type_lower.endswith("/chartsheet") or "chartsheets/" in target_lower
+        is_chartsheet = rel_type.lower().endswith("/chartsheet") or "chartsheets/" in target_path.lower()
 
         has_comments = False
         chart_count = 0
         if target_path and not is_chartsheet:
-            for _, s_rel_type, s_target in nz.parse_rels(target_path):
+            for _, s_rel_type, s_target in _parse_ooxml_rels(zf, lookup, target_path):
                 st_lower = s_rel_type.lower()
-                s_target_lower = s_target.lower()
-                if st_lower.endswith(("/comments", "/threadedcomment")) or "comments" in posixpath.basename(s_target_lower):
+                if st_lower.endswith(("/comments", "/threadedcomment")) or "comments" in posixpath.basename(s_target.lower()):
                     has_comments = True
                 elif st_lower.endswith("/drawing"):
-                    for _, d_rel_type, d_target in nz.parse_rels(s_target):
-                        dt_lower = d_rel_type.lower()
-                        if dt_lower.endswith(("/chart", "/chartex")) or "/charts/chart" in d_target.lower():
+                    for _, d_rel_type, d_target in _parse_ooxml_rels(zf, lookup, s_target):
+                        if d_rel_type.lower().endswith(("/chart", "/chartex")) or "/charts/chart" in d_target.lower():
                             chart_count += 1
                 elif st_lower.endswith(("/chart", "/chartex")):
                     chart_count += 1
-
-        sheets.append(
-            _XlsxSheetInfo(
-                name=name,
-                state=state,
-                target_path=target_path,
-                is_chartsheet=is_chartsheet,
-                has_comments=has_comments,
-                chart_count=chart_count,
-            )
-        )
-    return sheets
+        info_by_name[name] = (target_path, is_chartsheet, has_comments, chart_count)
+    return info_by_name
 
 
 def _count_uncached_formulas_stream(
-    nz: _NormalizedZip,
+    zf: zipfile.ZipFile,
+    lookup: tuple[dict[str, zipfile.ZipInfo], dict[str, zipfile.ZipInfo]],
     sheet_path: str,
     *,
     max_rows: int,
     max_cols: int,
+    column_index_from_string: Any,
 ) -> tuple[int, bool]:
     """Stream sheet XML once to count formulas with no saved value without loading a second workbook."""
-    if not sheet_path or nz.get_info(sheet_path) is None:
+    info = _zip_info(lookup, sheet_path) if sheet_path else None
+    if info is None:
         return 0, False
 
     missing_formulas = 0
@@ -554,16 +471,13 @@ def _count_uncached_formulas_stream(
     current_col = 0
 
     try:
-        with nz.open(sheet_path) as stream:
+        with zf.open(info) as stream:
             for event, elem in ET.iterparse(stream, events=("start", "end")):
                 local = _xml_local_name(elem.tag)
                 if event == "start":
                     if local == "row":
                         r_attr = elem.attrib.get("r")
-                        if r_attr and r_attr.isdigit():
-                            current_row = int(r_attr)
-                        else:
-                            current_row += 1
+                        current_row = int(r_attr) if (r_attr and r_attr.isdigit()) else current_row + 1
                         current_col = 0
                         if current_row > max_rows:
                             break
@@ -571,8 +485,14 @@ def _count_uncached_formulas_stream(
 
                 if local == "c":
                     if current_row <= max_rows:
-                        c_ref = elem.attrib.get("r")
-                        col_idx = _col_ref_to_index(c_ref) if c_ref else None
+                        c_ref = elem.attrib.get("r") or ""
+                        col_letters = c_ref.rstrip("0123456789")
+                        col_idx: int | None = None
+                        if col_letters and col_letters.isalpha():
+                            try:
+                                col_idx = column_index_from_string(col_letters) - 1
+                            except ValueError:
+                                col_idx = None
                         if col_idx is None:
                             col_idx = current_col
                         current_col = col_idx + 1
@@ -584,9 +504,8 @@ def _count_uncached_formulas_stream(
                             child_local = _xml_local_name(child.tag)
                             if child_local == "f":
                                 has_formula = True
-                            elif child_local == "v":
-                                if child.text is not None and (child.text != "" or cell_type == "str"):
-                                    has_cached = True
+                            elif child_local == "v" and child.text is not None and (child.text != "" or cell_type == "str"):
+                                has_cached = True
                         if has_formula and not has_cached:
                             if col_idx < max_cols:
                                 missing_formulas += 1
@@ -600,72 +519,48 @@ def _count_uncached_formulas_stream(
     return missing_formulas, extra_cols_had_formula
 
 
-def _read_shared_strings_stream(nz: _NormalizedZip, budget: TextBudget) -> list[str]:
-    """Stream xl/sharedStrings.xml into memory while capping each string to the cell limit."""
-    if nz.get_info("xl/sharedStrings.xml") is None:
-        return []
-    strings: list[str] = []
-    in_si = False
-    rph_depth = 0
-    parts: list[str] = []
-    parts_len = 0
-    cap_plus_slack = budget.max_cell_chars + 1024
-
-    with nz.open("xl/sharedStrings.xml") as stream:
-        for event, elem in ET.iterparse(stream, events=("start", "end")):
-            local = _xml_local_name(elem.tag)
-            if event == "start":
-                if local == "si":
-                    in_si = True
-                    parts = []
-                    parts_len = 0
-                elif in_si and local == "rPh":
-                    rph_depth += 1
-            else:
-                if in_si and local == "rPh":
-                    rph_depth = max(0, rph_depth - 1)
-                elif in_si and rph_depth == 0 and local == "t":
-                    if elem.text and parts_len < cap_plus_slack:
-                        chunk = elem.text[: cap_plus_slack - parts_len]
-                        parts.append(chunk)
-                        parts_len += len(chunk)
-                elif local == "si":
-                    strings.append("".join(parts))
-                    in_si = False
-                    parts = []
-                    parts_len = 0
-                    elem.clear()
-    return strings
+def _strip_xlsx_styles(zf: zipfile.ZipFile) -> bytes:
+    """Copy an XLSX archive without xl/styles.xml so openpyxl can retry without broken styles."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for info in zf.infolist():
+            if normalize_archive_member_name(info.filename).lower() == "xl/styles.xml":
+                continue
+            zout.writestr(info.filename, zf.read(info))
+    return out.getvalue()
 
 
-def _extract_xlsx_via_xml_stream(
-    nz: _NormalizedZip,
-    sheet_infos: list[_XlsxSheetInfo],
-    budget: TextBudget,
+def _read_xlsx_workbook(
+    wb_values: Any,
+    zf: zipfile.ZipFile,
+    lookup: tuple[dict[str, zipfile.ZipInfo], dict[str, zipfile.ZipInfo]],
+    info_by_name: dict[str, tuple[str, bool, bool, int]],
+    column_index_from_string: Any,
+    initial_notes: list[str],
 ) -> tuple[str, list[str]]:
-    """Fallback streaming XLSX value reader used when styles cannot be parsed by openpyxl."""
-    shared_strings = _read_shared_strings_stream(nz, budget)
-
+    budget = TextBudget()
     sections: list[str] = []
-    notes: list[str] = ["Spreadsheet styles could not be read; dates may appear as numbers"]
+    notes = list(initial_notes)
     total_cells_read = 0
     cell_cap_hit = False
 
-    for info in sheet_infos:
-        safe_sheet = _sanitize_note_name(info.name) or "Sheet"
-        if info.state != "visible":
+    for sheet_name in wb_values.sheetnames:
+        ws_val = wb_values[sheet_name]
+        info = info_by_name.get(sheet_name)
+        safe_sheet = _sanitize_note_name(sheet_name) or "Sheet"
+
+        if getattr(ws_val, "sheet_state", "visible") != "visible":
             notes.append(f"Sheet {safe_sheet} is hidden")
 
-        if info.is_chartsheet:
+        if not hasattr(ws_val, "iter_rows") or (info is not None and info[1]):
             notes.append(f"Sheet {safe_sheet} is a chart sheet and was not read")
             continue
 
-        if info.has_comments:
-            notes.append(f"Sheet {safe_sheet} has comments that were not read")
-        if info.chart_count == 1:
-            notes.append(f"Sheet {safe_sheet} has 1 chart that was not read")
-        elif info.chart_count > 1:
-            notes.append(f"Sheet {safe_sheet} has {info.chart_count} charts that were not read")
+        if info is not None:
+            if info[2]:
+                notes.append(f"Sheet {safe_sheet} has comments that were not read")
+            if info[3] > 0:
+                notes.append(f"Sheet {safe_sheet} has {info[3]} chart{'s' if info[3] != 1 else ''} that {'was' if info[3] == 1 else 'were'} not read")
 
         if budget.exhausted:
             break
@@ -677,163 +572,117 @@ def _extract_xlsx_via_xml_stream(
             )
             continue
 
-        if not info.target_path or nz.get_info(info.target_path) is None:
-            raise UnsafeArchiveError("XLSX archive is malformed or unreadable.")
-
-        section_sep = 2 if sections else 0
-        header_line = budget.take(f"Sheet: {info.name}", sep_len=section_sep)
+        header_line = budget.take(f"Sheet: {sheet_name}", sep_len=2 if sections else 0)
         if header_line is None:
             break
+
         sheet_lines: list[str] = [header_line]
         non_empty_rows = 0
-        missing_formulas = 0
         cols_capped = False
         rows_capped = False
+        rows_scanned = 0
 
-        current_row_num = 0
-        rows_seen = 0
-        row_cells: dict[int, str] = {}
-        max_col_in_row = -1
-        current_col = 0
+        for row_idx, val_row in enumerate(ws_val.iter_rows(values_only=True), start=1):
+            if row_idx > MAX_XLSX_ROWS_PER_SHEET:
+                rows_capped = True
+                notes.append(
+                    f"Sheet {safe_sheet} exceeded {MAX_XLSX_ROWS_PER_SHEET} rows; "
+                    f"remaining rows were not read"
+                )
+                break
+            rows_scanned = row_idx
 
-        with nz.open(info.target_path) as stream:
-            for event, elem in ET.iterparse(stream, events=("start", "end")):
-                local = _xml_local_name(elem.tag)
-                if event == "start":
-                    if local == "row":
-                        rows_seen += 1
-                        r_attr = elem.attrib.get("r")
-                        if r_attr and r_attr.isdigit():
-                            current_row_num = int(r_attr)
-                        else:
-                            current_row_num += 1
-                        row_cells = {}
-                        max_col_in_row = -1
-                        current_col = 0
-                        if rows_seen > MAX_XLSX_ROWS_PER_SHEET or current_row_num > MAX_XLSX_ROWS_PER_SHEET:
-                            rows_capped = True
-                            notes.append(
-                                f"Sheet {safe_sheet} exceeded {MAX_XLSX_ROWS_PER_SHEET} rows; "
-                                f"remaining rows were not read"
-                            )
-                            break
-                    continue
+            if len(val_row) > MAX_XLSX_COLS_PER_ROW and any(
+                cell is not None for cell in val_row[MAX_XLSX_COLS_PER_ROW:]
+            ):
+                cols_capped = True
 
-                if local == "c":
-                    c_ref = elem.attrib.get("r")
-                    col_idx = _col_ref_to_index(c_ref) if c_ref else None
-                    if col_idx is None:
-                        col_idx = current_col
-                    current_col = col_idx + 1
+            formatted_cells: list[str] = []
+            pending_empty = 0
+            row_char_budget = max(0, budget.remaining - 1)
+            row_chars = 0
 
-                    cell_type = elem.attrib.get("t") or ""
-                    has_formula = False
-                    v_text: str | None = None
-                    is_parts: list[str] = []
-                    for child in elem:
-                        child_local = _xml_local_name(child.tag)
-                        if child_local == "f":
-                            has_formula = True
-                        elif child_local == "v":
-                            v_text = child.text
-                        elif child_local == "is":
-                            for sub in child.iter():
-                                if _xml_local_name(sub.tag) == "t" and sub.text:
-                                    is_parts.append(sub.text)
-
-                    cell_has_content = False
-                    formatted = ""
-                    if cell_type == "inlineStr":
-                        raw_inline = "".join(is_parts)
-                        if raw_inline:
-                            cell_has_content = True
-                            formatted = _format_xlsx_cell(raw_inline, budget)
-                    elif cell_type == "s":
-                        if v_text is not None and v_text.strip():
-                            cell_has_content = True
-                            try:
-                                idx = int(v_text.strip())
-                                raw_s = shared_strings[idx] if 0 <= idx < len(shared_strings) else ""
-                            except ValueError:
-                                raw_s = ""
-                            formatted = _format_xlsx_cell(raw_s, budget)
-                    elif cell_type == "b":
-                        if v_text is not None and v_text.strip():
-                            cell_has_content = True
-                            formatted = "True" if v_text.strip() == "1" else "False"
-                    elif cell_type in {"str", "e"}:
-                        if v_text is not None:
-                            cell_has_content = True
-                            formatted = _format_xlsx_cell(v_text, budget)
-                    else:
-                        if v_text is not None and v_text.strip():
-                            cell_has_content = True
-                            raw_num = v_text.strip()
-                            try:
-                                formatted = _format_xlsx_cell(float(raw_num), budget)
-                            except ValueError:
-                                formatted = _format_xlsx_cell(raw_num, budget)
-
-                    if col_idx >= MAX_XLSX_COLS_PER_ROW:
-                        if cell_has_content or has_formula:
-                            cols_capped = True
-                    else:
-                        if cell_has_content or has_formula:
-                            total_cells_read += 1
-                            if total_cells_read > MAX_XLSX_TOTAL_CELLS:
-                                cell_cap_hit = True
-                                notes.append(
-                                    f"Workbook exceeded {MAX_XLSX_TOTAL_CELLS} cells; "
-                                    f"remaining cells were not read"
-                                )
-                                elem.clear()
-                                break
-                        if has_formula and not cell_has_content:
-                            missing_formulas += 1
-                        elif formatted:
-                            row_cells[col_idx] = formatted
-                            if col_idx > max_col_in_row:
-                                max_col_in_row = col_idx
-                    elem.clear()
-                elif local == "row":
-                    if max_col_in_row >= 0:
-                        formatted_cells = [
-                            row_cells.get(i, "") for i in range(max_col_in_row + 1)
-                        ]
-                        while formatted_cells and formatted_cells[-1] == "":
-                            formatted_cells.pop()
-                        if formatted_cells:
-                            row_line = " | ".join(formatted_cells)
-                            taken = budget.take(row_line, sep_len=1)
-                            if taken:
-                                sheet_lines.append(taken)
-                                non_empty_rows += 1
-                            if budget.exhausted:
-                                elem.clear()
-                                break
-                    elem.clear()
-                    if cell_cap_hit or budget.exhausted:
+            for val_cell in val_row[:MAX_XLSX_COLS_PER_ROW]:
+                if val_cell is not None:
+                    total_cells_read += 1
+                    if total_cells_read > MAX_XLSX_TOTAL_CELLS:
+                        cell_cap_hit = True
+                        notes.append(
+                            f"Workbook exceeded {MAX_XLSX_TOTAL_CELLS} cells; "
+                            f"remaining cells were not read"
+                        )
                         break
+
+                cell_str = _format_xlsx_cell(val_cell, budget)
+                if not cell_str:
+                    pending_empty += 1
+                    continue
+                added_sep = (3 if formatted_cells else 0) + (3 * pending_empty)
+                if row_chars + added_sep + len(cell_str) > row_char_budget:
+                    avail = row_char_budget - row_chars - added_sep
+                    if avail > 0:
+                        if pending_empty:
+                            formatted_cells.extend([""] * pending_empty)
+                            pending_empty = 0
+                        formatted_cells.append(cell_str[:avail])
+                    budget.mark_exhausted()
+                    break
+                if pending_empty:
+                    formatted_cells.extend([""] * pending_empty)
+                    pending_empty = 0
+                formatted_cells.append(cell_str)
+                row_chars += added_sep + len(cell_str)
+
+            if formatted_cells:
+                row_line = " | ".join(formatted_cells)
+                if budget.exhausted:
+                    budget.used = min(budget.max_chars, budget.used + 1 + len(row_line))
+                    sheet_lines.append(row_line)
+                    non_empty_rows += 1
+                else:
+                    taken = budget.take(row_line, sep_len=1)
+                    if taken:
+                        sheet_lines.append(taken)
+                        non_empty_rows += 1
+
+            if cell_cap_hit or budget.exhausted:
+                break
+
+        formula_max_rows = (
+            rows_scanned
+            if (rows_capped or cell_cap_hit or budget.exhausted)
+            else MAX_XLSX_ROWS_PER_SHEET
+        )
+        missing_formulas = 0
+        if info is not None and info[0]:
+            missing_formulas, extra_formula_cols = _count_uncached_formulas_stream(
+                zf,
+                lookup,
+                info[0],
+                max_rows=max(formula_max_rows, 1) if not budget.exhausted else formula_max_rows,
+                max_cols=MAX_XLSX_COLS_PER_ROW,
+                column_index_from_string=column_index_from_string,
+            )
+            if extra_formula_cols:
+                cols_capped = True
 
         if cols_capped:
             notes.append(
                 f"Sheet {safe_sheet} had rows wider than {MAX_XLSX_COLS_PER_ROW} columns; "
                 f"extra cells were not read"
             )
-        if missing_formulas == 1:
-            notes.append(f"Sheet {safe_sheet} has 1 formula with no saved value")
-        elif missing_formulas > 1:
+        if missing_formulas > 0:
             notes.append(
-                f"Sheet {safe_sheet} has {missing_formulas} formulas with no saved value"
+                f"Sheet {safe_sheet} has {missing_formulas} formula{'s' if missing_formulas != 1 else ''} with no saved value"
             )
+        has_unreadable_objects = info is not None and (info[2] or info[3] > 0)
         if (
             non_empty_rows == 0
             and missing_formulas == 0
             and not cell_cap_hit
             and not rows_capped
             and not budget.exhausted
-            and not info.has_comments
-            and info.chart_count == 0
+            and not has_unreadable_objects
         ):
             notes.append(f"Sheet {safe_sheet} is empty")
 
@@ -849,212 +698,38 @@ def extract_xlsx_text(content: bytes) -> tuple[str, list[str]]:
     """Extract sheet names and cell rows from an XLSX workbook using a single workbook load."""
     validate_xlsx_archive(content)
     import openpyxl
+    from openpyxl.utils.cell import column_index_from_string
 
-    with _NormalizedZip(content) as nz:
-        sheet_infos = _inspect_xlsx_sheets(nz)
-        info_by_name = {info.name: info for info in sheet_infos}
-        openpyxl_bytes = nz.repacked_bytes() if nz.has_backslashes else content
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        lookup = _build_zip_lookup(zf)
+        info_by_name = _inspect_xlsx_sheets(zf, lookup)
 
-        wb_values = None
-        budget = TextBudget()
-        try:
-            wb_values = openpyxl.load_workbook(
-                io.BytesIO(openpyxl_bytes),
-                read_only=True,
-                data_only=True,
-            )
-        except UnsafeArchiveError:
-            raise
-        except Exception as exc:
-            # Openpyxl can fail on unusual LibreOffice colours/fonts in xl/styles.xml.
-            # Fall back to reading values directly from workbook/sharedStrings/sheet XML;
-            # only raise malformed if the sheets themselves cannot be read.
+        def _run_openpyxl(raw_bytes: bytes, initial_notes: list[str]) -> tuple[str, list[str]]:
+            wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
             try:
-                return _extract_xlsx_via_xml_stream(nz, sheet_infos, TextBudget())
-            except UnsafeArchiveError:
-                raise
-            except Exception as fallback_exc:
-                raise UnsafeArchiveError(
-                    "XLSX archive is malformed or unreadable."
-                ) from (fallback_exc or exc)
-
-        try:
-            sections: list[str] = []
-            notes: list[str] = []
-            total_cells_read = 0
-            cell_cap_hit = False
-
-            for sheet_name in wb_values.sheetnames:
-                ws_val = wb_values[sheet_name]
-                info = info_by_name.get(sheet_name)
-                safe_sheet = _sanitize_note_name(sheet_name) or "Sheet"
-
-                if getattr(ws_val, "sheet_state", "visible") != "visible":
-                    notes.append(f"Sheet {safe_sheet} is hidden")
-
-                if not hasattr(ws_val, "iter_rows") or (info is not None and info.is_chartsheet):
-                    notes.append(f"Sheet {safe_sheet} is a chart sheet and was not read")
-                    continue
-
-                if info is not None:
-                    if info.has_comments:
-                        notes.append(f"Sheet {safe_sheet} has comments that were not read")
-                    if info.chart_count == 1:
-                        notes.append(f"Sheet {safe_sheet} has 1 chart that was not read")
-                    elif info.chart_count > 1:
-                        notes.append(
-                            f"Sheet {safe_sheet} has {info.chart_count} charts that were not read"
-                        )
-
-                if budget.exhausted:
-                    break
-
-                if cell_cap_hit:
-                    notes.append(
-                        f"Sheet {safe_sheet} was not read because the workbook exceeded "
-                        f"{MAX_XLSX_TOTAL_CELLS} cells"
-                    )
-                    continue
-
-                section_sep = 2 if sections else 0
-                header_line = budget.take(f"Sheet: {sheet_name}", sep_len=section_sep)
-                if header_line is None:
-                    break
-
-                sheet_lines: list[str] = [header_line]
-                non_empty_rows = 0
-                cols_capped = False
-                rows_capped = False
-                rows_scanned = 0
-
-                for row_idx, val_row in enumerate(ws_val.iter_rows(values_only=True), start=1):
-                    if row_idx > MAX_XLSX_ROWS_PER_SHEET:
-                        rows_capped = True
-                        notes.append(
-                            f"Sheet {safe_sheet} exceeded {MAX_XLSX_ROWS_PER_SHEET} rows; "
-                            f"remaining rows were not read"
-                        )
-                        break
-                    rows_scanned = row_idx
-
-                    if len(val_row) > MAX_XLSX_COLS_PER_ROW:
-                        if any(cell is not None for cell in val_row[MAX_XLSX_COLS_PER_ROW:]):
-                            cols_capped = True
-
-                    val_slice = val_row[:MAX_XLSX_COLS_PER_ROW]
-                    formatted_cells: list[str] = []
-                    pending_empty = 0
-                    row_char_budget = max(0, budget.remaining - 1)
-                    row_chars = 0
-
-                    for val_cell in val_slice:
-                        if val_cell is not None:
-                            total_cells_read += 1
-                            if total_cells_read > MAX_XLSX_TOTAL_CELLS:
-                                cell_cap_hit = True
-                                notes.append(
-                                    f"Workbook exceeded {MAX_XLSX_TOTAL_CELLS} cells; "
-                                    f"remaining cells were not read"
-                                )
-                                break
-
-                        cell_str = _format_xlsx_cell(val_cell, budget)
-                        if not cell_str:
-                            pending_empty += 1
-                            continue
-                        added_sep = (3 if formatted_cells else 0) + (3 * pending_empty)
-                        if row_chars + added_sep + len(cell_str) > row_char_budget:
-                            avail = row_char_budget - row_chars - added_sep
-                            if avail > 0:
-                                if pending_empty:
-                                    formatted_cells.extend([""] * pending_empty)
-                                    pending_empty = 0
-                                formatted_cells.append(cell_str[:avail])
-                            budget.mark_exhausted()
-                            break
-                        if pending_empty:
-                            formatted_cells.extend([""] * pending_empty)
-                            pending_empty = 0
-                        formatted_cells.append(cell_str)
-                        row_chars += added_sep + len(cell_str)
-
-                    if formatted_cells:
-                        row_line = " | ".join(formatted_cells)
-                        if budget.exhausted:
-                            # Already truncated to fit remaining budget.
-                            budget.used = min(budget.max_chars, budget.used + 1 + len(row_line))
-                            sheet_lines.append(row_line)
-                            non_empty_rows += 1
-                        else:
-                            taken = budget.take(row_line, sep_len=1)
-                            if taken:
-                                sheet_lines.append(taken)
-                                non_empty_rows += 1
-
-                    if cell_cap_hit or budget.exhausted:
-                        break
-
-                formula_max_rows = (
-                    rows_scanned
-                    if (rows_capped or cell_cap_hit or budget.exhausted)
-                    else MAX_XLSX_ROWS_PER_SHEET
-                )
-                missing_formulas = 0
-                if info is not None and info.target_path:
-                    missing_formulas, extra_formula_cols = _count_uncached_formulas_stream(
-                        nz,
-                        info.target_path,
-                        max_rows=max(formula_max_rows, 1) if not budget.exhausted else formula_max_rows,
-                        max_cols=MAX_XLSX_COLS_PER_ROW,
-                    )
-                    if extra_formula_cols:
-                        cols_capped = True
-
-                if cols_capped:
-                    notes.append(
-                        f"Sheet {safe_sheet} had rows wider than {MAX_XLSX_COLS_PER_ROW} columns; "
-                        f"extra cells were not read"
-                    )
-                if missing_formulas == 1:
-                    notes.append(f"Sheet {safe_sheet} has 1 formula with no saved value")
-                elif missing_formulas > 1:
-                    notes.append(
-                        f"Sheet {safe_sheet} has {missing_formulas} formulas with no saved value"
-                    )
-                has_unreadable_objects = (
-                    info is not None and (info.has_comments or info.chart_count > 0)
-                )
-                if (
-                    non_empty_rows == 0
-                    and missing_formulas == 0
-                    and not cell_cap_hit
-                    and not rows_capped
-                    and not budget.exhausted
-                    and not has_unreadable_objects
-                ):
-                    notes.append(f"Sheet {safe_sheet} is empty")
-
-                sections.append("\n".join(sheet_lines))
-                if budget.exhausted:
-                    break
-
-            budget.add_notes(notes)
-            return "\n\n".join(sections), _finalize_notes(notes)
-        except UnsafeArchiveError:
-            raise
-        except Exception as exc:
-            try:
-                return _extract_xlsx_via_xml_stream(nz, sheet_infos, TextBudget())
-            except UnsafeArchiveError:
-                raise
-            except Exception:
-                raise UnsafeArchiveError("XLSX archive is malformed or unreadable.") from exc
-        finally:
-            if wb_values is not None:
+                return _read_xlsx_workbook(wb, zf, lookup, info_by_name, column_index_from_string, initial_notes)
+            finally:
                 try:
-                    wb_values.close()
+                    wb.close()
                 except Exception:
                     pass
+
+        try:
+            return _run_openpyxl(content, [])
+        except UnsafeArchiveError:
+            raise
+        except Exception as exc:
+            if _zip_info(lookup, "xl/styles.xml") is not None:
+                try:
+                    return _run_openpyxl(
+                        _strip_xlsx_styles(zf),
+                        ["Spreadsheet styles could not be read; dates may appear as numbers"],
+                    )
+                except UnsafeArchiveError:
+                    raise
+                except Exception as retry_exc:
+                    raise UnsafeArchiveError("XLSX archive is malformed or unreadable.") from retry_exc
+            raise UnsafeArchiveError("XLSX archive is malformed or unreadable.") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1085,18 +760,20 @@ def _extract_text_frame_lines(text_frame: Any) -> list[str]:
 
 
 def _extract_smartart_lines(
-    nz: _NormalizedZip,
+    zf: zipfile.ZipFile,
+    lookup: tuple[dict[str, zipfile.ZipInfo], dict[str, zipfile.ZipInfo]],
     diagram_path: str,
     budget: TextBudget,
 ) -> list[str]:
     """Stream SmartArt XML (ppt/diagrams/data*.xml) to extract paragraph text."""
-    if not diagram_path or nz.get_info(diagram_path) is None:
+    info = _zip_info(lookup, diagram_path) if diagram_path else None
+    if info is None:
         return []
     lines: list[str] = []
     in_para = False
     para_parts: list[str] = []
     try:
-        with nz.open(diagram_path) as stream:
+        with zf.open(info) as stream:
             for event, elem in ET.iterparse(stream, events=("start", "end")):
                 if budget.exhausted:
                     break
@@ -1128,10 +805,10 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
     from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE_TYPE
 
-    with _NormalizedZip(content) as nz:
-        pptx_bytes = nz.repacked_bytes() if nz.has_backslashes else content
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        lookup = _build_zip_lookup(zf)
         try:
-            prs = Presentation(io.BytesIO(pptx_bytes))
+            prs = Presentation(io.BytesIO(content))
             sections: list[str] = []
             notes: list[str] = []
             budget = TextBudget()
@@ -1153,7 +830,7 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                     break
 
                 slide_part_path = str(getattr(slide.part, "partname", "") or "").lstrip("/")
-                slide_rels = nz.parse_rels(slide_part_path) if slide_part_path else []
+                slide_rels = _parse_ooxml_rels(zf, lookup, slide_part_path) if slide_part_path else []
                 smartart_paths: list[str] = []
                 comment_rels = 0
                 rel_chart_count = 0
@@ -1244,7 +921,7 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                 for diagram_path in smartart_paths:
                     if budget.exhausted:
                         break
-                    for line in _extract_smartart_lines(nz, diagram_path, budget):
+                    for line in _extract_smartart_lines(zf, lookup, diagram_path, budget):
                         _add_body_line(line)
 
                 slide_lines.extend(body_lines)

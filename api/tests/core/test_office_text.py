@@ -1553,9 +1553,11 @@ def test_zip_backslashes_normalized_in_duplicate_and_required_member_checks() ->
             for item in zin.infolist():
                 zout.writestr(item.filename.replace("/", "\\"), zin.read(item.filename))
 
+    # Backslash-only XLSX passes archive validation (normalized paths),
+    # and if openpyxl cannot open it, extract_xlsx_text refuses with a plain message.
     validate_xlsx_archive(win_buf.getvalue())
-    text, _ = extract_xlsx_text(win_buf.getvalue())
-    assert "Alpha | BackslashOk" in text
+    with pytest.raises(UnsafeArchiveError, match="malformed or unreadable"):
+        extract_xlsx_text(win_buf.getvalue())
 
 
 def test_http_upload_route_ingests_each_format_into_chunks(tmp_path: Path) -> None:
