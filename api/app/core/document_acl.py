@@ -16,6 +16,7 @@ import logging
 import os
 import tempfile
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,6 +42,18 @@ def resolve_acl_defaults(auth_enabled: bool) -> tuple[bool, bool]:
     default_public = _env_flag("AUTORAG_ACL_DEFAULT_PUBLIC", True)
     new_doc_public = _env_flag("AUTORAG_ACL_NEW_DOC_PUBLIC", not auth_enabled)
     return default_public, new_doc_public
+
+
+class DamagedACLFileError(RuntimeError):
+    """The access file is there but can't be trusted, so nothing may be read by it."""
+
+
+def _names(data: dict[str, Any], field_name: str) -> list[str]:
+    # A bare string would pass every ``in`` check a list passes.
+    names = data.get(field_name, [])
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise ValueError(f"{field_name} is not a list of names")
+    return names
 
 
 @dataclass
@@ -126,11 +139,13 @@ class DocumentACL:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DocumentACL:
+        if not isinstance(data["owner"], str):
+            raise ValueError("owner is not a name")
         return cls(
             document_id=data["document_id"],
             owner=data["owner"],
-            readers=data.get("readers", []),
-            writers=data.get("writers", []),
+            readers=_names(data, "readers"),
+            writers=_names(data, "writers"),
             created_at=datetime.fromisoformat(data["created_at"]) if "created_at" in data else datetime.now(UTC),
             updated_at=datetime.fromisoformat(data["updated_at"]) if "updated_at" in data else datetime.now(UTC),
             metadata=data.get("metadata", {}),
@@ -165,26 +180,36 @@ class ACLStore:
         self._load()
 
     def _load(self) -> None:
-        """Load ACLs from disk."""
-        if self._path.exists():
-            try:
-                with open(self._path) as f:
-                    data = json.load(f)
-                self._acls = {
-                    doc_id: DocumentACL.from_dict(acl)
-                    for doc_id, acl in data.items()
-                }
-            except Exception as e:
-                logger.warning(f"Failed to load ACLs: {e}")
-                self._acls = {}
+        """Load ACLs from disk, all of them or none.
+
+        A document without an ACL is public by default, so a file that can't be
+        read in full stops the service. There is then no store to save with,
+        which also keeps the damaged file as it is.
+        """
+        try:
+            with open(self._path) as f:
+                data = json.load(f)
+            self._acls = {doc_id: DocumentACL.from_dict(acl) for doc_id, acl in data.items()}
+        except FileNotFoundError as e:
+            if self._path.is_symlink():
+                raise DamagedACLFileError(
+                    f"The access file {self._path} is a link to a file that is not there. It says who may read each "
+                    "document, so JR AutoRAG will not start without it."
+                ) from e
+        except Exception as e:
+            raise DamagedACLFileError(
+                f"The access file {self._path} is damaged or can't be read ({type(e).__name__}: {e}). It says who may "
+                "read each document, so JR AutoRAG will not start without it and has not changed it. Repair it or "
+                "put back a copy from a backup, then start again. Removing it drops every rule in it, and documents "
+                "without a rule are open to every key unless AUTORAG_ACL_DEFAULT_PUBLIC=false."
+            ) from e
 
     def _save(self, acls: dict[str, DocumentACL]) -> None:
         """Save ACLs to disk.
 
-        Written to a temporary file and renamed over the old one. A reader, or
-        a restart after a failed write, never sees a truncated file: a file
-        that cannot be read loads as no ACLs, which makes documents public
-        under the default.
+        Written to a temporary file, flushed to the disk and renamed over the
+        old one. A reader, or a restart after a failed write or a power cut,
+        never sees a truncated file, which would stop the service.
         """
         self._path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self._path.parent, prefix=".document_acls-", suffix=".json")
@@ -195,6 +220,8 @@ class ACLStore:
                     f,
                     indent=2,
                 )
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, self._path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
@@ -216,6 +243,12 @@ class ACLStore:
                 self._replace({key: acl for key, acl in self._acls.items() if key != document_id})
                 return True
             return False
+
+    def delete_all(self, document_ids: Iterable[str]) -> None:
+        """Delete the ACLs of these documents in one write."""
+        gone = set(document_ids)
+        with self._write_lock:
+            self._replace({key: acl for key, acl in self._acls.items() if key not in gone})
 
     def clear(self) -> None:
         """Delete all ACLs."""
@@ -411,6 +444,7 @@ def get_acl_enforcer(default_public: bool | None = None) -> ACLEnforcer:
 
 
 __all__ = [
+    "DamagedACLFileError",
     "DocumentACL",
     "ACLStore",
     "ACLEnforcer",

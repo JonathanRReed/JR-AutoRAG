@@ -375,7 +375,14 @@ class DocumentStore:
         metadata: dict[str, str] | None = None,
         on_duplicate: str = "reject",
         original_pdf: bytes | None = None,
+        before_store: Callable[[str], None] | None = None,
     ) -> Document:
+        """Store a document.
+
+        ``before_store`` gets the document's id before anyone can read it. The
+        access rule is written there: a document without one can be read by all.
+        If it raises, nothing is stored.
+        """
         normalized = self._normalize_title(title)
         if not normalized:
             raise ValueError("Document title cannot be empty")
@@ -393,6 +400,8 @@ class DocumentStore:
             meta.setdefault("created_at", now)
             meta["updated_at"] = now
             doc = Document(id=doc_id, title=title, text=text, metadata=meta)
+            if before_store is not None:
+                before_store(doc.id)
             try:
                 self._write_doc(doc, replace_pdf=True, original_pdf=original_pdf)
             except sqlite3.IntegrityError:
@@ -403,6 +412,8 @@ class DocumentStore:
                 if not existing_id:
                     raise
                 doc.id = existing_id
+                if before_store is not None:
+                    before_store(doc.id)
                 self._write_doc(doc, replace_pdf=True, original_pdf=original_pdf)
             self._docs[doc.id] = doc
             self._title_index[normalized] = doc.id
@@ -545,8 +556,10 @@ class DocumentStore:
                 del self._title_index[self._normalize_title(doc.title)]
             return True
 
-    def clear(self) -> None:
+    def clear(self) -> list[str]:
+        """Delete every document and return the ids that were deleted."""
         with self._lock:
+            deleted = [str(row["id"]) for row in self._conn.execute("SELECT id FROM documents")]
             self._conn.execute("DELETE FROM documents")
             self._conn.execute("DELETE FROM document_trust")
             self._conn.execute("DELETE FROM document_scans")
@@ -563,6 +576,7 @@ class DocumentStore:
             if self._legacy_json_path and self._legacy_json_path.exists():
                 with contextlib.suppress(Exception):
                     self._legacy_json_path.unlink()
+            return deleted
 
     def _current_text(self, doc_id: str) -> str | None:
         row = self._conn.execute("SELECT text FROM documents WHERE id = ?", (doc_id,)).fetchone()
