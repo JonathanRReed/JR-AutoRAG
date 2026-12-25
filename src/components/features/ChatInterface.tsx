@@ -298,7 +298,7 @@ const HistoryItem = ({
                     )}
                     {isAssistant && historyNotSent && historyNotSent !== "screening" && (
                         <p className="px-1 text-xs text-muted-foreground" data-testid="history-not-used">
-                            The earlier turns of this chat were not sent to the model with this question.
+                            The earlier turns of this chat were not sent to the model with this question{historyNotSent === "too_long" ? ", because the last one was too long to fit" : ""}.
                         </p>
                     )}
                 </div>

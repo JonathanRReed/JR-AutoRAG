@@ -218,12 +218,13 @@ class QueryResponse(BaseModel):
             "request carried no history."
         ),
     )
-    history_not_sent_reason: Literal["screening", "no_generation_call"] | None = Field(
+    history_not_sent_reason: Literal["screening", "too_long", "no_generation_call"] | None = Field(
         default=None,
         description=(
             "Why the earlier turns were not sent, when history_sent is false: "
             "'screening' (no earlier answer passed its proof, "
-            "or screening changed while the request ran), 'no_generation_call' (the answer came from the "
+            "or screening changed while the request ran), 'too_long' (the newest turn did not fit beside the "
+            "passages), 'no_generation_call' (the answer came from the "
             "cache, or from a path that sends no history to a model). Null otherwise."
         ),
     )

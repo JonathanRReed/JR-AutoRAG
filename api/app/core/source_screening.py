@@ -275,6 +275,7 @@ class ScreeningReport:
     history_left_out: bool = False
     # Set once a generation call of the request has received the history.
     history_sent: bool = False
+    history_too_long: bool = False
     # Optional cohort-level diversity & poisoning cluster summary.
     cohort_security: dict[str, Any] | None = None
 

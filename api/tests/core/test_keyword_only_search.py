@@ -185,3 +185,24 @@ def test_keyword_only_cached_answer_is_not_reused_after_embedder_returns(app):
     assert not after.get("from_cache")
     assert after["answer"] == GOOD
     assert "grounding" not in after
+
+
+def test_a_comparison_with_one_stopped_search_is_not_answered_from_the_other_half(app, monkeypatch):
+    add_embedder(app)
+    gatherer = app.container.orchestrator._gatherer
+    gather, stopped = gatherer.gather, []
+
+    async def second_is_stopped(*args, **kwargs):
+        evidence = await gather(*args, **kwargs)
+        if kwargs.get("document_ids") and evidence.chunks and not stopped:
+            stopped.append(True)
+            evidence.chunks = []
+            evidence.cache_info["index_changed"] = "retrieval_aborted"
+        return evidence
+
+    monkeypatch.setattr(gatherer, "gather", second_is_stopped)
+    ids = [doc.id for doc in app.container.document_store.list()][:2]
+    result = app.ask("Compare the rules on days in both documents.", document_ids=ids)
+    assert stopped
+    assert [role for role, _ in app.model.calls if role == "answer"] == []
+    assert result["answered"] is False and "updated" in result["answer"]

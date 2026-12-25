@@ -744,7 +744,7 @@ export type ChatTurn = {
     history_not_sent?: HistoryNotSentReason;
 };
 
-export type HistoryNotSentReason = "screening" | "no_generation_call";
+export type HistoryNotSentReason = "screening" | "too_long" | "no_generation_call";
 
 export type ChatQueryFailure = {
     question: string;

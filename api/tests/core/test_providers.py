@@ -331,3 +331,23 @@ async def test_stream_with_a_finish_reason_and_no_end_mark_counts_as_complete():
     lm = LMStudioProvider("http://localhost:1234", "m")
     assert [t async for t in lm.chat_stream([{"role": "user", "content": "hi"}])] == ["Done"]
     assert lm.last_finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_an_empty_finish_reason_does_not_end_a_stream():
+    respx.post("http://localhost:1234/v1/chat/completions").mock(
+        return_value=httpx.Response(200, text='data: {"choices":[{"delta":{"content":"Half"},"finish_reason":""}]}\n\n')
+    )
+    with pytest.raises(ProviderError):
+        [t async for t in LMStudioProvider("http://localhost:1234", "m").chat_stream([{"role": "user", "content": "hi"}])]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_ollamas_last_line_may_leave_out_the_message_after_text():
+    respx.post("http://localhost:11434/api/chat").mock(
+        return_value=httpx.Response(200, text='{"message":{"content":"Hi"},"done":false}\n{"done":true,"done_reason":"stop"}\n')
+    )
+    ollama = OllamaProvider("http://localhost:11434", "m")
+    assert [t async for t in ollama.chat_stream([{"role": "user", "content": "hi"}])] == ["Hi"]

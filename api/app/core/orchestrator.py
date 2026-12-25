@@ -1378,6 +1378,8 @@ class Orchestrator:
             if not history_sent:
                 if not history or history_note.get("left_out"):
                     history_not_sent_reason = "screening"
+                elif history_note.get("too_long"):
+                    history_not_sent_reason = "too_long"
                 else:
                     # A cache hit, or a path that sends no history to a model.
                     history_not_sent_reason = "no_generation_call"
@@ -1469,6 +1471,7 @@ class Orchestrator:
             if report.history_left_out:
                 history_note["left_out"] = True
             history_note["sent"] = report.history_sent
+            history_note["too_long"] = report.history_too_long
         self._register_screened_sources(redactor, report)
         return self._attach_screening(result, report)
 
@@ -1772,7 +1775,8 @@ class Orchestrator:
 
         self._stop_if_cancelled(req)
         found, search_stats = await self._search(req, plan, comparison_ids, routing)
-        if not found and req.search_aborted:
+        if req.search_aborted:
+            # Also when only one of several searches was stopped: half a comparison is not an answer.
             return self._index_updating_response(req)
         chunks, retrieval = await self._read_results(req, plan, found, routing, search_stats)
         report = current_screening_report() or ScreeningReport()
@@ -2375,21 +2379,31 @@ class Orchestrator:
                     )
                     for chunk in chunks
                 ]
-            repeated: list[EvidenceChunk] = []
-            if cfg.compression and chunks:
-                compressed = self._compressor.compress(
-                    chunks, query=req.query, strategy="extractive", redact=req.redactor.text,
-                )
-                passages, citations = compressed.passages, compressed.citations
-                by_id = {chunk.id: chunk for chunk in chunks}
-                shown = [by_id[passage["chunk_id"]] for passage in passages]
-                shown_ids = {chunk.id for chunk in shown}
-                left_out = [chunk for chunk in chunks if chunk.id not in shown_ids]
-            else:
-                shown, repeated, left_out = pack_evidence(chunks, cfg.target_tokens)
-                passages, citations = self._compressor.format_passages(shown, redact=req.redactor.text)
+            room = self._room_for_evidence(req)
+            budget = max(1, min(cfg.target_tokens, room // CHARS_PER_TOKEN))
+            while True:
+                repeated: list[EvidenceChunk] = []
+                if cfg.compression and chunks:
+                    compressed = self._compressor.compress(
+                        chunks, query=req.query, max_tokens=budget, strategy="extractive", redact=req.redactor.text,
+                    )
+                    passages, citations = compressed.passages, compressed.citations
+                    by_id = {chunk.id: chunk for chunk in chunks}
+                    shown = [by_id[passage["chunk_id"]] for passage in passages]
+                    shown_ids = {chunk.id for chunk in shown}
+                    left_out = [chunk for chunk in chunks if chunk.id not in shown_ids]
+                else:
+                    shown, repeated, left_out = pack_evidence(chunks, budget)
+                    passages, citations = self._compressor.format_passages(shown, redact=req.redactor.text)
+                # The label line of each passage takes room too. The best passage always stays.
+                framed = render_evidence_block(
+                    passages, new_boundary(), datamark_unverified=cfg.datamark_unverified_evidence)
+                over = len(framed.encode()) - room
+                if over <= 0 or len(passages) <= 1:
+                    break
+                budget = max(1, budget - over // CHARS_PER_TOKEN - 1)
             step.details = {
-                "budget_tokens": cfg.target_tokens,
+                "budget_tokens": budget,
                 "estimated_tokens": sum(len(passage["body"]) for passage in passages) // CHARS_PER_TOKEN,
                 "passages": len(passages),
                 "compressed": bool(cfg.compression),
@@ -2398,22 +2412,40 @@ class Orchestrator:
             }
         return shown, passages, citations
 
+    def _prompt_bytes(self) -> int:
+        """The most the whole prompt may take."""
+        return max(0, int(self._config.retrieval.max_context_tokens)) * CHARS_PER_TOKEN
+
+    @staticmethod
+    def _earlier_turns(req: AnswerRequest) -> list[dict[str, str]]:
+        return [
+            {"role": turn["role"], "content": turn["content"]}
+            for turn in req.history or []
+            if turn.get("role") in ("user", "assistant") and turn.get("content")
+        ]
+
+    def _room_for_evidence(self, req: AnswerRequest) -> int:
+        """Bytes left for the passages after the rules, the question and up to a quarter of earlier turns."""
+        whole = self._prompt_bytes()
+        rules = system_prompt(
+            new_boundary(), datamark_unverified=self._config.retrieval.datamark_unverified_evidence,
+            sources_disagree=True,
+        )
+        earlier = sum(len(turn["content"].encode()) for turn in self._earlier_turns(req))
+        earlier += len(req.memory_context.encode())
+        return max(0, whole - len(rules.encode()) - len(user_prompt(req.query, "").encode()) - min(whole // 4, earlier))
+
     def _fit_earlier_turns(
         self,
         req: AnswerRequest,
         required_bytes: int,
     ) -> tuple[str | None, list[dict[str, str]], int]:
         """Keep the newest whole history turns and memory within a quarter of the context budget."""
-        max_tokens = getattr(getattr(self._config, "retrieval", None), "max_context_tokens", 4096)
-        budget_bytes = max(0, int(max_tokens)) * CHARS_PER_TOKEN
+        budget_bytes = self._prompt_bytes()
         remaining = max(0, budget_bytes - required_bytes)
         history_room = min(budget_bytes // 4, remaining)
 
-        eligible = [
-            {"role": turn["role"], "content": turn["content"]}
-            for turn in req.history or []
-            if turn.get("role") in ("user", "assistant") and turn.get("content")
-        ]
+        eligible = self._earlier_turns(req)
         kept_reversed: list[dict[str, str]] = []
         used = 0
         for turn in reversed(eligible):
@@ -2470,12 +2502,9 @@ class Orchestrator:
         # and the trace say so.
         screening_moved = self._screening_changed_during_request()
         report = current_screening_report()
-        if req.history and report is not None:
-            if screening_moved:
-                report.history_left_out = True
-                report.history_turns_withheld += sum(turn.get("role") == "assistant" for turn in req.history)
-            else:
-                report.history_sent = True
+        if req.history and report is not None and screening_moved:
+            report.history_left_out = True
+            report.history_turns_withheld += sum(turn.get("role") == "assistant" for turn in req.history)
         turns_omitted = 0
         if not screening_moved:
             required_bytes = len(sys_text.encode()) + len(usr_text.encode())
@@ -2483,6 +2512,9 @@ class Orchestrator:
             if memory_text:
                 messages.append({"role": "system", "content": memory_text})
             messages.extend(kept_turns)
+            if report is not None:
+                report.history_sent = bool(kept_turns)
+                report.history_too_long = turns_omitted > 0 and not kept_turns
         messages.append({"role": "user", "content": usr_text})
         return await self._write(
             req,

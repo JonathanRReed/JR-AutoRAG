@@ -36,6 +36,8 @@ With the shipped settings, a feature called FLARE sat between your question and 
 - **Follow-up questions.** The earlier turns of the chat now reach the model and the search, so "and who do they ask for it?" is answered about the thing you just asked about. Before, a new install, Thorough and Ultra Accurate dropped them. An earlier answer still has to pass the screening proof first.
 - **Lists and tables.** Line breaks are kept. FLARE joined every sentence with a space, which turned a list or a table into one long line.
 - **Only documents the search found.** When the search result looked weak, the model was also given an overview of every document in the library. It now gets an overview only of documents the search found.
+- **The prompt keeps to its limit.** Passages, rules, the question and up to a quarter of earlier turns share `max_context_tokens`. When the last turn of a chat is too long to fit, the answer says that it was left out, and `history_not_sent_reason` is `too_long`.
+- **Half a comparison is not an answer.** When the index changes during one of its searches, the app asks you to try again in a moment, and keeps nothing.
 - **A year in brackets is not a source.** `[2024]` in an answer was read as a citation of source 2024 and reported as a broken one. A source number has at most three digits.
 - **Old settings still load.** A saved `flare_generation` is ignored. `metrics.flare_retrievals`, the FLARE trigger rate in the monitoring endpoints and the `flare_generation` value of `history_not_sent_reason` are gone.
 

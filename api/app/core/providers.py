@@ -513,7 +513,7 @@ class _HTTPProvider(LLMProvider):
                         if not isinstance(first, dict):
                             raise ProviderError(f"{error_prefix} returned an invalid choice.")
                         saw_choice = True
-                        if first.get("finish_reason") is not None:
+                        if first.get("finish_reason"):  # Some servers send "" while they are still writing.
                             finish_reason = str(first["finish_reason"])
                         delta = first.get("delta")
                         if delta is not None:
@@ -650,7 +650,7 @@ class OllamaProvider(_HTTPProvider):
         }
         url = f"{self.base_url}/api/chat"
         headers = self._get_headers()
-        saw_done = False
+        saw_done = saw_message = False
         done_reason: Any = None
         try:
             timeout = _build_timeout(_get_timeout("JR_PROVIDER_STREAM_TIMEOUT", DEFAULT_STREAM_TIMEOUT))
@@ -673,11 +673,13 @@ class OllamaProvider(_HTTPProvider):
                     if data.get("done") is True:
                         saw_done = True
                         done_reason = data.get("done_reason")
-                        content = _message_text(data.get("message"), "Ollama returned no reply message.")
-                        if content:
-                            yield content
+                        if "message" in data or not saw_message:
+                            content = _message_text(data.get("message"), "Ollama returned no reply message.")
+                            if content:
+                                yield content
                         break
                     if "message" in data:
+                        saw_message = True
                         content = _message_text(data.get("message"), "Ollama returned no reply message.")
                         if content:
                             yield content

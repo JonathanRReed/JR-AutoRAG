@@ -59,7 +59,8 @@ _DO_NEG_NEAR_GAP = (
 # "The documents do not say", "I cannot answer this", "not available in the knowledge base".
 _REFUSAL_RE = re.compile(
     rf"\bI\s+(?:(?:cannot|can't|could not|couldn't)\s+(?:answer|find|determine|locate)"
-    rf"|(?:am|was|'m)\s+unable\s+to\s+(?:answer|find|determine|locate))\b"
+    rf"|(?:am|was)\s+unable\s+to\s+(?:answer|find|determine|locate))\b"
+    rf"|\bI'm\s+unable\s+to\s+(?:answer|find|determine|locate)\b"
     rf"|{_SOURCES}(?:\s+\w+){{0,2}}\s+{_DO_NEG_NEAR_GAP}"
     rf"|{_NEG_NEAR_GAP}[^.]*\b(?:in|by|from|within)\s+{_SOURCES}",
     re.IGNORECASE,
@@ -118,6 +119,7 @@ class HallucinationFirewall:
     _NO_SPACE_SCRIPT_RE = re.compile(
         r"[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u0e00-\u0e7f]+"
     )
+    _ARABIC_VOWEL_SIGNS_RE = re.compile(r"[\u064b-\u065f\u0670\u0640]")  # Usually left out, and never needed to tell words apart here.
     _TOKEN_RE = re.compile(r"\b[^\W_]+(?:[./%-][^\W_]+)*%?")
     # Leading +/- is treated as a sign only after start-of-string or delimiter
     # whitespace/punctuation so hyphenated ranges like "5-10" or "5%-10%" parse
@@ -149,6 +151,7 @@ class HallucinationFirewall:
     _TABLE_SEPARATOR_RE = re.compile(
         r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$|^\s*\|\s*:?-{3,}:?\s*\|\s*$"
     )
+    _LEADING_MARKERS_RE = re.compile(r"(?:\[(?:Source:\s*)?\d{1,3}(?:\s*[-–,]\s*\d{1,3})*\]\s*)+")
     _CITATION_PATTERNS = (
         ("ref", re.compile(r"\(Doc:\s*([^\)]+)\)")),
         ("ref", re.compile(r"\(Source:\s*([^\)]+)\)")),
@@ -174,7 +177,7 @@ class HallucinationFirewall:
 
     def _tokenize(self, text: str) -> set[str]:
         """Tokenize Unicode words, no-space script character pairs, and numeric tokens."""
-        normalized = unicodedata.normalize("NFC", text).lower()
+        normalized = self._ARABIC_VOWEL_SIGNS_RE.sub("", unicodedata.normalize("NFC", text)).lower()
         result: set[str] = set()
         for match in self._NO_SPACE_SCRIPT_RE.finditer(normalized):
             run = match.group(0)
@@ -296,11 +299,19 @@ class HallucinationFirewall:
         return not remainder.strip(" \t\r\n.,;:!?")
 
     def _merge_trailing_citations(self, parts: list[str]) -> list[str]:
-        """Attach a standalone citation marker to the sentence before it."""
+        """Give a citation marker that follows a sentence's full stop to that sentence."""
         merged: list[str] = []
         idx = 0
         while idx < len(parts):
             part = parts[idx]
+            if idx % 2 == 0 and len(merged) >= 2 and "\n" not in merged[-1]:
+                # "It is 30 days. [1] Shipping ..." cites the first sentence, unless that one has its own
+                # marker: then the answer puts its markers in front.
+                leading = self._LEADING_MARKERS_RE.match(part)
+                if leading and leading.end() < len(part) and merged[-2].strip() and not self._has_citation(merged[-2]):
+                    merged[-2] = f"{merged[-2]}{merged[-1]}{leading.group(0).rstrip()}"
+                    merged[-1] = leading.group(0)[len(leading.group(0).rstrip()):] or " "
+                    part = part[leading.end():]
             if (
                 idx % 2 == 0
                 and len(merged) >= 2
@@ -448,6 +459,7 @@ class HallucinationFirewall:
         refusals = 0
         skipped_count = 0
         in_table = False
+        header_terms: set[str] = set()
         per_sentence_details: list[dict] = []
         claim_verifications: list[dict] = []
         cleaned_parts: list[str] = list(parts)
@@ -467,6 +479,7 @@ class HallucinationFirewall:
             ):
                 if self._tokenize(sentence):
                     skipped_count += 1
+                header_terms = self._terms(sentence)
                 continue
             if in_table and "|" not in sentence:
                 in_table = False
@@ -488,6 +501,8 @@ class HallucinationFirewall:
             has_citation = bool(citations)
             clean_sentence = self._strip_citations(sentence, citations) if has_citation else sentence
             sentence_terms = self._terms(clean_sentence)
+            if in_table and sentence_terms and not self._has_word_term(sentence_terms):
+                sentence_terms |= header_terms  # A row of numbers says something only under its headings.
             claim_numbers = self._extract_numeric_tokens(clean_sentence)
             claim_negated = self._is_negated(clean_sentence)
 

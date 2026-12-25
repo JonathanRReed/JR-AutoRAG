@@ -333,3 +333,24 @@ def test_conversation_memory_changes_cache_scope_without_history(start):
     second_2023 = app.ask("And in 2023?", conversation_id=conv)
     assert not second_2023.get("from_cache")
     assert "Globex" in second_2023["answer"]
+
+
+@pytest.mark.parametrize("compression", [False, True])
+def test_passages_leave_room_for_the_rules_and_the_last_turns(start, compression):
+    app = start()
+    app.container.orchestrator._config.retrieval.max_context_tokens = 1024
+    app.container.orchestrator._config.retrieval.target_tokens = 1600
+    app.container.orchestrator._config.retrieval.compression = compression
+    history = [{"role": "user", "content": "How long is parental leave?"}]
+    result = app.ask("Which rules cover annual leave, hotel costs, incidents, passwords and backups?", history=history)
+    assert len(app.prompt().encode()) <= 1024 * 4
+    assert "How long is parental leave?" in app.prompt()
+    assert result["history_sent"] is True
+
+
+def test_history_that_did_not_fit_is_not_called_sent(start):
+    app = start()
+    app.container.orchestrator._config.retrieval.max_context_tokens = 1024
+    result = app.ask(LEAVE, history=[{"role": "user", "content": "x" * 6000}])
+    assert result["history_sent"] is False
+    assert result["history_not_sent_reason"] == "too_long"

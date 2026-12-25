@@ -377,3 +377,40 @@ def test_markdown_table_header_row_is_not_a_claim_and_data_rows_are():
     ]
     assert result.total_claims == 3
     assert result.verified_claims == 1
+
+
+def test_a_marker_after_the_full_stop_belongs_to_the_sentence_before():
+    refunds, shipping = "Refunds take 30 days.", "Shipping takes 5 business days."
+    result = verify("Refunds take 30 days. [1] Shipping takes 5 business days. [2]", refunds, shipping)
+    assert [claim["status"] for claim in result.claim_verifications] == ["supported", "supported"]
+    # The first sentence cites the wrong passage, and the second must not hide that.
+    result = verify("Refunds take 30 days. [2] Shipping takes 5 business days. [2]", refunds, shipping)
+    assert [claim["status"] for claim in result.claim_verifications] == ["unsupported", "supported"]
+
+
+def test_markers_in_front_stay_with_their_own_sentence():
+    refunds, shipping = "Refunds take 30 days.", "Shipping takes 5 business days."
+    for answer in ("[1] Refunds take 30 days. [2] Shipping takes 5 business days.",
+                   "[1] Refunds take 30 days.\n[2] Shipping takes 5 business days."):
+        result = verify(answer, refunds, shipping)
+        assert [claim["status"] for claim in result.claim_verifications] == ["supported", "supported"]
+
+
+@pytest.mark.parametrize(("row", "status"), [
+    ("| 2023 | $100M | 50% [1] |", "supported"),
+    ("| 2023 | $900M | 50% [1] |", "unsupported"),
+])
+def test_a_table_row_of_numbers_is_read_with_its_headings(row, status):
+    result = verify(f"| Year | Revenue | Margin |\n|---|---|---|\n{row}", "In the year 2023 revenue was $100M and the margin was 50%.")
+    assert [claim["status"] for claim in result.claim_verifications] == [status]
+
+
+def test_im_unable_is_a_refusal():
+    assert verify("I'm unable to find the refund limit in the documents.", "Leave is 25 days.").declined
+
+
+def test_arabic_with_and_without_vowel_signs_is_the_same_word():
+    plain = "\u0645\u062f\u0629 \u0627\u0644\u0625\u062c\u0627\u0632\u0629 \u0627\u0644\u0633\u0646\u0648\u064a\u0629 25 \u064a\u0648\u0645\u0627"
+    marked = ("\u0645\u064f\u062f\u0651\u064e\u0629\u064f \u0627\u0644\u0625\u0650\u062c\u064e\u0627\u0632\u064e\u0629\u0650 "
+              "\u0627\u0644\u0633\u0651\u064e\u0646\u064e\u0648\u0650\u064a\u0651\u064e\u0629\u0650 25 \u064a\u064e\u0648\u0652\u0645\u064b\u0627")
+    assert not verify(f"{marked} [1].", plain).flagged_claims
