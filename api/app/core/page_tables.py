@@ -29,13 +29,15 @@ _FAR_APART = 2.2  # rows, against the usual distance on the page
 _NEXT_ROW = 1.18  # a new row of the table, against the distance of two lines in one cell
 _FARTHEST = 4.0
 _MOST_SINGLE_ROWS = 5
+_NARROWEST_TEXT = 7  # letters. Text that wraps stands in a column at least so wide.
 _RUNNING_TEXT = 24  # letters in a cell
 _MOSTLY_TEXT = 0.7  # of the letters stand in such cells: columns of a page and not of a table
 # More than this on one page is a drawing or a trap.
 _MOST_WORDS, _MOST_ROWS, _MOST_PARTS = 5_000, 400, 24
 
-_NUMBER_RE = re.compile(r"[^A-Za-z]*\d[^A-Za-z]*[kKmM%]?")
 _LEADER_RE = re.compile(r"(?:[.\u2026_\u00b7\u2022] ?){8}")
+_MARKDOWN_MARK_RE = re.compile(r"^ *(?:#{1,6} |[-*+] (?=\D)|\|(?: *:?-{3,}:? *\|)+ *$)|[\\*_`|\u2022]", re.MULTILINE)
+_ONE_DASH = str.maketrans(dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2212", "-"))
 _LINK_TARGET_RE = re.compile(r"\]\([^)\s]*\)")
 
 Cells = list[str]
@@ -69,6 +71,21 @@ class _Row:
 
 def _bare(text: str) -> str:
     return "".join(ch for ch in unicodedata.normalize("NFKC", text).lower() if ch.isalnum())
+
+
+def _is_number(cell: str) -> bool:
+    """"1,250.00", "$ 5", "3.9k" or "12 (4)"."""
+    cell = cell[:-1] if cell[-1:] in ("k", "K", "m", "M") else cell
+    return any(ch.isdigit() for ch in cell) and not any(ch.isascii() and ch.isalpha() for ch in cell)
+
+
+def _with_signs(text: str) -> Counter[str]:
+    """The words as they are, without marks of Markdown. "-5", "5%" and "5" are three different words."""
+    return Counter(_MARKDOWN_MARK_RE.sub("", unicodedata.normalize("NFKC", text)).translate(_ONE_DASH).split())
+
+
+def _letters_and_signs(text: str) -> Counter[str]:
+    return Counter("".join(_with_signs(text).elements()))
 
 
 def _block_letters(lines: Sequence[str]) -> str:
@@ -167,7 +184,7 @@ def _cut(piece: list[Word], strips: Sequence[tuple[float, float]], size: float) 
             if word.right > right + 0.15 * size or following.left < left - 0.15 * size:
                 continue
             starts_column = abs(following.left - right) <= 0.35 * size
-            if starts_column or len(piece) == spans or _NUMBER_RE.fullmatch(" ".join(w.text for w in piece[k:])):
+            if starts_column or len(piece) == spans or _is_number(" ".join(w.text for w in piece[k:])):
                 return [piece[:k], *_cut(piece[k:], strips, size)]
     return [piece]
 
@@ -208,6 +225,35 @@ def _table_cells(
     return table, strips
 
 
+def _wraps(groups: Sequence[Sequence[Cells]], k: int) -> bool | None:
+    """Whether the lower lines of the groups go on with the cell above in this column, and are no values of their own.
+
+    Text that wraps stands in a column of some width, begins its lines in small letters, mostly, and does so because
+    the next word had no room. A value such as "noon" also stands in the first line of other groups. None when the
+    column has one line in each group: a short cell, perhaps in the middle of its row.
+    """
+    pairs: list[tuple[str, str]] = []
+    tops = set()
+    for group in groups:
+        filled = [at for at, cells in enumerate(group) if cells[k]]
+        if filled and filled[-1] - filled[0] >= len(filled):
+            return False
+        if filled:
+            tops.add(group[filled[0]][k])
+        pairs += [(group[at][k], group[at + 1][k]) for at in filled[:-1]]
+    if not pairs:
+        return None
+    widest = max(len(cells[k]) for group in groups for cells in group)
+    goes_on = [below[0].islower() or below[0] == "(" for _, below in pairs]
+    no_room = [len(above) + 1 + len(below.split(" ", 1)[0]) > widest for above, below in pairs]
+    return (
+        widest >= _NARROWEST_TEXT
+        and 2 * sum(goes_on) >= len(pairs)
+        and 2 * sum(no_room) >= len(pairs)
+        and 4 * sum(below in tops for _, below in pairs) <= len(pairs)
+    )
+
+
 def _join_wrapped(table: list[Cells], middles: Sequence[float]) -> list[Cells]:
     """One row for a cell that wraps: when the lines stand at two clear distances, the short one is within a cell."""
     gaps = [b - a for a, b in zip(middles, middles[1:], strict=False)]
@@ -224,10 +270,13 @@ def _join_wrapped(table: list[Cells], middles: Sequence[float]) -> list[Cells]:
             groups[-1].append(cells)
     columns = range(len(table[0]))
     # Numbers under each other are rows of their own, and so are lines of which none leaves a cell empty.
-    if any(sum(bool(_NUMBER_RE.fullmatch(cells[k])) for cells in group) > 1 for group in groups for k in columns):
+    if any(sum(_is_number(cells[k]) for cells in group) > 1 for group in groups for k in columns):
         return table
-    if not any(not cell for group in groups for cells in group[1:] for cell in cells):
-        return table
+    # A line without a first cell that leaves most of the others empty too is the rest of the line above.
+    if not all(group[0][0] and not cells[0] and 2 * sum(map(bool, cells)) <= len(cells) for group in groups for cells in group[1:]):
+        wraps = {_wraps(groups, k) for k in columns}
+        if False in wraps or True not in wraps:
+            return table
     return [[" ".join(cells[k] for cells in group if cells[k]) for k in columns] for group in groups]
 
 
@@ -237,7 +286,7 @@ def _is_running_text(cells: Sequence[str]) -> bool:
         len(full) >= 3
         and len(full) >= 0.6 * len(cells)
         and statistics.median(len(cell) for cell in full) >= _RUNNING_TEXT
-        and sum(bool(_NUMBER_RE.fullmatch(cell)) for cell in full) <= 0.1 * len(full)
+        and sum(_is_number(cell) for cell in full) <= 0.1 * len(full)
     )
 
 
@@ -337,7 +386,7 @@ def find_tables(words: Sequence[Word], size: float | None = None, depth: int = 0
     return found
 
 
-def _goes_on(
+def _column_goes_on(
     column: int, strips: Sequence[tuple[float, float]], band: list[_Row], around: list[_Row], size: float
 ) -> bool:
     """Whether the text of the first or last column goes on above or below the rows: a column of the page."""
@@ -359,13 +408,13 @@ def _table_in(band: list[_Row], around: list[_Row], size: float, depth: int) -> 
     table, strips = _table_cells(band, strips, size)
     columns = list(zip(*table, strict=True))
     text = [k for k, column in enumerate(columns) if _is_running_text(column)]
-    beside = [k for k in {0, len(strips)} & set(text) if _goes_on(k, strips, band, around, size)]
+    beside = [k for k in {0, len(strips)} & set(text) if _column_goes_on(k, strips, band, around, size)]
     if text and (len(columns) == 2 or len(text) > 1 or beside):
         # Running text beside something else. Each side of the page is looked at by itself.
         middle = sum(strips[min((beside or text)[0], len(strips) - 1)]) / 2
         sides = [w for w in words if w.left < middle], [w for w in words if w.left >= middle]
         return [t for side in sides if len(side) < len(words) for t in find_tables(side, size, depth + 1)]
-    numbers = sum(bool(_NUMBER_RE.fullmatch(cell)) for cells in table for cell in cells)
+    numbers = sum(_is_number(cell) for cells in table for cell in cells)
     filled = sum(bool(cell) for cells in table for cell in cells) / (len(table) * len(columns))
     long_cells = [[len(cell) for cell in column if len(cell) >= _RUNNING_TEXT] for column in columns]
     letters = sum(len(cell) for cells in table for cell in cells)
@@ -481,22 +530,20 @@ def repair_tables(markdown: str, words: Sequence[Word], areas: Sequence[TableAre
         if any(k in ruled or k in done for k in touched):
             continue
         here = set().union(*(known[k] or () for k in touched))
-        missing = Counter(_bare("".join(words[i].text for i in inside - here)))
+        missing = _with_signs(" ".join(words[i].text for i in inside - here))
         if missing:
-            # Short pieces such as "Q3" stand on a page more than once. The nearest ones that fit are taken.
+            # Pieces that stand on the page more than once, such as "15". Which of them is which nobody can say, so
+            # either the table has all of those that read the same, or the page is left alone.
             free = [k for k, there in enumerate(known) if there is None and k not in ruled and k not in done]
-            free = [k for k in free if not blocks[k][0].lstrip().startswith("```")]
-            if touched:
-                middle = statistics.median(touched)
-                free.sort(key=lambda k: abs(k - middle))
-            for k in free:
-                if letters[k] and letters[k] <= missing:
-                    missing -= letters[k]
-                    touched.append(k)
-                if not missing:
-                    break
-            if missing:
+            texts = {k: _with_signs("\n".join(blocks[k])) for k in free if not blocks[k][0].lstrip().startswith("```")}
+            fitting = [k for k, text in texts.items() if text and text <= missing]
+            if sum((texts[k] for k in fitting), Counter()) != missing:
                 continue
+            touched += fitting
+        if any("](" in line for k in touched for line in blocks[k]):
+            continue  # The words on the page do not say where a link leads.
+        if any(_is_table(blocks[k]) and _columns(blocks[k]) > len(table[0]) for k in touched):
+            continue
         touched.sort()
         beside = [words[i] for i in sorted(here - inside)]
         if len(beside) > len(inside) + 8:
@@ -521,7 +568,7 @@ def repair_tables(markdown: str, words: Sequence[Word], areas: Sequence[TableAre
     if not done:
         return markdown
     repaired = "\n\n".join("\n".join(block) for block in blocks if block)
-    if Counter(_block_letters([repaired])) != sum(letters, Counter()):
+    if _letters_and_signs(repaired) != _letters_and_signs(markdown):
         return markdown
     return repaired
 
