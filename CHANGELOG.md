@@ -13,6 +13,15 @@ The title of a report, a page number or a licence line at the top or bottom of e
 - **Darkline: a number alone at the top or bottom of a page is kept** unless it is the number of the page. It could be a total.
 - **A PDF uploaded before this change keeps its old text.** Delete it and upload it again.
 
+### More tables in PDFs keep their rows and columns
+
+This applies to typed pages read with the optional Darkline reader. Where Darkline finds no table, or puts two columns into one, the app now reads the table again from the place of each word on the page.
+
+- **On practice pages it helps.** On the 87 typed practice files with tables from the public olmOCR-bench, 361 of 461 checks on table cells pass, against 327 before. Seven that passed before now fail.
+- **No word gets lost.** If the letters of the page before and after are not the same, the page stays as Darkline gave it.
+- **Tables with drawn lines are left to Darkline,** because it reads those well.
+- **Known limits:** two tables side by side can still be joined, and tables on scanned pages are not read this way. Reading takes longer: 600 pages went from 0.5 to 2.8 seconds in Darkline's part of the work.
+
 ### Small search models, and a start that does not wait for them
 
 - **Search can run without PyTorch.** Settings offers small embedding models (Bekko a8m and a25m, Granite 97M) and rerankers (Ettin, English only) that run on ONNX Runtime. Their files are pinned by revision, size and SHA-256 and checked before they are loaded. The settings still start with EmbeddingGemma 2 and the MiniLM reranker, and saved choices stay as they are.
