@@ -1,4 +1,4 @@
-import type { ChatQueryFailure, ChatSession, ChatTurn, QueryResponse } from "@/types";
+import type { ChatQueryFailure, ChatSession, ChatTurn } from "@/types";
 
 export type DocumentSelectionState = {
   ids: string[];
@@ -16,6 +16,23 @@ export function normalizeStoredDocumentIds(raw: unknown): string[] {
     }
   }
   return ids;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
+
+/** The turns of a saved chat, without entries that are damaged. */
+export function storedTurns(raw: unknown): ChatTurn[] {
+  return Array.isArray(raw)
+    ? raw.filter((turn): turn is ChatTurn => isRecord(turn) && typeof turn.role === "string" && typeof turn.content === "string")
+    : [];
+}
+
+/** The saved chats, without entries that are damaged. */
+export function storedSessions(raw: unknown): ChatSession[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((session): session is ChatSession => isRecord(session) && typeof session.id === "string" && typeof session.title === "string")
+    .map(session => ({ ...session, history: storedTurns(session.history) }));
 }
 
 export function reconcileSelectedDocuments(
@@ -112,49 +129,16 @@ export function planChatRequest(params: {
   };
 }
 
-export function setSessionFailure(
+export function updateSession(
   sessions: ChatSession[],
   sessionId: string,
-  failure: ChatQueryFailure | null,
-): ChatSession[] {
-  let changed = false;
-  const next = sessions.map(session => {
-    if (session.id !== sessionId) return session;
-    changed = true;
-    if (failure) {
-      return { ...session, lastFailure: failure };
-    }
-    if (!session.lastFailure) {
-      return session;
-    }
-    const { lastFailure: _cleared, ...rest } = session;
-    return rest;
-  });
-  return changed ? next : sessions;
-}
-
-export function updateSessionOnStart(
-  sessions: ChatSession[],
-  sessionId: string,
-  pendingHistory: ChatTurn[],
+  changes: Partial<ChatSession>,
 ): ChatSession[] {
   return sessions.map(session => {
     if (session.id !== sessionId) return session;
-    const { lastFailure: _cleared, ...rest } = session;
-    return { ...rest, history: pendingHistory };
-  });
-}
-
-export function updateSessionOnResult(
-  sessions: ChatSession[],
-  sessionId: string,
-  updatedHistory: ChatTurn[],
-  queryResult: QueryResponse,
-): ChatSession[] {
-  return sessions.map(session => {
-    if (session.id !== sessionId) return session;
-    const { lastFailure: _cleared, ...rest } = session;
-    return { ...rest, history: updatedHistory, queryResult };
+    // An earlier failure ends with whatever happens next in the chat.
+    const { lastFailure: _ended, ...rest } = session;
+    return { ...rest, ...changes };
   });
 }
 

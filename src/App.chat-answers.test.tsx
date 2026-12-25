@@ -536,7 +536,92 @@ describe("Chat failed question ownership (T02-V1, T01-V9, T02-V8)", () => {
   });
 });
 
+describe("Deleting the open chat", () => {
+  for (const [name, remove] of [
+    ["deleting it", () => deleteSession("First question")],
+    ["clearing the history", () => clickClearHistory()],
+  ] as const) {
+    test(`after ${name}, the next answer and the next error are shown`, async () => {
+      await mount();
+      await askAndFinish("First question", "First answer");
+      await typeQuestion("half typed");
+      await remove();
+      expect(queryPanelText()).not.toContain("First answer");
+      expect(composer().value).toBe("half typed");
+
+      await askAndFinish("Second question", "Second answer");
+      expect(queryPanelText()).toContain("Second answer");
+      expect(savedSessionsFromStorage().map(s => s.title)).toEqual(["Second question"]);
+
+      const failing = await startAsk("Third question");
+      await act(async () => {
+        failing.fail(new TypeError("cut off"));
+      });
+      await settle();
+      expect(queryPanelText()).toContain("Answer interrupted");
+    });
+
+    test(`${name} while its question runs stops the question`, async () => {
+      await mount();
+      const running = await startAsk("First question");
+      await remove();
+      expect(running.signal?.aborted).toBe(true);
+      expect(savedSessionsFromStorage()).toEqual([]);
+      await askAndFinish("Second question", "Second answer");
+      expect(queryPanelText()).toContain("Second answer");
+    });
+  }
+
+  test("deleting another chat leaves the running question alone, and a chat without it says why it cannot ask", async () => {
+    await mount();
+    await askAndFinish("Old question", "Old answer");
+    await clickSidebarNewChat();
+    const running = await startAsk("Running question");
+    await openSession("Old question");
+    expect(queryPanelText()).toContain("A question is running in another chat.");
+    await clickSidebarNewChat();
+    await deleteSession("Old question");
+    expect(running.signal?.aborted).toBe(false);
+  });
+});
+
+describe("Damaged saved chats", () => {
+  test.each(["{}", "[null]", "7", '[{"id":"a"}]', '[{"id":"a","title":"A","history":[null,{"role":"user","content":"Hi"}]}]'])(
+    "the page still opens with %s",
+    async saved => {
+      localStorage.setItem("savedSessions", saved);
+      localStorage.setItem("chatHistory", saved);
+      await mount();
+      expect(composer()).toBeTruthy();
+    },
+  );
+});
+
 describe("Regenerate preserves the old answer until the new one arrives in full (T02-V2)", () => {
+  test("a [1] in the new text does not open a source of the old answer", async () => {
+    await mount();
+    const first = await startAsk("Q cite");
+    const event = resultEvent("Old text [1].");
+    await act(async () => {
+      first.send({ ...event, data: { ...event.data, sources: [{ id: "s1", document_id: "d1", title: "OLD SOURCE", citation_number: 1, score: 1 }] } });
+      first.close();
+    });
+    await settle();
+    const oldMarks = () => buttons().filter(b => b.getAttribute("aria-label")?.startsWith("Citation 1"));
+    for (let i = 0; i < 50 && !oldMarks().length; i += 1) await settle();
+    expect(oldMarks().length).toBe(1);
+    await clickButton("Regenerate", b => b.getAttribute("aria-label") === "Regenerate response");
+    await act(async () => {
+      server.streams.at(-1)!.send(tokenEvent("New text [1]."));
+    });
+    await settle();
+    expect(queryPanelText()).toContain("New text");
+    expect(oldMarks().map(b => b.getAttribute("aria-label")?.includes("OLD SOURCE"))).toEqual([true, false]);
+    await act(async () => oldMarks()[1]!.click());
+    await settle();
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+  });
+
   test("cancelling Regenerate leaves the old answer on screen and in saved chats", async () => {
     await mount();
     await askAndFinish("Q cancel", "Good old answer");
@@ -701,7 +786,9 @@ describe("Picked documents survive reload and handle missing documents (T02-V12,
     server.docs = [makeDoc("d3")];
     await reload();
 
-    expect(localStorage.getItem("jr-autorag-selected-docs")).toBe("[]");
+    expect(queryPanelText()).toMatch(/gone|no longer/i);
+    await reload();
+    expect(localStorage.getItem("jr-autorag-selected-docs")).toBe('["d2"]');
     expect(queryPanelText()).toMatch(/gone|no longer/i);
 
     // Asking must be blocked rather than silently searching all documents.

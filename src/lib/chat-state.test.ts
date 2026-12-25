@@ -5,9 +5,8 @@ import {
   normalizeStoredDocumentIds,
   planChatRequest,
   reconcileSelectedDocuments,
-  setSessionFailure,
-  updateSessionOnResult,
-  updateSessionOnStart,
+  storedSessions,
+  updateSession,
 } from "./chat-state";
 import type { ChatSession, ChatTurn, QueryResponse } from "@/types";
 
@@ -123,20 +122,20 @@ describe("session failure ownership", () => {
 
   test("binds failures to one session and ignores deleted sessions", () => {
     const sessions = [makeSession("a"), makeSession("b")];
-    const withFailure = setSessionFailure(sessions, "a", { question: "Q-a", error: "boom" });
+    const withFailure = updateSession(sessions, "a", { lastFailure: { question: "Q-a", error: "boom" } });
     expect(getActiveSessionFailure(withFailure, "a")).toEqual({ question: "Q-a", error: "boom" });
     expect(getActiveSessionFailure(withFailure, "b")).toBeNull();
     expect(getActiveSessionFailure(withFailure, null)).toBeNull();
 
     // Updating a deleted session does nothing and does not recreate it.
-    const untouched = setSessionFailure(withFailure, "deleted", { question: "Q-d", error: "late" });
-    expect(untouched).toBe(withFailure);
+    const untouched = updateSession(withFailure, "deleted", { lastFailure: { question: "Q-d", error: "late" } });
+    expect(untouched).toEqual(withFailure);
 
     // Starting or completing a query on session a clears its failure without affecting b.
-    const started = updateSessionOnStart(withFailure, "a", [{ role: "user", content: "Q-a" }]);
+    const started = updateSession(withFailure, "a", { history: [{ role: "user", content: "Q-a" }] });
     expect(getActiveSessionFailure(started, "a")).toBeNull();
 
-    const finished = updateSessionOnResult(withFailure, "a", [{ role: "user", content: "Q-a" }, { role: "assistant", content: "A-a" }], sampleResult("A-a"));
+    const finished = updateSession(withFailure, "a", { history: [{ role: "user", content: "Q-a" }, { role: "assistant", content: "A-a" }], queryResult: sampleResult("A-a") });
     expect(getActiveSessionFailure(finished, "a")).toBeNull();
   });
 });

@@ -1421,6 +1421,8 @@ export function ChatInterface({
     const hasConflicts = conflicts.length > 0 || stepHasConflicts || stepConflictCount > 0;
     const piiRedacted = queryResult?.metrics?.pii_redacted === true;
     const hasSources = sourcesForDisplay.length > 0;
+    // While an answer is written again, the sources on screen belong to the old one.
+    const sourcesAreLive = liveQueryResult === queryResult;
     const showSourcesSkeleton = isQuerying && !hasSources;
     const layoutHasSources = hasSources || isQuerying || hasAnswer;
 
@@ -1765,6 +1767,9 @@ export function ChatInterface({
                                     Cancel
                                 </Button>
                             )}
+                            {anyQueryRunning && !isQuerying && (
+                                <span className="text-xs text-muted-foreground">A question is running in another chat.</span>
+                            )}
                             <Button
                                 type="button"
                                 aria-label={isQuerying ? "Query running" : "Ask grounded question"}
@@ -1919,8 +1924,8 @@ export function ChatInterface({
                                         <HistoryItem
                                             role="assistant"
                                             content={liveQueryResult.answer}
-                                            sources={sourcesForDisplay}
-                                            onCitationClick={handleCitationClick}
+                                            sources={sourcesAreLive ? sourcesForDisplay : []}
+                                            onCitationClick={sourcesAreLive ? handleCitationClick : undefined}
                                         />
                                     </div>
                                 )}

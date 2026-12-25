@@ -25,9 +25,9 @@ import {
   normalizeStoredDocumentIds,
   planChatRequest,
   reconcileSelectedDocuments,
-  setSessionFailure,
-  updateSessionOnResult,
-  updateSessionOnStart,
+  storedSessions,
+  storedTurns,
+  updateSession,
   type DocumentSelectionState,
 } from "@/lib/chat-state";
 import { requestDocumentTrust, type TrustUpdateResult } from "@/lib/document-trust";
@@ -423,10 +423,10 @@ export function App() {
   const [correction, setCorrection] = useState<{ question: string; document_id: string; expected_answer_points?: string[] } | null>(null);
   const [queryResultScope, setQueryResultScope] = useState<ConnectionScope | null>(null);
   const [chatHistory, setChatHistory] = useState<ChatTurn[]>(() => {
-    return readStoredJson("chatHistory", []);
+    return storedTurns(readStoredJson<unknown>("chatHistory", []));
   });
   const [savedSessions, setSavedSessions] = useState<ChatSession[]>(() => {
-    return readStoredJson("savedSessions", []);
+    return storedSessions(readStoredJson<unknown>("savedSessions", []));
   });
   const [liveSessionIds] = useState(() => new Set(savedSessions.map(s => s.id)));
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
@@ -572,8 +572,10 @@ export function App() {
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    localStorage.setItem("jr-autorag-selected-docs", JSON.stringify(selectedDocumentIds));
-  }, [selectedDocumentIds]);
+    // Until the person picks again, a reload must find the gone documents, not "search everything".
+    if (documentSelection.missingCount > 0) return;
+    localStorage.setItem("jr-autorag-selected-docs", JSON.stringify(documentSelection.ids));
+  }, [documentSelection]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1540,7 +1542,7 @@ export function App() {
       };
       setSavedSessions(prev => [newSession, ...prev]);
     } else {
-      setSavedSessions(prev => updateSessionOnStart(prev, localSessionId!, plan.pendingHistory));
+      setSavedSessions(prev => updateSession(prev, localSessionId!, { history: plan.pendingHistory }));
     }
 
     setIsQuerying(true);
@@ -1744,7 +1746,7 @@ export function App() {
             // API data or toast when this stream's connection was replaced.
             if (mayApplyQueryUi()) {
               if (sessionStillLive) {
-                setSavedSessions(prev => updateSessionOnResult(prev, localSessionId!, updatedHistory, event.data));
+                setSavedSessions(prev => updateSession(prev, localSessionId!, { history: updatedHistory, queryResult: event.data }));
               }
               void refreshAll(queryScope);
               if (sessionStillLive) {
@@ -1779,7 +1781,7 @@ export function App() {
         return;
       }
       setSavedSessions(prev =>
-        setSessionFailure(prev, localSessionId!, { question: currentQuestion, error: errorMessage }),
+        updateSession(prev, localSessionId!, { lastFailure: { question: currentQuestion, error: errorMessage } }),
       );
       if (localSessionId === currentSessionIdRef.current) {
         setStatus(`Query failed: ${errorMessage}`);
@@ -1868,6 +1870,8 @@ export function App() {
     if (window.confirm("Delete all saved chat history? This cannot be undone.")) {
       liveSessionIds.clear();
       setSavedSessions([]);
+      if (isQuerying) void handleCancelQuery();
+      startChat(question);
       toast({ title: "History cleared", variant: "success" });
     }
   };
@@ -1885,6 +1889,9 @@ export function App() {
   const handleDeleteSession = (id: string) => {
     liveSessionIds.delete(id);
     setSavedSessions(prev => prev.filter(s => s.id !== id));
+    if (activeQuerySessionId === id) void handleCancelQuery();
+    // The open chat is gone, so what is typed next starts a new one.
+    if (currentSessionId === id) startChat(question);
   };
 
   const handleEvaluation = async () => {
