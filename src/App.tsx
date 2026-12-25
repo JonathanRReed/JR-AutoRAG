@@ -406,9 +406,9 @@ export function App() {
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
   const [readerDocumentId, setReaderDocumentId] = useState<string | null>(null);
-  const [readerTrustNotice, setReaderTrustNotice] = useState<string | null>(null);
+  const [readerTrustNotice, setReaderTrustNotice] = useState<{ documentId: string; message: string } | null>(null);
   useEffect(() => {
-    setReaderTrustNotice(null);
+    if (readerDocumentId === null) setReaderTrustNotice(null);
   }, [readerDocumentId]);
   const [docSearchQuery, setDocSearchQuery] = useState("");
   const [highlightedDocumentId, setHighlightedDocumentId] = useState<string | null>(null);
@@ -845,7 +845,7 @@ export function App() {
       return;
     }
     const scope = currentScope();
-    if (readerDocumentId === doc.id) setReaderTrustNotice(null);
+    setReaderTrustNotice(null);
     setTrustPendingId(doc.id);
     const result = await handleSetDocumentTrust(doc.id, next, doc.content_sha256);
     setTrustPendingId(null);
@@ -853,7 +853,10 @@ export function App() {
     if (result.ok) {
       toast({ title: next === "verified" ? "Marked verified" : "Marked unverified", description: doc.title, variant: "success" });
     } else {
-      if (readerDocumentId === doc.id) setReaderTrustNotice(result.message);
+      // The reader may show another document by the time this answer arrives.
+      if (result.status === 409 || readerDocumentId === doc.id) setReaderTrustNotice({ documentId: doc.id, message: result.message });
+      // The list shows only a title, so changed text is opened to be read. A reader that is open stays as it is.
+      if (result.status === 409) setReaderDocumentId(open => open ?? doc.id);
       toast({ title: "Trust not changed", description: result.message, variant: "error" });
     }
   };
@@ -2844,7 +2847,7 @@ export function App() {
             onClose={() => setReaderDocumentId(null)}
             onToggleTrust={doc => void handleToggleDocumentTrust(doc)}
             isTrustPending={trustPendingId === readerDocument.id}
-            trustNotice={readerTrustNotice}
+            trustNotice={readerTrustNotice?.documentId === readerDocument.id ? readerTrustNotice.message : null}
             showOriginalPages={originalPagesAllowed}
             onAskAboutDocument={doc => {
               setSelectedDocumentIds([doc.id]);

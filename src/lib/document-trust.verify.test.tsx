@@ -45,6 +45,7 @@ type StoredDoc = {
 const DIGEST_V1 = "1".repeat(64);
 const DIGEST_V2 = "2".repeat(64);
 
+let trustGate: Promise<void> | null = null;
 let storedDocs: StoredDoc[] = [];
 let trustPuts: Array<{ id: string; body: Record<string, unknown> }> = [];
 let documentGets = 0;
@@ -138,6 +139,7 @@ beforeEach(() => {
             const id = decodeURIComponent(trustMatch[1]!);
             const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
             trustPuts.push({ id, body });
+            await trustGate;
             const doc = storedDocs.find(item => item.id === id);
             if (!doc) return jsonResponse({ detail: "Document not found" }, 404);
             if (body.trust_level === "verified") {
@@ -387,6 +389,26 @@ describe("verify-the-text-you-read flows", () => {
         expect(storedDocs[0]!.trust_level).toBe("verified");
     });
 
+    test("a refusal that arrives after another document was opened is not shown on that document", async () => {
+        storedDocs.push({ ...storedDocs[0]!, id: "doc-2", title: "Other memo", text: "Other text." });
+        await mountApp();
+        const open = (id: string, title: string) =>
+            click(buttons(container.querySelector(`#document-row-${id}`)!).find(node => labelOf(node) === `Preview ${title}`)!);
+        const reader = (title: string) => container.querySelector(`[role="dialog"][aria-label="Document reader: ${title}"]`);
+        await open("doc-1", "Policy memo");
+        await until("first reader", () => reader("Policy memo"));
+        replaceStoredText("doc-1", "Version two.", DIGEST_V2);
+        let release!: () => void;
+        trustGate = new Promise<void>(resolve => { release = resolve; });
+        await click(buttons(reader("Policy memo")!).find(node => node.textContent?.trim() === "Mark verified")!);
+        await open("doc-2", "Other memo");
+        await until("second reader", () => reader("Other memo"));
+        await act(async () => release());
+        trustGate = null;
+        await settle();
+        expect(reader("Other memo")!.textContent).not.toContain("changed after it was loaded");
+    });
+
     test("library list row sends the loaded digest, reloads on 409 without retrying, and lets the user decide again", async () => {
         await mountApp();
         replaceStoredText("doc-1", "Version two text in library.", DIGEST_V2);
@@ -402,10 +424,16 @@ describe("verify-the-text-you-read flows", () => {
         expect(trustPuts).toEqual([{ id: "doc-1", body: { trust_level: "verified", content_sha256: DIGEST_V1 } }]);
         expect(storedDocs[0]!.trust_level).toBe("unverified");
         expect(documentGets).toBeGreaterThan(getsBefore);
-        expect(container.textContent).toContain("The document text changed after it was loaded.");
+        // The list shows only the title, so the changed text is opened with the reason.
+        const reader = await until(
+            "reader dialog",
+            () => container.querySelector('[role="dialog"][aria-label="Document reader: Policy memo"]') as HTMLElement | null,
+        );
+        expect(reader.textContent).toContain("Version two text in library.");
+        expect(reader.textContent).toContain("The document text changed after it was loaded.");
 
-        // After reload, deciding to verify uses the updated digest.
-        await click(trustBtn());
+        // After reading it, deciding to verify uses the updated digest.
+        await click(buttons(reader).find(node => node.textContent?.trim() === "Mark verified")!);
         expect(trustPuts).toEqual([
             { id: "doc-1", body: { trust_level: "verified", content_sha256: DIGEST_V1 } },
             { id: "doc-1", body: { trust_level: "verified", content_sha256: DIGEST_V2 } },
