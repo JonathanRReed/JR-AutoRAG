@@ -172,12 +172,16 @@ Do not commit documents, data directories, `.env` files, credentials, or traces 
 | --- | --- |
 | `BUN_PUBLIC_BROWSER_API_BASE_URL` | Browser API target; `http://127.0.0.1:8000` on local UI hosts |
 | `VITE_BROWSER_API_BASE_URL` | Vite-compatible browser target |
-| `WEB_HOST` | `127.0.0.1`; the address the web server listens on. Set `0.0.0.0` only if other computers may open the console |
+| `WEB_HOST` | `127.0.0.1`; the address the web server listens on. For other computers, see "Open the console from another computer" in `SECURITY.md` |
 | `JR_DEMO_MODE` | Unset; `1`, `true`, or `yes` enables disposable demo mode |
 | `JR_DATA_DIR` | Unset; where every store writes local state |
 | `AUTORAG_PII_REDACT` | `false`; turns PII redaction on for a config that does not require it, and always blocks original PDF pages |
 | `AUTORAG_AUTH_ENABLED` | `false`; requires API keys when enabled |
-| `AUTORAG_API_KEYS` | Unset; comma-separated keys |
+| `AUTORAG_API_KEYS` | Unset; comma-separated keys with all rights |
+| `AUTORAG_WRITE_KEYS` | Unset; comma-separated keys that can ask questions and add documents |
+| `AUTORAG_READ_KEYS` | Unset; comma-separated keys that can only read and ask questions |
+| `AUTORAG_ACL_NEW_DOC_PUBLIC` | `false` when keys are required; `true` lets every key read each new document |
+| `AUTORAG_ACL_DEFAULT_PUBLIC` | `true`; `false` closes documents that have no access rule to every key without all rights |
 | `AUTORAG_ALLOWED_ORIGINS` | Localhost CORS defaults |
 | `AUTORAG_EXPOSE` | `false`; permits non-localhost binding when enabled |
 | `AUTORAG_RATE_LIMIT_ENABLED` | `true`, or `false` in demo mode |
@@ -282,7 +286,7 @@ The container smoke builds both images, imports the API, checks `/healthz` and `
 
 Run `bun run doctor` after changing machines, ports, OCR tools, authentication, or model runtimes. It checks dependencies, imports, ports, writable storage, authentication settings, and local providers. It exits 1 when a check fails, so a script that runs it stops there. Fix failed checks before installation.
 
-For deployment, run `bun start`, or run `bun run build` and serve `dist/` from any static host. Put FastAPI behind HTTPS, set the browser API origin, enable `AUTORAG_AUTH_ENABLED`, supply `AUTORAG_API_KEYS`, and allow only exact frontend origins. Persist the data directory.
+For deployment, run `bun start`, or run `bun run build` and serve `dist/` from any static host. Put FastAPI behind HTTPS, set the browser API origin, enable `AUTORAG_AUTH_ENABLED`, supply `AUTORAG_API_KEYS` (and `AUTORAG_READ_KEYS` or `AUTORAG_WRITE_KEYS` for people who should not have all rights), and allow only exact frontend origins. Persist the data directory.
 
 In Optimize, select **Choose expected files**, label the benchmark questions against the installed corpus, and choose **Save files and run**. The API equivalent is to install the built-ins, set `expected_source_ids` on the matching cases via `POST /evaluation/golden-sets`, then call `POST /evaluation/batch/client_readiness`.
 

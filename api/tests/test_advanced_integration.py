@@ -154,6 +154,40 @@ class TestGraphRAGIntegration:
         assert "secret confidential content" not in prompt_text
         assert orchestrator._graph_scope_document_ids == ("allowed",)
 
+    def test_a_list_of_every_document_shares_the_graph_of_no_list(self):
+        """A key that may read everything must not rebuild the owner's graph, nor the owner that key's."""
+        orchestrator = Orchestrator.__new__(Orchestrator)
+        orchestrator._chunk_records = [("one", None), ("two", None)]
+        orchestrator._graph_scope_document_ids = None
+        assert orchestrator._graph_scope_matches(None)
+        assert orchestrator._graph_scope_matches(["two", "one"])
+        assert not orchestrator._graph_scope_matches(["one"])
+
+        # A document indexed after the list was made is not in it.
+        orchestrator._chunk_records.append(("private", None))
+        assert orchestrator._graph_scope_matches(None)
+        assert not orchestrator._graph_scope_matches(["two", "one"])
+
+    @pytest.mark.asyncio
+    async def test_a_summary_from_a_document_outside_the_list_is_never_used(self, tmp_path):
+        """Also when the graph was rebuilt with a new document after its scope was checked."""
+        graph = GraphRAG()
+        graph._graph = object()
+        graph.entities["allowed"] = Entity(
+            name="Allowed", type=EntityType.CONCEPT, description="", mentions=["allowed-0", "secret-0"],
+        )
+        graph.chunk_documents = {"allowed-0": "allowed", "secret-0": "secret"}
+        graph.communities = [Community(id=1, entities=["allowed"], summary="a summary with the secret in it")]
+        orchestrator = Orchestrator.__new__(Orchestrator)
+        orchestrator._source_screener = SourceScreener(_plain_store(tmp_path))
+        orchestrator._graph_rag = graph
+        orchestrator._graph_scope_document_ids = ("allowed",)
+        orchestrator._artifact_source_digests = {
+            "allowed": content_sha256("allowed public content"),
+            "secret": content_sha256("secret confidential content"),
+        }
+        assert await orchestrator._retrieve_with_graph("allowed project", ["allowed"]) == []
+
     @pytest.mark.asyncio
     async def test_orchestrator_graph_retrieval_respects_scope_and_entity_api(self, tmp_path):
         """Graph retrieval should use Entity objects and omit out-of-scope communities."""

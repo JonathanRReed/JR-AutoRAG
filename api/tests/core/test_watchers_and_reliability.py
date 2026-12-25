@@ -763,9 +763,9 @@ def test_watcher_endpoints_scopes_and_sse_stream(isolated_env, tmp_path: Path) -
     client, container, _, _ = isolated_env
 
     # Route scopes match contract
-    assert _resolve_required_scope("/monitoring/watchers", "GET") == "read"
+    assert _resolve_required_scope("/monitoring/watchers", "GET") == "admin"
     assert _resolve_required_scope("/monitoring/watchers/scan", "POST") == "admin"
-    assert _resolve_required_scope("/monitoring/stream", "GET") == "read"
+    assert _resolve_required_scope("/monitoring/stream", "GET") == "admin"
 
     watch_dir = tmp_path / "watch_api"
     watch_dir.mkdir()
@@ -994,7 +994,7 @@ async def test_folder_watcher_batch_delete_clears_privacy_stores_and_acl_rollbac
     assert all(not turns for turns in container.memory._conversations.values())
     assert list(dlog.log_dir.glob("*.jsonl")) == []
 
-    # ACL failure rolls back newly ingested document so no unprotected doc remains
+    # With no ACL the document is not stored at all, not even for a moment.
     f_acl = watch_a / "acl_fail.txt"
     f_acl.write_text("Needs ACL.", encoding="utf-8")
     enforcer = document_acl.get_acl_enforcer()
@@ -1003,11 +1003,15 @@ async def test_folder_watcher_batch_delete_clears_privacy_stores_and_acl_rollbac
         raise RuntimeError("ACL write failed")
 
     monkeypatch.setattr(enforcer, "create_acl_for_document", _boom_acl)
+    stored = []
+    write = container.document_store._write_doc
+    monkeypatch.setattr(container.document_store, "_write_doc", lambda *a, **k: (stored.append(a), write(*a, **k)))
     before_ids = {doc.id for doc in container.document_store.list()}
     s_acl = await watcher.scan_once(force=True)
     assert s_acl["failed"] == 1
     after_ids = {doc.id for doc in container.document_store.list()}
     assert after_ids == before_ids
+    assert stored == []
 
 
 @pytest.mark.asyncio

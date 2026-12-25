@@ -9,7 +9,9 @@ Security features:
 Environment variables:
 - AUTORAG_ALLOWED_ORIGINS: Comma-separated list of allowed origins
 - AUTORAG_AUTH_ENABLED: Enable API key authentication (true/false)
-- AUTORAG_API_KEYS: Comma-separated API keys for authentication
+- AUTORAG_API_KEYS: Comma-separated API keys with all rights
+- AUTORAG_WRITE_KEYS: Comma-separated API keys that can ask questions and add documents
+- AUTORAG_READ_KEYS: Comma-separated API keys that can only read and ask questions
 - AUTORAG_EXPOSE: Allow binding to non-localhost (true/false)
 - AUTORAG_MAX_REQUEST_SIZE: Maximum request body size in bytes
 """

@@ -32,7 +32,9 @@ JR AutoRAG uses API key authentication with SHA-256 hashing. Keys are never stor
 
 **Environment Variables:**
 - `AUTORAG_AUTH_ENABLED`: Set to `true` to enable authentication
-- `AUTORAG_API_KEYS`: Comma-separated list of valid API keys
+- `AUTORAG_API_KEYS`: Comma-separated keys with all rights
+- `AUTORAG_WRITE_KEYS`: Comma-separated keys that can ask questions and add documents
+- `AUTORAG_READ_KEYS`: Comma-separated keys that can only read and ask questions
 
 **Using API Keys:**
 
@@ -50,17 +52,23 @@ api_key = secrets.token_urlsafe(32)
 print(api_key)  # e.g., "Ak7_xP9m2Lq..."
 ```
 
-### Role-Based Access Control (RBAC)
+### What each key may do
 
-API keys have associated scopes that control access:
+The setting a key is listed in decides its rights:
 
-| Scope | Access |
-|-------|--------|
-| `read` | Query/monitoring/read-only endpoints |
-| `write` | Document ingest/update/delete and write actions |
-| `admin` | Config/admin/ragfuzz/cache/artifact build controls |
+| Setting | The key can |
+|---------|-------------|
+| `AUTORAG_READ_KEYS` | ask questions, list and read the documents open to it, see totals such as query counts |
+| `AUTORAG_WRITE_KEYS` | also add documents, and delete the ones it owns |
+| `AUTORAG_API_KEYS` | do everything: read every document, change settings, start evaluations, clear caches, see traces and logs |
 
-By default, keys from `AUTORAG_API_KEYS` have all scopes.
+A key listed in more than one setting gets the smallest of those rights, and the log says so. The console's settings pages need a key with all rights.
+
+**Which documents a key can read.** Each document has an owner, the key that added it. While keys are required, a new document is readable by its owner and by keys with all rights. Set `AUTORAG_ACL_NEW_DOC_PUBLIC=true` to let every key read new documents. Documents added while no key was required are readable by every key, and so is a document without an access rule, unless `AUTORAG_ACL_DEFAULT_PUBLIC=false`.
+
+**When you upgrade.** Keys in `AUTORAG_API_KEYS` keep working and keep all rights, as in every version so far. Nothing is narrowed for you. If you gave such a key to someone who should not have all rights, move it to `AUTORAG_READ_KEYS` or `AUTORAG_WRITE_KEYS` and restart the API. The key itself stays the same, so it still owns the documents it added.
+
+**The access file.** The rules are in `document_acls.json` in the data directory. If that file is damaged or can't be read, the API does not start, names the file and leaves it as it is. Repair it or put back a copy from a backup. If the file is missing, the API starts and the log warns that every key can read the documents already there.
 
 ## Secrets Management
 
@@ -214,6 +222,15 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 When `AUTORAG_EXPOSE=true`, JR AutoRAG will refuse non-public requests unless `AUTORAG_AUTH_ENABLED=true`.
 Interactive API docs at `/docs`, `/redoc`, and `/openapi.json` are disabled in exposed mode.
+
+### Open the console from another computer
+
+`WEB_HOST=0.0.0.0` alone is not enough: the page would open, and then look for the API on the computer it is shown on. You need all of these:
+
+1. The API reachable from there and protected by keys, as in the section above.
+2. `BUN_PUBLIC_BROWSER_API_BASE_URL` set to that API's address when the console is built and started.
+3. The console's own address in `AUTORAG_ALLOWED_ORIGINS`.
+4. `WEB_HOST=0.0.0.0`, or the one address the console should listen on.
 
 ### TLS/HTTPS
 
@@ -578,7 +595,7 @@ The older phrase filter still runs at ingest. It replaces a short list of known 
 
 **What the trace period removes:** traces by completion time, the last trace bundle held in memory, disk query cache rows, and the decision logger's training log files of the same age.
 
-**What a delete does to saved answers:** since version 0.3.2 deleting any document, by any route, deletes every trace and rewrites `traces.json`, clears the last trace bundle, and removes the decision logger's own files (`gate_decisions_*`, `route_decisions_*`, `retrieval_verdicts_*`, `answer_quality_*`, `hard_negatives_*`) with its unflushed entries (#210). A trace does not record which documents its answer came from, so this cannot be done for one document. Other files in the training log directory are left alone. The routes are `DELETE /documents/{id}`, `DELETE /documents`, `DELETE /onboarding/demo`, the retention purge and `DELETE /rag/audit/poison/{id}`. Two rollbacks remove a document the same way and clear the same things: an ingest whose ACL could not be created, and a RAGFuzz poison injection whose indexing failed. Neither writes a delete audit entry with the counts. A delete still returns 204. Its audit entry carries `traces_cleared`, `trace_bundle_cleared` and `training_log_files_cleared`. The retention purge result carries the same three keys, beside `traces_deleted` and the other counts by age, and writes a `kind: saved_answers` audit entry.
+**What a delete does to saved answers:** since version 0.3.2 deleting any document, by any route, deletes every trace and rewrites `traces.json`, clears the last trace bundle, and removes the decision logger's own files (`gate_decisions_*`, `route_decisions_*`, `retrieval_verdicts_*`, `answer_quality_*`, `hard_negatives_*`) with its unflushed entries (#210). A trace does not record which documents its answer came from, so this cannot be done for one document. Other files in the training log directory are left alone. The routes are `DELETE /documents/{id}`, `DELETE /documents`, `DELETE /onboarding/demo`, the retention purge and `DELETE /rag/audit/poison/{id}`. A RAGFuzz poison injection whose indexing failed is removed the same way and clears the same things, without a delete audit entry that carries the counts. An ingest whose ACL could not be written stores nothing. A delete still returns 204. Its audit entry carries `traces_cleared`, `trace_bundle_cleared` and `training_log_files_cleared`. The retention purge result carries the same three keys, beside `traces_deleted` and the other counts by age, and writes a `kind: saved_answers` audit entry.
 
 A query that was running when the delete landed records its trace with the answer replaced by "Not kept: a document was deleted while this answer was being written." and its step details emptied. The question, the metrics, the step names, the timings and the status stay. It publishes no trace bundle, and the training log entries it would have written after the delete are dropped.
 
@@ -626,7 +643,11 @@ Before deploying to production:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `AUTORAG_AUTH_ENABLED` | `false` | Enable API key authentication |
-| `AUTORAG_API_KEYS` | (none) | Comma-separated API keys |
+| `AUTORAG_API_KEYS` | (none) | Comma-separated API keys with all rights |
+| `AUTORAG_WRITE_KEYS` | (none) | Comma-separated keys that can ask questions and add documents |
+| `AUTORAG_READ_KEYS` | (none) | Comma-separated keys that can only read and ask questions |
+| `AUTORAG_ACL_NEW_DOC_PUBLIC` | `false` when keys are required | `true` lets every key read each new document |
+| `AUTORAG_ACL_DEFAULT_PUBLIC` | `true` | `false` closes documents that have no access rule to every key without all rights |
 | `AUTORAG_ALLOWED_ORIGINS` | localhost only | CORS allowed origins |
 | `AUTORAG_EXPOSE` | `false` | Allow non-localhost binding |
 | `AUTORAG_RATE_LIMIT_ENABLED` | `true` | Enable rate limiting |

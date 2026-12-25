@@ -821,10 +821,18 @@ class Orchestrator:
         # Summaries derive from one document and share its standing.
         return self._screen_derived(enhanced_chunks)
 
-    @staticmethod
-    def _normalize_graph_scope(document_ids: list[str] | None) -> tuple[str, ...] | None:
-        """Return a stable GraphRAG document scope, or None for all documents."""
-        return tuple(sorted(set(document_ids))) if document_ids else None
+    def _normalize_graph_scope(self, document_ids: list[str] | None) -> tuple[str, ...] | None:
+        """Return a stable GraphRAG document scope, or None for all documents.
+
+        A list that names every indexed document is the same scope as no list,
+        so a key that may read everything shares the owner's graph. Naming a
+        document less, such as one added since the list was made, is not.
+        """
+        if not document_ids:
+            return None
+        named = set(document_ids)
+        indexed = {doc_id for doc_id, _ in getattr(self, "_chunk_records", None) or ()}
+        return None if indexed and indexed <= named else tuple(sorted(named))
 
     def _graph_scope_matches(self, document_ids: list[str] | None) -> bool:
         """Check that the loaded GraphRAG context was built for this request scope."""
@@ -942,6 +950,8 @@ class Orchestrator:
                     sources = self._community_source_documents(community, graph)
                     if not sources:
                         # Missing provenance: the summary cannot be screened, so it is not used.
+                        continue
+                    if allowed_document_ids is not None and not allowed_document_ids.issuperset(sources):
                         continue
                     community_chunks.append(EvidenceChunk(
                         id=f"community_{community.id}",
@@ -2231,7 +2241,10 @@ class Orchestrator:
                 reranked=bool(routing.get("use_reranking")),
             )
             if req.document_ids:
-                step.details["document_filter"] = req.document_ids
+                # Kept with every answer, so a long list is only counted.
+                step.details["document_filter_count"] = len(req.document_ids)
+                if len(req.document_ids) <= 20:
+                    step.details["document_filter"] = req.document_ids
         return chunks, stats
 
     def _second_step(
