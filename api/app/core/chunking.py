@@ -80,6 +80,24 @@ def _chunks_from_spans(
     return chunks or [Chunk(text="", index=0, start_char=0, end_char=0)]
 
 
+# A full stop and a space, or a full stop of Chinese and Japanese, which has no space after it.
+_SENTENCE_END = re.compile(r"[.!?\u061f\u06d4\u0964\u0965](?P<space>\s+)(?=[\u00bf\u00a1]?(?P<letter>[^\W\d_]))|[\u3002\uff01\uff1f]+[\u300d\u300f\uff09\u3011\u201d\u2019]*(?P<none>\s*)(?=\S)")
+
+
+def _sentence_spans(text: str) -> list[tuple[int, int]]:
+    """The sentences. After a full stop and a space the next letter must be a capital, or of an alphabet without capitals."""
+    spans, start = [], 0
+    for match in _SENTENCE_END.finditer(text):
+        if match["space"] and match["letter"].islower():
+            continue
+        left, right = _trim_span(text, start, match.start("space") if match["space"] else match.start("none"))
+        if left < right:
+            spans.append((left, right))
+        start = match.end()
+    left, right = _trim_span(text, start, len(text))
+    return [*spans, (left, right)] if left < right else spans
+
+
 # A sentence or paragraph over this many passage lengths is split. Shorter ones stay whole.
 _LONGEST = 2
 
@@ -90,7 +108,7 @@ def split_long(text: str, spans: list[tuple[int, int]], target: int) -> list[tup
     A list, a form or a text without spaces is one "sentence", and a search model refuses it or reads only its beginning.
     """
     target = max(target, 200)  # Very small passages must not cut through words.
-    splitter = RecursiveChunker(target, 0, ["\n\n", "\n", " ", ""])
+    splitter = RecursiveChunker(target, 0)
     return [part for start, end in spans for part in (
         splitter._split_spans(text, start, end, splitter._separators) if end - start > _LONGEST * target else [(start, end)])]
 
@@ -141,13 +159,6 @@ class SemanticChunker:
         self._overlap_sentences = overlap_sentences
         self._similarity_threshold = similarity_threshold
 
-    def _split_sentences(self, text: str) -> list[str]:
-        """Split text into sentences."""
-        # Simple sentence splitter - handles common cases
-        pattern = r'(?<=[.!?])\s+(?=[A-Z])'
-        sentences = re.split(pattern, text)
-        return [s.strip() for s in sentences if s.strip()]
-
     def _find_semantic_boundaries(self, sentences: list[str]) -> list[int]:
         """Find indices where semantic shifts occur."""
         if (
@@ -180,7 +191,7 @@ class SemanticChunker:
         return boundaries
 
     def chunk(self, text: str) -> list[Chunk]:
-        sentence_spans = split_long(text, _segment_spans(text, r"(?<=[.!?])\s+(?=[A-Z])"), self._target_size)
+        sentence_spans = split_long(text, _sentence_spans(text), self._target_size)
         if not sentence_spans:
             return _chunks_from_spans(text, [])
         sentences = [text[start:end] for start, end in sentence_spans]
@@ -218,7 +229,7 @@ class RecursiveChunker:
             raise ValueError("overlap must be nonnegative and smaller than target_size")
         self._target_size = target_size
         self._overlap = overlap
-        self._separators = separators or ["\n\n", "\n", ". ", " ", ""]
+        self._separators = separators or ["\n\n", "\n", ". ", "\u3002", " ", ""]
 
     def _split_spans(
         self, text: str, start: int, end: int, separators: list[str]

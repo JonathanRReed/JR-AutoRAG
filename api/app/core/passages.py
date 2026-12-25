@@ -55,7 +55,7 @@ def _smaller(passage: Chunk, fits: Callable[[str], bool]) -> list[Chunk]:
                         {key: value for key, value in passage.metadata.items() if key != "lead"})
     if len(passage.text) < 2 or fits(searched_text(passage)):
         return [passage]
-    halves = RecursiveChunker((len(passage.text) + 1) // 2, 0, ["\n\n", "\n", " ", ""]).chunk(passage.text)
+    halves = RecursiveChunker((len(passage.text) + 1) // 2, 0).chunk(passage.text)
     return [part for half in halves for part in _smaller(
         Chunk(half.text, 0, passage.start_char + half.start_char, passage.start_char + half.end_char, passage.metadata), fits)]
 

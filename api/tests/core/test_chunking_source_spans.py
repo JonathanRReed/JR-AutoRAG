@@ -128,3 +128,27 @@ def test_a_sentence_a_little_over_the_length_stays_whole():
 
     assert 400 < len(sentence) < 800
     assert any(sentence in chunk.text for chunk in get_chunker("semantic", target_size=400).chunk(text))
+
+
+@pytest.mark.parametrize("text", [
+    "Порт открывается в шесть. Плата составляет 130 евро. ",
+    "Το λιμάνι ανοίγει στις έξι. Το τέλος είναι 130 ευρώ. ",
+    "Élodie ouvre le port. Écrivez à la capitainerie. ",
+    "El puerto abre a las seis. ¿Cuánto cuesta? ",
+    "يفتح الميناء في الساعة السادسة. الرسم هو 130 يورو. ",
+    "बंदरगाह छह बजे खुलता है। शुल्क 130 यूरो है। ",
+    "港口六点开放。停泊费为一百三十欧元。",
+    "港は六時に開きます。「料金は百三十ユーロです。」",
+])
+def test_sentences_end_in_every_alphabet(text):
+    """Only a Latin capital used to start a sentence, so a whole Russian or Chinese document was one passage."""
+    chunks = get_chunker("semantic", target_size=400).chunk(text * 60)
+
+    assert len(chunks) >= 3
+    assert max(len(chunk.text) for chunk in chunks) <= 400
+    assert {chunk.text[-1] for chunk in chunks} <= set(".?।。」")
+
+
+def test_a_full_stop_before_a_small_letter_does_not_end_a_sentence():
+    text = "See approx. twelve boats, т. е. all of them. " * 20
+    assert not any(chunk.text.startswith(("twelve", "е.")) for chunk in get_chunker("semantic", target_size=200).chunk(text))
