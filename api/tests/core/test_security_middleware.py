@@ -350,3 +350,22 @@ async def test_unsafe_request_allows_non_browser_and_trusted_local_origin(header
     response_start = next(message for message in sent if message["type"] == "http.response.start")
     assert response_start["status"] == 200
     assert downstream_called is True
+
+
+def test_evaluation_batch_and_gates_use_900s_timeout_and_dead_entry_is_removed() -> None:
+    assert "/evaluation/run" not in security_middleware.ROUTE_TIMEOUTS
+    assert security_middleware._resolve_route_timeout("/evaluation/batch/client_readiness") == 900
+    assert security_middleware._resolve_route_timeout("/evaluation/gates/client_readiness") == 900
+    assert security_middleware._resolve_route_timeout("/evaluation/runs") == 60
+
+
+def test_every_route_timeout_prefix_matches_a_real_route() -> None:
+    from app.main import app
+
+    route_paths = list(app.openapi()["paths"].keys())
+    for prefix in security_middleware.ROUTE_TIMEOUTS:
+        if prefix == "default":
+            continue
+        assert any(path == prefix or path.startswith(f"{prefix}/") for path in route_paths), (
+            f"ROUTE_TIMEOUTS entry {prefix!r} does not match any registered route"
+        )

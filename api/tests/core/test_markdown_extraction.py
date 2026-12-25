@@ -461,13 +461,14 @@ def test_a_code_comment_is_not_a_section_of_a_markdown_upload(tmp_path: Path) ->
     assert "# install it first" in doc.text
     assert doc.text.count("Document: Pump runbook") > 2, "the runbook should be cut into several chunks"
     assert "Section: install it first" not in doc.text
+    assert "Section: then start it" not in doc.text
     assert json.loads(doc.metadata["parser_headings_json"]) == []
 
 
 def test_the_same_text_as_a_txt_upload_still_reads_its_headings(tmp_path: Path) -> None:
     """The check above can fail: a .txt upload keeps "#" lines, and they are read as headings."""
     _, doc = _upload(tmp_path, RUNBOOK.encode("utf-8"), filename="notes.txt")
-    assert "Section: install it first" in doc.text
+    assert "Section: then start it" in doc.text
     assert "then start it" in json.loads(doc.metadata["parser_headings_json"])
 
 

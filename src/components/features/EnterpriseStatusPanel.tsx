@@ -1,3 +1,4 @@
+import { isRequestTimeoutError } from "@/lib/request-owner";
 import { useRequestOwner } from "@/lib/use-request-owner";
 import { useState, useEffect } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -182,8 +183,7 @@ export function EnterpriseStatusPanel({
     };
 
     const fetchStatus = async () => {
-        const operation = requests.start("artifacts-status");
-        const timeoutId = setTimeout(() => operation.abort(), 5000);
+        const operation = requests.start("artifacts-status", { timeoutMs: 5000 });
         const headers = buildAuthHeaders();
 
         try {
@@ -217,14 +217,12 @@ export function EnterpriseStatusPanel({
         } catch {
             // A status read can fail while the index is being rebuilt.
         } finally {
-            clearTimeout(timeoutId);
             operation.finish();
         }
     };
 
     const fetchCorpusAndWatchers = async () => {
-        const operation = requests.start("watchers-health");
-        const timeoutId = setTimeout(() => operation.abort(), 5000);
+        const operation = requests.start("watchers-health", { timeoutMs: 5000 });
         const headers = buildAuthHeaders();
         const requestInit = Object.keys(headers).length ? { headers } : undefined;
 
@@ -238,7 +236,7 @@ export function EnterpriseStatusPanel({
             if (healthResult.status === "fulfilled" && healthResult.value.ok) {
                 const data = await operation.json<CorpusHealthPayload>(healthResult.value).catch(() => null);
                 if (operation.current() && data) setCorpusHealth(normalizeCorpusHealth(data));
-            } else {
+            } else if (healthResult.status === "fulfilled" || !isRequestTimeoutError(healthResult.reason)) {
                 setCorpusHealth(null);
             }
 
@@ -254,20 +252,21 @@ export function EnterpriseStatusPanel({
                                 : [];
                     setWatchers(list);
                 }
-            } else {
+            } else if (watcherResult.status === "fulfilled" || !isRequestTimeoutError(watcherResult.reason)) {
                 setWatchers(null);
             }
         } catch {
             // Optional monitoring endpoints may not exist on older APIs.
         } finally {
-            clearTimeout(timeoutId);
             operation.finish();
         }
     };
 
     const triggerWatcherScan = async () => {
-        const operation = requests.start("watcher-scan");
-        const timeoutId = setTimeout(() => operation.abort(), 10000);
+        const operation = requests.start("watcher-scan", {
+            timeoutMs: 10000,
+            timeoutMessage: "The folder scan took too long, so this page stopped waiting. The server may still be scanning in the background.",
+        });
         setIsScanningWatchers(true);
         const headers = buildAuthHeaders();
         try {
@@ -292,11 +291,15 @@ export function EnterpriseStatusPanel({
             } else {
                 toast({ title: "Scan unavailable", description: `Watcher scan returned HTTP ${res.status}.`, variant: "info" });
             }
-        } catch {
+        } catch (caught) {
             if (!operation.current()) return;
-            toast({ title: "Scan failed", description: "Could not reach the watcher endpoint.", variant: "error" });
+            if (isRequestTimeoutError(caught)) {
+                toast({ title: "Scan took too long", description: caught.message, variant: "info" });
+                void fetchCorpusAndWatchers();
+            } else {
+                toast({ title: "Scan failed", description: "Could not reach the watcher endpoint.", variant: "error" });
+            }
         } finally {
-            clearTimeout(timeoutId);
             if (operation.current()) setIsScanningWatchers(false);
             operation.finish();
         }
