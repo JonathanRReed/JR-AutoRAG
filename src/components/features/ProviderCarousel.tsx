@@ -13,7 +13,6 @@ type ProviderTab = "ollama" | "ollama_cloud" | "lmstudio" | "openrouter";
 
 interface ProviderCarouselProps {
   config: AppConfig | null;
-  setConfig: React.Dispatch<React.SetStateAction<AppConfig | null>>;
   isSavingConfig: boolean;
   handleSaveConfig: () => void;
   persistConfig: (cfg: AppConfig, message?: string) => Promise<void>;
@@ -30,7 +29,6 @@ interface ProviderCarouselProps {
 
 export function ProviderCarousel({
   config,
-  setConfig,
   isSavingConfig,
   persistConfig,
   localProviders,
@@ -201,11 +199,11 @@ export function ProviderCarousel({
         planner_model: openRouterSelection.planner || selected || model,
         generator_model: openRouterSelection.generator || selected || model,
         gatherer_model: openRouterSelection.gatherer || selected || model,
-        api_key: openRouterApiKey || config.provider?.api_key || "",
+        // Only the key typed in this card. Empty means: keep the one saved for OpenRouter.
+        api_key: openRouterApiKey,
       },
     };
-    setConfig(nextConfig);
-    await persistConfig(nextConfig, `Applied OpenRouter (${nextConfig.provider?.planner_model})`);
+    await persistConfig(nextConfig, `Applied OpenRouter (${nextConfig.provider?.planner_model})`).catch(() => {}); // It has said why.
   };
 
   const [ollamaCloudError, setOllamaCloudError] = useState<string | null>(null);
@@ -263,11 +261,11 @@ export function ProviderCarousel({
         planner_model: ollamaCloudSelection.planner || selected,
         generator_model: ollamaCloudSelection.generator || selected,
         gatherer_model: ollamaCloudSelection.gatherer || selected,
-        api_key: ollamaCloudApiKey || config.provider?.api_key || "",
+        // Only the key typed in this card. Empty means: keep the one saved for Ollama Cloud.
+        api_key: ollamaCloudApiKey,
       },
     };
-    setConfig(nextConfig);
-    await persistConfig(nextConfig, `Applied Ollama Cloud (${nextConfig.provider?.planner_model})`);
+    await persistConfig(nextConfig, `Applied Ollama Cloud (${nextConfig.provider?.planner_model})`).catch(() => {}); // It has said why.
   };
 
   const ollamaProvider = localProviders.find(p => p.kind === "ollama");
