@@ -42,6 +42,7 @@ MAX_READ_NOTES, MAX_NOTE_CHARS, MAX_NOTE_NAME_CHARS = 50, 200, 80
 MAX_XLSX_ROWS_PER_SHEET, MAX_XLSX_COLS_PER_ROW, MAX_XLSX_TOTAL_CELLS = 10_000, 200, 100_000
 # Empty cells cost time too. A full row of 16,384 cells has about 50,000 elements.
 MAX_XLSX_ELEMENTS, MAX_XLSX_ROW_ELEMENTS = 2_000_000, 200_000
+MAX_XLSX_FORMAT_CHARS = 1_000  # Excel allows 255. Looking for a date in one takes time with the square of the length.
 MAX_PPTX_SLIDES, MAX_PPTX_GROUP_DEPTH = 500, 128
 MAX_EML_NESTING_DEPTH, MAX_EML_BYTES, MAX_EML_PARTS = 32, 20 * 1024 * 1024, 2000
 # Python's header reader takes time with the square of the length, and much memory.
@@ -344,7 +345,7 @@ def _xlsx_date_styles(raw: bytes) -> tuple[set[int], set[int]]:
 
     root = ET.fromstring(raw)
     formats: dict[int, str | None] = dict(BUILTIN_FORMATS)
-    formats.update((int(fmt.get("numFmtId", "")), fmt.get("formatCode")) for fmt in root.iterfind("{*}numFmts/{*}numFmt"))
+    formats.update((int(fmt.get("numFmtId", "")), (fmt.get("formatCode") or "")[:MAX_XLSX_FORMAT_CHARS]) for fmt in root.iterfind("{*}numFmts/{*}numFmt"))
     dates = {key for key, code in formats.items() if is_date_format(code)}
     lengths = {key for key, code in formats.items() if is_timedelta_format(code)}
     styles = [int(xf.get("numFmtId") or 0) for xf in root.iterfind("{*}cellXfs/{*}xf")]

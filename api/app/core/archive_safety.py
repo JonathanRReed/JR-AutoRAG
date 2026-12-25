@@ -24,6 +24,8 @@ MAX_DOCX_TREE_NODES = 2_000_000
 _XLSX_NOT_KEPT = ("xl/worksheets/", "xl/pivotcache/", "xl/calcchain.xml")
 XML_SCAN_CHUNK_BYTES = 64 * 1024
 MAX_CONTENT_TYPES_BYTES = 1024 * 1024
+# One tag with its attributes, or one text, in a worksheet. The longest cell takes about 230 KB.
+MAX_STREAMED_TAG_BYTES = 1024 * 1024
 FORBIDDEN_XML_MARKERS = (b"<!DOCTYPE", b"<!ENTITY")
 # Shared strings are kept in memory. No worksheet has this element, so a part that does
 # counts in full, wherever the archive puts it.
@@ -69,7 +71,7 @@ def _scan_archive_member(
     """
     carry = b""
     carry_size = max(len(marker) for marker in FORBIDDEN_XML_MARKERS) - 1
-    member_read = nodes = 0
+    member_read = nodes = since_tag = 0
     while chunk := member_file.read(XML_SCAN_CHUNK_BYTES):
         member_read += len(chunk)
         if member_read > MAX_ARCHIVE_MEMBER_BYTES:
@@ -94,6 +96,11 @@ def _scan_archive_member(
                     f"{format_label} archive contains a forbidden XML declaration."
                 )
             streamed = streamed and not _SHARED_STRING.search(scanned)
+            since_tag = len(plain) - at if (at := plain.rfind(b"<")) >= 0 else since_tag + len(plain)
+            if streamed and since_tag > MAX_STREAMED_TAG_BYTES:
+                raise UnsafeArchiveError(
+                    f"{format_label} file has too much content to read safely. Split it and add the parts."
+                )
             carry = scanned[-carry_size:]
     if member_read != declared_size:
         raise UnsafeArchiveError(

@@ -179,6 +179,14 @@ def test_a_long_shared_string_is_cleaned_once() -> None:
         assert text == "Sheet: S1" and seconds < 2
 
 
+def test_one_very_long_tag_or_number_format_does_not_slow_a_workbook_down() -> None:
+    with pytest.raises(UnsafeArchiveError, match="too much content"):
+        extract_xlsx_text(_workbook("<row " + " ".join(f'a{i}=""' for i in range(120_000)) + "/>"))
+    styles = '<numFmts><numFmt numFmtId="170" formatCode="' + "[h" * 60_000 + '"/></numFmts><cellXfs><xf numFmtId="170"/></cellXfs>'
+    seconds, (text, _) = _seconds(extract_xlsx_text, _workbook("<row><c><v>7</v></c></row>", styles=styles))
+    assert text.startswith("Sheet: S1") and seconds < 1
+
+
 def test_a_sheet_that_the_workbook_names_twice_is_read_once() -> None:
     text, notes = extract_xlsx_text(_workbook("<row><c><v>7</v></c></row>", names=3))
     assert text == "Sheet: S1\n7"
