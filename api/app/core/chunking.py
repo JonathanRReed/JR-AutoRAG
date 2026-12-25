@@ -83,6 +83,10 @@ _NON_SENTENCE_ABBREVS = frozenset({
     "ltd", "mr", "mrs", "ms", "no", "nos", "p", "pp", "prof", "ref", "rev",
     "sec", "sr", "st", "vol", "vols", "vs",
 })
+# "grade A. Their" ends a sentence, "A. Smith" doesn't, and the letters can't tell.
+# Past this length a full stop after an initial counts as an end, so a text full
+# of them can't become one endless sentence.
+_LONGEST_WITH_INITIALS = 400
 _SENTENCE_BOUNDARY_RE = re.compile(
     r"(?P<para>\r?\n[ \t]*\r?\n)"
     r"|(?P<punct>[.!?][\"'\u201d\u2019)\]]*)(?P<space>\s+)(?=[\[\(\"'*\u201c\u2018A-Z0-9])"
@@ -101,7 +105,7 @@ def _sentence_spans(text: str) -> list[tuple[int, int]]:
             split_end, next_start = match.end("ref"), match.end("ref_space")
         else:
             punct_start = match.start("punct")
-            if text[punct_start] == ".":
+            if text[punct_start] == "." and punct_start - start < _LONGEST_WITH_INITIALS:
                 word_start = punct_start
                 while word_start > 0 and text[word_start - 1].isalpha():
                     word_start -= 1

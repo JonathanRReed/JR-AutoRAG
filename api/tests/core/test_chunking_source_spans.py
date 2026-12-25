@@ -116,6 +116,13 @@ def test_semantic_chunker_does_not_split_initials_or_abbreviations_and_breaks_at
     assert any("[5] F. J. Del Gomez and M. R. Palacin" in c.text for c in chunks)
 
 
+def test_sentences_that_end_in_a_single_letter_do_not_grow_into_one_long_chunk():
+    text = " ".join(f"The students in group {i} all passed with grade A. Their teacher was pleased" for i in range(60))
+    chunks = get_chunker("semantic", target_size=400).chunk(text)
+    assert max(len(chunk.text) for chunk in chunks) < 1000
+    assert all(text[chunk.start_char:chunk.end_char] == chunk.text for chunk in chunks)
+
+
 def test_recursive_default_and_explicit_small_nonoverlapping_sizes_are_valid():
     from app.core.chunking import RecursiveChunker
 
