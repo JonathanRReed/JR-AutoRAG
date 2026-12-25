@@ -18,6 +18,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useToast } from "@/components/ui/toast";
 import { buildApiUrl } from "@/lib/api-url";
+import { isRequestTimeoutError } from "@/lib/request-owner";
 import { useRequestOwner } from "@/lib/use-request-owner";
 import type { StreamMode } from "@/lib/use-monitoring-stream";
 import type {
@@ -163,7 +164,10 @@ export function WatchedFoldersCard({
     const [removingPath, setRemovingPath] = useState<string | null>(null);
     const [routesUnsupported, setRoutesUnsupported] = useState(false);
     const [endpointMissing, setEndpointMissing] = useState(false);
-    const [errorMessage, setErrorMessage] = useState<string | null>(null);
+    const [actionError, setErrorMessage] = useState<string | null>(null);
+    // Kept apart: it ends when the list arrives, and never hides what an action said.
+    const [loadError, setLoadError] = useState<string | null>(null);
+    const errorMessage = actionError ?? loadError;
     const [showDeadLetters, setShowDeadLetters] = useState(false);
 
     // Explicit compact disclosure state so typing or SSE ticks never slam the panel shut.
@@ -203,6 +207,9 @@ export function WatchedFoldersCard({
         }
     }, [streamWatchers]);
 
+    // The list can also come back with a scan, or after a folder is added or removed.
+    useEffect(() => setLoadError(null), [status]);
+
     // Sync watcher settings drafts from server status only when the user has no unsaved edits.
     useEffect(() => {
         if (!status || settingsDirty) return;
@@ -228,8 +235,10 @@ export function WatchedFoldersCard({
     );
 
     const loadWatchers = useCallback(async () => {
-        const operation = requests.start("watchers-get");
-        const timeoutId = setTimeout(() => operation.abort(), 6000);
+        const operation = requests.start("watchers-get", {
+            timeoutMs: 6000,
+            timeoutMessage: "Loading watched folders took too long, so this page stopped waiting. The server may still be working on it.",
+        });
         setIsLoading(true);
         try {
             const headers = authHeaders();
@@ -248,10 +257,12 @@ export function WatchedFoldersCard({
             if (!operation.current()) return;
             setStatus(data);
             setEndpointMissing(false);
-        } catch {
+        } catch (caught) {
+            if (operation.current() && isRequestTimeoutError(caught)) {
+                setLoadError(caught.message);
+            }
             // Optional endpoint on older APIs.
         } finally {
-            clearTimeout(timeoutId);
             if (operation.current()) setIsLoading(false);
             operation.finish();
         }
@@ -293,8 +304,10 @@ export function WatchedFoldersCard({
         const trimmed = folderPath.trim();
         if (!trimmed || isAdding || routesUnsupported) return;
 
-        const operation = requests.start("watchers-add");
-        const timeoutId = setTimeout(() => operation.abort(), 10000);
+        const operation = requests.start("watchers-add", {
+            timeoutMs: 10000,
+            timeoutMessage: "Adding the folder took too long, so this page stopped waiting. The server may still be working on it.",
+        });
         setIsAdding(true);
         setErrorMessage(null);
 
@@ -323,11 +336,15 @@ export function WatchedFoldersCard({
             setFolderPath("");
             toast({ title: "Folder added", description: trimmed, variant: "success" });
             onCorpusChanged?.();
-        } catch {
+        } catch (caught) {
             if (!operation.current()) return;
-            setErrorMessage("Could not reach the watcher endpoint. Check the API connection and try again.");
+            if (isRequestTimeoutError(caught)) {
+                setErrorMessage(caught.message);
+                void loadWatchers();
+            } else {
+                setErrorMessage("Could not reach the watcher endpoint. Check the API connection and try again.");
+            }
         } finally {
-            clearTimeout(timeoutId);
             if (operation.current()) setIsAdding(false);
             operation.finish();
         }
@@ -350,8 +367,10 @@ export function WatchedFoldersCard({
             };
         });
 
-        const operation = requests.start(`watchers-remove-${targetPath}`);
-        const timeoutId = setTimeout(() => operation.abort(), 10000);
+        const operation = requests.start(`watchers-remove-${targetPath}`, {
+            timeoutMs: 10000,
+            timeoutMessage: "Removing the folder took too long, so this page stopped waiting. The server may still be working on it.",
+        });
 
         try {
             const res = await operation.fetch(
@@ -379,12 +398,16 @@ export function WatchedFoldersCard({
             if (!operation.current()) return;
             setStatus(updated);
             toast({ title: "Folder removed", description: targetPath, variant: "info" });
-        } catch {
+        } catch (caught) {
             if (!operation.current()) return;
             setStatus(previous);
-            setErrorMessage("Could not reach the watcher endpoint. Folder list restored.");
+            if (isRequestTimeoutError(caught)) {
+                setErrorMessage(caught.message);
+                void loadWatchers();
+            } else {
+                setErrorMessage("Could not reach the watcher endpoint. Folder list restored.");
+            }
         } finally {
-            clearTimeout(timeoutId);
             if (operation.current()) setRemovingPath(null);
             operation.finish();
         }
@@ -392,8 +415,12 @@ export function WatchedFoldersCard({
 
     const handleScan = async (retryFailed = false) => {
         if (isScanning || isRetryingFailed) return;
-        const operation = requests.start(retryFailed ? "watchers-retry" : "watchers-scan");
-        const timeoutId = setTimeout(() => operation.abort(), 15000);
+        const operation = requests.start(retryFailed ? "watchers-retry" : "watchers-scan", {
+            timeoutMs: 15000,
+            timeoutMessage: retryFailed
+                ? "Retrying failed files took too long, so this page stopped waiting. The server may still be working on it."
+                : "The folder scan took too long, so this page stopped waiting. The server may still be scanning in the background.",
+        });
 
         if (retryFailed) {
             setIsRetryingFailed(true);
@@ -443,11 +470,15 @@ export function WatchedFoldersCard({
                 variant: "success",
             });
             onCorpusChanged?.();
-        } catch {
+        } catch (caught) {
             if (!operation.current()) return;
-            setErrorMessage("Could not reach the watcher scan endpoint.");
+            if (isRequestTimeoutError(caught)) {
+                setErrorMessage(caught.message);
+                void loadWatchers();
+            } else {
+                setErrorMessage("Could not reach the watcher scan endpoint.");
+            }
         } finally {
-            clearTimeout(timeoutId);
             if (operation.current()) {
                 setIsScanning(false);
                 setIsRetryingFailed(false);
@@ -466,8 +497,10 @@ export function WatchedFoldersCard({
             delete_missing: deleteMissingDraft,
         };
 
-        const operation = requests.start("watchers-config-patch");
-        const timeoutId = setTimeout(() => operation.abort(), 10000);
+        const operation = requests.start("watchers-config-patch", {
+            timeoutMs: 10000,
+            timeoutMessage: "Saving watcher settings took too long, so this page stopped waiting. The server may still be applying the changes.",
+        });
         setIsSavingSettings(true);
         setSettingsError(null);
         setSettingsSaved(false);
@@ -499,11 +532,15 @@ export function WatchedFoldersCard({
             setSettingsSaved(true);
             if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
             savedTimerRef.current = setTimeout(() => setSettingsSaved(false), 1800);
-        } catch {
+        } catch (caught) {
             if (!operation.current()) return;
-            setSettingsError("Could not reach the watcher settings endpoint.");
+            if (isRequestTimeoutError(caught)) {
+                setSettingsError(caught.message);
+                void loadWatchers();
+            } else {
+                setSettingsError("Could not reach the watcher settings endpoint.");
+            }
         } finally {
-            clearTimeout(timeoutId);
             if (operation.current()) setIsSavingSettings(false);
             operation.finish();
         }

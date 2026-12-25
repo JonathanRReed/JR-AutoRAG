@@ -93,7 +93,8 @@ ROUTE_TIMEOUTS = {
     "/query": 300,
     "/query/stream": 300,
     "/documents/upload": 600,
-    "/evaluation/run": 900,
+    "/evaluation/batch": 900,
+    "/evaluation/gates": 900,
     "/experiments/pipeline": 300,
     "/experiments": 130,
     # Long work runs as a job. Applying a setup can rebuild the search index.

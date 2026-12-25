@@ -115,6 +115,8 @@ describe("Product feel & trust-first citation inspection", () => {
             ],
         }));
 
+        // The Markdown reader is loaded with the first answer.
+        for (let i = 0; i < 50 && !container.querySelector('button[aria-label^="Citation 1"]'); i += 1) await settle();
         const citationButton = container.querySelector('button[aria-label^="Citation 1"]') as HTMLButtonElement;
         expect(citationButton).not.toBeNull();
 

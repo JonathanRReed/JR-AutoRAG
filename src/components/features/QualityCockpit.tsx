@@ -49,6 +49,8 @@ const nothingAnswered = (run?: EvalRunSummary) =>
   unansweredCount(run) > 0 && answeredCount(run) <= 0;
 
 const FETCH_TIMEOUT_MS = 15_000;
+const RANKING_TIMEOUT_MS = 130_000;
+const BENCHMARK_TIMEOUT_MS = 900_000;
 
 const toMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -129,8 +131,7 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
   );
 
   const refresh = async () => {
-    const operation = requests.start("quality-refresh");
-    const timeoutId = setTimeout(() => operation.abort(), FETCH_TIMEOUT_MS);
+    const operation = requests.start("quality-refresh", { timeoutMs: FETCH_TIMEOUT_MS });
     setIsLoading(true);
     setError("");
     try {
@@ -165,22 +166,21 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
       }
       if (failures.length === 3) {
         setError(failures[0] ?? "Could not load quality metrics.");
+      } else if (operation.timedOut) {
+        setError(operation.timeoutMessage);
       }
     } catch (caught) {
       if (!operation.current()) return;
       setError(toMessage(caught));
     } finally {
-      clearTimeout(timeoutId);
       if (operation.current()) setIsLoading(false);
       operation.finish();
     }
   };
 
   const loadPreview = async (documentId: string) => {
-    const operation = requests.start("document-preview");
-    const timeoutId = setTimeout(() => operation.abort(), FETCH_TIMEOUT_MS);
+    const operation = requests.start("document-preview", { timeoutMs: FETCH_TIMEOUT_MS });
     if (!documentId) {
-      clearTimeout(timeoutId);
       setPreview(null);
       operation.finish();
       return;
@@ -197,7 +197,6 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
       if (!operation.current()) return;
       setError(toMessage(caught));
     } finally {
-      clearTimeout(timeoutId);
       operation.finish();
     }
   };
@@ -230,14 +229,10 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
   };
 
   const updateRanking = async (action: { examples: SearchExample[] } | { id: string; change: "promote" | "rollback" }) => {
-    const operation = requests.start("ranking");
-    const timeoutId = setTimeout(() => {
-      if (operation.current()) {
-        setError("The ranking request timed out. Refresh to check its status.");
-        setIsRunningExperiment(false);
-        operation.abort();
-      }
-    }, 130_000);
+    const operation = requests.start("ranking", {
+      timeoutMs: RANKING_TIMEOUT_MS,
+      timeoutMessage: "The ranking request took too long, so this page stopped waiting. The server may still be working on it. Click Refresh to check its status.",
+    });
     setIsRunningExperiment(true);
     setError("");
     try {
@@ -258,20 +253,16 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
     } catch (caught) {
       if (operation.current()) setError(toMessage(caught));
     } finally {
-      clearTimeout(timeoutId);
       if (operation.current()) setIsRunningExperiment(false);
       operation.finish();
     }
   };
 
   const runClientReadinessBenchmark = async (editLabels = false) => {
-    const operation = requests.start();
-    const timeoutId = setTimeout(() => {
-      if (!operation.current()) return;
-      setIsRunningClientReadiness(false);
-      setError("The benchmark request timed out. Refresh to check for results.");
-      operation.abort();
-    }, 120_000);
+    const operation = requests.start(undefined, {
+      timeoutMs: BENCHMARK_TIMEOUT_MS,
+      timeoutMessage: "The benchmark request took too long, so this page stopped waiting. The server may still be working on it. Click Refresh to check for results.",
+    });
     setIsRunningClientReadiness(true);
     setError("");
     try {
@@ -305,15 +296,13 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
       if (!operation.current()) return;
       setError(toMessage(caught));
     } finally {
-      clearTimeout(timeoutId);
       if (operation.current()) setIsRunningClientReadiness(false);
       operation.finish();
     }
   };
 
   const downloadEvalReport = async (run: EvalRunSummary) => {
-    const operation = requests.start();
-    const timeoutId = setTimeout(() => operation.abort(), FETCH_TIMEOUT_MS);
+    const operation = requests.start(undefined, { timeoutMs: FETCH_TIMEOUT_MS });
     setDownloadingReportId(run.run_id);
     setError("");
     try {
@@ -334,7 +323,6 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
       if (!operation.current()) return;
       setError(toMessage(caught));
     } finally {
-      clearTimeout(timeoutId);
       if (operation.current()) setDownloadingReportId("");
       operation.finish();
     }

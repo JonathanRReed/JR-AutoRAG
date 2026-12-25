@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import sys
 import tempfile
@@ -50,11 +51,23 @@ def _fresh_rate_limit_buckets():
 MEMORY_LIMIT_GB = 2.0  # The suite needs about 0.5 GB without a real model.
 
 
+def _peak_memory_gb() -> float:
+    """The most memory this run has held at once."""
+    if sys.platform != "darwin":
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2
+    # On a Mac a model sits in graphics memory, which ru_maxrss leaves out. The figure Activity
+    # Monitor shows includes it: field 30 of rusage_info_v4 is its highest value so far.
+    usage = (ctypes.c_uint64 * 64)()
+    if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(os.getpid(), 4, ctypes.byref(usage)) != 0:
+        raise OSError("macOS did not report this process's memory")
+    return usage[30] / 1024**3
+
+
 def pytest_runtest_logfinish(nodeid):
     """Stop the run when a test has loaded a real model in some other way."""
     if REAL_MODELS or resource is None:
         return
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024**3 if sys.platform == "darwin" else 1024**2)
+    peak = _peak_memory_gb()
     if peak > MEMORY_LIMIT_GB:
         pytest.exit(
             f"Stopped after {nodeid}: this run has used {peak:.1f} GB, so a test probably loaded a real search model. "
