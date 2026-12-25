@@ -164,7 +164,10 @@ export function WatchedFoldersCard({
     const [removingPath, setRemovingPath] = useState<string | null>(null);
     const [routesUnsupported, setRoutesUnsupported] = useState(false);
     const [endpointMissing, setEndpointMissing] = useState(false);
-    const [errorMessage, setErrorMessage] = useState<string | null>(null);
+    const [actionError, setErrorMessage] = useState<string | null>(null);
+    // Kept apart: it ends when the list arrives, and never hides what an action said.
+    const [loadError, setLoadError] = useState<string | null>(null);
+    const errorMessage = actionError ?? loadError;
     const [showDeadLetters, setShowDeadLetters] = useState(false);
 
     // Explicit compact disclosure state so typing or SSE ticks never slam the panel shut.
@@ -200,6 +203,7 @@ export function WatchedFoldersCard({
     useEffect(() => {
         if (streamWatchers) {
             setStatus(streamWatchers);
+            setLoadError(null);
             setEndpointMissing(false);
         }
     }, [streamWatchers]);
@@ -250,10 +254,11 @@ export function WatchedFoldersCard({
             const data = await operation.json<WatcherStatusPayload>(res);
             if (!operation.current()) return;
             setStatus(data);
+            setLoadError(null);
             setEndpointMissing(false);
         } catch (caught) {
             if (operation.current() && isRequestTimeoutError(caught)) {
-                setErrorMessage(caught.message);
+                setLoadError(caught.message);
             }
             // Optional endpoint on older APIs.
         } finally {

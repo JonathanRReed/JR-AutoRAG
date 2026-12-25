@@ -294,7 +294,7 @@ export function EnterpriseStatusPanel({
         } catch (caught) {
             if (!operation.current()) return;
             if (isRequestTimeoutError(caught)) {
-                toast({ title: "Scan still running", description: caught.message, variant: "info" });
+                toast({ title: "Scan took too long", description: caught.message, variant: "info" });
                 void fetchCorpusAndWatchers();
             } else {
                 toast({ title: "Scan failed", description: "Could not reach the watcher endpoint.", variant: "error" });
