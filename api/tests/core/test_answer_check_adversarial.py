@@ -282,3 +282,80 @@ def test_unnumbered_headings_lead_ins_and_short_lines_are_counted_as_skipped():
     assert result.total_claims == 1
     assert result.verified_claims == 1
     assert result.statements_skipped == 3
+
+
+@pytest.mark.parametrize(("source", "true_claim", "false_claim"), [
+    (
+        "正式员工每年享有25天带薪年假。",
+        "正式员工每年享有25天带薪年假 [1].",
+        "外星人偷走了25只绿色小猫 [1].",
+    ),
+    (
+        "Постоянные сотрудники получают 25 дней оплачиваемого отпуска каждый год.",
+        "Постоянные сотрудники получают 25 дней оплачиваемого отпуска [1].",
+        "Кошки украли 25 синих велосипедов на крыше [1].",
+    ),
+    (
+        "يحصل الموظفون الدائمون على 25 يوما من الإجازة السنوية المدفوعة.",
+        "يحصل الموظفون الدائمون على 25 يوما من الإجازة السنوية [1].",
+        "سرقت القطط 25 دراجة زرقاء من المكتب [1].",
+    ),
+    (
+        "Geschäftsführer prüfen Rückerstattungen für Überweisungen innerhalb von 25 Tagen.",
+        "Geschäftsführer prüfen Rückerstattungen für Überweisungen innerhalb von 25 Tagen [1].",
+        "Vögel stehlen Bücher über Bäume innerhalb von 25 Tagen [1].",
+    ),
+    (
+        "正社員は毎年25日間の有給休暇を取得できます。",
+        "正社員は毎年25日間の有給休暇を取得できます [1].",
+        "宇宙人が25台の青い自転車を盗みました [1].",
+    ),
+    (
+        "พนักงานประจำได้รับวันลาพักร้อน 25 วันต่อปี",
+        "พนักงานประจำได้รับวันลาพักร้อน 25 วันต่อปี [1].",
+        "แมวขโมยจักรยานสีฟ้า 25 คันบนหลังคา [1].",
+    ),
+])
+def test_non_latin_and_umlaut_claims_are_checked_accurately(source, true_claim, false_claim):
+    ok = verify(true_claim, source)
+    assert ok.verified_claims == 1
+    assert not ok.flagged_claims
+
+    bad = verify(false_claim, source)
+    assert bad.flagged_claims
+    assert bad.verified_claims == 0
+
+
+@pytest.mark.parametrize(("answer", "source"), [
+    ("25 [1].", "Refunds take 25 days."),
+    ("25% [1].", "Discount is 25%."),
+])
+def test_numbers_only_claim_is_never_supported(answer, source):
+    result = verify(answer, source)
+    assert result.total_claims == 1
+    assert result.flagged_claims
+    assert result.verified_claims == 0
+
+
+@pytest.mark.parametrize(("query", "relevant", "unrelated"), [
+    ("年假天数", "正式员工每年享有25天带薪年假。", "食堂每周五提供水果。"),
+    ("оплачиваемого отпуска", "Сотрудники получают 25 дней оплачиваемого отпуска.", "Погода сегодня солнечная и теплая."),
+    ("الإجازة السنوية", "يحصل الموظفون على 25 يوما من الإجازة السنوية.", "المطعم يفتح أبوابه صباحا."),
+    ("Rückerstattungen Überweisungen", "Geschäftsführer prüfen Rückerstattungen für Überweisungen.", "Der Garten blüht im Frühling."),
+])
+def test_compression_handles_non_latin_scripts_and_keeps_best_passage(query, relevant, unrelated):
+    from app.core.compression import ContextCompressor
+
+    chunks = [
+        EvidenceChunk("c-unrelated", "Other", unrelated, 0.5),
+        EvidenceChunk("c-relevant", "Policy", relevant, 0.9),
+    ]
+    compressor = ContextCompressor(max_tokens=4)  # smaller than any single passage
+    extracted = compressor.compress_extractive(chunks, query=query)
+    assert extracted.chunks_used >= 1
+    assert extracted.passages
+    assert relevant in extracted.passages[0]["body"]
+
+    simple = compressor.compress_simple(chunks)
+    assert simple.chunks_used >= 1
+    assert simple.passages

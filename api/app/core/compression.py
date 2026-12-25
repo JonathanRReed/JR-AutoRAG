@@ -10,6 +10,7 @@ This module provides intelligent context trimming to:
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -87,6 +88,9 @@ class ContextCompressor:
 
     # Rough estimate: 1 token ≈ 4 characters for English
     CHARS_PER_TOKEN = 4
+    _NO_SPACE_SCRIPT_RE = re.compile(
+        r"[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u0e00-\u0e7f]+"
+    )
 
     def __init__(
         self,
@@ -104,13 +108,23 @@ class ContextCompressor:
 
     def _split_sentences(self, text: str) -> list[str]:
         """Split text into sentences."""
-        pattern = r'(?<=[.!?])\s+'
+        pattern = r'(?<=[.!?])\s+|(?<=[。！？])\s*'
         sentences = re.split(pattern, text)
         return [s.strip() for s in sentences if s.strip()]
 
     def _extract_terms(self, text: str) -> set[str]:
-        """Extract alphanumeric content terms (preserving versions, dates, IDs)."""
-        raw_terms = set(re.findall(r"\b[a-z0-9]{2,}\b", text.lower()))
+        """Extract Unicode content terms and no-space script character pairs."""
+        normalized = unicodedata.normalize("NFC", text).lower()
+        raw_terms: set[str] = set()
+        for match in self._NO_SPACE_SCRIPT_RE.finditer(normalized):
+            run = match.group(0)
+            if len(run) == 1:
+                raw_terms.add(run)
+            else:
+                for i in range(len(run) - 1):
+                    raw_terms.add(run[i : i + 2])
+        spaced = self._NO_SPACE_SCRIPT_RE.sub(" ", normalized)
+        raw_terms.update(re.findall(r"\b[^\W_]{2,}\b", spaced))
         filtered = raw_terms - _STOPWORDS
         return filtered if filtered else raw_terms
 
@@ -146,8 +160,8 @@ class ContextCompressor:
 
             if current_chars + chunk_chars > max_chars:
                 remaining = max_chars - current_chars
-                if remaining > 100:  # Only add if meaningful
-                    truncated = safe_snippet[:remaining] + "..."
+                if remaining > 100 or not texts:  # Always keep at least the first passage
+                    truncated = safe_snippet[:remaining] + "..." if remaining > 0 else safe_snippet
                     texts.append(f"[{i+1}] {truncated}")
                     passages.append(_passage(i + 1, chunk, chunk.id, safe_title, truncated))
                     citations.append({
@@ -219,7 +233,7 @@ class ContextCompressor:
 
         for passage in scored_passages:
             passage_chars = len(passage.text)
-            if current_chars + passage_chars > max_chars:
+            if selected and current_chars + passage_chars > max_chars:
                 continue
 
             selected.append(passage)

@@ -7,6 +7,7 @@ zeroing out unsupported spans.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -114,7 +115,10 @@ class HallucinationFirewall:
         'of', 'in', 'on', 'at', 'by', 'with', 'from', 'as', 'into', 'through',
     }
 
-    _TOKEN_RE = re.compile(r"\b[a-z0-9]+(?:[./%-][a-z0-9]+)*%?")
+    _NO_SPACE_SCRIPT_RE = re.compile(
+        r"[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u0e00-\u0e7f]+"
+    )
+    _TOKEN_RE = re.compile(r"\b[^\W_]+(?:[./%-][^\W_]+)*%?")
     # Leading +/- is treated as a sign only after start-of-string or delimiter
     # whitespace/punctuation so hyphenated ranges like "5-10" or "5%-10%" parse
     # as {"5", "10"} rather than {"5", "-10"}.
@@ -140,8 +144,8 @@ class HallucinationFirewall:
         r"\b(?:not|no|never|without|cannot|can't|won't|isn't|aren't|doesn't|didn't|wasn't|weren't|neither|nor)\b",
         re.IGNORECASE,
     )
-    _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
-    _SENTENCE_PARTS_RE = re.compile(r"((?<=[.!?])\s+|\n+)")
+    _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])\s*|\n+")
+    _SENTENCE_PARTS_RE = re.compile(r"((?<=[.!?])\s+|(?<=[。！？])\s*|\n+)")
     _CITATION_PATTERNS = (
         ("ref", re.compile(r"\(Doc:\s*([^\)]+)\)")),
         ("ref", re.compile(r"\(Source:\s*([^\)]+)\)")),
@@ -166,16 +170,32 @@ class HallucinationFirewall:
         self.min_pass_rate = min_pass_rate
 
     def _tokenize(self, text: str) -> set[str]:
-        """Tokenize content words plus numeric/version/date/percentage tokens."""
-        tokens = self._TOKEN_RE.findall(text.lower())
+        """Tokenize Unicode words, no-space script character pairs, and numeric tokens."""
+        normalized = unicodedata.normalize("NFC", text).lower()
         result: set[str] = set()
-        for token in tokens:
+        for match in self._NO_SPACE_SCRIPT_RE.finditer(normalized):
+            run = match.group(0)
+            if len(run) == 1:
+                result.add(run)
+            else:
+                for i in range(len(run) - 1):
+                    result.add(run[i : i + 2])
+        spaced = self._NO_SPACE_SCRIPT_RE.sub(" ", normalized)
+        for token in self._TOKEN_RE.findall(spaced):
             token = _NUMBER_WORDS.get(token, token)
             if any(ch.isdigit() for ch in token):
                 result.add(token)
             elif token not in self.STOPWORDS and len(token) > 2:
                 result.add(token)
         return result
+
+    @staticmethod
+    def _has_word_term(terms: set[str]) -> bool:
+        """True when at least one term is a word rather than a number."""
+        return any(
+            any(ch.isalpha() for ch in term) and not any(ch.isdigit() for ch in term)
+            for term in terms
+        )
 
     def _terms(self, text: str) -> set[str]:
         return {stem(token) for token in self._tokenize(text)}
@@ -195,8 +215,9 @@ class HallucinationFirewall:
 
     def _extract_numbers(self, text: str) -> set[str]:
         """Extract normalized bare numeric literals (commas and trailing % stripped)."""
+        spaced = self._NO_SPACE_SCRIPT_RE.sub(" ", text)
         nums: set[str] = set()
-        for raw in self._NUMBER_RE.findall(text):
+        for raw in self._NUMBER_RE.findall(spaced):
             cleaned = raw.replace(",", "").rstrip("%")
             if cleaned:
                 nums.add(cleaned)
@@ -204,8 +225,9 @@ class HallucinationFirewall:
 
     def _extract_numeric_tokens(self, text: str) -> set[str]:
         """Extract normalized quantity/version tokens preserving %, currency, and sign."""
+        spaced = self._NO_SPACE_SCRIPT_RE.sub(" ", text)
         tokens: set[str] = set()
-        for match in self._NUMERIC_TOKEN_RE.finditer(text):
+        for match in self._NUMERIC_TOKEN_RE.finditer(spaced):
             version = match.group("version")
             if version:
                 tokens.add(version.lower())
@@ -321,12 +343,18 @@ class HallucinationFirewall:
     def _is_meta_sentence(self, sentence: str) -> bool:
         """Check if a sentence is a heading, a lead-in or short line without numbers."""
         stripped = sentence.strip()
-        if not self._tokenize(stripped):
+        tokens = self._tokenize(stripped)
+        if not tokens:
             return True
         if self._has_citation(stripped) or self._extract_numeric_tokens(stripped):
             return False
         is_heading = bool(re.match(r"^#{1,6}\s", stripped)) or stripped.startswith("##")
-        return is_heading or stripped.endswith(":") or len(stripped.split()) < 4
+        is_short = (
+            len(tokens) < 4
+            if self._NO_SPACE_SCRIPT_RE.search(stripped)
+            else len(stripped.split()) < 4
+        )
+        return is_heading or stripped.endswith(":") or is_short
 
     def _polarity_consistent(
         self,
@@ -511,7 +539,8 @@ class HallucinationFirewall:
                         sentence_terms, claim_negated, cited_sentences
                     )
                     is_supported = (
-                        overlap >= self.min_overlap
+                        self._has_word_term(sentence_terms)
+                        and overlap >= self.min_overlap
                         and numeric_consistent
                         and polarity_consistent
                         and self._names_in_source(clean_sentence, f"{query}\n{sources}")
@@ -532,7 +561,8 @@ class HallucinationFirewall:
                         sentence_terms, claim_negated, all_source_sentences
                     )
                     is_supported = (
-                        overlap >= self.min_overlap
+                        self._has_word_term(sentence_terms)
+                        and overlap >= self.min_overlap
                         and numeric_consistent
                         and polarity_consistent
                         and self._names_in_source(clean_sentence, f"{query}\n{sources}")
