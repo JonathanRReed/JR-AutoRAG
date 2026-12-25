@@ -1935,7 +1935,7 @@ class Orchestrator:
         result = self._finish(
             req, answer,
             metrics=metrics,
-            remember=None if generation_failed else {
+            remember=None if (generation_failed or answer_is_empty) else {
                 "chunks_used": [chunk.id for chunk in chunks],
                 "sources_count": len(citations),
                 "query_type": str(query_type),
@@ -2579,7 +2579,7 @@ class Orchestrator:
         question = redactor.text(req.query)
         fields = redactor.payload(fields)
         memory = None
-        if (remember is not None and req.conversation_id and self._memory is not None
+        if (remember is not None and answer.strip() and req.conversation_id and self._memory is not None
                 and not self._screening_changed_during_request()):
             memory = self._memory.record_exchange(
                 conversation_id=req.conversation_id,
@@ -2674,7 +2674,7 @@ class Orchestrator:
         return self._finish(
             req, answer,
             metrics={"mode": "direct_no_retrieval", **({"truncated": True} if truncated else {})},
-            remember=None if failed else {"chunks_used": [], "sources_count": 0, "query_type": "direct"},
+            remember=None if (failed or not answer.strip()) else {"chunks_used": [], "sources_count": 0, "query_type": "direct"},
             answered=not failed and bool(answer.strip()),
             **({"confidence": build_confidence_block([], truncated=True)} if truncated else {}),
         )

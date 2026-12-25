@@ -222,7 +222,7 @@ class SmartPlanner:
     """
 
     COMPARATIVE_PATTERNS = [
-        r'\bvs\.?\b', r'\bversus\b', r'\bcompare\b', r'\bdifference\b',
+        r'\bvs\.?\b', r'\bversus\b', r'\bcompar(?:e|es|ed|ing|ison)\b', r'\bdifferences?\b',
         r'\bbetter\b', r'\bworse\b', r'\bor\b.*\bor\b'
     ]
     PROCEDURAL_PATTERNS = [

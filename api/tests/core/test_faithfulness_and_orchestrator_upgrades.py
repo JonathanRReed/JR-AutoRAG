@@ -538,6 +538,13 @@ class TestOrchestratorUpgrades:
         assert locator.query_type == QueryType.LOCATOR
         assert locator.routing_params.get("sparse_weight") == 0.7
 
+        from app.core.smart_planner import is_comparison
+
+        plural_diff = "What are the differences between A, B, C and D"
+        assert is_comparison(plural_diff) is True
+        assert planner._classify_query_heuristic(plural_diff) == QueryType.COMPARATIVE
+        assert planner._needs_several_searches(plural_diff) is True
+
 
 # =============================================================================
 # 4. Providers Pooling & SSE, Ingest DOCX/PDF, OCR, Directive & Screener

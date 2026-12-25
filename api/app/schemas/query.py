@@ -158,6 +158,7 @@ class PipelineStepOut(BaseModel):
 
 class QueryResponse(BaseModel):
     answer: str
+    answered: bool = True
     chunks: list[ChunkOut]
     sources: list[dict[str, Any]] = Field(default_factory=list)  # Phase 2: Citation info
     trace_id: str

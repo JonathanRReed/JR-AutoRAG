@@ -146,6 +146,9 @@ class HallucinationFirewall:
     )
     _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])\s*|\n+")
     _SENTENCE_PARTS_RE = re.compile(r"((?<=[.!?])\s+|(?<=[。！？])\s*|\n+)")
+    _TABLE_SEPARATOR_RE = re.compile(
+        r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$|^\s*\|\s*:?-{3,}:?\s*\|\s*$"
+    )
     _CITATION_PATTERNS = (
         ("ref", re.compile(r"\(Doc:\s*([^\)]+)\)")),
         ("ref", re.compile(r"\(Source:\s*([^\)]+)\)")),
@@ -444,6 +447,7 @@ class HallucinationFirewall:
         claim_count = 0
         refusals = 0
         skipped_count = 0
+        in_table = False
         per_sentence_details: list[dict] = []
         claim_verifications: list[dict] = []
         cleaned_parts: list[str] = list(parts)
@@ -452,9 +456,24 @@ class HallucinationFirewall:
             raw_part = parts[part_idx]
             sentence = raw_part.strip()
 
+            if self._TABLE_SEPARATOR_RE.match(sentence):
+                in_table = True
+                continue
+            if (
+                "|" in sentence
+                and part_idx + 2 < len(parts)
+                and "\n" in parts[part_idx + 1]
+                and self._TABLE_SEPARATOR_RE.match(parts[part_idx + 2].strip())
+            ):
+                if self._tokenize(sentence):
+                    skipped_count += 1
+                continue
+            if in_table and "|" not in sentence:
+                in_table = False
+
             if not self._tokenize(sentence):
                 continue
-            if self._is_meta_sentence(sentence):
+            if not in_table and self._is_meta_sentence(sentence):
                 skipped_count += 1
                 continue
             if self._is_refusal(sentence, query_numbers):

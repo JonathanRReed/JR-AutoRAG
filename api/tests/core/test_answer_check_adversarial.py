@@ -359,3 +359,21 @@ def test_compression_handles_non_latin_scripts_and_keeps_best_passage(query, rel
     simple = compressor.compress_simple(chunks)
     assert simple.chunks_used >= 1
     assert simple.passages
+
+
+def test_markdown_table_header_row_is_not_a_claim_and_data_rows_are():
+    table = (
+        "| Employee Leave Category Name | Statutory Paid Days Allowed |\n"
+        "| --- | --- |\n"
+        "| Annual leave | 25 days [1] |\n"
+        "| Sick leave | 90 days [1] |\n"
+        "|Bonus|Unverified|"
+    )
+    result = verify(table, "Annual leave is 25 days.")
+    assert [claim["status"] for claim in result.claim_verifications] == [
+        "supported",
+        "unsupported",
+        "unsupported",
+    ]
+    assert result.total_claims == 3
+    assert result.verified_claims == 1

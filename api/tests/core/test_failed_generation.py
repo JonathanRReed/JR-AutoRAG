@@ -218,3 +218,45 @@ async def test_saying_that_nothing_was_found_counts_as_an_answer(tmp_path, monke
     result = await pipeline.orchestrator.answer("Which moons does Jupiter have?", document_ids=["no-such-document"])
     assert result["sources"] == []
     assert _response_answered(result) is True
+
+
+async def test_blank_reply_is_not_kept_in_memory(tmp_path, monkeypatch):
+    pipeline = Pipeline(tmp_path, monkeypatch)
+    blank = await pipeline.ask(Provider(""), conversation_id="conv-blank")
+    assert blank["answer"] == ""
+    assert blank["metrics"]["memory_written"] is False
+    assert pipeline.memory.get_turns("conv-blank") == []
+
+    pipeline.orchestrator._provider = Provider("")
+    direct_blank = await pipeline.orchestrator.answer("Hello", conversation_id="conv-blank-direct")
+    assert direct_blank["metrics"]["memory_written"] is False
+    assert pipeline.memory.get_turns("conv-blank-direct") == []
+
+
+async def test_answered_is_in_both_query_and_query_stream(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    from app.services import ServiceContainer, get_container
+
+    monkeypatch.setattr(HybridRetrievalEngine, "_init_models", lambda engine: None)
+    container = ServiceContainer(base_path=tmp_path)
+    container.ingest.ingest_text("Payroll handbook", "Payroll questions go to the service desk in building two.", sync=True)
+    container.orchestrator._provider = Provider("")
+    app.dependency_overrides[get_container] = lambda: container
+    try:
+        client = TestClient(app)
+        plain = client.post("/query", json={"question": QUESTION}).json()
+        assert "answered" in plain
+        assert plain["answered"] is False
+
+        stream = client.post("/query/stream", json={"question": QUESTION}).text
+        result_events = [
+            json.loads(line[5:].strip())["data"]
+            for line in stream.splitlines()
+            if line.startswith("data:") and '"type": "result"' in line
+        ]
+        assert result_events
+        assert result_events[-1]["answered"] is False
+    finally:
+        app.dependency_overrides.clear()
