@@ -179,7 +179,7 @@ def test_a_library_from_before_opens_without_embedding_anything_again(engine, mo
     old = engine()
     old._docs.add(title="Harbour", text=OLD["stored"], metadata=OLD["metadata"])
     with monkeypatch.context() as before:  # the index as an older version wrote it
-        before.setattr("app.core.hybrid_retrieval.cut_passages", lambda doc, chunker, _: chunker.chunk(doc.text))
+        before.setattr("app.core.hybrid_retrieval.cut_passages", lambda doc, chunker, *_: chunker.chunk(doc.text))
         old.build()
         assert old.save_index()
     passages = [chunk.text for _, chunk in old.get_chunk_records()]

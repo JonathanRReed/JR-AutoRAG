@@ -100,3 +100,31 @@ def test_recursive_default_and_explicit_small_nonoverlapping_sizes_are_valid():
     chunks = RecursiveChunker(target_size=10, overlap=0).chunk("0123456789" * 10)
     assert len(chunks) == 10
     assert "".join(chunk.text for chunk in chunks) == "0123456789" * 10
+
+
+LIST_WITHOUT_FULL_STOPS = "\n".join(f"{n}) the tenant keeps door {n} and window {n} in good repair" for n in range(1, 200))
+
+
+@pytest.mark.parametrize("strategy", ["fixed", "semantic"])
+@pytest.mark.parametrize("text", [LIST_WITHOUT_FULL_STOPS, LIST_WITHOUT_FULL_STOPS.replace("\n", " "), "東京都の港" * 2000])
+def test_a_text_without_full_stops_is_still_cut(strategy, text):
+    """A search model refuses a passage of 21,000 letters, or reads only its beginning."""
+    chunks = get_chunker(strategy, target_size=400).chunk(text)
+
+    assert max(len(chunk.text) for chunk in chunks) <= 2 * 400 + 1
+    covered = {i for chunk in chunks for i in range(chunk.start_char, chunk.end_char)}
+    assert not "".join(letter for i, letter in enumerate(text) if i not in covered).strip()
+
+
+def test_a_list_is_cut_between_its_lines():
+    lines = LIST_WITHOUT_FULL_STOPS.split("\n")
+    for chunk in get_chunker("semantic", target_size=400).chunk(LIST_WITHOUT_FULL_STOPS):
+        assert set(chunk.text.split("\n")) <= set(lines)
+
+
+def test_a_sentence_a_little_over_the_length_stays_whole():
+    sentence = "The harbour master writes down " + "every boat and " * 35 + "its owner."
+    text = f"The day begins at six. {sentence} The day ends at ten."
+
+    assert 400 < len(sentence) < 800
+    assert any(sentence in chunk.text for chunk in get_chunker("semantic", target_size=400).chunk(text))

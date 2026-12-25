@@ -7,10 +7,11 @@ models and the keyword index read them with the passage, the answer and its quot
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from .added_lines import added_lines
-from .chunking import Chunk, _trim_span
+from .chunking import Chunk, RecursiveChunker, _trim_span
 from .contextual_enrichment import ContextualEnricher
 from .document_parser import _is_table_header_pair
 from .markdown_text import uses_hash_headings
@@ -28,17 +29,35 @@ def searched_text(chunk: Chunk | MilvusSearchResult) -> str:
     return f"{lead}\n{chunk.text}" if lead else chunk.text
 
 
-def cut_passages(doc: Document, chunker: Any, target: int) -> list[Chunk]:
-    """The passages of a document, in order. Tables are cut between their rows, everything else by ``chunker``."""
+def cut_passages(doc: Document, chunker: Any, target: int, fits: Callable[[str], bool] | None = None) -> list[Chunk]:
+    """The passages of a document, in order. Tables are cut between their rows, everything else by ``chunker``.
+
+    ``fits`` says whether the search model can read a text whole. A passage that doesn't fit is cut smaller.
+    """
     passages: list[Chunk] = []
     for start, end, title, headings in _parts(doc):
         for piece in _cut(doc.text, start, end, chunker, target):
             section = headings if isinstance(headings, str) else ContextualEnricher.extract_section_header(
                 piece.start_char, piece.end_char, headings)
             lead = "\n".join(line for line in dict.fromkeys((title, section)) if line and not piece.text.startswith(line))
-            passages.append(Chunk(piece.text, len(passages), piece.start_char, piece.end_char,
-                                  {**(piece.metadata or {}), "lead": lead} if lead else piece.metadata))
+            passage = Chunk(piece.text, 0, piece.start_char, piece.end_char,
+                            {**(piece.metadata or {}), "lead": lead} if lead else piece.metadata)
+            passages += _smaller(passage, fits) if fits else [passage]
+    for index, passage in enumerate(passages):
+        passage.index = index
     return passages
+
+
+def _smaller(passage: Chunk, fits: Callable[[str], bool]) -> list[Chunk]:
+    """The passage in halves, quarters and so on, until the search model can read each. A lead longer than its text goes."""
+    if len((passage.metadata or {}).get("lead", "")) > len(passage.text):
+        passage = Chunk(passage.text, 0, passage.start_char, passage.end_char,
+                        {key: value for key, value in passage.metadata.items() if key != "lead"})
+    if len(passage.text) < 2 or fits(searched_text(passage)):
+        return [passage]
+    halves = RecursiveChunker((len(passage.text) + 1) // 2, 0, ["\n\n", "\n", " ", ""]).chunk(passage.text)
+    return [part for half in halves for part in _smaller(
+        Chunk(half.text, 0, passage.start_char + half.start_char, passage.start_char + half.end_char, passage.metadata), fits)]
 
 
 def _parts(doc: Document) -> list[tuple[int, int, str, Any]]:

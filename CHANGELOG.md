@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### One text without full stops no longer switches off search by meaning
+
+A long list, a form, a text without spaces, or a Chinese or Japanese text without spaces after its full stops became a single passage of any length. EmbeddingGemma 2, the default search model, refuses more than 8,192 tokens. One such file was enough: the whole library was then searched by keywords only, and the app still called the search model ready.
+
+- **A passage has a longest length.** A sentence or paragraph over twice the chosen passage length is cut between paragraphs, lines or words.
+- **The limit also holds in the tokens of the search model.** If a passage is still too long for the model, because you chose very long passages or a model that reads little, it is cut smaller.
+- **A library that lost its search by meaning this way gets it back** when the app starts. Its passages are cut again once.
+- **If the search model can't read the stored documents, the app says so,** also when something else is the reason, such as too little memory.
+
 ### An uploaded text is cut into passages once
 
 The app cut every uploaded text into passages, wrote a title, a section and key words above each one, joined them again, and then cut the result a second time for the search. The search model read 2.2 to 2.7 times as much as it does now, passages broke in odd places, and the added lines were stored as if they were part of the document.
