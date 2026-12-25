@@ -49,8 +49,17 @@ def test_words_keep_their_vowel_signs_and_lose_their_accents():
 def test_signs_that_hold_letters_stand_apart_from_the_word_beside_them():
     assert words("Zentrix™ deposit¹ №5 20℃ 2½") == ["zentrix", "tm", "deposit", "1", "no", "5", "20", "c", "2", "1", "2"]
     assert words("בית־ספר") == ["בית", "ספר"]
+    assert words("47ª 38ºC XIXᵉ don\u02bct") == ["47", "a", "38", "o", "c", "xix", "e", "don", "t"]
+
+
+def test_a_word_with_a_soft_hyphen_is_found_whole_and_in_parts():
+    assert words("Ver\u00adtrag, non\u00adcompliance") == ["vertrag", "ver", "trag", "noncompliance", "non", "compliance"]
+
+
+def test_a_word_beside_an_emoji_is_found():
+    assert words("⚠️Asbestos ☎️5550199 ©️2024 1️⃣ Step") == ["asbestos", "5550199", "2024", "1", "step"]
 
 
 def test_what_cannot_be_seen_or_is_written_in_other_digits_makes_no_other_word():
-    assert words("Ver\u00adtrag \u0915\u094d\u200d\u0937") == words("Vertrag \u0915\u094d\u0937")
+    assert words("\u0915\u094d\u200d\u0937") == words("\u0915\u094d\u0937")
     assert words("١٣٠ १३०") == ["130", "130"]

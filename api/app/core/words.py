@@ -7,6 +7,8 @@ import unicodedata
 from functools import lru_cache
 
 _ASCII_WORDS = re.compile(r"[a-z0-9]+")
+# A soft hyphen shows where a word may break, but many PDFs use it as a real one. So the word counts whole and in parts.
+_SOFT_HYPHENS = re.compile("[^\\W_]+(?:\u00ad[^\\W_]+)+")
 # Accents of Latin, Greek and Cyrillic letters, the short vowels of Arabic and Hebrew, and the Arabic stretch sign.
 # People often leave them out when they type a question.
 _LEFT_OUT = re.compile("[\u0300-\u036f\u0591-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7\u0610-\u061a\u0640\u064b-\u065f\u0670]")
@@ -23,13 +25,15 @@ def _patterns() -> tuple[re.Pattern[str], re.Pattern[str]]:
 
 @lru_cache(maxsize=1)
 def _signs() -> dict[int, str]:
-    """Signs that are no letters but hold some, such as ™, ¹ and ℃, stand apart from the word beside them. Digits become 0 to 9."""
-    table = {0x00ad: "", 0x200c: "", 0x200d: ""}  # Soft hyphens and joiners can't be seen.
+    """Signs that hold letters or digits, such as ™, ¹, ª and ℃, stand apart from the word beside them. Digits become 0 to 9."""
+    # Joiners and the mark that colours an emoji can't be seen. An apostrophe ends a word in each of its forms.
+    table = {0x00ad: " ", 0x200c: "", 0x200d: "", **dict.fromkeys(range(0xfe00, 0xfe10), ""), 0x02bb: " ", 0x02bc: " "}
     for code in range(0x80, 0x20000):
         kind = unicodedata.category(chr(code))
         if kind == "Nd":
             table[code] = str(unicodedata.decimal(chr(code)))
-        elif kind in ("No", "So") and (plain := unicodedata.normalize("NFKD", chr(code))) != chr(code):
+        elif (plain := unicodedata.normalize("NFKD", chr(code))) != chr(code) and (
+                kind in ("No", "So") or unicodedata.decomposition(chr(code)).startswith(("<super>", "<sub>"))):
             table[code] = f" {plain} "
     return table
 
@@ -37,6 +41,7 @@ def _signs() -> dict[int, str]:
 def words(text: str) -> list[str]:
     if text.isascii():
         return _ASCII_WORDS.findall(text.lower())
+    text = _SOFT_HYPHENS.sub(lambda word: f"{word[0].replace(chr(0xad), '')} {word[0]}", text)
     plain = unicodedata.normalize("NFKD", text.translate(_signs())).casefold()
     text = unicodedata.normalize("NFC", _LEFT_OUT.sub("", plain))
     found, parts = _patterns()
