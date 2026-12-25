@@ -9,7 +9,11 @@ import type { ScreenedSource, TrustLevel } from "@/types";
 
 export { TrustLabel };
 
-export type SetDocumentTrust = (documentId: string, trustLevel: TrustLevel) => Promise<TrustUpdateResult>;
+export type SetDocumentTrust = (
+    documentId: string,
+    trustLevel: TrustLevel,
+    contentSha256?: string | null,
+) => Promise<TrustUpdateResult>;
 
 const REASONS: Record<string, string> = {
     assistant_directed_text: "Contains text addressed to the assistant.",
@@ -68,9 +72,17 @@ type ActionState =
     | { phase: "confirm" }
     | { phase: "saving" }
     | { phase: "done" }
-    | { phase: "error"; message: string };
+    | { phase: "error"; status: number | null; message: string };
 
-function MarkVerified({ source, onSetTrust }: { source: ScreenedSource; onSetTrust: SetDocumentTrust }) {
+function MarkVerified({
+    source,
+    onSetTrust,
+    onReviewDocument,
+}: {
+    source: ScreenedSource;
+    onSetTrust: SetDocumentTrust;
+    onReviewDocument?: (documentId: string) => void;
+}) {
     const [state, setState] = useState<ActionState>({ phase: "idle" });
     const triggerRef = useRef<HTMLButtonElement>(null);
     const cancelRef = useRef<HTMLButtonElement>(null);
@@ -88,8 +100,8 @@ function MarkVerified({ source, onSetTrust }: { source: ScreenedSource; onSetTru
 
     const confirm = async () => {
         setState({ phase: "saving" });
-        const result = await onSetTrust(source.document_id, "verified");
-        setState(result.ok ? { phase: "done" } : { phase: "error", message: result.message });
+        const result = await onSetTrust(source.document_id, "verified", source.content_sha256);
+        setState(result.ok ? { phase: "done" } : { phase: "error", status: result.status, message: result.message });
     };
 
     if (state.phase === "done") {
@@ -98,6 +110,23 @@ function MarkVerified({ source, onSetTrust }: { source: ScreenedSource; onSetTru
                 <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
                 Marked verified. Ask again to include it, since this answer was written without it.
             </p>
+        );
+    }
+
+    if (state.phase === "error" && state.status === 409 && onReviewDocument) {
+        return (
+            <div className="space-y-1.5">
+                <p role="status" className="text-xs text-destructive">{state.message}</p>
+                <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => onReviewDocument(source.document_id)}
+                >
+                    Review updated document
+                    <span className="sr-only">: {source.title}</span>
+                </Button>
+            </div>
         );
     }
 
@@ -154,10 +183,12 @@ function MarkVerified({ source, onSetTrust }: { source: ScreenedSource; onSetTru
 export function WithheldSourcesNotice({
     sources,
     onSetTrust,
+    onReviewDocument,
     actionNote,
 }: {
     sources: ScreenedSource[];
     onSetTrust?: SetDocumentTrust;
+    onReviewDocument?: (documentId: string) => void;
     /** Why "Mark verified" is not offered, when it is not. */
     actionNote?: string;
 }) {
@@ -181,7 +212,7 @@ export function WithheldSourcesNotice({
                             </div>
                             <MatchedText spans={source.matched_spans ?? []} title={source.title} />
                             {onSetTrust && source.reason !== "unresolved_source" && (
-                                <MarkVerified source={source} onSetTrust={onSetTrust} />
+                                <MarkVerified source={source} onSetTrust={onSetTrust} onReviewDocument={onReviewDocument} />
                             )}
                         </li>
                     ))}
