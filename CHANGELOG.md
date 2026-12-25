@@ -51,7 +51,7 @@ The app cut every uploaded text into passages, wrote a title, a section and key 
 - **A text is stored as it was read and cut once.** Of the cutting, only long tables show in the stored text: they are stored in parts, each with the row of column names. Tables are cut between rows.
 - **The title and the section stand beside a passage, not in it.** The search reads them with the passage. Answers, quotes and citations see only the document's own words.
 - **A library from before keeps working as it is.** Its index opens unchanged, nothing is computed again and no file has to be uploaded again. **Clear All Caches** rebuilds the index, and then the old texts are cut once too, without the lines that were added. A line is left out only when it fits how the app wrote it, so your own lines that look alike stay. Only a new upload also replaces the stored text.
-- **Settings say when a rebuild would help.** If an older version made the index, a note at the top offers one rebuild and says about how long it takes on this computer. Nothing starts by itself, and the note can be dismissed. While the library is rebuilt, questions can't be answered from it.
+- **Settings say when a rebuild would help.** If an older version made the index, a note at the top offers one rebuild and, when the search model runs on this computer, says about how long it takes. Nothing starts by itself, and the note can be dismissed. While the library is rebuilt, questions can't be answered from it.
 - **A file's name is no longer part of its text.** It only helps the search, when the text has no title of its own.
 
 ### Running heads no longer cut the text of a PDF
