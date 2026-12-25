@@ -39,7 +39,7 @@ def cut_passages(doc: Document, chunker: Any, target: int) -> list[Chunk]:
         for piece in _cut(doc.text, start, end, chunker, target):
             section = headings if isinstance(headings, str) else ContextualEnricher.extract_section_header(
                 piece.start_char, piece.end_char, headings)
-            lead = "\n".join(line for line in (title, section) if line and not piece.text.startswith(line))
+            lead = "\n".join(line for line in dict.fromkeys((title, section)) if line and not piece.text.startswith(line))
             passages.append(Chunk(piece.text, len(passages), piece.start_char, piece.end_char,
                                   {**(piece.metadata or {}), "lead": lead} if lead else piece.metadata))
     return passages
@@ -81,6 +81,9 @@ def _tables(text: str, start: int, end: int) -> list[tuple[int, int]]:
             i += 1
             continue
         last = i + 1
+        # The first row may be a piece of a very long cell, without a border.
+        if last + 1 < len(lines) and text[slice(*lines[last + 1])].strip():
+            last += 1
         while last + 1 < len(lines) and "|" in text[slice(*lines[last + 1])]:
             last += 1
         found.append((lines[i][0], lines[last][1]))

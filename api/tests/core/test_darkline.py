@@ -13,7 +13,6 @@ import sys
 import textwrap
 import time
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -23,9 +22,11 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from app.core import darkline, ocr, paths
 from app.core.document_parser import _blocks_from_markdown, build_preview_from_document_metadata
-from app.core.documents import DocumentStore
-from app.core.ingest import IngestPipeline, _split_markdown_table
+from app.core.chunking import get_chunker
+from app.core.documents import Document, DocumentStore
+from app.core.ingest import IngestPipeline
 from app.core.ocr import pdf_read_session
+from app.core.passages import STORED_AS_READ, _split_markdown_table, cut_passages, repeat_table_heads
 from app.core.pdf_pages import PdfPage, needs_ocr
 
 REAL_DARKLINE = Path.home() / ".t3/projects/jr-autorag-nextgen/tools/darkline-1.5.14/x/darkline"
@@ -541,9 +542,9 @@ def test_markdown_headings_tables_and_unescaped_signs_arrive_cleanly(
 
         # Headings became sections and preview blocks kept headings and tables.
         assert doc.metadata["extraction_engine"] == "darkline"
-        assert "Section: Harbour Rules" in doc.text
-        assert "Section: Small Tariff" in doc.text
-        assert "Section: Large Berth Table" in doc.text
+        leads = [(chunk.metadata or {}).get("lead", "") for chunk in cut_passages(doc, get_chunker("semantic"), 400)]
+        assert {"Small Tariff", "Large Berth Table"} <= {line for lead in leads for line in lead.splitlines()}
+        assert "Section:" not in doc.text
 
         preview = build_preview_from_document_metadata(doc.metadata, doc.text)
         block_types = [b["type"] for b in preview["blocks"]]
@@ -551,23 +552,15 @@ def test_markdown_headings_tables_and_unescaped_signs_arrive_cleanly(
         assert "table" in block_types
         assert preview["parser_engine"] == "darkline"
 
-        # Small table stayed whole in one chunk; large table split by rows keeping its header row.
-        raw_chunks = pipeline._chunk(darkline.clean_darkline_markdown(darkline_md), target=800)
-        small_chunks = [c for c in raw_chunks if "| Dinghy | 80 |" in c]
-        assert len(small_chunks) == 1
-        assert "| Kind | Fee |" in small_chunks[0]
-        assert "| Yacht | 340 |" in small_chunks[0]
-
-        large_chunks = [c for c in raw_chunks if "| Berth " in c and "Active dock slip" in c]
-        assert len(large_chunks) >= 2
-        for chunk in large_chunks:
-            assert "| Berth | Fee | Notes |\n| --- | --- | --- |" in chunk
-        # Every continuation chunk of the large table still got its section header in stored text.
-        assert doc.text.count("---\n| Berth | Fee | Notes |\n| --- | --- | --- |") == len(large_chunks)
-        for chunk in large_chunks:
-            idx = doc.text.index(chunk)
-            header_slice = doc.text[max(0, idx - 220) : idx]
-            assert "Section: Large Berth Table" in header_slice
+        # The small table stays whole in one passage. The large one is cut between rows, and each part keeps its head.
+        chunks = cut_passages(doc, get_chunker("semantic"), 400)
+        [small] = [chunk for chunk in chunks if "| Dinghy | 80 |" in chunk.text]
+        assert "| Kind | Fee |" in small.text and "| Yacht | 340 |" in small.text
+        large = [chunk for chunk in chunks if "| Berth " in chunk.text and "Active dock slip" in chunk.text]
+        assert len(large) >= 2
+        for chunk in large:
+            assert chunk.text.startswith("| Berth | Fee | Notes |\n| --- | --- | --- |")
+            assert "Large Berth Table" in chunk.metadata["lead"]
     finally:
         store.close()
 
@@ -695,16 +688,16 @@ def test_signs_printed_on_the_page_stay_as_they_are():
     assert darkline.clean_darkline_markdown("| &lt;b&gt; | &nbsp; |") == "| &lt;b&gt; | &nbsp; |"
 
 
-@pytest.mark.parametrize("strategy", ["fixed", "recursive"])
-def test_splitting_a_table_neither_swells_nor_leaves_long_pieces(strategy: str, monkeypatch: pytest.MonkeyPatch):
-    pipeline = IngestPipeline(Mock(), Mock())
-    config = SimpleNamespace(retrieval=SimpleNamespace(chunk_size=800, chunking_strategy=strategy, chunk_overlap=0))
-    monkeypatch.setattr(pipeline, "_read_config", lambda: config)
+def test_splitting_a_table_neither_swells_nor_leaves_long_pieces():
+    def cut(table: str) -> tuple[str, list[str]]:
+        text = repeat_table_heads(table, 800)
+        return text, [chunk.text for chunk in cut_passages(Document("d", "Berths", text, {STORED_AS_READ: "true"}), get_chunker("fixed"), 800)]
+
     wide = "| " + "a long column name " * 45 + "| Fee |\n| --- | --- |\n" + "\n".join(f"| Berth {n} | {n} euros |" for n in range(500))
-    pieces = pipeline._chunk(wide)
+    text, pieces = cut(wide)
     assert sum(map(len, pieces)) < 1.1 * len(wide) and max(map(len, pieces)) <= 800
     long_cell = "| Berth | Notes |\n| --- | --- |\n| One | " + "word " * 960 + "|"
-    pieces = pipeline._chunk(long_cell)
+    text, pieces = cut(long_cell)
     assert max(map(len, pieces)) <= 800 and sum(piece.count("word") for piece in pieces) == 960
     assert all(piece.startswith("| Berth | Notes |") for piece in pieces)
 

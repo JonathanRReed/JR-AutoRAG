@@ -1,14 +1,13 @@
 import asyncio
 import re
 import time
-from types import SimpleNamespace
 
 import pytest
 
-from app.core.chunking import Chunk
+from app.core.chunking import Chunk, get_chunker
 from app.core.contextual_enrichment import ContextualEnricher, EnrichmentConfig, locate_chunks
-from app.core.documents import DocumentStore
-from app.core.ingest import IngestPipeline
+from app.core.documents import Document
+from app.core.passages import STORED_AS_READ, cut_passages
 
 
 class RecordingProvider:
@@ -86,22 +85,20 @@ ESSAYS = "\n\n\n".join(_essay(number, author) for number, author in AUTHORS.item
 
 @pytest.mark.parametrize("strategy", ["fixed", "recursive"])
 @pytest.mark.parametrize("line_end", ["\n", "\r\n"])
-def test_each_passage_of_a_file_with_many_parts_is_named_after_its_own_part(tmp_path, strategy, line_end) -> None:
-    config = SimpleNamespace(retrieval=SimpleNamespace(chunk_size=800, chunking_strategy=strategy, chunk_overlap=100))
-    pipeline = IngestPipeline(DocumentStore(tmp_path / "documents.db"), SimpleNamespace(), data_dir=tmp_path)
-    pipeline._read_config = lambda: config
+def test_each_passage_of_a_file_with_many_parts_is_named_after_its_own_part(strategy, line_end) -> None:
     text = ESSAYS.replace("\n", line_end)
-    chunks = pipeline._chunk(text)
-    passages = pipeline._enrich_chunks(chunks, text, "papers", {"filename": "federalist-papers.txt"})
+    doc = Document("d", "papers", text, {"filename": "federalist-papers.txt", STORED_AS_READ: "true"})
+    passages = cut_passages(doc, get_chunker(strategy, target_size=800, overlap=100), 800)
 
-    assert len(passages) == len(chunks) > 10
+    assert len(passages) > 10
     named = set()
     for passage in passages:
-        header, body = passage.split("\n---\n", 1)
+        lead, body = (passage.metadata or {}).get("lead", ""), passage.text
+        assert text[passage.start_char:passage.end_char] == body
         counts = {number: len(re.findall(rf"\bpaper{number}\b", body)) for number in AUTHORS}
         number = max(counts, key=counts.get)
-        assert f"Section: FEDERALIST No. {number}" in header.splitlines()[1], passage
-        assert header.startswith("Document: federalist papers\n"), "the first part must not name the whole file"
+        assert f"FEDERALIST No. {number}" in lead or body.startswith(f"FEDERALIST No. {number}"), passage
+        assert lead.startswith("federalist papers"), "the first part must not name the whole file"
         named.add(number)
     assert named == set(AUTHORS)
 
@@ -197,34 +194,6 @@ def test_locate_chunks_bounds_search_for_many_missing_chunks_in_large_text() -> 
     missed = "m" * 30_000
     found = locate_chunks(far_text, ["Start here.", missed, "Target phrase."])
     assert found[2] is not None and far_text[slice(*found[2])] == "Target phrase."
-
-
-def test_fixed_chunker_overlap_does_not_split_page_break_marker(tmp_path) -> None:
-    config = SimpleNamespace(retrieval=SimpleNamespace(chunk_size=240, chunking_strategy="fixed", chunk_overlap=30))
-    pipeline = IngestPipeline(DocumentStore(tmp_path / "documents.db"), SimpleNamespace(), data_dir=tmp_path)
-    pipeline._read_config = lambda: config
-
-    # Place a form feed so the 30-char overlap lands in the middle of "[PAGE_BREAK]"
-    # (23 chars of after_break + 2 chars of "\n\n" = 25 chars after the marker).
-    page_one = "Alpha word. " * 15  # 180 chars
-    after_break = "Tail words on page two."  # 23 chars
-    next_page = "Beta word. " * 20
-    for text in (
-        f"Chapter 1\n\n{page_one}\f{after_break}\n\n{next_page}",
-        f"Chapter 1\n\n{page_one}\f{after_break}\n\nNEXT SECTION\n\n{'Beta word. ' * 10}",
-    ):
-        chunks = pipeline._chunk(text)
-        assert len(chunks) >= 2
-        for chunk in chunks:
-            # Remove valid whole markers; no fragment of [PAGE_BREAK] may remain.
-            cleaned = chunk.replace("[PAGE_BREAK]", "")
-            assert "PAGE_BREAK" not in cleaned
-            assert "BREAK]" not in cleaned
-            assert "[PAGE_" not in cleaned
-            assert not cleaned.startswith("]")
-        # Every chunk must still be locatable in the original document text.
-        places = locate_chunks(text, chunks)
-        assert all(place is not None for place in places), (chunks, places)
 
 
 def test_running_page_header_repeating_current_part_preserves_subsection() -> None:

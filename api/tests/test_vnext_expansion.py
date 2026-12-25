@@ -201,25 +201,6 @@ class TestPromptGuardIngestion:
 class TestIncrementalIngestion:
     """Tests for ingest.py incremental features - A1 requirement."""
 
-    def test_contextualize_chunks_adds_header(self):
-        """Chunks should get document header context."""
-        from unittest.mock import Mock
-
-        from app.core.ingest import IngestPipeline
-
-        mock_store = Mock()
-        mock_retrieval = Mock()
-        pipeline = IngestPipeline(mock_store, mock_retrieval)
-
-        chunks = ["First chunk content", "Second chunk content"]
-        metadata = {"author": "John Doe", "uploaded_at": "2024-01-15T12:00:00"}
-
-        contextualized = pipeline._contextualize_chunks(chunks, "Test Doc", metadata)
-
-        assert len(contextualized) == 2
-        assert "[Document: Test Doc]" in contextualized[0]
-        assert "[Author: John Doe]" in contextualized[0]
-
     def test_pdf_extraction_prefers_native_text_when_confident(self):
         from app.core.ingest import IngestPipeline
         from app.core.pdf_pages import PdfPage
