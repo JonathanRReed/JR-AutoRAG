@@ -300,6 +300,7 @@ export type DocumentOut = {
     text: string;
     metadata: Record<string, string>;
     trust_level?: TrustLevel;
+    content_sha256?: string;
     created_at?: string;
     chunk_count?: number;
     processing_status?: string;
@@ -460,6 +461,7 @@ export type ScreenedSource = {
     reason: string;
     detector: string;
     matched_spans: string[];
+    content_sha256?: string | null;
 };
 
 export type ConfidenceCap = "hallucination_check" | "hallucination_check_error" | "evidence_contract" | "no_generator";
@@ -754,12 +756,18 @@ export type ChatTurn = {
 
 export type HistoryNotSentReason = "flare_generation" | "screening" | "no_generation_call";
 
+export type ChatQueryFailure = {
+    question: string;
+    error: string;
+};
+
 export type ChatSession = {
     id: string;
     title: string;
     history: ChatTurn[];
     queryResult: QueryResponse | null;
     createdAt: string;
+    lastFailure?: ChatQueryFailure | null;
 };
 
 export type OnboardingSampleDocument = {

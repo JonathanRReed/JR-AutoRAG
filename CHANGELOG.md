@@ -19,6 +19,10 @@ When the model was down, returned a blank reply, or was not configured during a 
 - **A damaged access file stops the API from starting.** The message names the file, which stays as it is, so you can repair it or put back a copy. While keys are required, each start logs how many documents have no rule and can be read by every key.
 - **A new document has its access rule before anyone can open it.** The rule used to be written after the document was indexed. A document added while all others are deleted keeps its rule.
 
+### Hiding personal data stays quick in long texts
+
+Every hidden value used to make a new copy of the whole text, so the time grew far faster than the text did. The values are now replaced in one pass. What is hidden has not changed.
+
 ### Provider keys stay where they belong
 
 - **A key is stored securely or not at all.** If secure storage failed, a key typed in the console was written to `config.json` as plain text, and nothing said so. Now the save is refused, the message says the key was not saved, and it names the environment variable you can use instead. A key that an older version left in `config.json` keeps working, moves to secure storage as soon as that works, and is named in the log until then. A key you type replaces it.
@@ -32,6 +36,16 @@ When the model was down, returned a blank reply, or was not configured during a 
 
 - **It answers only this computer.** `bun start` and `bun dev` now listen on `127.0.0.1`. They used to listen on every network address. To open the console from another computer, follow the steps in `SECURITY.md`. The web container sets it itself; its port is still published to this computer only.
 - **Its `/api` pass-through is gone.** The console has always called the API directly, so nothing in the app used it. `BUN_PUBLIC_API_BASE_URL` and `VITE_API_BASE_URL` did nothing else and are no longer read. The address the browser uses is still `BUN_PUBLIC_BROWSER_API_BASE_URL`.
+
+### Each passage is named after the section it really sits in
+
+In one file with many numbered parts, such as the Federalist Papers, every passage was labelled "FEDERALIST No. 1", even one from No. 51. Now:
+
+- **The place is looked up, not estimated.** The app finds each passage in the document's text and uses the section that holds most of it. If a passage can't be found there, it gets no section name.
+- **Numbered headings are read.** "FEDERALIST No. 51", "Chapter 3" and "Article IV. Definitions" count as headings without any markup. A capital line under one keeps both names: "FEDERALIST No. 51 > MADISON".
+- **The first part no longer names the whole file.** A file with several such parts is named after the file.
+
+Names are written when a file is imported, so add an existing file again to get the new ones.
 
 ### "Show original pages" setting for original PDF pages
 
@@ -58,9 +72,16 @@ Original PDF pages used to be blocked whenever personal-detail redaction was on,
 - **`bun start` runs `src/serve.ts`.** `src/index.ts` is the development server only. A missing file is now a 404 instead of the page.
 - **`bun run build` takes only `--outdir`.** It passed any other flag straight to Bun, and nothing used that. It empties that folder first, so it now refuses one that holds anything other than an earlier build. `--outdir src` used to delete `src`.
 
+### Chat keeps its answers and its document choice
+
+- **A failed question stays in its own chat.** Opening another chat, starting a new chat, clearing history or deleting that chat no longer shows that error or Retry button. Returning to the first chat still shows its error and Retry, and Retry can only replace the answer to its own question in its own chat.
+- **Regenerate keeps the old answer until the new one finishes.** Cancelling Regenerate, hitting an error, reloading the page or opening another chat leaves the previous answer on screen and in saved chats. The old answer is replaced only when the new answer arrives in full.
+- **Picked documents survive a reload.** Reloading no longer resets the document picker to all documents before the library loads, a failed library load clears nothing, and a question asked before the library loads still sends the picked documents. If a picked document is no longer in the library, it is dropped; if none of the picked documents remain, Chat tells you they are gone and waits for you to pick other documents or search all documents instead of silently searching everything. That notice stays after a reload.
+- **Deleting the open chat starts a new one.** So does clearing the history. A question still running in a deleted chat is stopped, and what you had typed stays.
+
 ### Tests no longer load the real search models
 
-On a computer that has the models, every API test that builds the app loaded about 3 GB, and a full test run could fill the memory. CI never showed it, because CI has no models. Now the tests run without them everywhere, as in CI, and a run that still passes 2 GB stops and names the test. Set `JR_TEST_REAL_MODELS=1` to test with the real models.
+On a computer that has the models, every API test that builds the app loaded about 3 GB, and a full test run could fill the memory. CI never showed it, because CI has no models. Now the tests run without them everywhere, as in CI, and a run that still passes 2 GB stops after the test that did it and names it. On a Mac that figure includes graphics memory, where the models sit. Set `JR_TEST_REAL_MODELS=1` to test with the real models.
 
 Tests also can't reach Ollama or LM Studio on the computer they run on. A test that built a knowledge graph used to find a real model there and call it.
 
@@ -74,6 +95,12 @@ When the model could not be reached, the text "Provider request failed; check se
 - **A good draft survives.** If a second attempt to improve an answer fails, the first draft is returned with its own check results.
 - **Error texts saved by earlier versions are cleaned up.** One found in the answer cache is deleted and the question is answered again. One in a chat saved in the browser stays visible there, but is no longer sent to the model as an earlier answer.
 
+### Timed-out requests say so and free their buttons
+
+- **Slow actions no longer leave buttons stuck without a message.** When a watched-folder action, Optimize refresh, document preview, evaluation report export, or index-panel scan takes longer than the page waits, the button or spinner clears and a message explains that the server may still be working on it. Watched-folder and index-panel timeouts also read the latest state from the server again.
+- **Client Readiness benchmarks can run up to 15 minutes.** Both `/evaluation/batch/...` (and `/evaluation/gates/...`) on the server and the Run Client Readiness button now wait 900 seconds instead of timing out at 60 or 120 seconds while the run continues in the background. The unused `/evaluation/run` timeout entry was removed.
+- **Quick Text Ingest keeps your draft.** Uploading a file no longer clears the Quick Text title or snippet, and finishing a text ingest clears those fields only when they still match what was sent.
+
 ### Bun 1.5 and TypeScript 7.1
 
 The console now runs, builds and tests on Bun 1.5.0, and is checked with TypeScript 7.1.2. The package manager pin, the web container and its digest, CI, the lock file and `bun run doctor` all name the same release. An older Bun gets a warning from `doctor`, not a failure.
@@ -85,6 +112,13 @@ When the hallucination firewall raised an error, the answer still went out, whic
 - **No result instead of a pass.** `firewall_pass_rate` is `null`, and the trace has a `verification` step (or the retry step that crashed) with status `failed` and `pass_rate` `null`. The telemetry average already skips `null` rates.
 - **Confidence reads "medium" at most.** A crashed check leaves the answer unverified, so `confidence.overall` is capped at 0.7 and `capped_by` names `hallucination_check_error`. The console says the score was lowered by "a hallucination check that failed to run". A check that is turned off still caps nothing.
 - **The commented-out corrective retry is gone.** It stays off because it caused 20-minute delays; a short comment says so.
+
+### "Mark verified" approves only the text you loaded
+
+- **Documents and screened sources carry a digest of their text.** `GET /documents` and resolved `withheld_sources` and `flagged_sources` in query responses now include `content_sha256` computed from the same text read from the store. Documents a caller may not read are still excluded.
+- **Marking a document verified requires its digest.** The console sends `content_sha256` when you click **Mark verified**. `PUT /documents/{id}/trust` returns HTTP 400 when `trust_level` is `"verified"` without `content_sha256`. Marking a document `"unverified"` still needs no digest.
+- **Changed text is reloaded instead of approved unread.** If a document changed after it was loaded, the server returns HTTP 409. The console tells you the text changed, loads the updated document again without retrying by itself, and lets you read the new text and decide again. From the Library list, which shows only titles, it opens the document for that.
+- **An answer that arrives at once is shown.** In a new chat, an answer that came before the page had drawn the question was saved but not shown.
 
 ### Uploading a Markdown file keeps its text and removes only the markup
 

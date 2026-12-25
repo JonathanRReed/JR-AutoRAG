@@ -5,6 +5,7 @@ import { PageSearch } from "./PageSearch";
 import { Button } from "@/components/ui/button";
 import { TrustLabel } from "@/components/features/TrustLabel";
 import { buildApiUrl } from "@/lib/api-url";
+import { isRequestTimeoutError } from "@/lib/request-owner";
 import { useRequestOwner } from "@/lib/use-request-owner";
 import type { DocumentOut, DocumentPreview } from "@/types";
 
@@ -16,6 +17,7 @@ export interface DocumentReaderDrawerProps {
     onAskAboutDocument: (doc: DocumentOut) => void;
     onToggleTrust?: (doc: DocumentOut) => void;
     isTrustPending?: boolean;
+    trustNotice?: string | null;
     showOriginalPages?: boolean;
 }
 
@@ -30,11 +32,13 @@ export function DocumentReaderDrawer({
     onAskAboutDocument,
     onToggleTrust,
     isTrustPending = false,
+    trustNotice = null,
     showOriginalPages = false,
 }: DocumentReaderDrawerProps) {
     const requests = useRequestOwner(baseUrl, apiKey);
     const [preview, setPreview] = useState<DocumentPreview | null>(null);
     const [isLoadingPreview, setIsLoadingPreview] = useState(false);
+    const [previewNotice, setPreviewNotice] = useState<string | null>(null);
 
     const dialogRef = useRef<HTMLDivElement>(null);
     const closeBtnRef = useRef<HTMLButtonElement>(null);
@@ -43,6 +47,7 @@ export function DocumentReaderDrawer({
 
     const isOpen = doc !== null;
     const docId = doc?.id ?? null;
+    const docDigest = doc?.content_sha256 ?? "";
 
     // Capture trigger focus on open and restore it on close/unmount unless handing focus to Query composer.
     useEffect(() => {
@@ -66,12 +71,16 @@ export function DocumentReaderDrawer({
         if (!docId || !baseUrl) {
             setPreview(null);
             setIsLoadingPreview(false);
+            setPreviewNotice(null);
             return;
         }
 
-        const operation = requests.start(`doc-reader-preview-${docId}`);
-        const timeoutId = setTimeout(() => operation.abort(), 10_000);
+        const operation = requests.start(`doc-reader-preview-${docId}`, {
+            timeoutMs: 10_000,
+            timeoutMessage: "Parser details took too long to load, so this page stopped waiting. The server may still be working on them.",
+        });
         setPreview(null);
+        setPreviewNotice(null);
         setIsLoadingPreview(true);
 
         const headers: Record<string, string> = {};
@@ -88,20 +97,21 @@ export function DocumentReaderDrawer({
                 const data = await operation.json<DocumentPreview>(res);
                 if (!operation.current()) return;
                 setPreview(data);
-            } catch {
+            } catch (caught) {
+                if (operation.current() && isRequestTimeoutError(caught)) {
+                    setPreviewNotice(caught.message);
+                }
                 // Metadata enrichment is optional; the document body is already rendered.
             } finally {
-                clearTimeout(timeoutId);
                 if (operation.current()) setIsLoadingPreview(false);
                 operation.finish();
             }
         })();
 
         return () => {
-            clearTimeout(timeoutId);
             operation.abort();
         };
-    }, [docId, baseUrl, apiKey, requests]);
+    }, [docId, docDigest, baseUrl, apiKey, requests]);
 
     // Capture-phase Escape close and Tab focus trap.
     useEffect(() => {
@@ -185,6 +195,11 @@ export function DocumentReaderDrawer({
                                     Loading parser details
                                 </span>
                             )}
+                            {previewNotice && !preview && (
+                                <span role="status" className="text-xs text-muted-foreground">
+                                    {previewNotice}
+                                </span>
+                            )}
                             {preview && (
                                 <>
                                     <span className="rounded-full border border-border/60 bg-muted/50 px-2 py-0.5 font-mono">
@@ -227,6 +242,16 @@ export function DocumentReaderDrawer({
                         <X className="size-4" aria-hidden="true" />
                     </Button>
                 </div>
+
+                {trustNotice && (
+                    <div
+                        role="status"
+                        data-testid="reader-trust-notice"
+                        className="border-b border-destructive/30 bg-destructive/5 px-5 py-2.5 text-xs text-destructive"
+                    >
+                        {trustNotice}
+                    </div>
+                )}
 
                 {preview && preview.warnings.length > 0 && (
                     <div className="border-b border-warning/30 bg-warning/5 px-5 py-2.5 text-xs text-warning">
