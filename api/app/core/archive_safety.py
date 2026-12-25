@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import re
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from pathlib import PurePosixPath
@@ -20,8 +21,9 @@ MAX_XML_TREE_NODES = 800_000
 # A long formatted report has many more elements than a slide deck.
 MAX_DOCX_TREE_BYTES = 64 * 1024 * 1024
 MAX_DOCX_TREE_NODES = 2_000_000
-_NOT_KEPT = ("xl/worksheets/", "xl/pivotcache/", "xl/calcchain.xml")
+_XLSX_NOT_KEPT = ("xl/worksheets/", "xl/pivotcache/", "xl/calcchain.xml")
 XML_SCAN_CHUNK_BYTES = 64 * 1024
+MAX_CONTENT_TYPES_BYTES = 1024 * 1024
 FORBIDDEN_XML_MARKERS = (b"<!DOCTYPE", b"<!ENTITY")
 # Shared strings are kept in memory. No worksheet has this element, so a part that does
 # counts in full, wherever the archive puts it.
@@ -100,12 +102,35 @@ def _scan_archive_member(
     return member_read, 0 if streamed else nodes
 
 
+def _main_part_is_in(archive: zipfile.ZipFile, members: list[tuple[zipfile.ZipInfo, str]], folders: tuple[str, ...]) -> bool:
+    """Whether the content types put the workbook itself, which is kept in memory, where parts are not counted.
+
+    When that cannot be told the answer is yes, so every part counts.
+    """
+    member = next((m for m, name in members if name.lower() == "[content_types].xml"), None)
+    if member is None or member.file_size > MAX_CONTENT_TYPES_BYTES:
+        return True
+    raw = archive.read(member)
+    if b"<!" in raw.replace(b"\x00", b"").replace(b"<!--", b""):
+        return True
+    try:
+        root = ET.fromstring(raw)
+    except (ET.ParseError, ValueError, LookupError):
+        return True
+    return any(
+        "main+xml" in (part.get("ContentType") or "").lower()
+        and str(PurePosixPath((part.get("PartName") or "").replace("\\", "/").lstrip("/"))).lower().startswith(folders)
+        for part in root
+    )
+
+
 def validate_ooxml_archive(
     content: bytes,
     *,
     format_label: str,
     required_member: str,
     tree_limits: tuple[int, int] | None = None,
+    not_kept: tuple[str, ...] = (),
 ) -> None:
     """Reject malformed, encrypted, or resource-intensive OOXML containers before parsing."""
     if not content:
@@ -173,6 +198,8 @@ def validate_ooxml_archive(
 
             max_bytes, max_nodes = tree_limits or (MAX_XML_TREE_BYTES, MAX_XML_TREE_NODES)
             total_read = tree_bytes = tree_nodes = 0
+            if not_kept and _main_part_is_in(archive, normalized_members, not_kept):
+                not_kept = ()
             for member, normalized in normalized_members:
                 lower = normalized.lower()
                 is_xml = lower.endswith((".xml", ".rels"))
@@ -184,7 +211,7 @@ def validate_ooxml_archive(
                         compress_size=member.compress_size,
                         total_read=total_read,
                         scan_xml=is_xml,
-                        streamed=lower.startswith(_NOT_KEPT),
+                        streamed=bool(not_kept) and lower.startswith(not_kept),
                     )
                 total_read += size
                 if nodes:
@@ -218,6 +245,7 @@ def validate_xlsx_archive(content: bytes) -> None:
         content,
         format_label="XLSX",
         required_member="xl/workbook.xml",
+        not_kept=_XLSX_NOT_KEPT,
     )
 
 

@@ -67,7 +67,7 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _CSS_COMMENT_RE = re.compile(r"/\*.*?(?:\*/|\Z)", re.DOTALL)
 _CSS_ZERO_LENGTH_RE = re.compile(r"^[+-]?(?:0+(?:\.0+)?|\.0+)(?:[a-z%]+)?$")
 
-_DRAWN_TEXT_RE = re.compile(rb"<(?:\w+:)?t>\s*[^<\s]")
+_DRAWN_TEXT_RE = re.compile(rb"<(?:\w+:)?t(?:\s[^<>]*)?>\s*[^<\s]")
 
 _RECOGNIZED_EMAIL_HEADERS = frozenset({
     "from", "to", "cc", "bcc", "date", "subject", "message-id", "mime-version",
@@ -150,6 +150,21 @@ def _finalize_notes(notes: list[str]) -> list[str]:
         kept[-1] = BUDGET_EXCEEDED_NOTE
     kept.append(f"and {len(cleaned) - keep} more")
     return kept
+
+
+def _has_text_in_newer_shapes(slide_root: Any) -> bool:
+    """Whether any words stand inside a shape that python-pptx skips. One walk, however deep they are nested."""
+    from lxml import etree
+
+    if next(slide_root.iter(_ALTERNATE_CONTENT), None) is None:
+        return False
+    inside = 0
+    for event, element in etree.iterwalk(slide_root, events=("start", "end")):
+        if element.tag == _ALTERNATE_CONTENT:
+            inside += 1 if event == "start" else -1
+        elif inside and event == "start" and element.text and _xml_local_name(element.tag) == "t" and element.text.strip():
+            return True
+    return False
 
 
 def _decode_bytes(raw: bytes, declared_charset: str | None = None) -> tuple[str, str | None]:
@@ -304,7 +319,7 @@ def extract_xlsx_text(content: bytes) -> tuple[str, list[str]]:
                         has_comments = True
                     elif st.endswith("/drawing"):
                         if (d_info := _zip_info(lookup, s_tgt)) is not None:
-                            has_boxes = has_boxes or bool(_DRAWN_TEXT_RE.search(zf.read(d_info)))
+                            has_boxes = has_boxes or bool(_DRAWN_TEXT_RE.search(zf.read(d_info).replace(b"\x00", b"")))
                         charts += sum(
                             1 for _, dt, d_tgt in _parse_ooxml_rels(zf, lookup, s_tgt)
                             if dt.lower().endswith(("/chart", "/chartex")) or "/charts/chart" in d_tgt.lower()
@@ -435,7 +450,7 @@ def extract_xlsx_text(content: bytes) -> tuple[str, list[str]]:
                         notes.append(f"Sheet {safe_sheet} had rows wider than {MAX_XLSX_COLS_PER_ROW} columns; extra cells were not read")
                     if missing_formulas > 0:
                         notes.append(f"Sheet {safe_sheet} has {missing_formulas} formula{'s' if missing_formulas != 1 else ''} with no saved value")
-                    if not (non_empty_rows or missing_formulas or cell_cap_hit or rows_capped or budget.exhausted or (info is not None and (info[2] or info[3] > 0))):
+                    if not (non_empty_rows or missing_formulas or cell_cap_hit or rows_capped or budget.exhausted or (info is not None and (info[2] or info[3] > 0 or info[4]))):
                         notes.append(f"Sheet {safe_sheet} is empty")
                     sections.append("\n".join(sheet_lines))
                     if budget.exhausted:
@@ -576,11 +591,7 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                         elif shape.has_text_frame:
                             for line in _frame_lines(shape.text_frame):
                                 _add_body(line)
-                if any(
-                    _xml_local_name(el.tag) == "t" and (el.text or "").strip()
-                    for wrapped in slide._element.iter(_ALTERNATE_CONTENT) for el in wrapped.iter()
-                    if isinstance(el.tag, str)
-                ):
+                if newer_shapes := _has_text_in_newer_shapes(slide._element):
                     notes.append(f"Slide {slide_idx} has shapes in a newer format that were not read")
                 if group_capped:
                     notes.append(f"Slide {slide_idx} has deeply nested groups that were not read")
@@ -635,7 +646,7 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                 if not (title or body_lines or speaker_notes) and not budget.exhausted:
                     if has_picture:
                         notes.append(f"Slide {slide_idx} has only pictures")
-                    elif chart_count == 0 and comment_rels == 0:
+                    elif chart_count == 0 and comment_rels == 0 and not newer_shapes:
                         notes.append(f"Slide {slide_idx} is empty")
 
                 sections.append("\n".join(slide_lines))
@@ -836,7 +847,7 @@ class _PlainHTMLParser(HTMLParser):
         tag = tag.lower()
         # A browser ignores the slash, so <td/> opens a cell. Tags that hide what follows are
         # left alone: a page meant as XML would lose everything after <script src="..."/>.
-        if tag in self._VOID_TAGS or tag in self._SKIP_TAGS or tag == "title" or self._svg_depth > 0:
+        if tag in self._VOID_TAGS or tag in self._SKIP_TAGS or tag in {"title", "svg"} or self._svg_depth > 0:
             if not self._budget.exhausted and not self._skip:
                 self._handle_void(tag, attrs)
         else:
@@ -1095,6 +1106,47 @@ def _part_bytes(part: Message) -> bytes:
     return content if isinstance(content, bytes) else (content.encode("utf-8", errors="replace") if isinstance(content, str) else b"")
 
 
+def _part_filename(part: Message) -> str | None:
+    try:
+        if not (fname := part.get_filename()):
+            return None
+        try:
+            return _clean_inline(str(make_header(decode_header(fname))))
+        except Exception:
+            return _decode_raw_header(fname)
+    except Exception:
+        return None
+
+
+def _is_file_in_version(part: Message) -> bool:
+    """Whether a part of a version that was not chosen is a file, and not that version's own text or picture."""
+    if part.get_content_disposition() == "attachment":
+        return True
+    if not _part_filename(part) or part.get_content_type() in {
+        "text/plain", "text/html", "application/pgp-signature", "application/pkcs7-signature",
+    }:
+        return False
+    return part.get_content_maintype() != "image" or not (part.get("Content-ID") or part.get_content_disposition() == "inline")
+
+
+def _mail_html_bytes(raw: bytes, charset: str | None) -> bytes:
+    """Drop a few stray zero bytes, as mail programs do. In UTF-16 and UTF-32 they are half of a letter."""
+    if b"\x00" not in raw or raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        return raw
+    if re.match(r"\W*(?:utf|u)[-_]?(?:16|32)", charset or "", re.IGNORECASE):
+        # The mark in front tells the HTML reader which encoding this is.
+        return codecs.BOM_UTF16_BE + _decode_bytes(raw, charset)[0].encode("utf-16-be", errors="replace")
+    if raw.count(b"\x00") > 1 + len(raw) // 100:
+        return raw
+    cleaned = raw.replace(b"\x00", b"")
+    if charset is None:
+        try:
+            cleaned.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw  # It may be UTF-16 that nobody declared.
+    return cleaned
+
+
 def _extract_eml_part_blocks(part: Message, *, notes: list[str], budget: TextBudget, depth: int = 0) -> list[str]:
     """Extract ordered text blocks from a MIME tree, choosing alternatives within multipart/alternative."""
     if budget.exhausted:
@@ -1109,17 +1161,6 @@ def _extract_eml_part_blocks(part: Message, *, notes: list[str], budget: TextBud
     def _att_note(fname: str | None, ct: str) -> str:
         safe = _sanitize_note_text(fname, MAX_NOTE_NAME_CHARS) if fname else ""
         return f"Attachment not read: {safe}" if safe else f"Attachment not read: unnamed ({_sanitize_note_text(ct, MAX_NOTE_NAME_CHARS) or 'unknown'})"
-
-    def _part_filename(p: Message) -> str | None:
-        try:
-            if not (fname := p.get_filename()):
-                return None
-            try:
-                return _clean_inline(str(make_header(decode_header(fname))))
-            except Exception:
-                return _decode_raw_header(fname)
-        except Exception:
-            return None
 
     disposition = (part.get_content_disposition() or "").lower()
     filename = _part_filename(part)
@@ -1188,8 +1229,8 @@ def _extract_eml_part_blocks(part: Message, *, notes: list[str], budget: TextBud
                     notes.extend(g_notes)
                     # A file can hang inside a version of the text that was not chosen.
                     for leaf in (leaf for later in groups[idx + 1:] for sub in later for leaf in sub.walk()):
-                        name, is_attached = _part_filename(leaf), leaf.get_content_disposition() == "attachment"
-                        if not leaf.is_multipart() and (is_attached or (name and leaf.get_content_maintype() != "image")):
+                        if not leaf.is_multipart() and _is_file_in_version(leaf):
+                            name = _part_filename(leaf)
                             notes.append(_att_note(name, leaf.get_content_type()))
                     return chosen
                 if idx > 0:
@@ -1213,8 +1254,7 @@ def _extract_eml_part_blocks(part: Message, *, notes: list[str], budget: TextBud
     if ctype == "text/html":
         if not (raw := _part_bytes(part)).strip():
             return []
-        if raw.count(b"\x00") <= 1 + len(raw) // 100:
-            raw = raw.replace(b"\x00", b"")  # A stray zero byte, which mail programs ignore. Many mean another encoding.
+        raw = _mail_html_bytes(raw, part.get_content_charset())
         try:
             html_text, html_notes = extract_html_text(raw, charset_hint=part.get_content_charset(), _budget=budget)
         except ValueError:

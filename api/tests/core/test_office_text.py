@@ -947,6 +947,78 @@ def test_parts_of_a_workbook_that_are_not_read_do_not_count(monkeypatch) -> None
         validate_xlsx_archive(_stored_zip("xl/workbook.xml", {name: b"<r>" + b'<x v="1"/>' * 2000 + b"</r>"}))
 
 
+def test_a_workbook_put_where_parts_are_not_counted_counts(monkeypatch) -> None:
+    monkeypatch.setattr(archive_safety, "MAX_XML_TREE_NODES", 1000)
+    crowded = b"<r>" + b'<x v="1"/>' * 2000 + b"</r>"
+    kind = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+
+    def workbook(types: bytes) -> bytes:
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as zf:
+            for name, data in {"[Content_Types].xml": types, "xl/workbook.xml": b"<r/>", "xl/worksheets/book.xml": crowded}.items():
+                zf.writestr(name, data)
+        return out.getvalue()
+
+    validate_xlsx_archive(workbook(f'<Types><Override PartName="/xl/workbook.xml" ContentType="{kind}"/></Types>'.encode()))
+    for types in (f'<Types><Override PartName="/xl/worksheets/book.xml" ContentType="{kind}"/></Types>'.encode(), b"<Types>"):
+        with pytest.raises(UnsafeArchiveError, match="too much content"):
+            validate_xlsx_archive(workbook(types))
+    for validate, main in ((validate_pptx_archive, "ppt/presentation.xml"), (archive_safety.validate_docx_archive, "word/document.xml")):
+        monkeypatch.setattr(archive_safety, "MAX_DOCX_TREE_NODES", 1000)
+        with pytest.raises(UnsafeArchiveError, match="too much content"):
+            validate(_stored_zip(main, {"xl/worksheets/slide1.xml": crowded}))
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32-le"])
+def test_html_mail_in_utf_16_is_read(encoding: str) -> None:
+    # Mostly letters outside Latin, so few zero bytes: they are still half of a letter.
+    page = "<p>" + "Договор аренды " * 40 + "</p>"
+    body = base64.encodebytes(page.encode(encoding))
+    text, _ = extract_eml_text(b"From: a@example.test\r\nContent-Type: text/html; charset=" + encoding.encode()
+                               + b"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + body)
+    assert "Договор аренды Договор" in text
+
+
+def test_newer_shapes_nested_deep_are_found_in_one_walk() -> None:
+    import time
+
+    from lxml import etree
+
+    wrap = "{http://schemas.openxmlformats.org/markup-compatibility/2006}AlternateContent"
+    root = deepest = etree.Element("slide")
+    for _ in range(3000):
+        deepest = etree.SubElement(deepest, wrap)
+        for _ in range(5):
+            etree.SubElement(deepest, "sp")
+    started = time.process_time()
+    assert not office_text._has_text_in_newer_shapes(root)
+    assert time.process_time() - started < 1
+    etree.SubElement(root, "t").text = "outside"
+    assert not office_text._has_text_in_newer_shapes(root)
+    etree.SubElement(deepest, "t").text = "inside"
+    assert office_text._has_text_in_newer_shapes(root)
+
+
+def test_a_drawing_that_is_closed_at_once_ends_there() -> None:
+    text, _ = extract_html_text(b"<svg/><title>Lease</title><p>Price<svg/> 10<p/>Rent")
+    assert text.splitlines() == ["Lease", "Price 10", "Rent"]
+
+
+def test_only_files_are_named_in_the_version_that_was_not_chosen() -> None:
+    def part(kind: str, *headers: str) -> bytes:
+        return "\r\n".join(["--M", f"Content-Type: {kind}", *headers, "", "x", ""]).encode()
+
+    raw = (b"From: a@example.test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=A\r\n\r\n"
+           b"--A\r\nContent-Type: text/plain\r\n\r\nPlain words\r\n"
+           b"--A\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n"
+           + part('text/html; name="body.html"') + part('application/pkcs7-signature; name="smime.p7s"')
+           + part('image/png; name="logo.png"', "Content-ID: <logo>") + part('image/png; name="plan.png"')
+           + b"--M--\r\n--A--\r\n")
+    text, notes = extract_eml_text(raw)
+    assert "Plain words" in text
+    assert notes == ["Attachment not read: plan.png"]
+
+
 def _with_parts(content: bytes, change) -> bytes:
     """The same archive with ``change(name, data)`` applied to each part."""
     out = io.BytesIO()
@@ -971,6 +1043,13 @@ def test_xlsx_reads_every_row_when_the_stated_size_is_wrong_and_names_text_boxes
     assert text.endswith("row 30 | 30")
     assert "Sheet Sheet has text boxes that were not read" in notes
 
+    empty = openpyxl.Workbook()
+    empty.active.add_chart(openpyxl.chart.BarChart(), "D2")
+    box = box.replace(b"<a:t>", b'<a:t xml:space="preserve">')
+    _, notes = extract_xlsx_text(_with_parts(_save_workbook(empty), change))
+    assert notes and not any("is empty" in note for note in notes)
+    assert any("text boxes" in note for note in notes)
+
 
 def test_pptx_names_shapes_in_a_newer_format() -> None:
     deck = Presentation()
@@ -983,6 +1062,12 @@ def test_pptx_names_shapes_in_a_newer_format() -> None:
     text, notes = extract_pptx_text(_with_parts(
         buf.getvalue(), lambda name, data: data.replace(b"</p:spTree>", wrapped) if name == "ppt/slides/slide1.xml" else data))
     assert "Plan" in text and "Slide 1 has shapes in a newer format that were not read" in notes
+    slide.shapes.title.text = ""
+    buf = io.BytesIO()
+    deck.save(buf)
+    _, notes = extract_pptx_text(_with_parts(
+        buf.getvalue(), lambda name, data: data.replace(b"</p:spTree>", wrapped) if name == "ppt/slides/slide1.xml" else data))
+    assert notes == ["Slide 1 has shapes in a newer format that were not read"]
 
 
 def test_html_values_stay_in_their_column_and_words_stay_apart() -> None:
