@@ -1213,7 +1213,15 @@ async def test_a_watched_folder_that_was_gone_when_the_app_started_may_hold_othe
 
     await started().scan_once(force=True)
     root.rename(tmp_path / "Scans 2025")
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    files, = manifest["roots"].values()
+    files.update({f"{n}.txt": files["scan.txt"] for n in range(50)}, damaged=None)
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    asked = []
+    real = folder_watcher.disk_of
+    monkeypatch.setattr(folder_watcher, "disk_of", lambda *args: asked.append(args) or real(*args))
     assert started().config.watch_dirs == ()
+    assert len(asked) == 1  # Asking for the disk is slow, and the app waits for this when it starts.
     now = time.time
     monkeypatch.setattr(folder_watcher.time, "time", lambda: now() + 86400)
     root.mkdir()

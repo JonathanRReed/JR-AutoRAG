@@ -261,20 +261,35 @@ def _may_be_there(path: Path) -> bool:
         return True
 
 
-def _is_gone(root: Path, rel: str, read_from: Any) -> bool:
-    """Whether a missing file is gone from its disk. Otherwise the disk itself may be away."""
+def _nearest_folder(folder: Path, disks: dict[int, str | None]) -> tuple[Path | None, str | None]:
+    """The folder itself, or the closest one above it that is there, and its disk."""
     try:
-        for depth, folder in reversed(list(enumerate(_folders_above(rel)))):
-            if (root / folder).is_dir():
-                disk = _folder_id(root / folder, {})[0]
-                return all(known == disk for known, *_ in read_from[depth:])
-        for folder in root.parents:  # The watched folder itself is not there.
-            if folder.is_dir():
-                disk = _folder_id(folder, {})[0]
-                return all(known == disk for known, *_ in read_from)
-    except (OSError, TypeError, ValueError):
+        for near in (folder, *folder.parents):
+            if near.is_dir():
+                return near, _folder_id(near, disks)[0]
+    except OSError:
         pass
-    return False
+    return None, None
+
+
+def _gone_from_disk(root: Path, entries: dict[str, dict[str, Any]], rels: Iterable[str]) -> set[str]:
+    """Those of these missing files that are gone from their disk. For the others the disk itself may be away."""
+    disks: dict[int, str | None] = {}
+    near: dict[Path, tuple[Path | None, str | None]] = {}  # There may be thousands of files in one folder.
+    gone = set()
+    for rel in rels:
+        folder = (root / rel).parent
+        if folder not in near:
+            near[folder] = _nearest_folder(folder, disks)
+        there, disk = near[folder]
+        read_from = entries[rel].get("folders")
+        if there is None or not isinstance(read_from, list):
+            continue
+        # Every folder from there on down was on the disk that is there now.
+        above = len(there.relative_to(root).parts) if there.is_relative_to(root) else 0
+        if all(known == disk for known, *_ in read_from[above:]) and not _may_be_there(root / rel):
+            gone.add(rel)
+    return gone
 
 
 def _was_long_gone(entry: dict[str, Any], folders: list[list[Any]]) -> bool:
@@ -780,7 +795,7 @@ class FolderWatcher:
             roots = raw.get("roots", {}) if isinstance(raw, dict) else {}
             if isinstance(roots, dict):
                 self._manifest_roots = {
-                    str(root_key): dict(entries)
+                    str(root_key): {rel: entry for rel, entry in entries.items() if isinstance(entry, dict)}
                     for root_key, entries in roots.items()
                     if isinstance(entries, dict)
                 }
@@ -1187,11 +1202,7 @@ class FolderWatcher:
     @staticmethod
     def _just_gone(root: Path, entries: dict[str, dict[str, Any]], rels: Iterable[str]) -> set[str]:
         """Those of these files that are gone from their disk and were not known to be."""
-        return {
-            rel for rel in rels
-            if "gone_since" not in entries[rel] and not _may_be_there(root / rel)
-            and _is_gone(root, rel, entries[rel].get("folders"))
-        }
+        return _gone_from_disk(root, entries, [rel for rel in rels if "gone_since" not in entries[rel]])
 
     def _is_of_another_file(self, document_id: str, path: Path) -> bool:
         """Whether a watched file other than this one, by whatever name, has this document."""
