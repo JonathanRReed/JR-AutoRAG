@@ -33,6 +33,11 @@ def searched_text(chunk: Chunk | MilvusSearchResult) -> str:
     return f"{lead}\n{chunk.text}" if lead else chunk.text
 
 
+def holds_added_lines(doc: Document, first: Chunk) -> bool:
+    """True when the index still has the lines that an older version put in front of each piece of this text."""
+    return first.start_char == 0 and STORED_AS_READ not in doc.metadata and _ADDED_LINES.match(doc.text) is not None
+
+
 def cut_passages(doc: Document, chunker: Any, target: int) -> list[Chunk]:
     """The passages of a document, in order. Tables are cut between their rows, everything else by ``chunker``."""
     passages: list[Chunk] = []

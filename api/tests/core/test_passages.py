@@ -137,3 +137,19 @@ def test_long_rows_and_odd_tables_end_and_keep_every_word():
         assert max(len(chunk.text) for chunk in chunks) <= 200
         assert sum(chunk.text.count("word") for chunk in chunks) == 900
         assert {"Before", "After", "Plain", "x", "y"} <= set(WORDS.findall(" ".join(chunk.text for chunk in chunks)))
+
+
+def test_settings_offer_a_rebuild_only_for_an_index_with_the_old_lines(engine):
+    search = engine()
+    old = search._docs.add(title="Harbour", text=OLD["stored"], metadata=OLD["metadata"])
+    search._docs.add(title="By chance", text="Document: Lease\n---\nThe rent is paid each month. " * 20, metadata={STORED_AS_READ: "true"})
+    search.build()
+    assert not search.indexed_by_older_version()
+    # The index as the older version left it: the first passage begins with the added lines.
+    search._chunks[0] = (old.id, Chunk(OLD["stored"][:300], 0, 0, 300))
+    assert search.indexed_by_older_version() and search.rebuild_seconds() >= 0
+    search.clear_cache()
+    search.build()
+    assert not search.indexed_by_older_version()
+    search._embedder = None
+    assert search.rebuild_seconds() is None

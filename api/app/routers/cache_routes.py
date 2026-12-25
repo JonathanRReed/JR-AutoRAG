@@ -79,6 +79,14 @@ async def cache_status(container: ServiceContainer = Depends(get_container)):
     }
 
 
+@router.get("/older-index")
+def older_index(container: ServiceContainer = Depends(get_container)):
+    """Say whether an older version made the index, and about how many seconds a rebuild takes on this computer."""
+    engine = container.retrieval_engine
+    older = engine.indexed_by_older_version()
+    return {"older": older, "rebuild_seconds": engine.rebuild_seconds() if older else None}
+
+
 @router.post("/rebuild", status_code=200)
 async def rebuild_index(
     request: Request,

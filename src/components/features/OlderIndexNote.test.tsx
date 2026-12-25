@@ -1,0 +1,105 @@
+import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { afterAll, afterEach, expect, setDefaultTimeout, test } from "bun:test";
+
+setDefaultTimeout(15_000);
+
+GlobalRegistrator.register({ url: "http://localhost:3000/" });
+const realMatchMedia = window.matchMedia.bind(window);
+window.matchMedia = (query: string) => {
+  const media = realMatchMedia(query);
+  if (query.includes("prefers-reduced-motion")) {
+    Object.defineProperty(media, "matches", { configurable: true, value: !query.includes("no-preference") });
+  }
+  return media;
+};
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const { act, createElement } = await import("react");
+const { createRoot } = await (async () => {
+  const timeStamp = console.timeStamp;
+  try {
+    console.timeStamp = undefined as unknown as typeof console.timeStamp;
+    return await import("react-dom/client");
+  } finally {
+    console.timeStamp = timeStamp;
+  }
+})();
+
+const { OlderIndexNote } = await import("./OlderIndexNote");
+
+const realFetch = globalThis.fetch;
+let root: ReturnType<typeof createRoot> | null = null;
+
+afterEach(async () => {
+  await act(async () => root?.unmount());
+  document.body.replaceChildren();
+  globalThis.fetch = realFetch;
+  localStorage.clear();
+});
+afterAll(() => GlobalRegistrator.unregister());
+
+const settle = () => act(async () => new Promise<void>(resolve => setTimeout(resolve, 5)));
+
+type Answers = { older?: Response; rebuild?: () => Promise<Response> };
+const show = async ({ older, rebuild }: Answers) => {
+  const asked: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    asked.push(`${method} ${new URL(String(input)).pathname} ${new Headers(init?.headers).get("X-API-Key")}`);
+    return method === "GET" ? older!.clone() : rebuild!();
+  }) as typeof fetch;
+  await act(async () => root?.unmount());
+  const box = document.createElement("div");
+  document.body.append(box);
+  root = createRoot(box);
+  let rebuilt = 0;
+  await act(async () => root!.render(createElement(OlderIndexNote, { baseUrl: "http://127.0.0.1:9", apiKey: "key", onRebuilt: () => rebuilt++ })));
+  await settle();
+  const press = async (name: string) => {
+    const button = [...box.querySelectorAll("button")].find(b => (b.getAttribute("aria-label") ?? b.textContent) === name)!;
+    await act(async () => button.click());
+    await settle();
+  };
+  return { box, asked, press, rebuilt: () => rebuilt };
+};
+
+test("a rebuild is offered for an older index, and starts only when asked", async () => {
+  let finish = (_: Response) => {};
+  const note = await show({
+    older: Response.json({ older: true, rebuild_seconds: 130 }),
+    rebuild: () => new Promise<Response>(resolve => { finish = resolve; }),
+  });
+  expect(note.box.textContent).toContain("Your files stay. It takes about 3 minutes.");
+  expect(note.asked).toEqual(["GET /api/cache/older-index key"]);
+
+  await note.press("Rebuild the library");
+  expect(note.box.querySelector("button")!.disabled).toBe(true);
+  finish(new Response("Request timed out after 3600 seconds. The library is still being rebuilt.", { status: 504 }));
+  await settle();
+  expect(note.box.querySelector('[role="alert"]')!.textContent).toContain("still being rebuilt");
+  expect(note.rebuilt()).toBe(0);
+
+  await note.press("Rebuild the library");
+  finish(Response.json({ status: "rebuilt" }));
+  await settle();
+  expect(note.box.querySelector('[role="status"]')!.textContent).toBe("Your library is rebuilt.");
+  expect(note.rebuilt()).toBe(1);
+});
+
+test("a dismissed offer does not come back", async () => {
+  const older = Response.json({ older: true, rebuild_seconds: null });
+  const note = await show({ older });
+  expect(note.box.textContent).toContain("It can take several minutes with a large library.");
+  await note.press("Dismiss the note about the older index");
+  expect(note.box.textContent).toBe("");
+  const again = await show({ older });
+  expect(again.box.textContent).toBe("");
+  expect(again.asked).toEqual([]);
+});
+
+test("nothing is shown for a current index, a smaller key or an older API", async () => {
+  for (const older of [Response.json({ older: false, rebuild_seconds: null }), Response.json({ detail: "No right" }, { status: 403 }), new Response("Not found", { status: 404 })]) {
+    expect((await show({ older })).box.textContent).toBe("");
+  }
+});
