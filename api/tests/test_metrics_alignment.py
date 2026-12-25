@@ -17,7 +17,7 @@ def test_metrics_cache_hit_rate_uses_embedding_hits(tmp_path):
             "context_chunks": 4,
             "embedding_cache_hits": 3,
             "embedding_cache_misses": 1,
-            "quality_rating": "high",
+            "support": "supported",
         },
     )
     store.record(
@@ -28,7 +28,7 @@ def test_metrics_cache_hit_rate_uses_embedding_hits(tmp_path):
             "context_chunks": 2,
             "embedding_cache_hits": 1,
             "embedding_cache_misses": 1,
-            "quality_rating": "low",
+            "support": "not_supported",
         },
     )
 
@@ -56,15 +56,13 @@ def test_metrics_distribution_and_rerank_usage(tmp_path):
             "duration_ms": 10,
             "context_chunks": 1,
             "retrieval_mode": "graph",
-            "quality_rating": "insufficient",
-            "flare_retrievals": 2,
+            "support": "partly_supported",
         },
         steps=steps,
     )
 
     dist = store.get_retrieval_mode_distribution()
-    quality = store._calculate_quality_distribution()
+    support = store.get_support_distribution()
     assert dist["graph"] == 1
-    assert quality["insufficient"] == 1
+    assert support["partly_supported"] == 1
     assert store._calculate_rerank_usage() == pytest.approx(1.0)
-    assert store.get_flare_trigger_rate() == pytest.approx(1.0)

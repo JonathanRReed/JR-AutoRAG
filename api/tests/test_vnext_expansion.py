@@ -95,7 +95,6 @@ class TestCitationVerifier:
         trace_dict = result.to_trace_dict()
 
         assert "citation_check_pass_rate" in trace_dict
-        assert "repair_attempts" in trace_dict
         assert "final_pass" in trace_dict
         assert "invalid_citations" in trace_dict
         assert trace_dict["total_citations"] == 2

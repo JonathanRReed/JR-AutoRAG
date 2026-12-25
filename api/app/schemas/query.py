@@ -158,14 +158,22 @@ class PipelineStepOut(BaseModel):
 
 class QueryResponse(BaseModel):
     answer: str
+    answered: bool = True
     chunks: list[ChunkOut]
     sources: list[dict[str, Any]] = Field(default_factory=list)  # Phase 2: Citation info
     trace_id: str
     metrics: dict[str, Any]  # Allow strings like query_type
     confidence: dict[str, Any] | None = None
+    grounding: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Present when no evidence was found, or when search ran without the embedding model "
+            "(search_mode 'keywords_only'). 'grounded' is false when no answer was found; with "
+            "'keywords_only' the answer may still be in the documents."
+        ),
+    )
     steps: list[PipelineStepOut] = Field(default_factory=list)
     trace_bundle_available: bool | None = None
-    needs_clarification: bool | None = None
     conflicts: list[ConflictOut] = Field(default_factory=list)
     claim_verifications: list[ClaimVerificationOut] = Field(default_factory=list)
     withheld_sources: list[ScreenedSourceOut] = Field(
@@ -210,12 +218,13 @@ class QueryResponse(BaseModel):
             "request carried no history."
         ),
     )
-    history_not_sent_reason: Literal["flare_generation", "screening", "no_generation_call"] | None = Field(
+    history_not_sent_reason: Literal["screening", "too_long", "no_generation_call"] | None = Field(
         default=None,
         description=(
-            "Why the earlier turns were not sent, when history_sent is false: 'flare_generation' (FLARE "
-            "generation takes each question on its own), 'screening' (no earlier answer passed its proof, "
-            "or screening changed while the request ran), 'no_generation_call' (the answer came from the "
+            "Why the earlier turns were not sent, when history_sent is false: "
+            "'screening' (no earlier answer passed its proof, "
+            "or screening changed while the request ran), 'too_long' (the newest turn did not fit beside the "
+            "passages), 'no_generation_call' (the answer came from the "
             "cache, or from a path that sends no history to a model). Null otherwise."
         ),
     )

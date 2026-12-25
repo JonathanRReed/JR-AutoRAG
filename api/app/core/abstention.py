@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
-    from .retrieval_evaluator import RetrievalVerdict
 
 
 class AbstentionReason(str, Enum):
@@ -52,10 +51,7 @@ class AbstentionConfig:
     min_chunks_required: int = 1
     min_avg_chunk_score: float = 0.1  # Was 0.3 - scores can be low but still relevant
 
-    abstain_on_incorrect: bool = True
     abstain_on_low_coverage: bool = False  # Was True - too aggressive
-
-    min_verdict_confidence: float = 0.6  # Was 0.4 - require higher confidence to abstain
 
     insufficient_evidence_response: str = (
         "I cannot provide a reliable answer to this question because the "
@@ -78,7 +74,6 @@ class AbstentionRules:
     """Evaluate whether to abstain from answering based on retrieval quality.
 
     Implements explicit abstention behavior as per SOTA RAG best practices:
-    - Check retrieval verdict quality
     - Verify coverage thresholds are met
     - Ensure minimum chunk quality and quantity
     - Provide clear explanations when abstaining
@@ -96,8 +91,6 @@ class AbstentionRules:
         self,
         *,
         chunks: list[EvidenceChunk],
-        retrieval_verdict: RetrievalVerdict | None = None,
-        verdict_confidence: float = 0.5,
         coverage_ratio: float = 0.5,
         plan_coverage_ratio: float = 0.5,
         query: str = "",
@@ -107,8 +100,6 @@ class AbstentionRules:
 
         Args:
             chunks: Retrieved evidence chunks
-            retrieval_verdict: Verdict from CRAG evaluator
-            verdict_confidence: Confidence in the verdict
             coverage_ratio: Query aspect coverage ratio (0-1)
             plan_coverage_ratio: Plan query coverage ratio (0-1)
             query: Original user query
@@ -127,8 +118,6 @@ class AbstentionRules:
             "chunks_count": len(chunks),
             "coverage_ratio": round(coverage_ratio, 3),
             "plan_coverage_ratio": round(plan_coverage_ratio, 3),
-            "verdict": retrieval_verdict.value if retrieval_verdict else "unknown",
-            "verdict_confidence": round(verdict_confidence, 3),
         }
         if score_scale is not None:
             details["score_scale"] = score_scale
@@ -207,36 +196,6 @@ class AbstentionRules:
                 )
             details["low_coverage_warning"] = True
 
-        if retrieval_verdict:
-            from .retrieval_evaluator import RetrievalVerdict
-
-            if (
-                self.config.abstain_on_incorrect
-                and retrieval_verdict == RetrievalVerdict.INCORRECT
-                and verdict_confidence >= self.config.min_verdict_confidence
-            ):
-                return AbstentionResult(
-                    should_abstain=True,
-                    reason=AbstentionReason.INSUFFICIENT_EVIDENCE,
-                    confidence=verdict_confidence,
-                    details=details,
-                    suggested_response=self.config.insufficient_evidence_response,
-                )
-
-            # Check 6: LOW_COVERAGE verdict after all corrective actions
-            if (
-                self.config.abstain_on_low_coverage
-                and retrieval_verdict == RetrievalVerdict.LOW_COVERAGE
-                and verdict_confidence >= self.config.min_verdict_confidence
-            ):
-                return AbstentionResult(
-                    should_abstain=True,
-                    reason=AbstentionReason.LOW_COVERAGE,
-                    confidence=verdict_confidence,
-                    details=details,
-                    suggested_response=self.config.insufficient_evidence_response,
-                )
-
         return AbstentionResult(
             should_abstain=False,
             confidence=0.0,
@@ -267,7 +226,7 @@ class AbstentionRules:
         if include_details and result.details:
             details_str = ", ".join(
                 f"{k}={v}" for k, v in result.details.items()
-                if k not in ("chunks_count", "verdict")
+                if k != "chunks_count"
             )
             response += f"\n\n_Technical details: {details_str}_"
 

@@ -87,7 +87,7 @@ def build_pipeline(
         retrieval=retrieval or RetrievalDefaults(
             embedding_model="", use_reranking=False, dense_k=1, sparse_k=1,
             rerank_pool=5, top_n=1, planner_mode="simple", multi_resolution=False,
-            enforce_evidence_contract=False, flare_generation=False,
+            enforce_evidence_contract=False,
         ),
         data_policy=ClientDataPolicy(pii_redaction_required=required),
     )
@@ -646,7 +646,6 @@ async def test_golden_eval_results_and_reports_hold_no_pii(tmp_path, monkeypatch
 
 def default_retrieval(planner_mode: str) -> RetrievalDefaults:
     defaults = RetrievalDefaults(embedding_model="", use_reranking=False)
-    assert defaults.flare_generation and defaults.enforce_evidence_contract and defaults.multi_resolution
     assert defaults.planner_mode != "simple", "the smart planner is the default"
     return defaults if planner_mode == "default" else defaults.model_copy(update={"planner_mode": planner_mode})
 
@@ -897,9 +896,9 @@ async def test_exception_leaving_answer_is_redacted(tmp_path, monkeypatch):
     orchestrator = pipeline["orchestrator"]
 
     async def fail(query, *args, **kwargs):
-        raise RuntimeError(f"evaluator could not parse {query!r}")
+        raise RuntimeError(f"search could not parse {query!r}")
 
-    monkeypatch.setattr(orchestrator._retrieval_evaluator, "evaluate", fail)
+    monkeypatch.setattr(orchestrator._gatherer, "gather", fail)
 
     with pytest.raises(RuntimeError) as raised:
         await orchestrator.answer(QUESTION_WITH_PII)
@@ -1125,19 +1124,6 @@ def test_cache_identity_differs_between_redaction_states(tmp_path, monkeypatch):
     assert on._cache_config_hash(None) == off._cache_config_hash(None)
 
 
-def test_later_iterations_record_the_query_length_not_its_words():
-    """A refined query is built from chunk words, so its text is not recorded."""
-    from app.core.orchestrator import _iteration_query_field
-
-    refined = "payroll records dana whitfield"
-    assert _iteration_query_field(True, 1, refined) == {"query_words": 4}
-    assert _iteration_query_field(True, 2, refined) == {"query_words": 4}
-    # The first iteration searches the question itself, which the redactor handles.
-    assert _iteration_query_field(True, 0, "What is on file?") == {"query": "What is on file?"}
-    # With redaction off nothing changes.
-    assert _iteration_query_field(False, 1, refined) == {"query": refined}
-
-
 def test_stored_trace_redaction_uses_context_from_the_whole_trace():
     """A date recognised in the prompt is also redacted where it stands alone."""
     from datetime import UTC, datetime
@@ -1205,3 +1191,142 @@ async def test_values_in_remembered_turns_are_registered_before_the_follow_up(tm
             assert text.count(date) == 1, "the follow-up exchange stored the date again"
             continue
         assert date not in text, f"date of birth leaked into {where}"
+
+
+@pytest.mark.asyncio
+async def test_document_text_is_redacted_before_reaching_model_and_check_matches(tmp_path, monkeypatch):
+    """With redaction required, passage bodies and titles are redacted before the model sees them."""
+    title_email = "hr-desk@example.com"
+    user_email = "caller@example.com"
+    long_doc = (
+        f"Payroll questions go to Dana Whitfield at {EMAIL} or {PHONE}. "
+        + ("Standard payroll processing follows the monthly schedule. " * 25)
+        + f"Escalations also reach {EMAIL} and {PHONE} with SSN {SSN}."
+    )
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True, doc_text=long_doc)
+    store = pipeline["orchestrator"]._document_store
+    doc = pipeline["doc"]
+    from app.core.documents import Document
+
+    store.upsert(Document(doc.id, f"Payroll Contacts ({title_email})", long_doc, dict(doc.metadata)))
+    pipeline["orchestrator"]._retrieval.build()
+    pipeline["orchestrator"].sync_derived_from_retriever()
+
+    seen_messages: list[list[dict]] = []
+
+    class RecordingProvider:
+        async def chat(self, messages, **kwargs) -> str:
+            seen_messages.append([dict(m) for m in messages])
+            return "Payroll questions go to Dana Whitfield at [EMAIL_REDACTED] or [PHONE_REDACTED] [1]."
+
+    pipeline["orchestrator"]._provider = RecordingProvider()
+    question = f"From {user_email}, who handles payroll questions?"
+    result = await pipeline["orchestrator"].answer(
+        question,
+        history=[{"role": "user", "content": f"Earlier question from {user_email}"}],
+        conversation_id="conv-prompt-redact",
+    )
+
+    assert seen_messages
+    sent = "\n".join(m["content"] for call in seen_messages for m in call)
+    for secret in (EMAIL, PHONE, SSN, title_email):
+        assert secret not in sent, f"{secret!r} reached the provider"
+    assert "[EMAIL_REDACTED]" in sent
+    assert "[PHONE_REDACTED]" in sent
+    # The user's own question and earlier turns still go as written.
+    assert user_email in sent
+    # The check after the answer compares against the same redacted text the model saw.
+    assert result["confidence"]["support"] == "supported"
+
+
+@pytest.mark.asyncio
+async def test_without_redaction_required_model_still_sees_raw_passages(tmp_path, monkeypatch):
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=False)
+    seen_messages: list[list[dict]] = []
+
+    class RecordingProvider:
+        async def chat(self, messages, **kwargs) -> str:
+            seen_messages.append([dict(m) for m in messages])
+            return f"Dana Whitfield handles payroll at {EMAIL} or {PHONE} [1]."
+
+    pipeline["orchestrator"]._provider = RecordingProvider()
+    result = await pipeline["orchestrator"].answer(QUESTION)
+
+    sent = "\n".join(m["content"] for call in seen_messages for m in call)
+    assert EMAIL in sent
+    assert PHONE in sent
+    assert result["confidence"]["support"] == "supported"
+
+
+@pytest.mark.asyncio
+async def test_no_document_pii_reaches_model_via_second_step_overviews_graph_or_planner(tmp_path, monkeypatch):
+    """Follow text through second_step, overviews, graph build/summaries, and smart planner."""
+    doc_text = (
+        f"Payroll section: Dana Whitfield handles payroll at {EMAIL} and {PHONE}. "
+        f"Reference code ZX-991 links to {SSN}."
+    )
+    retrieval = RetrievalDefaults(
+        embedding_model="",
+        use_reranking=False,
+        dense_k=2,
+        sparse_k=2,
+        rerank_pool=4,
+        top_n=2,
+        planner_mode="smart",
+        raptor=True,
+        graph=True,
+        enable_local_span_bridge=True,
+    )
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True, retrieval=retrieval, doc_text=doc_text)
+    orchestrator = pipeline["orchestrator"]
+    seen_messages: list[list[dict]] = []
+
+    class MultiRoleRecordingProvider:
+        async def chat(self, messages, **kwargs) -> str:
+            seen_messages.append([dict(m) for m in messages])
+            system = messages[0]["content"]
+            if "Strategic Query Planner" in system:
+                return "TYPE: comparative\nSUB_QUERIES: payroll contact; reference ZX-991\nKEY_TERMS: payroll\nCOMPLEXITY: medium"
+            if "knowledge graph extractor" in system:
+                return '{"entities": [{"name": "Payroll", "type": "OTHER", "description": "payroll contact"}], "relationships": []}'
+            if "knowledge graph summarizer" in system:
+                return "Payroll cluster summary."
+            return "Dana Whitfield handles payroll at [EMAIL_REDACTED] and [PHONE_REDACTED] [1]."
+
+    provider = MultiRoleRecordingProvider()
+    orchestrator._provider = provider
+    orchestrator._planner.set_provider(provider)
+
+    await orchestrator.answer("Compare payroll contact vs ZX-991 reference?", conversation_id="conv-all-paths")
+
+    assert len(seen_messages) >= 3, "expected planner, graph, and answer calls"
+    sent = "\n".join(m["content"] for call in seen_messages for m in call)
+    for secret in (EMAIL, PHONE, SSN):
+        assert secret not in sent, f"{secret!r} reached the provider"
+
+
+def test_format_passages_and_compress_redact_short_bodies_and_titles():
+    from app.core.compression import ContextCompressor
+    from app.core.gatherer import EvidenceChunk
+
+    chunk = EvidenceChunk(
+        id="c1",
+        title=f"Directory ({EMAIL})",
+        snippet=f"Call {PHONE} or write {EMAIL}.",
+        score=0.9,
+    )
+    compressor = ContextCompressor(max_tokens=200)
+    redact = lambda value: redact_text(value)[0]  # noqa: E731
+
+    passages, citations = compressor.format_passages([chunk], redact=redact)
+    for blob in (json.dumps(passages), json.dumps(citations)):
+        assert EMAIL not in blob
+        assert PHONE not in blob
+
+    for compressed in (
+        compressor.compress_simple([chunk], redact=redact),
+        compressor.compress_extractive([chunk], query="call write", redact=redact),
+    ):
+        blob = compressed.text + json.dumps(compressed.passages) + json.dumps(compressed.citations)
+        assert EMAIL not in blob
+        assert PHONE not in blob

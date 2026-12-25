@@ -383,9 +383,6 @@ class RetrievalDefaults(BaseModel):
     chunk_size: int = Field(default=400, ge=1)
     chunk_overlap: int = Field(default=50, ge=0)
     planner_mode: str = "smart"
-    flare_generation: bool = True
-    enforce_evidence_contract: bool = True
-    multi_resolution: bool = True
     recency_weight: float = 0.1
     recency_half_life_days: float = 90.0
     title_boost: float = 0.6
@@ -399,13 +396,11 @@ class RetrievalDefaults(BaseModel):
     max_merged_chars: int = Field(default=1800, ge=200, le=12000)
     max_merge_gap_chars: int = Field(default=80, ge=0, le=500)
     enable_local_span_bridge: bool = True
-    thinking_outline_mode: Literal["off", "async", "sync"] = "off"
     preset_id: str | None = None
     datamark_unverified_evidence: bool = False
     corpus_poisoning_guard: Literal["off", "flag", "dedupe_cluster"] = "flag"
     use_hyde: bool = False
     abstain_when_unverified: bool = False
-    self_rag_critic: bool = False
     # What to do with an unverified document that contains text addressed to
     # the assistant: "withhold" keeps it out of every model input, "flag"
     # keeps it in context and reports it.
@@ -466,9 +461,6 @@ RETRIEVAL_PRESETS = {
         use_reranking=False,
         chunking_strategy="fixed",
         chunk_size=800,
-        flare_generation=False,
-        enforce_evidence_contract=False,
-        multi_resolution=False,
         raptor=False,
         graph=False,
         retrieval_mode="binary",
@@ -497,9 +489,6 @@ RETRIEVAL_PRESETS = {
         use_reranking=True,
         chunking_strategy="fixed",
         chunk_size=600,
-        flare_generation=False,
-        enforce_evidence_contract=False,
-        multi_resolution=False,
         raptor=False,
         graph=False,
         retrieval_mode="binary",
@@ -527,9 +516,6 @@ RETRIEVAL_PRESETS = {
         max_context_tokens=4096,
         use_reranking=True,
         chunking_strategy="semantic",
-        flare_generation=False,
-        enforce_evidence_contract=False,
-        multi_resolution=True,
         raptor=False,
         graph=False,
         abstain_when_unverified=True,
@@ -560,14 +546,10 @@ RETRIEVAL_PRESETS = {
         chunking_strategy="semantic",
         chunk_size=300,
         chunk_overlap=75,
-        flare_generation=True,
-        enforce_evidence_contract=False,
-        multi_resolution=True,
         raptor=True,
         graph=False,
         use_hyde=True,
         abstain_when_unverified=True,
-        self_rag_critic=True,
         retrieval_mode="binary",
         bq_enabled=True,
         bq_normalize=True,
@@ -595,15 +577,11 @@ RETRIEVAL_PRESETS = {
         chunking_strategy="semantic",
         chunk_size=250,
         chunk_overlap=100,
-        flare_generation=True,
-        enforce_evidence_contract=True,
-        multi_resolution=True,
         raptor=True,
         graph=True,
         diversity=0.3,
         use_hyde=True,
         abstain_when_unverified=True,
-        self_rag_critic=True,
         retrieval_mode="float32",
         bq_enabled=False,
         bq_normalize=True,

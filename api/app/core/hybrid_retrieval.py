@@ -599,6 +599,9 @@ class HybridRetrievalEngine:
         self._indexed_source_hashes: dict[str, str] = {}
         self._index_lock = threading.RLock()
         self._index_write_lock = threading.RLock()
+        self._first_index_lock = threading.Lock()
+        self._first_index: concurrent.futures.Future[None] | None = None
+        self._first_index_thread = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="autorag-first-index")
         self._index_generation = 0
         self._embedding_norms_key: tuple[int, int] | None = None
         self._embedding_norms: np.ndarray | None = None
@@ -2060,6 +2063,32 @@ class HybridRetrievalEngine:
 
                     with outside_request_report():
                         evidence = graph_screener.screen_chunks(evidence)[:max_graph_chunks]
+                    if self._should_redact_for_model():
+                        from .pii_detector import PIIValueMemory, redact_text
+
+                        memory = PIIValueMemory()
+                        seen_docs: set[str] = set()
+                        for item in evidence:
+                            if item.doc_id and item.doc_id not in seen_docs:
+                                seen_docs.add(item.doc_id)
+                                stored = self._docs.get(item.doc_id)
+                                if stored is not None:
+                                    memory.register(stored.title, stored.text)
+                        evidence = [
+                            EvidenceChunk(
+                                id=item.id,
+                                title=redact_text(item.title, memory=memory)[0],
+                                snippet=redact_text(item.snippet, memory=memory)[0],
+                                score=item.score,
+                                doc_id=item.doc_id,
+                                trust_level=item.trust_level,
+                                source_document_ids=item.source_document_ids,
+                                start_char=item.start_char,
+                                end_char=item.end_char,
+                                chunk_id=item.chunk_id,
+                            )
+                            for item in evidence
+                        ]
 
                     async def build_g():
                         # Checked before every model call: a document deleted
@@ -2815,11 +2844,13 @@ class HybridRetrievalEngine:
 
         query_norm = np.linalg.norm(query_embedding)
         if not np.isfinite(query_norm) or query_norm <= 0:
+            self._last_cache = {"embedding_cache": "skipped"}
             return []
 
         if embeddings.ndim == 2 and (
             query_embedding.ndim != 1 or len(query_embedding) != embeddings.shape[1]
         ):
+            self._last_cache = {"embedding_cache": "skipped"}  # vectors of another model: nothing was compared
             return []
 
         num_vecs = len(embeddings)
@@ -3170,6 +3201,18 @@ class HybridRetrievalEngine:
     def set_source_screener(self, source_screener: Any) -> None:
         """Screener used before index-time graph extraction sends chunks to a model."""
         self._source_screener = source_screener
+
+    def set_pii_redaction_getter(self, getter: Callable[[], bool] | None) -> None:
+        """Decide whether index-time graph extraction redacts document text before calling a model."""
+        self._pii_redaction_getter = getter
+
+    def _should_redact_for_model(self) -> bool:
+        getter = getattr(self, "_pii_redaction_getter", None)
+        if callable(getter):
+            return bool(getter())
+        from .pii_detector import pii_redaction_state
+
+        return pii_redaction_state(True).active
 
     def _graph_source_screener(self) -> Any:
         screener = getattr(self, "_source_screener", None)
@@ -3690,6 +3733,32 @@ class HybridRetrievalEngine:
                     return []
         return []
 
+    def _build_if_empty(self) -> None:
+        with self._index_write_lock:
+            if not self._chunks and not self._closed.is_set():
+                self.build()
+
+    def _waits_for_first_index(self) -> bool:
+        """Whether there is no index to ask yet. The passages are there before their vectors are."""
+        building = self._first_index
+        return not self._loader_building and (not self._chunks or (building is not None and not building.done()))
+
+    async def _wait_for_first_index(self) -> None:
+        """Build the index if nobody has. Another writer may be at it with the first document.
+
+        One thread waits for all questions, so they do not use up those that other work needs. A question that is
+        cancelled leaves, and the others go on waiting.
+        """
+        revision = self._docs.get_revision()
+        with self._first_index_lock:
+            if self._first_index is None or self._first_index.done():
+                context = contextvars.copy_context()
+                self._first_index = self._first_index_thread.submit(context.run, self._build_if_empty)
+            waiting = asyncio.wrap_future(self._first_index)
+        await asyncio.shield(waiting)
+        if not self._chunks and (self._closed.is_set() or self._docs.get_revision() != revision):
+            raise _IndexChangedDuringQuery("Documents changed while the index was built")
+
     async def _query_once(
         self,
         text: str,
@@ -3712,12 +3781,11 @@ class HybridRetrievalEngine:
 
         if top_k <= 0:
             return []
-        # Build on demand unless the loader is at it. Another writer may be indexing the first document: wait for it.
-        if not self._chunks and not self._loader_building:
+        if not self._chunks and self._loader_building:
+            raise _IndexChangedDuringQuery("Retrieval index is updating")
+        if self._waits_for_first_index():
             emit("Building retrieval index...", 0.0)
-            with self._index_write_lock:
-                if not self._chunks:
-                    self.build()
+            await self._wait_for_first_index()
 
         if not self._chunks or not text.strip():
             return []

@@ -127,7 +127,7 @@ def validate_query_result(data: Any) -> None:
         require(isinstance(data["metrics"], dict), "Invalid query metrics")
     if "confidence" in data:
         require(data["confidence"] is None or isinstance(data["confidence"], dict), "Invalid query confidence")
-    for key in ("needs_clarification", "trace_bundle_available", "from_cache"):
+    for key in ("trace_bundle_available", "from_cache"):
         if key in data:
             require(data[key] is None or isinstance(data[key], bool), f"Invalid query {key}")
 

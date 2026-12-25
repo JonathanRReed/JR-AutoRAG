@@ -297,14 +297,6 @@ def quality_recommendations(
             "detail": "Reranking usually improves context precision when enough local compute is available.",
             "action": "config",
         })
-    if not getattr(retrieval, "enforce_evidence_contract", False):
-        recommendations.append({
-            "id": "evidence-contract",
-            "title": "Turn on evidence contract checks",
-            "priority": "medium",
-            "detail": "Evidence contracts make answer generation stricter and easier to audit.",
-            "action": "config",
-        })
     if processing_errors:
         recommendations.append({
             "id": "processing-errors",
@@ -324,7 +316,6 @@ def quality_recommendations(
             "reranking": getattr(retrieval, "use_reranking", False),
             "graph": getattr(retrieval, "graph", False),
             "raptor": getattr(retrieval, "raptor", False),
-            "evidence_contract": getattr(retrieval, "enforce_evidence_contract", False),
             "local_only": cfg.deployment_profile.value == "local_only",
         },
         "recommendations": recommendations,
@@ -381,10 +372,6 @@ def get_active_preset(container: ServiceContainer = Depends(get_container)):
             score += 1
         if current.graph == preset.graph:
             score += 1
-        if current.flare_generation == preset.flare_generation:
-            score += 1
-        if current.enforce_evidence_contract == preset.enforce_evidence_contract:
-            score += 1
 
         if score > best_score:
             best_score = score
@@ -396,8 +383,6 @@ def get_active_preset(container: ServiceContainer = Depends(get_container)):
             "reranking": current.use_reranking,
             "raptor": current.raptor,
             "graph": current.graph,
-            "flare": current.flare_generation,
-            "evidence_contract": current.enforce_evidence_contract,
         }
     }
 

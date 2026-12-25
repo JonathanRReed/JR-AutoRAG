@@ -58,6 +58,10 @@ def keys_in_use(container: ServiceContainer) -> dict[str, str | None]:
     }
 
 
+# Settings of answer steps that are gone. An older version that opens the data uses its own defaults for them.
+GONE = {"flare_generation", "enforce_evidence_contract", "multi_resolution", "self_rag_critic"}
+
+
 def kept_from(old, now):
     """``now`` without the settings that 0.3.2 did not have."""
     if isinstance(old, dict) and isinstance(now, dict):
@@ -99,6 +103,8 @@ def assert_nothing_was_lost(container: ServiceContainer, data: Path, keys: dict[
     assert keys_in_use(container) == keys
     old = json.loads((OLD_FILES / "config.json").read_text())
     now = container.config_store.read().model_dump(mode="json")
+    for name in GONE:
+        old["retrieval"].pop(name)
     for settings in (old, now):
         for provider in (settings["provider"], settings["provider_profiles"][0]["provider"]):
             provider.pop("api_key")
