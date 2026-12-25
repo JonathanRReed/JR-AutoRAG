@@ -156,7 +156,13 @@ for section, name in CLIENT_METRIC_THRESHOLDS:
     if actual < threshold:
         issues.append(f"client_readiness {section}.{name} {actual:.3f} below {threshold:.3f}")
 
-tag_counts = as_dict(as_dict(as_dict(client_report.get("audit")).get("golden_set")).get("tag_counts"))
+golden_set = as_dict(as_dict(client_report.get("audit")).get("golden_set"))
+case_count = int(golden_set.get("case_count") or 0)
+unanswered = case_count - int(golden_set.get("answered_count", case_count))
+if unanswered:
+    issues.append(f"client_readiness has {unanswered} question(s) the model failed to answer")
+
+tag_counts = as_dict(golden_set.get("tag_counts"))
 missing_tags = sorted(tag for tag in REQUIRED_CLIENT_TAGS if int(tag_counts.get(tag) or 0) <= 0)
 if missing_tags:
     issues.append(f"client_readiness missing tags: {', '.join(missing_tags)}")

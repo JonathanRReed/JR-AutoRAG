@@ -220,6 +220,12 @@ async def test_failed_evidence_contract_caps_overall_below_high(tmp_path, monkey
     assert result["metrics"]["answer_confidence"] == confidence["overall"]
 
 
+def test_block_without_generator_is_named_even_when_the_score_is_already_zero():
+    block = build_confidence_block(reflection_confidence=0.0, factors={}, no_generator_reason="No provider configured.")
+    assert block["overall"] == 0.0
+    assert block["capped_by"] == ["no_generator"]
+
+
 @pytest.mark.asyncio
 async def test_provider_error_fallback_reports_zero(tmp_path, monkeypatch):
     pipeline = _pipeline_with_contract(tmp_path, monkeypatch, FakeProvider(error=True))

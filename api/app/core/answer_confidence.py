@@ -87,8 +87,8 @@ def build_confidence_block(
     )
     block: dict[str, Any] = {}
     if no_generator_reason is not None:
-        if overall > 0.0:
-            capped_by.append(CAPPED_BY_NO_GENERATOR)
+        # Named even when the score was already 0: readers use it to tell that no model answered.
+        capped_by.append(CAPPED_BY_NO_GENERATOR)
         overall = 0.0
         block["reason"] = no_generator_reason
     block.update({
