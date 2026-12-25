@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import time
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,8 @@ DARKLINE_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 # (lowest clean ratio 0.854 in sample PDFs, 0.798 in a large scanned book) while
 # rejecting pages where darkline dropped real body text (0.000 to 0.085).
 DARKLINE_MIN_LETTER_RATIO = 0.70
+# On pages darkline flags in unmapped_pages, require stronger letter and word agreement with our text layer.
+DARKLINE_UNMAPPED_MIN_RATIO = 0.85
 
 _READ_CHUNK_BYTES = 65_536
 _PAGE_MARKER_RE = re.compile(r"^<!-- page (\d{1,7})(: [^\r\n]*)? -->$", re.MULTILINE)
@@ -50,9 +53,11 @@ _END_NUMBER_RE = re.compile(
 )
 # Fewer pages than this can hold "Section 3" and "Section 4" by chance.
 _PAGES_WITH_HEAD = 3
-# pypdf emits font glyph names like /seven.tab or /f_i when a font lacks a ToUnicode map.
+# pypdf emits font glyph names like /seven.tab, /f_i, /C176, or /BY/CX/CV when a font lacks a ToUnicode map.
 _PYPDF_GLYPH_NAME_RE = re.compile(
     r"(?<!:/)/[A-Za-z]+(?:\.(?:tab|oldstyle|osf|tnum|pnum|sc|sup|inf|lf|alt|numr|dnom)|_(?:[a-z]+_)*[a-z]+)"
+    r"|(?<![:/\w])/[CGg]\d{1,4}"
+    r"|(?<![:/\w])(?:/[A-Z][A-Z0-9]){2,}(?![a-z])"
 )
 
 
@@ -390,6 +395,7 @@ def parse_darkline_json(
     raw: bytes,
     *,
     expected_page_count: int | None = None,
+    unmapped_out: set[int] | None = None,
 ) -> dict[int, str] | None:
     """Parse darkline JSON into {page_number: Markdown}, or None if anything is suspect.
 
@@ -459,8 +465,12 @@ def parse_darkline_json(
             if not note and body.strip():
                 return None
             continue
-        if page_num in unmapped_set or note:
+        if note:
             continue
+        if page_num in unmapped_set:
+            if unmapped_out is None:
+                continue
+            unmapped_out.add(page_num)
         cleaned = clean_darkline_markdown(body)
         if cleaned:
             result[page_num] = cleaned
@@ -470,7 +480,7 @@ def parse_darkline_json(
 def comparable_letter_count(text: str, *, engine: str = "pypdf") -> int:
     """Count letters and digits, collapsing pypdf's unmapped /glyph.tab names to one sign."""
     if engine == "pypdf" and "/" in text:
-        text = _PYPDF_GLYPH_NAME_RE.sub("x", text)
+        text = _PYPDF_GLYPH_NAME_RE.sub(lambda m: "x" * m.group(0).count("/"), text)
     return sum(1 for ch in text if ch.isalnum())
 
 
@@ -480,6 +490,7 @@ def darkline_keeps_enough_letters(
     *,
     our_engine: str = "pypdf",
     min_ratio: float = DARKLINE_MIN_LETTER_RATIO,
+    unmapped: bool = False,
 ) -> bool:
     """True when darkline kept enough of the page's letters to replace our text layer."""
     dl_letters = sum(1 for ch in darkline_text if ch.isalnum())
@@ -488,7 +499,18 @@ def darkline_keeps_enough_letters(
     our_letters = comparable_letter_count(our_text, engine=our_engine)
     if our_letters == 0:
         return True
-    return dl_letters >= our_letters * min_ratio
+    required_ratio = max(min_ratio, DARKLINE_UNMAPPED_MIN_RATIO) if unmapped else min_ratio
+    if dl_letters < our_letters * required_ratio:
+        return False
+    if unmapped:
+        our_clean = _PYPDF_GLYPH_NAME_RE.sub(" ", our_text) if our_engine == "pypdf" and "/" in our_text else our_text
+        our_words = Counter(word for word in _bare_words(our_clean) if len(word) >= 2)
+        if our_words:
+            dl_words = Counter(word for word in _bare_words(darkline_text) if len(word) >= 2)
+            shared = sum((our_words & dl_words).values())
+            if shared < sum(our_words.values()) * required_ratio:
+                return False
+    return True
 
 
 def _bare(text: str) -> str:
@@ -584,6 +606,7 @@ def read_pdf_with_darkline(
     expected_page_count: int | None = None,
     timeout: float | None = None,
     max_output_bytes: int = DARKLINE_MAX_OUTPUT_BYTES,
+    unmapped_out: set[int] | None = None,
 ) -> dict[int, str]:
     """Run darkline once on pdf_path and return {page_number: Markdown} for usable pages."""
     binary = resolve_darkline_binary()
@@ -600,7 +623,11 @@ def read_pdf_with_darkline(
     )
     if raw is None:
         return {}
-    parsed = parse_darkline_json(raw, expected_page_count=expected_page_count)
+    parsed = parse_darkline_json(
+        raw,
+        expected_page_count=expected_page_count,
+        unmapped_out=unmapped_out,
+    )
     if parsed is None:
         logger.warning("Darkline returned unusable output; using the built-in PDF reader")
         return {}

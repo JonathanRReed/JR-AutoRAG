@@ -337,7 +337,7 @@ def test_page_flagged_by_darkline_keeps_builtin_text_while_other_pages_use_darkl
     elif flag_field == "failed_pages":
         marker2, body2 = "<!-- page 2: failed -->", f"\n\nPartial failed output. {COVER}"
     else:
-        marker2, body2 = "<!-- page 2 -->", f"\n\nUnmapped replacement text. {COVER}"
+        marker2, body2 = "<!-- page 2 -->", "\n\nUnmapped garbled glyphs xyzzy plugh quux corge."
     payload = {
         "pages": [1, 2],
         "failed_pages": [2] if flag_field == "failed_pages" else [],
@@ -684,6 +684,43 @@ def test_blocks_from_markdown_takes_tables_out_of_the_lines_around_them():
         ("table", "| A | B |\n| --- | --- |\n| 1 | 2 |", 2, ["Heading One"]),
         ("text", "After", 2, ["Heading One"]),
     ]
+
+
+def test_unmapped_page_that_keeps_body_words_uses_darkline_while_corrupted_keeps_pypdf(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    body = "Harbour berths and mooring schedules for commercial vessels in winter. " * 6
+    page1_pypdf = "x=1 " + body
+    page2_pypdf = "Second page with real harbour tariff numbers. " + body
+    # Page 1 is flagged unmapped only for a stray symbol; all body words match -> accept darkline.
+    page1_dl = "| Berth | Season |\n| --- | --- |\n| North | Winter |\n\n" + body
+    # Page 2 is flagged unmapped and its body font decoded into wrong letters -> keep pypdf.
+    page2_dl = "Qzxwvu pqrts mnkjh fdcba ytrwq lkjhg. " * 12
+    payload = {
+        "pages": [1, 2],
+        "failed_pages": [],
+        "pages_without_text": [],
+        "unmapped_pages": [1, 2],
+        "content": f"<!-- page 1 -->\n\n{page1_dl}\n\n<!-- page 2 -->\n\n{page2_dl}",
+    }
+    fake = make_fake_darkline(tmp_path, f"import json\nprint(json.dumps({payload!r}))\n")
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+
+    _, meta, pages = extract_pdf(make_pdf(("typed", page1_pypdf), ("typed", page2_pypdf)))
+    assert pages[0].engine == "darkline"
+    assert "| North | Winter |" in pages[0].text
+    assert pages[1].engine == "pypdf"
+    assert "Second page with real harbour tariff numbers." in pages[1].text
+    assert meta["extraction_engine"] == "darkline,pypdf"
+
+
+def test_pypdf_chained_glyph_names_do_not_inflate_letter_count_or_leak_left_out_lines():
+    pypdf_text = "/BY/CX/CV/D9/D6/CT /BD/BM /BT/D2 /CP/D6/CR\nTemp /C040 /C176C\nNormal harbour line"
+    dl_text = "Empirical methods in harbour logistics\nTemp -40 C\nNormal harbour line"
+    assert darkline.comparable_letter_count(pypdf_text, engine="pypdf") < sum(c.isalnum() for c in pypdf_text)
+    assert darkline.darkline_keeps_enough_letters(dl_text, pypdf_text, our_engine="pypdf")
+    assert darkline.lines_left_out({1: pypdf_text}, {1: dl_text}) == {}
 
 
 def test_typed_darkline_table_page_does_not_flip_into_needs_ocr():

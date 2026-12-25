@@ -992,9 +992,11 @@ class IngestPipeline:
                 )
             ]
             if typed_pages and resolve_darkline_binary() is not None:
+                unmapped_pages: set[int] = set()
                 darkline_pages = read_pdf_with_darkline(
                     session.temp_pdf.path,
                     expected_page_count=len(pages),
+                    unmapped_out=unmapped_pages,
                 )
                 ours: dict[int, str] = {}
                 for page in typed_pages:
@@ -1002,7 +1004,12 @@ class IngestPipeline:
                     if (
                         candidate
                         and not is_garbled(candidate)
-                        and darkline_keeps_enough_letters(candidate, page.text, our_engine=page.engine)
+                        and darkline_keeps_enough_letters(
+                            candidate,
+                            page.text,
+                            our_engine=page.engine,
+                            unmapped=page.number in unmapped_pages,
+                        )
                     ):
                         ours[page.number] = page.text
                         page.text = candidate
