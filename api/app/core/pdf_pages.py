@@ -354,15 +354,19 @@ def _without_data(program: bytes) -> tuple[bytes, int, int, bool]:
 
 
 # Letters drawn as one sign. pypdf gives the sign's name when the font has no character map for it.
-_LETTERS_NAME_RE = re.compile(r"/(?:f_f_i|f_f_l|f_[fijlbhk]|T_h)(?=[a-z])|(?<=[^\W\d_]{2})/f_[fijlbhk](?![\w/])|(?<=[^\W\d_])/f_f(?![\w/])")
+_LETTERS_NAME_RE = re.compile(r"/(?:f_f_i|f_f_l|f_[fijlbhk])(?=[a-z])|(?<!\w)/T_h(?=[a-z])|(?<=[^\W\d_])/f_f(?![\w/])")
+# Fewer different words with such names than this may just as well be paths or formulas.
+_MIN_NAMED_WORDS = 3
 _NAMED_TOKEN_RE = re.compile(r"(?<!\S)[^\s/]{0,60}/[fT]_[^\s]{1,120}")
 _JOINED_SIGNS = {code: unicodedata.normalize("NFKC", chr(code)) for code in range(0xFB00, 0xFB07)}
 _HYPHENS = "-\u2010\u00ad"
 _WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
 # The end of one line and the start of the next. Nothing that looks like an address, a path or code fits.
 _SPLIT_LEFT_RE = re.compile(r"(?P<before>[(\[{\"'\u201c\u2018\u201e\u00ab\u00bf\u00a1]*(?:[^\W\d_]+['\u2019])?)(?P<parts>(?:[^\W\d_]+-)*)(?P<word>[^\W\d_]{2,})[-\u2010\u00ad]")
-_SPLIT_RIGHT_RE = re.compile(r"(?P<word>[^\W\d_]+)(?P<rest>(?:['\u2019-][^\W\d_]+)*[-\u2010\u00ad]?(?:[^\w\s/@\\-]+\d*)?(?:(?<=[\u2014\u2013]).*)?)")
+_SPLIT_RIGHT_RE = re.compile(r"(?P<word>[^\W\d_]+)(?P<rest>(?:['\u2019-][^\W\d_]+)*[-\u2010\u00ad]?(?:(?!:\d)[^\w\s/@\\-]+\d*)?(?:(?<=[\u2014\u2013]).*)?)")
 _SPLIT_PLACE_RE = re.compile(r"(?<!\S)\S{1,60}[-\u2010\u00ad][ \t]*\r?\n[ \t]*\S+")
+# Columns set apart by spaces, table lines, and "name = value".
+_NOT_PROSE_RE = re.compile(r"\S(?:[ ]{3,}|\t+)\S|\||^\s*[\w.]+\s*=\s")
 # "short- and long-term": the hyphen stands for the rest of the word.
 _CONJUNCTIONS = frozenset({"and", "or", "to", "und", "oder", "bis", "et", "ou", "y", "o", "e", "en", "of"})
 _KEEP_HYPHEN_AFTER = frozenset({"self", "well", "non", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"})
@@ -406,7 +410,9 @@ def _join_split_words(text: str, words: set[str]) -> str:
             fenced = not fenced
         for _ in range(3):  # A long word can be split more than once.
             cut = line.rstrip()
-            if fenced or n >= len(lines) or not cut or cut[-1] not in _HYPHENS or line.lstrip().startswith("|"):
+            if fenced or n >= len(lines) or not cut or cut[-1] not in _HYPHENS:
+                break
+            if _NOT_PROSE_RE.search(cut) or _NOT_PROSE_RE.search(lines[n]):
                 break
             start = max(cut.rfind(" "), cut.rfind("\t")) + 1
             following = lines[n].strip()
@@ -431,8 +437,10 @@ def tidy_text_layers(pages: list[PdfPage]) -> None:
     A word split at the end of a line becomes one word again, and the line ends after it. Whether its
     hyphen belongs to it ("well-known") is looked up in the rest of the document first.
     """
+    named = {token for page in pages if page.engine == "pypdf" for token in _NAMED_TOKEN_RE.findall(page.text)
+             if _LETTERS_NAME_RE.search(token)}
     for page in pages:
-        if page.engine == "pypdf":
+        if page.engine == "pypdf" and len(named) >= _MIN_NAMED_WORDS:
             page.text = _NAMED_TOKEN_RE.sub(_letters_for_names, page.text)
         page.text = page.text.translate(_JOINED_SIGNS)
     # Words seen whole somewhere in the document. The two halves of a split word are not words.

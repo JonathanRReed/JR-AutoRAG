@@ -151,6 +151,16 @@ def test_a_number_is_never_taken_for_another_one():
 
 
 @needs_poppler
+def test_only_the_same_words_are_marked():
+    for page, text in (("The car pet sat on the rug.", "carpet"), ("See section a-1 below.", "a1"),
+                       ("They resign today.", "re-sign"), ("They re-sign today.", "resign")):
+        with pytest.raises(PDFEvidenceUnavailable):
+            on_page(pdf_bytes((page,)), text)
+    assert on_page(pdf_bytes(("Step in to check.", "Walk into the room.")), "into") == 2
+    assert on_page(pdf_bytes(("They re-sign today.", "They resign today.")), "resign") == 2
+
+
+@needs_poppler
 def test_one_control_character_does_not_end_all_highlights():
     assert on_page(pdf_bytes(("The clinic \\001 opens at eight.",)), "opens at eight") == 1
 
