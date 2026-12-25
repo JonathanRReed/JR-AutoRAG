@@ -123,7 +123,7 @@ Client-safe mode is intentionally narrower than general production hosting:
 - Cloud backends are rejected.
 - Managed cloud hosting is not allowed by the default data policy.
 - External model calls are not allowed by the default data policy.
-- Cloud OCR fallback is rejected.
+- Cloud OCR fallback is rejected, so pictures of scanned pages are read on this computer or not at all.
 - Reports should be exported redacted by default.
 
 Recommended environment and config defaults:
