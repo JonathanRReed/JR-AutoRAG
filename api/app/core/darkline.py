@@ -1,0 +1,519 @@
+"""Optional darkline PDF reader for typed pages.
+
+Runs darkline 1.5.14 once per PDF in a clean environment with time and size
+limits, checks its page markers against the reported page list, unescapes its
+Markdown signs, and falls back quietly to our built-in reader on any fault.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import logging
+import os
+import platform
+import re
+import selectors
+import signal
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+DARKLINE_VERSION = "1.5.14"
+DARKLINE_RELEASE_BASE = f"https://github.com/anomalyco/darkline/releases/download/v{DARKLINE_VERSION}/"
+DARKLINE_PATH_ENV = "AUTORAG_DARKLINE_PATH"
+DARKLINE_MAX_TIMEOUT_SECONDS = 120.0
+DARKLINE_DEFAULT_TIMEOUT_SECONDS = 30.0
+DARKLINE_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+# Running heads and page numbers are stripped on purpose; 0.70 keeps real pages
+# (lowest clean ratio 0.854 in sample PDFs, 0.798 in a large scanned book) while
+# rejecting pages where darkline dropped real body text (0.000 to 0.085).
+DARKLINE_MIN_LETTER_RATIO = 0.70
+
+_READ_CHUNK_BYTES = 65_536
+_PAGE_MARKER_RE = re.compile(r"^<!-- page (\d+)(: [^\r\n]*)? -->$", re.MULTILINE)
+_INLINE_PAGE_MARKER_RE = re.compile(r"(?<!\\)<!--\s*page\s+\d+\b", re.IGNORECASE)
+_BACKSLASH_ESCAPE_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
+_HTML_ENTITY_RE = re.compile(r"&(?:lt|gt|amp|quot|apos|nbsp|#\d+|#x[0-9a-fA-F]+);")
+# pypdf emits font glyph names like /seven.tab or /f_i when a font lacks a ToUnicode map.
+_PYPDF_GLYPH_NAME_RE = re.compile(
+    r"(?<!:/)/[A-Za-z]+(?:\.(?:tab|oldstyle|osf|tnum|pnum|sc|sup|inf|lf|alt|numr|dnom)|_(?:[a-z]+_)*[a-z]+)"
+)
+
+
+@dataclass(frozen=True)
+class DarklineRelease:
+    target: str
+    filename: str
+    archive_sha256: str
+    binary_sha256: str
+
+    @property
+    def url(self) -> str:
+        return f"{DARKLINE_RELEASE_BASE}{self.filename}"
+
+
+DARKLINE_RELEASES: dict[tuple[str, str], DarklineRelease] = {
+    ("darwin", "arm64"): DarklineRelease(
+        target="darwin-arm64",
+        filename=f"darkline-{DARKLINE_VERSION}-darwin-arm64.tar.gz",
+        archive_sha256="53b37c602855d1f30fa9e5609ca071585e79c7f618d490506b74f7529bf8d8eb",
+        binary_sha256="ea725473ffa755b1e84c60805a4070d3765cc50d18c79844d841d5def2627d91",
+    ),
+    ("darwin", "x86_64"): DarklineRelease(
+        target="darwin-x64",
+        filename=f"darkline-{DARKLINE_VERSION}-darwin-x64.tar.gz",
+        archive_sha256="d418ae70fa9b518d1c0d2b6781ce605153fc74a7e5876226f4ce9f99fecd302c",
+        binary_sha256="a1eb9b781a56d7525cf645f83d91fea347fce9e24680d99fbb36a5a8b86ee6a3",
+    ),
+    ("linux", "aarch64"): DarklineRelease(
+        target="linux-arm64-musl",
+        filename=f"darkline-{DARKLINE_VERSION}-linux-arm64-musl.tar.gz",
+        archive_sha256="11065690dcfe75e8a207832fc81f8b0998353f06da470e13f193d6648a54b8d1",
+        binary_sha256="fbd56ca9dc9ab8f459c10aed668bdec62bf7ed00863a159519ccd560dfc47e56",
+    ),
+    ("linux", "x86_64"): DarklineRelease(
+        target="linux-x64-musl",
+        filename=f"darkline-{DARKLINE_VERSION}-linux-x64-musl.tar.gz",
+        archive_sha256="6e01f6f3318f253895048f1d0120629500c69a27a3d677fd1b8fb3a19796a92a",
+        binary_sha256="e09727bab735ac62331aa7f2c44fe6a90c9ef0852692b28d76c9b60e60ca3865",
+    ),
+}
+
+_ARCH_ALIASES = {
+    "arm64": "arm64",
+    "aarch64": "aarch64",
+    "x86_64": "x86_64",
+    "amd64": "x86_64",
+}
+
+# Verified (path, inode, size, mtime_ns, expected_sha256) -> bool, checked once per file identity.
+_CHECKSUM_CACHE: dict[tuple[str, int, int, int, str], bool] = {}
+_LOGGED_ISSUES: set[str] = set()
+
+
+def reset_darkline_cache() -> None:
+    """Clear cached binary verification results (for tests)."""
+    _CHECKSUM_CACHE.clear()
+    _LOGGED_ISSUES.clear()
+
+
+def current_release(
+    *,
+    system: str | None = None,
+    machine: str | None = None,
+) -> DarklineRelease | None:
+    """Return the pinned 1.5.14 release for this OS and CPU, or None if unsupported."""
+    sys_name = (system or platform.system()).lower()
+    raw_arch = (machine or platform.machine()).lower()
+    arch = _ARCH_ALIASES.get(raw_arch, raw_arch)
+    if sys_name == "darwin" and arch == "aarch64":
+        arch = "arm64"
+    elif sys_name == "linux" and arch == "arm64":
+        arch = "aarch64"
+    return DARKLINE_RELEASES.get((sys_name, arch))
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(_READ_CHUNK_BYTES):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def default_darkline_path() -> Path:
+    if __package__:
+        from .paths import data_path
+
+        return data_path("tools", "darkline")
+    env = os.environ.get("JR_DATA_DIR")
+    base = Path(env).expanduser().absolute() if env else Path.cwd() / "data"
+    return base / "tools" / "darkline"
+
+
+def _log_once(key: str, message: str, *args: object) -> None:
+    if key in _LOGGED_ISSUES:
+        return
+    _LOGGED_ISSUES.add(key)
+    logger.warning(message, *args)
+
+
+def _verify_managed_binary(path: Path, expected_sha256: str) -> bool:
+    try:
+        resolved = path.resolve(strict=True)
+        stat_result = resolved.stat()
+    except OSError:
+        return False
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        return False
+    cache_key = (str(resolved), stat_result.st_ino, stat_result.st_size, stat_result.st_mtime_ns, expected_sha256)
+    cached = _CHECKSUM_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        actual = sha256_file(resolved)
+    except OSError:
+        _CHECKSUM_CACHE[cache_key] = False
+        return False
+    ok = actual == expected_sha256
+    _CHECKSUM_CACHE[cache_key] = ok
+    if not ok:
+        _log_once(
+            f"bad_checksum:{resolved}:{stat_result.st_mtime_ns}",
+            "Darkline at %s did not match the expected %s checksum; using the built-in PDF reader",
+            resolved,
+            DARKLINE_VERSION,
+        )
+    return ok
+
+
+def resolve_darkline_binary() -> Path | None:
+    """Return the runnable absolute path to darkline, or None when unavailable."""
+    override = os.environ.get(DARKLINE_PATH_ENV, "").strip()
+    if override:
+        candidate = Path(override).expanduser()
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            _log_once(
+                f"override_missing:{override}",
+                "%s points to a missing file; using the built-in PDF reader",
+                DARKLINE_PATH_ENV,
+            )
+            return None
+        if not resolved.is_file() or not os.access(resolved, os.X_OK):
+            _log_once(
+                f"override_unrunnable:{resolved}",
+                "%s is not an executable file; using the built-in PDF reader",
+                DARKLINE_PATH_ENV,
+            )
+            return None
+        return resolved
+
+    if platform.system().lower() == "windows":
+        return None
+    release = current_release()
+    if release is None:
+        return None
+    managed = default_darkline_path()
+    if not managed.exists():
+        return None
+    if not _verify_managed_binary(managed, release.binary_sha256):
+        return None
+    return managed.resolve()
+
+
+def _clean_env(work_dir: str) -> dict[str, str]:
+    return {
+        "PATH": "/usr/bin:/bin",
+        "HOME": work_dir,
+        "TMPDIR": work_dir,
+        "XDG_CACHE_HOME": work_dir,
+        "XDG_CONFIG_HOME": work_dir,
+        "XDG_DATA_HOME": work_dir,
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+    }
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        pass
+
+
+def _run_darkline_process(
+    binary: Path,
+    pdf_path: Path,
+    *,
+    timeout: float,
+    max_output_bytes: int,
+) -> bytes | None:
+    cmd = [
+        str(binary.resolve()),
+        "export",
+        "--to",
+        "md",
+        "--ocr",
+        "off",
+        "--images",
+        "none",
+        "--page-markers",
+        "--no-cache",
+        "--json",
+        str(pdf_path.resolve()),
+    ]
+    with tempfile.TemporaryDirectory(prefix="jr-darkline-") as work_dir:
+        proc: subprocess.Popen[bytes] | None = None
+        selector: selectors.BaseSelector | None = None
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                cwd=work_dir,
+                env=_clean_env(work_dir),
+                shell=False,
+                start_new_session=True,
+            )
+            assert proc.stdout is not None
+            stdout_fd = proc.stdout.fileno()
+            os.set_blocking(stdout_fd, False)
+            selector = selectors.DefaultSelector()
+            selector.register(stdout_fd, selectors.EVENT_READ)
+
+            deadline = time.monotonic() + timeout
+            chunks: list[bytes] = []
+            total = 0
+
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _kill_process_tree(proc)
+                    logger.warning("Darkline timed out after %.1fs; using the built-in PDF reader", timeout)
+                    return None
+                events = selector.select(timeout=remaining)
+                if not events:
+                    _kill_process_tree(proc)
+                    logger.warning("Darkline timed out after %.1fs; using the built-in PDF reader", timeout)
+                    return None
+                try:
+                    data = os.read(stdout_fd, _READ_CHUNK_BYTES)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    break
+                total += len(data)
+                if total > max_output_bytes:
+                    _kill_process_tree(proc)
+                    logger.warning(
+                        "Darkline output exceeded %d bytes; using the built-in PDF reader",
+                        max_output_bytes,
+                    )
+                    return None
+                chunks.append(data)
+
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                returncode = proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                _kill_process_tree(proc)
+                logger.warning("Darkline timed out after %.1fs; using the built-in PDF reader", timeout)
+                return None
+
+            if returncode != 0:
+                logger.warning("Darkline exited with code %d; using the built-in PDF reader", returncode)
+                return None
+            return b"".join(chunks)
+        except Exception as exc:
+            if proc is not None and proc.poll() is None:
+                _kill_process_tree(proc)
+            logger.warning("Darkline failed (%s); using the built-in PDF reader", type(exc).__name__)
+            return None
+        finally:
+            if selector is not None:
+                selector.close()
+            if proc is not None:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.poll() is None:
+                    _kill_process_tree(proc)
+
+
+def _int_page_list(value: Any) -> list[int] | None:
+    if not isinstance(value, list):
+        return None
+    result: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 1:
+            return None
+        result.append(item)
+    return result
+
+
+def clean_darkline_markdown(text: str) -> str:
+    """Remove Markdown backslash escapes and HTML entities darkline emits for literal signs."""
+    if not text:
+        return ""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    cleaned: list[str] = []
+    for line in lines:
+        is_table_row = line.lstrip().startswith("|")
+        if "\\" in line:
+            if is_table_row:
+                line = _BACKSLASH_ESCAPE_RE.sub(
+                    lambda m: m.group(0) if m.group(1) == "|" else m.group(1),
+                    line,
+                )
+            else:
+                line = _BACKSLASH_ESCAPE_RE.sub(r"\1", line)
+        if "&" in line:
+            line = _HTML_ENTITY_RE.sub(
+                lambda m: " " if m.group(0) == "&nbsp;" else html.unescape(m.group(0)),
+                line,
+            )
+        cleaned.append(line)
+    return "\n".join(cleaned).strip()
+
+
+def parse_darkline_json(
+    raw: bytes,
+    *,
+    expected_page_count: int | None = None,
+) -> dict[int, str] | None:
+    """Parse darkline JSON into {page_number: Markdown}, or None if anything is suspect.
+
+    Rejects the whole output when page markers do not match the reported page list
+    or when an unescaped page marker appears inside page text.
+    """
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    content = payload.get("content")
+    if not isinstance(content, str):
+        return None
+
+    listed_pages = _int_page_list(payload.get("pages"))
+    failed_pages = _int_page_list(payload.get("failed_pages", []))
+    pages_without_text = _int_page_list(payload.get("pages_without_text", []))
+    unmapped_pages = _int_page_list(payload.get("unmapped_pages", []))
+    if (
+        listed_pages is None
+        or failed_pages is None
+        or pages_without_text is None
+        or unmapped_pages is None
+    ):
+        return None
+
+    if not listed_pages:
+        return {}
+    if listed_pages != sorted(set(listed_pages)):
+        return None
+    if expected_page_count is not None and listed_pages[-1] > expected_page_count:
+        return None
+
+    failed_set = set(failed_pages)
+    without_text_set = set(pages_without_text)
+    unmapped_set = set(unmapped_pages)
+
+    markers = list(_PAGE_MARKER_RE.finditer(content))
+    if not markers:
+        if not content.strip() and set(listed_pages) <= (failed_set | without_text_set):
+            return {}
+        return None
+    if content[: markers[0].start()].strip():
+        return None
+
+    marker_numbers = [int(match.group(1)) for match in markers]
+    without_failed = [p for p in listed_pages if p not in failed_set]
+    if marker_numbers != listed_pages and not (failed_set and marker_numbers == without_failed):
+        return None
+
+    result: dict[int, str] = {}
+    for index, match in enumerate(markers):
+        page_num = int(match.group(1))
+        note = match.group(2)
+        body_end = markers[index + 1].start() if index + 1 < len(markers) else len(content)
+        body = content[match.end() : body_end]
+        if _INLINE_PAGE_MARKER_RE.search(body):
+            return None
+        if page_num in without_text_set:
+            if body.strip():
+                return None
+            continue
+        if page_num in failed_set:
+            if not note and body.strip():
+                return None
+            continue
+        if page_num in unmapped_set or note:
+            continue
+        cleaned = clean_darkline_markdown(body)
+        if cleaned:
+            result[page_num] = cleaned
+    return result
+
+
+def comparable_letter_count(text: str, *, engine: str = "pypdf") -> int:
+    """Count letters and digits, collapsing pypdf's unmapped /glyph.tab names to one sign."""
+    if engine == "pypdf" and "/" in text:
+        text = _PYPDF_GLYPH_NAME_RE.sub("x", text)
+    return sum(1 for ch in text if ch.isalnum())
+
+
+def darkline_keeps_enough_letters(
+    darkline_text: str,
+    our_text: str,
+    *,
+    our_engine: str = "pypdf",
+    min_ratio: float = DARKLINE_MIN_LETTER_RATIO,
+) -> bool:
+    """True when darkline kept enough of the page's letters to replace our text layer."""
+    dl_letters = sum(1 for ch in darkline_text if ch.isalnum())
+    if dl_letters == 0:
+        return False
+    our_letters = comparable_letter_count(our_text, engine=our_engine)
+    if our_letters == 0:
+        return True
+    return dl_letters >= our_letters * min_ratio
+
+
+def _effective_timeout(timeout: float | None) -> float:
+    if timeout is not None:
+        return timeout
+    if __package__:
+        from .ocr import PAGE_TIMEOUT_SECONDS, active_pdf_session
+
+        session = active_pdf_session()
+        if session is not None:
+            return min(session.remaining(), DARKLINE_MAX_TIMEOUT_SECONDS)
+        return PAGE_TIMEOUT_SECONDS
+    return DARKLINE_DEFAULT_TIMEOUT_SECONDS
+
+
+def read_pdf_with_darkline(
+    pdf_path: Path,
+    *,
+    expected_page_count: int | None = None,
+    timeout: float | None = None,
+    max_output_bytes: int = DARKLINE_MAX_OUTPUT_BYTES,
+) -> dict[int, str]:
+    """Run darkline once on pdf_path and return {page_number: Markdown} for usable pages."""
+    binary = resolve_darkline_binary()
+    if binary is None:
+        return {}
+    effective_timeout = _effective_timeout(timeout)
+    if effective_timeout <= 0:
+        return {}
+    raw = _run_darkline_process(
+        binary,
+        pdf_path,
+        timeout=effective_timeout,
+        max_output_bytes=max_output_bytes,
+    )
+    if raw is None:
+        return {}
+    parsed = parse_darkline_json(raw, expected_page_count=expected_page_count)
+    if parsed is None:
+        logger.warning("Darkline returned unusable output; using the built-in PDF reader")
+        return {}
+    return parsed
