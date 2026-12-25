@@ -8,10 +8,14 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app.core.config_snapshot import ConfigSnapshotStore
 from app.core.documents import DocumentStore
 from app.core.golden_eval import EvalRunStore, GoldenSetStore, GoldenTestCase
+from app.core.persistence import SavedFileUnreachableError
+from app.main import app
+from app.routers import evaluation
 
 STORES = [
     (GoldenSetStore, lambda store: store.create_set("new", [GoldenTestCase("When is payday?")]), lambda store: store._sets),
@@ -58,15 +62,35 @@ def test_a_file_that_cannot_be_reached_is_not_taken_for_a_missing_one(tmp_path, 
     before = path.read_text()
     folder.chmod(0)
     try:
-        with pytest.raises(PermissionError):
+        with pytest.raises(SavedFileUnreachableError, match="nothing was changed"):
             kind(path)
     finally:
         folder.chmod(0o755)
     assert path.read_text() == before
     link = tmp_path / "link.json"
     link.symlink_to(tmp_path / "unplugged" / "saved.json")
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(SavedFileUnreachableError):
         kind(link)
+
+
+def test_the_app_says_that_it_could_not_save_over_an_unreadable_file(tmp_path, monkeypatch):
+    path = tmp_path / "golden_sets.json"
+    GoldenSetStore(path).create_set("mine", [GoldenTestCase("When is payday?")])
+    before = path.read_bytes()
+    monkeypatch.setattr(evaluation, "_golden_store", None)
+    monkeypatch.setattr(evaluation, "GoldenSetStore", lambda: GoldenSetStore(path))
+    client = TestClient(app)
+    path.chmod(0)
+    try:
+        refused = client.post("/evaluation/golden-sets", json={"name": "new", "cases": [{"question": "Who pays?"}]})
+    finally:
+        path.chmod(0o600)
+    assert refused.status_code == 503
+    assert "golden_sets.json can't be read right now, so nothing was changed or saved" in refused.json()["detail"]
+    assert path.read_bytes() == before
+    # Once it can be read again, the save works and the old set is still there.
+    assert client.post("/evaluation/golden-sets", json={"name": "new", "cases": [{"question": "Who pays?"}]}).status_code == 200
+    assert set(GoldenSetStore(path)._sets) == {"mine", "new"}
 
 
 @pytest.mark.parametrize("saves", [True, False])

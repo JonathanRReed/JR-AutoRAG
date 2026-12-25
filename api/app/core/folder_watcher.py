@@ -1269,6 +1269,13 @@ class FolderWatcher:
             if existing_doc.metadata.get("watch_source") != "folder_watcher":
                 title = f"{title} [watched:{candidate.root_name}]"
                 existing_doc = self._container.document_store.get_by_title(title)
+            # A file renamed in capitals keeps its title, and this one may have taken its old name.
+            taken = {entry.get("document_id") for entry in self._manifest_roots.get(candidate.root_key, {}).values()}
+            plain_title, number = title, 1
+            while existing_doc is not None and existing_doc.id in taken:
+                number += 1
+                title = f"{plain_title} ({number})"
+                existing_doc = self._container.document_store.get_by_title(title)
 
         auth_enabled = get_auth().require_auth()
         default_public, new_doc_public = resolve_acl_defaults(auth_enabled)

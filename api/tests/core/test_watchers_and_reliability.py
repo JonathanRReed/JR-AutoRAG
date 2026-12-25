@@ -702,6 +702,7 @@ def _watcher(container: Any, root: Path, tmp_path: Path) -> FolderWatcher:
 @pytest.mark.parametrize("mount_point_left", [False, True])
 async def test_a_disk_that_is_unplugged_deletes_nothing(isolated_env, tmp_path: Path, monkeypatch, when, mount_point_left) -> None:
     from app.core import folder_watcher
+    from app.core.document_acl import get_acl_store
 
     _, container, _, _ = isolated_env
     root = tmp_path / "disk"
@@ -709,6 +710,19 @@ async def test_a_disk_that_is_unplugged_deletes_nothing(isolated_env, tmp_path: 
     for name in ("a.txt", "b.txt"):
         (root / name).write_text(f"Policy text in {name}.", encoding="utf-8")
     await _watcher(container, root, tmp_path).scan_once(force=True)
+    kept = container.document_store.get_by_title("b.txt")
+    rule = get_acl_store().get(kept.id)
+    rule.make_private()
+    rule.owner = "alice"
+    get_acl_store().set(rule)
+
+    async def still_found() -> bool:
+        """The document is searchable, and still only alice's."""
+        hits = await container.retrieval_engine.query("Policy text in b.txt", top_k=5)
+        rule = get_acl_store().get(kept.id)
+        return kept.id in {hit.source_document_id for hit in hits} and (rule.owner, rule.is_public) == ("alice", False)
+
+    assert await still_found()
     manifest = tmp_path / "m.json"
     if "older" in when:
         saved = json.loads(manifest.read_text())
@@ -739,6 +753,7 @@ async def test_a_disk_that_is_unplugged_deletes_nothing(isolated_env, tmp_path: 
     assert summary["deleted"] == 0
     assert "disk" in " ".join(summary["warnings"])
     assert len(container.document_store.list()) == 2
+    assert await still_found()
 
     if mount_point_left:
         # A file written there meanwhile does not make it the old folder.
@@ -751,7 +766,8 @@ async def test_a_disk_that_is_unplugged_deletes_nothing(isolated_env, tmp_path: 
         (root / "note.txt").unlink()
         root.rmdir()
     (tmp_path / "unplugged").rename(root)
-    await _watcher(container, root, tmp_path).scan_once(force=True)
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert (summary["deleted"], summary["warnings"], await still_found()) == (0, [], True)
     (root / "a.txt").unlink()
     summary = await _watcher(container, root, tmp_path).scan_once(force=True)
     assert (summary["deleted"], [doc.title for doc in container.document_store.list()]) == (1, ["b.txt"])
@@ -909,6 +925,14 @@ async def test_a_file_renamed_only_in_capitals_stays_the_same_document(isolated_
     assert after.id == doc.id
     assert "summer" in after.text
     assert (get_acl_store().get(doc.id).owner, get_acl_store().get(doc.id).is_public) == ("alice", False)
+
+    # Where capitals make a difference, the old name is free for another file.
+    if not (root / "report.txt").exists():
+        (root / "report.txt").write_text("A recipe for soup.", encoding="utf-8")
+        for _ in range(2):
+            await _watcher(container, root, tmp_path).scan_once(force=True)
+            assert sorted("soup" in doc.text for doc in container.document_store.list()) == [False, True]
+        assert "summer" in container.document_store.get(doc.id).text
 
 
 @pytest.mark.asyncio

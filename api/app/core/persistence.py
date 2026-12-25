@@ -64,6 +64,16 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+class SavedFileUnreachableError(OSError):
+    """A saved file is there, or may be, but can't be read now. Nothing may be saved over it."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(
+            f"{path.name} can't be read right now, so nothing was changed or saved. The file is still as it was. "
+            "Check that its disk is connected and that the app may read it, then try again."
+        )
+
+
 def read_saved_json(path: Path, check: Callable[[Any], dict[str, Any]]) -> dict[str, Any] | None:
     """What ``check`` makes of a saved JSON file, or None if there is no file.
 
@@ -72,10 +82,12 @@ def read_saved_json(path: Path, check: Callable[[Any], dict[str, Any]]) -> dict[
     """
     try:
         saved = path.read_bytes()
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
         if path.is_symlink():  # The file is on a disk that is not connected.
-            raise
+            raise SavedFileUnreachableError(path) from exc
         return None
+    except OSError as exc:
+        raise SavedFileUnreachableError(path) from exc
     try:
         return check(json.loads(saved.decode("utf-8")))
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
