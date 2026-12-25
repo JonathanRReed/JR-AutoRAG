@@ -4,8 +4,8 @@
  */
 import { promisify } from "node:util";
 import { brotliCompress, constants, gzip } from "node:zlib";
-import { proxyApiRequest } from "./lib/api-proxy";
 import { CONTENT_POLICY_HEADER, buildConsole } from "./bundle";
+import { printedAddress, webHost } from "./web-host";
 
 export type Asset = { type: string; raw: Uint8Array<ArrayBuffer>; br?: Uint8Array<ArrayBuffer>; gzip?: Uint8Array<ArrayBuffer> };
 
@@ -55,17 +55,13 @@ export function handler(assets: Map<string, Asset>) {
     const accept = request.headers.get("accept-encoding") ?? "";
     if (asset) return respond(asset, pathname, accept);
     // A missing file is a 404. Only page addresses fall back to the console.
-    if (pathname.startsWith("/__api/") || /\.[a-z0-9]+$/i.test(pathname)) return new Response("Not found", { status: 404 });
+    // The browser talks to the API itself, so an API address is not one.
+    if (/^\/(__)?api\//.test(pathname) || /\.[a-z0-9]+$/i.test(pathname)) return new Response("Not found", { status: 404 });
     return respond(assets.get("/index.html")!, "/index.html", accept);
   };
 }
 
-if (import.meta.main) {
-  const server = Bun.serve({
-    idleTimeout: 255,
-    routes: { "/api/*": request => proxyApiRequest(request, "") },
-    fetch: handler(await buildAssets()),
-    development: false,
-  });
-  console.log(`Server running at ${server.url}`);
-}
+export const start = (assets: Map<string, Asset>, port?: number) =>
+  Bun.serve({ hostname: webHost(), port, idleTimeout: 255, fetch: handler(assets), development: false });
+
+if (import.meta.main) console.log(`Server running at ${printedAddress(start(await buildAssets()))}`);
