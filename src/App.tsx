@@ -20,6 +20,16 @@ import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/toast";
 import { LoadingSpinner } from "@/components/ui/loading";
 import { buildApiUrl, normalizeApiBaseUrl, resolveDefaultApiBaseUrl } from "@/lib/api-url";
+import {
+  getActiveSessionFailure,
+  normalizeStoredDocumentIds,
+  planChatRequest,
+  reconcileSelectedDocuments,
+  storedSessions,
+  storedTurns,
+  updateSession,
+  type DocumentSelectionState,
+} from "@/lib/chat-state";
 import { requestDocumentTrust, type TrustUpdateResult } from "@/lib/document-trust";
 import { savedOriginalPages } from "@/lib/original-pages";
 import { useMonitoringStream } from "@/lib/use-monitoring-stream";
@@ -401,8 +411,6 @@ export function App() {
     if (typeof window === "undefined") return "";
     return localStorage.getItem("jr-autorag-question-draft") ?? "";
   });
-  const [lastQueryError, setLastQueryError] = useState<string | null>(null);
-  const [lastFailedQuestion, setLastFailedQuestion] = useState<string | null>(null);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
   const [readerDocumentId, setReaderDocumentId] = useState<string | null>(null);
@@ -415,16 +423,20 @@ export function App() {
   const [correction, setCorrection] = useState<{ question: string; document_id: string; expected_answer_points?: string[] } | null>(null);
   const [queryResultScope, setQueryResultScope] = useState<ConnectionScope | null>(null);
   const [chatHistory, setChatHistory] = useState<ChatTurn[]>(() => {
-    return readStoredJson("chatHistory", []);
+    return storedTurns(readStoredJson<unknown>("chatHistory", []));
   });
   const [savedSessions, setSavedSessions] = useState<ChatSession[]>(() => {
-    return readStoredJson("savedSessions", []);
+    return storedSessions(readStoredJson<unknown>("savedSessions", []));
   });
+  const [liveSessionIds] = useState(() => new Set(savedSessions.map(s => s.id)));
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
   const currentSessionIdRef = useRef(currentSessionId);
-  useEffect(() => {
-    currentSessionIdRef.current = currentSessionId;
-  }, [currentSessionId]);
+  const selectSessionId = (nextId: string | null) => {
+    currentSessionIdRef.current = nextId;
+    setCurrentSessionId(nextId);
+  };
+  const [activeQuerySessionId, setActiveQuerySessionId] = useState<string | null>(null);
+  const [streamingResult, setStreamingResult] = useState<QueryResponse | null>(null);
   const [currentTraceId, setCurrentTraceId] = useState<string | null>(null);
   // Each Ask gets a query id. Cancel and cleanup compare that id, not only the
   // connection, so a cancelled query cannot clear a newer one on the same
@@ -436,9 +448,22 @@ export function App() {
   };
   const queryIdSeq = useRef(0);
   const activeQueryTransport = useRef<ActiveQueryTransport | null>(null);
-  const [selectedDocumentIds, setSelectedDocumentIds] = useState<string[]>(() => {
-    return readStoredJson<string[]>("jr-autorag-selected-docs", []);
-  });
+  const [documentSelection, setDocumentSelection] = useState<DocumentSelectionState>(() => ({
+    ids: normalizeStoredDocumentIds(readStoredJson<unknown>("jr-autorag-selected-docs", [])),
+    missingCount: 0,
+  }));
+  const selectedDocumentIds = documentSelection.ids;
+  const setSelectedDocumentIds: React.Dispatch<React.SetStateAction<string[]>> = useCallback(action => {
+    setDocumentSelection(prev => {
+      const nextIds = typeof action === "function" ? action(prev.ids) : action;
+      return { ids: nextIds, missingCount: 0 };
+    });
+  }, []);
+  const applyLoadedDocuments = (scope: ConnectionScope, loadedDocs: DocumentOut[]) => {
+    if (!isCurrentScope(scope)) return;
+    setDocuments(loadedDocs);
+    setDocumentSelection(prev => reconcileSelectedDocuments(prev, loadedDocs));
+  };
   const [ingestTitle, setIngestTitle] = useState("Getting Started");
   const [ingestText, setIngestText] = useState("Paste onboarding doc content here...");
   const [isSavingConfig, setIsSavingConfig] = useState(false);
@@ -459,6 +484,8 @@ export function App() {
     activeQueryTransport.current = null;
     active.controller.abort();
     setIsQuerying(false);
+    setActiveQuerySessionId(null);
+    setStreamingResult(null);
     setActiveStage(null);
     setProgress(null);
     setCurrentTraceId(null);
@@ -545,8 +572,10 @@ export function App() {
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    localStorage.setItem("jr-autorag-selected-docs", JSON.stringify(selectedDocumentIds));
-  }, [selectedDocumentIds]);
+    // Until the person picks again, a reload must find the gone documents, not "search everything".
+    if (documentSelection.missingCount > 0) return;
+    localStorage.setItem("jr-autorag-selected-docs", JSON.stringify(documentSelection.ids));
+  }, [documentSelection]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -727,7 +756,7 @@ export function App() {
       if (doc) {
         const processingStatus = doc.metadata?.processing_status;
         if (!processingStatus || processingStatus === "ready") {
-          setDocuments(docs);
+          applyLoadedDocuments(scope, docs);
           if (label) {
             setStatus(`${label} ready`);
           }
@@ -746,7 +775,7 @@ export function App() {
 
     ensureCurrent();
     if (lastDocs.length) {
-      setDocuments(lastDocs);
+      applyLoadedDocuments(scope, lastDocs);
     }
     throw new Error("Document processing timed out");
   };
@@ -919,7 +948,7 @@ export function App() {
     const postureRead = ++latestPostureRead.current;
     await Promise.all([
       apply<DocumentOut[]>("/documents", "documents", value => {
-        setDocuments(value);
+        applyLoadedDocuments(scope, value);
       }),
       apply<AppConfig>("/config", "config", value => {
         if (configWrites.current !== configWritesAtRead) return;
@@ -1122,10 +1151,6 @@ export function App() {
   }, [localProviders]);
 
   useEffect(() => {
-    setSelectedDocumentIds(prev => prev.filter(id => documents.some(doc => doc.id === id)));
-  }, [documents]);
-
-  useEffect(() => {
     if (!config?.retrieval) {
       return;
     }
@@ -1216,7 +1241,7 @@ export function App() {
       setOnboarding(null);
       setLocalProviders([]);
       setLocalSelections({});
-      setSelectedDocumentIds([]);
+      setDocumentSelection({ ids: [], missingCount: 0 });
       setReaderDocumentId(null);
     }
     setBaseUrl(nextBaseUrl);
@@ -1468,11 +1493,19 @@ export function App() {
     }
   };
 
-  const handleAsk = async (overrideQuestion?: string, isRegenerate = false) => {
+  const handleAsk = async (overrideQuestion?: string, isRegenerate = false, expectedSessionId?: string | null) => {
     if (isQuerying) return;
+    if (documentSelection.missingCount > 0) return;
 
     const currentQuestion = overrideQuestion || question;
-    if (!currentQuestion.trim()) return;
+    const plan = planChatRequest({
+      history: chatHistory,
+      question: currentQuestion,
+      isRegenerate,
+      currentSessionId,
+      expectedSessionId,
+    });
+    if (!plan.allowed) return;
     const queryId = ++queryIdSeq.current;
     const queryScope = currentScope();
     const controller = new AbortController();
@@ -1486,41 +1519,39 @@ export function App() {
     const connectionStillCurrent = () => isCurrentScope(queryScope);
     const mayApplyQueryUi = () => ownsQuery() && connectionStillCurrent();
 
-    // NEW: Session persistence logic
     let localSessionId = currentSessionId;
-    let initialHistory: ChatTurn[] = chatHistory;
+    const baseHistory = plan.baseHistory;
 
-    if (isRegenerate) {
-      initialHistory = chatHistory.slice(0, chatHistory[chatHistory.length - 1]?.role === "assistant" ? -1 : undefined);
-      setChatHistory(initialHistory);
-    } else {
-      initialHistory = [...chatHistory, { role: "user", content: currentQuestion }];
-      setChatHistory(initialHistory);
+    if (plan.mode === "ask") {
+      setChatHistory(plan.pendingHistory);
       setQuestion("");
     }
 
     if (!localSessionId) {
       localSessionId = crypto.randomUUID();
-      setCurrentSessionId(localSessionId);
+      selectSessionId(localSessionId);
+      liveSessionIds.add(localSessionId);
       const firstMsg = currentQuestion;
       const title = firstMsg.length > 40 ? firstMsg.slice(0, 37) + "..." : firstMsg;
       const newSession: ChatSession = {
         id: localSessionId,
         title,
-        history: initialHistory,
-        queryResult: null,
+        history: plan.pendingHistory,
+        queryResult: plan.mode === "replace_answer" ? queryResult : null,
         createdAt: new Date().toISOString(),
       };
       setSavedSessions(prev => [newSession, ...prev]);
     } else {
-      setSavedSessions(prev => prev.map(s => s.id === localSessionId ? { ...s, history: initialHistory } : s));
+      setSavedSessions(prev => updateSession(prev, localSessionId!, { history: plan.pendingHistory }));
     }
 
     setIsQuerying(true);
-    setQueryResult(null);
-    setQueryResultScope(null);
-    setLastQueryError(null);
-    setLastFailedQuestion(null);
+    setActiveQuerySessionId(localSessionId);
+    setStreamingResult(null);
+    if (plan.mode !== "replace_answer") {
+      setQueryResult(null);
+      setQueryResultScope(null);
+    }
     setActiveStage("planning");
     setProgress(null);
 
@@ -1548,13 +1579,9 @@ export function App() {
       // Earlier turns only: the server adds the question itself, so a trailing
       // copy of it here would reach the model twice. Each answer goes back with
       // its proof; the server sends an answer to the model only if it verifies.
-      // historyToSend is a prefix of initialHistory, so the indexes the server
-      // reports in history_turns_withheld are indexes into initialHistory too.
-      let historyToSend = initialHistory;
-      const lastItem = historyToSend.length > 0 ? historyToSend[historyToSend.length - 1] : null;
-      if (lastItem && lastItem.role === "user" && lastItem.content === currentQuestion) {
-        historyToSend = historyToSend.slice(0, -1);
-      }
+      // historyToSend is a prefix of baseHistory, so the indexes the server
+      // reports in history_turns_withheld are indexes into baseHistory too.
+      const historyToSend = plan.historyToSend;
       // The proof is left off a turn that has none: a 0.3.0 API refuses a null there.
       const historyPayload = historyToSend.map(turn => (
         turn.screening_proof
@@ -1633,8 +1660,8 @@ export function App() {
             continue;
           }
           if (event.type === "step") {
-            if (mayApplyQueryUi() && localSessionId === currentSessionIdRef.current) {
-              setQueryResult(prev => {
+            if (mayApplyQueryUi()) {
+              setStreamingResult(prev => {
                 const base: QueryResponse = prev ?? {
                   answer: "",
                   chunks: [],
@@ -1652,32 +1679,30 @@ export function App() {
           }
           if (event.type === "token") {
             const text = event.data?.text ?? "";
-            if (text) {
-              if (mayApplyQueryUi() && localSessionId === currentSessionIdRef.current) {
-                setQueryResult(prev => {
-                  const base: QueryResponse = prev ?? {
-                    answer: "",
-                    chunks: [],
-                    sources: [],
-                    trace_id: "",
-                    metrics: {},
-                    steps: [],
-                  };
-                  return {
-                    ...base,
-                    answer: `${base.answer}${text}`,
-                  };
-                });
-              }
+            if (text && mayApplyQueryUi()) {
+              setStreamingResult(prev => {
+                const base: QueryResponse = prev ?? {
+                  answer: "",
+                  chunks: [],
+                  sources: [],
+                  trace_id: "",
+                  metrics: {},
+                  steps: [],
+                };
+                return {
+                  ...base,
+                  answer: `${base.answer}${text}`,
+                };
+              });
             }
           }
           if (event.type === "stage") {
-            if (mayApplyQueryUi() && localSessionId === currentSessionIdRef.current) {
+            if (mayApplyQueryUi()) {
               setActiveStage(event.data?.name ?? null);
             }
           }
           if (event.type === "progress") {
-            if (mayApplyQueryUi() && localSessionId === currentSessionIdRef.current) {
+            if (mayApplyQueryUi()) {
               setProgress(event.data);
               if (event.data?.trace_id) {
                 setCurrentTraceId(event.data.trace_id);
@@ -1691,7 +1716,7 @@ export function App() {
             const updatedHistory: ChatTurn[] = [
               // What the server says about this request decides the mark: a turn
               // it sent this time is no longer marked.
-              ...initialHistory.map((turn, index) => {
+              ...baseHistory.map((turn, index) => {
                 if (notSent.has(index)) return { ...turn, not_sent: true };
                 if (!turn.not_sent) return turn;
                 const { not_sent: _cleared, ...sent } = turn;
@@ -1707,7 +1732,8 @@ export function App() {
               }
             ];
 
-            if (mayApplyQueryUi() && localSessionId === currentSessionIdRef.current) {
+            const sessionStillLive = liveSessionIds.has(localSessionId);
+            if (mayApplyQueryUi() && sessionStillLive && localSessionId === currentSessionIdRef.current) {
               setQueryResult(event.data);
               setQueryResultScope(queryScope);
               setStatus("Query succeeded");
@@ -1719,11 +1745,13 @@ export function App() {
             // Session list keeps the answer under its session id; do not refresh
             // API data or toast when this stream's connection was replaced.
             if (mayApplyQueryUi()) {
-              setSavedSessions(prev => prev.map(s =>
-                s.id === localSessionId ? { ...s, history: updatedHistory, queryResult: event.data } : s
-              ));
+              if (sessionStillLive) {
+                setSavedSessions(prev => updateSession(prev, localSessionId!, { history: updatedHistory, queryResult: event.data }));
+              }
               void refreshAll(queryScope);
-              toast({ title: "Query complete", description: "Results updated", variant: "success" });
+              if (sessionStillLive) {
+                toast({ title: "Query complete", description: "Results updated", variant: "success" });
+              }
             }
           }
           if (event.type === "error") {
@@ -1749,31 +1777,23 @@ export function App() {
       }
       const errorMessage = timedOut ? "Stream timed out after 45 seconds of inactivity." : toMessage(error);
       console.error("Query execution error:", error);
-      setStatus(`Query failed: ${errorMessage}`);
-      setLastQueryError(errorMessage);
-      setLastFailedQuestion(currentQuestion);
-
-      setQueryResult((currentPartial) => {
-        if (mayApplyQueryUi() && currentPartial?.answer && localSessionId === currentSessionIdRef.current) {
-          const partialAnswer = currentPartial.answer + "\n\n*[Generation interrupted due to error]*";
-          const updatedHistory = [
-            ...initialHistory,
-            { role: "assistant", content: partialAnswer }
-          ];
-          setChatHistory(updatedHistory);
-          setSavedSessions(prev => prev.map(s =>
-            s.id === localSessionId ? { ...s, history: updatedHistory } : s
-          ));
-        }
-        return currentPartial;
-      });
-
-      toast({ title: "Query interrupted", description: errorMessage, variant: "error" });
+      if (!liveSessionIds.has(localSessionId)) {
+        return;
+      }
+      setSavedSessions(prev =>
+        updateSession(prev, localSessionId!, { lastFailure: { question: currentQuestion, error: errorMessage } }),
+      );
+      if (localSessionId === currentSessionIdRef.current) {
+        setStatus(`Query failed: ${errorMessage}`);
+        toast({ title: "Query interrupted", description: errorMessage, variant: "error" });
+      }
     } finally {
       clearInactivityTimer();
       if (activeQueryTransport.current?.queryId === queryId) {
         activeQueryTransport.current = null;
         setIsQuerying(false);
+        setActiveQuerySessionId(null);
+        setStreamingResult(null);
         setActiveStage(null);
         setProgress(null);
         setCurrentTraceId(null);
@@ -1837,12 +1857,8 @@ export function App() {
     setChatHistory([]);
     setQueryResult(null);
     setQueryResultScope(null);
-    setCurrentSessionId(null);
-    setActiveStage(null);
-    setProgress(null);
+    selectSessionId(null);
     setQuestion(draft);
-    setLastQueryError(null);
-    setLastFailedQuestion(null);
   };
 
   const handleNewChat = () => {
@@ -1852,13 +1868,16 @@ export function App() {
 
   const handleClearHistory = () => {
     if (window.confirm("Delete all saved chat history? This cannot be undone.")) {
+      liveSessionIds.clear();
       setSavedSessions([]);
+      if (isQuerying) void handleCancelQuery();
+      startChat(question);
       toast({ title: "History cleared", variant: "success" });
     }
   };
 
   const handleLoadSession = (session: ChatSession) => {
-    setCurrentSessionId(session.id);
+    selectSessionId(session.id);
     setChatHistory(session.history);
     setQueryResult(session.queryResult);
     // A saved session does not record which API answered it.
@@ -1868,7 +1887,15 @@ export function App() {
   };
 
   const handleDeleteSession = (id: string) => {
+    liveSessionIds.delete(id);
     setSavedSessions(prev => prev.filter(s => s.id !== id));
+    if (activeQuerySessionId === id) void handleCancelQuery();
+    // After a reload the chat on screen has no id yet, only the same messages as its saved copy.
+    const saved = savedSessions.find(s => s.id === id);
+    const onScreen = currentSessionId === null && chatHistory.length > 0
+      && JSON.stringify(saved?.history) === JSON.stringify(chatHistory);
+    // The open chat is gone, so what is typed next starts a new one.
+    if (currentSessionId === id || onScreen) startChat(question);
   };
 
   const handleEvaluation = async () => {
@@ -2631,21 +2658,28 @@ export function App() {
 
             {/* QUERY TAB */}
             <div id="tabpanel-query" role="region" aria-labelledby="tab-query" tabIndex={0} className={`h-full min-w-0 max-w-full ${activeTab !== "query" ? "hidden" : ""}`}>
-              {visitedTabs.has("query") && (
+              {visitedTabs.has("query") && (() => {
+                const isCurrentChatQuerying = isQuerying && activeQuerySessionId !== null && activeQuerySessionId === currentSessionId;
+                const activeFailure = getActiveSessionFailure(savedSessions, currentSessionId);
+                return (
               <ErrorBoundary region="Query">
                 <Suspense fallback={<LoadingSpinner message="Loading chat interface..." />}>
                   <ChatInterface
                     question={question}
                     setQuestion={setQuestion}
                     handleAsk={handleAsk}
-                    isQuerying={isQuerying}
+                    isQuerying={isCurrentChatQuerying}
+                    isAnyQueryRunning={isQuerying}
                     queryResult={queryResult}
+                    streamingResult={isCurrentChatQuerying ? streamingResult : null}
                     history={chatHistory}
                     documents={documents}
                     selectedDocumentIds={selectedDocumentIds}
                     setSelectedDocumentIds={setSelectedDocumentIds}
-                    activeStage={activeStage}
-                    progress={progress ? { ...progress, progress: progress.progress || 0 } : undefined}
+                    missingSelectedDocCount={documentSelection.missingCount}
+                    onSearchAllDocuments={() => setSelectedDocumentIds([])}
+                    activeStage={isCurrentChatQuerying ? activeStage : null}
+                    progress={isCurrentChatQuerying && progress ? { ...progress, progress: progress.progress || 0 } : undefined}
                     providerConfig={config?.provider}
                     baseUrl={baseUrl}
                     apiKey={apiKey}
@@ -2668,8 +2702,8 @@ export function App() {
                     onSetDocumentTrust={answerTrustAllowed ? handleSetDocumentTrustFromAnswer : undefined}
                     trustActionNote={answerTrustAllowed ? undefined : "This answer came from another connection or a saved session. Ask again to change its sources."}
                     onPresetChange={handlePresetChange}
-                    lastQueryError={lastQueryError}
-                    lastFailedQuestion={lastFailedQuestion}
+                    lastQueryError={activeFailure?.error ?? null}
+                    lastFailedQuestion={activeFailure?.question ?? null}
                     onReadPage={answerTrustAllowed && originalPagesAllowed ? async (id, start, end, signal) => {
                       const scope = currentScope();
                       if (scope !== queryResultScope) return null;
@@ -2684,7 +2718,8 @@ export function App() {
                   />
                 </Suspense>
               </ErrorBoundary>
-              )}
+                );
+              })()}
             </div>
 
             {/* QUALITY TAB */}

@@ -62,6 +62,13 @@ Original PDF pages used to be blocked whenever personal-detail redaction was on,
 - **`bun start` runs `src/serve.ts`.** `src/index.ts` is the development server only. A missing file is now a 404 instead of the page.
 - **`bun run build` takes only `--outdir`.** It passed any other flag straight to Bun, and nothing used that. It empties that folder first, so it now refuses one that holds anything other than an earlier build. `--outdir src` used to delete `src`.
 
+### Chat keeps its answers and its document choice
+
+- **A failed question stays in its own chat.** Opening another chat, starting a new chat, clearing history or deleting that chat no longer shows that error or Retry button. Returning to the first chat still shows its error and Retry, and Retry can only replace the answer to its own question in its own chat.
+- **Regenerate keeps the old answer until the new one finishes.** Cancelling Regenerate, hitting an error, reloading the page or opening another chat leaves the previous answer on screen and in saved chats. The old answer is replaced only when the new answer arrives in full.
+- **Picked documents survive a reload.** Reloading no longer resets the document picker to all documents before the library loads, a failed library load clears nothing, and a question asked before the library loads still sends the picked documents. If a picked document is no longer in the library, it is dropped; if none of the picked documents remain, Chat tells you they are gone and waits for you to pick other documents or search all documents instead of silently searching everything. That notice stays after a reload.
+- **Deleting the open chat starts a new one.** So does clearing the history. A question still running in a deleted chat is stopped, and what you had typed stays.
+
 ### Tests no longer load the real search models
 
 On a computer that has the models, every API test that builds the app loaded about 3 GB, and a full test run could fill the memory. CI never showed it, because CI has no models. Now the tests run without them everywhere, as in CI, and a run that still passes 2 GB stops after the test that did it and names it. On a Mac that figure includes graphics memory, where the models sit. Set `JR_TEST_REAL_MODELS=1` to test with the real models.

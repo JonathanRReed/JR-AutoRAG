@@ -91,11 +91,15 @@ interface ChatInterfaceProps {
     question: string;
     setQuestion: (value: string) => void;
     isQuerying: boolean;
-    handleAsk: (overrideQuestion?: string, isRegenerate?: boolean) => void;
+    isAnyQueryRunning?: boolean;
+    handleAsk: (overrideQuestion?: string, isRegenerate?: boolean, expectedSessionId?: string | null) => void;
     queryResult: QueryResponse | null;
+    streamingResult?: QueryResponse | null;
     documents: DocumentOut[];
     selectedDocumentIds: string[];
     setSelectedDocumentIds: React.Dispatch<React.SetStateAction<string[]>>;
+    missingSelectedDocCount?: number;
+    onSearchAllDocuments?: () => void;
     providerConfig?: ProviderConfig;
     baseUrl?: string;
     apiKey?: string;
@@ -1101,11 +1105,15 @@ export function ChatInterface({
     question,
     setQuestion,
     isQuerying,
+    isAnyQueryRunning,
     handleAsk,
     queryResult,
+    streamingResult,
     documents,
     selectedDocumentIds,
     setSelectedDocumentIds,
+    missingSelectedDocCount = 0,
+    onSearchAllDocuments,
     providerConfig,
     activeStage,
     progress,
@@ -1392,9 +1400,13 @@ export function ChatInterface({
         { name: "reflection", label: "Reflection", icon: Activity },
     ]), []);
 
+    const anyQueryRunning = isAnyQueryRunning ?? isQuerying;
+    const liveQueryResult = streamingResult !== undefined ? streamingResult : queryResult;
+    const askBlockedByMissingDocs = missingSelectedDocCount > 0;
+
     const completedStages = useMemo(() => new Set(
-        (queryResult?.steps ?? []).map(step => step.name)
-    ), [queryResult?.steps]);
+        ((isQuerying ? liveQueryResult?.steps : queryResult?.steps) ?? []).map(step => step.name)
+    ), [isQuerying, liveQueryResult?.steps, queryResult?.steps]);
 
     const hasAnswer = Boolean(queryResult?.answer);
     const withheldSources = queryResult?.withheld_sources ?? [];
@@ -1409,6 +1421,8 @@ export function ChatInterface({
     const hasConflicts = conflicts.length > 0 || stepHasConflicts || stepConflictCount > 0;
     const piiRedacted = queryResult?.metrics?.pii_redacted === true;
     const hasSources = sourcesForDisplay.length > 0;
+    // While an answer is written again, the sources on screen belong to the old one.
+    const sourcesAreLive = liveQueryResult === queryResult;
     const showSourcesSkeleton = isQuerying && !hasSources;
     const layoutHasSources = hasSources || isQuerying || hasAnswer;
 
@@ -1644,13 +1658,63 @@ export function ChatInterface({
 
     const scopeSummary = selectedDocumentIds.length
         ? `${selectedDocumentIds.length} selected`
-        : `All docs (${readyDocs.length})`;
+        : askBlockedByMissingDocs
+            ? "Picked documents gone"
+            : `All docs (${readyDocs.length})`;
 
     const lastQuestion = history.findLast(turn => turn.role === "user")?.content;
     const emptyChat = !hasAnswer && !history.length && !isQuerying;
     const composer = (
         <div className="flex-none px-3 py-3 sm:px-5 sm:pb-5">
-            <div className="mx-auto max-w-3xl">
+            <div className="mx-auto max-w-3xl space-y-2.5">
+                {askBlockedByMissingDocs && (
+                    <Alert variant="warning">
+                        <AlertTriangle data-icon="inline-start" />
+                        <AlertTitle>
+                            {missingSelectedDocCount === 1
+                                ? "The picked document is gone"
+                                : "The picked documents are gone"}
+                        </AlertTitle>
+                        <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
+                            <span>
+                                {missingSelectedDocCount === 1
+                                    ? "The document you picked is no longer in this library. Choose documents to search, or search all documents."
+                                    : "The documents you picked are no longer in this library. Choose documents to search, or search all documents."}
+                            </span>
+                            <div className="flex flex-wrap items-center gap-2">
+                                {readyDocs.length > 0 ? (
+                                    <Button
+                                        type="button"
+                                        variant="outline"
+                                        size="sm"
+                                        onClick={() => {
+                                            setShowOptions(false);
+                                            setShowScopeTray(true);
+                                        }}
+                                    >
+                                        Choose documents
+                                    </Button>
+                                ) : (
+                                    <Button
+                                        type="button"
+                                        variant="outline"
+                                        size="sm"
+                                        onClick={() => onOpenTab?.("documents")}
+                                    >
+                                        Add documents
+                                    </Button>
+                                )}
+                                <Button
+                                    type="button"
+                                    size="sm"
+                                    onClick={() => (onSearchAllDocuments ? onSearchAllDocuments() : setSelectedDocumentIds([]))}
+                                >
+                                    Search all documents
+                                </Button>
+                            </div>
+                        </AlertDescription>
+                    </Alert>
+                )}
                 <div className="flex flex-col rounded-2xl border border-border bg-card shadow-sm transition-colors focus-within:border-primary/70 focus-within:ring-2 focus-within:ring-ring/25">
                     <textarea
                         ref={textareaRef}
@@ -1661,7 +1725,7 @@ export function ChatInterface({
                         onKeyDown={e => {
                             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                                 e.preventDefault();
-                                if (!isQuerying) handleAsk();
+                                if (!anyQueryRunning && !askBlockedByMissingDocs) handleAsk();
                             }
                         }}
                         placeholder="Ask a question…"
@@ -1703,11 +1767,14 @@ export function ChatInterface({
                                     Cancel
                                 </Button>
                             )}
+                            {anyQueryRunning && !isQuerying && (
+                                <span className="text-xs text-muted-foreground">A question is running in another chat.</span>
+                            )}
                             <Button
                                 type="button"
                                 aria-label={isQuerying ? "Query running" : "Ask grounded question"}
                                 size="icon"
-                                disabled={isQuerying || !question.trim()}
+                                disabled={anyQueryRunning || askBlockedByMissingDocs || !question.trim()}
                                 onClick={() => handleAsk()}
                                 className={`h-8 w-8 ${question.trim() ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground"}`}
                             >
@@ -1755,16 +1822,17 @@ export function ChatInterface({
                         {showOptions && (
                             <div className="flex flex-wrap items-center justify-center gap-3 border-b p-3">
                                 <QueryModeToggle mode={queryMode} onChange={onQueryModeChange ?? (() => undefined)}
-                                    disabled={isQuerying || !onQueryModeChange} />
+                                    disabled={anyQueryRunning || !onQueryModeChange} />
                                 <PresetSelector value={preset} onChange={onPresetChange ?? (() => undefined)}
-                                    disabled={isQuerying || !onPresetChange} compact />
+                                    disabled={anyQueryRunning || !onPresetChange} compact />
                             </div>
                         )}
                         {showScopeTray && (
                             <div className="max-h-[35%] overflow-auto border-b bg-card p-3">
                                 <div className="mx-auto max-w-3xl">
                                     <DocumentScope documents={documents} selected={selectedDocumentIds}
-                                        onChange={setSelectedDocumentIds} disabled={isQuerying} />
+                                        missingSelectionCount={missingSelectedDocCount}
+                                        onChange={setSelectedDocumentIds} disabled={anyQueryRunning} />
                                     <div className="mt-2 flex justify-between">
                                         <Button variant="ghost" size="sm" onClick={() => onOpenTab?.("documents")}>Add documents</Button>
                                         <Button size="sm" onClick={() => setShowScopeTray(false)}>Done</Button>
@@ -1829,7 +1897,8 @@ export function ChatInterface({
 
                                 {history.map((turn, idx) => {
                                     const isLastAssistant = turn.role === "assistant" && idx === history.length - 1;
-                                    const lastUserMessage = [...history.slice(0, idx)].reverse().find(m => m.role === "user");
+                                    const previousTurn = idx > 0 ? history[idx - 1] : undefined;
+                                    const precedingUserQuestion = previousTurn?.role === "user" ? previousTurn.content : undefined;
                                     return (
                                         <HistoryItem
                                             key={idx}
@@ -1839,24 +1908,24 @@ export function ChatInterface({
                                             notSent={turn.not_sent}
                                             historyNotSent={turn.history_not_sent}
                                             onCitationClick={handleCitationClick}
-                                            onRegenerate={isLastAssistant && !isQuerying && lastUserMessage ? () => {
-                                                handleAsk(lastUserMessage.content, true);
+                                            onRegenerate={isLastAssistant && !anyQueryRunning && !askBlockedByMissingDocs && precedingUserQuestion ? () => {
+                                                handleAsk(precedingUserQuestion, true, currentSessionId);
                                             } : undefined}
-                                            onRetryInterrupted={!isQuerying && lastUserMessage ? () => {
-                                                handleAsk(lastUserMessage.content, true);
+                                            onRetryInterrupted={isLastAssistant && !anyQueryRunning && !askBlockedByMissingDocs && precedingUserQuestion ? () => {
+                                                handleAsk(precedingUserQuestion, true, currentSessionId);
                                             } : undefined}
                                         />
                                     );
                                 })}
 
                                 {/* Streaming partial answer */}
-                                {isQuerying && queryResult?.answer && (
+                                {isQuerying && liveQueryResult?.answer && (
                                     <div aria-live="polite" aria-atomic="false">
                                         <HistoryItem
                                             role="assistant"
-                                            content={queryResult.answer}
-                                            sources={sourcesForDisplay}
-                                            onCitationClick={handleCitationClick}
+                                            content={liveQueryResult.answer}
+                                            sources={sourcesAreLive ? sourcesForDisplay : []}
+                                            onCitationClick={sourcesAreLive ? handleCitationClick : undefined}
                                         />
                                     </div>
                                 )}
@@ -1871,7 +1940,8 @@ export function ChatInterface({
                                                 type="button"
                                                 variant="outline"
                                                 size="sm"
-                                                onClick={() => handleAsk(lastFailedQuestion, true)}
+                                                disabled={anyQueryRunning || askBlockedByMissingDocs}
+                                                onClick={() => handleAsk(lastFailedQuestion, true, currentSessionId)}
                                             >
                                                 <RefreshCw className="h-3.5 w-3.5" data-icon="inline-start" />
                                                 Retry
@@ -1945,7 +2015,7 @@ export function ChatInterface({
                                 )}
 
                                 {/* Shaped skeleton while waiting for first token */}
-                                {isQuerying && !queryResult?.answer && (
+                                {isQuerying && !liveQueryResult?.answer && (
                                     <div className="mt-2 flex items-start gap-3">
                                         <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-primary/20 bg-primary/10 text-primary">
                                             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
