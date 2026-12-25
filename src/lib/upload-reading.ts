@@ -25,11 +25,19 @@ export async function waitUntilRead(
     const answer = await ask(`/documents/reading/${encodeURIComponent(upload.upload_id)}`).catch(() => null);
     ensureCurrent();
     if (answer?.ok) {
-      now = await answer.json();
-      answered = Date.now();
+      const parsed = await answer.json().catch(() => null);
+      ensureCurrent();
+      if (parsed && typeof parsed === "object" && typeof (parsed as UploadStatus).status === "string") {
+        now = parsed as UploadStatus;
+        answered = Date.now();
+        continue;
+      }
+    } else if (answer?.status === 401 || answer?.status === 403) {
+      throw new Error(`Sign in again to check on ${fileName}. If it is not in the Library, upload it again.`);
     } else if (answer?.status === 404) {
       throw new Error(`The app was started again and no longer reads ${fileName}. If it is not in the Library, upload it again.`);
-    } else if (Date.now() - answered > LOST_FOR_AT_MOST_MS) {
+    }
+    if (Date.now() - answered > LOST_FOR_AT_MOST_MS) {
       throw new Error(`The app has not answered for 10 minutes. ${fileName} may still appear in the Library, so look there before you upload it again.`);
     }
   }
