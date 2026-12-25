@@ -16,6 +16,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from app.core.config_store import ConfigStore
 from app.core.documents import DocumentStore
 from app.core.local_first import LocalFirstRegistry, original_pages_state
+from app.core import pdf_evidence
 from app.core.pdf_evidence import PDFEvidenceUnavailable, render_pdf_evidence
 from app.core.pii_detector import pii_redaction_state
 from app.routers import audit_trail
@@ -153,6 +154,35 @@ def test_a_number_is_never_taken_for_another_one():
         assert on_page(pdf_bytes((page,)), page) == 1
         with pytest.raises(PDFEvidenceUnavailable):
             on_page(pdf_bytes((page,)), text)
+
+
+@needs_poppler
+def test_signs_that_compare_are_not_taken_for_each_other():
+    for page, text in (("Then x>=y holds", "x<=y"), ("Then x>=-5 holds", "x<=-5"), ("Here p>.05 was seen", "p<.05"), ("At temp>-5 it runs", "temp<-5"),
+                       ("Then x>y holds", "x<y"), ("Then x >= y holds", "x <= y"), ("From A > B it follows", "A -> B"), ("From A > B it follows", "A < B")):
+        assert on_page(pdf_bytes((page,)), page) == 1
+        with pytest.raises(PDFEvidenceUnavailable):
+            on_page(pdf_bytes((page,)), text)
+
+
+@needs_poppler
+def test_the_same_sign_in_another_spelling_is_found():
+    for page, text in (("Kept at -15 degrees", "at \u221215 degrees"), ("Kept at -15 degrees", "at \u201315 degrees"), ("Kept <= 10 days", "Kept \u2264 10 days"),
+                       ("Kept != 10 days", "Kept \u2260 10 days"), ("Go from A -> B now", "from A \u2192 B now"), ("The years 1940-1945", "years 1940\u20131945"),
+                       ("Write to <alice@example.com> soon", "Write to alice@example.com soon"),
+                       ("The contract ends in May", "> The contract ends\n> in May"), ("> The contract ends in May", "> The contract ends in May")):
+        assert on_page(pdf_bytes((page,)), text) == 1
+    with pytest.raises(PDFEvidenceUnavailable):
+        on_page(pdf_bytes(("Add 10 grams",)), "> 10 grams")
+
+
+def test_a_page_of_one_repeated_letter_does_not_hold_up_the_app():
+    page = pdf_evidence._Line(["a"] * 100_000)
+    for quote in (["aa"] * 1333, ["aa"] * 200, ["a"] * 1900 + ["aa"] * 130):
+        started = time.process_time()
+        with pytest.raises(PDFEvidenceUnavailable, match="too much like"):
+            pdf_evidence._find_words(pdf_evidence._Line(quote), page, [pdf_evidence.MAX_STEPS])
+        assert time.process_time() - started < 3
 
 
 @needs_poppler
