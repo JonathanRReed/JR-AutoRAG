@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 
 from ..schemas.config import OCRPolicy, OCRSettings, ProviderConfig, is_local_provider_url
+from .page_tables import Word, lines_with_tables
 from .pdf_pages import USABLE_WITHOUT_A_SCORE, PdfPage, is_garbled, needs_ocr, readable_characters, text_score
 from .providers import bearer, resolve_provider_api_key
 
@@ -216,10 +217,14 @@ class TesseractOCRProvider(BaseOCRProvider):
             data = tess.image_to_data(image, output_type=tess.Output.DICT, timeout=effective_timeout)
             if not isinstance(data, dict):
                 raise ValueError("Tesseract table output is not a dictionary")
-            lines: list[list[str]] = []
+            lines: list[list[Word]] = []
             current: tuple[int, ...] | None = None
-            for word, *place in zip(
+            for word, left, top, width, height, *place in zip(
                 data["text"],
+                data["left"],
+                data["top"],
+                data["width"],
+                data["height"],
                 data["block_num"],
                 data["par_num"],
                 data["line_num"],
@@ -232,7 +237,7 @@ class TesseractOCRProvider(BaseOCRProvider):
                 if key != current:
                     lines.append([])
                     current = key
-                lines[-1].append(cleaned)
+                lines[-1].append(Word(float(left), float(top), float(left) + float(width), float(top) + float(height), cleaned))
             # Tesseract gives -1 to boxes that are not words, and some builds emit empty or non-numeric cells.
             scores: list[float] = []
             for raw in data["conf"]:
@@ -244,7 +249,7 @@ class TesseractOCRProvider(BaseOCRProvider):
                     continue
                 if math.isfinite(val) and val >= 0.0:
                     scores.append(val)
-            text = "\n".join(" ".join(line) for line in lines)
+            text = lines_with_tables(lines)
             confidence = min(sum(scores) / len(scores), 100.0) / 100.0 if scores else text_score(text)
             return OCRPage(
                 text=text,

@@ -36,6 +36,7 @@ _MOST_WORDS, _MOST_ROWS, _MOST_PARTS = 5_000, 400, 24
 
 _NUMBER_RE = re.compile(r"[^A-Za-z]*\d[^A-Za-z]*[kKmM%]?")
 _LEADER_RE = re.compile(r"(?:[.\u2026_\u00b7\u2022] ?){8}")
+_DRAWN_LINE_RE = re.compile(r"[|\[\]{}_\u2014\u2013=~]+")
 _LINK_TARGET_RE = re.compile(r"\]\([^)\s]*\)")
 
 Cells = list[str]
@@ -524,6 +525,25 @@ def repair_tables(markdown: str, words: Sequence[Word], areas: Sequence[TableAre
     if Counter(_block_letters([repaired])) != sum(letters, Counter()):
         return markdown
     return repaired
+
+
+def lines_with_tables(lines: Sequence[Sequence[Word]]) -> str:
+    """The lines of a scanned page as text, with its tables where the places of the words show any."""
+    plain = [" ".join(word.text for word in line) for line in lines]
+    # A line drawn between two columns is read as a sign without letters.
+    words = [word for line in lines for word in line if not _DRAWN_LINE_RE.fullmatch(word.text)]
+    if not any(any(ch.isdigit() for ch in line) for line in plain):
+        return "\n".join(plain)
+    before = "\n\n".join(plain)
+    repaired = repair_tables(before, words, [])
+    if repaired == before:
+        return "\n".join(plain)
+    # Between two lines of text there is no empty line, and around a table there is.
+    blocks = repaired.split("\n\n")
+    text = blocks[0]
+    for block, following in zip(blocks, blocks[1:], strict=False):
+        text += ("\n\n" if _is_table(block.split("\n")) or _is_table(following.split("\n")) else "\n") + following
+    return text
 
 
 def repair_page_tables(
