@@ -17,9 +17,10 @@ from pathlib import Path
 _ADDED_HEADER = re.compile(r"^Document: [^\n]*\n(?:(?!Document: |---\n).*\n)*?---\n|^\[Document: [^\n]*\]\n", re.MULTILINE)
 _PAGE_BREAK = re.compile(r"\[PAGE_BREAK\]|\f")
 # Markdown, table lines, bullets and punctuation can differ between a page and its stored text. Hyphens are
-# compared on their own, and a point, comma or dash inside a number stays, so 1.5 is never taken for 15.
+# compared on their own. A point, comma or dash inside a number stays, and so does a sign in front of one, so
+# neither 1.5 nor -15 is taken for 15. Signs that compare stay too: "x != 10" does not say "x = 10".
 _HYPHENS = "-\u2010\u00ad"
-_NOT_COMPARED = re.compile(r"(?!(?<=\d)[.,:/\u2010-\u2015-]\d)[\W_]")
+_NOT_COMPARED = re.compile(r"(?!(?<=\d)[.,:/\u2010-\u2015-]\d|(?<![\w.])[+\u2010-\u2015\u2212-]?\.?\d|!=|(?<=[!<>])=|[<>\u2264\u2265\u2260]=?(?:\d|$))[\W_]")
 _HYPHEN_IN_WORD = re.compile(rf"(?<=[^\W\d_])[{_HYPHENS}]+(?=\w)|(?<=\d)[{_HYPHENS}]+(?=[^\W\d_])")
 _BLOCK = re.compile(r"\n\s*\n|\n(?=\s*(?:[-*+|#]|\d+[.)])\s)")
 _MIN_PART_FOUND = 0.5
@@ -109,7 +110,9 @@ def render_pdf_evidence(content: bytes, text: str, start: int, end: int) -> dict
         reader = PdfReader(io.BytesIO(content))
         if reader.is_encrypted or not 0 < len(reader.pages) <= MAX_PAGES:
             raise PDFEvidenceUnavailable("Encrypted or oversized PDF is unsupported")
-        quotes = [line for part in dict.fromkeys(_parts(text, start, end)) if (line := _Line(part.split())).letters]
+        parts = [part.split() for part in _parts(text, start, end)]
+        whole = _Line([word for part in parts for word in part])
+        quotes = [line for part in parts if (line := _Line(part)).letters]
         if not quotes:
             raise PDFEvidenceUnavailable("Citation contains no text")
         with tempfile.TemporaryDirectory(prefix="jr-pdf-evidence-") as directory:
@@ -128,7 +131,8 @@ def render_pdf_evidence(content: bytes, text: str, start: int, end: int) -> dict
                 pages.append((page, words, _Line(["".join("".join(word.itertext()).split()) for word in words])))
             tries = iter(range(MAX_TRIES))
             marked: dict[int, list[tuple[int, int]]] = {}
-            for quote in quotes:
+            # Two rows that each stand on many pages may stand together on only one, so the whole passage goes first.
+            for quote in [whole, *{quote.letters: quote for quote in quotes}.values()]:
                 matches = []
                 for number, (_, _, line) in enumerate(pages):
                     matches += [(number, place) for place in _find_words(quote, line, tries)]
@@ -136,6 +140,8 @@ def render_pdf_evidence(content: bytes, text: str, start: int, end: int) -> dict
                         break
                 if len(matches) == 1:
                     marked.setdefault(matches[0][0], []).append(matches[0][1])
+                    if quote is whole:
+                        break
             # A row such as "Total 0" may stand on many pages. The rest of its passage can still show where it is.
             def size_on(number: int) -> int:
                 return sum(end - start for start, end in marked[number])

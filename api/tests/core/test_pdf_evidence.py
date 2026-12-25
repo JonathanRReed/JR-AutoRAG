@@ -145,9 +145,28 @@ def test_text_that_is_mostly_not_on_the_page_gets_no_highlight():
 def test_a_number_is_never_taken_for_another_one():
     content = pdf_bytes(("The dose is 15 mg, given 3 times",))
     assert on_page(content, "dose is 15 mg") == 1
-    for text in ("dose is 1.5 mg", "dose is 1,5 mg", "dose is 1-5 mg"):
+    for text in ("dose is 1.5 mg", "dose is 1,5 mg", "dose is 1-5 mg", "dose is -15 mg", "dose is .15 mg"):
         with pytest.raises(PDFEvidenceUnavailable):
             on_page(content, text)
+    for page, text in (("Kept at -15 degrees", "at 15 degrees"), ("Add .5 grams", "Add 5 grams"), ("Only if x != 10 holds", "if x = 10 holds"),
+                       ("Only if x < 10 holds", "if x > 10 holds"), ("Only if x >= 10 holds", "if x > 10 holds")):
+        assert on_page(pdf_bytes((page,)), page) == 1
+        with pytest.raises(PDFEvidenceUnavailable):
+            on_page(pdf_bytes((page,)), text)
+
+
+@needs_poppler
+def test_two_rows_that_stand_together_on_one_page_only_are_found():
+    rows = ("1. Check the doors", "2. Close the windows", "3. Lock the gate")
+    content = pdf_bytes((f"{rows[0]}) Tj 0 -16 Td ({rows[2]}", f"{rows[0]}) Tj 0 -16 Td ({rows[1]}", f"{rows[1]}) Tj 0 -16 Td ({rows[2]}"))
+    assert on_page(content, f"{rows[0]}\n{rows[1]}") == 2
+
+
+@needs_poppler
+def test_rows_that_repeat_count_as_not_found():
+    content = pdf_bytes(("The repeated row", "The repeated row) Tj 0 -16 Td (A short tail"))
+    with pytest.raises(PDFEvidenceUnavailable):
+        on_page(content, "The repeated row\n\n" * 20 + "A short tail")
 
 
 @needs_poppler
