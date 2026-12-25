@@ -300,7 +300,7 @@ For deployment, run `bun start`, or run `bun run build` and serve `dist/` from a
 
 In Optimize, select **Choose expected files**, label the benchmark questions against the installed corpus, and choose **Save files and run**. The API equivalent is to install the built-ins, set `expected_source_ids` on the matching cases via `POST /evaluation/golden-sets`, then call `POST /evaluation/batch/client_readiness`.
 
-Only questions with expected sources count toward recall, MRR and nDCG. With no labels the UI shows unscored and the numeric API returns zero. The audit records the number of labeled questions in `golden_set.source_label_count`. The demo uses its verified reference document for that run only. Faithfulness checks lexical support in source passages, including numbers, common units and negation. It cannot prove semantic correctness.
+Only questions with expected sources count toward recall, MRR and nDCG. With no labels the UI shows unscored and the numeric API returns zero. The audit records the number of labeled questions in `golden_set.source_label_count`. A question the model failed to answer, because it was down or the request broke, is left out of the answer scores. `golden_set.answered_count` records how many were answered, and a run with any missing does not pass the quality gates or the handoff gate. The demo uses its verified reference document for that run only. Faithfulness checks lexical support in source passages, including numbers, common units and negation. It cannot prove semantic correctness.
 
 Collect and validate the evidence with these commands.
 

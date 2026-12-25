@@ -755,14 +755,17 @@ class DiskQueryCache(DiskCacheBase):
                 )
                 return None
 
-            if is_provider_error_answer(result.get("answer")):
+            # Version 0.3.2 and older saved both kinds.
+            answer = result.get("answer")
+            blank = isinstance(answer, str) and not answer.strip()
+            if blank or is_provider_error_answer(answer):
                 conn.execute("DELETE FROM query_cache WHERE key = ?", (key,))
                 conn.commit()
                 self._approx_count = max(0, self._approx_count - 1)
                 self._last_event = CacheEvent(
                     hit=False,
                     key=key,
-                    reason="provider_error",
+                    reason="empty_answer" if blank else "provider_error",
                     corpus_version=corpus_version,
                     retrieval_mode=retrieval_mode,
                     preset_id=preset_id,
