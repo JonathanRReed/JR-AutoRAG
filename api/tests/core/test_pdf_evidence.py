@@ -13,8 +13,9 @@ from PIL import Image
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
+from app.core.added_lines import added_lines
 from app.core.config_store import ConfigStore
-from app.core.documents import DocumentStore
+from app.core.documents import Document, DocumentStore
 from app.core.local_first import LocalFirstRegistry, original_pages_state
 from app.core import pdf_evidence
 from app.core.pdf_evidence import PDFEvidenceUnavailable, render_pdf_evidence
@@ -119,19 +120,19 @@ needs_poppler = pytest.mark.skipif(not shutil.which("pdftotext") or not shutil.w
 
 def on_page(content, text, selected=None):
     start = text.index(selected) if selected else 0
-    return render_pdf_evidence(content, text, start, start + len(selected or text))["page_number"]
+    return render_pdf_evidence(content, text, start, start + len(selected or text), added_lines(Document("d", "x", text, {})))["page_number"]
 
 
 @needs_poppler
 def test_a_passage_with_markdown_signs_and_added_lines_is_found():
     content = pdf_bytes(("Other page.", "Harbour fees) Tj 0 -16 Td (Dinghy 80) Tj 0 -16 Td (Yacht 340) Tj 0 -16 Td (Pay on arrival at the office."))
     passage = (
-        "Document: fees.pdf\nSection: Fees\nContext: something else. Key topics: Boat\n---\n"
+        "Document: fees.pdf\nSection: Fees\nContext: ## **Harbour fees**\n\n| Dinghy | 80 |\n| --- | --- |\n| Yacht | 340 |. Key topics: Harbour\n---\n"
         "## **Harbour fees**\n\n| Dinghy | 80 |\n| --- | --- |\n| Yacht | 340 |\n\n"
-        "Document: fees.pdf\nSection: Paying\n---\n- Pay on *arrival* at the office."
+        "Document: fees.pdf\nSection: Paying\nContext: - Pay on *arrival* at the office. Key topics: Pay\n---\n- Pay on *arrival* at the office."
     )
     assert on_page(content, passage) == 2
-    assert on_page(content, passage, "topics: Boat\n---\n## **Harbour fees**\n\n| Dinghy | 80 |") == 2
+    assert on_page(content, passage, "topics: Harbour\n---\n## **Harbour fees**\n\n| Dinghy | 80 |") == 2
 
 
 @needs_poppler
@@ -266,6 +267,16 @@ def page_api(tmp_path, monkeypatch):
     with TestClient(app) as client:
         yield client, store, doc, cfg_store, auth
     store.close()
+
+
+def test_the_page_view_is_told_which_lines_an_older_version_added(page_api, monkeypatch):
+    client, store, *_ = page_api
+    added = "Document: Visits\nContext: The clinic opens weekdays at eight. Key topics: The\n---\n"
+    old = store.add("visits.pdf", f"{added}The clinic opens weekdays at eight.", original_pdf=pdf_bytes())
+    calls = []
+    monkeypatch.setattr(pdf_evidence, "render_pdf_evidence", lambda *args: calls.append(args) or {"page_number": 1, "image_base64": "png"})
+    assert client.get(f"/documents/{old.id}/page?start_char=0&end_char={len(old.text)}").status_code == 200
+    assert [(lines.start, lines.end) for lines in calls[0][4]] == [(0, len(added))]
 
 
 def test_page_api_policy_acl_binding_and_changed_source(page_api, monkeypatch):

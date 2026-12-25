@@ -50,6 +50,7 @@ from .chunking import Chunk, ChunkingStrategy, get_chunker
 from .documents import Document, DocumentStore
 from .markdown_text import uses_hash_headings
 from .hierarchy import DocumentTree
+from .passages import cut_passages, searched_text
 from .paths import data_path
 from .postings import Postings, best
 from .secrets_vault import get_secrets_vault
@@ -982,7 +983,7 @@ class HybridRetrievalEngine:
                         or self._indexed_sources_changed(indexed_sources))
 
             rows = self._encode_documents_cached(
-                [chunk.text for _, chunk in chunks],
+                [searched_text(chunk) for _, chunk in chunks],
                 should_stop=should_stop,
                 embedder=embedder,
             )
@@ -1955,13 +1956,13 @@ class HybridRetrievalEngine:
                 print(f"HybridRetrievalEngine: Skipping empty document: {doc.title}")
                 continue
 
-            chunks = chunker.chunk(doc.text)
+            chunks = cut_passages(doc, chunker, self._config.chunk_size)
             print(
                 f"HybridRetrievalEngine: Processing '{doc.title}' -> {len(chunks)} chunks"
             )
             for chunk in chunks:
                 self._chunks.append((doc.id, chunk))
-                corpus_texts.append(chunk.text)
+                corpus_texts.append(searched_text(chunk))
 
         self._chunked_without_embedder = self._embedder is None
         emit("chunking_documents", len(docs), len(docs))
@@ -2227,10 +2228,10 @@ class HybridRetrievalEngine:
             stored = self._docs.get(doc.id)
             if stored is None or stored.text != doc.text:
                 continue
-            chunks = chunker.chunk(doc.text)
+            chunks = cut_passages(doc, chunker, self._config.chunk_size)
             for chunk in chunks:
                 new_chunks.append((doc.id, chunk))
-                new_texts.append(chunk.text)
+                new_texts.append(searched_text(chunk))
 
         if not new_texts:
             with self._index_lock:
@@ -2246,7 +2247,7 @@ class HybridRetrievalEngine:
         # Encoding only new texts would map their rows onto old chunk ordinals.
         with self._index_lock:
             replace_dense = self._embeddings is None or len(self._embeddings) != len(self._chunks)
-            dense_texts = ([chunk.text for _, chunk in self._chunks] + new_texts
+            dense_texts = ([searched_text(chunk) for _, chunk in self._chunks] + new_texts
                            if replace_dense else new_texts)
             dense_sources = {doc_id for doc_id, _ in self._chunks} if replace_dense else set()
             dense_sources.update(doc.id for doc in docs)
@@ -2589,7 +2590,7 @@ class HybridRetrievalEngine:
             print(f"HybridRetrievalEngine: Failed to load dense index: {e}")
             return False
 
-        tokenized = [self._tokenize(chunk.text) for _, chunk in chunks]
+        tokenized = [self._tokenize(searched_text(chunk)) for _, chunk in chunks]
         BM25Class = _get_bm25()
         with self._index_lock:
             self._tokenized_corpus = tokenized
@@ -3425,7 +3426,7 @@ class HybridRetrievalEngine:
             for idx, _ in candidates:
                 if 0 <= idx < len(self._chunks):
                     _, chunk = self._chunks[idx]
-                    pairs.append((query, chunk.text))
+                    pairs.append((query, searched_text(chunk)))
                     pair_indices.append(idx)
 
         if not pairs:
@@ -3470,7 +3471,7 @@ class HybridRetrievalEngine:
         with self._index_lock:
             self._check_index_generation(expected_generation)
             chunk_texts = [
-                (idx, self._chunks[idx][1].text)
+                (idx, searched_text(self._chunks[idx][1]))
                 for idx, _ in candidates[:limit]
                 if idx < len(self._chunks)
             ]

@@ -20,9 +20,9 @@ from app.core.binary_quantization import (
 from app.core.bq_hybrid_retrieval import BQHybridRetrievalEngine
 from app.core.bq_retrieval import BQRetrievalConfig, BQRetrievalService, RetrievalModeV2
 from app.core.cache import CacheManager
-from app.core.chunking import Chunk, ChunkingStrategy, SemanticChunker
+from app.core.chunking import ChunkingStrategy, SemanticChunker
 from app.core.compression import ContextCompressor
-from app.core.contextual_enrichment import ContextualEnricher, EnrichmentConfig
+from app.core.contextual_enrichment import ContextualEnricher
 from app.core.documents import DocumentStore
 from app.core.gatherer import EvidenceChunk
 from app.core.graph_rag import Community, Entity, EntityType, GraphRAG, Relationship
@@ -603,30 +603,13 @@ def test_compression_preserves_alphanumeric_terms_and_sentence_order():
     assert pos_intro < pos_upgrade
 
 
-@pytest.mark.asyncio
-async def test_contextual_enrichment_bisect_headings_and_lru_cache_cap():
-    doc = (
-        "# Overview\n\nIntro paragraph.\n\n"
-        "## Architecture\n\nCore engine design.\n\n"
-        "## Deployment\n\nProduction checklist."
-    )
-    chunks = [
-        Chunk(text="Intro paragraph.", index=0, start_char=doc.index("Intro"), end_char=doc.index("Intro") + 16),
-        Chunk(text="Core engine design.", index=1, start_char=doc.index("Core"), end_char=doc.index("Core") + 19),
-        Chunk(text="Production checklist.", index=2, start_char=doc.index("Production"), end_char=doc.index("Production") + 21),
-    ]
-    enricher = ContextualEnricher(EnrichmentConfig(max_cache_size=3))
-    enriched = enricher.enrich_chunks_sync(chunks, doc)
-    assert [c.context.section_header for c in enriched] == [
-        "Overview",
-        "Architecture",
-        "Deployment",
-    ]
-
-    # Verify LRU eviction cap
-    for i in range(6):
-        await enricher.generate_chunk_summary(f"Unique chunk content number {i}.")
-    assert len(enricher._cache) == 3
+def test_a_passage_is_named_after_the_section_it_stands_in():
+    doc = "# Overview\n\nIntro paragraph.\n\n## Architecture\n\nCore engine design.\n\n## Deployment\n\nProduction checklist."
+    enricher = ContextualEnricher()
+    headings = enricher._index_headings(doc)
+    places = [(doc.index(text), doc.index(text) + len(text)) for text in ("Intro paragraph.", "Core engine design.", "Production checklist.")]
+    assert [enricher.extract_section_header(*place, headings) for place in places] == ["Overview", "Architecture", "Deployment"]
+    assert enricher.extract_section_header(-1, -1, headings) == ""
 
 
 def test_semantic_chunker_handles_zero_norm_embeddings_without_nan():

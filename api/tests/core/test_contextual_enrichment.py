@@ -1,77 +1,13 @@
-import asyncio
 import re
 import time
-from types import SimpleNamespace
 
 import pytest
 
-from app.core.chunking import Chunk
-from app.core.contextual_enrichment import ContextualEnricher, EnrichmentConfig, locate_chunks
-from app.core.documents import DocumentStore
-from app.core.ingest import IngestPipeline
-
-
-class RecordingProvider:
-    def __init__(self) -> None:
-        self.calls = 0
-        self.in_flight = 0
-        self.max_in_flight = 0
-
-    async def chat(self, messages: list[dict[str, str]]) -> str:
-        self.calls += 1
-        self.in_flight += 1
-        self.max_in_flight = max(self.max_in_flight, self.in_flight)
-        await asyncio.sleep(0.01)
-        self.in_flight -= 1
-        return f"summary {self.calls}"
-
-
-@pytest.mark.asyncio
-async def test_enrich_chunks_limits_concurrent_provider_calls() -> None:
-    provider = RecordingProvider()
-    chunks = [
-        Chunk(
-            text=f"Chunk {i} has unique text for summarization.",
-            index=i,
-            start_char=i * 100,
-            end_char=i * 100 + 40,
-        )
-        for i in range(10)
-    ]
-    enricher = ContextualEnricher(EnrichmentConfig(max_concurrent_enrichments=3))
-
-    enriched = await enricher.enrich_chunks(
-        chunks,
-        document_text="\n".join(chunk.text for chunk in chunks),
-        provider=provider,
-    )
-
-    assert [chunk.index for chunk in enriched] == list(range(10))
-    assert provider.calls == len(chunks)
-    assert provider.max_in_flight <= 3
-
-
-@pytest.mark.asyncio
-async def test_enrich_chunks_coerces_invalid_concurrency_to_one() -> None:
-    provider = RecordingProvider()
-    chunks = [
-        Chunk(
-            text=f"Chunk {i} has unique text for summarization.",
-            index=i,
-            start_char=i * 100,
-            end_char=i * 100 + 40,
-        )
-        for i in range(4)
-    ]
-    enricher = ContextualEnricher(EnrichmentConfig(max_concurrent_enrichments=0))
-
-    await enricher.enrich_chunks(
-        chunks,
-        document_text="\n".join(chunk.text for chunk in chunks),
-        provider=provider,
-    )
-
-    assert provider.max_in_flight == 1
+from app.core.chunking import get_chunker
+from app.core.contextual_enrichment import ContextualEnricher
+from app.core.documents import Document
+from app.core.added_lines import STORED_AS_READ
+from app.core.passages import cut_passages
 
 
 def _essay(number: int, author: str) -> str:
@@ -86,22 +22,20 @@ ESSAYS = "\n\n\n".join(_essay(number, author) for number, author in AUTHORS.item
 
 @pytest.mark.parametrize("strategy", ["fixed", "recursive"])
 @pytest.mark.parametrize("line_end", ["\n", "\r\n"])
-def test_each_passage_of_a_file_with_many_parts_is_named_after_its_own_part(tmp_path, strategy, line_end) -> None:
-    config = SimpleNamespace(retrieval=SimpleNamespace(chunk_size=800, chunking_strategy=strategy, chunk_overlap=100))
-    pipeline = IngestPipeline(DocumentStore(tmp_path / "documents.db"), SimpleNamespace(), data_dir=tmp_path)
-    pipeline._read_config = lambda: config
+def test_each_passage_of_a_file_with_many_parts_is_named_after_its_own_part(strategy, line_end) -> None:
     text = ESSAYS.replace("\n", line_end)
-    chunks = pipeline._chunk(text)
-    passages = pipeline._enrich_chunks(chunks, text, "papers", {"filename": "federalist-papers.txt"})
+    doc = Document("d", "papers", text, {"filename": "federalist-papers.txt", STORED_AS_READ: "true"})
+    passages = cut_passages(doc, get_chunker(strategy, target_size=800, overlap=100), 800)
 
-    assert len(passages) == len(chunks) > 10
+    assert len(passages) > 10
     named = set()
     for passage in passages:
-        header, body = passage.split("\n---\n", 1)
+        lead, body = (passage.metadata or {}).get("lead", ""), passage.text
+        assert text[passage.start_char:passage.end_char] == body
         counts = {number: len(re.findall(rf"\bpaper{number}\b", body)) for number in AUTHORS}
         number = max(counts, key=counts.get)
-        assert f"Section: FEDERALIST No. {number}" in header.splitlines()[1], passage
-        assert header.startswith("Document: federalist papers\n"), "the first part must not name the whole file"
+        assert f"FEDERALIST No. {number}" in lead or body.startswith(f"FEDERALIST No. {number}"), passage
+        assert lead.startswith("federalist papers"), "the first part must not name the whole file"
         named.add(number)
     assert named == set(AUTHORS)
 
@@ -135,96 +69,6 @@ def test_a_document_with_one_numbered_part_keeps_its_first_line_as_title() -> No
     enricher = ContextualEnricher()
     assert enricher.extract_document_title("Chapter 3\n\nThe harbour in winter.", "scan-0042.txt") == "Chapter 3"
     assert enricher.extract_document_title("Lease\n\nSection 1\n\nRent.\n\nSection 2\n\nNotice.", "scan-0042.txt") == "Lease"
-
-
-def test_a_passage_that_is_not_in_the_document_gets_no_section() -> None:
-    text = "Chapter 1\n\nOne two three.\n\nChapter 2\n\nOne two three.\n\nFour five."
-    places = locate_chunks(text, ["One  two\nthree.", "One two three.", "Written by nobody.", "[PAGE_BREAK]\n\nFour five."])
-    assert [place and text[slice(*place)] for place in places] == ["One two three.", "One two three.", None, "Four five."]
-    assert places[1][0] > places[0][1], "the same words a second time are the second place"
-    headings = ContextualEnricher()._index_headings(text)
-    names = [ContextualEnricher.extract_section_header(*(place or (-1, -1)), headings) for place in places]
-    assert names == ["Chapter 1", "Chapter 2", "", "Chapter 2"]
-
-
-def test_locate_chunks_skips_copy_inside_previous_chunk_when_later_copy_exists() -> None:
-    text = "Chapter 1\n\nAlpha beta gamma delta.\n\nChapter 2\n\nbeta gamma\n\nChapter 3\n\nEpsilon."
-    places = locate_chunks(text, ["Alpha beta gamma delta.", "beta gamma"])
-    assert places[0] is not None and places[1] is not None
-    assert places[1][0] > places[0][1], "should match the later copy in Chapter 2, not inside chunk 0"
-    assert text[slice(*places[1])] == "beta gamma"
-
-    # Also when the copy inside the previous chunk appears twice inside it, still find the copy after it.
-    repeated = "Chapter 1\n\nfoo bar foo.\n\nChapter 2\n\nfoo.\n"
-    rep_places = locate_chunks(repeated, ["foo bar foo.", "foo"])
-    assert rep_places[0] is not None and rep_places[1] is not None
-    assert rep_places[1][0] > rep_places[0][1]
-
-    # When no later copy exists, fall back to the copy inside the previous chunk.
-    only_once = "Chapter 1\n\nAlpha beta gamma delta.\n\nChapter 2\n\nEpsilon."
-    fallback = locate_chunks(only_once, ["Alpha beta gamma delta.", "beta gamma"])
-    assert fallback[0] is not None and fallback[1] is not None
-    assert fallback[0][0] <= fallback[1][0] and fallback[1][1] <= fallback[0][1]
-    assert only_once[slice(*fallback[1])] == "beta gamma"
-
-
-def test_locate_chunks_bounds_search_for_many_missing_chunks_in_large_text() -> None:
-    # 5 MB document with 5,000 missing chunks must finish well under 2 seconds.
-    unit = "The quick brown fox jumps over the lazy dog. "
-    big_text = (unit * (5_000_000 // len(unit) + 1))[:5_000_000]
-    missing_chunks = [f"The quick brown fox jumps #{i}!" for i in range(5_000)]
-
-    started = time.perf_counter()
-    places = locate_chunks(big_text, missing_chunks)
-    elapsed = time.perf_counter() - started
-
-    assert places == [None] * 5_000
-    assert elapsed < 2.0, f"5,000 missing chunks in 5 MB took {elapsed:.2f}s"
-
-    # The same with chunks of the usual size, which widen the search most.
-    long_chunks = [f"A paragraph from another file, item {i}. ".ljust(800, "x") for i in range(5_000)]
-    started = time.perf_counter()
-    assert locate_chunks(big_text, long_chunks) == [None] * 5_000
-    elapsed = time.perf_counter() - started
-    assert elapsed < 2.0, f"5,000 missing chunks of 800 characters took {elapsed:.2f}s"
-
-    # A chunk beyond 200,000 characters ahead with no missed chunks is not found,
-    # while missed chunks widen the lookahead by twice their length.
-    filler = "x " * 120_000  # 120,000 packed chars
-    far_text = f"Start here.\n\n{filler}{filler}\n\nTarget phrase."
-    assert locate_chunks(far_text, ["Start here.", "Target phrase."])[1] is None
-    # Missing chunk of 30,000 packed chars widens lookahead by 60,000 (total 260,000 > 240,000).
-    missed = "m" * 30_000
-    found = locate_chunks(far_text, ["Start here.", missed, "Target phrase."])
-    assert found[2] is not None and far_text[slice(*found[2])] == "Target phrase."
-
-
-def test_fixed_chunker_overlap_does_not_split_page_break_marker(tmp_path) -> None:
-    config = SimpleNamespace(retrieval=SimpleNamespace(chunk_size=240, chunking_strategy="fixed", chunk_overlap=30))
-    pipeline = IngestPipeline(DocumentStore(tmp_path / "documents.db"), SimpleNamespace(), data_dir=tmp_path)
-    pipeline._read_config = lambda: config
-
-    # Place a form feed so the 30-char overlap lands in the middle of "[PAGE_BREAK]"
-    # (23 chars of after_break + 2 chars of "\n\n" = 25 chars after the marker).
-    page_one = "Alpha word. " * 15  # 180 chars
-    after_break = "Tail words on page two."  # 23 chars
-    next_page = "Beta word. " * 20
-    for text in (
-        f"Chapter 1\n\n{page_one}\f{after_break}\n\n{next_page}",
-        f"Chapter 1\n\n{page_one}\f{after_break}\n\nNEXT SECTION\n\n{'Beta word. ' * 10}",
-    ):
-        chunks = pipeline._chunk(text)
-        assert len(chunks) >= 2
-        for chunk in chunks:
-            # Remove valid whole markers; no fragment of [PAGE_BREAK] may remain.
-            cleaned = chunk.replace("[PAGE_BREAK]", "")
-            assert "PAGE_BREAK" not in cleaned
-            assert "BREAK]" not in cleaned
-            assert "[PAGE_" not in cleaned
-            assert not cleaned.startswith("]")
-        # Every chunk must still be locatable in the original document text.
-        places = locate_chunks(text, chunks)
-        assert all(place is not None for place in places), (chunks, places)
 
 
 def test_running_page_header_repeating_current_part_preserves_subsection() -> None:
@@ -267,18 +111,6 @@ def test_capitals_rule_stays_on_one_line_and_matches_windows_and_unix() -> None:
     # Trailing spaces must not pad a short word to six characters, while tabs inside work.
     assert enricher._index_headings("TITLE   \nBody.")[1] == []
     assert enricher._index_headings("PART\tALPHA\r\nBody.")[1] == ["PART ALPHA"]
-
-
-@pytest.mark.asyncio
-async def test_enrich_chunk_indexes_headings_when_headings_omitted() -> None:
-    doc = "Chapter 1\n\nIntro words.\n\nChapter 2\n\nTarget words here."
-    start = doc.index("Target words here.")
-    chunk = Chunk(text="Target words here.", index=0, start_char=start, end_char=start + len("Target words here."))
-    enricher = ContextualEnricher(EnrichmentConfig(use_llm_for_summary=False))
-
-    enriched = await enricher.enrich_chunk(chunk, 0, [chunk], doc, document_title="Guide")
-    assert enriched.context.section_header == "Chapter 2"
-    assert "Section: Chapter 2" in enriched.enriched_text
 
 
 def test_table_of_contents_run_of_three_or_more_numbered_headings_is_ignored() -> None:
@@ -390,12 +222,6 @@ def test_letters_that_are_no_roman_number_are_not_headings(line: str) -> None:
 ])
 def test_the_title_ignores_spacing_and_capitals(text: str, title: str) -> None:
     assert ContextualEnricher().extract_document_title(text, "harbour-notes.txt") == title
-
-
-def test_a_short_passage_does_not_pull_the_next_one_back() -> None:
-    text = "Chapter 1\n\nAlpha beta gamma delta.\n\nChapter 2\n\nbeta\n\nChapter 3\n\nEnd."
-    places = locate_chunks(text, ["Alpha beta gamma delta.", "Alpha", "beta"])
-    assert places[2] is not None and places[2][0] == text.rindex("beta")
 
 
 def test_numbered_heading_refinements() -> None:

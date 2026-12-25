@@ -1860,9 +1860,7 @@ def test_http_upload_route_ingests_each_format_into_chunks(tmp_path: Path) -> No
         doc = container.document_store.get(doc_id)
         assert doc is not None
         assert token in doc.text
-        # Verify the token is present in the chunks produced for indexing
-        chunks = container.ingest._chunk(doc.text)
-        assert any(token in chunk for chunk in chunks)
+        assert any(token in chunk.text for doc_id_, chunk in container.retrieval_engine.get_chunk_records() if doc_id_ == doc_id)
 
 
 def test_spoofed_zip_header_size_refused_without_unbounded_read_or_500(tmp_path: Path) -> None:

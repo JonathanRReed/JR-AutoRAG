@@ -55,15 +55,14 @@ Frontend cleanup removed 8 dead components: `ArtifactViewer` (unreachable),
 - `HybridConfig.matryoshka_dim` is a configuration field only
 - Truncated-vector search and full-dimensional rescoring are **not wired**
 
-**Contextual Enrichment as Default** (Anthropic Contextual Retrieval):
+**Title and section beside each passage** (replaced the heuristic enrichment in
+December 2026):
 
-- `ContextualEnricher.enrich_chunks_sync()` adds document title, section header,
-  heuristic chunk summary, and context window to every chunk at ingest time
-- Falls back to simple header prepend on failure
-- Wired as default in `IngestPipeline.ingest_text()`
-- This heuristic enrichment is not equivalent to the evaluated model-generated
-  contextual retrieval described by Anthropic. Offsets refer to the resulting
-  stored/indexed text, not necessarily the original uploaded file.
+- `passages.cut_passages()` cuts the stored text once and keeps the title and the
+  section next to each passage. The search models and the keyword index read them,
+  answers and quotes don't
+- Offsets refer to the stored text. It is the text as read from the file, except that
+  a long table repeats its header row
 
 ### Phase 3: Eval Gates CI Integration
 
@@ -142,7 +141,7 @@ After this upgrade session, the codebase has:
 - Hybrid dense + BM25 + RRF + cross-encoder rerank with **per-query weights**
 - Binary-quantized retrieval variant (`bq_hybrid_retrieval.py`, `binary_vector_store.py`)
 - A `late` window-splitting strategy; contextual token pooling remains future work
-- Heuristic contextual enrichment as default; no measured Anthropic-equivalent claim
+- Title and section kept beside each passage for the search
 - **MMR diversity** with embedding cosine similarity
 - Pluggable OCR router with `off/auto/vision/dedicated/hybrid` policies
 - Hierarchy/RAPTOR, GraphRAG, memory, HyDE, FLARE, Self-RAG

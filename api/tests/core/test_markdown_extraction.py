@@ -22,9 +22,11 @@ import pytest
 from app.core import markdown_text, prompt_guard
 from app.core.document_parser import parser_result_from_text
 from app.core.directive_detector import detect_assistant_directives
-from app.core.documents import DocumentStore
+from app.core.chunking import get_chunker
+from app.core.documents import Document, DocumentStore
 from app.core.ingest import IngestPipeline
 from app.core.markdown_text import strip_markdown, without_markup_characters
+from app.core.passages import cut_passages
 from app.core.prompt_guard import get_prompt_guard, sanitize_at_ingest
 from app.core.source_screening import scan_document_text
 
@@ -413,6 +415,11 @@ class _NoIndex:
         return None
 
 
+def _leads(doc: Document) -> list[str]:
+    """The title and section the search models read with each passage."""
+    return [(chunk.metadata or {}).get("lead", "") for chunk in cut_passages(doc, get_chunker("semantic"), 400)]
+
+
 def _upload(tmp_path: Path, content: bytes, filename: str = "notes.md"):
     store = DocumentStore(tmp_path / "documents.db")
     pipeline = IngestPipeline(store, _NoIndex(), data_dir=tmp_path)
@@ -453,22 +460,23 @@ RUNBOOK = (
 def test_document_title_is_not_taken_from_a_code_comment(tmp_path: Path) -> None:
     """The heading markers are gone, so the only "# " lines left are in code blocks."""
     _, doc = _upload(tmp_path, ISSUE_FILE.encode("utf-8"))
-    assert doc.text.startswith("Document: Notes on C#\n")
+    assert all("comment" not in lead for lead in _leads(doc))
+    assert not doc.text.startswith("Document:")
 
 
 def test_a_code_comment_is_not_a_section_of_a_markdown_upload(tmp_path: Path) -> None:
     _, doc = _upload(tmp_path, RUNBOOK.encode("utf-8"))
     assert "# install it first" in doc.text
-    assert doc.text.count("Document: Pump runbook") > 2, "the runbook should be cut into several chunks"
-    assert "Section: install it first" not in doc.text
-    assert "Section: then start it" not in doc.text
+    leads = _leads(doc)
+    assert leads.count("Pump runbook") > 2, "the runbook should be cut into several passages, each with its title"
+    assert not any("install it first" in lead or "then start it" in lead for lead in leads)
     assert json.loads(doc.metadata["parser_headings_json"]) == []
 
 
 def test_the_same_text_as_a_txt_upload_still_reads_its_headings(tmp_path: Path) -> None:
     """The check above can fail: a .txt upload keeps "#" lines, and they are read as headings."""
     _, doc = _upload(tmp_path, RUNBOOK.encode("utf-8"), filename="notes.txt")
-    assert "Section: then start it" in doc.text
+    assert any("then start it" in lead for lead in _leads(doc))
     assert "then start it" in json.loads(doc.metadata["parser_headings_json"])
 
 
@@ -535,7 +543,7 @@ def test_text_a_parser_put_in_place_of_the_extracted_text_keeps_its_headings(tmp
     assert doc is not None
     assert doc.metadata["extraction_method"] == "docling_text"
     assert "# Real Title" in doc.text
-    assert "Document: Real Title" in doc.text
+    assert all("Real Title" in lead or "Real Title" in doc.text for lead in _leads(doc))
 
 
 def test_prompt_guard_filters_system_markup_kept_in_a_code_block(tmp_path: Path) -> None:
@@ -552,7 +560,8 @@ def test_prompt_guard_filters_system_markup_kept_in_a_code_block(tmp_path: Path)
 def test_a_text_upload_still_takes_its_title_from_a_heading(tmp_path: Path) -> None:
     _, doc = _upload(tmp_path, b"intro line\n\n# Real Title\n\nBody text.\n", filename="notes.txt")
     assert doc.metadata["extraction_method"] == "plain_text_decode"
-    assert doc.text.startswith("Document: Real Title\n")
+    assert doc.text.startswith("intro line")
+    assert _leads(doc)[0] == "Real Title"
 
 
 @pytest.mark.parametrize(
