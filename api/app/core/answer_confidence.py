@@ -46,6 +46,7 @@ def build_confidence_block(
     check_failed: bool = False,
     no_generator_reason: str | None = None,
     hallucination_pass: bool | None = None,
+    statements_skipped: int = 0,
 ) -> dict[str, Any]:
     """Return the response ``confidence`` block for the checked statements of an answer."""
     total = len(claims)
@@ -63,7 +64,11 @@ def build_confidence_block(
         )
     elif supported == total:
         support = SUPPORTED
-        reason = "Every statement uses the words and numbers of its source. That is not proof that it says the same."
+        reason = (
+            "Every statement that was checked shares at least half of its words, "
+            "and all of its numbers and names, with its source. "
+            "That is not proof that it says the same."
+        )
     elif supported:
         support = PARTLY_SUPPORTED
         reason = f"{supported} of {total} statements match their source. Check the others yourself."
@@ -72,11 +77,15 @@ def build_confidence_block(
     else:
         support = NOT_CHECKED
         reason = "The answer is worded too differently from its sources for this check to tell."
+    if no_generator_reason is None and not check_failed and statements_skipped > 0:
+        noun = "short line or heading was" if statements_skipped == 1 else "short lines or headings were"
+        reason = f"{reason} {statements_skipped} {noun} not checked."
     return {
         "support": support,
         "reason": reason,
         "statements_checked": total,
         "statements_supported": supported,
+        "statements_skipped": statements_skipped,
         "hallucination_pass": hallucination_pass,
         "overall": OVERALL[support] if no_generator_reason is None else 0.0,
     }

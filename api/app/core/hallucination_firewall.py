@@ -31,6 +31,7 @@ class FirewallResult:
     claim_verifications: list[dict] = field(default_factory=list)
     # The answer only says that the documents do not cover the question.
     declined: bool = False
+    statements_skipped: int = 0
 
 
 _NUMBER_WORDS = {
@@ -150,7 +151,7 @@ class HallucinationFirewall:
     def __init__(
         self,
         strict_mode: bool = False,
-        min_overlap: float = 0.35,
+        min_overlap: float = 0.5,
         min_pass_rate: float = 0.5,
     ):
         """Initialize hallucination firewall.
@@ -318,13 +319,14 @@ class HallucinationFirewall:
         return bool(clauses) and all(_REFUSAL_RE.search(clause) for clause in clauses)
 
     def _is_meta_sentence(self, sentence: str) -> bool:
-        """Check if a sentence is a heading, a lead-in or filler, not a claim."""
-        lower = sentence.lower().strip()
-        if lower.startswith(('##', 'sources:', 'references:', 'note:')) or not self._tokenize(sentence):
+        """Check if a sentence is a heading, a lead-in or short line without numbers."""
+        stripped = sentence.strip()
+        if not self._tokenize(stripped):
             return True
-        if self._has_citation(sentence):
+        if self._has_citation(stripped) or self._extract_numeric_tokens(stripped):
             return False
-        return lower.startswith('**') or lower.endswith(':') or len(sentence.split()) < 4
+        is_heading = bool(re.match(r"^#{1,6}\s", stripped)) or stripped.startswith("##")
+        return is_heading or stripped.endswith(":") or len(stripped.split()) < 4
 
     def _polarity_consistent(
         self,
@@ -413,6 +415,7 @@ class HallucinationFirewall:
         verified_count = 0
         claim_count = 0
         refusals = 0
+        skipped_count = 0
         per_sentence_details: list[dict] = []
         claim_verifications: list[dict] = []
         cleaned_parts: list[str] = list(parts)
@@ -421,7 +424,10 @@ class HallucinationFirewall:
             raw_part = parts[part_idx]
             sentence = raw_part.strip()
 
+            if not self._tokenize(sentence):
+                continue
             if self._is_meta_sentence(sentence):
+                skipped_count += 1
                 continue
             if self._is_refusal(sentence, query_numbers):
                 # Saying that something is not in the documents is not a claim about them.
@@ -601,12 +607,14 @@ class HallucinationFirewall:
             pass_rate=pass_rate,
             details={
                 "sentences_checked": len(per_sentence_details),
+                "statements_skipped": skipped_count,
                 "source_chunks": len(chunks),
                 "meets_threshold": pass_rate >= self.min_pass_rate,
                 "per_sentence": per_sentence_details[:10],  # Limit for logs
             },
             claim_verifications=claim_verifications,
             declined=refusals > 0 and claim_count == 0,
+            statements_skipped=skipped_count,
         )
 
 

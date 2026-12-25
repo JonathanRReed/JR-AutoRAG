@@ -244,3 +244,41 @@ def test_citation_range_limit_and_year_staying_text():
     assert fw.verify("In [2024] refunds take 30 days.", [year_chunk], "").claim_verifications[0]["has_citation"] is False
     assert cv.verify("Refunds take 30 days [1, 1] and [1, 2] and [1-3] in [2024].", chunks[:3]).final_pass
     assert not cv.verify("Refunds take 30 days [1, 9].", chunks[:2]).final_pass
+
+
+def test_forty_percent_overlap_is_not_supported_by_default_firewall():
+    result = verify(
+        "Managers steal refunds from elderly customers [1].",
+        "Refunds are approved for customers.",
+    )
+    assert result.flagged_claims
+    assert result.claim_verifications[0]["term_overlap"] == pytest.approx(0.4)
+    assert result.claim_verifications[0]["status"] == "unsupported"
+    assert build_confidence_block(result.claim_verifications)["support"] != "supported"
+
+
+@pytest.mark.parametrize("answer", [
+    "**Managers steal refunds from elderly customers.**",
+    "Note: Managers steal refunds from elderly customers.",
+    "## Refunds take 90 days",
+    "The 90 day rules:",
+    "90 days.",
+])
+def test_bold_note_and_numbered_headings_or_short_lines_are_checked(answer):
+    result = verify(answer, "Refunds take 30 days for customers.")
+    assert result.total_claims == 1
+    assert result.flagged_claims
+    assert result.statements_skipped == 0
+
+
+def test_unnumbered_headings_lead_ins_and_short_lines_are_counted_as_skipped():
+    answer = (
+        "## Refund policy\n\n"
+        "The rules below apply:\n\n"
+        "See below.\n\n"
+        "Refunds take 30 days [1]."
+    )
+    result = verify(answer, "Refunds take 30 days.")
+    assert result.total_claims == 1
+    assert result.verified_claims == 1
+    assert result.statements_skipped == 3

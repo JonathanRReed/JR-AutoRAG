@@ -1847,6 +1847,7 @@ class Orchestrator:
             check_failed=check is None or semantic_status == "unavailable",
             no_generator_reason=no_generator_reason,
             hallucination_pass=passed,
+            statements_skipped=check.statements_skipped if check is not None else 0,
         )
         # Score the answer that will be returned.
         quality: dict[str, Any] = {}
@@ -2455,6 +2456,7 @@ class Orchestrator:
                 step.details = {
                     "verified_claims": result.verified_claims,
                     "total_claims": result.total_claims,
+                    "statements_skipped": result.statements_skipped,
                     "pass_rate": round(result.pass_rate, 3) if result.total_claims else None,
                     "flagged_claims_count": len(result.flagged_claims),
                     "meets_threshold": passed,

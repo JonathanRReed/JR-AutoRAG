@@ -133,3 +133,32 @@ async def test_a_crashed_check_is_no_result_not_a_pass(pipeline, monkeypatch):
     assert verification[0]["details"]["pass_rate"] is None
     assert result["confidence"]["hallucination_pass"] is None
     assert result["confidence"]["support"] == "not_checked"
+
+
+def test_supported_reason_is_exact_and_reports_skipped_lines():
+    exact = (
+        "Every statement that was checked shares at least half of its words, "
+        "and all of its numbers and names, with its source. "
+        "That is not proof that it says the same."
+    )
+    clean = build_confidence_block([claim()])
+    assert clean["reason"] == exact
+    assert clean["statements_skipped"] == 0
+
+    one_skipped = build_confidence_block([claim()], statements_skipped=1)
+    assert one_skipped["statements_skipped"] == 1
+    assert one_skipped["reason"].startswith(exact)
+    assert "1 short line or heading was not checked." in one_skipped["reason"]
+
+    two_skipped = build_confidence_block([claim()], statements_skipped=2)
+    assert two_skipped["statements_skipped"] == 2
+    assert "2 short lines or headings were not checked." in two_skipped["reason"]
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_reports_skipped_headings_in_confidence(pipeline):
+    pipeline._provider = FakeProvider("## Refund policy\n\nRefunds are approved by the finance team [1].")
+    result = await pipeline.answer(QUESTION)
+    assert result["confidence"]["support"] == "supported"
+    assert result["confidence"]["statements_skipped"] == 1
+    assert "1 short line or heading was not checked." in result["confidence"]["reason"]
