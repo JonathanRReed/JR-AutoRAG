@@ -41,6 +41,7 @@ ml = [
 
 [dependency-groups]
 dev = [
+  "langextract[openai]>=1.1.1",  # an extra for users, so that its tests run
   "pytest==9.2.0",
   "pytest-asyncio==1.5.0",
   "pytest-timeout==2.4.0",
