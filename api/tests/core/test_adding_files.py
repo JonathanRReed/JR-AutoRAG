@@ -257,6 +257,42 @@ def test_a_delete_and_a_cleared_cache_do_not_wait_for_a_slow_question(tmp_path, 
     assert time.monotonic() - started < 5 and not adding.is_alive()
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
+@pytest.mark.parametrize("engine_class, mode", [
+    (HybridRetrievalEngine, "float32"), (BQHybridRetrievalEngine, "float32"),
+    (BQHybridRetrievalEngine, "binary"), (BQHybridRetrievalEngine, "binary_hybrid"),
+])
+def test_questions_wait_for_a_build_that_another_question_started(tmp_path, monkeypatch, engine_class, mode, cancelled):
+    store = DocumentStore(tmp_path / "docs.db")
+    for n in range(5):
+        store.add(title=f"Memo {n}", text=f"The crane number {n} stands on the quay.")
+    engine = make(store, cls=engine_class)
+    reads, encode = [], engine._embedder.encode
+
+    def read_slowly(texts, **options):
+        if len(texts) == 5:  # The build, half way.
+            time.sleep(0.3)
+            reads.append(texts)
+        return encode(texts, **options)
+
+    monkeypatch.setattr(engine._embedder, "encode", read_slowly)
+
+    async def ask(delay: float) -> int:
+        await asyncio.sleep(delay)
+        return len(await engine.query("quay crane", top_k=5, routing_params={"retrieval_mode": mode}))
+
+    async def all_of_them() -> list[int]:
+        first = asyncio.create_task(ask(0))
+        others = [asyncio.create_task(ask(delay)) for delay in (0, 0, 0.1, 0.2)]
+        if cancelled:
+            await asyncio.sleep(0.05)
+            first.cancel()
+        return await asyncio.gather(*others)
+
+    assert asyncio.run(all_of_them()) == [5] * 4
+    assert len(reads) == 1 and not engine._preparing
+
+
 def test_clearing_the_caches_does_not_stop_the_app(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

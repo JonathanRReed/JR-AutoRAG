@@ -569,7 +569,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
 
     def _make_binary_ready(self) -> None:
         with self._mutating_index():
-            self._try_binary_update(self._build_bq_index)
+            if not self._bq_ready:
+                self._try_binary_update(self._build_bq_index)
 
     async def query(
         self,
@@ -582,7 +583,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         if not text.strip() or top_k <= 0:
             _last_bq_debug.set(None)
             return []
-        await self._until_taken_in()
+        await self._until_ready()
         with self._index_lock:
             if self._index_building:
                 self._last_cache["index_changed"] = "retrieval_aborted"
@@ -633,7 +634,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 _bq_hybrid_shortlist_active.reset(token)
 
         if not self._chunks:
-            await asyncio.to_thread(self._build_if_empty)
+            await self._prepare(self._build_if_empty)
 
         with self._index_lock:
             binary_buildable = (
@@ -644,7 +645,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         # base index changes. A futile per-query mutation invalidates otherwise
         # correct float/BM25 answer caches. Transient store failures still retry.
         if not self._bq_ready and binary_buildable:
-            await asyncio.to_thread(self._make_binary_ready)
+            await self._prepare(self._make_binary_ready)
 
         if not self._bq_ready:
             fallback_debug = RetrievalDebug(
