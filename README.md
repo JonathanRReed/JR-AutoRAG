@@ -44,7 +44,7 @@ Open **Library** to import a PDF, DOCX, Markdown or text file, or paste text. Wh
 
 For short follow-ups, retrieval can use the previous user question from accepted chat history. Research questions can follow up to two named references to policies, sections or appendices inside the authorized collection. The search scans at most 64 documents and one million characters. Ambiguous references are skipped. For pipe-delimited or tab-separated tables, search can return the matching row with the original header.
 
-Without a configured provider, the app returns a retrieved-context summary rather than a generated answer, and reports its confidence as 0. Uploading or deleting documents rebuilds retrieval indexes. PDF parsing falls back to OCR when needed; Word files use a temporary parsing path.
+Without a configured provider, the app returns a retrieved-context summary rather than a generated answer, and reports its confidence as 0. Uploading or deleting documents rebuilds retrieval indexes. PDFs are read page by page: a scanned page goes to OCR when Tesseract or a vision model is available, and a page or file that cannot be read is named in the Library and previews; Word files use a temporary parsing path.
 
 ## Compare documents
 
