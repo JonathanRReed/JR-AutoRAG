@@ -107,9 +107,13 @@ class EdgeFinder:
             self.bottom, self.height, self.upright = 0.0, 0.0, False
 
     def read(self) -> str:
-        return self.page.extract_text(
-            visitor_text=self, visitor_operand_before=self._before, visitor_operand_after=self._after
-        ) or ""
+        try:
+            return self.page.extract_text(
+                visitor_text=self, visitor_operand_before=self._before, visitor_operand_after=self._after
+            ) or ""
+        except Exception:  # Something odd about the places must not cost the text.
+            self.pieces, self.unsure = [], True
+            return self.page.extract_text() or ""
 
     def _before(self, operator: Any, operands: Any, cm: Any, _tm: Any) -> None:
         if operator != b"Do":

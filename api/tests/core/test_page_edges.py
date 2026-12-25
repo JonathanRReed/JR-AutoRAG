@@ -204,3 +204,14 @@ def test_an_odd_page_changes_nothing_and_thousands_of_pages_stay_quick():
     began = time.perf_counter()
     set_edges_apart(pages)
     assert time.perf_counter() - began < 5
+
+
+def test_a_page_whose_places_cannot_be_read_keeps_its_text():
+    class Odd(Sheet):
+        def extract_text(self, **visitors):
+            if visitors:
+                raise ValueError("odd place")
+            return "The fee is due."
+
+    finder = EdgeFinder(Odd())
+    assert finder.read() == "The fee is due." and finder.lines() == []
