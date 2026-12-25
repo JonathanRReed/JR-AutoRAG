@@ -587,6 +587,7 @@ def ingest_text(
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    uploads.clear_cut_off(result.title, user_id)
     _record_ingest(request, result, existing, source="text")
     _emit_document_change_event("ingest_text", {"document_id": result.document_id})
     return IngestResponse(document_id=result.document_id, title=result.title, chunk_count=result.chunk_count)

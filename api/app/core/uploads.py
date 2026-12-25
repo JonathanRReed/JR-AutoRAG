@@ -13,6 +13,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 
+from .documents import normalize_title
 from .ingest import IngestResult
 from .paths import data_path
 from .persistence import _atomic_write_text
@@ -81,6 +82,7 @@ class Uploads:
     ) -> tuple[Upload, Future[IngestResult]]:
         """Read a file in its own thread. ``read`` gets a function to call right before it stores the document."""
         upload = Upload(title, user_id)
+        normalized = normalize_title(title)
         with self._lock:
             if self._stopping:
                 raise CutOffError()
@@ -89,14 +91,12 @@ class Uploads:
                 key: old for key, old in self._uploads.items() if old.done_at is None or old.cut_off or now - old.done_at < KEPT_SECONDS
             }
             unfinished = [old for old in self._uploads.values() if old.done_at is None]
-            if any(old.title == title for old in unfinished):
+            if normalized and any(normalize_title(old.title) == normalized for old in unfinished):
                 raise StillBeingReadError(title)
             if background and len(unfinished) >= IN_BACKGROUND:
                 raise TooManyUploadsError
             # Sent again, so nobody has to be told about the first try any more.
-            removed = [old for old in self._uploads.values() if old.cut_off and (old.title, old.user_id) == (title, user_id)]
-            for old in removed:
-                del self._uploads[old.id]
+            removed = self._clear_cut_off_locked(title, user_id)
             self._uploads[upload.id] = upload
             self._write_down()
 
@@ -178,6 +178,24 @@ class Uploads:
                 upload for upload in self._uploads.values()
                 if upload.user_id == user_id and (upload.done_at is None or upload.cut_off)
             ]
+
+    def _clear_cut_off_locked(self, title: str, user_id: str | None) -> list[Upload]:
+        normalized = normalize_title(title)
+        if not normalized:
+            return []
+        removed = [
+            old for old in self._uploads.values()
+            if old.cut_off and old.user_id == user_id and normalize_title(old.title) == normalized
+        ]
+        for old in removed:
+            del self._uploads[old.id]
+        return removed
+
+    def clear_cut_off(self, title: str, user_id: str | None) -> None:
+        """The document arrived another way, so its owner does not need to be told it was cut off."""
+        with self._lock:
+            if self._clear_cut_off_locked(title, user_id):
+                self._write_down()
 
     def forget(self, upload: Upload) -> None:
         with self._lock:

@@ -424,3 +424,45 @@ async def test_starting_an_upload_does_not_block_the_event_loop(client, monkeypa
     finally:
         release.set()
     assert (await sent).status_code == 202
+
+
+@pytest.mark.asyncio
+async def test_titles_that_match_in_the_document_store_are_not_read_side_by_side(client, slow_ocr):
+    release, reads = slow_ocr
+    first = await upload(client, title="Fees", background="true")
+    assert first.status_code == 202
+    for duplicate in ("fees", " Fees "):
+        again = await upload(client, title=duplicate, background="true")
+        assert again.status_code == 409
+    release.set()
+    await stored(client)
+    assert reads == [2]
+
+
+@pytest.mark.asyncio
+async def test_adding_text_or_reuploading_with_different_case_clears_a_cut_off_note(client, slow_ocr, monkeypatch):
+    release, _ = slow_ocr
+    old_uploads = documents.uploads
+    assert (await upload(client, title="Fees", background="true")).status_code == 202
+    assert (await upload(client, title="Budget", background="true")).status_code == 202
+    old_uploads.stop_and_wait(timeout=1.0)
+    release.set()
+    for item in old_uploads.of(None):
+        assert item.done.wait(5)
+    started = Uploads()
+    started.resume()
+    monkeypatch.setattr(documents, "uploads", started)
+    assert {item["title"] for item in (await client.get("/documents/reading")).json()} == {"Fees", "Budget"}
+
+    added = await client.post("/documents/text", json={"title": " fees ", "text": "The fee is ten euros.", "sync": True})
+    assert added.status_code == 200
+    assert [item["title"] for item in (await client.get("/documents/reading")).json()] == ["Budget"]
+
+    restarted = Uploads()
+    restarted.resume()
+    assert [item.title for item in restarted.of(None)] == ["Budget"]
+
+    reupload = await upload(client, title="budget", background="true")
+    assert reupload.status_code == 202
+    await outcome(client, reupload)
+    assert (await client.get("/documents/reading")).json() == []
