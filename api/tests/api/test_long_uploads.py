@@ -98,7 +98,10 @@ async def test_an_upload_in_the_background_answers_at_once(client, slow_ocr):
 
     release.set()
     document, = await stored(client)
-    status = (await client.get(where)).json()
+    for _ in range(200):  # The document is there a moment before its upload counts as finished.
+        if (status := (await client.get(where)).json())["status"] != "reading":
+            break
+        await asyncio.sleep(0.05)
     assert (status["status"], status["document_id"]) == ("stored", document["id"])
     assert "ten euros" in document["text"]
     assert reads == [2]
