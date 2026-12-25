@@ -128,7 +128,6 @@ const watcherStatus = (dirs: string[]) => ({
   watch_dirs: dirs,
   interval_seconds: 5,
   recursive: false,
-  delete_missing: false,
   tracked_files: dirs.length,
   pending_stable_files: 0,
   dead_letter_count: 0,

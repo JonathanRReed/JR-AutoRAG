@@ -216,9 +216,14 @@ class DocumentStore:
         return float(row["value"])
 
     def _touch_mutation(self) -> None:
-        conn = self._ensure_conn()
+        with self._ensure_conn():
+            changed_at = self._mark_changed()
+        self._last_refresh = changed_at
+
+    def _mark_changed(self) -> float:
+        """Tell other readers of the database that it changed. Runs inside the caller's transaction."""
         value = time.time()
-        conn.execute(
+        self._ensure_conn().execute(
             """
             INSERT INTO meta (key, value)
             VALUES ('last_mutation', ?)
@@ -226,8 +231,7 @@ class DocumentStore:
             """,
             (value,),
         )
-        conn.commit()
-        self._last_refresh = value
+        return value
 
     def _refresh_if_needed(self) -> None:
         with self._lock:
@@ -332,6 +336,15 @@ class DocumentStore:
         normalized = self._normalize_title(doc.title)
         metadata_json = json.dumps(doc.metadata)
         updated_at = time.time()
+        with self._conn:  # All of it or nothing: an open transaction would lock everyone else out.
+            self._write_rows(doc, normalized, metadata_json, updated_at, replace_pdf, original_pdf)
+            changed_at = self._mark_changed()
+        self._last_refresh = changed_at
+
+    def _write_rows(
+        self, doc: Document, normalized: str, metadata_json: str, updated_at: float,
+        replace_pdf: bool, original_pdf: bytes | None,
+    ) -> None:
         self._conn.execute(
             """
             INSERT INTO documents (id, title, title_normalized, text, metadata_json, updated_at, text_stored_at)
@@ -365,8 +378,6 @@ class DocumentStore:
         ).rowcount
         if dropped:
             self._advance_screening_revision_in_transaction()
-        self._conn.commit()
-        self._touch_mutation()
 
     def add(
         self,
@@ -473,12 +484,12 @@ class DocumentStore:
             if not doc:
                 return
             normalized = self._normalize_title(doc.title)
-            self._conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
-            self._conn.execute("DELETE FROM document_trust WHERE doc_id = ?", (doc_id,))
-            self._conn.execute("DELETE FROM document_scans WHERE doc_id = ?", (doc_id,))
-            self._conn.execute("DELETE FROM document_pdfs WHERE doc_id = ?", (doc_id,))
-            self._advance_screening_revision_in_transaction()
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+                self._conn.execute("DELETE FROM document_trust WHERE doc_id = ?", (doc_id,))
+                self._conn.execute("DELETE FROM document_scans WHERE doc_id = ?", (doc_id,))
+                self._conn.execute("DELETE FROM document_pdfs WHERE doc_id = ?", (doc_id,))
+                self._advance_screening_revision_in_transaction()
             # The delete has committed: drop it here too, so the caller cleans up after it.
             try:
                 self._touch_mutation()
@@ -560,12 +571,12 @@ class DocumentStore:
         """Delete every document and return the ids that were deleted."""
         with self._lock:
             deleted = [str(row["id"]) for row in self._conn.execute("SELECT id FROM documents")]
-            self._conn.execute("DELETE FROM documents")
-            self._conn.execute("DELETE FROM document_trust")
-            self._conn.execute("DELETE FROM document_scans")
-            self._conn.execute("DELETE FROM document_pdfs")
-            self._advance_screening_revision_in_transaction()
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute("DELETE FROM documents")
+                self._conn.execute("DELETE FROM document_trust")
+                self._conn.execute("DELETE FROM document_scans")
+                self._conn.execute("DELETE FROM document_pdfs")
+                self._advance_screening_revision_in_transaction()
             # As in delete(): the rows are gone, so the caller must get to clean up after them.
             try:
                 self._touch_mutation()

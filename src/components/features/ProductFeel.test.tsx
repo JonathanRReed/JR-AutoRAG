@@ -753,7 +753,6 @@ describe("Product feel & trust-first citation inspection", () => {
             watch_dirs: ["/docs/active", "/docs/missing"],
             interval_seconds: 5,
             recursive: true,
-            delete_missing: false,
             tracked_files: 4,
             pending_stable_files: 0,
             dead_letter_count: 1,
@@ -894,16 +893,16 @@ describe("Product feel & trust-first citation inspection", () => {
             });
             await settle();
 
-            const deleteSwitch = container.querySelector("#watcher-delete-missing") as HTMLButtonElement;
+            const recursiveSwitch = container.querySelector("#watcher-recursive") as HTMLButtonElement;
             const intervalInput = container.querySelector("#watcher-interval") as HTMLInputElement;
             await act(async () => {
-                deleteSwitch.click();
+                recursiveSwitch.click();
                 setter?.call(intervalInput, "12");
                 intervalInput.dispatchEvent(new Event("input", { bubbles: true }));
             });
             await settle();
 
-            expect(container.textContent).toContain("clear cached answers");
+            expect(container.textContent).toContain("its document stays in the Library");
 
             const saveSettingsBtn = [...container.querySelectorAll("button")].find(b =>
                 b.textContent?.trim() === "Save settings",
@@ -914,7 +913,7 @@ describe("Product feel & trust-first citation inspection", () => {
             await settle();
 
             expect(patchBodies).toEqual([
-                { recursive: true, interval_seconds: 12, delete_missing: true },
+                { recursive: false, interval_seconds: 12 },
             ]);
             expect(container.textContent).toContain("Saved");
         } finally {
