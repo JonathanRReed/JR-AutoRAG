@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from ..model_store import EXTRA_COMMAND
-from .archive_safety import validate_docx_archive
+from .archive_safety import validate_docx_archive, validate_pptx_archive
 
-DOCLING_ONLY_SUFFIXES = frozenset({".doc", ".pptx", ".png", ".jpg", ".jpeg", ".tiff", ".tif"})
+DOCLING_ONLY_SUFFIXES = frozenset({".doc", ".png", ".jpg", ".jpeg", ".tiff", ".tif"})
 
 ParsedBlockType = Literal["text", "heading", "table", "image", "ocr", "metadata"]
 
@@ -234,6 +234,8 @@ class DoclingDocumentParser:
         suffix = _infer_suffix(metadata)
         if suffix == ".docx":
             validate_docx_archive(content)
+        elif suffix == ".pptx":
+            validate_pptx_archive(content)
         try:
             from docling.document_converter import DocumentConverter
         except Exception as exc:
@@ -301,6 +303,19 @@ class NativeDocumentParser:
         return True
 
     def parse(self, content: bytes, metadata: dict[str, str] | None = None) -> ParserResult:
+        suffix = _infer_suffix(metadata)
+        if suffix in {".xlsx", ".pptx"} or (
+            suffix != ".docx"
+            and content.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"))
+        ):
+            return ParserResult(
+                provider=self.name,
+                engine="binary-archive-native",
+                text="",
+                pages=[],
+                blocks=[],
+                confidence=0.0,
+            )
         text = content.decode("utf-8", errors="ignore")
         confidence = 1.0 if text.strip() else 0.0
         blocks = _blocks_from_markdown(text)
@@ -332,7 +347,7 @@ class DocumentParserRouter:
                     f"Install the optional ML packages with: {EXTRA_COMMAND}"
                 )
             return self._docling.parse(content, metadata)
-        docling_candidate = suffix in {".pdf", ".docx", ".html", ".htm", ".md", ".markdown"}
+        docling_candidate = suffix in {".pdf", ".docx", ".pptx", ".html", ".htm", ".md", ".markdown"}
         if self._prefer_docling and docling_candidate and self._docling.available():
             try:
                 return self._docling.parse(content, metadata)
@@ -421,12 +436,15 @@ def build_preview_from_document_metadata(metadata: dict[str, str], text: str) ->
                 return payload
         except Exception:
             pass
+    from .markdown_text import uses_hash_headings
+
     result = parser_result_from_text(
         text=text,
         provider=metadata.get("parser_provider", "native"),
         engine=metadata.get("parser_engine", "stored-text"),
         confidence=float(metadata.get("parser_confidence", "0.75") or 0.75),
         used_ocr=metadata.get("parser_used_ocr", "").lower() == "true",
+        hash_headings=uses_hash_headings(metadata),
     )
     pages_total = metadata.get("pages_total", "")
     if pages_total.isdigit():

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from app import embedding_profiles, model_store
-from app.core import hybrid_retrieval
+from app.core import hybrid_retrieval, paths
 from app.core.bq_hybrid_retrieval import BQHybridRetrievalEngine
 from app.core.documents import Document, DocumentStore
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine, _ReconfigurationRejected
@@ -49,6 +49,10 @@ class FakeNetwork:
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     monkeypatch.setenv("JR_DATA_DIR", str(tmp_path))
+    # An app that an earlier test left alive would share its cache of vectors with this one.
+    monkeypatch.setattr(paths, "_active_dir", None)
+    monkeypatch.setattr(paths, "_active_owner", None)
+    close_disk_caches()
     network = FakeNetwork()
     monkeypatch.setattr(embedding_profiles, "load_embedder", lambda model_id: network)
     store = DocumentStore(tmp_path / "docs.db")
@@ -551,10 +555,11 @@ def test_documents_stored_before_the_first_index_are_found_while_vectors_are_mad
     first = store.add(title="Ferry", text="The ferry leaves the pier at nine.")
     store.add(title="Tram", text="The tram stops beside the market.")
     engine.index_documents([first])
-    network.gate = None
+    gate, network.gate = network.gate, None  # Only the first batch is held.
     answers = [ask(engine, question) for question in ("ferry pier", "tram market", "bread yeast")]
-    network.entered.clear()
+    gate.set()
     assert engine.wait_for_models(10)
+    assert_rows_match_passages(engine)
     assert [hits[0].document.text.split()[1] for hits in answers] == ["ferry", "tram", "rises"]
 
 

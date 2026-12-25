@@ -44,7 +44,7 @@ PORT=3001 BUN_PUBLIC_BROWSER_API_BASE_URL=http://127.0.0.1:8000 bun --hot src/in
 
 ## Ask a document question
 
-Open **Library** to import a PDF, DOCX, Markdown or text file, or paste text. When indexing finishes, open **Ask**. Select files in the question box, type your question and press Enter. Click a citation to read the passage. **Settings** contains the API address, credentials, provider and model controls. Setup and Metrics are under Settings.
+Open **Library** to import a PDF, DOCX, XLSX, PPTX, EML, HTML, Markdown or text file, or paste text. When indexing finishes, open **Ask**. Select files in the question box, type your question and press Enter. Click a citation to read the passage. **Settings** contains the API address, credentials, provider and model controls. Setup and Metrics are under Settings.
 
 For short follow-ups, retrieval can use the previous user question from accepted chat history. Research questions can follow up to two named references to policies, sections or appendices inside the authorized collection. The search scans at most 64 documents and one million characters. Ambiguous references are skipped. For pipe-delimited or tab-separated tables, search can return the matching row with the original header.
 

@@ -446,7 +446,9 @@ def test_one_passage_the_model_cannot_handle_is_left_out_and_holds_nothing_up(co
     assert not container.exam.unfinished()
 
 
-def test_passages_without_a_question_in_them_cannot_stop_every_build(container, model, monkeypatch):
+@pytest.mark.parametrize("seed", [5, 6])  # With the first, five such passages stand in a row after others that worked.
+def test_passages_without_a_question_in_them_cannot_stop_every_build(container, model, monkeypatch, seed):
+    container.exam.store.set("seed", seed)
     real, names = model.reply, [container.document_store.get(d).text.split()[1] for d in fill(container, 5, facts=1)]
     monkeypatch.setattr(model, "reply", lambda fields, prompt: {} if any(n in prompt for n in names) else real(fields, prompt))
     job = container.exam.build(20)
@@ -459,6 +461,75 @@ def test_passages_without_a_question_in_them_cannot_stop_every_build(container, 
     finish(container.exam.build(300))  # The model answers about all the others, so now those five are to blame.
     assert container.exam.store.skipped_passages()["The model did not reply in the right form."] >= 5
     assert not container.exam.store.waiting_passages()
+
+
+def test_a_model_that_stops_replying_in_a_later_build_is_to_blame_and_not_the_passages(container, model, monkeypatch):
+    fill(container, 6)
+    finish(container.exam.build(5))
+    kept = len(container.exam.store.questions())
+    monkeypatch.setattr(model, "reply", lambda fields, prompt: {})
+    job = wait(container.exam.build(300))
+    assert job.status == "failed" and "gave no usable reply" in job.message
+    assert len(container.exam.store.questions()) == kept and not container.exam.store.skipped_passages()
+
+
+def test_a_model_that_was_away_for_a_while_costs_no_good_passage(container, model, monkeypatch):
+    container.exam.store.set("seed", 5)
+    fill(container, 12, facts=1)
+    finish(container.exam.build(5))
+    real, away = model.reply, len(model.prompts) + 5
+    monkeypatch.setattr(model, "reply", lambda fields, prompt: {} if len(model.prompts) <= away else real(fields, prompt))
+    finish(container.exam.build(300))
+    assert not container.exam.store.skipped_passages().get("The model did not reply in the right form.")
+    assert not container.exam.store.waiting_passages()
+
+
+def test_a_build_that_stopped_because_of_the_model_does_not_count_against_a_passage(container, model, monkeypatch):
+    fill(container, 12, facts=1)
+    finish(container.exam.build(5))
+    real = model.reply
+    monkeypatch.setattr(model, "reply", lambda fields, prompt: {})
+    assert wait(container.exam.build(300)).status == "failed"
+    assert len(container.exam.store.unheard_passages()) == 5
+    # The model is back, but its first replies, about these five passages, still fail.
+    late = {p[0] for p in container.exam.store.unheard_passages()}
+    names, missed = {container.document_store.get(d).text.split()[1] for d in late}, set()
+
+    def slow_start(fields, prompt):
+        if (new := {n for n in names if n in prompt} - missed) and "natural" in fields:
+            missed.update(new)
+            return {}
+        return real(fields, prompt)
+
+    monkeypatch.setattr(model, "reply", slow_start)
+    finish(container.exam.build(300))
+    assert missed == names and not container.exam.store.waiting_passages()
+    assert not container.exam.store.skipped_passages().get("The model did not reply in the right form.")
+
+
+def test_the_model_must_reply_each_time_before_passages_are_given_up(container, model, monkeypatch):
+    fill(container, 30, facts=1)
+    finish(container.exam.build(5))
+    real, asked = model.reply, len(model.prompts)
+    # No reply about five passages, one about a passage that worked before, and then none at all.
+    monkeypatch.setattr(
+        model, "reply", lambda fields, prompt: real(fields, prompt) if len(model.prompts) == asked + 6 else {})
+    job = wait(container.exam.build(300))
+    assert job.status == "failed" and "gave no usable reply" in job.message
+    assert not container.exam.store.skipped_passages() and len(model.prompts) <= asked + 14
+
+
+def test_one_known_passage_that_fails_now_does_not_put_the_blame_on_the_model(container, model, monkeypatch):
+    names = [container.document_store.get(d).text.split()[1] for d in fill(container, 12, facts=1)]
+    finish(container.exam.build(5))
+    first = container.exam.store.heard_passages("")[0][0]
+    untried = {p[0] for p in container.exam.store.heard_passages("")}
+    bad = [n for n, d in zip(names, container.document_store.list(), strict=True) if d.id == first or d.id not in untried]
+    real = model.reply
+    monkeypatch.setattr(model, "reply", lambda fields, prompt: {} if any(n in prompt for n in bad) else real(fields, prompt))
+    finish(container.exam.build(300))
+    assert container.exam.store.skipped_passages()["The model did not reply in the right form."] >= 5
+    assert not container.exam.unfinished()
 
 
 def test_new_text_in_the_place_of_a_passage_without_reply_gets_its_turn(container, model, monkeypatch):

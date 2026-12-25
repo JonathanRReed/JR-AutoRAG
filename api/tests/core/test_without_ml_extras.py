@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import importlib.util
+import io
 import re
 import subprocess
 import sys
@@ -82,7 +83,6 @@ def test_models_that_cannot_run_are_not_called_installed(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("filename,payload", [
-    ("deck.pptx", b"PK\x03\x04\x14\x00\x00\x00raw-pptx-bytes\xff\xfe"),
     ("legacy.doc", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1raw-doc-bytes"),
     ("scan.png", b"\x89PNG\r\n\x1a\nraw-png-bytes"),
     ("photo.jpg", b"\xff\xd8\xffraw-jpg-bytes"),
@@ -116,7 +116,6 @@ def test_doc_text_fallback_only_reads_clean_text_doc_when_docling_unavailable(tm
         )
         pipeline = IngestPipeline(store, engine)
         for filename, payload in (
-            ("slides.pptx", b"PK\x03\x04raw"),
             ("scan.png", b""),
             ("empty.doc", b""),
             ("nul.doc", b"hello\x00world"),
@@ -228,7 +227,7 @@ def test_docling_parser_and_router_say_api_sync_ml_when_missing(monkeypatch):
     with pytest.raises(RuntimeError, match=r"bun run api:sync:ml"):
         DoclingDocumentParser().parse(b"hello", {"filename": "sample.pdf"})
     with pytest.raises(RuntimeError, match=r"bun run api:sync:ml"):
-        DocumentParserRouter().parse(b"PK\x03\x04raw", {"filename": "slides.pptx"})
+        DocumentParserRouter().parse(b"\x89PNG\r\n\x1a\nraw", {"filename": "scan.png"})
 
 
 @pytest.mark.parametrize("missing_pkg", ["torch", "transformers"])
@@ -259,3 +258,24 @@ def test_picture_search_says_api_sync_ml_when_ml_extra_missing(tmp_path, monkeyp
         with pytest.raises(PDFEvidenceUnavailable, match=r"bun run api:sync:ml"):
             page_search.visual_scores(str(tmp_path), [], "chart")
     page_search._load_clip.cache_clear()
+
+
+def test_a_slide_deck_is_read_without_docling_even_under_a_wrong_name(tmp_path, monkeypatch):
+    pptx = pytest.importorskip("pptx")
+    _block_imports(monkeypatch, {"docling"})
+    deck = pptx.Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[0])
+    slide.shapes.title.text = "Quarterly rivers"
+    buffer = io.BytesIO()
+    deck.save(buffer)
+    store = DocumentStore(tmp_path / "docs.db")
+    try:
+        engine = HybridRetrievalEngine(
+            store, HybridConfig(embedding_model="", use_reranking=False), persist_path=None, load_models=False,
+        )
+        pipeline = IngestPipeline(store, engine)
+        for filename in ("deck.pptx", "deck.bin"):
+            pipeline.ingest_file(filename, buffer.getvalue(), {"filename": filename}, sync=True, on_duplicate="allow")
+        assert [("Quarterly rivers" in doc.text) for doc in store.list()] == [True, True]
+    finally:
+        store.close()
