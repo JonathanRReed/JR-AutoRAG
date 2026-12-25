@@ -5,6 +5,7 @@ import datetime
 import io
 import json
 import quopri
+import re
 import subprocess
 import sys
 import zipfile
@@ -16,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import openpyxl
+import openpyxl.chart
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -917,6 +919,7 @@ def _stored_zip(required_member: str, parts: dict[str, bytes]) -> bytes:
 )
 def test_office_files_are_limited_by_elements_and_not_by_plain_size(monkeypatch, validate, required, parts) -> None:
     monkeypatch.setattr(archive_safety, "MAX_XML_TREE_NODES", 1000)
+    monkeypatch.setattr(archive_safety, "MAX_DOCX_TREE_NODES", 1000)
     long_text = b"<x>" + b"plain words " * 50_000 + b"</x>"
     validate(_stored_zip(required, dict.fromkeys(parts, long_text)))
     validate(_stored_zip(required, dict.fromkeys(parts, b"<x>" + b"<y></y>" * 400 + b"</x>")))
@@ -924,6 +927,7 @@ def test_office_files_are_limited_by_elements_and_not_by_plain_size(monkeypatch,
         with pytest.raises(UnsafeArchiveError, match="too much content"):
             validate(_stored_zip(required, dict.fromkeys(parts, b"<x>" + crowded + b"</x>")))
     monkeypatch.setattr(archive_safety, "MAX_XML_TREE_BYTES", 1000)
+    monkeypatch.setattr(archive_safety, "MAX_DOCX_TREE_BYTES", 1000)
     with pytest.raises(UnsafeArchiveError, match="too much content"):
         validate(_stored_zip(required, dict.fromkeys(parts, long_text)))
 
@@ -937,12 +941,95 @@ def test_worksheets_do_not_count_but_shared_strings_put_there_do(monkeypatch) ->
             validate_xlsx_archive(_stored_zip("xl/workbook.xml", {"xl/worksheets/s.xml": b"<sst>" + item * 2000 + b"</sst>"}))
 
 
+def test_parts_of_a_workbook_that_are_not_read_do_not_count(monkeypatch) -> None:
+    monkeypatch.setattr(archive_safety, "MAX_XML_TREE_NODES", 1000)
+    for name in ("xl/pivotCache/pivotCacheRecords1.xml", "xl/calcChain.xml"):
+        validate_xlsx_archive(_stored_zip("xl/workbook.xml", {name: b"<r>" + b'<x v="1"/>' * 2000 + b"</r>"}))
+
+
+def _with_parts(content: bytes, change) -> bytes:
+    """The same archive with ``change(name, data)`` applied to each part."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(content)) as old, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as new:
+        for item in old.infolist():
+            new.writestr(item.filename, change(item.filename, old.read(item.filename)))
+    return out.getvalue()
+
+
+def test_xlsx_reads_every_row_when_the_stated_size_is_wrong_and_names_text_boxes() -> None:
+    wb = openpyxl.Workbook()
+    for row in range(1, 31):
+        wb.active.append([f"row {row}", row])
+    wb.active.add_chart(openpyxl.chart.BarChart(), "D2")
+    box = b'<xdr:sp><xdr:txBody><a:p xmlns:a="urn:a"><a:r><a:t>In a box</a:t></a:r></a:p></xdr:txBody></xdr:sp>'
+
+    def change(name: str, data: bytes) -> bytes:
+        data = re.sub(rb'<dimension ref="[^"]*"', b'<dimension ref="A1"', data)
+        return re.sub(rb"(</(?:\w+:)?wsDr>)", box.replace(b"xdr:", b"") + rb"\1", data) if name == "xl/drawings/drawing1.xml" else data
+
+    text, notes = extract_xlsx_text(_with_parts(_save_workbook(wb), change))
+    assert text.endswith("row 30 | 30")
+    assert "Sheet Sheet has text boxes that were not read" in notes
+
+
+def test_pptx_names_shapes_in_a_newer_format() -> None:
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[5])
+    slide.shapes.title.text = "Plan"
+    buf = io.BytesIO()
+    deck.save(buf)
+    wrapped = (b'<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="p14">'
+               b"<p:sp><p:txBody><a:p><a:r><a:t>New shape</a:t></a:r></a:p></p:txBody></p:sp></mc:Choice></mc:AlternateContent></p:spTree>")
+    text, notes = extract_pptx_text(_with_parts(
+        buf.getvalue(), lambda name, data: data.replace(b"</p:spTree>", wrapped) if name == "ppt/slides/slide1.xml" else data))
+    assert "Plan" in text and "Slide 1 has shapes in a newer format that were not read" in notes
+
+
+def test_html_values_stay_in_their_column_and_words_stay_apart() -> None:
+    text, _ = extract_html_text(b"<table><tr><td>Rent</td><td/><td>500</td></tr></table>Price 10<p/>20"
+                                b"<details><summary>More</summary>inside</details><select><option>A<option>B</select>")
+    assert text.splitlines() == ["Rent |  | 500", "Price 10", "20", "More", "inside", "A", "B"]
+    text, _ = extract_html_text(b'<html><head><title/><script src="a.js"/></head><body>Still here<svg><g/></svg></body></html>')
+    assert text == "Still here"
+
+
+def test_email_names_a_file_inside_the_version_that_was_not_chosen() -> None:
+    raw = (b"From: a@example.test\r\nSubject: Offer\r\nMIME-Version: 1.0\r\n"
+           b"Content-Type: multipart/alternative; boundary=A\r\n\r\n"
+           b"--A\r\nContent-Type: text/plain\r\n\r\nPlain words\r\n"
+           b"--A\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n"
+           b"--M\r\nContent-Type: text/html\r\n\r\n<p>Rich words</p>\r\n"
+           b"--M\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=offer.pdf\r\n\r\nx\r\n"
+           b"--M\r\nContent-Type: image/png\r\nContent-Disposition: inline; filename=logo.png\r\n\r\nx\r\n--M--\r\n--A--\r\n")
+    text, notes = extract_eml_text(raw)
+    assert "Plain words" in text and "Rich words" not in text
+    assert notes == ["Attachment not read: offer.pdf"]
+    text, _ = extract_eml_text(b"From: a@example.test\r\nContent-Type: text/html\r\n\r\n<p>one\x00two</p>")
+    assert "onetwo" in text
+
+
+@pytest.mark.parametrize("payload", [
+    b"<table><tr><td>x " * 15_000,
+    b"<meta " * 11_000,
+    b"<meta charset=" + b" " * 60_000,
+    b"<?xml " * 11_000,
+    b'<p style="' + b"/* " * 33_000 + b'">x',
+    b'<p style="color:red' + b" " * 60_000 + b'x">x',
+], ids=["nested tables", "meta", "spaces in a tag", "xml", "comments", "spaces in a style"])
+def test_html_made_to_be_slow_is_read_in_a_second(payload: bytes) -> None:
+    import time
+
+    started = time.process_time()
+    extract_html_text(b"start " + payload)
+    assert time.process_time() - started < 1
+
+
 def test_a_deck_with_many_photos_and_a_long_report_are_accepted() -> None:
     photos = {f"ppt/media/image{i}.jpg": bytes(12 * 1024 * 1024) for i in range(8)}
     validate_pptx_archive(_stored_zip("ppt/presentation.xml", photos))
-    # About 700 pages as Word writes them: a run with its properties per few words.
+    # About 1,500 pages as Word writes them: a run with its properties per few words.
     page = b'<w:p w:rsidR="00A1"><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t>' + b"some words " * 8 + b"</w:t></w:r></w:p>"
-    archive_safety.validate_docx_archive(_stored_zip("word/document.xml", {"word/body.xml": page * 35 * 700}))
+    archive_safety.validate_docx_archive(_stored_zip("word/document.xml", {"word/body.xml": page * 35 * 1500}))
 
 
 def test_xlsx_opens_workbook_once(
@@ -1801,7 +1888,7 @@ def test_order_and_loss_pre_in_td_deep_pptx_groups_and_eml_html_nul_byte(
     assert "DEEP_GROUP_TOKEN" not in t_cap
     assert any("deeply nested groups" in note for note in n_cap)
 
-    # 3. HTML mail part containing a NUL byte is not silently dropped without a note
+    # 3. HTML mail part with one stray NUL byte is read
     eml_nul = (
         b"From: a@example.test\r\n"
         b"Subject: Mixed NUL\r\n"
@@ -1813,6 +1900,10 @@ def test_order_and_loss_pre_in_td_deep_pptx_groups_and_eml_html_nul_byte(
         b"--M--\r\n"
     )
     t_nul, n_nul = extract_eml_text(eml_nul)
+    assert "Intro" in t_nul
+    assert "ImportantHTML content" in t_nul
+    # A part full of zero bytes is not text: it is left out, with a note.
+    t_nul, n_nul = extract_eml_text(eml_nul.replace(b"Important\x00HTML content", b"I\x00m\x00p\x00" * 40))
     assert "Intro" in t_nul
     assert any("HTML part" in note and "could not be read" in note for note in n_nul)
 

@@ -44,6 +44,10 @@ HTML_CHARSET_SNIFF_BYTES = 65_536
 _HTML_FEED_CHUNK_CHARS = 65_536
 _SAFE_INTEGER_FLOAT_LIMIT = 1 << 53
 
+# Rows of tables nested deeper than this stand on their own line, not inside the outer cell.
+_MAX_NESTED_ROWS = 32
+_ALTERNATE_CONTENT = "{http://schemas.openxmlformats.org/markup-compatibility/2006}AlternateContent"
+
 # WHATWG Encoding: treat ISO-8859-1 / Latin-1 labels as Windows-1252.
 _CHARSET_ALIASES: dict[str, str] = {
     "x-mac-roman": "mac_roman", "macroman": "mac_roman", "win-1252": "cp1252",
@@ -53,16 +57,17 @@ _CHARSET_ALIASES: dict[str, str] = {
     "ansi_x3.4-1968": "ascii",
 }
 
-_META_CHARSET_RE = re.compile(r"""<meta\b[^>]*\bcharset\s*=\s*["']?\s*([A-Za-z0-9._-]+)""", re.IGNORECASE)
-_META_CONTENT_TYPE_RE = re.compile(r"""<meta\b[^>]*\bhttp-equiv\s*=\s*["']?content-type["']?[^>]*>""", re.IGNORECASE)
-_CONTENT_CHARSET_RE = re.compile(r"""\bcharset\s*=\s*["']?\s*([A-Za-z0-9._-]+)""", re.IGNORECASE)
-_XML_ENCODING_RE = re.compile(r"""<\?xml\b[^>]*\bencoding\s*=\s*["']([A-Za-z0-9._-]+)["']""", re.IGNORECASE)
+_META_CHARSET_RE = re.compile(r"""<meta\b[^<>]{0,1024}\bcharset\s{0,16}=\s{0,16}["']?\s{0,16}([A-Za-z0-9._-]+)""", re.IGNORECASE)
+_META_CONTENT_TYPE_RE = re.compile(r"""<meta\b[^<>]{0,1024}\bhttp-equiv\s{0,16}=\s{0,16}["']?content-type["']?[^<>]{0,1024}>""", re.IGNORECASE)
+_CONTENT_CHARSET_RE = re.compile(r"""\bcharset\s{0,16}=\s{0,16}["']?\s{0,16}([A-Za-z0-9._-]+)""", re.IGNORECASE)
+_XML_ENCODING_RE = re.compile(r"""<\?xml\b[^<>]{0,1024}\bencoding\s{0,16}=\s{0,16}["']([A-Za-z0-9._-]+)["']""", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"[ \t\r\f\v]+")
 _LINE_END_CHARS_RE = re.compile(r"[\r\n\t\x0b\x0c\x85\u2028\u2029]+")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
-_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_CSS_IMPORTANT_RE = re.compile(r"\s*!important\s*$", re.IGNORECASE)
+_CSS_COMMENT_RE = re.compile(r"/\*.*?(?:\*/|\Z)", re.DOTALL)
 _CSS_ZERO_LENGTH_RE = re.compile(r"^[+-]?(?:0+(?:\.0+)?|\.0+)(?:[a-z%]+)?$")
+
+_DRAWN_TEXT_RE = re.compile(rb"<(?:\w+:)?t>\s*[^<\s]")
 
 _RECOGNIZED_EMAIL_HEADERS = frozenset({
     "from", "to", "cc", "bcc", "date", "subject", "message-id", "mime-version",
@@ -285,26 +290,28 @@ def extract_xlsx_text(content: bytes) -> tuple[str, list[str]]:
             raise UnsafeArchiveError("XLSX archive is malformed or unreadable.") from exc
 
         rel_map = {rid: (rt, tgt) for rid, rt, tgt in _parse_ooxml_rels(zf, lookup, "xl/workbook.xml")}
-        info_by_name: dict[str, tuple[str, bool, bool, int]] = {}
+        info_by_name: dict[str, tuple[str, bool, bool, int, bool]] = {}
         for idx, elem in enumerate((e for e in wb_root.iter() if _xml_local_name(e.tag) == "sheet"), start=1):
             name = elem.attrib.get("name") or f"Sheet{idx}"
             rel_id = next((v for k, v in elem.attrib.items() if _xml_local_name(k) == "id"), "")
             rel_type, target = rel_map.get(rel_id, ("", ""))
             is_chartsheet = rel_type.lower().endswith("/chartsheet") or "chartsheets/" in target.lower()
-            has_comments, charts = False, 0
+            has_comments, charts, has_boxes = False, 0, False
             if target and not is_chartsheet:
                 for _, st_raw, s_tgt in _parse_ooxml_rels(zf, lookup, target):
                     st = st_raw.lower()
                     if st.endswith(("/comments", "/threadedcomment")) or "comments" in posixpath.basename(s_tgt.lower()):
                         has_comments = True
                     elif st.endswith("/drawing"):
+                        if (d_info := _zip_info(lookup, s_tgt)) is not None:
+                            has_boxes = has_boxes or bool(_DRAWN_TEXT_RE.search(zf.read(d_info)))
                         charts += sum(
                             1 for _, dt, d_tgt in _parse_ooxml_rels(zf, lookup, s_tgt)
                             if dt.lower().endswith(("/chart", "/chartex")) or "/charts/chart" in d_tgt.lower()
                         )
                     elif st.endswith(("/chart", "/chartex")):
                         charts += 1
-            info_by_name[name] = (target, is_chartsheet, has_comments, charts)
+            info_by_name[name] = (target, is_chartsheet, has_comments, charts, has_boxes)
 
         def _count_uncached_formulas(sheet_path: str, max_rows: int) -> tuple[int, bool]:
             if not sheet_path or (s_info := _zip_info(lookup, sheet_path)) is None:
@@ -367,6 +374,8 @@ def extract_xlsx_text(content: bytes) -> tuple[str, list[str]]:
                     if info is not None:
                         if info[2]:
                             notes.append(f"Sheet {safe_sheet} has comments that were not read")
+                        if info[4]:
+                            notes.append(f"Sheet {safe_sheet} has text boxes that were not read")
                         if info[3] > 0:
                             notes.append(f"Sheet {safe_sheet} has {info[3]} chart{'s' if info[3] != 1 else ''} that {'was' if info[3] == 1 else 'were'} not read")
                     if budget.exhausted:
@@ -378,6 +387,7 @@ def extract_xlsx_text(content: bytes) -> tuple[str, list[str]]:
                     if (header_line := budget.take(f"Sheet: {clean_sheet}", sep_len=2 if sections else 0)) is None:
                         break
 
+                    ws.reset_dimensions()  # The size a file states can be wrong, and rows past it would be lost.
                     sheet_lines = [header_line]
                     non_empty_rows = rows_scanned = 0
                     cols_capped = rows_capped = False
@@ -566,6 +576,12 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                         elif shape.has_text_frame:
                             for line in _frame_lines(shape.text_frame):
                                 _add_body(line)
+                if any(
+                    _xml_local_name(el.tag) == "t" and (el.text or "").strip()
+                    for wrapped in slide._element.iter(_ALTERNATE_CONTENT) for el in wrapped.iter()
+                    if isinstance(el.tag, str)
+                ):
+                    notes.append(f"Slide {slide_idx} has shapes in a newer format that were not read")
                 if group_capped:
                     notes.append(f"Slide {slide_idx} has deeply nested groups that were not read")
 
@@ -647,6 +663,7 @@ class _PlainHTMLParser(HTMLParser):
         "h1", "h2", "h3", "h4", "h5", "h6", "p", "div", "section", "article",
         "header", "footer", "main", "aside", "nav", "blockquote", "address",
         "dt", "dd", "figcaption", "ul", "ol", "dl", "hr",
+        "summary", "legend", "option", "button",
     })
     _P_CLOSERS = frozenset({
         "address", "article", "aside", "blockquote", "details", "div", "dl",
@@ -694,7 +711,9 @@ class _PlainHTMLParser(HTMLParser):
                     if ":" not in decl:
                         continue
                     prop, val = decl.split(":", 1)
-                    prop, val = prop.strip().lower(), _CSS_IMPORTANT_RE.sub("", val.strip()).strip().lower()
+                    prop, val = prop.strip().lower(), val.strip().lower()
+                    if val.endswith("important") and (rest := val[:-9].rstrip()).endswith("!"):
+                        val = rest[:-1].rstrip()
                     if (prop == "display" and val == "none") or (prop == "visibility" and val in {"hidden", "collapse"}) or (prop == "font-size" and _CSS_ZERO_LENGTH_RE.match(val)):
                         return True
                     if prop == "opacity":
@@ -736,7 +755,7 @@ class _PlainHTMLParser(HTMLParser):
         row_text = " | ".join(_clean_inline("".join(c)) for c in row)
         if not row_text.strip(" |"):
             return
-        if self._in_cell and self._rows and self._rows[-1]:
+        if self._in_cell and self._rows and self._rows[-1] and len(self._rows) <= _MAX_NESTED_ROWS:
             self._rows[-1][-1].extend((" ", row_text, " "))
         else:
             self._emit(row_text)
@@ -814,8 +833,14 @@ class _PlainHTMLParser(HTMLParser):
             self._flush_buf()
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if not self._budget.exhausted and not self._skip:
-            self._handle_void(tag.lower(), attrs)
+        tag = tag.lower()
+        # A browser ignores the slash, so <td/> opens a cell. Tags that hide what follows are
+        # left alone: a page meant as XML would lose everything after <script src="..."/>.
+        if tag in self._VOID_TAGS or tag in self._SKIP_TAGS or tag == "title" or self._svg_depth > 0:
+            if not self._budget.exhausted and not self._skip:
+                self._handle_void(tag, attrs)
+        else:
+            self.handle_starttag(tag, attrs)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if self._budget.exhausted:
@@ -1161,6 +1186,11 @@ def _extract_eml_part_blocks(part: Message, *, notes: list[str], budget: TextBud
                         chosen.extend(_extract_eml_part_blocks(sub, notes=g_notes, budget=budget, depth=depth + 1))
                 if chosen:
                     notes.extend(g_notes)
+                    # A file can hang inside a version of the text that was not chosen.
+                    for leaf in (leaf for later in groups[idx + 1:] for sub in later for leaf in sub.walk()):
+                        name, is_attached = _part_filename(leaf), leaf.get_content_disposition() == "attachment"
+                        if not leaf.is_multipart() and (is_attached or (name and leaf.get_content_maintype() != "image")):
+                            notes.append(_att_note(name, leaf.get_content_type()))
                     return chosen
                 if idx > 0:
                     notes.extend(g_notes)
@@ -1183,6 +1213,8 @@ def _extract_eml_part_blocks(part: Message, *, notes: list[str], budget: TextBud
     if ctype == "text/html":
         if not (raw := _part_bytes(part)).strip():
             return []
+        if raw.count(b"\x00") <= 1 + len(raw) // 100:
+            raw = raw.replace(b"\x00", b"")  # A stray zero byte, which mail programs ignore. Many mean another encoding.
         try:
             html_text, html_notes = extract_html_text(raw, charset_hint=part.get_content_charset(), _budget=budget)
         except ValueError:
@@ -1201,7 +1233,7 @@ def extract_eml_text(content: bytes) -> tuple[str, list[str]]:
         raise ValueError("EML file is empty.")
     if len(content) > MAX_EML_BYTES:
         raise ValueError("EML file exceeds the size limit.")
-    if b"\x00" in content[:1024]:
+    if b"\x00" in re.split(rb"\r?\n\r?\n", content[:1024], maxsplit=1)[0]:
         raise ValueError("EML file is malformed or unreadable.")
     part_count = 0
 

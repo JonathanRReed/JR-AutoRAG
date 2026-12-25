@@ -13,11 +13,14 @@ MAX_ARCHIVE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 MAX_ARCHIVE_MEMBER_BYTES = 32 * 1024 * 1024
 MAX_ARCHIVE_COMPRESSION_RATIO = 200
 # XML that the readers hold in memory as a tree. Its cost follows the number of elements
-# and attributes, not the bytes: at this count the worst file stays under 500 MB, and a
-# Word document of about a thousand pages still fits. Worksheets are read row by row
-# and have their own cell limit, so they don't count.
+# and attributes, not the bytes. Worksheets are read row by row and have their own cell
+# limit, and pivot caches and the calculation chain are not read, so they don't count.
 MAX_XML_TREE_BYTES = 32 * 1024 * 1024
 MAX_XML_TREE_NODES = 800_000
+# A long formatted report has many more elements than a slide deck.
+MAX_DOCX_TREE_BYTES = 64 * 1024 * 1024
+MAX_DOCX_TREE_NODES = 2_000_000
+_NOT_KEPT = ("xl/worksheets/", "xl/pivotcache/", "xl/calcchain.xml")
 XML_SCAN_CHUNK_BYTES = 64 * 1024
 FORBIDDEN_XML_MARKERS = (b"<!DOCTYPE", b"<!ENTITY")
 # Shared strings are kept in memory. No worksheet has this element, so a part that does
@@ -60,7 +63,7 @@ def _scan_archive_member(
     """Read one member in small pieces and refuse it when it breaks a limit.
 
     Returns its real size and the number of XML elements and attributes that will be
-    held in memory: none for a ``streamed`` worksheet.
+    held in memory: none for a ``streamed`` part.
     """
     carry = b""
     carry_size = max(len(marker) for marker in FORBIDDEN_XML_MARKERS) - 1
@@ -102,6 +105,7 @@ def validate_ooxml_archive(
     *,
     format_label: str,
     required_member: str,
+    tree_limits: tuple[int, int] | None = None,
 ) -> None:
     """Reject malformed, encrypted, or resource-intensive OOXML containers before parsing."""
     if not content:
@@ -167,6 +171,7 @@ def validate_ooxml_archive(
                     f"{format_label} archive is missing {required_member}."
                 )
 
+            max_bytes, max_nodes = tree_limits or (MAX_XML_TREE_BYTES, MAX_XML_TREE_NODES)
             total_read = tree_bytes = tree_nodes = 0
             for member, normalized in normalized_members:
                 lower = normalized.lower()
@@ -179,13 +184,13 @@ def validate_ooxml_archive(
                         compress_size=member.compress_size,
                         total_read=total_read,
                         scan_xml=is_xml,
-                        streamed=lower.startswith("xl/worksheets/"),
+                        streamed=lower.startswith(_NOT_KEPT),
                     )
                 total_read += size
                 if nodes:
                     tree_bytes += size
                     tree_nodes += nodes
-                    if tree_bytes > MAX_XML_TREE_BYTES or tree_nodes > MAX_XML_TREE_NODES:
+                    if tree_bytes > max_bytes or tree_nodes > max_nodes:
                         raise UnsafeArchiveError(
                             f"{format_label} file has too much content to read safely. Split it and add the parts."
                         )
@@ -203,6 +208,7 @@ def validate_docx_archive(content: bytes) -> None:
         content,
         format_label="DOCX",
         required_member="word/document.xml",
+        tree_limits=(MAX_DOCX_TREE_BYTES, MAX_DOCX_TREE_NODES),
     )
 
 
@@ -225,6 +231,7 @@ def validate_pptx_archive(content: bytes) -> None:
 
 
 __all__ = [
+    "MAX_DOCX_TREE_NODES",
     "MAX_XML_TREE_BYTES",
     "MAX_XML_TREE_NODES",
     "UnsafeArchiveError",
