@@ -746,12 +746,18 @@ export type ChatTurn = {
 
 export type HistoryNotSentReason = "screening" | "no_generation_call";
 
+export type ChatQueryFailure = {
+    question: string;
+    error: string;
+};
+
 export type ChatSession = {
     id: string;
     title: string;
     history: ChatTurn[];
     queryResult: QueryResponse | null;
     createdAt: string;
+    lastFailure?: ChatQueryFailure | null;
 };
 
 export type OnboardingSampleDocument = {

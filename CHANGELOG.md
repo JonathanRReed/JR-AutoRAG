@@ -69,6 +69,16 @@ When the model was down, returned a blank reply, or was not configured during a 
 - **It answers only this computer.** `bun start` and `bun dev` now listen on `127.0.0.1`. They used to listen on every network address. To open the console from another computer, follow the steps in `SECURITY.md`. The web container sets it itself; its port is still published to this computer only.
 - **Its `/api` pass-through is gone.** The console has always called the API directly, so nothing in the app used it. `BUN_PUBLIC_API_BASE_URL` and `VITE_API_BASE_URL` did nothing else and are no longer read. The address the browser uses is still `BUN_PUBLIC_BROWSER_API_BASE_URL`.
 
+### Each passage is named after the section it really sits in
+
+In one file with many numbered parts, such as the Federalist Papers, every passage was labelled "FEDERALIST No. 1", even one from No. 51. Now:
+
+- **The place is looked up, not estimated.** The app finds each passage in the document's text and uses the section that holds most of it. If a passage can't be found there, it gets no section name.
+- **Numbered headings are read.** "FEDERALIST No. 51", "Chapter 3" and "Article IV. Definitions" count as headings without any markup. A capital line under one keeps both names: "FEDERALIST No. 51 > MADISON".
+- **The first part no longer names the whole file.** A file with several such parts is named after the file.
+
+Names are written when a file is imported, so add an existing file again to get the new ones.
+
 ### "Show original pages" setting for original PDF pages
 
 Original PDF pages used to be blocked whenever personal-detail redaction was on, which is the default, so nobody saw an original page without turning redaction off. Now a separate `data_policy.show_original_pages` setting (and a **Show original pages** checkbox in Settings) decides whether `/documents/{id}/page` and `/documents/{id}/page-search` serve original PDF pages, while text redaction continues to run as before:
@@ -88,9 +98,16 @@ Original PDF pages used to be blocked whenever personal-detail redaction was on,
 - **`bun start` runs `src/serve.ts`.** `src/index.ts` is the development server only. A missing file is now a 404 instead of the page.
 - **`bun run build` takes only `--outdir`.** It passed any other flag straight to Bun, and nothing used that. It empties that folder first, so it now refuses one that holds anything other than an earlier build. `--outdir src` used to delete `src`.
 
+### Chat keeps its answers and its document choice
+
+- **A failed question stays in its own chat.** Opening another chat, starting a new chat, clearing history or deleting that chat no longer shows that error or Retry button. Returning to the first chat still shows its error and Retry, and Retry can only replace the answer to its own question in its own chat.
+- **Regenerate keeps the old answer until the new one finishes.** Cancelling Regenerate, hitting an error, reloading the page or opening another chat leaves the previous answer on screen and in saved chats. The old answer is replaced only when the new answer arrives in full.
+- **Picked documents survive a reload.** Reloading no longer resets the document picker to all documents before the library loads, a failed library load clears nothing, and a question asked before the library loads still sends the picked documents. If a picked document is no longer in the library, it is dropped; if none of the picked documents remain, Chat tells you they are gone and waits for you to pick other documents or search all documents instead of silently searching everything. That notice stays after a reload.
+- **Deleting the open chat starts a new one.** So does clearing the history. A question still running in a deleted chat is stopped, and what you had typed stays.
+
 ### Tests no longer load the real search models
 
-On a computer that has the models, every API test that builds the app loaded about 3 GB, and a full test run could fill the memory. CI never showed it, because CI has no models. Now the tests run without them everywhere, as in CI, and a run that still passes 2 GB stops and names the test. Set `JR_TEST_REAL_MODELS=1` to test with the real models.
+On a computer that has the models, every API test that builds the app loaded about 3 GB, and a full test run could fill the memory. CI never showed it, because CI has no models. Now the tests run without them everywhere, as in CI, and a run that still passes 2 GB stops after the test that did it and names it. On a Mac that figure includes graphics memory, where the models sit. Set `JR_TEST_REAL_MODELS=1` to test with the real models.
 
 Tests also can't reach Ollama or LM Studio on the computer they run on. A test that built a knowledge graph used to find a real model there and call it.
 
@@ -102,6 +119,12 @@ When the model could not be reached, the text "Provider request failed; check se
 - **Its confidence is 0.** With the default settings it used to read 0.4. The console says that no model answered.
 - **A model that is down is asked once.** The checks after the answer no longer trigger more requests to it.
 - **Error texts saved by earlier versions are cleaned up.** One found in the answer cache is deleted and the question is answered again. One in a chat saved in the browser stays visible there, but is no longer sent to the model as an earlier answer.
+
+### Timed-out requests say so and free their buttons
+
+- **Slow actions no longer leave buttons stuck without a message.** When a watched-folder action, Optimize refresh, document preview, evaluation report export, or index-panel scan takes longer than the page waits, the button or spinner clears and a message explains that the server may still be working on it. Watched-folder and index-panel timeouts also read the latest state from the server again.
+- **Client Readiness benchmarks can run up to 15 minutes.** Both `/evaluation/batch/...` (and `/evaluation/gates/...`) on the server and the Run Client Readiness button now wait 900 seconds instead of timing out at 60 or 120 seconds while the run continues in the background. The unused `/evaluation/run` timeout entry was removed.
+- **Quick Text Ingest keeps your draft.** Uploading a file no longer clears the Quick Text title or snippet, and finishing a text ingest clears those fields only when they still match what was sent.
 
 ### Bun 1.5 and TypeScript 7.1
 
