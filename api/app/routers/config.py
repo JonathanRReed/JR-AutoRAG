@@ -91,7 +91,9 @@ def _delete_model_cache(model_id: str) -> None:
         raise HTTPException(status_code=500, detail=f"Delete unavailable: {exc}") from exc
     try:
         cache_info = scan_cache_dir()
-        cache_info.delete_repos(model_id)
+        revisions = [revision.commit_hash for repo in cache_info.repos
+                     if repo.repo_id == model_id and repo.repo_type == "model" for revision in repo.revisions]
+        cache_info.delete_revisions(*revisions).execute()
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Delete failed: {exc}") from exc
 

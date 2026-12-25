@@ -701,3 +701,22 @@ def test_scoped_conversation_id_is_bound_to_principal() -> None:
     assert alice_key != bob_key
     assert "shared-session" not in alice_key
     assert _scoped_conversation_id("alice", None) is None
+
+
+def test_removing_a_model_deletes_its_files_and_no_others(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    for name in ("models--sentence-transformers--all-MiniLM-L6-v2", "models--someone--else"):
+        repo = tmp_path / name
+        for folder in ("blobs", "refs", "snapshots/abc123"):
+            (repo / folder).mkdir(parents=True)
+        (repo / "blobs/f00d").write_bytes(b"weights")
+        (repo / "refs/main").write_text("abc123")
+        (repo / "snapshots/abc123/model.safetensors").symlink_to(repo / "blobs/f00d")
+    scan = huggingface_hub.scan_cache_dir
+    monkeypatch.setattr(huggingface_hub, "scan_cache_dir", lambda: scan(tmp_path))
+
+    config_router._delete_model_cache("sentence-transformers/all-MiniLM-L6-v2")
+    assert [folder.name for folder in tmp_path.iterdir() if folder.name.startswith("models--")] == ["models--someone--else"]
+    assert (tmp_path / "models--someone--else/snapshots/abc123/model.safetensors").read_bytes() == b"weights"
+    config_router._delete_model_cache("sentence-transformers/all-MiniLM-L6-v2")  # Nothing left to remove is not an error.

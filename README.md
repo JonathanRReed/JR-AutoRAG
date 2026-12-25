@@ -22,7 +22,7 @@ bun run doctor
 bun run dev:all
 ```
 
-**Light engine.** It took under 0.8 GB for the same files and a third of the time, without PyTorch. It finds the right passage slightly less often: among the first ten results for 94 of 100 questions, against 96.
+**Light engine.** It took under 0.8 GB for the same files and a third of the time, without PyTorch. It finds the right passage slightly less often: among the first ten results for 94 of 100 public test questions, against 96. The texts were placed straight in the library for that test, not uploaded as files.
 
 ```bash
 bun install
