@@ -45,7 +45,6 @@ from .documents import Document, DocumentStore
 from .document_parser import (
     DOCLING_ONLY_SUFFIXES,
     DocumentParserRouter,
-    _is_table_header_pair,
     parser_result_from_text,
     parser_result_to_metadata,
 )
@@ -60,7 +59,7 @@ from .office_text import (
     extract_pptx_text,
     extract_xlsx_text,
 )
-from .passages import cut_passages, repeat_table_heads
+from .passages import cut_passages, repeat_table_heads, table_spans
 from .page_edges import set_edges_apart
 from .pdf_pages import (
     USABLE_WITHOUT_A_SCORE,
@@ -147,11 +146,6 @@ def _strip_one_form_feed(raw: str) -> str:
     if raw.endswith("\f"):
         raw = raw[:-1]
     return raw.strip("\n")
-
-
-def _is_markdown_table(block: str) -> bool:
-    lines = block.split("\n")
-    return len(lines) >= 2 and _is_table_header_pair(lines[0], lines[1])
 
 
 @dataclass
@@ -1143,9 +1137,7 @@ class IngestPipeline:
                 ours[page.number] = original_typed
                 page.text = candidate
                 page.engine = "darkline"
-            elif page.state == "ocr" and any(
-                _is_markdown_table(block) for block in _split_markdown_blocks(candidate)
-            ):
+            elif page.state == "ocr" and table_spans(candidate, 0, len(candidate)):
                 ours[page.number] = original_typed
                 ocr_sources[page.number] = page.text
                 page.text = candidate
