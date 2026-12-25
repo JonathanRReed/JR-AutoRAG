@@ -20,12 +20,12 @@ A PDF with many scanned pages can take up to 15 minutes to read, but the upload 
 
 ### Long uploads are read in the background
 
-- **The upload answers at once and the pages are read in the background.** The console says that the file is being read, and for how long, until it is stored or has failed. A lost answer in between does not end it.
-- **A second upload with the same title is refused while the first is being read.** It used to be read as well, only to be refused at the end.
-- **If the app stops while it is reading a file, it says so after the restart.** The Library names the file and asks you to upload it again, until you dismiss the note or the file arrives.
-- **For scripts nothing changes unless they ask for it.** `POST /documents/upload` still waits and answers with the document, for up to 20 minutes, and after that with a message that the file may still appear in the Library. With `background=true` it answers at once with status 202 and an `upload_id`. `GET /documents/reading/{upload_id}` then says whether the file is being read, is stored or has failed.
+- **The upload answers at once and the pages are read in the background.** The console says that the file is being read, and for how long, until it is stored or has failed. A lost answer or broken reply in between does not end it; a 401 or 403 stops at once and asks you to sign in again.
+- **A second upload with the same title is refused while the first is being read.** Titles are compared the same way as in the document store (trimmed and case-insensitive). It used to be read as well, only to be refused at the end.
+- **If the app stops while it is reading a file, it says so after the restart.** The Library names the file and asks you to upload it again, until you dismiss the note or the document arrives by upload or as text.
+- **Scripts keep waiting by default, with one new error.** `POST /documents/upload` still waits and answers with the document, for up to 20 minutes, and after that with a message that the file may still appear in the Library. While another upload with the same title is being read, it now gets a 409 right away instead of reading the file a second time and failing with 400 at the end (and a waiting upload cut off by shutdown gets a 503). With `background=true` it answers at once with status 202 and an `upload_id`, and `GET /documents/reading/{upload_id}` says whether the file is being read, is stored or has failed.
 
-If you reload the page during a long scan, the progress is no longer shown, but the file still arrives in the Library. If you close the app, it first finishes documents it is already storing. A file it was still reading has to be uploaded again.
+If you reload the page during a long scan, the progress is no longer shown, but the file still arrives in the Library. Eight files are read at the same time, and at most 32 unfinished uploads in total (counting the ones being read and any waiting uploads) can be active before another `background=true` upload answers 503. On `SIGTERM`, uvicorn still waits for any open upload request that a script is waiting on. For background uploads, shutdown waits up to 30 seconds for documents that are already being stored; files that were still being read or waiting their turn are given up, with nothing stored, and have to be uploaded again.
 
 ### A golden-set run no longer counts an unanswered question as a wrong answer
 

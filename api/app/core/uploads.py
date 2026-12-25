@@ -21,7 +21,8 @@ from .persistence import _atomic_write_text
 logger = logging.getLogger("autorag.uploads")
 
 AT_ONCE = 8  # The rest wait their turn. A short file should not have to wait for one or two long scans.
-IN_BACKGROUND = 32  # Each keeps its bytes in memory, and nobody notices when too many pile up.
+# Cap on all unfinished uploads (being read or waiting, background or waiting request) before new background uploads get 503.
+IN_BACKGROUND = 32
 KEPT_SECONDS = 60 * 60.0  # How long the outcome can be asked for.
 UNFINISHED = "unfinished_uploads.json"  # The names of files being read, so that a restart can say which ones never arrived.
 CUT_OFF = "The app stopped while it was reading this file. If it is not in the Library, upload it again."
