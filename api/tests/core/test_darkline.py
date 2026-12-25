@@ -12,6 +12,7 @@ import sys
 import textwrap
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -500,7 +501,7 @@ def test_markdown_headings_tables_and_unescaped_signs_arrive_cleanly(
     )
     darkline_md = (
         "# Harbour Rules\n\n"
-        "Use `file\\_name` for people\\* and keep values &lt; 500 &amp; &gt; 0 \\[see note\\]. "
+        "Use `file\\_name` for people\\* and keep values \\< 500 & \\> 0 \\[see note\\]. "
         + ("Vessels entering the inner basin must register with the harbour master on arrival. " * 8)
         + "\n\n## Small Tariff\n\n"
         "| Kind | Fee |\n| --- | --- |\n| Dinghy | 80 |\n| Yacht | 340 |\n\n"
@@ -534,7 +535,7 @@ def test_markdown_headings_tables_and_unescaped_signs_arrive_cleanly(
         assert "people*" in doc.text
         assert "people\\*" not in doc.text
         assert "< 500 & > 0 [see note]" in doc.text
-        assert "&lt;" not in doc.text
+        assert "\\<" not in doc.text
         assert "\\[" not in doc.text
 
         # Headings became sections and preview blocks kept headings and tables.
@@ -577,11 +578,42 @@ def test_a_number_without_end_in_the_output_is_a_fault_like_any_other():
 
 
 def test_lines_that_darkline_leaves_out_are_kept_once():
-    ours = "Tide report 4 Feb 2026\nPage 3 of 9\nHigh water comes at noon and low water at six\nDinghy 80 Yacht 340"
+    page = "Tide report 4 Feb 2026\nPage {n} of 9\nHigh water comes at noon and low water at six\nDinghy 80 Yacht 340"
     theirs = "High water comes at noon\nand low water at six\n\n| Dinghy | 80 |\n| --- | --- |\n| Yacht | 340 |"
-    seen: set[str] = set()
-    assert darkline.lines_left_out(ours, theirs, seen) == ["Tide report 4 Feb 2026"]
-    assert darkline.lines_left_out(ours, theirs, seen) == []
+    ours = {n: page.replace("{n}", str(n)) for n in (3, 4)}
+    assert darkline.lines_left_out(ours, dict.fromkeys(ours, theirs)) == {3: ["Tide report 4 Feb 2026"]}
+
+
+@pytest.mark.parametrize("head", ["2024", "DRAFT", "SECRET", "FINAL", "May", "Version 7"])
+def test_a_short_running_head_is_kept_and_page_numbers_are_not(head: str):
+    body = "The secretary finally drafted a plan that maybe needs the conversion 70 kit."
+    ours = {n: f"{head}\n{body} Part {n}.\n{n + 11}" for n in (1, 2, 3)}
+    given = {n: f"{body} Part {n}." for n in ours}
+    assert darkline.lines_left_out(ours, given) == {1: [head]}
+
+
+def test_a_heading_stands_alone_and_an_escaped_sign_is_not_one():
+    cleaned = darkline.clean_darkline_markdown("Lead\n## Fees\nPay \\< 5 here\n\n\\# of boats is 48")
+    assert cleaned == "Lead\n\n## Fees\n\nPay < 5 here\n\n\\# of boats is 48"
+    assert [b.type for b in _blocks_from_markdown(cleaned)] == ["text", "heading", "text", "text"]
+
+
+def test_signs_printed_on_the_page_stay_as_they_are():
+    assert darkline.clean_darkline_markdown("| &lt;b&gt; | &nbsp; |") == "| &lt;b&gt; | &nbsp; |"
+
+
+@pytest.mark.parametrize("strategy", ["fixed", "recursive"])
+def test_splitting_a_table_neither_swells_nor_leaves_long_pieces(strategy: str, monkeypatch: pytest.MonkeyPatch):
+    pipeline = IngestPipeline(Mock(), Mock())
+    config = SimpleNamespace(retrieval=SimpleNamespace(chunk_size=800, chunking_strategy=strategy, chunk_overlap=0))
+    monkeypatch.setattr(pipeline, "_read_config", lambda: config)
+    wide = "| " + "a long column name " * 45 + "| Fee |\n| --- | --- |\n" + "\n".join(f"| Berth {n} | {n} euros |" for n in range(500))
+    pieces = pipeline._chunk(wide)
+    assert sum(map(len, pieces)) < 1.1 * len(wide) and max(map(len, pieces)) <= 800
+    long_cell = "| Berth | Notes |\n| --- | --- |\n| One | " + "word " * 960 + "|"
+    pieces = pipeline._chunk(long_cell)
+    assert max(map(len, pieces)) <= 800 and sum(piece.count("word") for piece in pieces) == 960
+    assert all(piece.startswith("| Berth | Notes |") for piece in pieces)
 
 
 def test_a_paragraph_given_to_a_page_that_is_not_used_is_not_lost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -595,10 +627,6 @@ def test_a_paragraph_given_to_a_page_that_is_not_used_is_not_lost(tmp_path: Path
     text, _, pages = extract_pdf(make_pdf(("typed", first), ("typed", crossing + second)))
     assert [page.engine for page in pages] == ["pypdf", "darkline"]
     assert text.count("Nineteen dinghies were sunk") == 1
-
-
-def test_a_heading_stands_alone_and_an_escaped_sign_is_not_one():
-    assert darkline.clean_darkline_markdown("Lead\n## Fees\nPay here\n\\# 1 is best") == "Lead\n\n## Fees\n\nPay here\n# 1 is best"
 
 
 def test_a_comment_in_other_files_is_not_a_heading():
@@ -659,7 +687,7 @@ def test_real_darkline_reads_sample_pdf(monkeypatch: pytest.MonkeyPatch, tmp_pat
         assert doc.metadata["extraction_engine"] == "darkline"
         assert "\\_" not in doc.text
         assert "\\*" not in doc.text
-        assert "&lt;" not in doc.text
+        assert "\\<" not in doc.text
         preview = build_preview_from_document_metadata(doc.metadata, doc.text)
         assert preview["parser_engine"] == "darkline"
         assert "table" in [b["type"] for b in preview["blocks"]]

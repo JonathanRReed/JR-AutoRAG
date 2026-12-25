@@ -8,7 +8,6 @@ Markdown signs, and falls back quietly to our built-in reader on any fault.
 from __future__ import annotations
 
 import hashlib
-import html
 import json
 import logging
 import os
@@ -20,6 +19,7 @@ import subprocess
 import tempfile
 import time
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -42,8 +42,8 @@ _PAGE_MARKER_RE = re.compile(r"^<!-- page (\d{1,7})(: [^\r\n]*)? -->$", re.MULTI
 _INLINE_PAGE_MARKER_RE = re.compile(r"(?<!\\)<!--\s*page\s+\d+\b", re.IGNORECASE)
 _BACKSLASH_ESCAPE_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
 _HEADING_RE = re.compile(r"#{1,6}[ \t]+\S")
-_PAGE_NUMBER_RE = re.compile(r"\W*(?:page\s*)?\d{1,5}(?:\s*(?:of|/)\s*\d{1,5})?\W*", re.IGNORECASE)
-_HTML_ENTITY_RE = re.compile(r"&(?:lt|gt|amp|quot|apos|nbsp|#\d+|#x[0-9a-fA-F]+);")
+_ESCAPED_HASH_RE = re.compile(r"\\#{1,6}[ \t]")
+_PAGE_NUMBER_RE = re.compile(r"\W*(?:page\s*)?(\d{1,5})(?:\s*(?:of|/)\s*\d{1,5})?\W*", re.IGNORECASE)
 # pypdf emits font glyph names like /seven.tab or /f_i when a font lacks a ToUnicode map.
 _PYPDF_GLYPH_NAME_RE = re.compile(
     r"(?<!:/)/[A-Za-z]+(?:\.(?:tab|oldstyle|osf|tnum|pnum|sc|sup|inf|lf|alt|numr|dnom)|_(?:[a-z]+_)*[a-z]+)"
@@ -358,14 +358,16 @@ def _int_page_list(value: Any) -> list[int] | None:
 
 
 def clean_darkline_markdown(text: str) -> str:
-    """Remove the escapes and HTML entities darkline emits for literal signs, and let each heading stand alone."""
+    """Remove the escapes darkline emits for literal signs, and let each heading stand alone."""
     if not text:
         return ""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     cleaned: list[str] = []
     for line in lines:
         is_table_row = line.lstrip().startswith("|")
-        is_heading = _HEADING_RE.match(line)  # Before the escapes go: "\\# 1" is not a heading.
+        is_heading = _HEADING_RE.match(line)
+        # "\\# of boats: 48" keeps its first escape, or it would be read as a heading.
+        kept, line = ("\\", line[1:]) if _ESCAPED_HASH_RE.match(line) else ("", line)
         if "\\" in line:
             if is_table_row:
                 line = _BACKSLASH_ESCAPE_RE.sub(
@@ -374,12 +376,7 @@ def clean_darkline_markdown(text: str) -> str:
                 )
             else:
                 line = _BACKSLASH_ESCAPE_RE.sub(r"\1", line)
-        if "&" in line:
-            line = _HTML_ENTITY_RE.sub(
-                lambda m: " " if m.group(0) == "&nbsp;" else html.unescape(m.group(0)),
-                line,
-            )
-        cleaned.extend(("", line, "") if is_heading else (line,))
+        cleaned.extend(("", line, "") if is_heading else (kept + line,))
     return "\n".join(cleaned).strip()
 
 
@@ -492,23 +489,46 @@ def _bare(text: str) -> str:
     return "".join(ch for ch in unicodedata.normalize("NFKC", text).lower() if ch.isalnum())
 
 
-def lines_left_out(our_text: str, darkline_text: str, seen: set[str]) -> list[str]:
-    """The lines of our text that darkline did not give, such as a date in a running head.
+def _page_labels(pages: dict[int, str]) -> set[tuple[int, str]]:
+    """The lines that are the number of their page. A year that stands on every page is not one."""
+    found: list[tuple[int, str, int]] = []
+    for number, text in pages.items():
+        for line in text.splitlines():
+            if match := _PAGE_NUMBER_RE.fullmatch(line):
+                found.append((number, line, int(match[1]) - number))
+    steps = Counter(step for _, _, step in {(number, "", step) for number, _, step in found})
+    return {(number, line) for number, line, step in found if step == 0 or steps[step] > 1}
 
-    Lines in `seen` were kept on an earlier page, and page numbers are not kept. Columns and tables
-    are read in another order, so a line is missing only when most of its neighbouring words are.
+
+def lines_left_out(ours: dict[int, str], given: dict[int, str]) -> dict[int, list[str]]:
+    """By page, the lines of our text that darkline did not give, such as a date in a running head.
+
+    ``ours`` holds the pages that darkline replaced, ``given`` every page as it is now. Each line is kept
+    once per document, and page numbers are not kept. Columns and tables are read in another order, so a
+    longer line is missing only when most of its neighbouring words are.
     """
-    given = _bare(darkline_text)
-    kept: list[str] = []
-    for line in our_text.splitlines():
-        words = [bare for word in line.split() if (bare := _bare(word))]
-        if not words or _PAGE_NUMBER_RE.fullmatch(line) or _PYPDF_GLYPH_NAME_RE.search(line):
-            continue
-        pairs = [first + second for first, second in zip(words, words[1:], strict=False)] or words
-        key = "".join(words)
-        if key not in seen and 2 * sum(pair not in given for pair in pairs) > len(pairs):
-            seen.add(key)
-            kept.append(line.strip())
+    labels = _page_labels(ours)
+    bare_words = {number: [bare for word in text.split() if (bare := _bare(word))] for number, text in given.items()}
+    seen: set[str] = set()
+    kept: dict[int, list[str]] = {}
+    for number, text in ours.items():
+        near = [word for step in (-1, 0, 1) for word in bare_words.get(number + step, ())]
+        letters, whole = "".join(near), f" {' '.join(near)} "
+        before = ""
+        for line in text.splitlines():
+            before, after_hyphen = line, before.rstrip().endswith(("-", "\u00ad", "\u2010"))
+            words = [bare for word in line.split() if (bare := _bare(word))]
+            if not words or (number, line) in labels or _PYPDF_GLYPH_NAME_RE.search(line):
+                continue
+            if len(words) < 3 and re.match(r"\W*[^\W_a-z]", line) and not after_hyphen:
+                # "FINAL" is not given by "finally". The rest of a split word ("dress.") is.
+                missing = f" {' '.join(words)} " not in whole
+            else:
+                pairs = [first + second for first, second in zip(words, words[1:], strict=False)] or words
+                missing = 2 * sum(pair not in letters for pair in pairs) > len(pairs)
+            if missing and (key := " ".join(words)) not in seen:
+                seen.add(key)
+                kept.setdefault(number, []).append(line.strip())
     return kept
 
 

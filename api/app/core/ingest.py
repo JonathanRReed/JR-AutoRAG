@@ -137,25 +137,34 @@ def _is_markdown_table(block: str) -> bool:
 
 
 def _split_markdown_table(table: str, target: int) -> list[str]:
+    """Split a table between its rows, each part with the header. A row longer than a part is cut between words.
+
+    A header longer than half a part stays only on the first, or the parts would hold little else.
+    """
     if len(table) <= target:
         return [table]
     lines = table.split("\n")
-    if len(lines) <= 2:
-        return [table]
-    header = "\n".join(lines[:2])
-    chunks: list[str] = []
-    current_rows = [header]
-    current_len = len(header)
-    for row in lines[2:]:
-        if len(current_rows) > 1 and current_len + 1 + len(row) > target:
-            chunks.append("\n".join(current_rows))
-            current_rows = [header, row]
-            current_len = len(header) + 1 + len(row)
-        else:
-            current_rows.append(row)
-            current_len += 1 + len(row)
-    chunks.append("\n".join(current_rows))
-    return chunks
+    header = "\n".join(lines[:2]) + "\n"
+    repeated = header if len(header) <= target // 2 else ""
+    rows = lines[2:] if repeated else lines
+    room = target - len(repeated)
+    parts: list[str] = []
+    current = ""
+    for row in rows:
+        while len(row) > room:
+            cut = row.rfind(" ", 1, room) if " " in row[1:room] else room
+            if current:
+                parts.append(current)
+                current = ""
+            parts.append(row[:cut])
+            row = row[cut:].lstrip()
+        if current and len(current) + 1 + len(row) > room:
+            parts.append(current)
+            current = ""
+        current = f"{current}\n{row}" if current else row
+    if current:
+        parts.append(current)
+    return [repeated + part for part in parts]
 
 
 @dataclass
@@ -994,13 +1003,10 @@ class IngestPipeline:
                         page.text = candidate
                         page.engine = "darkline"
                 # Darkline leaves out running heads and puts a paragraph that crosses pages on the first one.
-                given = {page.number: page.text for page in pages}
-                seen: set[str] = set()
+                left_out = lines_left_out(ours, {page.number: page.text for page in pages})
                 for page in pages:
-                    if page.number in ours:
-                        around = "\n".join(given.get(page.number + step, "") for step in (-1, 0, 1))
-                        if left_out := lines_left_out(ours[page.number], around, seen):
-                            page.text += "\n\n" + "\n".join(left_out)
+                    if page.number in left_out:
+                        page.text += "\n\n" + "\n".join(left_out[page.number])
             return pages
 
     def _fill_weak_pages_with_pdftotext_single(
