@@ -122,7 +122,13 @@ LIGHT_MODELS: dict[str, LightModel] = {model.model_id: model for model in (
         ModelFile("onnx/model_qint8_arm64.onnx", 32416083, "92cdd69ba25685f50b13663f83724d6e8cc77344bb7c0441a26a428564b1c2f6"),
         ModelFile("2_Dense/model.safetensors", 589912, "ae4d8431b8ed8afeda16dd51608c4cb7e0f810724a91423dbbb867c047285000"),
         ModelFile("3_LayerNorm/model.safetensors", 3224, "3e8b5ae0d2716b538d0cdd8664bef438f20a09a1b79654fc09f19560197d3274"),
-        ModelFile("4_Dense/model.safetensors", 1684, "03aa39279659756a52fb02cd569b97f2d1fb0d8036ab74d45c4736f358389e01")),
+        ModelFile("4_Dense/model.safetensors", 1684, "03aa39279659756a52fb02cd569b97f2d1fb0d8036ab74d45c4736f358389e01")),    _ettin(
+        "68m", "d166fa88ddde3c42bc3ee92f7df476d941c8204a",
+        ModelFile("onnx/model_quint8_avx2.onnx", 69276379, "32972293b8c229a906129aee4feb08fee3df993f9e5ed247179c94bcbbaae06a"),
+        ModelFile("onnx/model_qint8_arm64.onnx", 69276379, "9bb96642058588a4bd85204ff0eadc9b673e2a0efa77ac503838ac97e76f7c8d"),
+        ModelFile("2_Dense/model.safetensors", 1048664, "ee9b8a9186fffb05cea0cd73e2ccfc8a4bf641c075d8f304e5c4e4f5fe0716d0"),
+        ModelFile("3_LayerNorm/model.safetensors", 4248, "3906f4be69408f4f370c7bfdc2de6ef825d4d1f4da4f01221d831336c0e3a91a"),
+        ModelFile("4_Dense/model.safetensors", 2196, "1a391820f020c8fc3efb1da894e1719cfdfb8a6c73d214f34f5b1802bac8b9dd")),
 )}
 
 
