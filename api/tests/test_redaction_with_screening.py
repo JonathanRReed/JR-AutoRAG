@@ -159,6 +159,7 @@ def assert_screened_and_redacted(pipeline, result: dict) -> None:
     withheld = result["withheld_sources"]
     assert [item["document_id"] for item in withheld] == [flagged.id], "the stored id comes through unchanged"
     assert withheld[0]["trust_level"] == "unverified"
+    assert withheld[0]["content_sha256"] == content_sha256(flagged.text)
     spans = withheld[0]["matched_spans"]
     assert any(DIRECTIVE in span for span in spans), spans
     assert any("[EMAIL_REDACTED]" in span and "[PHONE_REDACTED]" in span for span in spans), spans

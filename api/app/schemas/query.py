@@ -107,6 +107,13 @@ class ScreenedSourceOut(BaseModel):
             "[FILTERED] markers, truncated. This is the only place matched text appears in a response."
         ),
     )
+    content_sha256: str | None = Field(
+        default=None,
+        description=(
+            "SHA-256 of the stored document text that was screened. Absent when the source "
+            "could not be resolved."
+        ),
+    )
 
 
 class ConflictOut(BaseModel):

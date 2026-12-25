@@ -615,7 +615,6 @@ def test_many_uuids_next_to_numbers_scan_in_near_linear_time():
         return elapsed
 
     seconds_for(200)  # warm up
-    # The fastest of three: a busy machine can only make a run slower.
-    small, large = (min(seconds_for(lines) for _ in range(3)) for lines in (1_000, 8_000))
-    # Eight times the input. A scan of every UUID per match would cost about 64 times as much.
+    small, large = seconds_for(1_000), seconds_for(8_000)
+    # Eight times the input. A scan of every UUID per match, or a new copy of the text per match, costs far more.
     assert large < max(small, 0.01) * 24, (small, large)

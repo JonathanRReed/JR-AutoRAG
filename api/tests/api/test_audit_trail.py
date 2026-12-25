@@ -178,8 +178,12 @@ def test_delete_and_delete_all_write_delete_entries(env, tmp_path) -> None:
 def test_trust_change_has_its_own_action_with_levels_and_digest(env, tmp_path) -> None:
     client, _ = env
     doc_id = _ingest(client)
+    listed = {item["id"]: item for item in client.get("/documents").json()}
 
-    resp = client.put(f"/documents/{doc_id}/trust", json={"trust_level": "verified"})
+    resp = client.put(
+        f"/documents/{doc_id}/trust",
+        json={"trust_level": "verified", "content_sha256": listed[doc_id]["content_sha256"]},
+    )
     assert resp.status_code == 200, resp.text
 
     entry = _only(_entries(tmp_path, AuditAction.TRUST_CHANGE))

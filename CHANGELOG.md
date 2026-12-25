@@ -55,6 +55,10 @@ When the model was down, returned a blank reply, or was not configured during a 
 - **A damaged access file stops the API from starting.** The message names the file, which stays as it is, so you can repair it or put back a copy. While keys are required, each start logs how many documents have no rule and can be read by every key.
 - **A new document has its access rule before anyone can open it.** The rule used to be written after the document was indexed. A document added while all others are deleted keeps its rule.
 
+### Hiding personal data stays quick in long texts
+
+Every hidden value used to make a new copy of the whole text, so the time grew far faster than the text did. The values are now replaced in one pass. What is hidden has not changed.
+
 ### Provider keys stay where they belong
 
 - **A key is stored securely or not at all.** If secure storage failed, a key typed in the console was written to `config.json` as plain text, and nothing said so. Now the save is refused, the message says the key was not saved, and it names the environment variable you can use instead. A key that an older version left in `config.json` keeps working, moves to secure storage as soon as that works, and is named in the log until then. A key you type replaces it.
@@ -136,6 +140,13 @@ When the hallucination firewall raised an error, the answer still went out, whic
 
 - **No result instead of a pass.** `firewall_pass_rate` is `null`, and the trace has a `verification` step (or the retry step that crashed) with status `failed` and `pass_rate` `null`. The telemetry average already skips `null` rates.
 - **The answer reads "not checked".** `confidence.support` is `not_checked` and `confidence.reason` says that the check failed to run.
+
+### "Mark verified" approves only the text you loaded
+
+- **Documents and screened sources carry a digest of their text.** `GET /documents` and resolved `withheld_sources` and `flagged_sources` in query responses now include `content_sha256` computed from the same text read from the store. Documents a caller may not read are still excluded.
+- **Marking a document verified requires its digest.** The console sends `content_sha256` when you click **Mark verified**. `PUT /documents/{id}/trust` returns HTTP 400 when `trust_level` is `"verified"` without `content_sha256`. Marking a document `"unverified"` still needs no digest.
+- **Changed text is reloaded instead of approved unread.** If a document changed after it was loaded, the server returns HTTP 409. The console tells you the text changed, loads the updated document again without retrying by itself, and lets you read the new text and decide again. From the Library list, which shows only titles, it opens the document for that.
+- **An answer that arrives at once is shown.** In a new chat, an answer that came before the page had drawn the question was saved but not shown.
 
 ### Uploading a Markdown file keeps its text and removes only the markup
 

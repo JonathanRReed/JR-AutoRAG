@@ -111,6 +111,7 @@ interface ChatInterfaceProps {
     queryMode?: QueryMode;
     onQueryModeChange?: (mode: QueryMode) => void;
     onSetDocumentTrust?: SetDocumentTrust;
+    onReviewWithheldDocument?: (documentId: string) => void;
     trustActionNote?: string;
     lastQueryError?: string | null;
     lastFailedQuestion?: string | null;
@@ -1133,6 +1134,7 @@ export function ChatInterface({
     queryMode = "grounded",
     onQueryModeChange,
     onSetDocumentTrust,
+    onReviewWithheldDocument,
     trustActionNote,
     lastQueryError,
     lastFailedQuestion,
@@ -1978,7 +1980,7 @@ export function ChatInterface({
                                 {!isQuerying && queryResult && (piiRedacted || withheldSources.length > 0 || flaggedSources.length > 0) && (
                                     <div className="space-y-3">
                                         {piiRedacted && <RedactionNote />}
-                                        <WithheldSourcesNotice sources={withheldSources} onSetTrust={onSetDocumentTrust} actionNote={trustActionNote} />
+                                        <WithheldSourcesNotice sources={withheldSources} onSetTrust={onSetDocumentTrust} onReviewDocument={onReviewWithheldDocument} actionNote={trustActionNote} />
                                         <FlaggedSourcesNote sources={flaggedSources} />
                                     </div>
                                 )}
