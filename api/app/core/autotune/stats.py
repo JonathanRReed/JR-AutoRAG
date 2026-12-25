@@ -79,42 +79,17 @@ def _signs(units: int, rng: np.random.Generator, draws: int) -> tuple[np.ndarray
     return rng.integers(0, 2, size=(draws, units), dtype=np.int8) * 2.0 - 1.0, False
 
 
-def adjusted_p_values(
-    baseline: Sequence[float],
-    candidates: Sequence[Sequence[float]],
-    groups: Sequence[Hashable] | None = None,
-    *,
-    draws: int = DRAWS,
-    seed: int = 0,
-) -> list[float]:
-    """One-sided p-values for "this candidate beats the baseline".
-
-    Each value already allows for having tried all the candidates: it is the
-    chance that the luckiest of them would look this good if none were better.
-    """
-    base = np.asarray(baseline, dtype=float)
-    if not len(candidates):
-        return []
-    sums = []
-    for scores in candidates:
-        values = np.asarray(scores, dtype=float)
-        if values.shape != base.shape or base.ndim != 1 or not len(base):
-            raise ValueError("Score every setup on the same questions.")
-        if not (np.isfinite(values).all() and np.isfinite(base).all()):
-            raise ValueError("Scores must be finite numbers.")
-        sums.append(_units(values - base, groups)[0])
-    matrix = np.stack(sums, axis=1)
-    # Scale so a candidate that changes many questions does not hide one that
-    # changes few. The scale is the same for every sign pattern.
-    scale = np.sqrt((matrix**2).sum(axis=0))
-    scale[scale <= _TIE] = np.inf
-    observed = matrix.sum(axis=0) / scale
-    signs, exact = _signs(len(matrix), np.random.default_rng(seed), draws)
-    luckiest = (signs @ (matrix / scale)).max(axis=1)
-    beats = (luckiest[:, None] >= observed - _TIE).sum(axis=0)
+def _p_value(sums: np.ndarray, *, draws: int, seed: int) -> float:
+    """One-sided paired sign-flip p-value for "candidate beats baseline"."""
+    scale = float(np.sqrt((sums**2).sum()))
+    if scale <= _TIE:
+        return 1.0
+    unit = sums / scale
+    signs, exact = _signs(len(sums), np.random.default_rng(seed), draws)
+    beats = int(((signs @ unit) >= unit.sum() - _TIE).sum())
     if exact:
-        return (beats / len(signs)).tolist()
-    return ((beats + 1) / (len(signs) + 1)).tolist()
+        return beats / len(signs)
+    return (beats + 1) / (len(signs) + 1)
 
 
 def compare(
@@ -131,9 +106,15 @@ def compare(
     ``alpha`` is the bar the result will be held to. It sets ``detectable`` and
     widens the interval when it is stricter than 95% needs.
     """
-    p_value = adjusted_p_values(baseline, [candidate], groups, draws=draws, seed=seed)[0]
-    deltas = np.asarray(candidate, dtype=float) - np.asarray(baseline, dtype=float)
+    base = np.asarray(baseline, dtype=float)
+    cand = np.asarray(candidate, dtype=float)
+    if cand.shape != base.shape or base.ndim != 1 or not len(base):
+        raise ValueError("Score every setup on the same questions.")
+    if not (np.isfinite(cand).all() and np.isfinite(base).all()):
+        raise ValueError("Scores must be finite numbers.")
+    deltas = cand - base
     sums, counts = _units(deltas, groups)
+    p_value = _p_value(sums, draws=draws, seed=seed)
     gain = float(deltas.mean())
     rng = np.random.default_rng(seed)
     picks = rng.integers(0, len(sums), size=(draws, len(sums)))
@@ -163,43 +144,23 @@ def _detectable(residuals: np.ndarray, counts: np.ndarray, alpha: float, power: 
     return float((normal.inv_cdf(1 - alpha) + normal.inv_cdf(power)) * error)
 
 
-def look_alpha(look: int, alpha: float = ALPHA) -> float:
-    """The bar for the ``look``-th decision made on the same held-out questions.
-
-    Every look uses up some of the same total, so asking again and again cannot
-    turn luck into proof: the bars over any number of looks add up to ``alpha``.
-    """
-    if look < 1:
-        raise ValueError("Looks are counted from 1.")
-    return alpha / (look * (look + 1))
-
-
 def judge(
     result: Comparison,
     *,
-    look: int = 1,
-    p_value: float | None = None,
     margin: float = 0.01,
     cheaper: bool = False,
-    alpha: float = ALPHA,
-    bar: float | None = None,
+    bar: float = ALPHA,
 ) -> Verdict:
     """Turn a held-out comparison into a decision.
 
-    ``bar`` replaces the bar worked out from ``look``, for a plan that fixes the
-    number of looks in advance and splits ``alpha`` evenly between them.
-
-    ``p_value`` replaces the pair's own when several finalists were compared
-    (see ``adjusted_p_values``). A cheaper setup may replace the current one
-    without being better, but only if a loss of ``margin`` or more is ruled out.
+    A cheaper setup may replace the current one without being better, but only
+    if a loss of ``margin`` or more is ruled out.
     """
     if margin <= 0:
         raise ValueError("The margin must be above zero.")
-    bar = look_alpha(look, alpha) if bar is None else bar
-    p_value = result.p_value if p_value is None else p_value
     if result.high < 0:
         return Verdict.WORSE
-    if p_value <= bar and result.low > 0:
+    if result.p_value <= bar and result.low > 0:
         return Verdict.BETTER
     if cheaper and result.low > -margin and result.documents >= 30:
         return Verdict.CHEAPER

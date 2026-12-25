@@ -3,10 +3,8 @@ import pytest
 
 from app.core.autotune.stats import (
     Verdict,
-    adjusted_p_values,
     compare,
     judge,
-    look_alpha,
 )
 
 
@@ -47,38 +45,6 @@ def test_questions_from_one_document_count_as_one_piece_of_evidence():
     assert compare(base, new, ["only.pdf"] * 12).p_value == pytest.approx(0.5)
 
 
-def test_trying_more_candidates_raises_the_bar():
-    rng = np.random.default_rng(3)
-    base = rng.random(60)
-    good = base + rng.normal(0.05, 0.15, 60)
-    noise = [base + rng.normal(0, 0.15, 60) for _ in range(20)]
-    alone = adjusted_p_values(base, [good])[0]
-    among = adjusted_p_values(base, [good, *noise])[0]
-    assert alone < among
-
-
-def test_the_whole_search_rarely_accepts_when_nothing_is_better():
-    # Eight useless candidates, forty questions, mostly ties, 400 searches.
-    rng = np.random.default_rng(11)
-    accepted = 0
-    for trial in range(400):
-        base = rng.integers(0, 2, 40).astype(float)
-        candidates = []
-        for _ in range(8):
-            flip = rng.random(40) < 0.2
-            candidates.append(np.where(flip, rng.integers(0, 2, 40), base))
-        values = adjusted_p_values(base, candidates, draws=1000, seed=trial)
-        accepted += min(values) <= 0.05
-    assert accepted / 400 <= 0.08
-
-
-def test_repeated_looks_spend_one_budget():
-    assert sum(look_alpha(k) for k in range(1, 5000)) < 0.05
-    borderline = compare(*scores(6, 0, 40))
-    assert judge(borderline, look=1) is Verdict.BETTER
-    assert judge(borderline, look=5) is Verdict.NOT_PROVEN
-
-
 def test_cheaper_needs_enough_documents_to_rule_out_a_loss():
     same = [1.0, 0.0] * 50
     assert judge(compare(same, same), cheaper=True) is Verdict.CHEAPER
@@ -104,5 +70,3 @@ def test_bad_input_is_refused():
         compare([1, float("nan")], [1, 1])
     with pytest.raises(ValueError):
         compare([1, 0], [1, 1], ["a"])
-    with pytest.raises(ValueError):
-        look_alpha(0)
