@@ -813,7 +813,11 @@ class HybridRetrievalEngine:
                 raise _ReconfigurationRejected("Index-affecting changes require rebuilding the index")
             self._config = config
 
-            if previous.embedding_model != config.embedding_model:
+            # A hosted model holds a copy of the API key, which may have been changed or removed.
+            if (
+                previous.embedding_model != config.embedding_model
+                or EmbeddingModelPreset.get_info(config.embedding_model).get("requires_api")
+            ):
                 self._embedder = None
                 self._embedder_failed = False
             if (
@@ -848,6 +852,12 @@ class HybridRetrievalEngine:
             return True
 
         if graph_enabled:
+            self.build()
+            return True
+
+        # A document added while the model was missing drops every vector.
+        model_is_back = previous_models["_embedder"] is None and self._embedder is not None
+        if model_is_back and rebuild is not False and self._chunks and self._embeddings is None:
             self.build()
             return True
 

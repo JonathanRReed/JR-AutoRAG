@@ -338,6 +338,9 @@ class LLMProvider:
     async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> AsyncIterator[str]:
         raise NotImplementedError
 
+    def require_key(self) -> None:
+        """Raise when every request would be refused for want of a key."""
+
     # Optional: surface token-level stats for uncertainty monitoring.
     # Subclasses can override; default returns empty stats.
     def get_token_stats(self, text: str) -> dict[str, float | None]:  # pragma: no cover - optional hook
@@ -574,6 +577,13 @@ class OllamaCloudProvider(OllamaProvider):
         resolved_url = base_url or self.OLLAMA_CLOUD_URL
         resolved_key = resolve_provider_api_key("ollama cloud", resolved_url, api_key)
         super().__init__(resolved_url, default_model or "llama3", resolved_key)
+
+    def _get_headers(self) -> dict[str, str] | None:
+        # Checked per request, not when built: removing the key, or a start without it, must leave the app running.
+        self.require_key()
+        return super()._get_headers()
+
+    def require_key(self) -> None:
         if not self.api_key:
             raise ProviderError("Ollama Cloud requires an API key. Set OLLAMA_API_KEY or provide api_key parameter.")
 

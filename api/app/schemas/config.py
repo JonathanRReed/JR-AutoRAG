@@ -814,6 +814,15 @@ class LocalProviderInfo(BaseModel):
     error_message: str | None = None
 
 
+class SavedProviderKey(BaseModel):
+    """A provider key this server holds or reads. The value is never sent."""
+
+    name: str
+    used_by: list[str]
+    saved: bool
+    from_environment: bool
+
+
 class ModelStatusRequest(BaseModel):
     embedding_model: str | None = None
     reranker_model: str | None = None
