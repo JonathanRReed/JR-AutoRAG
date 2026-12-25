@@ -1224,7 +1224,8 @@ class IndexPersistence:
             self._base_path / f"{index_name}_trees.json",
             self._metadata_path(f"{index_name}_trees"),
         ]
-        for path in paths:
+        # A save that was killed leaves its half-written file.
+        for path in [*paths, *self._base_path.glob(f".{index_name}_*.tmp")]:
             path.unlink(missing_ok=True)
 
     def _save_structured_index(

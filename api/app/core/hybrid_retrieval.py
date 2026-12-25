@@ -296,7 +296,8 @@ def _load_in_background(engine_ref: weakref.ref, build: bool) -> None:
 # Added files are saved together: this many seconds after the last one, and at the latest this many after the first.
 SAVE_WHEN_QUIET_FOR, SAVE_AT_LATEST_AFTER = 2.0, 30.0
 # A file waits this long for running questions before it goes into the index, and a question this long for a file.
-WAIT_FOR_QUESTIONS, WAIT_FOR_FILE = 2.0, 10.0
+# A question that a file has cut off once gets more time for its second try.
+WAIT_FOR_QUESTIONS, WAIT_FOR_SECOND_TRY, WAIT_FOR_FILE = 2.0, 30.0, 10.0
 
 
 def _save_in_background(engine_ref: weakref.ref) -> None:
@@ -611,7 +612,7 @@ class HybridRetrievalEngine:
         self._index_mutation_depth = 0
         self._checked_revision: str | None = None  # Of the store, when all that is indexed was seen to be current.
         self._index_shared = False  # True when a copy of this engine reads the same word index.
-        self._questions = 0
+        self._questions = self._second_tries = 0
         self._questions_done = threading.Condition(self._index_lock)
         self._taking_in = False  # A file is going into the index right now.
         self._unsaved_since: float | None = None
@@ -2085,7 +2086,6 @@ class HybridRetrievalEngine:
 
         Reading and embedding them comes first. Search goes on with the index as it was meanwhile.
         """
-        replaced = {doc.id for doc in docs if doc.id in self._indexed_source_hashes}
         first = not self._indexed_source_hashes
         chunker = get_chunker(
             strategy=self._config.chunking_strategy,
@@ -2106,6 +2106,7 @@ class HybridRetrievalEngine:
             return
 
         ids = {doc.id for doc in docs}
+        replaced = ids & self._indexed_source_hashes.keys()
         passages = [passage for doc in docs for passage in cut[doc.id]]
         words = [self._tokenize(searched_text(chunk)) for _, chunk in passages]
         kept = [row for row, (doc_id, _) in enumerate(self._chunks) if doc_id not in ids] if replaced else None
@@ -2127,6 +2128,7 @@ class HybridRetrievalEngine:
 
         with self._questions_done:
             self._questions_done.wait_for(lambda: not self._questions, WAIT_FOR_QUESTIONS)
+            self._questions_done.wait_for(lambda: not self._second_tries, WAIT_FOR_SECOND_TRY)
             self._taking_in = True
         try:
             with self._mutating_index():
@@ -2174,7 +2176,9 @@ class HybridRetrievalEngine:
                     self._embedder is not None and self._embeddings is None):
                 return False
             rows = self._doc_chunk_indices.get(doc.id, [])
+            tree = self._trees.get(doc.id)
             same = ([self._chunks[row] for row in rows] == passages
+                    and (tree is None or tree.nodes[tree.root_id].title == doc.title)  # a tree keeps the title as it was typed
                     and self._doc_title_tokens.get(doc.id, set()) == set(self._tokenize_terms(doc.title)))
             timestamp = self._extract_doc_timestamp(doc.metadata or {})
             if same and timestamp:
@@ -2487,8 +2491,8 @@ class HybridRetrievalEngine:
 
         if self._config.graph:
             try:
-                graph_data, _ = persistence.load_graph(index_name)
-                if graph_data:
+                graph_data, graph_metadata = persistence.load_graph(index_name)
+                if graph_data and graph_metadata.corpus_version == metadata.corpus_version:
                     from .graph_rag import GraphRAG
 
                     with self._index_lock:
@@ -2503,8 +2507,9 @@ class HybridRetrievalEngine:
             or self._config.chunking_strategy != ChunkingStrategy.FIXED
         ):
             try:
-                trees_data, _ = persistence.load_trees(index_name)
-                if trees_data:
+                trees_data, trees_metadata = persistence.load_trees(index_name)
+                # Stopped between saving the passages and the trees, the trees are those of the save before.
+                if trees_data and trees_metadata.corpus_version == metadata.corpus_version:
                     from .hierarchy import DocumentTree
 
                     with self._index_lock:
@@ -3341,7 +3346,7 @@ class HybridRetrievalEngine:
                     if not self._chunks:
                         self.build()
             try:
-                async with self._question():
+                async with self._question(attempt):
                     results = await self._query_once(text, top_k, document_ids, routing_params, on_progress)
                 if attempt:
                     self._last_cache["index_changed"] = "retrieval_retried"
@@ -3359,16 +3364,18 @@ class HybridRetrievalEngine:
             await asyncio.sleep(0.002)
 
     @asynccontextmanager
-    async def _question(self) -> AsyncIterator[None]:
+    async def _question(self, attempt: int = 0) -> AsyncIterator[None]:
         """Keep the next file out of the index until this question has its passages."""
         await self._until_taken_in()
         with self._index_lock:
             self._questions += 1
+            self._second_tries += attempt
         try:
             yield
         finally:
             with self._questions_done:
                 self._questions -= 1
+                self._second_tries -= attempt
                 self._questions_done.notify_all()
 
     async def _query_once(

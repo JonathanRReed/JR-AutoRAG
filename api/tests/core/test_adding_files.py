@@ -6,6 +6,7 @@ import hashlib
 import random
 import shutil
 import threading
+import time
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -17,7 +18,7 @@ from app.core.autotune.setups import live_view
 from app.core.bq_hybrid_retrieval import BQHybridRetrievalEngine
 from app.core.cache import CacheManager
 from app.core.documents import Document, DocumentStore
-from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
+from app.core.hybrid_retrieval import ChunkingStrategy, HybridConfig, HybridRetrievalEngine
 from app.core.persistence import close_disk_caches
 from app.core.postings import WordIndex
 
@@ -200,6 +201,85 @@ def test_a_row_of_files_is_saved_once_and_opens_without_embedding_again(tmp_path
     again = make(store, folder)
     assert again.load_index() and again._embedder.read == []
     assert again.get_chunk_records() == engine.get_chunk_records()
+
+
+def test_a_slow_question_is_answered_while_files_keep_coming(tmp_path, monkeypatch):
+    monkeypatch.setattr(hybrid_retrieval, "WAIT_FOR_QUESTIONS", 0.01)
+
+    class SlowReranker:
+        def predict(self, pairs, **_):
+            time.sleep(0.2)
+            return np.zeros(len(pairs))
+
+    store = DocumentStore(tmp_path / "docs.db")
+    engine = make(store, vectors=False)
+    for number in range(10):
+        store.add(title=f"File {number}", text=f"Quay {number} has a crane.")
+    engine.build()
+    engine._config.use_reranking, engine._reranker = True, SlowReranker()
+    stop, added = threading.Event(), []
+
+    def add() -> None:
+        while not stop.is_set():
+            added.append(store.add(title=f"Tram {len(added)}", text=f"Tram {len(added)} passes the quay."))
+            engine.index_documents([added[-1]])
+            time.sleep(0.005)
+
+    adding = threading.Thread(target=add)
+    adding.start()
+    try:
+        answers = [asyncio.run(engine.query("quay crane", top_k=5)) for _ in range(5)]
+    finally:
+        stop.set()
+        adding.join()
+    assert all(answers) and len(added) > 5
+    engine._config.use_reranking, engine._reranker = False, None
+    assert_like_a_full_build(engine, store)
+
+
+def test_a_title_in_other_letters_reaches_the_overview(tmp_path):
+    store = DocumentStore(tmp_path / "docs.db")
+    engine = make(store, chunking_strategy=ChunkingStrategy.RECURSIVE)
+    doc = store.add(title="contract DRAFT", text="The crane stands on the quay.")
+    engine.build()
+    new = Document(doc.id, "Contract Draft", doc.text, {})
+    store.upsert(new)
+    engine.index_documents([new])
+    tree = engine._trees[doc.id]
+    assert tree.nodes[tree.root_id].title == "Contract Draft"
+
+
+def test_overviews_of_an_earlier_save_are_made_again(tmp_path):
+    store, folder = DocumentStore(tmp_path / "docs.db"), tmp_path / "indexes"
+    engine = make(store, folder, chunking_strategy=ChunkingStrategy.RECURSIVE)
+    store.add(title="Memo", text="The crane stands on the quay.")
+    engine.build()
+    engine.save_index()
+    earlier = {file.name: file.read_bytes() for file in folder.glob("*_trees*")}
+    assert earlier
+    tram = store.add(title="Tram", text="The tram stops beside the market.")
+    engine.index_documents([tram])
+    engine.save_index()
+    for name, content in earlier.items():  # What is left when the app is killed before the overviews are written.
+        (folder / name).write_bytes(content)
+
+    again = make(store, folder, chunking_strategy=ChunkingStrategy.RECURSIVE)
+    assert again.load_index()
+    assert tram.id in again._trees
+
+
+def test_a_half_written_file_goes_with_the_index(tmp_path):
+    store, folder = DocumentStore(tmp_path / "docs.db"), tmp_path / "indexes"
+    engine = make(store, folder)
+    old = store.add(title="Memo", text="The vault is behind the lamp.")
+    engine.build()
+    engine.save_index()
+    half = folder / ".default_chunks.json.x1.tmp"
+    half.write_text("The vault is behind")
+    new = Document(old.id, "Memo", "The vault has moved.", {})
+    store.upsert(new)
+    engine.index_documents([new])
+    assert not half.exists()
 
 
 def test_files_added_all_the_time_are_saved_all_the_same(tmp_path, monkeypatch):
