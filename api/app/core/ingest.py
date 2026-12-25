@@ -418,7 +418,7 @@ class IngestPipeline:
         meta["filesize"] = str(len(content))
         pdf_pages: list[PdfPage] = []
         text, extraction_metadata = self._extract_text_with_metadata(content, meta, pdf_pages)
-        page_texts = [(page.number, page.text) for page in pdf_pages if page.text.strip()]
+        page_texts = [(page.number, page.as_read or page.text) for page in pdf_pages if (page.as_read or page.text).strip()]
         meta.update(extraction_metadata)
         server_read_notes = extraction_metadata.get("read_notes")
         is_office_web = extraction_metadata.get("extraction_method") in _OFFICE_WEB_EXTRACTION_METHODS
@@ -1064,7 +1064,7 @@ class IngestPipeline:
             if mixed_darkline:
                 self._apply_mixed_darkline_pages(pages, mixed_darkline)
         tidy_text_layers(pages)
-        set_edges_apart(pages)
+        edge_list = set_edges_apart(pages)
         if pdf_pages is not None:
             pdf_pages.extend(pages)
 
@@ -1072,6 +1072,7 @@ class IngestPipeline:
             text = "\n\n".join(page.text for page in pages if page.text)
         else:
             text = "\n".join(page.text for page in pages)
+        text = "\n\n".join(part for part in (text, edge_list) if part)
         engines = list(
             dict.fromkeys(
                 eng

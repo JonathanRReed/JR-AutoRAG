@@ -601,9 +601,18 @@ def test_a_running_head_with_the_page_number_in_it_is_kept_once():
     assert left_out == {1: ["Page 1 of 9 Fileid: rates.pdf 4 Feb", "Rates (2025) 15"]}
 
 
-@pytest.mark.parametrize("line", ["715", "- 715 -", "Page 66 of 120", "66 of 120"])
+@pytest.mark.parametrize("line", ["1", "- 715 -", "Page 66 of 120", "66 of 120"])
 def test_the_page_number_of_an_excerpt_is_not_text(line: str):
     assert darkline.lines_left_out({1: f"Rates are due in May\n{line}"}, {1: "Rates are due in May"}) == {}
+
+
+def test_a_number_that_may_be_a_value_is_kept():
+    assert darkline.lines_left_out({1: "Rates are due in May\nTotal due\n1250"}, {1: "Rates are due in May\nTotal due"}) == {1: ["1250"]}
+    for line in ("{}", "Invoice {}", "Tax invoice number {}"):
+        start = 1000 if line == "{}" else 100
+        ours = {n: f"{line.format(start + n)}\nBody text {n}." for n in range(1, 6)}
+        given = {n: f"Body text {n}." for n in ours}
+        assert darkline.lines_left_out(ours, given) == {n: [line.format(start + n)] for n in ours}
 
 
 @pytest.mark.parametrize(("first", "second"), [("2024", "2025"), ("$1", "$2"), ("$ 5", "$ 6"), ("10 \u20ac", "11 \u20ac"), ("\u20b91", "\u20b92"), ("5\u00a2", "6\u00a2"), ("Report 2024", "Report 2025"), ("5%", "6%"), ("Section 3", "Section 4")])

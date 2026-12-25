@@ -6,9 +6,11 @@
 
 The title of a report, a page number or a licence line at the top or bottom of each page used to stand in the middle of the text, often in the middle of a sentence.
 
-- **Such lines are set apart, not thrown away.** They may hold the date of a report. Each one stands once, with its pages, in a list at the end of the document, and search still finds it. A bare page number is dropped.
-- **Free space on the page decides.** A line must stand near the edge with space between it and the text, and be no larger than a title. In a PDF with three or more pages of text it must also come back at the same height on another page.
-- **Headings, table rows and list items stay in place** when the optional Darkline reader marks them, even if they are on every page. The built-in reader doesn't know what a heading or a table row is, so there one of them can end up in the list. Sideways pages and scans are not changed.
+- **Such lines are set apart, not thrown away.** They may hold the date of a report. Each one stands in a list at the end of the document, with its pages and beside the lines it stood with, and search still finds it. Only a number that is that of its own page is left out. A line whose number goes up by one through more than 20 pages is listed with its first and its last page.
+- **Free space on the page decides.** A line must stand near the edge with space between it and the text, and be no larger than a title. In a PDF with three or more pages of text it must also come back at the same height on another page, and from ten pages on, on two others.
+- **In a file of one or two pages the app is careful,** because there is little to compare. A line leaves the text only when it is small, looks like a licence line, a web address or a page number, repeats the title, or stands on a page cut out of a longer document. So some running heads stay in the text there.
+- **Headings, table rows, amounts that differ and list items stay in place.** With the built-in reader a table row is known by its columns, so a row in one piece can still end up in the list. Sideways pages, scans and pages with a drawing inside a drawing are not changed.
+- **Darkline: a number alone at the top or bottom of a page is kept** unless it is the number of the page. It could be a total.
 - **A PDF uploaded before this change keeps its old text.** Delete it and upload it again.
 
 ### Optional Darkline reader for typed PDF pages

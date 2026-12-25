@@ -53,6 +53,12 @@ _ONLY_A_NUMBER_RE = re.compile(r"[\s|]*(?:([-\u2013\u2014])\s*(\d{1,5})\s*\1|\[(
 _HEAD_WORD = r"(?:[(\[]?[^\W\d_]{4,}[)\]]?|\((?:19|20)\d\d\))"  # Not "USD", "kg" or "May".
 _NUMBER_THEN_HEAD_RE = re.compile(rf"\s*(\d{{1,5}})(?:\s*\||\s)\s*(?={_HEAD_WORD}\s)")
 _HEAD_THEN_NUMBER_RE = re.compile(rf"(?:^|\s){_HEAD_WORD}(?:\s*\||\s)\s*(\d{{1,5}})$")
+_BETWEEN_DASHES_RE = re.compile(r"\s*([-\u2013\u2014])\s*\d{1,5}\s*\1\s*")
+# A word before a number that says what is counted, and that is not the page.
+_COUNTED_THING_RE = re.compile(
+    r"\b(?:invoice|receipt|order|ticket|case|claim|policy|account|item|exhibit|form|number|nummer|rechnung|file|batch|lot"
+    r"|unit|room|apartment|table|figure|section|chapter|question|employee|patient|customer|client)\s*\d+\s*$", re.IGNORECASE
+)
 # A page number stands in one of this many lines at the top or the bottom.
 _LINES_AT_AN_END = 3
 _LONGEST_HEAD_END = 200
@@ -562,8 +568,8 @@ def _page_number(line: str) -> tuple[int, str] | None:
 def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
     """By page and line, what is left of a line that holds the number of its page. Nothing, when that is all it is.
 
-    A number that goes up with the page is one, and so is a number alone at the top or the bottom. A year is not:
-    "2024" over one page and "2025" over the next say something.
+    A number that is that of the page, or goes up with it over several pages, is one. "Invoice 101" on one page and
+    "Invoice 102" on the next say something, and so do years and other numbers over a thousand.
     """
     result: dict[tuple[int, str], str] = {}
     moving: dict[tuple[str, int], set[tuple[int, str]]] = {}
@@ -577,11 +583,13 @@ def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
                 continue
             if found := _page_number(line):
                 value, rest = found
-                if not rest and (value == number or place in (0, len(lines) - 1)):
+                if not rest and (value == number or _BETWEEN_DASHES_RE.fullmatch(line)):
                     result[number, line] = ""
+                if value != number and (value >= 1000 or _COUNTED_THING_RE.search(line)):
+                    continue
                 moving.setdefault((rest, value - number), set()).add((number, line))
     for (rest, _), places in moving.items():
-        if len({number for number, _ in places}) >= (_PAGES_WITH_HEAD if rest else 2):
+        if len({number for number, _ in places}) >= _PAGES_WITH_HEAD:
             result.update(dict.fromkeys(places, rest))
     return result
 
