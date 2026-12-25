@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### A question no longer reads the whole library
+
+- **Overviews come only from documents the search found, and only when RAPTOR is on.** When the app judged that a search had found too little, it added an overview of every document in the library, even with RAPTOR off. All of them were sent to the answering model. With 400 short files that was about 390,000 letters for one question, and it is about 35,000 now. A question about the library as a whole is now answered from the passages the search finds.
+
 ### Small search models, and a start that does not wait for them
 
 - **Search can run without PyTorch.** Settings offers small embedding models (Bekko a8m and a25m, Granite 97M) and rerankers (Ettin, English only) that run on ONNX Runtime. Their files are pinned by revision, size and SHA-256 and checked before they are loaded. The settings still start with EmbeddingGemma 2 and the MiniLM reranker, and saved choices stay as they are.

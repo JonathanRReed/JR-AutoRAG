@@ -931,16 +931,13 @@ class Orchestrator:
         document_ids: list[str] | None,
         base_chunks: list,
     ) -> list:
-        """RAPTOR-style retrieval: add overview summaries to leaf chunks.
-
-        Retrieves high-level summaries from document hierarchy trees
-        to provide context alongside granular chunks.
-        """
+        """Overviews of the documents that ``base_chunks`` come from, never of the whole library."""
         from .gatherer import EvidenceChunk
         enhanced_chunks = []
 
-        for doc_id, tree in self._document_trees.items():
-            if document_ids and doc_id not in document_ids:
+        for doc_id in dict.fromkeys(chunk.doc_id for chunk in base_chunks):
+            tree = self._document_trees.get(doc_id)
+            if tree is None or (document_ids and doc_id not in document_ids):
                 continue
 
             root = tree.get_node(tree.root_id)
@@ -2494,13 +2491,9 @@ class Orchestrator:
 
         rerank_enabled = False
 
-        cfg_use_raptor = bool(getattr(cfg_retrieval, "raptor", False))
         cfg_use_graph = bool(getattr(cfg_retrieval, "graph", False))
-        base_use_raptor = (
-            learned_route.decision == RouteDecision.RAPTOR
-            or cfg_use_raptor
-            or (budget_plan.use_raptor and bool(self._document_trees))
-        )
+        # Only the setting switches overviews on. They cost time and letters in every call to the model.
+        base_use_raptor = bool(getattr(cfg_retrieval, "raptor", False))
         base_use_graph = (
             learned_route.decision == RouteDecision.GRAPH
             or cfg_use_graph
@@ -2847,13 +2840,10 @@ class Orchestrator:
                     step.dense_k = int(step.dense_k * widen_factor)
                     step.sparse_k = int(getattr(step, 'sparse_k', step.dense_k) * widen_factor)
                 iteration_details["new_dense_k"] = plan.steps[0].dense_k if plan.steps else 0
-                if not use_raptor and self._document_trees:
-                    use_raptor = True
-                    iteration_details["policy_enable_raptor"] = True
                 if not use_graph and self._graph_rag is not None:
                     use_graph = True
                     iteration_details["policy_enable_graph"] = True
-                if self._document_trees and iteration_details.get("raptor_chunks_added") is None:
+                if use_raptor and self._document_trees and iteration_details.get("raptor_chunks_added") is None:
                     try:
                         raptor_chunks = await self._retrieve_with_raptor(
                             current_query, document_ids, iteration_chunks
