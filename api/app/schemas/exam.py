@@ -17,7 +17,9 @@ class _Request(BaseModel):
 
 
 class BuildRequest(_Request):
-    target: int = Field(default=150, ge=10, le=600, description="Questions the exam should hold when it is done.")
+    target: int | None = Field(
+        default=None, ge=10, le=600,
+        description="Questions the exam should hold when it is done. Leave it out to go on with a build that stopped, or for 150.")
     minutes: float = Field(default=60, gt=0, le=720)
 
 
@@ -117,6 +119,8 @@ class SealedState(BaseModel):
 class ExamOverview(BaseModel):
     counts: Counts
     sealed: SealedState
+    unfinished: str = Field(
+        description="Set when a build stopped before it was done, also in an earlier run. POST /exam/build with no target goes on.")
     model: str | None
     model_note: str
     model_calls: int = Field(description="Calls to the local model since the exam was started.")

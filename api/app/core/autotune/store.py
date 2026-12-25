@@ -25,7 +25,7 @@ from .spans import Span
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
-    document_id TEXT PRIMARY KEY, content_sha256 TEXT NOT NULL, side TEXT
+    document_id TEXT PRIMARY KEY, content_sha256 TEXT NOT NULL, trust TEXT NOT NULL, access TEXT NOT NULL, side TEXT
 );
 CREATE TABLE IF NOT EXISTS passages (
     document_id TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
@@ -119,10 +119,9 @@ class Changes:
     added: list[str] = field(default_factory=list)
     replaced: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
-    # Questions deleted with their document, set aside because their words are gone, and kept in changed documents.
+    # Questions deleted with their document, and set aside because their words are gone.
     deleted: int = 0
     set_aside: int = 0
-    kept: int = 0
 
 
 class ExamStore:
@@ -313,6 +312,9 @@ class ExamStore:
             conn.executemany("UPDATE documents SET side = ? WHERE document_id = ?", [(side, d) for d in document_ids])
             return side
 
+    def sides(self) -> dict[str, str | None]:
+        return {r["document_id"]: r["side"] for r in self._rows("SELECT document_id, side FROM documents")}
+
     def retire_sealed(self) -> int:
         """The sealed questions have been used up. They become practice, and documents are split afresh."""
         with self.writing() as conn:
@@ -326,32 +328,50 @@ class ExamStore:
     def document_ids(self) -> set[str]:
         return {r["document_id"] for r in self._rows("SELECT document_id FROM documents")}
 
-    def follow(self, digests: dict[str, str], busy: Iterable[str] = ()) -> Changes:
+    def follow(
+        self, digests: dict[str, str], busy: Iterable[str] = (), standing: dict[str, tuple[str, str]] | None = None
+    ) -> Changes:
         """Move the exam to the documents as they are now.
 
         ``digests`` maps each usable document id to the hash of its text. A
         document that is not in it was deleted, or is withheld, and goes the
         same way. ``busy`` documents are still being processed and wait.
+        ``standing`` holds each document's trust level and a hash of its access
+        rule. When trust was taken away or the rule changed, everything written
+        from the document goes too, and it starts again as a new one.
         """
+        standing = standing or {}
+
+        def withdrawn(row: sqlite3.Row) -> bool:
+            trust, access = standing.get(row["document_id"], ("", ""))
+            # New text always loses its trust. That is a replacement, not a decision about the document.
+            same_text = row["content_sha256"] == digests[row["document_id"]]
+            return row["access"] != access or (same_text and row["trust"] == "verified" != trust)
+
         changes = Changes()
         with self.writing() as conn:
-            known = {r["document_id"]: r["content_sha256"] for r in conn.execute("SELECT * FROM documents")}
-            changes.removed = [d for d in known if d not in digests and d not in set(busy)]
+            waiting = set(busy)
+            known = {r["document_id"]: r for r in conn.execute("SELECT * FROM documents")}
+            changes.removed = [d for d, r in known.items() if d not in waiting and (d not in digests or withdrawn(r))]
             if changes.removed:
                 changes.deleted = self.forget(changes.removed)
             for document_id, digest in digests.items():
-                if document_id not in known:
+                now = (digest, *standing.get(document_id, ("", "")))
+                if document_id not in known or document_id in changes.removed:
                     changes.added.append(document_id)
-                    conn.execute("INSERT INTO documents VALUES (?, ?, NULL)", (document_id, digest))
-                elif known[document_id] != digest:
+                    conn.execute("INSERT INTO documents VALUES (?, ?, ?, ?, NULL)", (document_id, *now))
+                    continue
+                conn.execute("UPDATE documents SET content_sha256 = ?, trust = ?, access = ? WHERE document_id = ?",
+                             (*now, document_id))
+                if known[document_id]["content_sha256"] != digest:
                     changes.replaced.append(document_id)
-                    conn.execute("UPDATE documents SET content_sha256 = ? WHERE document_id = ?", (digest, document_id))
                     for table in ("passages", "ruled_out"):  # Both go by position in the old text.
                         conn.execute(f"DELETE FROM {table} WHERE document_id = ?", (document_id,))
-                    # The new text may answer what it did not answer before.
-                    conn.execute(
-                        "UPDATE questions SET status = 'needs_checking' WHERE status = 'active' AND answerable = 0 "
-                        "AND held_out = 0 AND origin_document_id = ?", (document_id,))
+            if changes.added or changes.replaced:
+                # New text may answer what had no answer before.
+                conn.execute(
+                    "UPDATE questions SET status = 'needs_checking', reason = 'Your documents changed and may answer it. "
+                    "It is checked at the next build or comparison.' WHERE status = 'active' AND answerable = 0")
         if changes.removed:
             self._flush()
         return changes

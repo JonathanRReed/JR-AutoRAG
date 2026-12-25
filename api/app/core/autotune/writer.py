@@ -72,7 +72,9 @@ def sample_passages(
         used.setdefault(document_id, []).append((start, end))
     whole = Originals()
     originals = [s for s in sources if whole.add(s.text)]
-    cap = min(MAX_PER_DOCUMENT, max(1, -(-2 * wanted // max(1, len(originals)))))
+    # Counts what was taken before, or a second build would find every document already full.
+    total = wanted + sum(len(used.get(s.id, [])) for s in originals)
+    cap = min(MAX_PER_DOCUMENT, max(1, -(-2 * total // max(1, len(originals)))))
     piles: list[tuple[Source, list[tuple[int, int]]]] = []
     for source in originals:
         have = used.get(source.id, [])

@@ -63,7 +63,8 @@ def _told_plainly() -> Iterator[None]:
 
 
 def get_exam(container: ServiceContainer = Depends(get_container)) -> Exam:
-    return container.exam
+    """The exam as the documents are now. Every route gets it here, so none can answer from withdrawn text."""
+    return container.exam.keep_in_step()
 
 
 def _job(job: Job) -> JobView:
@@ -127,7 +128,7 @@ def overview(exam: Exam = Depends(get_exam)) -> ExamOverview:
     active = [q for q in everything if q.status == "active"]
     sealed = [q for q in active if q.split == "sealed" and q.answerable]
     sealed_documents = len(set(clusters(sealed)))
-    short_of = too_small(len(sealed), sealed_documents) or ""
+    short_of = exam.unfinished() or too_small(len(sealed), sealed_documents) or ""
     calls = exam.store.get("model_calls", 0)
     written = sum(q.source != "user" for q in everything)
     basis = Counter(q.source for q in active)
@@ -148,7 +149,7 @@ def overview(exam: Exam = Depends(get_exam)) -> ExamOverview:
             ready=not short_of,
             short_of=short_of, luck=LUCK,
         ),
-        model=name, model_note=model_note, model_calls=calls,
+        unfinished=exam.unfinished(), model=name, model_note=model_note, model_calls=calls,
         model_seconds=round(exam.store.get("model_seconds", 0), 1),
         model_calls_per_question=round(calls / written, 2) if written and calls else None,
         passages_skipped=exam.store.skipped_passages(),

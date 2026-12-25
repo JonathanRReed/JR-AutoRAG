@@ -25,7 +25,7 @@ def scripted(container, model, monkeypatch):
     """An exam whose searches are scripted: ``place(setup, question)`` is the rank of the right passage, 0 for a miss."""
     ids = fill(container, 60, facts=1)
     store = container.exam.store
-    container.exam._follow(container.exam.sources())
+    container.exam._follow()
     for i, document_id in enumerate(ids):
         text = container.document_store.get(document_id).text
         quote = text[: text.index(".") + 1]
