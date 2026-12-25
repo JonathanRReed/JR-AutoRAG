@@ -188,7 +188,9 @@ class RemoteEmbeddingClient:
     ):
         inputs = [texts] if isinstance(texts, str) else list(texts)
 
-        headers = {"Authorization": f"Bearer {self.api_key}"}
+        from .providers import bearer
+
+        headers = {"Authorization": bearer(self.api_key)}
         payload = {"model": self.model, "input": inputs}
         client = self._get_client()
         response = client.post(
@@ -1085,6 +1087,7 @@ class HybridRetrievalEngine:
             )}
             previous_trouble = dict(self._model_trouble)
             embedder_was_missing = self._embedder is None
+            previous_api_key = getattr(self._embedder, "api_key", None)
             rebuild_needed = self._requires_rebuild(config)
             graph_enabled = config.graph and not previous.graph
             raptor_enabled = config.raptor and not previous.raptor
@@ -1156,8 +1159,10 @@ class HybridRetrievalEngine:
             self.build()
             return True
 
-        # A document added while the model was missing drops every vector.
-        model_is_back = embedder_was_missing and self._embedder is not None
+        # A document added while the model was missing, or refused its key, drops every vector.
+        model_is_back = self._embedder is not None and (
+            embedder_was_missing or getattr(self._embedder, "api_key", None) != previous_api_key
+        )
         if model_is_back and rebuild is not False and self._chunks and self._embeddings is None:
             self.build()
             return True
