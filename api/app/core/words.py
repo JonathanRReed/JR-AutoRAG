@@ -7,8 +7,6 @@ import unicodedata
 from functools import lru_cache
 
 _ASCII_WORDS = re.compile(r"[a-z0-9]+")
-# A soft hyphen shows where a word may break, but many PDFs use it as a real one. So the word counts whole and in parts.
-_SOFT_HYPHENS = re.compile("[^\\W_]+(?:\u00ad[^\\W_]+)+")
 # Accents of Latin, Greek and Cyrillic letters, the short vowels of Arabic and Hebrew, and the Arabic stretch sign.
 # People often leave them out when they type a question.
 _LEFT_OUT = re.compile("[\u0300-\u036f\u0591-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7\u0610-\u061a\u0640\u064b-\u065f\u0670]")
@@ -17,10 +15,18 @@ _JOINED = "\u0e00-\u0eff\u1000-\u109f\u1100-\u11ff\u1780-\u17ff\u3040-\u30ff\u34
 
 
 @lru_cache(maxsize=1)
-def _patterns() -> tuple[re.Pattern[str], re.Pattern[str]]:
-    """Words, and runs of joined letters in them. Vowel signs belong to the letter before, but Python's ``\\w`` leaves them out."""
+def _patterns() -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
+    """Words, runs of joined letters in them, and words with soft hyphens.
+
+    Vowel signs belong to the letter before, but Python's ``\\w`` leaves them out.
+    """
     signs = "".join(chr(code) for code in range(0x0300, 0xfe30) if unicodedata.category(chr(code)) in ("Mn", "Mc"))
-    return re.compile(rf"(?:[^\W_]|[{signs}])+"), re.compile(rf"[{_JOINED}]+|[^{_JOINED}]+")
+    letter = rf"(?:[^\W_]|[{signs}\u200c\u200d])"
+    return (
+        re.compile(rf"(?:[^\W_]|[{signs}])+"),
+        re.compile(rf"[{_JOINED}]+|[^{_JOINED}]+"),
+        re.compile(rf"(?<!{letter}){letter}+(?:\u00ad+{letter}+)+"),
+    )
 
 
 @lru_cache(maxsize=1)
@@ -41,10 +47,12 @@ def _signs() -> dict[int, str]:
 def words(text: str) -> list[str]:
     if text.isascii():
         return _ASCII_WORDS.findall(text.lower())
-    text = _SOFT_HYPHENS.sub(lambda word: f"{word[0].replace(chr(0xad), '')} {word[0]}", text)
+    found, parts, broken = _patterns()
+    if "\u00ad" in text:
+        # It shows where a word may break, but many PDFs use it as a real hyphen. So the word counts whole and in parts.
+        text = broken.sub(lambda word: f"{word[0].replace(chr(0xad), '')} {word[0]}", text)
     plain = unicodedata.normalize("NFKD", text.translate(_signs())).casefold()
     text = unicodedata.normalize("NFC", _LEFT_OUT.sub("", plain))
-    found, parts = _patterns()
     return [word for run in found.findall(text) for part in parts.findall(run) for word in _pairs(part)]
 
 
