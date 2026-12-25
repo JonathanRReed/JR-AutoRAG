@@ -51,6 +51,7 @@ from .routers import (
     config,
     documents,
     evaluation,
+    exam,
     experiments,
     health,
     install,
@@ -65,9 +66,17 @@ from .routers import (
 )
 from .rescreen import report_legacy_documents
 from .routers import retention as retention_routes
-from .services import get_container
+from .services import ServiceContainer, get_container
 
 logger = logging.getLogger(__name__)
+
+
+def forget_deleted_in_exam(container: ServiceContainer) -> None:
+    """A version without the exam may have deleted documents. Their quotes go at startup, not at the next look at the exam."""
+    try:
+        container.exam.forget_deleted()
+    except Exception:
+        logger.warning("Could not remove deleted documents from the exam", exc_info=True)
 
 
 @asynccontextmanager
@@ -96,6 +105,8 @@ async def lifespan(app: FastAPI):
         report_legacy_documents(container.document_store, get_audit_log())
     except Exception:
         logger.warning("Could not list documents stored by 0.1.0", exc_info=True)
+
+    forget_deleted_in_exam(container)
 
     logger.info("Security Configuration:")
     logger.info(f"  Allowed Origins: {get_allowed_origins()}")
@@ -171,6 +182,10 @@ async def lifespan(app: FastAPI):
         action=AuditAction.SYSTEM,
         details={"event": "shutdown"},
     ))
+
+    logger.info("Stopping the exam...")
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(container.exam.close)
 
     logger.info("Stopping model loading and dropping the engine...")
     try:
@@ -249,6 +264,10 @@ app.include_router(
 )
 app.include_router(
     experiments.router,
+    dependencies=[Depends(verify_api_key)],
+)
+app.include_router(
+    exam.router,
     dependencies=[Depends(verify_api_key)],
 )
 app.include_router(

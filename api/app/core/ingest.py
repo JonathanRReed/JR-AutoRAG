@@ -58,6 +58,7 @@ from .pdf_pages import (
     reading_report,
     reading_warnings,
     text_score,
+    tidy_text_layers,
 )
 from .prompt_guard import ThreatLevel, sanitize_at_ingest
 from .retrieval import RetrievalEngine
@@ -913,6 +914,7 @@ class IngestPipeline:
         with pdf_read_session(content):
             pages = self._extract_pdf_pages(content)
             pages = router.read(content, pages)
+        tidy_text_layers(pages)
         if pdf_pages is not None:
             pdf_pages.extend(pages)
 
