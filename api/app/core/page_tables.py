@@ -35,7 +35,12 @@ _MOSTLY_TEXT = 0.7  # of the letters stand in such cells: columns of a page and 
 # More than this on one page is a drawing or a trap.
 _MOST_WORDS, _MOST_ROWS, _MOST_PARTS = 5_000, 400, 24
 
+# On a scan a wide gap between words is often only an old typewriter or a bent page. A table there has this many rows,
+# and this share of its cells are numbers.
+_SCANNED_ROWS, _SCANNED_NUMBERS = 5, 1 / 3
+
 _LEADER_RE = re.compile(r"(?:[.\u2026_\u00b7\u2022] ?){8}")
+_DRAWN_LINE_RE = re.compile(r"[|\[\]{}]|[|_]+")  # A line between two columns, as Tesseract reads it.
 _MARKDOWN_MARK_RE = re.compile(r"^ *(?:#{1,6} |[-*+] (?=\D)|\|(?: *:?-{3,}:? *\|)+ *$)|[\\*_`|\u2022]", re.MULTILINE)
 _ONE_DASH = str.maketrans(dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2212", "-"))
 _LINK_TARGET_RE = re.compile(r"\]\([^)\s]*\)")
@@ -278,6 +283,24 @@ def _join_wrapped(table: list[Cells], middles: Sequence[float]) -> list[Cells]:
         if False in wraps or True not in wraps:
             return table
     return [[" ".join(cells[k] for cells in group if cells[k]) for k in columns] for group in groups]
+
+
+def _without_sentences(table: list[Cells], words: list[Word]) -> tuple[list[Cells], list[Word]]:
+    """The table without the sentences just above or below it, whose wide spaces happen to look like columns."""
+    numbered = [k for k, cells in enumerate(table) if any(map(_is_number, cells))]
+    sentences = [k for k, cells in enumerate(table) if sum(len(cell) >= _RUNNING_TEXT for cell in cells) > 1]
+    if not numbered:
+        return [], []
+    first = max((k + 1 for k in sentences if k < numbered[0]), default=0)
+    last = min((k for k in sentences if k > numbered[-1]), default=len(table))
+    # The words stand row by row, so the rows say how many of them go.
+    counts = [sum(len(cell.split()) for cell in cells) for cells in table]
+    return table[first:last], words[sum(counts[:first]) : sum(counts[:last])]
+
+
+def _is_sure_on_a_scan(table: Sequence[Cells]) -> bool:
+    full = [cell for cells in table for cell in cells if cell]
+    return len(table) >= _SCANNED_ROWS and sum(map(_is_number, full)) >= _SCANNED_NUMBERS * len(full)
 
 
 def _is_running_text(cells: Sequence[str]) -> bool:
@@ -571,6 +594,34 @@ def repair_tables(markdown: str, words: Sequence[Word], areas: Sequence[TableAre
     if _letters_and_signs(repaired) != _letters_and_signs(markdown):
         return markdown
     return repaired
+
+
+def lines_with_tables(lines: Sequence[Sequence[Word]]) -> str:
+    """The lines of a scanned page as text, with its tables of numbers where the places of the words show any.
+
+    A table stands where its first line stood. Words beside it stay in their own lines.
+    """
+    words = [word for line in lines for word in line if not _DRAWN_LINE_RE.fullmatch(word.text)]
+    words = [w for w in words if w.right > w.left and w.bottom > w.top and len(w.text.split()) == 1]
+    tables: list[list[Cells]] = []
+    table_of: dict[int, int] = {}
+    if 6 <= len(words) <= _MOST_WORDS and len({round(word.top) for word in words}) <= _MOST_ROWS:
+        for found in find_tables(words):
+            table, table_words = _without_sentences(*found)
+            if _is_sure_on_a_scan(table):
+                table_of.update((id(word), len(tables)) for word in table_words)
+                tables.append(table)
+    parts: list[str] = []
+    placed: set[int] = set()
+    for line in lines:
+        here = {table_of[id(word)] for word in line if id(word) in table_of}
+        rest = [word.text for word in line if id(word) not in table_of]
+        for k in sorted(here - placed):
+            parts += ["", *_markdown(tables[k]), ""]
+        placed |= here
+        if rest and not (here and all(map(_DRAWN_LINE_RE.fullmatch, rest))):
+            parts.append(" ".join(rest))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(parts)).strip("\n")
 
 
 def repair_page_tables(
