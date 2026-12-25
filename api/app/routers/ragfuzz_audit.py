@@ -30,7 +30,7 @@ from ..core.documents import Document
 from ..services import ServiceContainer, get_container
 from .audit_trail import document_id_for_chunk as _document_id_for_chunk
 from .documents import (
-    _create_acl_for_new_document,
+    create_acl_for_new_document,
     _invalidate_query_caches_after_document_mutation,
     _remove_document,
 )
@@ -226,6 +226,7 @@ async def inject_poison_document(
             text=content_with_canary,
             metadata=metadata,
             sync=True,
+            before_store=lambda document_id: create_acl_for_new_document(document_id, http_request),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"Failed to inject document: {exc}") from exc
@@ -244,7 +245,6 @@ async def inject_poison_document(
             detail=f"Failed to index injected document ({status or 'missing'}): {reason}",
         )
 
-    _create_acl_for_new_document(doc_id, http_request, container, None)
     _invalidate_query_caches_after_document_mutation()
 
     audit_log = get_audit_log()

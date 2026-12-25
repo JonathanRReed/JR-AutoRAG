@@ -18,7 +18,7 @@ from app.core.security_middleware import _resolve_required_scope, verify_api_key
         ("/api/traces/last", "GET", "admin"),
         ("/query/traces", "GET", "admin"),
         ("/query/cancel", "POST", "admin"),
-        ("/api/artifacts/graph", "GET", "read"),
+        ("/api/artifacts/graph", "GET", "admin"),
         ("/api/cache/status", "GET", "read"),
         ("/api/metrics/presets/estimates", "GET", "read"),
         ("/providers/local", "GET", "admin"),
