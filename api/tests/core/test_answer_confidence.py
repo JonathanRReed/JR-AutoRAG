@@ -162,3 +162,30 @@ async def test_orchestrator_reports_skipped_headings_in_confidence(pipeline):
     assert result["confidence"]["support"] == "supported"
     assert result["confidence"]["statements_skipped"] == 1
     assert "1 short line or heading was not checked." in result["confidence"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_truncated_reply_keeps_text_marks_not_checked_and_skips_cache(pipeline):
+    class TruncatedProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.last_finish_reason = "length"
+
+        async def chat(self, messages, **kwargs):
+            self.calls += 1
+            return "Refunds are approved by the finance"
+
+    provider = TruncatedProvider()
+    pipeline._provider = provider
+    first = await pipeline.answer(QUESTION)
+
+    assert "Refunds are approved by the finance" in first["answer"]
+    assert "cut off at the length limit" in first["answer"].lower()
+    assert first["metrics"]["truncated"] is True
+    assert first["confidence"]["support"] == "not_checked"
+    assert first["metrics"]["cache_write_skipped"] == "truncated"
+
+    # Must not be served from cache on a repeat call.
+    second = await pipeline.answer(QUESTION)
+    assert not second.get("from_cache")
+    assert provider.calls == 2

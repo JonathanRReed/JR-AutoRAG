@@ -411,6 +411,16 @@ class LLMProvider:
     def __init__(self, base_url: str, default_model: str | None = None) -> None:
         self.base_url = str(base_url).rstrip("/")
         self.default_model = default_model
+        self._finish_reason_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+            f"provider_finish_reason_{id(self)}", default=None
+        )
+
+    @property
+    def last_finish_reason(self) -> str | None:
+        return self._finish_reason_var.get()
+
+    def _set_finish_reason(self, reason: Any) -> None:
+        self._finish_reason_var.set(str(reason).strip().lower() if reason else None)
 
     async def chat(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> str:
         raise NotImplementedError
@@ -460,6 +470,10 @@ class _HTTPProvider(LLMProvider):
     ) -> AsyncIterator[str]:
         """Stream OpenAI-compatible Server-Sent Events (SSE) chat completions."""
         url = f"{self.base_url}{path}"
+        self._set_finish_reason(None)
+        saw_done = False
+        saw_choice = False
+        finish_reason: str | None = None
         try:
             timeout = _build_timeout(_get_timeout("JR_PROVIDER_STREAM_TIMEOUT", DEFAULT_STREAM_TIMEOUT))
             async with get_client() as client, client.stream(
@@ -483,6 +497,7 @@ class _HTTPProvider(LLMProvider):
                     data_str = stripped[5:].strip()
                     if not data_str or data_str == "[DONE]":
                         if data_str == "[DONE]":
+                            saw_done = True
                             break
                         continue
                     try:
@@ -492,12 +507,34 @@ class _HTTPProvider(LLMProvider):
                     err_msg = _extract_stream_error(data)
                     if err_msg:
                         raise ProviderError(f"{error_prefix} stream error: {err_msg}")
-                    choices = data.get("choices") or []
-                    if choices:
-                        delta = choices[0].get("delta") or {}
-                        content = delta.get("content") or ""
-                        if content:
-                            yield content
+                    choices = data.get("choices")
+                    if isinstance(choices, list) and choices:
+                        first = choices[0]
+                        if not isinstance(first, dict):
+                            raise ProviderError(f"{error_prefix} returned an invalid choice.")
+                        saw_choice = True
+                        if first.get("finish_reason") is not None:
+                            finish_reason = str(first["finish_reason"])
+                        delta = first.get("delta")
+                        if delta is not None:
+                            if not isinstance(delta, dict):
+                                raise ProviderError(f"{error_prefix} returned an invalid delta.")
+                            content = delta.get("content")
+                            if isinstance(content, str) and content:
+                                yield content
+                            elif isinstance(content, list):
+                                joined = "".join(
+                                    part["text"]
+                                    for part in content
+                                    if isinstance(part, dict) and isinstance(part.get("text"), str)
+                                )
+                                if joined:
+                                    yield joined
+            if not saw_done:
+                raise ProviderError(f"{error_prefix} stream ended before [DONE].")
+            if not saw_choice:
+                raise ProviderError(f"{error_prefix} stream returned no choices.")
+            self._set_finish_reason(finish_reason)
         except httpx.HTTPStatusError as exc:
             raise ProviderError(f"{error_prefix} error {exc.response.status_code}: {exc}") from exc
         except httpx.HTTPError as exc:
@@ -586,6 +623,7 @@ class OllamaProvider(_HTTPProvider):
             raise ProviderError("Ollama returned invalid JSON.") from exc
 
     async def chat(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> str:
+        self._set_finish_reason(None)
         model = kwargs.get("model") or self.default_model or "qwen3.5:4b"
         messages = list(messages)
         payload = {
@@ -595,9 +633,12 @@ class OllamaProvider(_HTTPProvider):
             **self._controls(kwargs, (message.get("content") or "" for message in messages)),
         }
         data = await self._post("/api/chat", payload)
-        return _extract_ollama_chat_content(data)
+        content = _extract_ollama_chat_content(data)
+        self._set_finish_reason(data.get("done_reason"))
+        return content
 
     async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any):
+        self._set_finish_reason(None)
         model = kwargs.get("model") or self.default_model or "qwen3.5:4b"
         messages = list(messages)
         payload = {
@@ -608,6 +649,8 @@ class OllamaProvider(_HTTPProvider):
         }
         url = f"{self.base_url}/api/chat"
         headers = self._get_headers()
+        saw_done = False
+        done_reason: Any = None
         try:
             timeout = _build_timeout(_get_timeout("JR_PROVIDER_STREAM_TIMEOUT", DEFAULT_STREAM_TIMEOUT))
             async with get_client() as client, client.stream(
@@ -621,26 +664,39 @@ class OllamaProvider(_HTTPProvider):
                         data = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(data, dict):
+                        raise ProviderError("Ollama returned an invalid reply.")
                     err_msg = _extract_stream_error(data)
                     if err_msg:
                         raise ProviderError(f"Ollama stream error: {err_msg}")
-                    message = data.get("message") or {}
-                    content = message.get("content") or ""
-                    if content:
-                        yield content
                     if data.get("done") is True:
+                        saw_done = True
+                        done_reason = data.get("done_reason")
+                        content = _message_text(data.get("message"), "Ollama returned no reply message.")
+                        if content:
+                            yield content
                         break
+                    if "message" in data:
+                        content = _message_text(data.get("message"), "Ollama returned no reply message.")
+                        if content:
+                            yield content
+            if not saw_done:
+                raise ProviderError("Ollama stream ended before completion.")
+            self._set_finish_reason(done_reason)
         except httpx.HTTPStatusError as exc:
             raise ProviderError(f"Provider error {exc.response.status_code}: {exc}") from exc
         except httpx.HTTPError as exc:
             raise ProviderError(f"Provider request failed ({type(exc).__name__}): {exc}") from exc
 
     async def complete(self, prompt: str, **kwargs: Any) -> str:
+        self._set_finish_reason(None)
         model = kwargs.get("model") or self.default_model or "qwen3.5:4b"
         payload = {"model": model, "prompt": prompt, "stream": False,
                    **self._controls(kwargs, [prompt])}
         data = await self._post("/api/generate", payload)
-        return _extract_ollama_generate_text(data)
+        text = _extract_ollama_generate_text(data)
+        self._set_finish_reason(data.get("done_reason"))
+        return text
 
 
 class OllamaCloudProvider(OllamaProvider):
@@ -694,6 +750,7 @@ class OllamaCloudProvider(OllamaProvider):
 
 class LMStudioProvider(_HTTPProvider):
     async def chat(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> str:
+        self._set_finish_reason(None)
         model = kwargs.get("model") or self.default_model or "gpt-3.5-turbo"
         payload: dict[str, Any] = {"model": model, "messages": list(messages)}
         if kwargs.get("temperature") is not None:
@@ -701,7 +758,9 @@ class LMStudioProvider(_HTTPProvider):
         if kwargs.get("max_tokens") is not None:
             payload["max_tokens"] = kwargs["max_tokens"]
         data = await self._post("/v1/chat/completions", payload)
-        return _extract_openai_chat_content(data, "LM Studio")
+        content = _extract_openai_chat_content(data, "LM Studio")
+        self._set_finish_reason(data["choices"][0].get("finish_reason"))
+        return content
 
     async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> AsyncIterator[str]:
         model = kwargs.get("model") or self.default_model or "gpt-3.5-turbo"
@@ -722,10 +781,13 @@ class LMStudioProvider(_HTTPProvider):
             yield chunk
 
     async def complete(self, prompt: str, **kwargs: Any) -> str:
+        self._set_finish_reason(None)
         model = kwargs.get("model") or self.default_model or "gpt-3.5-turbo-instruct"
         payload = {"model": model, "prompt": prompt}
         data = await self._post("/v1/completions", payload)
-        return _extract_openai_completion_text(data, "LM Studio")
+        text = _extract_openai_completion_text(data, "LM Studio")
+        self._set_finish_reason(data["choices"][0].get("finish_reason"))
+        return text
 
 
 class CloudProvider(_HTTPProvider):
@@ -753,6 +815,7 @@ class CloudProvider(_HTTPProvider):
             raise ProviderError("Cloud provider returned invalid JSON.") from exc
 
     async def chat(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> str:
+        self._set_finish_reason(None)
         model = kwargs.get("model") or self.default_model or "gpt-4o-mini"
         payload: dict[str, Any] = {"model": model, "messages": list(messages)}
         if kwargs.get("temperature") is not None:
@@ -760,7 +823,9 @@ class CloudProvider(_HTTPProvider):
         if kwargs.get("max_tokens") is not None:
             payload["max_tokens"] = kwargs["max_tokens"]
         data = await self._post("/v1/chat/completions", payload)
-        return _extract_openai_chat_content(data, "Cloud provider")
+        content = _extract_openai_chat_content(data, "Cloud provider")
+        self._set_finish_reason(data["choices"][0].get("finish_reason"))
+        return content
 
     async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> AsyncIterator[str]:
         model = kwargs.get("model") or self.default_model or "gpt-4o-mini"
@@ -782,10 +847,13 @@ class CloudProvider(_HTTPProvider):
             yield chunk
 
     async def complete(self, prompt: str, **kwargs: Any) -> str:
+        self._set_finish_reason(None)
         model = kwargs.get("model") or self.default_model or "gpt-4o-mini"
         payload = {"model": model, "prompt": prompt}
         data = await self._post("/v1/completions", payload)
-        return _extract_openai_completion_text(data, "Cloud provider")
+        text = _extract_openai_completion_text(data, "Cloud provider")
+        self._set_finish_reason(data["choices"][0].get("finish_reason"))
+        return text
 
 
 class OpenRouterProvider(_HTTPProvider):
@@ -833,6 +901,7 @@ class OpenRouterProvider(_HTTPProvider):
             raise ProviderError("OpenRouter returned invalid JSON.") from exc
 
     async def chat(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> str:
+        self._set_finish_reason(None)
         model = kwargs.get("model") or self.default_model
         payload = {
             "model": model,
@@ -844,7 +913,9 @@ class OpenRouterProvider(_HTTPProvider):
             payload["max_tokens"] = kwargs["max_tokens"]
 
         data = await self._post("/chat/completions", payload)
-        return _extract_openai_chat_content(data, "OpenRouter")
+        content = _extract_openai_chat_content(data, "OpenRouter")
+        self._set_finish_reason(data["choices"][0].get("finish_reason"))
+        return content
 
     async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> AsyncIterator[str]:
         model = kwargs.get("model") or self.default_model

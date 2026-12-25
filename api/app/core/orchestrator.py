@@ -96,6 +96,7 @@ from .trace_export import TraceBundle, create_trace_bundle
 logger = logging.getLogger("autorag.pipeline")
 
 _MAX_CANCELLED_TRACES = 1000
+_TRUNCATED_ANSWER_NOTICE = "This answer was cut off at the length limit."
 _EXACT_IDENTIFIER_RE = re.compile(
     r"\b[A-Z]{2,}[-_]\d+\b|\b[A-Za-z]+\d+[-_A-Za-z0-9]*\b|\b\d+(?:\.\d+)+\b|\b\d{3,}\b"
 )
@@ -1823,8 +1824,9 @@ class Orchestrator:
         no_generator_reason = _no_generator_reason(generation)
         # The text is then an error message: nothing below may judge or save it.
         generation_failed = generation["status"] == "error"
+        truncated = bool(generation.get("truncated"))
         check, passed, citation_check = None, None, {}
-        if not generation_failed:
+        if not generation_failed and not truncated:
             check, passed = self._check_answer(req, answer, chunks)
             with req.step("citation_verification") as step:
                 citation_result = self._citation_verifier.verify(answer, chunks)
@@ -1835,7 +1837,7 @@ class Orchestrator:
         # Read before the app adds words of its own below: they are not the model's answer.
         answer_is_empty = not answer.strip()
         semantic_status = "disabled"
-        if semantic_evidence.model_path() and no_generator_reason is None:
+        if semantic_evidence.model_path() and no_generator_reason is None and not truncated:
             with req.step("semantic_verification") as step:
                 try:
                     verdict = await asyncio.to_thread(semantic_evidence.verify_claims, claims, chunks)
@@ -1856,11 +1858,17 @@ class Orchestrator:
         not_found_by_keywords = declined and req.keywords_only
         if not_found_by_keywords:
             answer = KEYWORDS_ONLY_MESSAGE
+        if truncated:
+            notice = f"\n\n{_TRUNCATED_ANSWER_NOTICE}" if answer.strip() else _TRUNCATED_ANSWER_NOTICE
+            answer = f"{answer}{notice}" if answer.strip() else notice
+            if on_token is not None:
+                on_token(notice)
         confidence = build_confidence_block(
             claims,
             declined=declined,
             keywords_only=req.keywords_only,
             check_failed=check is None or semantic_status == "unavailable",
+            truncated=truncated,
             no_generator_reason=no_generator_reason,
             hallucination_pass=passed,
             statements_skipped=check.statements_skipped if check is not None else 0,
@@ -1911,6 +1919,7 @@ class Orchestrator:
             "support": confidence["support"],
             "answer_confidence": confidence["overall"],
             "firewall_pass_rate": round(check.pass_rate, 3) if check is not None and check.total_claims else None,
+            **({"truncated": True} if truncated else {}),
             **quality,
         }
         if comparison_ids:
@@ -1937,6 +1946,7 @@ class Orchestrator:
         result["trace_bundle_available"] = self._publish_trace_bundle(result, req, cache, confidence, citation_check)
         self._save_answer(req, cache, result, unusable=(
             "generation_failed" if generation_failed
+            else "truncated" if truncated
             else "empty_answer" if answer_is_empty
             else "verification_unavailable" if semantic_status == "unavailable"
             else KEYWORDS_ONLY if not_found_by_keywords else None
@@ -2487,6 +2497,9 @@ class Orchestrator:
                         details["streaming"] = False
                     answer = "".join(pieces)
                 details["status"] = "success"
+                if getattr(provider, "last_finish_reason", None) == "length":
+                    details["truncated"] = True
+                    details["finish_reason"] = "length"
             except ProviderError:
                 answer = PUBLIC_PROVIDER_ERROR_MESSAGE
                 details["status"] = "error"
@@ -2623,6 +2636,7 @@ class Orchestrator:
     async def _generate_direct_answer(self, req: AnswerRequest) -> dict:
         """Answer small talk and arithmetic without a search."""
         failed = self._provider is None
+        truncated = False
         if self._provider is None:
             answer = NO_PROVIDER_MESSAGE
             req.note("generation", {"provider": "none", "mode": "direct_no_retrieval", "status": "error"})
@@ -2634,11 +2648,18 @@ class Orchestrator:
             messages.append({"role": "user", "content": req.query})
             answer, details = await self._write(req, messages, {"mode": "direct_no_retrieval"})
             failed = details["status"] == "error"
+            truncated = bool(details.get("truncated"))
+            if truncated:
+                notice = f"\n\n{_TRUNCATED_ANSWER_NOTICE}" if answer.strip() else _TRUNCATED_ANSWER_NOTICE
+                answer = f"{answer}{notice}" if answer.strip() else notice
+                if req.on_token is not None:
+                    req.on_token(notice)
         return self._finish(
             req, answer,
-            metrics={"mode": "direct_no_retrieval"},
+            metrics={"mode": "direct_no_retrieval", **({"truncated": True} if truncated else {})},
             remember=None if failed else {"chunks_used": [], "sources_count": 0, "query_type": "direct"},
             answered=not failed and bool(answer.strip()),
+            **({"confidence": build_confidence_block([], truncated=True)} if truncated else {}),
         )
 
     def _index_updating_response(self, req: AnswerRequest) -> dict:

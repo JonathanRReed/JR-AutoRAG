@@ -44,6 +44,7 @@ def build_confidence_block(
     declined: bool = False,
     keywords_only: bool = False,
     check_failed: bool = False,
+    truncated: bool = False,
     no_generator_reason: str | None = None,
     hallucination_pass: bool | None = None,
     statements_skipped: int = 0,
@@ -53,6 +54,8 @@ def build_confidence_block(
     supported = sum(claim["status"] == "supported" for claim in claims)
     if no_generator_reason is not None:
         support, reason = NOT_CHECKED, no_generator_reason
+    elif truncated:
+        support, reason = NOT_CHECKED, "The answer was cut off at the length limit, so it was not checked."
     elif check_failed:
         support, reason = NOT_CHECKED, "The check of this answer against its sources failed to run."
     elif not total:
