@@ -22,7 +22,7 @@ import threading
 import time
 import weakref
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -612,7 +612,7 @@ class HybridRetrievalEngine:
         self._index_mutation_depth = 0
         self._checked_revision: str | None = None  # Of the store, when all that is indexed was seen to be current.
         self._index_shared = False  # True when a copy of this engine reads the same word index.
-        self._questions = self._second_tries = 0
+        self._questions = self._second_tries = self._hurried = 0
         self._questions_done = threading.Condition(self._index_lock)
         self._taking_in = False  # A file is going into the index right now.
         self._unsaved_since: float | None = None
@@ -2128,7 +2128,7 @@ class HybridRetrievalEngine:
 
         with self._questions_done:
             self._questions_done.wait_for(lambda: not self._questions, WAIT_FOR_QUESTIONS)
-            self._questions_done.wait_for(lambda: not self._second_tries, WAIT_FOR_SECOND_TRY)
+            self._questions_done.wait_for(lambda: not self._second_tries or self._hurried, WAIT_FOR_SECOND_TRY)
             self._taking_in = True
         try:
             with self._mutating_index():
@@ -3342,9 +3342,7 @@ class HybridRetrievalEngine:
             if top_k > 0 and not self._chunks and not self._loader_building:
                 if on_progress:
                     on_progress("Building retrieval index...", 0.0)
-                with self._index_write_lock:
-                    if not self._chunks:
-                        self.build()
+                await asyncio.to_thread(self._build_if_empty)
             try:
                 async with self._question(attempt):
                     results = await self._query_once(text, top_k, document_ids, routing_params, on_progress)
@@ -3356,6 +3354,23 @@ class HybridRetrievalEngine:
                     self._last_cache["index_changed"] = "retrieval_aborted"
                     return []
         return []
+
+    @contextmanager
+    def hurry(self) -> Iterator[None]:
+        """For a delete or a cleared cache: files that go in before it don't wait for slow questions."""
+        with self._questions_done:
+            self._hurried += 1
+            self._questions_done.notify_all()
+        try:
+            yield
+        finally:
+            with self._questions_done:
+                self._hurried -= 1
+
+    def _build_if_empty(self) -> None:
+        with self._index_write_lock:
+            if not self._chunks:
+                self.build()
 
     async def _until_taken_in(self) -> None:
         """Wait while a file goes into the index. That takes milliseconds, a full build is not waited for."""

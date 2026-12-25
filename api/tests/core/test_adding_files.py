@@ -7,6 +7,7 @@ import random
 import shutil
 import threading
 import time
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -237,6 +238,50 @@ def test_a_slow_question_is_answered_while_files_keep_coming(tmp_path, monkeypat
     assert_like_a_full_build(engine, store)
 
 
+@pytest.mark.parametrize("engine_class", [HybridRetrievalEngine, BQHybridRetrievalEngine])
+def test_a_delete_and_a_cleared_cache_do_not_wait_for_a_slow_question(tmp_path, engine_class):
+    store = DocumentStore(tmp_path / "docs.db")
+    engine = make(store, vectors=False, cls=engine_class)
+    store.add(title="Memo", text="The crane stands on the quay.")
+    engine.build()
+    tram = store.add(title="Tram", text="The tram stops beside the market.")
+    engine._second_tries = 1  # A question that takes for ever.
+    adding = threading.Thread(target=engine.index_documents, args=([tram],))
+    adding.start()
+    time.sleep(0.1)
+    assert adding.is_alive()
+    started = time.monotonic()
+    with engine.hurry():
+        engine.clear_cache()
+    adding.join(10)
+    assert time.monotonic() - started < 5 and not adding.is_alive()
+
+
+def test_clearing_the_caches_does_not_stop_the_app(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.routers import cache_routes
+
+    class Engine:
+        def hurry(self):
+            return nullcontext()
+
+        def clear_cache(self, include_disk):
+            time.sleep(0.3)
+
+    monkeypatch.setattr(cache_routes, "audit_trail", SimpleNamespace(record=lambda *_: None))
+
+    async def press() -> int:
+        answering, beats = asyncio.create_task(cache_routes.clear_cache(None, False, SimpleNamespace(retrieval_engine=Engine()))), 0
+        while not answering.done():
+            await asyncio.sleep(0.01)
+            beats += 1
+        assert (await answering)["status"] == "cleared"
+        return beats
+
+    assert asyncio.run(press()) > 5
+
+
 def test_a_title_in_other_letters_reaches_the_overview(tmp_path):
     store = DocumentStore(tmp_path / "docs.db")
     engine = make(store, chunking_strategy=ChunkingStrategy.RECURSIVE)
@@ -266,6 +311,21 @@ def test_overviews_of_an_earlier_save_are_made_again(tmp_path):
     again = make(store, folder, chunking_strategy=ChunkingStrategy.RECURSIVE)
     assert again.load_index()
     assert tram.id in again._trees
+
+
+def test_a_graph_of_an_earlier_save_is_left_out(tmp_path):
+    from app.core.graph_rag import GraphRAG
+    from app.core.persistence import IndexMetadata
+
+    store, folder = DocumentStore(tmp_path / "docs.db"), tmp_path / "indexes"
+    engine = make(store, folder, graph=True)
+    store.add(title="Memo", text="The crane stands on the quay.")
+    engine.build()
+    engine.save_index()
+    engine._get_persistence().save_graph("default", GraphRAG().to_dict(), IndexMetadata("earlier", "", 1, 0.0))
+
+    again = make(store, folder, graph=True)
+    assert again.load_index() and again._graph_rag is None
 
 
 def test_a_half_written_file_goes_with_the_index(tmp_path):

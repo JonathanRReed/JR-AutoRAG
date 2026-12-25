@@ -14,6 +14,11 @@ from . import audit_trail
 router = APIRouter(prefix="/api/cache", tags=["cache"])
 
 
+def _clear_engine(container: ServiceContainer, include_disk: bool) -> None:
+    with container.retrieval_engine.hurry():
+        container.retrieval_engine.clear_cache(include_disk=include_disk)
+
+
 @router.delete("/clear", status_code=200)
 async def clear_cache(
     request: Request,
@@ -42,7 +47,7 @@ async def clear_cache(
             get_disk_embedding_cache().clear()
         # Clear retrieval engine cache (both in-memory and optionally disk),
         # also when a saved graph file could not be removed.
-        container.retrieval_engine.clear_cache(include_disk=include_disk)
+        await run_in_threadpool(_clear_engine, container, include_disk)
 
     audit_trail.record(request, AuditAction.SYSTEM, {
         "action": "cache_clear",
@@ -93,7 +98,7 @@ async def rebuild_index(
     """
 
     def _do_rebuild() -> tuple[int, str]:
-        with _INDEX_LOCK:
+        with container.retrieval_engine.hurry(), _INDEX_LOCK:
             container.retrieval_engine.clear_cache(include_disk=True)
             container.retrieval_engine.build()
             orchestrator = getattr(container, "orchestrator", None)

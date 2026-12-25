@@ -567,6 +567,10 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             return False
         return bool(self._bq_config.bq_hybrid_shortlist)
 
+    def _make_binary_ready(self) -> None:
+        with self._mutating_index():
+            self._try_binary_update(self._build_bq_index)
+
     async def query(
         self,
         text: str,
@@ -629,7 +633,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 _bq_hybrid_shortlist_active.reset(token)
 
         if not self._chunks:
-            self.build()
+            await asyncio.to_thread(self._build_if_empty)
 
         with self._index_lock:
             binary_buildable = (
@@ -640,8 +644,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         # base index changes. A futile per-query mutation invalidates otherwise
         # correct float/BM25 answer caches. Transient store failures still retry.
         if not self._bq_ready and binary_buildable:
-            with self._mutating_index():
-                self._try_binary_update(self._build_bq_index)
+            await asyncio.to_thread(self._make_binary_ready)
 
         if not self._bq_ready:
             fallback_debug = RetrievalDebug(
