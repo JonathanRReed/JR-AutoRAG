@@ -25,9 +25,8 @@ _ONE_SPELLING = (
     # An address or a tag in <brackets>, and an arrow, compare nothing.
     (re.compile(r"<([^\s<>]+)>"), r"\1"), (re.compile(r"<?-+>"), ""),
 )
-_COMPARES = r"!=|(?<=[!<>])=|(?<=\w)[<>]|[<>](?=[=\d.+-]|$)"
-_NOT_COMPARED = re.compile(rf"(?!(?<=\d)[.,:/-]\d|(?<![\w.])[+-]?\.?\d|{_COMPARES})[\W_]")
-_QUOTE_MARK = re.compile(r"^[ \t]*(?:>[ \t]*)+(?=[^\s\d.=+-])", re.MULTILINE)
+_NOT_COMPARED = re.compile(r"(?!(?<=\d)[.,:/-]\d|(?<![\w.])[+-]?\.?\d|[<>]|!=|(?<=[!<>])=)[\W_]")
+_QUOTE_MARK = re.compile(r"^[ \t]*(?:>[ \t]*)+(?=[^\s\d.=+-]|$)", re.MULTILINE)
 _HYPHEN_IN_WORD = re.compile(rf"(?<=[^\W\d_])[{_HYPHENS}]+(?=\w)|(?<=\d)[{_HYPHENS}]+(?=[^\W\d_])")
 _BLOCK = re.compile(r"\n\s*\n|\n(?=\s*(?:[-*+|#]|\d+[.)])\s)")
 _MIN_PART_FOUND = 0.5

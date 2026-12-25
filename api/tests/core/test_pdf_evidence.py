@@ -159,8 +159,9 @@ def test_a_number_is_never_taken_for_another_one():
 @needs_poppler
 def test_signs_that_compare_are_not_taken_for_each_other():
     for page, text in (("Then x>=y holds", "x<=y"), ("Then x>=-5 holds", "x<=-5"), ("Here p>.05 was seen", "p<.05"), ("At temp>-5 it runs", "temp<-5"),
-                       ("Then x>y holds", "x<y"), ("Then x >= y holds", "x <= y"), ("From A > B it follows", "A -> B"), ("From A > B it follows", "A < B")):
-        assert on_page(pdf_bytes((page,)), page) == 1
+                       ("Then x>y holds", "x<y"), ("Then x >= y holds", "x <= y"), ("From A > B it follows", "A -> B"), ("From A > B it follows", "A < B"),
+                       ("Then \\(x\\)>\\(y\\) holds", "(x)<(y)"), ("Here p >x was seen", "p <x")):
+        assert on_page(pdf_bytes((page,)), page.replace("\\", "")) == 1
         with pytest.raises(PDFEvidenceUnavailable):
             on_page(pdf_bytes((page,)), text)
 
@@ -170,7 +171,8 @@ def test_the_same_sign_in_another_spelling_is_found():
     for page, text in (("Kept at -15 degrees", "at \u221215 degrees"), ("Kept at -15 degrees", "at \u201315 degrees"), ("Kept <= 10 days", "Kept \u2264 10 days"),
                        ("Kept != 10 days", "Kept \u2260 10 days"), ("Go from A -> B now", "from A \u2192 B now"), ("The years 1940-1945", "years 1940\u20131945"),
                        ("Write to <alice@example.com> soon", "Write to alice@example.com soon"),
-                       ("The contract ends in May", "> The contract ends\n> in May"), ("> The contract ends in May", "> The contract ends in May")):
+                       ("The contract ends in May", "> The contract ends\n> in May"),
+                       ("The contract ends in May", "> The contract\n>\n> ends in May"), ("> The contract ends in May", "> The contract ends in May")):
         assert on_page(pdf_bytes((page,)), text) == 1
     with pytest.raises(PDFEvidenceUnavailable):
         on_page(pdf_bytes(("Add 10 grams",)), "> 10 grams")
