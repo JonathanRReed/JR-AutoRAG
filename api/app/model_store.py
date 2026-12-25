@@ -308,7 +308,7 @@ def load_embedder(model_id: str):
     folder = _folder_of(model)
     return shared_model(("embedder", model_id, folder), lambda: OnnxEmbedder(
         folder / "model.onnx", folder / "tokenizer.json", pad_id=model.pad_id, max_tokens=model.max_tokens,
-        pooling=model.pooling, dimensions=model.dimensions, prepared=True))
+        pooling=model.pooling, dimensions=model.dimensions, prepared=True, model_id=model_id))
 
 
 def load_reranker(model_id: str):
@@ -318,7 +318,7 @@ def load_reranker(model_id: str):
     folder = _folder_of(model)
     return shared_model(("reranker", model_id, folder), lambda: OnnxReranker(
         folder / "model.onnx", folder / "tokenizer.json", pad_id=model.pad_id, max_tokens=model.max_tokens,
-        head_dir=folder if model.head else None, prepared=True))
+        head_dir=folder if model.head else None, prepared=True, model_id=model_id))
 
 
 def chosen_models() -> list[str]:

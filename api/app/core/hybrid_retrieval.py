@@ -22,7 +22,7 @@ import threading
 import weakref
 from collections import Counter
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -553,6 +553,7 @@ class HybridRetrievalEngine:
 
         self._chunks: list[tuple[str, Chunk]] = []  # (doc_id, chunk)
         self._embeddings: np.ndarray | None = None
+        self._embeddings_model_name: str = ""
         self._bm25 = None
         self._tokenized_corpus: list[list[str]] = []
         self._sparse_postings = Postings()
@@ -643,9 +644,24 @@ class HybridRetrievalEngine:
     def _last_literal_phrase_indices(self, value: set[int] | None) -> None:
         self._last_literal_phrase_indices_var.set(set(value) if value is not None else None)
 
-    def _expected_embedding_dim(self) -> int | None:
+    @staticmethod
+    def _embedder_model_id(embedder: Any) -> str:
+        """Return the model id carried by the embedder object itself, not from settings."""
+        if embedder is None:
+            return ""
+        if isinstance(embedder, ProfiledEmbedder):
+            return embedder.profile.model_id
+        if isinstance(embedder, RemoteEmbeddingClient):
+            return embedder.model
+        for attr in ("model_id", "model_name"):
+            value = getattr(embedder, attr, None)
+            if isinstance(value, str) and value:
+                return value
+        return ""
+
+    def _expected_embedding_dim(self, embedder: Any = None) -> int | None:
         """Return known embedding dimension for the active embedder/model, or None."""
-        embedder = self._embedder
+        embedder = self._embedder if embedder is None else embedder
         if isinstance(embedder, ProfiledEmbedder):
             return int(embedder.profile.dimensions)
         if embedder is not None:
@@ -663,20 +679,21 @@ class HybridRetrievalEngine:
                     return val
             if not isinstance(embedder, RemoteEmbeddingClient):
                 return None
-        model = self._config.embedding_model
+        model = self._embedder_model_id(embedder) or self._config.embedding_model
         if model in EMBEDDING_PROFILES:
             return int(EMBEDDING_PROFILES[model].dimensions)
         if model in EmbeddingModelPreset.MODEL_INFO:
             return int(EmbeddingModelPreset.MODEL_INFO[model]["dimensions"])
         return None
 
-    def _embedding_namespace(self, prompt_mode: str = "document") -> str:
+    def _embedding_namespace(self, prompt_mode: str = "document", embedder: Any = None) -> str:
         """Compute collision-resistant cache namespace for the active embedding contract."""
-        embedder = self._embedder
-        expected_dim = self._expected_embedding_dim()
+        embedder = self._embedder if embedder is None else embedder
+        model_id = self._embedder_model_id(embedder) or self._config.embedding_model
+        expected_dim = self._expected_embedding_dim(embedder)
         normalization = "l2" if isinstance(embedder, ProfiledEmbedder) else "model_default"
         payload = {
-            "embedding_fingerprint": embedding_fingerprint(self._config.embedding_model),
+            "embedding_fingerprint": embedding_fingerprint(model_id),
             "prompt_mode": prompt_mode,
             "embedding_backend": self._config.backend_map.get("embedding", ""),
             "deployment_profile": self._config.deployment_profile,
@@ -696,16 +713,18 @@ class HybridRetrievalEngine:
         on_batch: Callable[[int, int], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
         expected_dim: int | None = None,
+        embedder: Any = None,
     ) -> np.ndarray | None:
         """Encode document chunks with batched DiskEmbeddingCache reuse."""
         if not texts:
             return np.empty((0, 0), dtype=np.float32)
-        embedder = self._embedder
+        embedder = self._embedder if embedder is None else embedder
         if embedder is None:
             raise RuntimeError("Embedding model unavailable")
 
+        model_id = self._embedder_model_id(embedder) or self._config.embedding_model
         disk_cache = None
-        if self._persist_path is not None and bool((self._config.embedding_model or "").strip()):
+        if self._persist_path is not None and bool((model_id or "").strip()):
             try:
                 from .persistence import get_disk_embedding_cache
 
@@ -713,10 +732,10 @@ class HybridRetrievalEngine:
             except Exception:
                 disk_cache = None
 
-        dim_hint = expected_dim if expected_dim is not None else self._expected_embedding_dim()
-        namespace = self._embedding_namespace(prompt_mode="document")
-        if stored_as_int8(self._config.embedding_model):
-            return self._encode_int8(texts, embedder, disk_cache, namespace, on_batch, should_stop)
+        dim_hint = expected_dim if expected_dim is not None else self._expected_embedding_dim(embedder)
+        namespace = self._embedding_namespace(prompt_mode="document", embedder=embedder)
+        if stored_as_int8(model_id):
+            return self._encode_int8(texts, embedder, disk_cache, namespace, on_batch, should_stop, dimensions=dim_hint)
 
         cached_map: dict[str, np.ndarray] = {}
         if disk_cache is not None:
@@ -811,9 +830,10 @@ class HybridRetrievalEngine:
     def _encode_int8(
         self, texts: list[str], embedder: Any, cache: Any, namespace: str,
         on_batch: Callable[[int, int], None] | None, should_stop: Callable[[], bool] | None,
+        *, dimensions: int | None = None,
     ) -> np.ndarray | None:
         """int8 rows for ``texts``, reading and writing the disk cache step by step."""
-        dimensions = self._expected_embedding_dim()
+        dimensions = dimensions or self._expected_embedding_dim(embedder)
         rows = np.zeros((len(texts), dimensions), dtype=np.int8)
         step = 512
         for start in range(0, len(texts), step):
@@ -894,8 +914,9 @@ class HybridRetrievalEngine:
         self._release_models()
 
     def _release_models(self) -> None:
-        self._embedder = self._reranker = None
-        self._colbert_model = self._colbert_tokenizer = None
+        with self._index_lock:
+            self._embedder = self._reranker = None
+            self._colbert_model = self._colbert_tokenizer = None
         gc.collect()  # PyTorch models can contain reference cycles.
 
     def loading(self) -> bool:
@@ -911,17 +932,18 @@ class HybridRetrievalEngine:
 
     def _complete_vectors(self) -> bool:
         """Give an index built without the model its vectors. Search goes on meanwhile."""
-        if self._embedder is None:
-            return False
         while not self._closed.is_set():
             with self._index_write_lock, self._index_lock:
-                generation, chunks = self._index_generation, self._chunks
+                embedder = self._embedder
+                if embedder is None:
+                    return False
+                generation, chunks = self._index_generation, list(self._chunks)
                 if not chunks or (self._embeddings is not None and len(self._embeddings) == len(chunks)):
                     return False
                 split_differs = (
                     self._chunked_without_embedder
                     and self._config.chunking_strategy == ChunkingStrategy.SEMANTIC
-                    and getattr(self._embedder, "supports_semantic_chunking", True) is not False
+                    and getattr(embedder, "supports_semantic_chunking", True) is not False
                 )
             if split_differs:
                 self.build()  # This model also decides where passages end.
@@ -929,12 +951,16 @@ class HybridRetrievalEngine:
             # Encoding is outside the write lock: documents can still be added, which
             # moves the generation and starts this over. Finished rows are cached.
             rows = self._encode_documents_cached(
-                [chunk.text for _, chunk in chunks], should_stop=lambda: self._closed.is_set() or self._index_generation != generation)
+                [chunk.text for _, chunk in chunks],
+                should_stop=lambda: self._closed.is_set() or self._index_generation != generation,
+                embedder=embedder,
+            )
             with self._index_write_lock:
                 with self._index_lock:
-                    if rows is None or self._index_generation != generation:
+                    if rows is None or self._index_generation != generation or self._embedder is not embedder:
                         continue
                     self._embeddings = rows
+                    self._embeddings_model_name = self._embedder_model_id(embedder)
                     self.increment_corpus_version()
                 self._vectors_added()
                 if self._persist_path:
@@ -956,93 +982,129 @@ class HybridRetrievalEngine:
 
     def _load_embedder(self) -> None:
         """Load the configured embedder unless it is loaded. Never downloads."""
-        if (
-            self._config.embedding_model
-            and not self._embedder_failed
-            and self._embedder is None
-        ):
-            model_info = EmbeddingModelPreset.get_info(self._config.embedding_model)
-            if model_info.get("requires_api"):
-                vault = get_secrets_vault()
-                api_key = vault.get("OPENAI_API_KEY") or ""
-                base_url = os.environ.get(
-                    "OPENAI_BASE_URL", "https://api.openai.com/v1"
+        with self._index_lock:
+            model_id = self._config.embedding_model
+            if not model_id or self._embedder_failed or self._embedder is not None:
+                return
+
+        loaded: Any = None
+        trouble: str | None = None
+        model_info = EmbeddingModelPreset.get_info(model_id)
+        if model_info.get("requires_api"):
+            vault = get_secrets_vault()
+            api_key = vault.get("OPENAI_API_KEY") or ""
+            base_url = os.environ.get(
+                "OPENAI_BASE_URL", "https://api.openai.com/v1"
+            )
+            if not api_key:
+                print(
+                    "Error: OPENAI_API_KEY not set for API-backed embedding model."
                 )
-                if not api_key:
-                    print(
-                        "Error: OPENAI_API_KEY not set for API-backed embedding model."
-                    )
-                    self._embedder_failed = True
-                else:
-                    self._embedder = RemoteEmbeddingClient(
-                        model=self._config.embedding_model,
-                        api_key=api_key,
-                        base_url=base_url,
-                    )
-                    print(
-                        f"Embedding model configured via API: {self._config.embedding_model} ({base_url})"
-                    )
-            elif self._config.embedding_model in LIGHT_MODELS:
-                try:
-                    self._embedder = load_profiled_embedder(None, self._config.embedding_model)
-                    print(f"Embedding model ready: {self._config.embedding_model}")
-                except Exception as e:
-                    self._note_failure("embedding_model", e)
+                trouble = ""
             else:
-                SentenceTransformer = _get_sentence_transformer()
-                if SentenceTransformer:
-                    try:
-                        is_local = os.path.isdir(self._config.embedding_model)
-                        location = (
-                            "Local path" if is_local else "HuggingFace cache/remote"
-                        )
-                        print(
-                            f"Loading embedding model: {self._config.embedding_model} ({location})..."
-                        )
-                        if self._config.embedding_model in EMBEDDING_PROFILES:
-                            self._embedder = load_profiled_embedder(
-                                SentenceTransformer, self._config.embedding_model, local_files_only=True)
-                        else:
-                            self._embedder = self._shared_on_cpu("embedder", SentenceTransformer, self._config.embedding_model)
-                        print(f"Embedding model loaded successfully from {location}.")
-                    except Exception as e:
-                        self._note_failure("embedding_model", e)
-                else:
-                    self._embedder_failed = True
-                    self._model_trouble["embedding_model"] = "needs_extra"
-                    print(
-                        "Warning: sentence-transformers not installed. Dense retrieval disabled."
+                loaded = RemoteEmbeddingClient(
+                    model=model_id,
+                    api_key=api_key,
+                    base_url=base_url,
+                )
+                print(
+                    f"Embedding model configured via API: {model_id} ({base_url})"
+                )
+        elif model_id in LIGHT_MODELS:
+            try:
+                loaded = load_profiled_embedder(None, model_id)
+                print(f"Embedding model ready: {model_id}")
+            except Exception as e:
+                trouble = "missing" if _is_missing(e) else "failed"
+                print(f"Warning: could not load {model_id}: {e}")
+        else:
+            SentenceTransformer = _get_sentence_transformer()
+            if SentenceTransformer:
+                try:
+                    is_local = os.path.isdir(model_id)
+                    location = (
+                        "Local path" if is_local else "HuggingFace cache/remote"
                     )
+                    print(
+                        f"Loading embedding model: {model_id} ({location})..."
+                    )
+                    if model_id in EMBEDDING_PROFILES:
+                        loaded = load_profiled_embedder(
+                            SentenceTransformer, model_id, local_files_only=True)
+                    else:
+                        loaded = self._shared_on_cpu("embedder", SentenceTransformer, model_id)
+                    print(f"Embedding model loaded successfully from {location}.")
+                except Exception as e:
+                    trouble = "missing" if _is_missing(e) else "failed"
+                    print(f"Warning: could not load {model_id}: {e}")
+            else:
+                trouble = "needs_extra"
+                print(
+                    "Warning: sentence-transformers not installed. Dense retrieval disabled."
+                )
+
+        with self._index_lock:
+            if self._closed.is_set() or self._config.embedding_model != model_id or self._embedder is not None:
+                return
+            if loaded is not None:
+                self._embedder = loaded
+            elif trouble is not None:
+                self._embedder = None
+                self._embedder_failed = True
+                if trouble:
+                    self._model_trouble["embedding_model"] = trouble
 
     def _load_reranker(self) -> None:
         """Load the configured reranker unless it is loaded or switched off. Never downloads."""
-        if (
-            self._config.use_reranking
-            and self._config.reranker_model
-            and not self._reranker_failed
-            and self._reranker is None
-        ):
-            CrossEncoder = None if self._config.reranker_model in LIGHT_MODELS else _get_cross_encoder()
-            if self._config.reranker_model in LIGHT_MODELS:
-                try:
-                    self._reranker = load_reranker(self._config.reranker_model)
-                    print(f"Reranker ready: {self._config.reranker_model}")
-                except Exception as e:
-                    self._note_failure("reranker_model", e)
-            elif CrossEncoder:
-                try:
-                    is_local = os.path.isdir(self._config.reranker_model)
-                    location = "Local path" if is_local else "HuggingFace cache/remote"
-                    print(
-                        f"Loading reranker model: {self._config.reranker_model} ({location})..."
-                    )
-                    self._reranker = self._shared_on_cpu("reranker", CrossEncoder, self._config.reranker_model)
-                    print(f"Reranker model loaded successfully from {location}.")
-                except Exception as e:
-                    self._note_failure("reranker_model", e)
-            else:
+        with self._index_lock:
+            if (
+                not self._config.use_reranking
+                or not self._config.reranker_model
+                or self._reranker_failed
+                or self._reranker is not None
+            ):
+                return
+            model_id = self._config.reranker_model
+
+        loaded: Any = None
+        trouble: str | None = None
+        CrossEncoder = None if model_id in LIGHT_MODELS else _get_cross_encoder()
+        if model_id in LIGHT_MODELS:
+            try:
+                loaded = load_reranker(model_id)
+                print(f"Reranker ready: {model_id}")
+            except Exception as e:
+                trouble = "missing" if _is_missing(e) else "failed"
+                print(f"Warning: could not load {model_id}: {e}")
+        elif CrossEncoder:
+            try:
+                is_local = os.path.isdir(model_id)
+                location = "Local path" if is_local else "HuggingFace cache/remote"
+                print(
+                    f"Loading reranker model: {model_id} ({location})..."
+                )
+                loaded = self._shared_on_cpu("reranker", CrossEncoder, model_id)
+                print(f"Reranker model loaded successfully from {location}.")
+            except Exception as e:
+                trouble = "missing" if _is_missing(e) else "failed"
+                print(f"Warning: could not load {model_id}: {e}")
+        else:
+            trouble = "needs_extra"
+
+        with self._index_lock:
+            if (
+                self._closed.is_set()
+                or not self._config.use_reranking
+                or self._config.reranker_model != model_id
+                or self._reranker is not None
+            ):
+                return
+            if loaded is not None:
+                self._reranker = loaded
+            elif trouble is not None:
+                self._reranker = None
                 self._reranker_failed = True
-                self._model_trouble["reranker_model"] = "needs_extra"
+                self._model_trouble["reranker_model"] = trouble
 
     @staticmethod
     def _shared_on_cpu(kind: str, factory: Any, model_id: str) -> Any:
@@ -1050,20 +1112,16 @@ class HybridRetrievalEngine:
         def load() -> Any:
             try:
                 # These arguments keep the weights off the "meta" device.
-                return factory(model_id, device="cpu", local_files_only=True,
-                               model_kwargs={"low_cpu_mem_usage": False, "device_map": None})
+                model = factory(model_id, device="cpu", local_files_only=True,
+                                model_kwargs={"low_cpu_mem_usage": False, "device_map": None})
             except TypeError:
-                return factory(model_id, device="cpu", local_files_only=True)
+                model = factory(model_id, device="cpu", local_files_only=True)
+            if getattr(model, "model_id", None) is None:
+                with suppress(AttributeError, TypeError):
+                    model.model_id = model_id
+            return model
 
         return shared_model((kind, model_id, factory, "cpu"), load)
-
-    def _note_failure(self, kind: str, error: Exception) -> None:
-        if kind == "embedding_model":
-            self._embedder, self._embedder_failed = None, True
-        else:
-            self._reranker, self._reranker_failed = None, True
-        self._model_trouble[kind] = "missing" if _is_missing(error) else "failed"
-        print(f"Warning: could not load {getattr(self._config, kind)}: {error}")
 
     def _requires_rebuild(self, config: HybridConfig) -> bool:
         """Check if config changes require index rebuild."""
@@ -1881,7 +1939,8 @@ class HybridRetrievalEngine:
             return
 
         # Build dense embeddings with batching and disk cache reuse
-        if self._embedder:
+        embedder = self._embedder
+        if embedder:
             stopped = False
 
             def _check_build_stopped() -> bool:
@@ -1897,13 +1956,16 @@ class HybridRetrievalEngine:
                     batch_size=64,
                     on_batch=lambda done, total: emit("embedding_chunks", done, total),
                     should_stop=_check_build_stopped,
+                    embedder=embedder,
                 )
                 if stopped:
                     return
                 self._embeddings = embeddings
+                self._embeddings_model_name = self._embedder_model_id(embedder)
             except Exception as e:
                 print(f"Warning: Embedding failed: {e}")
                 self._embeddings = None
+                self._embeddings_model_name = ""
 
         emit("building_sparse_index", 0, 1)
 
@@ -2155,11 +2217,13 @@ class HybridRetrievalEngine:
             dense_sources = {doc_id for doc_id, _ in self._chunks} if replace_dense else set()
             dense_sources.update(doc.id for doc in docs)
             expected_hashes = {doc_id: self._indexed_source_hashes.get(doc_id) for doc_id in dense_sources}
-        if self._embedder and replace_dense and self._chunks and self.loading():
+        embedder = self._embedder
+        if embedder and replace_dense and self._chunks and self.loading():
             # _complete_vectors is encoding this index and starts over with these passages.
             with self._index_lock:
                 self._embeddings = None
-        elif self._embedder:
+                self._embeddings_model_name = ""
+        elif embedder:
             # Every document whose text would be sent must still be stored
             # with the text this index holds for it.
             stored = [doc for doc in self._docs.list() if doc.id in dense_sources]
@@ -2196,6 +2260,7 @@ class HybridRetrievalEngine:
                     batch_size=64,
                     should_stop=_check_incremental_stopped,
                     expected_dim=existing_dim,
+                    embedder=embedder,
                 )
                 if stopped:
                     return
@@ -2214,13 +2279,16 @@ class HybridRetrievalEngine:
                         self._embeddings = np.vstack(
                             [self._embeddings, batch_embeddings]
                         )
+                    self._embeddings_model_name = self._embedder_model_id(embedder)
             except Exception as e:
                 print(f"Warning: Incremental embedding failed: {e}")
                 with self._index_lock:
                     self._embeddings = None
+                    self._embeddings_model_name = ""
         else:
             with self._index_lock:
                 self._embeddings = None
+                self._embeddings_model_name = ""
 
         new_tokenized = [self._tokenize(text) for text in new_texts]
         with self._index_lock:
@@ -2354,6 +2422,7 @@ class HybridRetrievalEngine:
         with self._index_lock:
             chunks = list(self._chunks)
             embeddings = self._embeddings
+            embeddings_model_name = self._embeddings_model_name or self._embedder_model_id(self._embedder)
             indexed_sources = dict(self._indexed_source_hashes)
             trees = (
                 {id: t.to_dict() for id, t in self._trees.items()}
@@ -2387,7 +2456,7 @@ class HybridRetrievalEngine:
             config_hash=config_hash,
             chunk_count=len(chunks),
             created_at=time.time(),
-            model_name=self._config.embedding_model,
+            model_name=embeddings_model_name,
         )
 
         try:
@@ -2458,7 +2527,10 @@ class HybridRetrievalEngine:
         try:
             sources = {doc.id: doc.text for doc in docs}
             embeddings, chunks, metadata = persistence.load_dense_index(index_name, sources)
-            if embeddings is None or chunks is None:
+            if embeddings is None or chunks is None or metadata is None:
+                return False
+            if self._config.embedding_model and metadata.model_name and metadata.model_name != self._config.embedding_model:
+                print("HybridRetrievalEngine: Saved vectors were made by a different model; will rebuild")
                 return False
             if len(embeddings) != len(chunks) or any(
                 doc_id not in sources or not 0 <= chunk.start_char <= chunk.end_char <= len(sources[doc_id])
@@ -2470,6 +2542,7 @@ class HybridRetrievalEngine:
 
             with self._index_lock:
                 self._embeddings = embeddings
+                self._embeddings_model_name = metadata.model_name
                 self._chunks = chunks
                 self._corpus_version = corpus_version
                 self._config_hash = config_hash
@@ -2642,6 +2715,7 @@ class HybridRetrievalEngine:
         """Reset every ordinal-dependent structure while holding _index_lock."""
         self._chunks = []
         self._embeddings = None
+        self._embeddings_model_name = ""
         self._embedding_norms = None
         self._embedding_norms_key = None
         self._mrl_key = None

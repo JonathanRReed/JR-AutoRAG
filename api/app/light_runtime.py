@@ -55,10 +55,12 @@ class OnnxEncoder:
     """A tokenizer and an ONNX session. Subclasses turn hidden states into numbers."""
 
     def __init__(self, model_path: Path, tokenizer_path: Path, *, pad_id: int, max_tokens: int,
-                 output: str | None = None, threads: int | None = None, prepared: bool = False) -> None:
+                 output: str | None = None, threads: int | None = None, prepared: bool = False,
+                 model_id: str = "") -> None:
         import onnxruntime as ort
         from tokenizers import Tokenizer
 
+        self.model_id = model_id
         self.tokenizer = Tokenizer.from_file(str(tokenizer_path))
         self.tokenizer.no_padding()
         self.tokenizer.no_truncation()

@@ -288,3 +288,103 @@ def test_closing_stops_encoding(world, tmp_path):
     assert time.monotonic() - began < 5
     engine.start_loading()
     assert not engine.loading()
+
+
+def test_background_loader_never_installs_stale_embedder_after_reconfigure(world, tmp_path):
+    store, _, _, monkeypatch = world
+    loading_a, release_a = threading.Event(), threading.Event()
+    networks = {MODEL: FakeNetwork("a"), OTHER_MODEL: FakeNetwork("b")}
+
+    def load(model_id):
+        if model_id == MODEL:
+            loading_a.set()
+            assert release_a.wait(10)
+        return networks[model_id]
+
+    monkeypatch.setattr(embedding_profiles, "load_embedder", load)
+    engine = make(store, tmp_path, model=MODEL)
+    engine.start_loading(build=True)
+    assert loading_a.wait(10)
+
+    reconfig_done = threading.Event()
+    reconfig_err = []
+
+    def switch():
+        try:
+            engine.reconfigure(HybridConfig(embedding_model=OTHER_MODEL, use_reranking=False))
+        except Exception as exc:
+            reconfig_err.append(exc)
+        finally:
+            reconfig_done.set()
+
+    thread = threading.Thread(target=switch)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while engine._config.embedding_model != OTHER_MODEL and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert engine._config.embedding_model == OTHER_MODEL
+    release_a.set()
+    assert reconfig_done.wait(10)
+    assert not reconfig_err
+    assert engine.wait_for_models(10)
+
+    assert engine._embedder.profile.model_id == OTHER_MODEL
+    row = engine._embeddings[0].astype(np.float32)
+    text = engine._chunks[0][1].text
+    assert row / np.linalg.norm(row) @ vector(text, "b") > 0.999
+    saved = json.loads((tmp_path / "indexes" / "default_metadata.json").read_text())
+    assert saved["model_name"] == OTHER_MODEL
+
+
+def test_background_loader_never_installs_stale_reranker_after_reconfigure(world, tmp_path):
+    store, _, _, monkeypatch = world
+    rerankers = [m.model_id for m in model_store.LIGHT_MODELS.values() if not m.dimensions]
+    reranker_a, reranker_b = rerankers[0], rerankers[1]
+    loading_a, release_a = threading.Event(), threading.Event()
+    objects = {reranker_a: type("R", (), {"model_id": reranker_a})(),
+               reranker_b: type("R", (), {"model_id": reranker_b})()}
+
+    def load_rr(model_id):
+        if model_id == reranker_a:
+            loading_a.set()
+            assert release_a.wait(10)
+        return objects[model_id]
+
+    monkeypatch.setattr(hybrid_retrieval, "load_reranker", load_rr)
+    engine = HybridRetrievalEngine(
+        store,
+        HybridConfig(embedding_model="", reranker_model=reranker_a, use_reranking=True),
+        persist_path=None,
+        load_models=False,
+    )
+    engine.start_loading()
+    assert loading_a.wait(10)
+
+    done = threading.Event()
+
+    def switch():
+        engine.reconfigure(HybridConfig(embedding_model="", reranker_model=reranker_b, use_reranking=True))
+        done.set()
+
+    threading.Thread(target=switch).start()
+    deadline = time.monotonic() + 5
+    while engine._config.reranker_model != reranker_b and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert engine._config.reranker_model == reranker_b
+    release_a.set()
+    assert done.wait(10)
+    assert engine.wait_for_models(10)
+    assert engine._reranker is objects[reranker_b]
+
+
+def test_saved_index_records_model_id_from_embedder_object_not_settings(world, tmp_path):
+    store, _, _, _ = world
+    engine = make(store, tmp_path, model=OTHER_MODEL)
+    engine._embedder = embedding_profiles.ProfiledEmbedder(
+        FakeNetwork("a"), embedding_profiles.EMBEDDING_PROFILES[MODEL],
+    )
+    engine.build()
+    saved = json.loads((tmp_path / "indexes" / "default_metadata.json").read_text())
+    assert saved["model_name"] == MODEL
+    reloaded = make(store, tmp_path, model=OTHER_MODEL)
+    assert not reloaded.load_index()
