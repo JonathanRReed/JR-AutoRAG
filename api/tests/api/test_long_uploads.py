@@ -15,7 +15,7 @@ import pytest
 import pytest_asyncio
 import uvicorn
 
-from app.core import ingest, security_middleware
+from app.core import ingest, security_middleware, uploads as uploads_module
 from app.core.folder_watcher import set_folder_watcher
 from app.core.ocr import PDF_TIMEOUT_SECONDS
 from app.core.uploads import TooManyUploadsError, Uploads
@@ -400,3 +400,27 @@ def test_failure_before_thread_start_leaves_no_slot_or_title_behind(monkeypatch)
             uploads.start("Leaked", None, lambda begin: result(), background=True)
     assert uploads.of(None) == []
     assert uploads.start("Leaked", None, lambda begin: result(), background=True)[1].result(5) == result()
+
+
+@pytest.mark.asyncio
+async def test_starting_an_upload_does_not_block_the_event_loop(client, monkeypatch):
+    real_write = uploads_module._atomic_write_text
+    writing, release = threading.Event(), threading.Event()
+
+    def slow_write(path, text):
+        if not writing.is_set():
+            writing.set()
+            assert release.wait(5)
+        return real_write(path, text)
+
+    monkeypatch.setattr(uploads_module, "_atomic_write_text", slow_write)
+    sent = asyncio.create_task(
+        client.post("/documents/upload", data={"title": "SlowDisk", "background": "true"}, files={"file": ("a.txt", b"Hello.", "text/plain")})
+    )
+    try:
+        assert await asyncio.to_thread(writing.wait, 5)
+        health = await asyncio.wait_for(client.get("/healthz"), timeout=1.0)
+        assert health.status_code == 200
+    finally:
+        release.set()
+    assert (await sent).status_code == 202

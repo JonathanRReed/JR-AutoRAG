@@ -695,7 +695,9 @@ async def ingest_file(
         _emit_document_change_event("ingest_upload", {"document_id": result.document_id})
 
     try:
-        upload, outcome = uploads.start(effective_title, user_id, read, record, background=background)
+        upload, outcome = await run_in_threadpool(
+            uploads.start, effective_title, user_id, read, record, background=background
+        )
     except StillBeingReadError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (TooManyUploadsError, CutOffError) as exc:
