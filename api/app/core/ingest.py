@@ -59,6 +59,7 @@ from .office_text import (
     extract_pptx_text,
     extract_xlsx_text,
 )
+from .page_edges import set_edges_apart
 from .pdf_pages import (
     USABLE_WITHOUT_A_SCORE,
     PdfPage,
@@ -1063,6 +1064,7 @@ class IngestPipeline:
             if mixed_darkline:
                 self._apply_mixed_darkline_pages(pages, mixed_darkline)
         tidy_text_layers(pages)
+        set_edges_apart(pages)
         if pdf_pages is not None:
             pdf_pages.extend(pages)
 

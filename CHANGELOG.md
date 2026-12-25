@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Running heads no longer cut the text of a PDF
+
+The title of a report, a page number or a licence line at the top or bottom of each page used to stand in the middle of the text, often in the middle of a sentence.
+
+- **Such lines are set apart, not thrown away.** They may hold the date of a report. Each one stands once, with its pages, in a list at the end of the document, and search still finds it. A bare page number is dropped.
+- **Free space on the page decides.** A line must stand near the edge with space between it and the text, and be no larger than a title. In a PDF with three or more pages of text it must also come back at the same height on another page.
+- **Headings, table rows and list items stay in place** when the optional Darkline reader marks them, even if they are on every page. The built-in reader doesn't know what a heading or a table row is, so there one of them can end up in the list. Sideways pages and scans are not changed.
+- **A PDF uploaded before this change keeps its old text.** Delete it and upload it again.
+
 ### Optional Darkline reader for typed PDF pages
 
 Tables and multi-column pages in PDFs now have an optional local reader, Darkline 1.5.14, without needing the large Docling install. It was tried on a public practice set and runs with no network and no account.

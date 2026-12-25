@@ -11,8 +11,10 @@ import logging
 import re
 import unicodedata
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
+
+from .page_edges import EdgeFinder
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +71,7 @@ class PdfPage:
     state: PageState = "text"
     confidence: float = TEXT_LAYER_CONFIDENCE
     engine: str = "pypdf"
+    edge_lines: list[tuple[str, float]] = field(default_factory=list)  # Set apart by free space, and how far down.
 
 
 def readable_characters(text: str) -> int:
@@ -129,7 +132,9 @@ def look_at_pages(reader: Any) -> list[PdfPage]:
     for number, source in enumerate(reader.pages, 1):
         page = PdfPage(number)
         try:
-            page.text = source.extract_text() or ""
+            finder = EdgeFinder(source)
+            page.text = source.extract_text(visitor_text=finder) or ""
+            page.edge_lines = finder.lines()
         except Exception:
             logger.info("The text layer of PDF page %d could not be read", number, exc_info=True)
             page.failed = True
