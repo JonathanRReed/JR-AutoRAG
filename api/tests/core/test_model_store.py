@@ -1,8 +1,13 @@
 """Downloads: agreed, resumed, checked. Served by a local web server, no internet."""
 import hashlib
 import json
+import os
+import subprocess
+import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -197,3 +202,66 @@ def test_paths_leaving_model_folder_are_refused(site, tmp_path):
     )
     with pytest.raises(ModelIntegrityError):
         model_store._safe_path(folder, bad_model.onnx.path)
+
+
+def test_two_processes_fetching_same_model_download_once(tmp_path):
+    """Two OS processes fetch at once: the second waits on the folder lock and finds it installed."""
+    requests = []
+    req_lock = threading.Lock()
+    first_started = threading.Event()
+
+    class SlowHandler(BaseHTTPRequestHandler):
+        files = {"onnx/model.onnx": NETWORK, "tokenizer.json": WORDS}
+
+        def do_GET(self):
+            rel = self.path.split(f"/resolve/{'r' * 40}/")[1]
+            with req_lock:
+                requests.append(rel)
+            if rel == "onnx/model.onnx":
+                first_started.set()
+                time.sleep(0.4)
+            data = self.files[rel]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        script = (
+            "import hashlib, sys; from pathlib import Path; "
+            "from app import model_store; "
+            "from app.model_store import LightModel, ModelFile; "
+            "net = bytes(range(256)) * 9000; words = b'{\"words\": []}'; "
+            "m = LightModel('test/tiny', 'r'*40, 'Tiny', 'MIT', 'English', "
+            "ModelFile('onnx/model.onnx', len(net), hashlib.sha256(net).hexdigest()), "
+            "(ModelFile('tokenizer.json', len(words), hashlib.sha256(words).hexdigest()),), "
+            "pad_id=0, max_tokens=8, dimensions=4, pooling='cls'); "
+            "model_store.LIGHT_MODELS[m.model_id] = m; "
+            "model_store._run_split = lambda src, fld: (fld / 'model.onnx').write_bytes(src.read_bytes()); "
+            "print(model_store.fetch(m.model_id))"
+        )
+        env = {
+            **os.environ,
+            "HF_ENDPOINT": f"http://127.0.0.1:{server.server_port}",
+            "JR_MODEL_DIR": str(tmp_path / "models"),
+        }
+        env.pop("HF_HUB_OFFLINE", None)
+        api_dir = str(Path(__file__).resolve().parents[2])
+        p1 = subprocess.Popen([sys.executable, "-c", script], cwd=api_dir, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert first_started.wait(10)
+        p2 = subprocess.Popen([sys.executable, "-c", script], cwd=api_dir, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out1, err1 = p1.communicate(timeout=15)
+        out2, err2 = p2.communicate(timeout=15)
+        assert p1.returncode == 0, err1
+        assert p2.returncode == 0, err2
+        assert out1.strip() == out2.strip()
+        assert requests == ["onnx/model.onnx", "tokenizer.json"]
+    finally:
+        server.shutdown()

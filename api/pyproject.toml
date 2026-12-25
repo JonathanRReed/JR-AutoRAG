@@ -19,6 +19,7 @@ dependencies = [
   "pdf2image==1.17.1",
   "pytesseract==0.3.13",
   "rank-bm25>=0.2.2",
+  "filelock>=3.12",
   "huggingface-hub==1.33.0",
   "onnxruntime>=1.23,<2 ; platform_machine != 'x86_64' or sys_platform != 'darwin'",
   "tokenizers>=0.22,<1",

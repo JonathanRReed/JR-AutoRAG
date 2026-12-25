@@ -346,7 +346,18 @@ def _run_split(source: Path, folder: Path) -> None:
         raise ModelDownloadError(f"The model was downloaded but could not be prepared: {result.stderr.strip()[-300:]}")
 
 
-_fetch_lock = threading.Lock()
+_folder_locks_guard = threading.Lock()
+_folder_locks: dict[Path, threading.Lock] = {}
+
+
+def _thread_lock_for(folder: Path) -> threading.Lock:
+    key = folder.resolve()
+    with _folder_locks_guard:
+        lock = _folder_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _folder_locks[key] = lock
+        return lock
 
 
 def _clear_damaged_files(folder: Path) -> None:
@@ -364,11 +375,13 @@ def _clear_damaged_files(folder: Path) -> None:
 
 def fetch(model_id: str, on_progress: Callable[[int, int], None] | None = None) -> Path:
     """Download, check and prepare a model. Returns its folder. Safe to call again."""
+    from filelock import FileLock
     import httpx
 
     model = LIGHT_MODELS[model_id]
     folder = model_dir(model)
-    with _fetch_lock:
+    folder.mkdir(parents=True, exist_ok=True)
+    with _thread_lock_for(folder), FileLock(str(folder / ".lock")):
         try:
             return verify_installed(model, remember=False)
         except ModelMissing:
