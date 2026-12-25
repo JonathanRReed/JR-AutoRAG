@@ -170,6 +170,16 @@ def _numbered_headings(document_text: str, hash_headings: bool) -> tuple[list[re
     return _with_repeated_kind([match for match in headings if match.start() not in contents]), rejected | contents
 
 
+_TABLE_SEP_LINE_RE = re.compile(r"^\|(?:\s*:?-{1,}:?\s*\|)+$|^\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)+$")
+
+
+def _table_continuation_body(text: str) -> str | None:
+    lines = text.splitlines()
+    if len(lines) >= 3 and "|" in lines[0] and _TABLE_SEP_LINE_RE.match(lines[1].strip()):
+        return "\n".join(lines[2:])
+    return None
+
+
 def locate_chunks(document_text: str, chunk_texts: list[str]) -> list[tuple[int, int] | None]:
     """Where each chunk really sits in the document, as character offsets.
 
@@ -211,6 +221,15 @@ def locate_chunks(document_text: str, chunk_texts: list[str]) -> list[tuple[int,
             later = packed.find(needle, prev_end - len(needle) + 1, limit)
             if later >= 0:
                 found = later
+        if found < 0:
+            body = _table_continuation_body(text)
+            if body:
+                body_needle = "".join(word for word in body.split() if word != _PAGE_MARK)
+                if body_needle:
+                    body_limit = prev_end + min(_MAX_SEARCH_AHEAD + 2 * missed, 3 * _MAX_SEARCH_AHEAD) + len(body_needle)
+                    found = packed.find(body_needle, after, body_limit)
+                    if found >= 0:
+                        needle = body_needle
         if found < 0:
             spans.append(None)
             missed += len(needle)

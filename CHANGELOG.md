@@ -11,6 +11,17 @@
 - **A file is recognised by its first bytes,** so a Word file or PDF with a wrong or missing ending is read. A file that is neither a known document nor UTF-8 text is refused. Before, a note about its type was stored as if it were its text.
 - **The saved index no longer holds the text a second time.** It keeps the place of each passage instead of its words, and the separate keyword files are removed at the next save. Going back to an earlier version works; it rebuilds the index once.
 
+### Optional Darkline reader for typed PDF pages
+
+Tables and multi-column pages in PDFs now have an optional local reader, Darkline 1.5.14, without needing the large Docling install. It was tried on a public practice set and runs with no network and no account.
+
+- **Install with `bun run pdf:sync`.** Downloads Darkline 1.5.14 for macOS (arm64, x64) or Linux (arm64, x64 musl), checks its SHA-256 hash, and puts it in `tools/` inside the app's data folder. The app never downloads it on its own and checks the file's hash once per start before first use. Darkline is not on Windows yet, where the built-in reader stays in use. You can point to your own copy with `AUTORAG_DARKLINE_PATH`; that copy is not checksum-checked.
+- **Used only for typed pages, with safe fallback.** Darkline runs once per PDF in an empty temporary folder with a clean environment, a time limit from the PDF session, and an output size cap. Typed pages take Darkline's text (`extraction_engine` lists `darkline`) when Darkline read the page and kept enough of its letters; scans, OCR, blank pages, and unread warnings stay as they are. Any fault, bad checksum, missing binary, timeout, or suspect page marker falls back to the built-in reader with one warning line and no document text.
+- **Headings, tables, and signs arrive cleanly.** Headings become sections, a table stays whole as far as chunk size allows and keeps its header row when it is split, unless the header fills more than half a chunk, and escaped Markdown signs (`\_`, `\*`, `\<`) are unescaped before storage and search. `bun run doctor` reports whether Darkline is installed.
+- **What Darkline leaves out is kept.** Darkline drops running heads, which may hold the date of a report. Lines of the page that are missing from its text are added below it, each one once per document. A page number is left out only when it stands where one belongs and looks like one. Footnotes are numbered from 1 in the order Darkline meets them, so their numbers can differ from the page.
+- **The original page still shows the passage.** Table lines and other signs that Darkline adds are left out of the comparison with the page.
+- **A PDF uploaded before this change keeps its old text.** Delete it and upload it again to read it with Darkline.
+
 ### Words that a PDF splits at the end of a line are whole again
 
 Printed columns split many words, and the app stored the halves: "labo-" on one line and "ratory" on the next. A search for "laboratory" missed them, and a quote showed them broken. Now:

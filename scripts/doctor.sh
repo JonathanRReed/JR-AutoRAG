@@ -200,6 +200,70 @@ check_command() {
   fi
 }
 
+check_darkline() {
+  if [[ -n "${AUTORAG_DARKLINE_PATH:-}" ]]; then
+    if [[ -f "${AUTORAG_DARKLINE_PATH}" && -x "${AUTORAG_DARKLINE_PATH}" ]]; then
+      add_check "pdf_darkline" "pass" "Darkline PDF reader is set via AUTORAG_DARKLINE_PATH" "${AUTORAG_DARKLINE_PATH} (checksum not checked)"
+    else
+      add_check "pdf_darkline" "warn" "AUTORAG_DARKLINE_PATH does not point to an executable file" "${AUTORAG_DARKLINE_PATH} (built-in PDF reader will be used)"
+    fi
+    return
+  fi
+
+  local data_dir="${JR_DATA_DIR:-${ROOT_DIR}/data}"
+  local darkline_bin="${data_dir}/tools/darkline"
+  if [[ ! -e "${darkline_bin}" ]]; then
+    add_check "pdf_darkline" "warn" "Optional Darkline PDF reader is not installed" "Run bun run pdf:sync for better tables and columns; built-in PDF reader stays active."
+    return
+  fi
+  if [[ ! -f "${darkline_bin}" || ! -x "${darkline_bin}" ]]; then
+    add_check "pdf_darkline" "warn" "Darkline path exists but is not executable" "${darkline_bin}; run bun run pdf:sync."
+    return
+  fi
+  local py
+  py="$(python_bin 2>/dev/null || true)"
+  if [[ -z "${py}" ]]; then
+    add_check "pdf_darkline" "warn" "Darkline is present but could not be verified without Python" "${darkline_bin}"
+    return
+  fi
+  local status
+  status="$("${py}" - "${ROOT_DIR}/api/app/core/darkline.py" "${darkline_bin}" <<'PY' 2>/dev/null || printf 'error'
+import importlib.util
+import sys
+from pathlib import Path
+
+mod_path, bin_path = Path(sys.argv[1]), Path(sys.argv[2])
+spec = importlib.util.spec_from_file_location("jr_darkline_doctor", mod_path)
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+release = mod.current_release()
+if release is None:
+    print("unsupported")
+elif mod.sha256_file(bin_path) == release.binary_sha256:
+    print(f"ok|{mod.DARKLINE_VERSION}|{release.target}")
+else:
+    print(f"mismatch|{mod.DARKLINE_VERSION}")
+PY
+  )"
+  case "${status}" in
+    ok\|*)
+      local rest="${status#ok|}"
+      local version="${rest%%|*}"
+      add_check "pdf_darkline" "pass" "Darkline ${version} PDF reader is installed" "${darkline_bin}"
+      ;;
+    mismatch\|*)
+      add_check "pdf_darkline" "warn" "Darkline binary does not match expected ${status#mismatch|} checksum" "Run bun run pdf:sync to reinstall; built-in PDF reader will be used until fixed."
+      ;;
+    unsupported)
+      add_check "pdf_darkline" "warn" "Darkline binary is present on an unsupported platform" "Built-in PDF reader will be used."
+      ;;
+    *)
+      add_check "pdf_darkline" "warn" "Could not verify Darkline binary checksum" "${darkline_bin}"
+      ;;
+  esac
+}
+
 check_port() {
   local id="$1"
   local label="$2"
@@ -461,6 +525,7 @@ check_api_dependencies
 check_ml_extras
 check_command "ocr_tesseract" "Tesseract OCR" "tesseract" "Install tesseract for scanned PDF OCR."
 check_command "ocr_poppler" "Poppler PDF tools" "pdftotext" "Install poppler for PDF text extraction and preview."
+check_darkline
 check_port "port_api" "API" "${API_PORT:-8000}"
 check_port "port_web" "Web" "${PORT:-3000}"
 check_data_dir

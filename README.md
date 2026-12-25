@@ -25,6 +25,14 @@ Open the console at `http://localhost:3000`; the API uses `http://localhost:8000
 
 Nothing downloads a search model until you ask. `bun run models:get` fetches the ones your settings use; the Download button in Settings does the same. Until a model is there, search uses keywords only, and `/readyz` says so. The API answers while models load.
 
+For better reading of tables and multi-column PDFs without installing Docling, you can add the optional Darkline 1.5.14 reader (a single local program, no network or account, tried on a public practice set):
+
+```bash
+bun run pdf:sync
+```
+
+`pdf:sync` downloads Darkline 1.5.14 for macOS (arm64, x64) or Linux (arm64, x64 musl), checks its SHA-256 hash, and places it in `tools/` inside the app's data folder. The app never downloads it on its own, and checks the file's hash once per start before running it. Darkline is not on Windows yet; on Windows JR AutoRAG keeps using its built-in PDF reader. To use your own copy instead, set `AUTORAG_DARKLINE_PATH` (that copy is not checksum-checked). A PDF added earlier keeps its old text; delete it and upload it again to re-read it with Darkline.
+
 Scanned PDFs also need Tesseract and Poppler:
 
 ```bash
@@ -185,6 +193,7 @@ Do not commit documents, data directories, `.env` files, credentials, or traces 
 | `WEB_HOST` | `127.0.0.1`; the address the web server listens on. For other computers, see "Open the console from another computer" in `SECURITY.md` |
 | `JR_DEMO_MODE` | Unset; `1`, `true`, or `yes` enables disposable demo mode |
 | `JR_DATA_DIR` | Unset; where every store writes local state |
+| `AUTORAG_DARKLINE_PATH` | Unset; path to your own Darkline executable. Not checksum-checked |
 | `AUTORAG_PII_REDACT` | `false`; turns PII redaction on for a config that does not require it, and always blocks original PDF pages |
 | `AUTORAG_AUTH_ENABLED` | `false`; requires API keys when enabled |
 | `AUTORAG_API_KEYS` | Unset; comma-separated keys with all rights |
@@ -321,6 +330,8 @@ The handoff gate requires valid hashes, all required artifacts, ready installati
 | No providers | Start Ollama or LM Studio, then rescan |
 | Context summary instead of an answer | Apply a provider in Settings |
 | Scanned PDF has no text | Install Poppler and Tesseract, then restart the API |
+| PDF tables or columns are jumbled | Run `bun run pdf:sync` (macOS or Linux) and check `bun run doctor`, then re-upload the PDF |
+| Darkline missing, wrong checksum, crashed, or timed out | JR AutoRAG logs one warning without document text and falls back to the built-in PDF reader; run `bun run pdf:sync` to reinstall the verified 1.5.14 binary |
 | CORS error on another local port | Add the exact origin to `AUTORAG_ALLOWED_ORIGINS` |
 | Rate limits during a demo | Use demo mode or adjust the local test limit |
 

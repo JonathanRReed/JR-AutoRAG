@@ -109,6 +109,49 @@ def _infer_suffix(metadata: dict[str, str] | None) -> str:
     return ".bin"
 
 
+_HEADING_LINE_RE = re.compile(r"^(#{1,6})[ \t]+(.+)$")
+_TABLE_SEP_LINE_RE = re.compile(r"^\|(?:\s*:?-{1,}:?\s*\|)+$|^\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)+$")
+
+
+def _is_table_header_pair(header: str, separator: str) -> bool:
+    return "|" in header and bool(_TABLE_SEP_LINE_RE.match(separator.strip()))
+
+
+def _split_markdown_blocks(markdown: str) -> list[str]:
+    """Split a text at its blank lines, and take a table out of the lines around it."""
+    result: list[str] = []
+    for raw in re.split(r"\n{2,}", markdown.replace("\r\n", "\n").replace("\r", "\n")):
+        if not raw.strip():
+            continue
+        lines = raw.split("\n")
+        pending: list[str] = []
+        i = 0
+        while i < len(lines):
+            if i + 1 < len(lines) and _is_table_header_pair(lines[i], lines[i + 1]):
+                if pending:
+                    block = "\n".join(pending).strip()
+                    if block:
+                        result.append(block)
+                    pending = []
+                table_lines = [lines[i].strip(), lines[i + 1].strip()]
+                i += 2
+                while i < len(lines):
+                    nxt = lines[i].strip()
+                    if "|" not in nxt:
+                        break
+                    table_lines.append(nxt)
+                    i += 1
+                result.append("\n".join(table_lines))
+                continue
+            pending.append(lines[i])
+            i += 1
+        if pending:
+            block = "\n".join(pending).strip()
+            if block:
+                result.append(block)
+    return result
+
+
 def _blocks_from_markdown(
     markdown: str,
     hash_headings: bool = True,
@@ -119,16 +162,13 @@ def _blocks_from_markdown(
     """The blocks of a text. With `page`, all of it is on that page, under the headings before it."""
     blocks: list[ParsedBlock] = []
     current_page = page or 1
-    heading_path = heading_path or []
-    for raw in re.split(r"\n{2,}", markdown.replace("\r", "")):
-        text = raw.strip()
-        if not text:
-            continue
+    heading_path = list(heading_path) if heading_path else []
+    for text in _split_markdown_blocks(markdown):
         if page is None and ("\f" in text or "[PAGE_BREAK]" in text):
             current_page += 1
         # The text of a Markdown upload has lost its heading markers, so a
         # "# " line left in it is a comment inside a code block.
-        heading_match = re.match(r"^(#{1,6})\s+(.+)$", text) if hash_headings else None
+        heading_match = _HEADING_LINE_RE.match(text) if hash_headings else None
         if heading_match:
             level = len(heading_match.group(1))
             title = heading_match.group(2).strip()
@@ -143,7 +183,10 @@ def _blocks_from_markdown(
                 )
             )
             continue
-        block_type: ParsedBlockType = "table" if "|" in text and re.search(r"\n\s*\|?[-: ]+\|", text) else "text"
+        lines = text.split("\n")
+        block_type: ParsedBlockType = (
+            "table" if len(lines) >= 2 and _is_table_header_pair(lines[0], lines[1]) else "text"
+        )
         blocks.append(
             ParsedBlock(
                 type=block_type,

@@ -34,11 +34,19 @@ from .audit import AuditAction, AuditEntry, get_audit_log
 from ..model_store import EXTRA_COMMAND
 from .chunking import Chunk
 from .contextual_enrichment import ContextualEnricher, EnrichmentConfig, locate_chunks
+from .darkline import (
+    darkline_keeps_enough_letters,
+    lines_left_out,
+    read_pdf_with_darkline,
+    resolve_darkline_binary,
+)
 from .directive_detector import combine_scans
 from .documents import DocumentStore
 from .document_parser import (
     DOCLING_ONLY_SUFFIXES,
     DocumentParserRouter,
+    _is_table_header_pair,
+    _split_markdown_blocks,
     parser_result_from_text,
     parser_result_to_metadata,
 )
@@ -57,6 +65,7 @@ from .pdf_pages import (
     USABLE_WITHOUT_A_SCORE,
     PdfPage,
     is_garbled,
+    needs_ocr,
     page_ranges,
     page_without_a_look,
     parse_page_ranges,
@@ -137,6 +146,47 @@ def _strip_one_form_feed(raw: str) -> str:
     if raw.endswith("\f"):
         raw = raw[:-1]
     return raw.strip("\n")
+
+
+def _is_markdown_table(block: str) -> bool:
+    lines = block.split("\n")
+    return len(lines) >= 2 and _is_table_header_pair(lines[0], lines[1])
+
+
+def _split_markdown_table(table: str, target: int) -> list[str]:
+    """Split a table between its rows, each part with the header. A row longer than a part is cut between words or cells.
+
+    A header stays only on the first part when the parts would hold little else.
+    """
+    if len(table) <= target:
+        return [table]
+    header, body = "\n".join(table.split("\n")[:2]) + "\n", table.split("\n")[2:]
+    if len(header) <= target // 2:
+        parts = _pack_rows(body, target - len(header))
+        if len(parts) * len(header) <= len(table):
+            return [header + part for part in parts]
+    return _pack_rows(table.split("\n"), target)
+
+
+def _pack_rows(rows: list[str], room: int) -> list[str]:
+    parts: list[str] = []
+    current = ""
+    for row in rows:
+        while len(row) > room:
+            ends = [match.end() for match in re.finditer(r"[^\s|](?=[\s|])\|?", row[:room + 1]) if match.end() <= room]
+            cut = ends[-1] if ends else room
+            if current:
+                parts.append(current)
+                current = ""
+            parts.append(row[:cut])
+            row = row[cut:].lstrip()
+        if current and len(current) + 1 + len(row) > room:
+            parts.append(current)
+            current = ""
+        current = f"{current}\n{row}" if current else row
+    if current:
+        parts.append(current)
+    return parts
 
 
 @dataclass
@@ -1026,20 +1076,24 @@ class IngestPipeline:
         ocr_policy = self._resolve_ocr_policy(metadata)
         if ocr_policy != OCRPolicy.OFF and self._policy_registry is not None:
             self._policy_registry.ensure_runtime_allowed("ocr")
+        ocr_settings = self._read_ocr_settings(metadata)
         router = OCRRouter(
-            self._read_ocr_settings(metadata),
+            ocr_settings,
             provider_config=self._read_provider_config(),
             vision_model=self._read_vision_model(),
             vision_max_pages=self._read_vision_max_pages(),
         )
         with pdf_read_session(content):
-            pages = self._extract_pdf_pages(content)
+            pages = self._extract_pdf_pages(content, ocr_settings=ocr_settings)
             pages = router.read(content, pages)
         tidy_text_layers(pages)
         if pdf_pages is not None:
             pdf_pages.extend(pages)
 
-        text = "\n".join(page.text for page in pages)
+        if any(page.engine == "darkline" for page in pages):
+            text = "\n\n".join(page.text for page in pages if page.text)
+        else:
+            text = "\n".join(page.text for page in pages)
         engines = list(dict.fromkeys(page.engine for page in pages if page.text.strip()))
         used_ocr = any(page.state == "ocr" for page in pages)
         if not text.strip():
@@ -1066,7 +1120,7 @@ class IngestPipeline:
         )
         return text, details | reading_report(pages)
 
-    def _extract_pdf_pages(self, content: bytes) -> list[PdfPage]:
+    def _extract_pdf_pages(self, content: bytes, ocr_settings: Any | None = None) -> list[PdfPage]:
         """Each page's text layer, from whichever reader gets more of it."""
         with pdf_read_session(content) as session:
             pages = read_pdf_pages(_get_pdf_reader(), content)
@@ -1096,6 +1150,41 @@ class IngestPipeline:
                 elif others:
                     # Page counts disagreed (for example, an embedded form feed): ask per weak page.
                     self._fill_weak_pages_with_pdftotext_single(content, weak, session)
+
+            settings = ocr_settings if ocr_settings is not None else self._read_ocr_settings()
+            typed_pages = [
+                page
+                for page in pages
+                if not page.failed
+                and page.text.strip()
+                and not is_garbled(page.text)
+                and not needs_ocr(
+                    page,
+                    threshold=settings.extractable_text_threshold,
+                    min_characters=settings.min_characters,
+                )
+            ]
+            if typed_pages and resolve_darkline_binary() is not None:
+                darkline_pages = read_pdf_with_darkline(
+                    session.temp_pdf.path,
+                    expected_page_count=len(pages),
+                )
+                ours: dict[int, str] = {}
+                for page in typed_pages:
+                    candidate = darkline_pages.get(page.number)
+                    if (
+                        candidate
+                        and not is_garbled(candidate)
+                        and darkline_keeps_enough_letters(candidate, page.text, our_engine=page.engine)
+                    ):
+                        ours[page.number] = page.text
+                        page.text = candidate
+                        page.engine = "darkline"
+                # Darkline leaves out running heads and puts a paragraph that crosses pages on the first one.
+                left_out = lines_left_out(ours, {page.number: page.text for page in pages})
+                for page in pages:
+                    if page.number in left_out:
+                        page.text += "\n\n" + "\n".join(left_out[page.number])
             return pages
 
     def _fill_weak_pages_with_pdftotext_single(
@@ -1231,6 +1320,28 @@ class IngestPipeline:
                     target_size=target,
                     overlap=overlap,
                 )
+                blocks = _split_markdown_blocks(text)
+                if any(_is_markdown_table(block) for block in blocks):
+                    texts: list[str] = []
+                    prose_buf: list[str] = []
+
+                    def flush_prose() -> None:
+                        if not prose_buf:
+                            return
+                        joined = "\n\n".join(prose_buf)
+                        prose_buf.clear()
+                        for c in chunker.chunk(joined):
+                            if c.text and c.text.strip():
+                                texts.append(c.text)
+
+                    for block in blocks:
+                        if _is_markdown_table(block):
+                            flush_prose()
+                            texts.extend(_split_markdown_table(block, target))
+                        else:
+                            prose_buf.append(block)
+                    flush_prose()
+                    return texts or [text.strip()]
                 chunk_objs = chunker.chunk(text)
                 texts = [c.text for c in chunk_objs if c.text and c.text.strip()]
                 return texts or [text.strip()]
@@ -1240,33 +1351,46 @@ class IngestPipeline:
                 # is unavailable.
                 pass
 
-        clean = text.replace("\r", "").replace("\f", "\n\n[PAGE_BREAK]\n\n")
-        raw_blocks = [block.strip() for block in re.split(r"\n{2,}", clean) if block.strip()]
+        clean = text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n\n[PAGE_BREAK]\n\n")
+        raw_blocks = _split_markdown_blocks(clean)
 
-        sections: list[str] = []
+        sections: list[list[str]] = []
         pending: list[str] = []
         for block in raw_blocks:
             is_header = bool(re.match(r"^(#{1,6}\s+.+|[A-Z][A-Z0-9\s:/-]{4,}|Section\s+\d+[:.]?.*)$", block))
             if is_header and pending:
-                sections.append("\n\n".join(pending))
+                sections.append(pending)
                 pending = [block]
                 continue
             pending.append(block)
         if pending:
-            sections.append("\n\n".join(pending))
+            sections.append(pending)
 
         chunks: list[str] = []
         current = ""
         overlap = max(0, min(overlap or target // 8, target // 2))
-        for section in sections:
+        for section_blocks in sections:
+            section = "\n\n".join(section_blocks)
+            has_table = any(_is_markdown_table(b) for b in section_blocks)
             candidate = f"{current}\n\n{section}".strip() if current else section
             if current and len(candidate) > target:
                 chunks.append(current.strip())
-                current = self._overlap_tail(current, overlap)
+                current = self._overlap_tail(current, overlap) if not has_table else ""
                 candidate = f"{current}\n\n{section}".strip() if current else section
-            if len(section) > target * 1.25:
-                paragraphs = [p.strip() for p in section.split("\n\n") if p.strip()]
-                for para in paragraphs:
+            if len(section) > (target if has_table else target * 1.25):
+                for para in section_blocks:
+                    if _is_markdown_table(para):
+                        if len(para) <= target:
+                            if current and len(current) + 2 + len(para) > target:
+                                chunks.append(current.strip())
+                                current = ""
+                            current = f"{current}\n\n{para}".strip() if current else para
+                        else:
+                            if current:
+                                chunks.append(current.strip())
+                                current = ""
+                            chunks.extend(_split_markdown_table(para, target))
+                        continue
                     candidate = f"{current}\n\n{para}".strip() if current else para
                     if current and len(candidate) > target:
                         chunks.append(current.strip())
