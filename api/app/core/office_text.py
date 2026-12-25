@@ -55,6 +55,7 @@ _CHARSET_ALIASES: dict[str, str] = {
     "unicode-1-1-utf-7": "utf-7", "utf8": "utf-8", "latin1": "cp1252", "latin-1": "cp1252",
     "iso-8859-1": "cp1252", "iso8859-1": "cp1252", "iso_8859-1": "cp1252", "l1": "cp1252",
     "ansi_x3.4-1968": "ascii",
+    "ucs-2": "utf-16", "ucs2": "utf-16", "iso-10646-ucs-2": "utf-16", "ucs-4": "utf-32", "ucs4": "utf-32", "iso-10646-ucs-4": "utf-32",
 }
 
 _META_CHARSET_RE = re.compile(r"""<meta\b[^<>]{0,1024}\bcharset\s{0,16}=\s{0,16}["']?\s{0,16}([A-Za-z0-9._-]+)""", re.IGNORECASE)
@@ -1133,7 +1134,7 @@ def _mail_html_bytes(raw: bytes, charset: str | None) -> bytes:
     """Drop a few stray zero bytes, as mail programs do. In UTF-16 and UTF-32 they are half of a letter."""
     if b"\x00" not in raw or raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
         return raw
-    if re.match(r"\W*(?:utf|u)[-_]?(?:16|32)", charset or "", re.IGNORECASE):
+    if re.match(r"\W*(?:(?:utf|u)[-_]?(?:16|32)|(?:iso-10646-)?ucs-?[24])", charset or "", re.IGNORECASE):
         # The mark in front tells the HTML reader which encoding this is.
         return codecs.BOM_UTF16_BE + _decode_bytes(raw, charset)[0].encode("utf-16-be", errors="replace")
     if raw.count(b"\x00") > 1 + len(raw) // 100:
@@ -1143,7 +1144,8 @@ def _mail_html_bytes(raw: bytes, charset: str | None) -> bytes:
         try:
             cleaned.decode("utf-8")
         except UnicodeDecodeError:
-            return raw  # It may be UTF-16 that nobody declared.
+            if b"<\x00" in raw or b"\x00<" in raw:
+                return raw  # UTF-16 that nobody declared.
     return cleaned
 
 

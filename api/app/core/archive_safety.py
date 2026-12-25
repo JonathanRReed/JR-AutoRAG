@@ -102,26 +102,35 @@ def _scan_archive_member(
     return member_read, 0 if streamed else nodes
 
 
-def _main_part_is_in(archive: zipfile.ZipFile, members: list[tuple[zipfile.ZipInfo, str]], folders: tuple[str, ...]) -> bool:
-    """Whether the content types put the workbook itself, which is kept in memory, where parts are not counted.
-
-    When that cannot be told the answer is yes, so every part counts.
-    """
+def _part_kinds(archive: zipfile.ZipFile, members: list[tuple[zipfile.ZipInfo, str]]) -> dict[str, str] | None:
+    """What the file says each of its parts is, or None when that cannot be told."""
+    names = [name.lower() for _, name in members]
     member = next((m for m, name in members if name.lower() == "[content_types].xml"), None)
-    if member is None or member.file_size > MAX_CONTENT_TYPES_BYTES:
-        return True
-    raw = archive.read(member)
-    if b"<!" in raw.replace(b"\x00", b"").replace(b"<!--", b""):
-        return True
+    if member is None:
+        return None
+    with archive.open(member) as file:  # The size in the header may be a lie.
+        raw = file.read(MAX_CONTENT_TYPES_BYTES + 1)
+    if len(raw) > MAX_CONTENT_TYPES_BYTES or b"<!" in raw.replace(b"\x00", b"").replace(b"<!--", b""):
+        return None
     try:
         root = ET.fromstring(raw)
     except (ET.ParseError, ValueError, LookupError):
+        return None
+    by_ending, by_name = {}, {}
+    for part in root:
+        kind = (part.get("ContentType") or "").lower()
+        if name := part.get("PartName"):
+            by_name[str(PurePosixPath(name.replace("\\", "/").lstrip("/"))).lower()] = kind
+        elif ending := part.get("Extension"):
+            by_ending[ending.lower()] = kind
+    return {name: by_name.get(name) or by_ending.get(name.rpartition(".")[2], "") for name in names}
+
+
+def _is_xml(name: str, kinds: dict[str, str] | None) -> bool:
+    """Whether a part is read as XML: by its name, or because the file says so. When that cannot be told, yes."""
+    if name.endswith((".xml", ".rels")) or kinds is None:
         return True
-    return any(
-        "main+xml" in (part.get("ContentType") or "").lower()
-        and str(PurePosixPath((part.get("PartName") or "").replace("\\", "/").lstrip("/"))).lower().startswith(folders)
-        for part in root
-    )
+    return "xml" in re.split(r"[+/;]", kinds[name]) and not kinds[name].startswith("image/")
 
 
 def validate_ooxml_archive(
@@ -198,11 +207,13 @@ def validate_ooxml_archive(
 
             max_bytes, max_nodes = tree_limits or (MAX_XML_TREE_BYTES, MAX_XML_TREE_NODES)
             total_read = tree_bytes = tree_nodes = 0
-            if not_kept and _main_part_is_in(archive, normalized_members, not_kept):
+            kinds = _part_kinds(archive, normalized_members)
+            # The workbook itself is kept in memory, also when it is put where parts are not counted.
+            if kinds is None or any("main+xml" in kind and name.startswith(not_kept) for name, kind in kinds.items()):
                 not_kept = ()
             for member, normalized in normalized_members:
                 lower = normalized.lower()
-                is_xml = lower.endswith((".xml", ".rels"))
+                is_xml = _is_xml(lower, kinds)
                 with archive.open(member) as member_file:
                     size, nodes = _scan_archive_member(
                         member_file,

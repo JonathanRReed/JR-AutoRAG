@@ -969,11 +969,67 @@ def test_a_workbook_put_where_parts_are_not_counted_counts(monkeypatch) -> None:
             validate(_stored_zip(main, {"xl/worksheets/slide1.xml": crowded}))
 
 
-@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32-le"])
+def test_a_part_is_xml_when_the_file_says_so(monkeypatch) -> None:
+    monkeypatch.setattr(archive_safety, "MAX_XML_TREE_NODES", 1000)
+    crowded = b"<r>" + b'<x v="1"/>' * 2000 + b"</r>"
+    main = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+
+    def workbook(types: str, name: str) -> bytes:
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as zf:
+            for part, data in {"[Content_Types].xml": f"<Types>{types}</Types>", "xl/workbook.xml": b"<r/>", name: crowded}.items():
+                zf.writestr(part, data)
+        return out.getvalue()
+
+    for types in (f'<Override PartName="/xl/worksheets/book.wbx" ContentType="{main}"/>', f'<Default Extension="wbx" ContentType="{main}"/>'):
+        with pytest.raises(UnsafeArchiveError, match="too much content"):
+            validate_xlsx_archive(workbook(types, "xl/worksheets/book.wbx"))
+    # Microsoft's own toolkit gives every .xml the kind of the workbook and then names the others one by one.
+    sheet = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+    validate_xlsx_archive(workbook(f'<Default Extension="xml" ContentType="{main}"/><Override PartName="/xl/worksheets/sheet1.xml" '
+                                   f'ContentType="{sheet}"/>', "xl/worksheets/sheet1.xml"))
+    with pytest.raises(UnsafeArchiveError, match="too much content"):
+        validate_xlsx_archive(workbook(f'<Default Extension="xml" ContentType="{main}"/>', "xl/worksheets/sheet1.xml"))
+    for types in ('<Default Extension="svg" ContentType="image/svg+xml"/>',
+                  '<Default Extension="bin" ContentType="application/vnd.openxmlformats-officedocument.oleObject"/>'):
+        validate_xlsx_archive(workbook(types, "xl/media/picture.svg" if "svg" in types else "xl/embeddings/one.bin"))
+
+
+def test_a_list_of_parts_that_lies_about_its_size_is_not_unpacked_whole() -> None:
+    import tracemalloc
+
+    data = bytearray(_zip_with(b"<Types>" + b" " * 40_000_000 + b"</Types>"))
+    for sign, place in ((b"PK\x03\x04", 22), (b"PK\x01\x02", 24)):
+        at = data.index(sign) + place
+        data[at:at + 4] = (500).to_bytes(4, "little")
+    tracemalloc.start()
+    try:
+        with pytest.raises(UnsafeArchiveError):
+            validate_xlsx_archive(bytes(data))
+        assert tracemalloc.get_traced_memory()[1] < 10_000_000
+    finally:
+        tracemalloc.stop()
+
+
+def _zip_with(types: bytes) -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", types)
+        zf.writestr("xl/workbook.xml", b"<r/>")
+    return out.getvalue()
+
+
+def test_a_stray_zero_byte_does_not_cost_the_whole_mail() -> None:
+    text, _ = extract_eml_text(b"From: a@example.test\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+                               b"<p>Caf\xe9\x00 menu for tomorrow</p>")
+    assert "Caf\u00e9 menu for tomorrow" in text
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32-le", "ucs-2"])
 def test_html_mail_in_utf_16_is_read(encoding: str) -> None:
     # Mostly letters outside Latin, so few zero bytes: they are still half of a letter.
     page = "<p>" + "Договор аренды " * 40 + "</p>"
-    body = base64.encodebytes(page.encode(encoding))
+    body = base64.encodebytes(page.encode("utf-16-le" if encoding == "ucs-2" else encoding))
     text, _ = extract_eml_text(b"From: a@example.test\r\nContent-Type: text/html; charset=" + encoding.encode()
                                + b"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + body)
     assert "Договор аренды Договор" in text
