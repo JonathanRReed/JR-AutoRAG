@@ -29,7 +29,7 @@ interface UploadProgress {
 
 const MAX_FILE_SIZE_MB = 25;
 const MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
-const SUPPORTED_EXT_RE = /\.(pdf|docx?|txt|md|markdown)$/i;
+const SUPPORTED_EXT_RE = /\.(pdf|docx?|xlsx|pptx|eml|html?|txt|md|markdown)$/i;
 
 const CANCELLED_NOT_SENT = "Connection changed before this file was sent; it was not uploaded.";
 const CANCELLED_IN_FLIGHT =
@@ -97,7 +97,7 @@ export function IngestPanel({
 
         for (const file of fileArray) {
             if (!SUPPORTED_EXT_RE.test(file.name)) {
-                rejected.push(`${file.name} uses an unsupported format (use PDF, DOCX, TXT, or Markdown).`);
+                rejected.push(`${file.name} uses an unsupported format (use PDF, DOCX, XLSX, PPTX, EML, HTML, TXT, or Markdown).`);
                 continue;
             }
             if (file.size > MAX_FILE_SIZE_BYTES) {
@@ -229,7 +229,7 @@ export function IngestPanel({
                     Upload files or paste text to index them locally for search and citations.
                 </CardDescription>
                 <div className="mt-2 flex flex-wrap gap-1.5">
-                    <InlineHint label="PDF, DOCX, TXT, MD" detail={`Supported formats up to ${MAX_FILE_SIZE_MB} MB per file.`} />
+                    <InlineHint label="PDF, DOCX, XLSX, PPTX, EML, HTML, TXT, MD" detail={`Supported formats up to ${MAX_FILE_SIZE_MB} MB per file.`} />
                     <InlineHint label={`Max ${MAX_FILE_SIZE_MB} MB`} detail="Files larger than 25 MB are blocked before upload." />
                 </div>
             </CardHeader>
@@ -250,13 +250,13 @@ export function IngestPanel({
                         {isDragOver ? "Drop files to upload" : "Drop files here or choose from disk"}
                     </p>
                     <p className="mt-1 text-xs text-muted-foreground">
-                        PDF, DOCX, TXT, or Markdown, up to {MAX_FILE_SIZE_MB} MB per file
+                        PDF, DOCX, XLSX, PPTX, EML, HTML, TXT, or Markdown, up to {MAX_FILE_SIZE_MB} MB per file
                     </p>
                     <div className="mt-4">
                         <input
                             type="file"
                             aria-label="Upload documents"
-                            accept=".pdf,.doc,.docx,.txt,.md,.markdown"
+                            accept=".pdf,.doc,.docx,.xlsx,.pptx,.eml,.html,.htm,.txt,.md,.markdown"
                             multiple
                             ref={fileInputRef}
                             onChange={handleFileInputChange}
