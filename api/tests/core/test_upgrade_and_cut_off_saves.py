@@ -145,7 +145,7 @@ def test_saving_a_new_key_may_be_cut_off(data, start, monkeypatch, step):
 
 @pytest.mark.parametrize("step", [1, 2])
 def test_changing_an_access_rule_may_be_cut_off(data, start, monkeypatch, step):
-    start()
+    running = start()  # Kept: the data folder is only in use while the app that chose it is alive.
     rules = document_acl.get_acl_store()
     rule = rules.get("doc-ann")
     rule.readers.append("carol")
@@ -153,6 +153,7 @@ def test_changing_an_access_rule_may_be_cut_off(data, start, monkeypatch, step):
         cut_the_power(patch, data, step)
         with pytest.raises(PowerCut):
             rules.set(rule)
+    del running
     container = start()
     assert document_acl.get_acl_store().get("doc-ann").can_read("carol") is (step == 2)
     assert_nothing_was_lost(container, data, OLD_KEYS)
