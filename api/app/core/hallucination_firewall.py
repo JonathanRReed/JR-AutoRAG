@@ -37,16 +37,28 @@ _NUMBER_WORDS = {
         "two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
         "seventeen eighteen nineteen twenty".split(), 2)
 } | {"thirty": "30", "forty": "40", "fifty": "50", "sixty": "60", "seventy": "70", "eighty": "80", "ninety": "90"}
-_SUBJECT = r"(?:knowledge base|documents|passages|sources|context)"
+_QUAL = r"(?:provided|available|given|retrieved|current|supplied|source|uploaded|indexed)"
+_SOURCES = (
+    rf"\b(?:(?:the|these|those|this|your|our|my)\s+(?:{_QUAL}\s+)*|{_QUAL}\s+)"
+    r"(?:knowledge base|documents?|passages?|sources?|context)\b"
+)
 _GAP = (
-    r"(?:information|mention\w*|available|found|find|specif\w+|stated?|provided?|contain\w*|cover\w*|says?|"
+    r"(?:information|details?|mention\w*|available|found|find|specif\w+|stated?|provided?|contain\w*|cover\w*|says?|"
     r"includ\w*|describe\w*|address\w*|answer\w*)"
+)
+_AUX_NEG = r"\b(?:do|does|did|is|are)(?:\s+not|n't)\b"
+_DO_NEG = r"\b(?:do|does|did)(?:\s+not|n't)\b"
+_NEG_NEAR_GAP = rf"(?:{_AUX_NEG}|\bno\b)(?:\s+\w+){{0,2}}\s+\b{_GAP}\b"
+_DO_NEG_NEAR_GAP = (
+    rf"(?:{_DO_NEG}(?:\s+\w+){{0,2}}\s+\b{_GAP}\b"
+    rf"|\b(?:contain|contains|have|has|include|includes|provide|provides|offer|offers)\s+no\s+(?:\w+\s+){{0,2}}\b{_GAP}\b)"
 )
 # "The documents do not say", "I cannot answer this", "not available in the knowledge base".
 _REFUSAL_RE = re.compile(
-    rf"\bI(?: am| was)? (?:cannot|can't|could not|couldn't|unable to) (?:answer|find|determine)\b"
-    rf"|\b{_SUBJECT}\b[^.]*(?:\b(?:not|no)\b|n't)[^.]*\b{_GAP}\b"
-    rf"|(?:\b(?:not|no)\b|n't)[^.]*\b{_GAP}\b[^.]*\b{_SUBJECT}\b",
+    rf"\bI\s+(?:(?:cannot|can't|could not|couldn't)\s+(?:answer|find|determine|locate)"
+    rf"|(?:am|was|'m)\s+unable\s+to\s+(?:answer|find|determine|locate))\b"
+    rf"|{_SOURCES}(?:\s+\w+){{0,2}}\s+{_DO_NEG_NEAR_GAP}"
+    rf"|{_NEG_NEAR_GAP}[^.]*\b(?:in|by|from|within)\s+{_SOURCES}",
     re.IGNORECASE,
 )
 _LEADING_CONTRAST_RE = re.compile(r"^(?:although|though|while|whereas)\b\s*", re.IGNORECASE)

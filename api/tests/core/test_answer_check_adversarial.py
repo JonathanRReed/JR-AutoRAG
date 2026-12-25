@@ -123,6 +123,35 @@ def test_a_statement_with_cannot_in_it_is_still_a_claim():
     assert result.verified_claims == 1
 
 
+@pytest.mark.parametrize(("answer", "source"), [
+    (
+        "Employees must not include personal information in documents sent to customers [1].",
+        "Employees must not include personal information in documents sent to customers.",
+    ),
+    (
+        "Employees must not include personal information in documents sent to customers.",
+        "Employees must not include personal information in documents sent to customers.",
+    ),
+    (
+        "Contracts must not be found in shared documents.",
+        "Contracts must not be found in shared documents.",
+    ),
+    (
+        "Documents are not covered by the guarantee.",
+        "Documents are not covered by the guarantee.",
+    ),
+    (
+        "The fee is not stated on the invoice; it is 40 pounds.",
+        "The fee is not stated on the invoice; it is 40 pounds.",
+    ),
+])
+def test_negated_statements_about_documents_are_not_refusals(answer, source):
+    result = verify(answer, source)
+    assert not result.declined
+    assert result.verified_claims == 1
+    assert not result.flagged_claims
+
+
 def test_a_bracketed_year_is_not_a_citation():
     result = verify("The [2024] standard asks for 14 characters [1].", "The standard asks for 14 characters. It is from 2024.")
     assert result.claim_verifications[0]["status"] != "invalid_citation"

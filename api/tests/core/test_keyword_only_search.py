@@ -106,3 +106,18 @@ def test_an_empty_library_keeps_its_own_message(tmp_path, monkeypatch):
     result = App(tmp_path, monkeypatch, {}).ask(OTHER_WORDS)
     assert "corpus is empty" in result["answer"]
     assert "search_mode" not in result["grounding"]
+
+
+@pytest.mark.parametrize("answer", [
+    "Employees must not include personal information in documents sent to customers [1].",
+    "Employees must not include personal information in documents sent to customers.",
+])
+def test_a_negated_answer_about_documents_is_not_replaced_as_a_refusal(tmp_path, monkeypatch, answer):
+    app = App(tmp_path, monkeypatch, {
+        "Privacy Policy": "Employees must not include personal information in documents sent to customers.",
+    })
+    app.model.answer = answer
+    result = app.ask("What must employees not include in documents sent to customers?")
+    assert result["answer"] == answer
+    assert result["grounding"] == FOUND
+    assert result["confidence"]["support"] == "supported"
