@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import gc
 import threading
 import time
@@ -315,3 +316,87 @@ def test_waiting_uploads_have_a_limit_and_a_thread_that_cannot_start_leaves_noth
         with pytest.raises(RuntimeError):
             uploads.start("Fees", None, wait)
     assert uploads.start("Fees", None, wait)[1].result(5)
+
+
+def test_stop_and_wait_gives_up_after_its_time_limit():
+    uploads, storing, release = Uploads(), threading.Event(), threading.Event()
+
+    def stalled(begin):
+        begin()
+        storing.set()
+        release.wait(5)
+        return result()
+
+    uploads.start("Stalled", None, stalled, background=True)
+    assert storing.wait(5)
+    closing = threading.Thread(target=uploads.stop_and_wait, kwargs={"timeout": 0.1})
+    closing.start()
+    closing.join(1.0)
+    try:
+        assert not closing.is_alive()
+    finally:
+        release.set()
+        closing.join(5)
+
+
+def test_an_upload_waiting_for_its_turn_does_not_start_reading_after_stop(monkeypatch):
+    uploads = Uploads()
+    monkeypatch.setattr("app.core.uploads.AT_ONCE", 1)
+    uploads._turns = threading.Semaphore(1)
+    storing, release, second_read = threading.Event(), threading.Event(), threading.Event()
+
+    def first(begin):
+        begin()
+        storing.set()
+        assert release.wait(5)
+        return result()
+
+    def second(begin):
+        second_read.set()
+        begin()
+        return result()
+
+    uploads.start("first", None, first, background=True)
+    assert storing.wait(5)
+    waiting, _ = uploads.start("second", None, second, background=True)
+    closing = threading.Thread(target=uploads.stop_and_wait, kwargs={"timeout": 5.0})
+    closing.start()
+    for _ in range(100):
+        if uploads._stopping:
+            break
+        time.sleep(0.01)
+    assert uploads._stopping
+    release.set()
+    closing.join(5)
+    assert waiting.done.wait(5)
+    assert not second_read.is_set()
+    assert waiting.cut_off and waiting.result is None
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_upload_cut_off_by_shutdown_answers_503(client, slow_ocr):
+    release, _ = slow_ocr
+    active = documents.uploads
+    in_flight = asyncio.create_task(upload(client, title="InFlight"))
+    for _ in range(200):
+        if any(item.title == "InFlight" for item in active.of(None)):
+            break
+        await asyncio.sleep(0.01)
+    assert any(item.title == "InFlight" for item in active.of(None))
+    active.stop_and_wait(timeout=1.0)
+    release.set()
+    cut_off = await in_flight
+    assert cut_off.status_code == 503
+    assert "upload it again" in cut_off.json()["detail"]
+    after_stop = await upload(client, title="AfterStop")
+    assert after_stop.status_code == 503
+
+
+def test_failure_before_thread_start_leaves_no_slot_or_title_behind(monkeypatch):
+    uploads = Uploads()
+    with monkeypatch.context() as patch:
+        patch.setattr(contextvars, "copy_context", lambda: (_ for _ in ()).throw(RuntimeError("ctx boom")))
+        with pytest.raises(RuntimeError, match="ctx boom"):
+            uploads.start("Leaked", None, lambda begin: result(), background=True)
+    assert uploads.of(None) == []
+    assert uploads.start("Leaked", None, lambda begin: result(), background=True)[1].result(5) == result()

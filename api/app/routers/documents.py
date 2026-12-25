@@ -36,7 +36,7 @@ from ..core.pii_detector import (
     redact_text,
 )
 from ..core.source_screening import effective_trust
-from ..core.uploads import NotRecordedError, StillBeingReadError, TooManyUploadsError, Upload, finished, uploads
+from ..core.uploads import CutOffError, NotRecordedError, StillBeingReadError, TooManyUploadsError, Upload, finished, uploads
 from ..schemas.documents import (
     DocumentOut,
     DocumentPreviewResponse,
@@ -698,7 +698,7 @@ async def ingest_file(
         upload, outcome = uploads.start(effective_title, user_id, read, record, background=background)
     except StillBeingReadError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except TooManyUploadsError as exc:
+    except (TooManyUploadsError, CutOffError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     if background:
         return JSONResponse(UploadStatus(upload_id=upload.id, title=effective_title, status="reading").model_dump(), 202)
@@ -706,6 +706,8 @@ async def ingest_file(
         result = await finished(outcome)
     except NotRecordedError:
         raise  # Our fault, not the file's.
+    except CutOffError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return IngestResponse(document_id=result.document_id, title=result.title, chunk_count=result.chunk_count)

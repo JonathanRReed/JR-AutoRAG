@@ -43,6 +43,13 @@ class NotRecordedError(RuntimeError):
     """The document is stored, but writing it down in the audit log failed."""
 
 
+class CutOffError(RuntimeError):
+    """The app stopped while this upload was waiting or being read."""
+
+    def __init__(self) -> None:
+        super().__init__(CUT_OFF)
+
+
 @dataclass
 class Upload:
     title: str
@@ -75,6 +82,8 @@ class Uploads:
         """Read a file in its own thread. ``read`` gets a function to call right before it stores the document."""
         upload = Upload(title, user_id)
         with self._lock:
+            if self._stopping:
+                raise CutOffError()
             now = time.monotonic()
             self._uploads = {
                 key: old for key, old in self._uploads.items() if old.done_at is None or old.cut_off or now - old.done_at < KEPT_SECONDS
@@ -85,7 +94,8 @@ class Uploads:
             if background and len(unfinished) >= IN_BACKGROUND:
                 raise TooManyUploadsError
             # Sent again, so nobody has to be told about the first try any more.
-            for old in [old for old in self._uploads.values() if old.cut_off and (old.title, old.user_id) == (title, user_id)]:
+            removed = [old for old in self._uploads.values() if old.cut_off and (old.title, old.user_id) == (title, user_id)]
+            for old in removed:
                 del self._uploads[old.id]
             self._uploads[upload.id] = upload
             self._write_down()
@@ -93,12 +103,15 @@ class Uploads:
         def begin_storing() -> None:
             with self._lock:
                 if self._stopping:
-                    raise RuntimeError(CUT_OFF)
+                    raise CutOffError()
                 upload.storing = True
 
         def run(outcome: Future[IngestResult], read: Callable, record: Callable) -> None:
             try:
                 with self._turns:
+                    with self._lock:
+                        if self._stopping:
+                            raise CutOffError()
                     upload.result = read(begin_storing)
                 try:
                     record(upload.result)
@@ -106,10 +119,13 @@ class Uploads:
                     logger.exception("Could not record the upload of document %s", upload.result.document_id)
                     raise NotRecordedError from exc
             except BaseException as exc:
-                if upload.result is None:
-                    upload.cut_off = self._stopping and not upload.storing
-                    upload.error = CUT_OFF if upload.cut_off else str(exc) or type(exc).__name__
-                self._finish(upload)
+                with self._lock:
+                    if upload.result is None:
+                        upload.cut_off = self._stopping and not upload.storing
+                        upload.error = CUT_OFF if upload.cut_off else str(exc) or type(exc).__name__
+                    upload.done_at = time.monotonic()
+                    self._write_down()
+                upload.done.set()
                 outcome.set_exception(exc)
             else:
                 self._finish(upload)
@@ -117,15 +133,21 @@ class Uploads:
             finally:
                 del outcome, read, record  # They hold the file, and an error holds on to this frame.
 
-        outcome: Future[IngestResult] = Future()
-        # A daemon, so that a long scan does not keep the app from closing.
-        thread = threading.Thread(
-            target=contextvars.copy_context().run, args=(run, outcome, read, record), name="autorag-upload", daemon=True
-        )
         try:
+            outcome: Future[IngestResult] = Future()
+            # A daemon, so that a long scan does not keep the app from closing.
+            thread = threading.Thread(
+                target=contextvars.copy_context().run, args=(run, outcome, read, record), name="autorag-upload", daemon=True
+            )
             thread.start()
         except BaseException:
-            self._finish(upload)
+            with self._lock:
+                self._uploads.pop(upload.id, None)
+                for old in removed:
+                    self._uploads.setdefault(old.id, old)
+                upload.done_at = time.monotonic()
+                self._write_down()
+            upload.done.set()
             raise
         return upload, outcome
 
@@ -181,13 +203,20 @@ class Uploads:
                 upload.done.set()
                 self._uploads.setdefault(upload.id, upload)
 
-    def stop_and_wait(self) -> None:
-        """Let documents that are being stored get there. What is still being read is given up, with nothing stored."""
+    def stop_and_wait(self, timeout: float = 30.0) -> None:
+        """Let documents that are being stored get there, up to ``timeout`` seconds.
+
+        What is still being read or waiting its turn is given up, with nothing stored.
+        """
         with self._lock:
             self._stopping = True
             storing = [upload for upload in self._uploads.values() if upload.storing]
+        deadline = time.monotonic() + timeout
         for upload in storing:
-            upload.done.wait()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            upload.done.wait(timeout=remaining)
 
 
 async def finished(outcome: Future[IngestResult]) -> IngestResult:
