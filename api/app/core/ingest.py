@@ -31,6 +31,7 @@ from typing import Any
 from ..schemas.config import AppConfig, OCRPolicy, ProviderConfig
 from .archive_safety import validate_docx_archive
 from .audit import AuditAction, AuditEntry, get_audit_log
+from ..model_store import EXTRA_COMMAND
 from .chunking import Chunk
 from .contextual_enrichment import ContextualEnricher, EnrichmentConfig, locate_chunks
 from .darkline import (
@@ -42,6 +43,7 @@ from .darkline import (
 from .directive_detector import combine_scans
 from .documents import DocumentStore
 from .document_parser import (
+    DOCLING_ONLY_SUFFIXES,
     DocumentParserRouter,
     _is_table_header_pair,
     _split_markdown_blocks,
@@ -121,6 +123,7 @@ _INDEX_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autorag-
 _INDEX_LOCK = Lock()
 _LANGEXTRACT_SYNTHETIC_BEGIN = "[[LANGEXTRACT_SYNTHETIC_FACTS_BEGIN]]"
 _LANGEXTRACT_SYNTHETIC_END = "[[LANGEXTRACT_SYNTHETIC_FACTS_END]]"
+_BINARY_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _OFFICE_WEB_EXTRACTION_METHODS = frozenset({
     "xlsx_native",
     "pptx_native",
@@ -393,8 +396,48 @@ class IngestPipeline:
         meta.setdefault("original_filename", meta["filename"])
         meta.setdefault("content_type", mimetypes.guess_type(meta["filename"])[0] or "text/plain")
         meta["filesize"] = str(len(content))
+        ext = self._file_extension(content, meta)
+        # The readers go by the name, so a file with a wrong or missing ending is read under the right one.
+        read_meta = meta if self._infer_extension(meta) == ext else {**meta, "filename": f"upload{ext}"}
+        if ext in DOCLING_ONLY_SUFFIXES:
+            plain_doc = ext == ".doc" and not self._detect_magic_extension(content) and self._is_plain_text(content)
+            parser_result = None
+            if self._parser_router._docling.available():
+                try:
+                    parser_result = self._parser_router.parse(content, read_meta)
+                except Exception:
+                    if not plain_doc:
+                        raise
+            elif not plain_doc:
+                raise ValueError(
+                    f"Reading {ext} files requires Docling, which is not installed. "
+                    f"Install the optional ML packages with: {EXTRA_COMMAND}"
+                )
+            if parser_result is not None and parser_result.text.strip():
+                extraction_metadata = self._build_extraction_metadata(
+                    extraction_method="docling_text",
+                    extraction_engine=parser_result.engine,
+                    extraction_confidence=parser_result.confidence,
+                    ocr_policy=self._resolve_ocr_policy(meta).value,
+                    ocr_used=parser_result.used_ocr,
+                )
+                meta.update(extraction_metadata)
+                meta.update(parser_result_to_metadata(parser_result, meta))
+                return self.ingest_text(
+                    title=title,
+                    text=parser_result.text,
+                    metadata=meta,
+                    sync=sync,
+                    langextract_profile_override=langextract_profile_override,
+                    langextract_prompt_override=langextract_prompt_override,
+                    on_duplicate=on_duplicate,
+                    before_store=before_store,
+                )
+            if not plain_doc:
+                raise ValueError(f"Docling could not extract readable text from this {ext} file.")
+            read_meta = {**meta, "filename": "upload.txt"}
         pdf_pages: list[PdfPage] = []
-        text, extraction_metadata = self._extract_text_with_metadata(content, meta, pdf_pages)
+        text, extraction_metadata = self._extract_text_with_metadata(content, read_meta, pdf_pages)
         page_texts = [(page.number, page.text) for page in pdf_pages if page.text.strip()]
         meta.update(extraction_metadata)
         server_read_notes = extraction_metadata.get("read_notes")
@@ -415,7 +458,7 @@ class IngestPipeline:
                         used_ocr=False,
                     )
                 else:
-                    parser_result = self._parser_router.parse(content, meta)
+                    parser_result = self._parser_router.parse(content, read_meta)
                     if parser_result.provider == "docling" and parser_result.text.strip():
                         text = parser_result.text
                         preview_result = parser_result
@@ -464,7 +507,7 @@ class IngestPipeline:
         elif "parser_preview_json" not in meta:
             extraction_confidence = self._metadata_float(extraction_metadata, "extraction_confidence")
             try:
-                parser_result = self._parser_router.parse(content, meta)
+                parser_result = self._parser_router.parse(content, read_meta)
                 has_unread = bool(extraction_metadata.get("pages_unread")) or (
                     extraction_metadata.get("extraction_method") == "pdf_failed"
                 )
@@ -903,9 +946,27 @@ class IngestPipeline:
                 return (mimetypes.guess_extension(content_type) or "").lower()
         return ""
 
+    @staticmethod
+    def _is_plain_text(content: bytes) -> bool:
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        return bool(text.lstrip("\ufeff").strip()) and not _BINARY_CONTROL_RE.search(text)
+
+    def _file_extension(self, content: bytes, metadata: dict[str, str] | None) -> str:
+        """The ending that fits the first bytes, or the name's own when they tell nothing."""
+        return self._detect_magic_extension(content) or self._infer_extension(metadata)
+
     def _detect_magic_extension(self, content: bytes) -> str:
-        if content.startswith(b"%PDF"):
+        if content.startswith(b"%PDF-"):
             return ".pdf"
+        if content.startswith(b"\x89PNG\r\n\x1a\n"):
+            return ".png"
+        if content.startswith(b"\xff\xd8\xff"):
+            return ".jpg"
+        if content.startswith((b"II*\x00", b"MM\x00*")):
+            return ".tiff"
         if content[:4] == b"PK\x03\x04":
             try:
                 with zipfile.ZipFile(io.BytesIO(content)) as archive:
@@ -918,7 +979,8 @@ class IngestPipeline:
                         return ".pptx"
             except Exception:
                 return ""
-        if content[:8] == b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1":
+        # Old Excel and Outlook files start with the same bytes, so look for the Word part too.
+        if content[:8] == b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1" and "WordDocument".encode("utf-16-le") in content:
             return ".doc"
         return ""
 
@@ -935,11 +997,7 @@ class IngestPipeline:
         """The text and how it was read. For a PDF, its pages are added to `pdf_pages`."""
         if self._policy_registry is not None:
             self._policy_registry.ensure_runtime_allowed("document_parser")
-        ext = self._infer_extension(metadata)
-        if not ext:
-            ext = self._detect_magic_extension(content)
-        if ext == ".docx":
-            validate_docx_archive(content)
+        ext = self._file_extension(content, metadata)
         if ext in {".md", ".markdown"}:
             text = self._extract_markdown(content)
             return text, self._build_extraction_metadata(
@@ -950,16 +1008,12 @@ class IngestPipeline:
             )
         if ext == ".pdf":
             return self._extract_pdf_with_routing(content, metadata, pdf_pages)
-        if ext in {".doc", ".docx"}:
-            text = ""
-            method = "docx_native" if ext == ".docx" else "doc_legacy"
-            if ext == ".docx":
-                text = self._extract_docx_text(content)
-            if ext == ".doc":
-                print("Tip: .doc files are legacy. Convert to .docx for better extraction.")
+        if ext == ".docx":
+            validate_docx_archive(content)
+            text = self._extract_docx_text(content)
             if text.strip():
                 return text, self._build_extraction_metadata(
-                    extraction_method=method,
+                    extraction_method="docx_native",
                     extraction_engine="python_docx",
                     extraction_confidence=0.95,
                     ocr_policy=self._resolve_ocr_policy(metadata).value,
@@ -1009,14 +1063,9 @@ class IngestPipeline:
                 extraction_confidence=1.0 if text.strip() else 0.0,
                 ocr_policy=self._resolve_ocr_policy(metadata).value,
             )
-        except UnicodeDecodeError:
-            text = f"(Binary content: {ext or 'unknown'})"
-            return text, self._build_extraction_metadata(
-                extraction_method="binary_unsupported",
-                extraction_engine="binary",
-                extraction_confidence=0.0,
-                ocr_policy=self._resolve_ocr_policy(metadata).value,
-            )
+        except UnicodeDecodeError as error:
+            raise ValueError("This file could not be read. It is not a supported document, "
+                             "and not plain text in UTF-8.") from error
 
     def _extract_pdf_with_routing(
         self,

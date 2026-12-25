@@ -121,9 +121,9 @@ def test_sparse_and_literal_release_index_lock_during_scoring(tmp_path, monkeypa
     )
 
     lock_acquired_by_other_thread = []
-    original_field_boost = engine._field_boost
+    original_proximity = engine._term_proximity
 
-    def spy_field_boost(*args, **kwargs):
+    def spy_proximity(*args, **kwargs):
         acquired = []
 
         def probe():
@@ -136,10 +136,10 @@ def test_sparse_and_literal_release_index_lock_during_scoring(tmp_path, monkeypa
         t.start()
         t.join(timeout=2)
         lock_acquired_by_other_thread.append(acquired[0])
-        return original_field_boost(*args, **kwargs)
+        return original_proximity(*args, **kwargs)
 
-    monkeypatch.setattr(engine, "_field_boost", spy_field_boost)
-    engine._sparse_search("orion launch", top_k=5, title_boost=0.6)
+    monkeypatch.setattr(engine, "_term_proximity", spy_proximity)
+    engine._sparse_search("orion launch", top_k=5, title_boost=0.6, proximity_weight=0.5)
     assert lock_acquired_by_other_thread
     assert all(lock_acquired_by_other_thread), "_index_lock was held during sparse scoring"
 

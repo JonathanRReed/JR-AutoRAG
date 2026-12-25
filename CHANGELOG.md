@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Small search models, and a start that does not wait for them
+
+- **Search can run without PyTorch.** Settings offers small embedding models (Bekko a8m and a25m, Granite 97M) and rerankers (Ettin, English only) that run on ONNX Runtime. Their files are pinned by revision, size and SHA-256 and checked before they are loaded. The settings still start with EmbeddingGemma 2 and the MiniLM reranker, and saved choices stay as they are.
+- **A new install searches by keywords only until a search model has been fetched.** `bun run api:sync` alone is no longer enough. For the engine people had before, run `bun run api:sync:ml` and then `bun run models:get`. For the light engine, `bun run api:sync` is enough: fetch the light models, then choose them in Settings. `bun run doctor` says when the search model is not ready, with the command to run.
+- **The small models need far less, and find slightly less.** Bekko a25m with Ettin 32M used about a seventh of the memory of the default models and a third of the time to index 200 short files on a Mac. The right passage was among the first ten results for 94 of 100 questions, against 96 with the default models (four public question sets, 728 questions). A question took about as long as before.
+- **On upgrade: PyTorch, Docling and Sentence Transformers moved to `bun run api:sync:ml`.** `bun run api:sync` no longer installs them, and does not remove them if they are there. The Docker image has never had them. Without them the app reads PDF, Word, Excel, PowerPoint, email, web page, Markdown and text files with its own readers, and refuses old `.doc` files and pictures with the command to run.
+- **No model is downloaded without being asked for.** `bun run models:get` and the download buttons in Settings do it, and refuse a model that could not run on this computer.
+- **The API answers while models load.** Until then search goes by keywords, and `/readyz` says so. Documents can be added, replaced and deleted meanwhile.
+- **A file is recognised by its first bytes,** so a Word file or PDF with a wrong or missing ending is read. A file that is neither a known document nor UTF-8 text is refused. Before, a note about its type was stored as if it were its text.
+- **The saved index no longer holds the text a second time.** It keeps the place of each passage instead of its words, and the separate keyword files are removed at the next save. Going back to an earlier version works; it rebuilds the index once.
+
 ### Optional Darkline reader for typed PDF pages
 
 Tables and multi-column pages in PDFs now have an optional local reader, Darkline 1.5.14, without needing the large Docling install. It was tried on a public practice set and runs with no network and no account.

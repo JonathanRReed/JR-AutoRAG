@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import os
 import tempfile
+import threading
 from collections.abc import Callable, Iterator
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -157,13 +158,11 @@ class ServiceContainer:
             bq_config=bq_config,
             bq_enabled=bq_enabled,
             persist_path=data_dir / "indexes",
+            load_models=False,
         )
-
-        if not self.retrieval_engine.load_index():
-            print("HybridRetrievalEngine: No valid cached index, building fresh...")
-            self.retrieval_engine.build()
-        else:
-            print("HybridRetrievalEngine: Loaded cached index successfully!")
+        # Reading a saved index is quick. Everything slow (models, and a new index if
+        # there is none) runs in the background, started below.
+        index_loaded = self.retrieval_engine.load_index()
 
         self.provider_factory = ProviderFactory()
         self.ingest = IngestPipeline(
@@ -190,6 +189,8 @@ class ServiceContainer:
         self.orchestrator.rebuild(cfg)
         self.exam = Exam(self)
         self.ingest.set_on_index_updated(self.orchestrator.sync_derived_from_retriever)
+        self.retrieval_engine.start_loading(
+            build=not index_loaded, on_index_changed=self.orchestrator.sync_derived_from_retriever)
 
         # Register orchestrator in global state for traces.py access
         from .state import set_orchestrator
@@ -197,6 +198,29 @@ class ServiceContainer:
 
     # Keys that are deleted but that the running provider may still hold.
     _keys_half_removed: frozenset[str] = frozenset()
+
+    def close(self, seconds: float = 5.0) -> None:
+        """Stop loading models and let go of the engine, its index and its models.
+
+        The stores stay open; whoever shuts the service down closes those. The
+        container cannot answer searches after this. Closing twice is fine.
+        """
+        from . import state
+        from .core.corpus_health import forget_corpus_health_checker
+
+        engine = self.__dict__.get("retrieval_engine")
+        if engine is None:
+            return
+        if state.get_orchestrator() is self.orchestrator:
+            state.set_orchestrator(None)
+        forget_corpus_health_checker()
+        self.orchestrator.release_artifact_builder()
+        for name in ("retrieval_engine", "gatherer", "ingest", "orchestrator"):
+            del self.__dict__[name]
+        engine.close(seconds)
+        del engine
+        _forget_container(self)
+        gc.collect()  # The engine and the orchestrator refer to each other.
 
     def _sanitize_config(
         self,
@@ -509,6 +533,21 @@ class ServiceContainer:
                 logger.error("Could not restore the binary retrieval config: %s", type(exc).__name__)
 
 
-@lru_cache(maxsize=1)
+_container: ServiceContainer | None = None
+_container_lock = threading.RLock()
+
+
 def get_container() -> ServiceContainer:
-    return ServiceContainer()
+    """The container of this process, built on first use."""
+    global _container
+    with _container_lock:
+        if _container is None:
+            _container = ServiceContainer()
+        return _container
+
+
+def _forget_container(container: ServiceContainer) -> None:
+    global _container
+    with _container_lock:
+        if _container is container:
+            _container = None

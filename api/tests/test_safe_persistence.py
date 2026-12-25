@@ -14,7 +14,6 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-from rank_bm25 import BM25Okapi
 
 from app.core import persistence as module
 from app.core.chunking import Chunk
@@ -274,34 +273,6 @@ def test_tree_shape_and_cycle_validation(tmp_path, metadata, trees, change):
     assert store.load_trees("index") == (None, None)
 
 
-@pytest.mark.parametrize(
-    "params",
-    [
-        [],
-        {"k1": "1.5", "b": 0.75, "epsilon": 0.25},
-        {"k1": True, "b": 0.75, "epsilon": 0.25},
-        {"k1": float("nan"), "b": 0.75, "epsilon": 0.25},
-        {"k1": 1.5, "b": 2.0, "epsilon": 0.25},
-        {"k1": 1.5, "b": 0.75, "epsilon": -1.0},
-    ],
-)
-def test_sparse_invalid_params_is_miss(tmp_path, metadata, params):
-    store = IndexPersistence(tmp_path)
-    corpus = [["alpha"], ["beta"]]
-    store.save_sparse_index("index", BM25Okapi(corpus), corpus, metadata)
-    (tmp_path / "index_bm25.json").write_text(json.dumps(params))
-    assert store.load_sparse_index("index") == (None, None, None)
-
-
-@pytest.mark.parametrize("payload", [b"[]", b'[[]]', b'["alpha"]', b"\xff\xfe", b"{"])
-def test_sparse_malformed_corpus_is_miss(tmp_path, metadata, payload):
-    store = IndexPersistence(tmp_path)
-    corpus = [["alpha"], ["beta"]]
-    store.save_sparse_index("index", BM25Okapi(corpus), corpus, metadata)
-    (tmp_path / "index_tokenized.json").write_bytes(payload)
-    assert store.load_sparse_index("index") == (None, None, None)
-
-
 @pytest.mark.parametrize("value", [[], {"chunk_count": True}, {"created_at": float("nan")}])
 def test_metadata_invalid_is_not_valid(tmp_path, metadata, value):
     store = IndexPersistence(tmp_path)
@@ -350,22 +321,18 @@ def test_query_known_fields_have_valid_shapes(query_cache, value):
     assert query_cache.get_last_event().reason == "invalid_data"
 
 
-@pytest.mark.parametrize("kind", ["dense", "sparse", "graph", "trees"])
+@pytest.mark.parametrize("kind", ["dense", "graph", "trees"])
 def test_each_index_rejects_malformed_metadata(tmp_path, metadata, chunks, graph, trees, kind):
     store = IndexPersistence(tmp_path)
     if kind == "dense":
         store.save_dense_index("index", np.ones((2, 2)), chunks, metadata)
         path = tmp_path / "index_metadata.json"
-    elif kind == "sparse":
-        corpus = [["alpha"], ["beta"]]
-        store.save_sparse_index("index", BM25Okapi(corpus), corpus, metadata)
-        path = tmp_path / "index_sparse_metadata.json"
     else:
         getattr(store, f"save_{kind}")("index", graph if kind == "graph" else trees, metadata)
         path = tmp_path / f"index_{kind}_metadata.json"
     path.write_text('{"corpus_version": [], "config_hash": "cfg", "chunk_count": 2, "created_at": 1.0}')
-    loaded = getattr(store, f"load_{kind}_index" if kind in ("dense", "sparse") else f"load_{kind}")("index")
-    assert loaded == ((None, None, None) if kind in ("dense", "sparse") else (None, None))
+    loaded = getattr(store, "load_dense_index" if kind == "dense" else f"load_{kind}")("index")
+    assert loaded == ((None, None, None) if kind == "dense" else (None, None))
 
 
 def test_dense_corrupt_numpy_container_is_miss(tmp_path, metadata, chunks):

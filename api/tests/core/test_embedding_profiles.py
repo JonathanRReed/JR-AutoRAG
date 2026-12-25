@@ -27,7 +27,8 @@ def test_query_and_document_prompts_are_distinct(model_id):
     query = embedder.encode_query(["A question"])
     assert backend.calls[0][1]["prompt"] == profile.document_prompt
     assert backend.calls[1][1]["prompt"] == profile.query_prompt
-    assert profile.query_prompt != profile.document_prompt
+    # Models trained without prompts take questions and passages as they are.
+    assert profile.query_prompt != profile.document_prompt or not profile.query_prompt
     assert np.allclose(np.linalg.norm(docs, axis=1), 1)
     assert np.allclose(np.linalg.norm(query, axis=1), 1)
 
@@ -57,7 +58,7 @@ def test_wrong_dimensions_fail_closed():
 
 def test_fingerprint_distinguishes_models_and_legacy():
     values = {embedding_fingerprint(model) for model in EMBEDDING_PROFILES}
-    assert len(values) == 3
+    assert len(values) == len(EMBEDDING_PROFILES)
     assert embedding_fingerprint("BAAI/bge-base-en-v1.5") not in values
 
 

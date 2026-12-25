@@ -21,7 +21,7 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 
@@ -32,19 +32,17 @@ from .persistence_validation import (
     decode_json,
     encode_json,
     finite_number,
+    nonnegative_int,
     require,
     validate_chunk_records,
     validate_dense_array,
     validate_graph,
+    validate_json,
     validate_metadata,
     validate_query_result,
-    validate_sparse,
     validate_trees,
     validate_vector,
 )
-
-if TYPE_CHECKING:
-    from rank_bm25 import BM25Okapi
 
 logger = logging.getLogger(__name__)
 
@@ -209,8 +207,53 @@ class DiskEmbeddingCache(DiskCacheBase):
                     updated_at REAL NOT NULL
                 )
             """)
+            # int8 rows of the light models: a 16-byte key and one byte per dimension.
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS vectors (
+                    key BLOB PRIMARY KEY,
+                    row BLOB NOT NULL,
+                    day INTEGER NOT NULL
+                ) WITHOUT ROWID
+            """)
+            conn.execute("DELETE FROM vectors WHERE day < ?", (self._today() - self._config.ttl_days,))
             conn.commit()
             self._approx_count = int(conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0])
+
+    @staticmethod
+    def _today() -> int:
+        return int(time.time() // 86400)
+
+    @staticmethod
+    def _row_key(text: str, model: str) -> bytes:
+        return hashlib.sha256(f"{model}\0{text}".encode()).digest()[:16]
+
+    def get_rows(self, texts: list[str], model: str, dimensions: int) -> dict[str, np.ndarray]:
+        """Stored int8 rows for these texts. A row of another length is a miss."""
+        by_key = {self._row_key(text, model): text for text in texts}
+        keys, found = list(by_key), {}
+        with self._lock:
+            conn = self._get_conn()
+            for start in range(0, len(keys), 500):
+                part = keys[start:start + 500]
+                marks = ",".join("?" for _ in part)
+                for key, row in conn.execute(f"SELECT key, row FROM vectors WHERE key IN ({marks})", part):
+                    if isinstance(row, bytes) and len(row) == dimensions:
+                        found[by_key[key]] = np.frombuffer(row, dtype=np.int8)
+        return found
+
+    def set_rows(self, texts: list[str], rows: np.ndarray, model: str) -> None:
+        """Store int8 rows. At the entry limit the oldest days go first."""
+        require(rows.dtype == np.int8 and rows.ndim == 2 and len(rows) == len(texts), "Invalid int8 rows")
+        day = self._today()
+        with self._lock:
+            conn = self._get_conn()
+            conn.executemany(
+                "INSERT OR REPLACE INTO vectors (key, row, day) VALUES (?, ?, ?)",
+                [(self._row_key(text, model), row.tobytes(), day) for text, row in zip(texts, rows, strict=True)])
+            extra = conn.execute("SELECT COUNT(*) FROM vectors").fetchone()[0] - self._config.max_entries
+            if extra > 0:
+                conn.execute("DELETE FROM vectors WHERE key IN (SELECT key FROM vectors ORDER BY day LIMIT ?)", (extra,))
+            conn.commit()
 
     def _make_key(self, text: str, model: str | None = None) -> tuple[str, str]:
         """Create cache key from text and model."""
@@ -479,6 +522,7 @@ class DiskEmbeddingCache(DiskCacheBase):
         with self._lock:
             conn = self._get_conn()
             conn.execute("DELETE FROM embeddings")
+            conn.execute("DELETE FROM vectors")
             conn.commit()
             self._approx_count = 0
 
@@ -992,6 +1036,24 @@ class IndexPersistence:
     def _tokenized_path(self, index_name: str) -> Path:
         return self._base_path / f"{index_name}_tokenized.json"
 
+    def _legacy_sparse_paths(self, index_name: str) -> tuple[Path, ...]:
+        return (
+            self._bm25_path(index_name),
+            self._tokenized_path(index_name),
+            self._metadata_path(f"{index_name}_sparse"),
+            self._base_path / f"{index_name}_chunks.pkl",
+            self._base_path / f"{index_name}_bm25.pkl",
+            self._base_path / f"{index_name}_tokenized.pkl",
+        )
+
+    def remove_legacy_sparse_files(self, index_name: str) -> None:
+        """Remove obsolete sparse and pickle index files for ``index_name``."""
+        for path in self._legacy_sparse_paths(index_name):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Could not delete the old index file %s: %s", path, exc)
+
     def compute_config_hash(self, config: dict) -> str:
         """Compute hash of config for invalidation."""
         config_str = json.dumps(config, sort_keys=True)
@@ -1009,11 +1071,18 @@ class IndexPersistence:
         embeddings: np.ndarray,
         chunks: list[tuple[str, Any]],
         metadata: IndexMetadata,
+        sources: dict[str, str] | None = None,
     ) -> Path:
-        """Save validated real embeddings and explicit JSON chunk records."""
+        """Save validated real embeddings and explicit JSON chunk records.
+
+        With ``sources`` (document id to text) only the place of each passage is
+        written, not its text. Loading then needs the same sources.
+        """
         from .chunking import Chunk
 
         validate_metadata(metadata.to_dict())
+        if sources is not None:
+            return self._save_spans(index_name, embeddings, chunks, metadata, sources)
         require(isinstance(embeddings, np.ndarray) and embeddings.ndim == 2, "Invalid embeddings")
         records = []
         for doc_id, chunk in chunks:
@@ -1043,23 +1112,75 @@ class IndexPersistence:
         _atomic_save_npy(embeddings_path, embeddings)
         _atomic_write_text(self._chunks_path(index_name), chunks_json)
         _atomic_write_text(self._metadata_path(index_name), metadata_json)
+        self.remove_legacy_sparse_files(index_name)
         return embeddings_path
+
+    def _save_spans(
+        self, index_name: str, embeddings: np.ndarray, chunks: list[tuple[str, Any]],
+        metadata: IndexMetadata, sources: dict[str, str],
+    ) -> Path:
+        numbers: dict[str, int] = {}
+        spans, extra, digest = [], {}, hashlib.sha256()
+        for row, (doc_id, chunk) in enumerate(chunks):
+            require(sources[doc_id][chunk.start_char:chunk.end_char] == chunk.text, "Chunk text is not in its source")
+            spans.append([numbers.setdefault(doc_id, len(numbers)), chunk.index, chunk.start_char, chunk.end_char])
+            if chunk.metadata:
+                extra[str(row)] = chunk.metadata
+            digest.update(chunk.text.encode() + b"\0")
+        require(isinstance(embeddings, np.ndarray) and embeddings.ndim == 2, "Invalid embeddings")
+        require(len(spans) == metadata.chunk_count, "Chunk count mismatch")
+        validate_dense_array(embeddings, len(spans), embeddings.shape[1])
+        data = {
+            "format_version": 2, "embedding_dimensions": embeddings.shape[1], "documents": list(numbers),
+            "spans": spans, "metadata": extra, "text_sha256": digest.hexdigest(),
+        }
+        validate_json(data)
+        path = self._embeddings_path(index_name)
+        _atomic_save_npy(path, embeddings)
+        _atomic_write_text(self._chunks_path(index_name), json.dumps(data, allow_nan=False, separators=(",", ":")))
+        _atomic_write_text(self._metadata_path(index_name), encode_json(metadata.to_dict()))
+        # Earlier versions kept the words of every passage here. Nothing updates them now, so they would outlive a document.
+        self.remove_legacy_sparse_files(index_name)
+        return path
+
+    @staticmethod
+    def _records_from_spans(data: dict[str, Any], sources: dict[str, str]) -> dict[str, Any]:
+        """Turn stored places back into full chunk records, checking the text they give."""
+        require({"documents", "spans", "metadata", "text_sha256"} <= data.keys(), "Missing chunk fields")
+        documents, extra, digest, records = data["documents"], data["metadata"], hashlib.sha256(), []
+        require(isinstance(documents, list) and isinstance(extra, dict) and isinstance(data["spans"], list), "Invalid spans")
+        for row, span in enumerate(data["spans"]):
+            require(isinstance(span, list) and len(span) == 4 and all(nonnegative_int(n) for n in span), "Invalid span")
+            number, index, start, end = span
+            text = sources[documents[number]][start:end] if number < len(documents) else ""
+            require(number < len(documents) and start <= end and len(text) == end - start, "Span is outside its source")
+            digest.update(text.encode() + b"\0")
+            records.append({"doc_id": documents[number], "chunk": {
+                "text": text, "index": index, "start_char": start, "end_char": end, "metadata": extra.get(str(row))}})
+        require(digest.hexdigest() == data["text_sha256"], "Passages do not match the saved index")
+        return {"format_version": 1, "embedding_dimensions": data["embedding_dimensions"], "chunks": records}
 
     def load_dense_index(
         self,
         index_name: str,
+        sources: dict[str, str] | None = None,
     ) -> tuple[np.ndarray | None, list | None, IndexMetadata | None]:
         """Load data-only dense artifacts, or return a miss for a rebuild."""
         from .chunking import Chunk
 
         try:
             data = decode_json(self._chunks_path(index_name).read_bytes())
+            if isinstance(data, dict) and data.get("format_version") == 2 and sources is not None:
+                data = self._records_from_spans(data, sources)
             records = validate_chunk_records(data)
             metadata = IndexMetadata.from_dict(
                 decode_json(self._metadata_path(index_name).read_bytes())
             )
             require(len(records) == metadata.chunk_count, "Chunk count mismatch")
-            embeddings = np.load(str(self._embeddings_path(index_name)), allow_pickle=False)
+            # Mapped, not read, so the system can drop pages it does not need. Windows
+            # cannot replace a mapped file, and saving replaces it.
+            embeddings = np.load(str(self._embeddings_path(index_name)), allow_pickle=False,
+                                 mmap_mode=None if os.name == "nt" else "r")
             if not isinstance(embeddings, np.ndarray):
                 # np.load can return a live ZIP archive. This format expects .npy only.
                 embeddings.close()
@@ -1067,54 +1188,6 @@ class IndexPersistence:
             validate_dense_array(embeddings, len(records), data["embedding_dimensions"])
             chunks = [(record["doc_id"], Chunk(**record["chunk"])) for record in records]
             return embeddings, chunks, metadata
-        except INVALID_DATA_ERRORS:
-            return None, None, None
-
-    def save_sparse_index(
-        self,
-        index_name: str,
-        bm25: BM25Okapi,
-        tokenized_corpus: list[list[str]],
-        metadata: IndexMetadata,
-    ) -> Path:
-        """Save validated BM25 parameters and tokenized corpus as JSON."""
-        params = {
-            "k1": getattr(bm25, "k1", 1.5),
-            "b": getattr(bm25, "b", 0.75),
-            "epsilon": getattr(bm25, "epsilon", 0.25),
-        }
-        validate_metadata(metadata.to_dict())
-        validate_sparse(params, tokenized_corpus, metadata.chunk_count)
-        params_json = encode_json(params)
-        corpus_json = encode_json(tokenized_corpus)
-        metadata_json = encode_json(metadata.to_dict())
-        path = self._bm25_path(index_name)
-        _atomic_write_text(path, params_json)
-        _atomic_write_text(self._tokenized_path(index_name), corpus_json)
-        _atomic_write_text(self._metadata_path(f"{index_name}_sparse"), metadata_json)
-        return path
-
-    def load_sparse_index(
-        self,
-        index_name: str,
-    ) -> tuple[Any | None, list | None, IndexMetadata | None]:
-        """Load safe sparse artifacts; legacy or invalid artifacts need rebuilding."""
-        try:
-            params = decode_json(self._bm25_path(index_name).read_bytes())
-            corpus = decode_json(self._tokenized_path(index_name).read_bytes())
-            metadata = IndexMetadata.from_dict(
-                decode_json(self._metadata_path(f"{index_name}_sparse").read_bytes())
-            )
-            validate_sparse(params, corpus, metadata.chunk_count)
-            from rank_bm25 import BM25Okapi
-
-            bm25 = BM25Okapi(
-                corpus,
-                k1=params.get("k1", 1.5),
-                b=params.get("b", 0.75),
-                epsilon=params.get("epsilon", 0.25),
-            )
-            return bm25, corpus, metadata
         except INVALID_DATA_ERRORS:
             return None, None, None
 
@@ -1144,13 +1217,8 @@ class IndexPersistence:
         paths = [
             self._embeddings_path(index_name),
             self._chunks_path(index_name),
-            self._bm25_path(index_name),
-            self._tokenized_path(index_name),
-            self._base_path / f"{index_name}_chunks.pkl",
-            self._base_path / f"{index_name}_bm25.pkl",
-            self._base_path / f"{index_name}_tokenized.pkl",
+            *self._legacy_sparse_paths(index_name),
             self._metadata_path(index_name),
-            self._metadata_path(f"{index_name}_sparse"),
             self._base_path / f"{index_name}_graph.json",
             self._metadata_path(f"{index_name}_graph"),
             self._base_path / f"{index_name}_trees.json",

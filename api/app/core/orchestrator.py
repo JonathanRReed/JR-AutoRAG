@@ -88,7 +88,7 @@ from .providers import LLMProvider, ProviderError, ProviderFactory
 from .query_mode import QueryMode, build_no_evidence_answer
 from .ragas_eval import InvocationEvaluator, RAGASEvaluator
 from .reflection import SelfReflector
-from .hybrid_retrieval import EmbeddingModelPreset
+from .hybrid_retrieval import MODEL_MESSAGES, EmbeddingModelPreset
 from .retrieval import HybridRetrievalEngine, RetrievalEngine
 
 from .retrieval_evaluator import RetrievalEvaluator, RetrievalVerdict
@@ -828,6 +828,14 @@ class Orchestrator:
                 self._graph_ready = False
                 self._graph_scope_document_ids = None
             self._sync_artifact_status()
+
+    def release_artifact_builder(self) -> None:
+        """Cut the link from the process-wide artifact builder back to this orchestrator.
+
+        The builder keeps a screener with the strictest policy: without one, a build would screen nothing.
+        """
+        if getattr(self._artifact_builder, "_source_screener", None) is self._source_screener:
+            self._artifact_builder.set_source_screener(SourceScreener(self._document_store))
 
     def set_planner(self, planner: Planner) -> None:
         self._planner = planner
@@ -4249,15 +4257,24 @@ For each question:
             try:
                 verdict = await asyncio.to_thread(semantic_evidence.verify_claims, checks, chunks)
                 semantic_status = "passed" if verdict["passed"] else "insufficient"
+            except semantic_evidence.EvidenceRuntimeUnavailable as exc:
+                verdict = {"passed": False, "claims": len(checks), "unavailable": True, "error": str(exc)}
+                semantic_status = "needs_extra"
             except Exception:
                 verdict = {"passed": False, "claims": len(checks), "unavailable": True}
                 semantic_status = "unavailable"
             if not verdict["passed"]:
                 firewall_passed = False
                 if effective_query_mode == QueryMode.GROUNDED:
-                    answer = ("I couldn't verify this answer because the local evidence model is unavailable."
-                              if semantic_status == "unavailable" else
-                              "I couldn't verify every claim against the cited passages. Review the sources or narrow the question.")
+                    if semantic_status == "needs_extra":
+                        answer = f"I couldn't verify this answer because {verdict['error']}"
+                    elif semantic_status == "unavailable":
+                        answer = "I couldn't verify this answer because the local evidence model is unavailable."
+                    else:
+                        answer = (
+                            "I couldn't verify every claim against the cited passages. "
+                            "Review the sources or narrow the question."
+                        )
             record_step(self._make_step("semantic_verification", started, started_at, verdict))
 
         # Score the answer that will be returned, including any replacement after reflection.
@@ -5231,8 +5248,9 @@ Be helpful, accurate, and concise."""
         embedding = model_status.get("embedding_model", {}) if isinstance(model_status, dict) else {}
         embedding_state = embedding.get("status", "unknown") if isinstance(embedding, dict) else "unknown"
         checks["embedding_model"] = {
-            "status": "warn" if embedding_state in {"failed", "unknown"} else "ok",
-            "message": None if embedding_state not in {"failed", "unknown"} else "Embedding model is not ready; sparse retrieval may still work",
+            "status": "ok" if embedding_state in {"ready", "pending"} else "warn",
+            "message": MODEL_MESSAGES["embedding_model"].get(
+                embedding_state, "Embedding model is not ready; sparse retrieval may still work" if embedding_state == "unknown" else None),
             "details": {
                 "state": embedding_state,
                 "model": embedding.get("name") if isinstance(embedding, dict) else config.get("embedding_model"),
@@ -5244,10 +5262,11 @@ Be helpful, accurate, and concise."""
         reranker_state = reranker.get("status", "disabled") if isinstance(reranker, dict) else "disabled"
         use_reranking = bool(config.get("use_reranking", False))
         checks["reranker_model"] = {
-            "status": "warn" if use_reranking and reranker_state in {"failed", "unknown"} else "ok",
+            "status": "warn" if use_reranking and reranker_state not in {"ready", "pending", "disabled"} else "ok",
             "message": (
-                "Reranker is enabled but not ready"
-                if use_reranking and reranker_state in {"failed", "unknown"}
+                MODEL_MESSAGES["reranker_model"].get(
+                    reranker_state, "Reranker is enabled but not ready" if reranker_state == "unknown" else None)
+                if use_reranking
                 else None
             ),
             "details": {
