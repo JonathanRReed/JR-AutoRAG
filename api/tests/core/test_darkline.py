@@ -723,6 +723,77 @@ def test_pypdf_chained_glyph_names_do_not_inflate_letter_count_or_leak_left_out_
     assert darkline.lines_left_out({1: pypdf_text}, {1: dl_text}) == {}
 
 
+def test_mixed_typed_table_and_banner_image_keeps_table_and_image_ocr_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    typed_table_plain = (
+        "Harbour Specification Sheet "
+        "Berth North Fee 340 euros Status Active "
+        "Berth South Fee 280 euros Status Active"
+    )
+    dl_table = (
+        "# Harbour Specification Sheet\n\n"
+        "| Berth | Fee | Status |\n"
+        "| --- | --- | --- |\n"
+        "| North | 340 euros | Active |\n"
+        "| South | 280 euros | Active |"
+    )
+    payload = {
+        "pages": [1],
+        "failed_pages": [],
+        "pages_without_text": [],
+        "unmapped_pages": [],
+        "content": f"<!-- page 1 -->\n\n{dl_table}",
+    }
+    fake = make_fake_darkline(tmp_path, f"import json\nprint(json.dumps({payload!r}))\n")
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+
+    # Build a 1-page PDF with typed text (<400 chars) AND a large letterhead image (>=400k px).
+    writer = PdfWriter()
+    typed_page(writer, typed_table_plain)
+    from pypdf.generic import NumberObject
+
+    banner = DecodedStreamObject()
+    banner[NameObject("/Type")] = NameObject("/XObject")
+    banner[NameObject("/Subtype")] = NameObject("/Image")
+    banner[NameObject("/Width")] = NumberObject(1000)
+    banner[NameObject("/Height")] = NumberObject(600)
+    banner.set_data(b"\x00" * 10)
+    banner_ref = writer._add_object(banner)
+    writer.pages[0][NameObject("/Resources")][NameObject("/XObject")] = DictionaryObject(
+        {NameObject("/Banner"): banner_ref}
+    )
+    contents = writer.pages[0].get_contents()
+    stream = DecodedStreamObject()
+    stream.set_data(contents.get_data() + b" /Banner Do")
+    writer.pages[0][NameObject("/Contents")] = writer._add_object(stream)
+    buf = io.BytesIO()
+    writer.write(buf)
+
+    ocr_text = (
+        "PORT AUTHORITY LETTERHEAD\n"
+        "Harbour Specification Sheet\n"
+        "Berth North Fee 34O euros Status Active\n"
+        "Berth South Fee 280 euros Status Active\n"
+        "Head Office Dockside Road 42"
+    )
+    monkeypatch.setattr(ocr, "_render_page", lambda *args, **kwargs: Image.new("L", (100, 100)))
+    monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
+    monkeypatch.setattr(
+        ocr.TesseractOCRProvider,
+        "read_page",
+        lambda self, image: ocr.OCRPage(ocr_text, 0.88, "dedicated_ocr", "tesseract"),
+    )
+
+    text, meta, pages = extract_pdf(buf.getvalue(), policy="auto")
+    assert pages[0].state == "ocr"
+    assert "darkline" in meta["extraction_engine"]
+    assert "| North | 340 euros | Active |" in text
+    assert "PORT AUTHORITY LETTERHEAD" in text
+    assert "Head Office Dockside Road 42" in text
+
+
 def test_typed_darkline_table_page_does_not_flip_into_needs_ocr():
     # A page with a drawn table whose Markdown border characters lower readable/visible ratio.
     table = "| A | B | C |\n| --- | --- | --- |\n" + "| 1 | 2 | 3 |\n" * 12

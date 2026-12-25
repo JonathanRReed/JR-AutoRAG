@@ -911,17 +911,27 @@ class IngestPipeline:
             vision_max_pages=self._read_vision_max_pages(),
         )
         with pdf_read_session(content):
-            pages = self._extract_pdf_pages(content, ocr_settings=ocr_settings)
+            mixed_darkline: dict[int, tuple[str, str]] = {}
+            pages = self._extract_pdf_pages(content, ocr_settings=ocr_settings, mixed_darkline=mixed_darkline)
             pages = router.read(content, pages)
+            if mixed_darkline:
+                self._apply_mixed_darkline_pages(pages, mixed_darkline)
         tidy_text_layers(pages)
         if pdf_pages is not None:
             pdf_pages.extend(pages)
 
-        if any(page.engine == "darkline" for page in pages):
+        if any("darkline" in page.engine.split(",") for page in pages):
             text = "\n\n".join(page.text for page in pages if page.text)
         else:
             text = "\n".join(page.text for page in pages)
-        engines = list(dict.fromkeys(page.engine for page in pages if page.text.strip()))
+        engines = list(
+            dict.fromkeys(
+                eng
+                for page in pages
+                if page.text.strip()
+                for eng in page.engine.split(",")
+            )
+        )
         used_ocr = any(page.state == "ocr" for page in pages)
         if not text.strip():
             text = (
@@ -947,7 +957,12 @@ class IngestPipeline:
         )
         return text, details | reading_report(pages)
 
-    def _extract_pdf_pages(self, content: bytes, ocr_settings: Any | None = None) -> list[PdfPage]:
+    def _extract_pdf_pages(
+        self,
+        content: bytes,
+        ocr_settings: Any | None = None,
+        mixed_darkline: dict[int, tuple[str, str]] | None = None,
+    ) -> list[PdfPage]:
         """Each page's text layer, from whichever reader gets more of it."""
         with pdf_read_session(content) as session:
             pages = read_pdf_pages(_get_pdf_reader(), content)
@@ -979,19 +994,23 @@ class IngestPipeline:
                     self._fill_weak_pages_with_pdftotext_single(content, weak, session)
 
             settings = ocr_settings if ocr_settings is not None else self._read_ocr_settings()
-            typed_pages = [
-                page
-                for page in pages
-                if not page.failed
-                and page.text.strip()
-                and not is_garbled(page.text)
-                and not needs_ocr(
+            typed_pages: list[PdfPage] = []
+            mixed_pages: list[PdfPage] = []
+            for page in pages:
+                if page.failed or not page.text.strip() or is_garbled(page.text):
+                    continue
+                if not needs_ocr(
                     page,
                     threshold=settings.extractable_text_threshold,
                     min_characters=settings.min_characters,
-                )
-            ]
-            if typed_pages and resolve_darkline_binary() is not None:
+                ):
+                    typed_pages.append(page)
+                elif (
+                    mixed_darkline is not None
+                    and readable_characters(page.text) >= settings.min_characters
+                ):
+                    mixed_pages.append(page)
+            if (typed_pages or mixed_pages) and resolve_darkline_binary() is not None:
                 unmapped_pages: set[int] = set()
                 darkline_pages = read_pdf_with_darkline(
                     session.temp_pdf.path,
@@ -1014,12 +1033,64 @@ class IngestPipeline:
                         ours[page.number] = page.text
                         page.text = candidate
                         page.engine = "darkline"
+                for page in mixed_pages:
+                    candidate = darkline_pages.get(page.number)
+                    if (
+                        candidate
+                        and not is_garbled(candidate)
+                        and darkline_keeps_enough_letters(
+                            candidate,
+                            page.text,
+                            our_engine=page.engine,
+                            unmapped=page.number in unmapped_pages,
+                        )
+                    ):
+                        assert mixed_darkline is not None
+                        mixed_darkline[page.number] = (candidate, page.text)
                 # Darkline leaves out running heads and puts a paragraph that crosses pages on the first one.
                 left_out = lines_left_out(ours, {page.number: page.text for page in pages})
                 for page in pages:
                     if page.number in left_out:
                         page.text += "\n\n" + "\n".join(left_out[page.number])
             return pages
+
+    def _apply_mixed_darkline_pages(
+        self,
+        pages: list[PdfPage],
+        mixed_darkline: dict[int, tuple[str, str]],
+    ) -> None:
+        """Keep darkline's typed tables on mixed typed+image pages without losing OCR text from images."""
+        ours: dict[int, str] = {}
+        ocr_sources: dict[int, str] = {}
+        for page in pages:
+            entry = mixed_darkline.get(page.number)
+            if entry is None:
+                continue
+            candidate, original_typed = entry
+            if page.state == "text":
+                ours[page.number] = original_typed
+                page.text = candidate
+                page.engine = "darkline"
+            elif page.state == "ocr" and any(
+                _is_markdown_table(block) for block in _split_markdown_blocks(candidate)
+            ):
+                ours[page.number] = original_typed
+                ocr_sources[page.number] = page.text
+                page.text = candidate
+                page.engine = f"darkline,{page.engine}" if page.engine else "darkline"
+        if not ours:
+            return
+        given = {page.number: page.text for page in pages}
+        extra_typed = lines_left_out(ours, given)
+        for page in pages:
+            if page.number in extra_typed:
+                page.text += "\n\n" + "\n".join(extra_typed[page.number])
+        if ocr_sources:
+            given = {page.number: page.text for page in pages}
+            extra_ocr = lines_left_out(ocr_sources, given)
+            for page in pages:
+                if page.number in extra_ocr:
+                    page.text += "\n\n" + "\n".join(extra_ocr[page.number])
 
     def _fill_weak_pages_with_pdftotext_single(
         self,
