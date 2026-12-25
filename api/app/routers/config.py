@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -86,12 +88,18 @@ def _delete_model_cache(model_id: str) -> None:
         model_store.remove(model_id)
         return
     try:
-        from huggingface_hub import scan_cache_dir
+        from huggingface_hub import constants
+        from huggingface_hub.file_download import repo_folder_name
+        from huggingface_hub.utils import validate_repo_id
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Delete unavailable: {exc}") from exc
     try:
-        cache_info = scan_cache_dir()
-        cache_info.delete_repos(model_id)
+        # The model's own folder, whole or half downloaded. Two names of one model can share a revision,
+        # so deleting by revision could take the other one.
+        validate_repo_id(model_id)
+        folder = Path(constants.HF_HUB_CACHE) / repo_folder_name(repo_id=model_id, repo_type="model")
+        if folder.exists():
+            shutil.rmtree(folder)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Delete failed: {exc}") from exc
 

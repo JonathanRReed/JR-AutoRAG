@@ -6,7 +6,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Button } from "@/components/ui/button";
 import { InlineHint } from "@/components/ui/shared";
 import { Boxes, ChevronDown, GitMerge, Layers3, Package, Sliders, ShieldCheck, Loader2, Binary } from "lucide-react";
-import type { FallbackConfig, RetrievalDefaults, SubsystemBackendConfig } from "@/types";
+import type { FallbackConfig, ModelState, ModelStatus, RetrievalDefaults, SubsystemBackendConfig } from "@/types";
 
 interface AdvancedRAGSettingsProps {
     retrieval: RetrievalDefaults | undefined;
@@ -16,12 +16,7 @@ interface AdvancedRAGSettingsProps {
     updateRetrieval: (field: keyof RetrievalDefaults, value: string | number | boolean) => void;
     onSave: () => Promise<boolean> | boolean | void;
     isSaving: boolean;
-    modelStatus: {
-        embedding: "installed" | "missing" | "unknown" | "error";
-        reranker: "installed" | "missing" | "unknown" | "error";
-        embedding_message?: string;
-        reranker_message?: string;
-    };
+    modelStatus: ModelStatus;
     isCheckingModels: boolean;
     modelActionMessage: string;
     onRefreshModelStatus: () => void;
@@ -32,6 +27,17 @@ interface AdvancedRAGSettingsProps {
     isDownloadingEmbedding: boolean;
     isDownloadingReranker: boolean;
 }
+
+const MODEL_STATES: Record<ModelState, string> = {
+    installed: "ready",
+    missing: "not downloaded",
+    needs_extra: "needs the optional PyTorch packages",
+    unavailable: "needs ONNX Runtime",
+    error: "could not be checked",
+    unknown: "not checked yet",
+};
+
+const modelState = (status: ModelState) => MODEL_STATES[status] ?? "not checked yet";
 
 export function AdvancedRAGSettings({
     retrieval,
@@ -97,6 +103,7 @@ export function AdvancedRAGSettings({
         // Light models: int8 on ONNX Runtime, no PyTorch. English only.
         "cross-encoder/ettin-reranker-17m-v1",
         "cross-encoder/ettin-reranker-32m-v1",
+        "cross-encoder/ettin-reranker-68m-v1",
         // These need the optional ML packages (bun run api:sync:ml).
         "cross-encoder/ms-marco-MiniLM-L-6-v2",
         "cross-encoder/ms-marco-MiniLM-L-12-v2",
@@ -179,11 +186,11 @@ export function AdvancedRAGSettings({
                 <div className="mt-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
                     <span className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2.5 py-1">
                         <ShieldCheck className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
-                        {modelStatus.embedding === "installed" ? "Embedding model ready" : "Embedding model not installed"}
+                        Embedding model: {modelState(modelStatus.embedding)}
                     </span>
                     <span className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2.5 py-1">
                         <ShieldCheck className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
-                        {modelStatus.reranker === "installed" ? "Reranker ready" : "Reranker not installed"}
+                        Reranker: {modelState(modelStatus.reranker)}
                     </span>
                     {isCheckingModels && (
                         <span className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2.5 py-1">
@@ -321,7 +328,7 @@ export function AdvancedRAGSettings({
                                         Each model has to be downloaded first. The light ones need nothing else, and the others also need the optional PyTorch packages. Switching models rebuilds the index, and Qwen3 4B needs significantly more RAM.
                                     </p>
                                     <p className="text-xs leading-relaxed text-muted-foreground">
-                                        Bekko a25m with the Ettin 32M reranker uses about a seventh of the memory of the default models while indexing and takes a third of the time. It finds the right passage slightly less often: among the first ten results for 94 of 100 questions, against 96.
+                                        Bekko a25m with the Ettin 32M reranker uses about a seventh of the memory of the default models while indexing and takes a third of the time. It finds the right passage slightly less often.
                                     </p>
                                 </div>
                                 <div className="space-y-1.5">
@@ -341,7 +348,9 @@ export function AdvancedRAGSettings({
                                             ))}
                                         </SelectContent>
                                     </Select>
-                                    <p className="text-xs text-muted-foreground">Scores retrieved chunks for final precision.</p>
+                                    <p className="text-xs leading-relaxed text-muted-foreground">
+                                        Reads the passages that search found once more and puts the best ones first. How many it reads is the Rerank Pool. Ettin 68M is the largest of the light rerankers and takes the longest. It was tested with a pool of 50.
+                                    </p>
                                 </div>
                             </div>
                             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -369,7 +378,7 @@ export function AdvancedRAGSettings({
                                                 ? "bg-destructive/15 text-destructive"
                                                 : "bg-muted text-muted-foreground"
                                             }`}>
-                                            Embedding: {modelStatus.embedding}
+                                            Embedding: {modelState(modelStatus.embedding)}
                                         </span>
                                         <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${modelStatus.reranker === "installed"
                                             ? "bg-primary/10 text-primary"
@@ -377,7 +386,7 @@ export function AdvancedRAGSettings({
                                                 ? "bg-destructive/15 text-destructive"
                                                 : "bg-muted text-muted-foreground"
                                             }`}>
-                                            Reranker: {modelStatus.reranker}
+                                            Reranker: {modelState(modelStatus.reranker)}
                                         </span>
                                         <button
                                             type="button"
@@ -388,10 +397,11 @@ export function AdvancedRAGSettings({
                                             {isCheckingModels ? "Checking..." : "Refresh"}
                                         </button>
                                     </div>
-                                    {(modelStatus.embedding_message || modelStatus.reranker_message) && (
-                                        <p className="text-xs text-muted-foreground">
-                                            {modelStatus.embedding_message || modelStatus.reranker_message}
-                                        </p>
+                                    {modelStatus.embedding_message && (
+                                        <p className="text-xs text-muted-foreground">Embedding model: {modelStatus.embedding_message}</p>
+                                    )}
+                                    {modelStatus.reranker_message && (
+                                        <p className="text-xs text-muted-foreground">Reranker: {modelStatus.reranker_message}</p>
                                     )}
                                     {modelActionMessage && (
                                         <p className="text-xs text-muted-foreground">{modelActionMessage}</p>
