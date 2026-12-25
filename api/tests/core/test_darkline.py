@@ -362,6 +362,7 @@ def test_fewer_letters_keeps_builtin_text_while_stripped_running_head_keeps_dark
     page1_pypdf = "Running Head Page 1. " + ("Body sentence about harbour berths and tides. " * 10)
     page2_pypdf = "Running Head Page 2. " + ("Detailed ledger entries for summer moorings. " * 10)
     # Page 1 drops only the running head (~95% kept -> accept darkline).
+    # It stands on one line with the text here, so it is not a line of its own that is missing.
     page1_dl = "Body sentence about harbour berths and tides. " * 10
     # Page 2 drops over half the letters (~25% kept -> reject darkline, keep pypdf).
     page2_dl = "Detailed ledger entries for summer moorings. " * 2
@@ -569,8 +570,44 @@ def test_markdown_headings_tables_and_unescaped_signs_arrive_cleanly(
         store.close()
 
 
-def test_blocks_from_markdown_splits_single_newline_headings_and_tables():
-    md = "Lead line\n# Heading One\nIntro\n| A | B |\n| --- | --- |\n| 1 | 2 |\nAfter"
+def test_a_number_without_end_in_the_output_is_a_fault_like_any_other():
+    long = "9" * 5000
+    for raw in (f'{{"pages": [{long}], "content": ""}}', f'{{"pages": [1], "content": "<!-- page {long} -->\\n\\nText"}}', "[" * 200_000):
+        assert darkline.parse_darkline_json(raw.encode()) is None
+
+
+def test_lines_that_darkline_leaves_out_are_kept_once():
+    ours = "Tide report 4 Feb 2026\nPage 3 of 9\nHigh water comes at noon and low water at six\nDinghy 80 Yacht 340"
+    theirs = "High water comes at noon\nand low water at six\n\n| Dinghy | 80 |\n| --- | --- |\n| Yacht | 340 |"
+    seen: set[str] = set()
+    assert darkline.lines_left_out(ours, theirs, seen) == ["Tide report 4 Feb 2026"]
+    assert darkline.lines_left_out(ours, theirs, seen) == []
+
+
+def test_a_paragraph_given_to_a_page_that_is_not_used_is_not_lost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    first = "The ledger of the harbour lists every boat. " * 12
+    crossing = "Nineteen dinghies were sunk by the storm of March 1911.".ljust(80)
+    second = "Repairs to the quay went on until the autumn. " * 12
+    payload = {"pages": [1, 2], "failed_pages": [], "pages_without_text": [], "unmapped_pages": [],
+               "content": f"<!-- page 1 -->\n\n{crossing}\n\n<!-- page 2 -->\n\n{second}"}
+    fake = make_fake_darkline(tmp_path, f"import json\nprint(json.dumps({payload!r}))\n")
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+    text, _, pages = extract_pdf(make_pdf(("typed", first), ("typed", crossing + second)))
+    assert [page.engine for page in pages] == ["pypdf", "darkline"]
+    assert text.count("Nineteen dinghies were sunk") == 1
+
+
+def test_a_heading_stands_alone_and_an_escaped_sign_is_not_one():
+    assert darkline.clean_darkline_markdown("Lead\n## Fees\nPay here\n\\# 1 is best") == "Lead\n\n## Fees\n\nPay here\n# 1 is best"
+
+
+def test_a_comment_in_other_files_is_not_a_heading():
+    code = "Run this:\nmake all\n# then wait\nmake test"
+    assert [b.text for b in _blocks_from_markdown(code)] == [code]
+
+
+def test_blocks_from_markdown_takes_tables_out_of_the_lines_around_them():
+    md = "Lead line\n\n# Heading One\n\nIntro\n| A | B |\n| --- | --- |\n| 1 | 2 |\nAfter"
     blocks = _blocks_from_markdown(md, hash_headings=True, page=2)
     assert [(b.type, b.text, b.page, b.metadata.get("heading_path")) for b in blocks] == [
         ("text", "Lead line", 2, []),

@@ -19,6 +19,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -37,9 +38,11 @@ DARKLINE_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 DARKLINE_MIN_LETTER_RATIO = 0.70
 
 _READ_CHUNK_BYTES = 65_536
-_PAGE_MARKER_RE = re.compile(r"^<!-- page (\d+)(: [^\r\n]*)? -->$", re.MULTILINE)
+_PAGE_MARKER_RE = re.compile(r"^<!-- page (\d{1,7})(: [^\r\n]*)? -->$", re.MULTILINE)
 _INLINE_PAGE_MARKER_RE = re.compile(r"(?<!\\)<!--\s*page\s+\d+\b", re.IGNORECASE)
 _BACKSLASH_ESCAPE_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
+_HEADING_RE = re.compile(r"#{1,6}[ \t]+\S")
+_PAGE_NUMBER_RE = re.compile(r"\W*(?:page\s*)?\d{1,5}(?:\s*(?:of|/)\s*\d{1,5})?\W*", re.IGNORECASE)
 _HTML_ENTITY_RE = re.compile(r"&(?:lt|gt|amp|quot|apos|nbsp|#\d+|#x[0-9a-fA-F]+);")
 # pypdf emits font glyph names like /seven.tab or /f_i when a font lacks a ToUnicode map.
 _PYPDF_GLYPH_NAME_RE = re.compile(
@@ -93,8 +96,8 @@ _ARCH_ALIASES = {
     "amd64": "x86_64",
 }
 
-# Verified (path, inode, size, mtime_ns, expected_sha256) -> bool, checked once per file identity.
-_CHECKSUM_CACHE: dict[tuple[str, int, int, int, str], bool] = {}
+# Verified (path, inode, size, mtime_ns, ctime_ns, expected_sha256) -> bool, checked once per file identity.
+_CHECKSUM_CACHE: dict[tuple[str, int, int, int, int, str], bool] = {}
 _LOGGED_ISSUES: set[str] = set()
 
 
@@ -153,7 +156,14 @@ def _verify_managed_binary(path: Path, expected_sha256: str) -> bool:
         return False
     if not resolved.is_file() or not os.access(resolved, os.X_OK):
         return False
-    cache_key = (str(resolved), stat_result.st_ino, stat_result.st_size, stat_result.st_mtime_ns, expected_sha256)
+    cache_key = (
+        str(resolved),
+        stat_result.st_ino,
+        stat_result.st_size,
+        stat_result.st_mtime_ns,
+        stat_result.st_ctime_ns,
+        expected_sha256,
+    )
     cached = _CHECKSUM_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -348,13 +358,14 @@ def _int_page_list(value: Any) -> list[int] | None:
 
 
 def clean_darkline_markdown(text: str) -> str:
-    """Remove Markdown backslash escapes and HTML entities darkline emits for literal signs."""
+    """Remove the escapes and HTML entities darkline emits for literal signs, and let each heading stand alone."""
     if not text:
         return ""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     cleaned: list[str] = []
     for line in lines:
         is_table_row = line.lstrip().startswith("|")
+        is_heading = _HEADING_RE.match(line)  # Before the escapes go: "\\# 1" is not a heading.
         if "\\" in line:
             if is_table_row:
                 line = _BACKSLASH_ESCAPE_RE.sub(
@@ -368,7 +379,7 @@ def clean_darkline_markdown(text: str) -> str:
                 lambda m: " " if m.group(0) == "&nbsp;" else html.unescape(m.group(0)),
                 line,
             )
-        cleaned.append(line)
+        cleaned.extend(("", line, "") if is_heading else (line,))
     return "\n".join(cleaned).strip()
 
 
@@ -384,7 +395,7 @@ def parse_darkline_json(
     """
     try:
         payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (ValueError, RecursionError):  # Not UTF-8, not JSON, or a number or nesting without end.
         return None
     if not isinstance(payload, dict):
         return None
@@ -475,6 +486,30 @@ def darkline_keeps_enough_letters(
     if our_letters == 0:
         return True
     return dl_letters >= our_letters * min_ratio
+
+
+def _bare(text: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFKC", text).lower() if ch.isalnum())
+
+
+def lines_left_out(our_text: str, darkline_text: str, seen: set[str]) -> list[str]:
+    """The lines of our text that darkline did not give, such as a date in a running head.
+
+    Lines in `seen` were kept on an earlier page, and page numbers are not kept. Columns and tables
+    are read in another order, so a line is missing only when most of its neighbouring words are.
+    """
+    given = _bare(darkline_text)
+    kept: list[str] = []
+    for line in our_text.splitlines():
+        words = [bare for word in line.split() if (bare := _bare(word))]
+        if not words or _PAGE_NUMBER_RE.fullmatch(line) or _PYPDF_GLYPH_NAME_RE.search(line):
+            continue
+        pairs = [first + second for first, second in zip(words, words[1:], strict=False)] or words
+        key = "".join(words)
+        if key not in seen and 2 * sum(pair not in given for pair in pairs) > len(pairs):
+            seen.add(key)
+            kept.append(line.strip())
+    return kept
 
 
 def _effective_timeout(timeout: float | None) -> float:

@@ -34,6 +34,7 @@ from .chunking import Chunk
 from .contextual_enrichment import ContextualEnricher, EnrichmentConfig, locate_chunks
 from .darkline import (
     darkline_keeps_enough_letters,
+    lines_left_out,
     read_pdf_with_darkline,
     resolve_darkline_binary,
 )
@@ -981,6 +982,7 @@ class IngestPipeline:
                     session.temp_pdf.path,
                     expected_page_count=len(pages),
                 )
+                ours: dict[int, str] = {}
                 for page in typed_pages:
                     candidate = darkline_pages.get(page.number)
                     if (
@@ -988,8 +990,17 @@ class IngestPipeline:
                         and not is_garbled(candidate)
                         and darkline_keeps_enough_letters(candidate, page.text, our_engine=page.engine)
                     ):
+                        ours[page.number] = page.text
                         page.text = candidate
                         page.engine = "darkline"
+                # Darkline leaves out running heads and puts a paragraph that crosses pages on the first one.
+                given = {page.number: page.text for page in pages}
+                seen: set[str] = set()
+                for page in pages:
+                    if page.number in ours:
+                        around = "\n".join(given.get(page.number + step, "") for step in (-1, 0, 1))
+                        if left_out := lines_left_out(ours[page.number], around, seen):
+                            page.text += "\n\n" + "\n".join(left_out)
             return pages
 
     def _fill_weak_pages_with_pdftotext_single(
@@ -1125,7 +1136,7 @@ class IngestPipeline:
                     target_size=target,
                     overlap=overlap,
                 )
-                blocks = _split_markdown_blocks(text.replace("\r\n", "\n").replace("\r", "\n"), hash_headings=True)
+                blocks = _split_markdown_blocks(text)
                 if any(_is_markdown_table(block) for block in blocks):
                     texts: list[str] = []
                     prose_buf: list[str] = []
@@ -1157,7 +1168,7 @@ class IngestPipeline:
                 pass
 
         clean = text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n\n[PAGE_BREAK]\n\n")
-        raw_blocks = _split_markdown_blocks(clean, hash_headings=True)
+        raw_blocks = _split_markdown_blocks(clean)
 
         sections: list[list[str]] = []
         pending: list[str] = []

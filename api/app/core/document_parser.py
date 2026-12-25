@@ -114,8 +114,8 @@ def _is_table_header_pair(header: str, separator: str) -> bool:
     return "|" in header and bool(_TABLE_SEP_LINE_RE.match(separator.strip()))
 
 
-def _split_markdown_blocks(markdown: str, hash_headings: bool = True) -> list[str]:
-    """Split Markdown into paragraph, heading, and table blocks even across single newlines."""
+def _split_markdown_blocks(markdown: str) -> list[str]:
+    """Split a text at its blank lines, and take a table out of the lines around it."""
     result: list[str] = []
     for raw in re.split(r"\n{2,}", markdown.replace("\r\n", "\n").replace("\r", "\n")):
         if not raw.strip():
@@ -124,16 +124,6 @@ def _split_markdown_blocks(markdown: str, hash_headings: bool = True) -> list[st
         pending: list[str] = []
         i = 0
         while i < len(lines):
-            stripped = lines[i].strip()
-            if hash_headings and _HEADING_LINE_RE.match(stripped):
-                if pending:
-                    block = "\n".join(pending).strip()
-                    if block:
-                        result.append(block)
-                    pending = []
-                result.append(stripped)
-                i += 1
-                continue
             if i + 1 < len(lines) and _is_table_header_pair(lines[i], lines[i + 1]):
                 if pending:
                     block = "\n".join(pending).strip()
@@ -144,7 +134,7 @@ def _split_markdown_blocks(markdown: str, hash_headings: bool = True) -> list[st
                 i += 2
                 while i < len(lines):
                     nxt = lines[i].strip()
-                    if not nxt or "|" not in nxt or (hash_headings and _HEADING_LINE_RE.match(nxt)):
+                    if "|" not in nxt:
                         break
                     table_lines.append(nxt)
                     i += 1
@@ -170,7 +160,7 @@ def _blocks_from_markdown(
     blocks: list[ParsedBlock] = []
     current_page = page or 1
     heading_path = list(heading_path) if heading_path else []
-    for text in _split_markdown_blocks(markdown, hash_headings=hash_headings):
+    for text in _split_markdown_blocks(markdown):
         if page is None and ("\f" in text or "[PAGE_BREAK]" in text):
             current_page += 1
         # The text of a Markdown upload has lost its heading markers, so a
