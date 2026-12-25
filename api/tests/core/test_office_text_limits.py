@@ -13,7 +13,7 @@ from pptx.slide import NotesSlide
 
 from app.core import archive_safety, office_text
 from app.core.archive_safety import UnsafeArchiveError
-from app.core.office_text import extract_eml_text, extract_html_text, extract_pptx_text, extract_xlsx_text
+from app.core.office_text import _decode_raw_header, extract_eml_text, extract_html_text, extract_pptx_text, extract_xlsx_text
 
 MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 RELS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -81,19 +81,20 @@ def _seconds(read, content: bytes) -> tuple[float, tuple[str, list[str]]]:
 
 
 @pytest.mark.parametrize(("mail", "note", "kept"), [
-    (b"From: a@example.test\nSubject: Offer " + WORD * 900 + b"\n\nBody", "Subject header", "Subject: Offer word"),
-    (b"From: a@example.test\nTo: " + WORD + b"b@example.test, " * 900 + b"\nSubject: x\n\nBody", "To header", "b@example.test, b@example.test"),
-    (b"From: a@example.test\nCc: " + WORD + b"b@example.test, " * 900 + b"\nSubject: x\n\nBody", "Cc header", "b@example.test, b@example.test"),
+    (b"From: a@example.test\nSubject: Offer " + WORD * 6_000 + b"\n\nBody", "Subject header", "Subject: Offer word"),
+    (b"From: a@example.test\nTo: " + WORD + b"b@example.test, " * 7_000 + b"\nSubject: x\n\nBody", "To header", "b@example.test, b@example.test"),
+    (b"From: a@example.test\nCc: " + WORD + b"b@example.test, " * 7_000 + b"\nSubject: x\n\nBody", "Cc header", "b@example.test, b@example.test"),
     (b"From: Ann <a@example.test>, " + b"b@example.test, " * 900 + b"\nSubject: x\n\nBody", "From header", "From: Ann <a@example.test>"),
     (b"From: a@example.test\nContent-Type: text/plain; charset=utf-8" + b"; a=b" * 2500 + b"\n\nBody", "long header", "Body"),
     (b"From: a@example.test\nContent-Disposition: attachment; filename=" + b"a " * 6000 + b"\n\nBody", "long header", "From:"),
-    (b"From: a@example.test\nContent-Type: message/rfc822\n\nSubject: Inner " + WORD * 900 + b"\n\nBody", "Subject header", "Subject: Inner word"),
+    (b"From: a@example.test\nContent-Type: message/rfc822\n\nSubject: Inner " + WORD * 6_000 + b"\n\nBody", "Subject header", "Subject: Inner word"),
 ], ids=["subject", "to", "cc", "from", "content type", "file name", "forwarded"])
 def test_a_very_long_email_header_is_shortened_and_said_so(mail: bytes, note: str, kept: str) -> None:
     text, notes = extract_eml_text(mail)
     assert kept in text
     assert any(note in line and "shortened" in line for line in notes)
-    assert max(map(len, text.splitlines())) <= office_text.MAX_EML_HEADER_CHARS + 10
+    longest = office_text.MAX_EML_PLAIN_HEADER_CHARS if note[:2] in {"Su", "To", "Cc"} else office_text.MAX_EML_HEADER_CHARS
+    assert max(map(len, text.splitlines())) <= longest + 10
 
 
 @pytest.mark.parametrize("name", ["Person %d", "=?utf-8?q?Ren=C3=A9?= %d"])
@@ -135,11 +136,11 @@ def test_all_headers_of_an_email_share_one_limit(part: bytes) -> None:
 
 
 def test_the_more_long_headers_an_email_has_the_shorter_they_are_cut() -> None:
-    text, notes = extract_eml_text(_mail_with(b"Content-Type: message/rfc822\n\nSubject: %d =?utf-8?q?a?= " + b"word " * 1500 + b"\n\nbody", 400))
-    subjects = [line for line in text.splitlines() if line.startswith("Subject:")]
-    assert len(subjects) == 400 and text.count("body") == 400
-    assert len(subjects[0]) > 7_000 and len(subjects[-1]) <= 210
-    assert "A very long Subject header of this email was shortened" in notes
+    text, notes = extract_eml_text(_mail_with(b"Content-Type: message/rfc822\n\nFrom: %d =?utf-8?q?a?= " + b"word " * 1500 + b"\n\nbody", 400))
+    senders = [line for line in text.splitlines() if line.startswith("From:")][1:]
+    assert len(senders) == 400 and text.count("body") == 400
+    assert len(senders[0]) > 7_000 and len(senders[-1]) <= 210
+    assert "A very long From header of this email was shortened" in notes
 
 
 def test_mail_forwarded_to_many_people_many_times_is_read() -> None:
@@ -433,3 +434,34 @@ def test_what_does_not_end_is_not_read_again_for_every_piece(monkeypatch: pytest
     for opening, closing in ((b"<!--", b"-->"), (b"<script>", b"</script>"), (b"<img alt='", b"'>"), (b"<?", b">")):
         seconds, (text, _) = _seconds(extract_html_text, b"<p>before " + opening + b"x " * 400_000 + closing + b"after")
         assert text == "before after" and seconds < 1
+
+
+@pytest.mark.parametrize(("folded", "read"), [
+    ("Hello\n =?utf-8?q?Ren=C3=A9?=\n world", "Hello René world"),
+    ("=?utf-8?q?Ren=C3=A9?=\r\n <r@example.test>", "René <r@example.test>"),
+    ("Alice <a@example.test>,\n =?utf-8?b?UmVuw6k=?= <r@example.test>", "Alice <a@example.test>, René <r@example.test>"),
+    ("=?utf-8?q?Ren=C3?=\n =?utf-8?q?=A9_and?= Bo", "René and Bo"),  # One letter over two words, with no space between them.
+    ("=?utf-8?q?a?= =?iso-8859-1?q?=E9?=", "aé"),
+    ("=?utf-8?q?What??= =?UTF-8*en?Q?_now=3F?=", "What? now?"),
+    ("=?utf-8?q??=x", "x"), ("a =?utf-8?b?!?= b", "a b"), ("=?utf-8?q?open", "=?utf-8?q?open"), ("1 =? 2 ?= 3", "1 =? 2 ?= 3"),
+    ("Ren\udcc3\udca9 Bo", "René Bo"),
+])
+def test_a_long_folded_header_reads_like_a_short_one(folded: str, read: str):
+    assert _decode_raw_header(folded) == read
+    if "\udcc3" not in folded:
+        long = extract_eml_text(f"From: a@b.test\nSubject: {folded}\n {'x ' * 4_500}\n\nBody".encode())[0]
+        assert f"Subject: {read} x x" in long
+
+
+def test_a_header_of_many_short_lines_takes_no_long_time():
+    one = b"=?a?q?a?=\r" + b"a\r" * 49_480 + b"\n"
+    mail = b"From: a@b.test\n" + b"".join(b"To: %d\r" % i + one for i in range(20)) + b"\nBody"
+    began = time.perf_counter()
+    extract_eml_text(mail)
+    assert time.perf_counter() - began < 1.5
+
+
+def test_a_row_with_very_many_attributes_is_refused():
+    cell = "<c " + " ".join(f'a{n}="12"' for n in range(500)) + "/>"
+    with pytest.raises(UnsafeArchiveError, match="too much content"):
+        extract_xlsx_text(_workbook(f"<row>{cell * 420}</row>"))

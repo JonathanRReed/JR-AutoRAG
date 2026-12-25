@@ -13,6 +13,7 @@ No extractor performs network access or resolves external XML entities.
 
 from __future__ import annotations
 
+import binascii
 import codecs
 import datetime
 import io
@@ -25,7 +26,6 @@ from collections.abc import Callable, Iterator
 from email import errors as email_errors
 from email import policy as email_policy
 from email.feedparser import BytesFeedParser
-from email.header import decode_header, make_header
 from email.message import Message
 from email.utils import getaddresses
 from functools import lru_cache
@@ -50,7 +50,9 @@ MAX_EML_NESTING_DEPTH, MAX_EML_BYTES, MAX_EML_PARTS = 32, 20 * 1024 * 1024, 2000
 # the headers of a file have taken, the shorter the next ones are cut: (work so far, length).
 MAX_EML_HEADER_CHARS, MAX_EML_HEADER_WORK = 8_000, 500_000
 # These are read without it when they are longer, for example a list of hundreds of receivers.
-_EML_PLAIN_HEADERS, MAX_EML_PLAIN_HEADER_CHARS, MAX_EML_CODED_LINE_CHARS = {"to", "cc", "subject"}, 100_000, 1_000
+_EML_PLAIN_HEADERS, MAX_EML_PLAIN_HEADER_CHARS = {"to", "cc", "subject"}, 100_000
+_CODED_WORD_RE = re.compile(r"=\?([^?\s]{1,80})\?([bq])\?", re.IGNORECASE)
+_UNCODED_LETTERS_RE = re.compile("[\udc80-\udcff]")
 _EML_HEADER_STEPS = ((300_000, 200), (150_000, 1_000), (0, MAX_EML_HEADER_CHARS))
 MAX_EML_LINES, MAX_EML_HEADERS, MAX_EML_OPEN_PARTS = 1_000_000, 100_000, 64
 MAX_HTML_BYTES = 25 * 1024 * 1024
@@ -392,8 +394,10 @@ class _XlsxSheets:
                 # Every different name is kept until the sheet is read, so a long one counts for more.
                 names.add(elem.tag)
                 names.update(elem.attrib)
-                self.elements += 1 + len(elem.tag) // 64
-                held += 1 + len(elem.tag) // 64
+                # A cell has up to four attributes. Many more on one element take far more memory than the element.
+                size = 1 + len(elem.tag) // 64 + max(0, len(elem.attrib) - 4)
+                self.elements += size
+                held += size
                 if held > MAX_XLSX_ROW_ELEMENTS or len(names) > MAX_XLSX_NAMES:
                     raise UnsafeArchiveError("XLSX file has too much content to read safely. Split it and add the parts.")
                 if data is not None:
@@ -1268,10 +1272,7 @@ class _HeaderLimits:
         longest = next(chars for spent, chars in _EML_HEADER_STEPS if self.work >= spent)
         if name.lower().startswith("content-"):
             longest = max(longest, 1_000)  # What a part is matters more than a long list of names.
-        # Coded letters are looked for line by line, which takes time with the square of a line.
-        plainly = len(value) > longest and name.lower() in _EML_PLAIN_HEADERS and (
-            "=?" not in value or max(map(len, value.splitlines())) <= MAX_EML_CODED_LINE_CHARS
-        )
+        plainly = len(value) > longest and name.lower() in _EML_PLAIN_HEADERS
         if plainly:
             longest = MAX_EML_PLAIN_HEADER_CHARS
         if len(value) > longest:
@@ -1319,10 +1320,44 @@ class _BoundedPolicy(email_policy.EmailPolicy):
 
 
 def _decode_raw_header(raw_value: str) -> str:
-    return _clean_inline("".join(
-        _decode_bytes(chunk, charset)[0] if isinstance(chunk, bytes) else chunk
-        for chunk, charset in decode_header(raw_value)
-    ))
+    """Read the coded words of a header, such as =?utf-8?q?Ren=C3=A9?=, in one pass over the text.
+
+    Python's own reader loses the space between a coded word and the plain text on the next line, and
+    takes time with the square of the length.
+    """
+    parts: list[str] = []
+    coded: list[bytes] = []  # Words that follow each other in one charset: a letter can begin in one and end in the next.
+    charset, end = "", 0
+
+    def finish() -> None:
+        if coded:
+            parts.append(_decode_bytes(b"".join(coded), charset)[0])
+            coded.clear()
+
+    def plain(text: str) -> None:
+        if _UNCODED_LETTERS_RE.search(text):
+            text = _decode_bytes(text.encode("utf-8", "surrogateescape"))[0]
+        parts.append(text)
+
+    at = 0
+    while (match := _CODED_WORD_RE.search(raw_value, at)) and (stop := raw_value.find("?=", match.end())) >= 0:
+        at = stop + 2
+        name, body = match[1].split("*")[0].lower(), raw_value[match.end():stop].encode("utf-8", "surrogateescape")
+        try:
+            raw = binascii.a2b_qp(body, header=True) if match[2] in "qQ" else binascii.a2b_base64(body + b"=" * (-len(body) % 4))
+        except binascii.Error:
+            continue  # It stays as it stands.
+        between = raw_value[end:match.start()]
+        if between.strip() or not end:
+            finish()
+            plain(between)
+        elif name != charset:
+            finish()
+        charset, end = name, at
+        coded.append(raw)
+    finish()
+    plain(raw_value[end:])
+    return _clean_inline("".join(parts))
 
 
 def _extract_email_headers(
@@ -1391,10 +1426,7 @@ def _part_filename(part: Message) -> str | None:
     try:
         if not (fname := part.get_filename()):
             return None
-        try:
-            return _clean_inline(str(make_header(decode_header(fname))))
-        except Exception:
-            return _decode_raw_header(fname)
+        return _decode_raw_header(fname)
     except _UnsafeEmailError:
         raise
     except Exception:
