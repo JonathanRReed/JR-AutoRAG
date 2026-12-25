@@ -152,6 +152,9 @@ class HallucinationFirewall:
         r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$|^\s*\|\s*:?-{3,}:?\s*\|\s*$"
     )
     _LEADING_MARKERS_RE = re.compile(r"(?:\[(?:Source:\s*)?\d{1,3}(?:\s*[-–,]\s*\d{1,3})*\]\s*)+")
+    _LIST_NUMBER_RE = re.compile(r"\W*\d{1,3}[.)](?:\s+|$)")  # "2." at the start of a list item is not a figure.
+    _LEAD_IN_RE = re.compile(r"\W*(?:here (?:is|are)|below|based on|according to|the following)\b", re.IGNORECASE)
+    _YES_NO_RE = re.compile(r"\W*(?:yes|no)\W*", re.IGNORECASE)
     _CITATION_PATTERNS = (
         ("ref", re.compile(r"\(Doc:\s*([^\)]+)\)")),
         ("ref", re.compile(r"\(Source:\s*([^\)]+)\)")),
@@ -308,7 +311,9 @@ class HallucinationFirewall:
                 # "It is 30 days. [1] Shipping ..." cites the first sentence, unless that one has its own
                 # marker: then the answer puts its markers in front.
                 leading = self._LEADING_MARKERS_RE.match(part)
-                if leading and leading.end() < len(part) and merged[-2].strip() and not self._has_citation(merged[-2]):
+                before = merged[-2].strip()
+                if (leading and leading.end() < len(part) and before and not self._has_citation(before)
+                        and not self._LIST_NUMBER_RE.fullmatch(before) and not self._LEAD_IN_RE.match(before)):
                     merged[-2] = f"{merged[-2]}{merged[-1]}{leading.group(0).rstrip()}"
                     merged[-1] = leading.group(0)[len(leading.group(0).rstrip()):] or " "
                     part = part[leading.end():]
@@ -484,7 +489,7 @@ class HallucinationFirewall:
             if in_table and "|" not in sentence:
                 in_table = False
 
-            if not self._tokenize(sentence):
+            if not self._tokenize(sentence) or self._LIST_NUMBER_RE.fullmatch(sentence):
                 continue
             if not in_table and self._is_meta_sentence(sentence):
                 skipped_count += 1
@@ -494,15 +499,24 @@ class HallucinationFirewall:
                 refusals += 1
                 continue
 
+            if self._has_citation(sentence) and self._YES_NO_RE.fullmatch(
+                self._strip_citations(sentence, self._extract_citations(sentence))
+            ):
+                skipped_count += 1  # One word: there is nothing to compare.
+                continue
+
             claim_count += 1
 
             typed_citations = self._extract_citations_typed(sentence)
             citations = [(key, text) for _, key, text in typed_citations]
             has_citation = bool(citations)
             clean_sentence = self._strip_citations(sentence, citations) if has_citation else sentence
+            if numbered := self._LIST_NUMBER_RE.match(clean_sentence):
+                clean_sentence = clean_sentence[numbered.end():]
             sentence_terms = self._terms(clean_sentence)
             if in_table and sentence_terms and not self._has_word_term(sentence_terms):
-                sentence_terms |= header_terms  # A row of numbers says something only under its headings.
+                # A row of numbers says something only under its headings. The numbers are checked on their own.
+                sentence_terms = header_terms or sentence_terms
             claim_numbers = self._extract_numeric_tokens(clean_sentence)
             claim_negated = self._is_negated(clean_sentence)
 

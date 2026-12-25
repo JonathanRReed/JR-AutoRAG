@@ -354,3 +354,24 @@ def test_history_that_did_not_fit_is_not_called_sent(start):
     result = app.ask(LEAVE, history=[{"role": "user", "content": "x" * 6000}])
     assert result["history_sent"] is False
     assert result["history_not_sent_reason"] == "too_long"
+
+
+def test_an_answer_whose_check_crashed_is_not_kept(start, monkeypatch):
+    app = start()
+
+    def crash(*_args, **_kwargs):
+        raise RuntimeError("synthetic")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(app.container.orchestrator._hallucination_firewall, "verify", crash)
+        assert app.ask(LEAVE)["confidence"]["support"] == "not_checked"
+    again = app.ask(LEAVE)
+    assert not again.get("from_cache")
+    assert again["confidence"]["support"] == "supported"
+
+
+def test_no_room_at_all_still_ends_with_the_best_passage(start):
+    app = start()
+    app.container.orchestrator._config.retrieval.max_context_tokens = 1
+    app.ask(LEAVE)
+    assert "25 days" in app.prompt()

@@ -414,3 +414,28 @@ def test_arabic_with_and_without_vowel_signs_is_the_same_word():
     marked = ("\u0645\u064f\u062f\u0651\u064e\u0629\u064f \u0627\u0644\u0625\u0650\u062c\u064e\u0627\u0632\u064e\u0629\u0650 "
               "\u0627\u0644\u0633\u0651\u064e\u0646\u064e\u0648\u0650\u064a\u0651\u064e\u0629\u0650 25 \u064a\u064e\u0648\u0652\u0645\u064b\u0627")
     assert not verify(f"{marked} [1].", plain).flagged_claims
+
+
+@pytest.mark.parametrize("answer", [
+    "1. Refunds take 30 days [1].\n2. Shipping takes 5 business days [2].",
+    "1) Refunds take 30 days [1].\n2) Shipping takes 5 business days [2].",
+    "Here is what I found. [1] Refunds take 30 days. [2] Shipping takes 5 business days.",
+])
+def test_list_numbers_and_lead_ins_are_not_statements_of_their_own(answer):
+    result = verify(answer, "Refunds take 30 days.", "Shipping takes 5 business days.")
+    assert [claim["status"] for claim in result.claim_verifications if claim["status"] == "supported"] == ["supported"] * 2
+    assert not any(claim["claim"].strip() in {"1.", "2."} for claim in result.claim_verifications)
+
+
+def test_a_number_that_opens_a_statement_is_still_checked():
+    assert verify("30 days is the refund period [1].", "The refund period is 45 days.").flagged_claims
+
+
+def test_a_table_of_right_numbers_under_invented_headings_is_flagged():
+    result = verify("| Fraud | Arson | Theft |\n|---|---|---|\n| 2023 | 100 | 50 [1] |", "In 2023 revenue was 100 and costs were 50.")
+    assert result.flagged_claims
+
+
+def test_yes_with_a_source_is_left_unchecked():
+    result = verify("Yes [1].", "Refunds take 30 days.")
+    assert (result.total_claims, result.statements_skipped) == (0, 1)

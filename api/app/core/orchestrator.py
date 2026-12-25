@@ -1957,6 +1957,7 @@ class Orchestrator:
         self._save_answer(req, cache, result, unusable=(
             "generation_failed" if generation_failed
             else "truncated" if truncated
+            else "verification_unavailable" if check is None and not no_documents_used
             else "empty_answer" if answer_is_empty
             else "verification_unavailable" if semantic_status == "unavailable"
             else KEYWORDS_ONLY if not_found_by_keywords else None
@@ -2398,10 +2399,10 @@ class Orchestrator:
                 # The label line of each passage takes room too. The best passage always stays.
                 framed = render_evidence_block(
                     passages, new_boundary(), datamark_unverified=cfg.datamark_unverified_evidence)
-                over = len(framed.encode()) - room
-                if over <= 0 or len(passages) <= 1:
+                size = len(framed.encode())
+                if size <= room or len(passages) <= 1 or budget == 1:
                     break
-                budget = max(1, budget - over // CHARS_PER_TOKEN - 1)
+                budget = max(1, min(budget - max(1, budget // 20), budget * room // size))
             step.details = {
                 "budget_tokens": budget,
                 "estimated_tokens": sum(len(passage["body"]) for passage in passages) // CHARS_PER_TOKEN,
