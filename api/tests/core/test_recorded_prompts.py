@@ -310,3 +310,26 @@ def test_long_history_is_trimmed_to_a_quarter_of_the_budget(start):
     assert "TURN-00" not in prompt
     generation = next(step for step in result["steps"] if step["name"] == "generation")
     assert generation["details"]["history_turns_omitted"] == 9
+
+
+def test_conversation_memory_changes_cache_scope_without_history(start):
+    app = start({
+        "Acme Report": "Acme revenue was 10 million in 2022 and 12 million in 2023.",
+        "Globex Report": "Globex revenue was 40 million in 2022 and 55 million in 2023.",
+    })
+    conv = "conv-companies"
+
+    app.model.answer = "Acme revenue was 10 million in 2022 [1]."
+    app.ask("What was Acme revenue in 2022?", conversation_id=conv)
+
+    app.model.answer = "Acme revenue was 12 million in 2023 [1]."
+    first_2023 = app.ask("And in 2023?", conversation_id=conv)
+    assert "Acme" in first_2023["answer"]
+
+    app.model.answer = "Globex revenue was 40 million in 2022 [1]."
+    app.ask("What was Globex revenue in 2022?", conversation_id=conv)
+
+    app.model.answer = "Globex revenue was 55 million in 2023 [1]."
+    second_2023 = app.ask("And in 2023?", conversation_id=conv)
+    assert not second_2023.get("from_cache")
+    assert "Globex" in second_2023["answer"]

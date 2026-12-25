@@ -1166,6 +1166,7 @@ class Orchestrator:
         conversation_id: str | None = None,
         cache_scope: str | None = None,
         query_mode: QueryMode | None = None,
+        memory_context: str = "",
     ) -> str | None:
         """Create a request-scope fingerprint for full-answer cache entries.
 
@@ -1173,14 +1174,15 @@ class Orchestrator:
         must vary on request-local inputs that can change authorization or model
         context.  Routers may pass an already-hashed user/ACL scope in
         ``cache_scope``; direct callers are still protected by folding document
-        filters, chat history, memory conversation IDs, and query mode into this
-        fingerprint.
+        filters, chat history, memory conversation IDs, conversation memory text,
+        and query mode into this fingerprint.
         """
         scope_payload = {
             "cache_scope": cache_scope or "",
             "document_ids": sorted(document_ids or []),
             "history": history or [],
             "conversation_id": conversation_id or "",
+            "memory_context": memory_context or "",
             "query_mode": query_mode.value if query_mode else "",
         }
         if not any(scope_payload.values()):
@@ -1971,7 +1973,7 @@ class Orchestrator:
         # Grounded and open-domain answers never share an entry.
         scope = self._query_cache_scope(
             document_ids=req.document_ids, history=req.history, conversation_id=req.conversation_id,
-            cache_scope=cache_scope, query_mode=query_mode,
+            cache_scope=cache_scope, query_mode=query_mode, memory_context=req.memory_context,
         )
         config_hash = self._cache_config_hash(req.document_ids, scope)
         provider = self._config.provider if self._config else None
