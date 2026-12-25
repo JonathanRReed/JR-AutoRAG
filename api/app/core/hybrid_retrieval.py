@@ -2232,7 +2232,7 @@ class HybridRetrievalEngine:
                 self._graph_ready = False
                 self._graph_rag = None
                 self._graph_failed = False
-            if self._persist_path and self._chunks:
+            if self._persist_path:
                 self.save_index()
             return
 
@@ -2464,6 +2464,7 @@ class HybridRetrievalEngine:
             )
 
         if not chunks or embeddings is None:
+            persistence.remove_legacy_sparse_files(index_name)
             print("HybridRetrievalEngine: No index to save")
             return False
 
@@ -2474,6 +2475,7 @@ class HybridRetrievalEngine:
         corpus_version, config_hash = self._compute_versions(indexed_sources)
         docs = self._docs.list()
         if corpus_version != self._compute_versions(self._source_hashes(docs))[0]:
+            persistence.remove_legacy_sparse_files(index_name)
             print("HybridRetrievalEngine: Source changed during indexing; not saving stale snapshot")
             return False
         self._corpus_version = corpus_version
@@ -2548,6 +2550,7 @@ class HybridRetrievalEngine:
         corpus_version, config_hash = self._compute_versions(source_hashes)
 
         if not persistence.is_valid(index_name, corpus_version, config_hash):
+            persistence.remove_legacy_sparse_files(index_name)
             print("HybridRetrievalEngine: Saved index invalid or stale, will rebuild")
             return False
 

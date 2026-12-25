@@ -1036,6 +1036,21 @@ class IndexPersistence:
     def _tokenized_path(self, index_name: str) -> Path:
         return self._base_path / f"{index_name}_tokenized.json"
 
+    def _legacy_sparse_paths(self, index_name: str) -> tuple[Path, ...]:
+        return (
+            self._bm25_path(index_name),
+            self._tokenized_path(index_name),
+            self._metadata_path(f"{index_name}_sparse"),
+            self._base_path / f"{index_name}_chunks.pkl",
+            self._base_path / f"{index_name}_bm25.pkl",
+            self._base_path / f"{index_name}_tokenized.pkl",
+        )
+
+    def remove_legacy_sparse_files(self, index_name: str) -> None:
+        """Remove obsolete sparse and pickle index files for ``index_name``."""
+        for path in self._legacy_sparse_paths(index_name):
+            path.unlink(missing_ok=True)
+
     def compute_config_hash(self, config: dict) -> str:
         """Compute hash of config for invalidation."""
         config_str = json.dumps(config, sort_keys=True)
@@ -1094,6 +1109,7 @@ class IndexPersistence:
         _atomic_save_npy(embeddings_path, embeddings)
         _atomic_write_text(self._chunks_path(index_name), chunks_json)
         _atomic_write_text(self._metadata_path(index_name), metadata_json)
+        self.remove_legacy_sparse_files(index_name)
         return embeddings_path
 
     def _save_spans(
@@ -1121,8 +1137,7 @@ class IndexPersistence:
         _atomic_write_text(self._chunks_path(index_name), json.dumps(data, allow_nan=False, separators=(",", ":")))
         _atomic_write_text(self._metadata_path(index_name), encode_json(metadata.to_dict()))
         # Earlier versions kept the words of every passage here. Nothing updates them now, so they would outlive a document.
-        for old in (self._bm25_path(index_name), self._tokenized_path(index_name), self._metadata_path(f"{index_name}_sparse")):
-            old.unlink(missing_ok=True)
+        self.remove_legacy_sparse_files(index_name)
         return path
 
     @staticmethod
@@ -1199,13 +1214,8 @@ class IndexPersistence:
         paths = [
             self._embeddings_path(index_name),
             self._chunks_path(index_name),
-            self._bm25_path(index_name),
-            self._tokenized_path(index_name),
-            self._base_path / f"{index_name}_chunks.pkl",
-            self._base_path / f"{index_name}_bm25.pkl",
-            self._base_path / f"{index_name}_tokenized.pkl",
+            *self._legacy_sparse_paths(index_name),
             self._metadata_path(index_name),
-            self._metadata_path(f"{index_name}_sparse"),
             self._base_path / f"{index_name}_graph.json",
             self._metadata_path(f"{index_name}_graph"),
             self._base_path / f"{index_name}_trees.json",

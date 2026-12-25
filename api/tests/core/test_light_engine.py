@@ -571,3 +571,73 @@ def test_replacing_a_document_removes_the_words_an_older_version_kept_on_disk(wo
     engine.index_documents([new])
     assert make(store, tmp_path).load_index()
     assert not any(file.exists() for file in old)
+
+
+def test_old_sparse_and_pickle_files_are_removed_with_and_without_embedder(world, tmp_path):
+    store, documents, _, _ = world
+    engine = make(store, tmp_path, load_models=True)
+    engine.build()
+    folder = tmp_path / "indexes"
+    legacy_names = (
+        "default_bm25.json",
+        "default_tokenized.json",
+        "default_sparse_metadata.json",
+        "default_chunks.pkl",
+        "default_bm25.pkl",
+        "default_tokenized.pkl",
+    )
+    bystander_names = (
+        "other_bm25.json",
+        "other_tokenized.json",
+        "other_sparse_metadata.json",
+        "other_chunks.pkl",
+        "other_bm25.pkl",
+        "other_tokenized.pkl",
+        "notes.txt",
+        "default_custom.pkl",
+    )
+    legacy = [folder / name for name in legacy_names]
+    bystanders = [folder / name for name in bystander_names]
+
+    def plant() -> None:
+        for file in legacy:
+            file.write_text("old document text")
+        for file in bystanders:
+            file.write_text("keep me")
+
+    # With an embedder: replacing a document removes both JSON and .pkl legacy files.
+    plant()
+    replaced = Document(documents[0].id, "Doc 0", "The harbour office moved to a new street.", {})
+    store.upsert(replaced)
+    engine.index_documents([replaced])
+    assert not any(file.exists() for file in legacy)
+    assert all(file.exists() for file in bystanders)
+    assert make(store, tmp_path).load_index()
+
+    # Without an embedder: saving with no embeddings keeps the dense index but removes old sparse/pkl files.
+    kw_engine = HybridRetrievalEngine(
+        store,
+        HybridConfig(embedding_model="", use_reranking=False),
+        persist_path=folder,
+        load_models=False,
+    )
+    plant()
+    assert not kw_engine.save_index()
+    assert not any(file.exists() for file in legacy)
+    assert all(file.exists() for file in bystanders)
+    assert make(store, tmp_path).load_index()
+
+    # Without an embedder: replacing a document removes all old sparse/pkl files.
+    plant()
+    updated = Document(documents[1].id, "Doc 1", "Bakers proof dough before the oven heats.", {})
+    store.upsert(updated)
+    kw_engine.index_documents([updated])
+    assert not any(file.exists() for file in legacy)
+    assert all(file.exists() for file in bystanders)
+
+    # Without an embedder: deleting a document makes old files out of date and load_index clears them.
+    plant()
+    store.delete(documents[2].id)
+    assert not kw_engine.load_index()
+    assert not any(file.exists() for file in legacy)
+    assert all(file.exists() for file in bystanders)
