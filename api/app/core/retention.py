@@ -49,7 +49,7 @@ DAY_SECONDS = 86400.0
 SCHEDULE_SECONDS = 3600
 
 COVERED = [
-    "documents: text, ACL, trust and scan rows, LangExtract artifact, index entries",
+    "documents: text, ACL, trust and scan rows, LangExtract artifact, index entries, exam questions and quotes",
     "query caches, conversation memory, traces, the last trace bundle and training logs: "
     "cleared when any document is deleted",
     "traces, the last trace bundle, disk query cache rows and training logs older than the trace period",
@@ -235,6 +235,7 @@ def _purge_documents(container: Any, planned: RetentionPlan, result: dict[str, A
                     # Before the rebuild, so a failed rebuild leaves no graph or
                     # tree text from the deleted documents.
                     lambda: container.orchestrator.forget_derived_artifacts(),
+                    lambda: container.exam.forget_deleted(),
                     # Finished answers saved elsewhere. A trace records no
                     # source document ids, so every one is cleared (#210).
                     lambda: cleared.update(traces_cleared=container.telemetry.clear()),
