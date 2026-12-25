@@ -57,8 +57,14 @@ ROUTE_SCOPES = {
     "/monitoring/watchers/scan": "admin",
     "/monitoring/watchers/dirs": "admin",
     "/monitoring/watchers/config": "admin",
-    "/monitoring/watchers": "read",
-    "/monitoring/stream": "read",
+    # These show text, titles or folder names from documents that a smaller key
+    # may not be allowed to read, and none of them checks that per document.
+    "/api/artifacts/graph": "admin",
+    "/api/artifacts/raptor": "admin",
+    "/api/metrics/corpus": "admin",
+    "/monitoring/health": "admin",
+    "/monitoring/stream": "admin",
+    "/monitoring/watchers": "admin",
     "/rag/audit": "admin",
     "/retention": "admin",
     "/query": "read",
@@ -120,8 +126,6 @@ def _resolve_required_scope(path: str, method: str) -> str | None:
     method = method.upper()
     if path.startswith("/monitoring/traces") or path.startswith("/api/traces"):
         return "admin"
-    if path.startswith("/monitoring/watchers") and method not in read_methods:
-        return "admin"
     if path in {"/query/traces", "/query/cancel"}:
         return "admin"
     if method == "POST" and re.fullmatch(r"/documents/[^/]+/page-search", path):
@@ -134,6 +138,8 @@ def _resolve_required_scope(path: str, method: str) -> str | None:
         return "admin"
     if path.startswith("/evaluation/runs/") and method == "DELETE":
         return "admin"
+    if path.startswith("/evaluation/golden-sets/") and method in read_methods:
+        return "admin"  # The questions and expected answers. The list has names and counts.
     if path.startswith("/evaluation"):
         return "read" if method in read_methods else "eval"
     if path.startswith("/onboarding"):

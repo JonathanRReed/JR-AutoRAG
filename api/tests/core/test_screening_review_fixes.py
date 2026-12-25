@@ -346,7 +346,7 @@ def delete_api(tmp_path, monkeypatch):
     # Not the real logger: a delete clears every training log file it owns.
     monkeypatch.setattr(documents_router, "get_decision_logger", lambda: SimpleNamespace(clear=lambda: 0))
     monkeypatch.setattr(
-        documents_router, "get_acl_store", lambda: SimpleNamespace(delete=lambda doc_id: None, clear=lambda: None)
+        documents_router, "get_acl_store", lambda: SimpleNamespace(delete=lambda doc_id: None, delete_all=lambda ids: None)
     )
     app.dependency_overrides[get_container] = lambda: container
     try:
