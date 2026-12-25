@@ -1750,4 +1750,111 @@ def test_memory_bounds_enforce_styles_diagrams_docx_eml_and_html_limits(
         extract_html_text(b"<p>" + b"x" * 120 + b"</p>")
 
 
+def test_html_unmatched_end_tags_and_deep_nesting_stay_linear() -> None:
+    import time
+
+    for label, payload, needle in (
+        ("unmatched", (b"<span>" * 100_000) + (b"</b>" * 100_000) + b"ok", "ok"),
+        ("nested_div", (b"<div>" * 90_000) + b"DEEP_OK" + (b"</div>" * 90_000), "DEEP_OK"),
+        ("auto_close_p", (b"<span>" * 100_000) + (b"<p>x" * 100_000), "x"),
+    ):
+        assert len(payload) >= 990_000
+        t0 = time.perf_counter()
+        text, _ = extract_html_text(payload)
+        elapsed = time.perf_counter() - t0
+        assert needle in text, label
+        assert elapsed < 2.0, f"{label} took {elapsed:.3f}s (>= 2.0s)"
+
+
+def test_eml_bare_cr_in_forwarded_headers_starts_no_new_header() -> None:
+    raw = (
+        b"From: outer@example.test\r\n"
+        b"To: reader@example.test\r\n"
+        b"Subject: Forwarded Notice\r\n"
+        b"MIME-Version: 1.0\r\n"
+        b"Content-Type: message/rfc822\r\n"
+        b"\r\n"
+        b"From: inner@example.test\r\n"
+        b"To: reader@example.test\r\n"
+        b"Subject: Original\rFrom: forged@evil.test\r\n"
+        b"\r\n"
+        b"Inner message body.\r\n"
+    )
+    text, notes = extract_eml_text(raw)
+    assert "From: inner@example.test" in text
+    assert not any(line.startswith("From: forged@evil.test") for line in text.splitlines())
+    assert "This email names more than one sender" not in notes
+    assert "Inner message body." in text
+
+
+def test_order_and_loss_pre_in_td_deep_pptx_groups_and_eml_html_nul_byte(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. <pre> inside <td> and <li> stays in reading order
+    html_td = (
+        b"<html><body><table><tr>"
+        b"<td>Before code <pre>LINE1\n  LINE2</pre> After code</td><td>Col2</td>"
+        b"</tr></table>"
+        b"<ul><li>ItemStart <pre>c1\nc2</pre> ItemEnd</li></ul>"
+        b"</body></html>"
+    )
+    text_td, _ = extract_html_text(html_td)
+    assert "Before code LINE1 LINE2 After code | Col2" in text_td
+    assert text_td.index("Before code") < text_td.index("LINE1") < text_td.index("After code") < text_td.index("Col2")
+    assert "- ItemStart c1 c2 ItemEnd" in text_td
+
+    # 2. Deeply nested PowerPoint groups (> 32 levels) are read iteratively, and capping adds a note
+    prs = Presentation()
+    prs.slides.add_slide(prs.slide_layouts[6])
+    buf = io.BytesIO()
+    prs.save(buf)
+    open_g = "".join(
+        f'<p:grpSp><p:nvGrpSpPr><p:cNvPr id="{i + 10}" name="G{i}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>'
+        for i in range(35)
+    )
+    deep_sp = (
+        '<p:sp><p:nvSpPr><p:cNvPr id="999" name="Deep"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
+        '<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>DEEP_GROUP_TOKEN</a:t></a:r></a:p></p:txBody></p:sp>'
+    )
+    slide_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        '<p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>'
+        + open_g + deep_sp + ("</p:grpSp>" * 35)
+        + "</p:spTree></p:cSld></p:sld>"
+    ).encode("utf-8")
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(buf.getvalue()), "r") as zin, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            zout.writestr(info.filename, slide_xml if info.filename == "ppt/slides/slide1.xml" else zin.read(info.filename))
+    deep_pptx = out.getvalue()
+
+    t_deep, n_deep = extract_pptx_text(deep_pptx)
+    assert "DEEP_GROUP_TOKEN" in t_deep
+    assert n_deep == []
+
+    monkeypatch.setattr(office_text, "MAX_PPTX_GROUP_DEPTH", 10)
+    t_cap, n_cap = extract_pptx_text(deep_pptx)
+    assert "DEEP_GROUP_TOKEN" not in t_cap
+    assert any("deeply nested groups" in note for note in n_cap)
+
+    # 3. HTML mail part containing a NUL byte is not silently dropped without a note
+    eml_nul = (
+        b"From: a@example.test\r\n"
+        b"Subject: Mixed NUL\r\n"
+        b"MIME-Version: 1.0\r\n"
+        b'Content-Type: multipart/mixed; boundary="M"\r\n'
+        b"\r\n"
+        b"--M\r\nContent-Type: text/plain\r\n\r\n" + (b"Intro " * 200) + b"\r\n"
+        b"--M\r\nContent-Type: text/html\r\n\r\n<p>Important\x00HTML content</p>\r\n"
+        b"--M--\r\n"
+    )
+    t_nul, n_nul = extract_eml_text(eml_nul)
+    assert "Intro" in t_nul
+    assert any("HTML part" in note and "could not be read" in note for note in n_nul)
+
+
+
 

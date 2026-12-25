@@ -37,7 +37,7 @@ MAX_DOCUMENT_CHARS = 5_000_000
 BUDGET_EXCEEDED_NOTE = "The file is longer than the reader's limit; the rest was not read"
 MAX_READ_NOTES, MAX_NOTE_CHARS, MAX_NOTE_NAME_CHARS = 50, 200, 80
 MAX_XLSX_ROWS_PER_SHEET, MAX_XLSX_COLS_PER_ROW, MAX_XLSX_TOTAL_CELLS = 10_000, 200, 100_000
-MAX_PPTX_SLIDES, MAX_PPTX_GROUP_DEPTH = 500, 32
+MAX_PPTX_SLIDES, MAX_PPTX_GROUP_DEPTH = 500, 128
 MAX_EML_NESTING_DEPTH, MAX_EML_BYTES, MAX_EML_PARTS = 32, 20 * 1024 * 1024, 2000
 MAX_HTML_BYTES = 25 * 1024 * 1024
 HTML_CHARSET_SNIFF_BYTES = 65_536
@@ -520,18 +520,23 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                     if line and not budget.exhausted and (taken := budget.take(line, sep_len=1)):
                         body_lines.append(taken)
 
-                def _walk(shapes: Any, depth: int = 0) -> None:
-                    nonlocal has_picture, shape_chart_count
-                    if depth > MAX_PPTX_GROUP_DEPTH or budget.exhausted:
-                        return
-                    for shape in shapes:
+                group_capped = False
+                stack: list[tuple[list[Any], int]] = [(list(slide.shapes), 0)]
+                while stack and not budget.exhausted:
+                    shapes_list, depth = stack.pop()
+                    if depth > MAX_PPTX_GROUP_DEPTH:
+                        group_capped = True
+                        continue
+                    for idx_s, shape in enumerate(shapes_list):
                         if budget.exhausted:
-                            return
+                            break
                         if title_el is not None and shape._element is title_el:
                             continue
                         if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
-                            _walk(shape.shapes, depth + 1)
-                            continue
+                            if idx_s + 1 < len(shapes_list):
+                                stack.append((shapes_list[idx_s + 1 :], depth))
+                            stack.append((list(shape.shapes), depth + 1))
+                            break
                         if getattr(shape, "has_chart", False):
                             shape_chart_count += 1
                             continue
@@ -561,8 +566,8 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                         elif shape.has_text_frame:
                             for line in _frame_lines(shape.text_frame):
                                 _add_body(line)
-
-                _walk(slide.shapes)
+                if group_capped:
+                    notes.append(f"Slide {slide_idx} has deeply nested groups that were not read")
 
                 for diagram_path in smartart_paths:
                     if budget.exhausted or (d_info := _zip_info(lookup, diagram_path)) is None:
@@ -665,7 +670,9 @@ class _PlainHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._budget = budget
         self._skip: list[str] = []
+        self._skip_counts: dict[str, int] = {}
         self._open: list[tuple[str, bool]] = []
+        self._tag_pos: dict[str, list[int]] = {}
         self._hidden_depth = self._svg_depth = self._pre_depth = self._buf_chars = 0
         self._hidden_has_text = self._in_title = self._title_done = self._in_li = False
         self.hidden_count = self.image_count = 0
@@ -735,17 +742,18 @@ class _PlainHTMLParser(HTMLParser):
             self._emit(row_text)
 
     def _break_inline(self) -> None:
-        if self._pre_depth > 0:
-            self._pre.append("\n")
-        elif self._in_cell and self._rows and self._rows[-1]:
+        if self._in_cell and self._rows and self._rows[-1]:
             self._rows[-1][-1].append(" ")
         elif self._in_li:
             self._buf.append(" ")
+        elif self._pre_depth > 0:
+            self._pre.append("\n")
         else:
             self._flush_buf()
 
     def _pop(self) -> None:
         tag, was_hidden = self._open.pop()
+        self._tag_pos[tag].pop()
         if tag == "svg":
             self._svg_depth = max(0, self._svg_depth - 1)
         if was_hidden:
@@ -759,7 +767,12 @@ class _PlainHTMLParser(HTMLParser):
         if tag == "pre":
             self._pre_depth = max(0, self._pre_depth - 1)
             if self._pre_depth == 0:
-                self._flush_pre()
+                if self._in_cell and self._rows and self._rows[-1]:
+                    self._rows[-1][-1].append(" ")
+                elif self._in_li:
+                    self._buf.append(" ")
+                else:
+                    self._flush_pre()
         elif tag == "title" and self._in_title:
             self._in_title = False
             if _clean_inline("".join(self._title)):
@@ -777,14 +790,18 @@ class _PlainHTMLParser(HTMLParser):
             self._break_inline()
 
     def _close_topmost(self, targets: frozenset[str], stop_at: frozenset[str]) -> None:
-        for idx in range(len(self._open) - 1, -1, -1):
-            open_tag = self._open[idx][0]
-            if open_tag in targets:
-                while len(self._open) > idx:
-                    self._pop()
-                return
-            if open_tag in stop_at:
-                return
+        target_idx = max((pos[-1] for t in targets if (pos := self._tag_pos.get(t))), default=-1)
+        if target_idx < 0:
+            return
+        stop_idx = max((pos[-1] for s in stop_at if (pos := self._tag_pos.get(s))), default=-1)
+        if stop_idx > target_idx:
+            return
+        while len(self._open) > target_idx:
+            self._pop()
+
+    def _push_skip(self, tag: str) -> None:
+        self._skip.append(tag)
+        self._skip_counts[tag] = self._skip_counts.get(tag, 0) + 1
 
     def _handle_void(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if self._hidden_depth > 0 or self._is_hidden(attrs):
@@ -806,20 +823,21 @@ class _PlainHTMLParser(HTMLParser):
         tag = tag.lower()
         if self._skip:
             if tag in self._SKIP_TAGS:
-                self._skip.append(tag)
+                self._push_skip(tag)
             return
         if tag in self._P_CLOSERS:
             self._close_topmost(frozenset({"p"}), self._P_SCOPE)
         if (rule := self._AUTO_CLOSE.get(tag)) is not None:
             self._close_topmost(*rule)
         if tag in self._SKIP_TAGS or (tag == "title" and self._svg_depth > 0):
-            self._skip.append(tag)
+            self._push_skip(tag)
             return
         if tag in self._VOID_TAGS:
             self._handle_void(tag, attrs)
             return
 
         is_hidden = self._is_hidden(attrs)
+        self._tag_pos.setdefault(tag, []).append(len(self._open))
         self._open.append((tag, is_hidden))
         if tag == "svg":
             self._svg_depth += 1
@@ -832,14 +850,19 @@ class _PlainHTMLParser(HTMLParser):
             return
 
         if tag == "pre":
-            if self._pre_depth == 0 and (self._in_li or not self._in_cell):
-                self._flush_buf()
+            if self._pre_depth == 0:
+                if self._in_cell and self._rows and self._rows[-1]:
+                    self._rows[-1][-1].append(" ")
+                elif self._in_li:
+                    self._buf.append(" ")
+                else:
+                    self._flush_buf()
             self._pre_depth += 1
         elif tag == "title":
             if not self._title_done:
                 self._in_title = True
             else:
-                self._skip.append("title")
+                self._push_skip("title")
         elif tag in {"table", "tr"}:
             if self._in_cell and self._rows and self._rows[-1]:
                 self._rows[-1][-1].append(" ")
@@ -868,17 +891,20 @@ class _PlainHTMLParser(HTMLParser):
             return
         tag = tag.lower()
         if self._skip:
-            if tag in self._skip:
-                while self._skip and self._skip.pop() != tag:
-                    pass
+            if self._skip_counts.get(tag, 0) > 0:
+                while self._skip:
+                    popped = self._skip.pop()
+                    self._skip_counts[popped] -= 1
+                    if popped == tag:
+                        break
             return
         if tag in self._VOID_TAGS:
             return
-        for idx in range(len(self._open) - 1, -1, -1):
-            if self._open[idx][0] == tag:
-                while len(self._open) > idx:
-                    self._pop()
-                return
+        if not (positions := self._tag_pos.get(tag)):
+            return
+        target_idx = positions[-1]
+        while len(self._open) > target_idx:
+            self._pop()
 
     def handle_data(self, data: str) -> None:
         if self._budget.exhausted or self._skip or not data:
@@ -890,7 +916,14 @@ class _PlainHTMLParser(HTMLParser):
         if self._in_title:
             self._title.append(data)
             return
-        if self._pre_depth > 0:
+        if self._in_cell and self._rows and self._rows[-1]:
+            self._rows[-1][-1].append(data)
+            self._buf_chars += len(data)
+            if self._buf_chars > self._budget.max_chars + 4096:
+                while self._open:
+                    self._pop()
+            return
+        if self._pre_depth > 0 and not self._in_li:
             norm = data.replace("\r\n", "\n").replace("\r", "\n")
             limit = self._budget.remaining + 4096
             if self._buf_chars + len(norm) > limit:
@@ -900,13 +933,6 @@ class _PlainHTMLParser(HTMLParser):
                 return
             self._pre.append(norm)
             self._buf_chars += len(norm)
-            return
-        if self._in_cell and self._rows and self._rows[-1]:
-            self._rows[-1][-1].append(data)
-            self._buf_chars += len(data)
-            if self._buf_chars > self._budget.max_chars + 4096:
-                while self._open:
-                    self._pop()
             return
         self._buf.append(data)
         self._buf_chars += len(data)
@@ -1160,6 +1186,7 @@ def _extract_eml_part_blocks(part: Message, *, notes: list[str], budget: TextBud
         try:
             html_text, html_notes = extract_html_text(raw, charset_hint=part.get_content_charset(), _budget=budget)
         except ValueError:
+            notes.append("An HTML part of this email could not be read")
             return []
         notes.extend(html_notes)
         return [html_text] if html_text else []
@@ -1176,12 +1203,6 @@ def extract_eml_text(content: bytes) -> tuple[str, list[str]]:
         raise ValueError("EML file exceeds the size limit.")
     if b"\x00" in content[:1024]:
         raise ValueError("EML file is malformed or unreadable.")
-    sep_match = re.search(rb"\r?\n\r?\n", content)
-    header_part = content if sep_match is None else content[: sep_match.start()]
-    sanitized = (
-        re.sub(rb"\r(?!\n)", b" ", header_part) + (b"" if sep_match is None else content[sep_match.start() :])
-        if b"\r" in header_part else content
-    )
     part_count = 0
 
     def _bounded_factory(*args: Any, **kwargs: Any) -> Message:
@@ -1193,7 +1214,10 @@ def extract_eml_text(content: bytes) -> tuple[str, list[str]]:
 
     try:
         parser = BytesFeedParser(_factory=_bounded_factory, policy=email_policy.default)
-        parser.feed(sanitized)
+        # Split lines only on LF (covering CRLF), so a bare CR never starts a new header
+        # in the outer email or in any forwarded message/rfc822 part.
+        parser._input._partial = io.StringIO(newline="\n")
+        parser.feed(content)
         msg = parser.close()
     except ValueError as exc:
         if "too many parts" in str(exc):
