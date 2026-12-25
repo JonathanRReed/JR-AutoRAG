@@ -855,8 +855,11 @@ class HybridRetrievalEngine:
             self.build()
             return True
 
-        # A document added while the model was missing drops every vector.
-        model_is_back = previous_models["_embedder"] is None and self._embedder is not None
+        # A document added while the model was missing, or refused its key, drops every vector.
+        model_is_back = self._embedder is not None and (
+            previous_models["_embedder"] is None
+            or getattr(previous_models["_embedder"], "api_key", None) != getattr(self._embedder, "api_key", None)
+        )
         if model_is_back and rebuild is not False and self._chunks and self._embeddings is None:
             self.build()
             return True
