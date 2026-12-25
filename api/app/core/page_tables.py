@@ -509,7 +509,7 @@ def _table_in(band: list[_Row], around: list[_Row], size: float, depth: int) -> 
         return []
     marks = sum(len(cells[0]) <= 2 and not cells[0].isalnum() and bool(cells[0]) for cells in table)
     is_list = marks > 0.5 * len(table)
-    if is_list or filled < 0.4 or (len(columns) == 2 and numbers < 0.3 * len(table)):
+    if is_list or filled < 0.6 or (len(columns) == 2 and numbers < 0.3 * len(table)):
         return []
     return [(_join_wrapped(table, [row.middle for row in band]), words)]
 

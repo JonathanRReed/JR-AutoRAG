@@ -359,3 +359,9 @@ def test_text_beside_a_scanned_table_is_no_column_of_it():
     rows = [(f"Row{k}", str(k), str(3 * k), words) for k, words in enumerate(story)]
     lines = scanned(rows, (0, 150, 250, 400))
     assert "|" not in lines_with_tables(lines)
+
+
+def test_scraps_of_a_formula_are_no_table():
+    words = [*line(0, (60, "P"), (90, "P"), (150, "(6)"), (260, "Fig 4")), *line(12, (0, "z"), (60, "F"), (90, "H")), *line(24, (60, "ij")),
+             *line(36, (60, "Pk"), (260, "in Table 2"))]
+    assert find_tables(words) == []
