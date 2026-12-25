@@ -170,9 +170,12 @@ def test_a_place_in_the_text_counts_whatever_the_passage_size():
     assert not covers(Passage("a", "", 0, 1050, ""), gold) and not covers(Passage("b", "", 900, 1700, ""), gold)
 
 
-def test_a_reply_that_is_not_the_asked_json_counts_as_no_answer():
+def test_a_reply_that_is_not_the_asked_json_is_not_taken_for_a_refusal():
     class Rambling:
         async def chat(self, messages, **options):
             return "I think it is Brandt."
 
-    assert asyncio.run(answers_from(Job("t", 60), LocalModel(Rambling(), "x"), [], ["Who?"])) == [""]
+    assert asyncio.run(answers_from(Job("t", 60), LocalModel(Rambling(), "x"), [], ["Who?"])) == [None]
+    replies = Obedient({"answers": ["NOT FOUND", 7, "x" * 500, ["no"]]})
+    given = asyncio.run(answers_from(Job("t", 60), LocalModel(replies, "x"), [], list("abcde")))
+    assert given == ["", "7", None, None, None]

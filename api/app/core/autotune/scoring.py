@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
 
 from .job import Job
 from .judge import Decider, rule_on
@@ -41,31 +40,26 @@ def found(question: Question, hits: Sequence[Passage]) -> bool:
     return bool(places) and all(n is not None and n <= FOUND_WITHIN for n in places)
 
 
-@dataclass
-class Pooled:
-    judged: int = 0
-    added: int = 0
-    # Passages nothing could rule on. They count as not supporting.
-    undecided: int = 0
-    facts: set[str] = field(default_factory=set)
-
-
 async def pool(
     job: Job,
     store: ExamStore,
     questions: Iterable[Question],
     found_by_setup: Sequence[dict[str, list[Passage]]],
-    decider: Decider | None,
+    decider: Decider,
     locate: Callable[[Gold], Gold],
-) -> Pooled:
+) -> set[str]:
     """Judge what the setups found and keep every supporting passage as gold.
 
     Only passages ranked above a setup's first known gold are judged. Nothing
     below it can change that setup's score, so the rest would be wasted calls.
-    ``locate`` finds a quote in the current text. The questions' ``gold`` lists
-    are updated in place.
+    All of them are judged, in an order that does not depend on which setup
+    found them. ``locate`` finds a quote in the current text. The questions'
+    ``gold`` lists are updated in place.
+
+    Returns the facts with a passage the model gave no usable reply about.
+    Their questions cannot be scored fairly for any setup.
     """
-    summary = Pooled()
+    undecided: set[str] = set()
     facts: dict[str, list[Question]] = {}
     for q in questions:
         # Two-passage answers are defined by their two quotes. One passage alone does not hold them.
@@ -86,14 +80,13 @@ async def pool(
                         waiting[hit.document_id, hit.start, hit.end] = hit
         if not waiting:
             continue
-        passages = list(waiting.values())
+        passages = [waiting[place] for place in sorted(waiting)]
         asked = next((q for q in siblings if q.style != "keyword"), siblings[0])
         rulings = await rule_on(job, asked.text, asked.answer, passages, decider)
         new_gold, refused = [], []
         for passage, ruling in zip(passages, rulings, strict=True):
-            summary.judged += 1
             if ruling is None:
-                summary.undecided += 1
+                undecided.add(fact_id)
             elif ruling.supports and ruling.span is not None:
                 new_gold.append(locate(Gold(0, passage.document_id, passage.text[slice(*ruling.span)], ruling.by)))
             else:
@@ -101,11 +94,9 @@ async def pool(
         with store.writing():
             store.add_gold(fact_id, new_gold)
             store.rule_out(fact_id, refused)
-        summary.added += len(new_gold)
-        summary.facts.add(fact_id)
         for q in siblings:
             q.gold = [*gold, *new_gold]
-    return summary
+    return undecided
 
 
 def clusters(questions: Sequence[Question]) -> list[str]:

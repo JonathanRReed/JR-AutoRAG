@@ -2,9 +2,12 @@ import numpy as np
 import pytest
 
 from app.core.autotune.stats import (
+    FalseAnswers,
     Verdict,
     compare,
+    decide,
     judge,
+    too_small,
 )
 
 
@@ -70,3 +73,19 @@ def test_bad_input_is_refused():
         compare([1, float("nan")], [1, 1])
     with pytest.raises(ValueError):
         compare([1, 0], [1, 1], ["a"])
+
+
+def test_cheaper_and_not_worse_needs_thirty_documents_everywhere():
+    fine = FalseAnswers(40, 0, 0)
+    same = [1.0, 0.0] * 90
+    for documents, verdict in ((29, Verdict.NOT_PROVEN), (30, Verdict.CHEAPER)):
+        result = compare(same, same, [i % documents for i in range(180)])
+        assert judge(result, cheaper=True) is verdict
+        said = decide(result, cheaper=True, false_answers=fine)
+        assert said[0] is verdict and bool(too_small(180, documents, cheaper=True)) == (documents == 29)
+    assert "from 30" in too_small(180, 29, cheaper=True)
+
+
+def test_an_accepted_setup_comes_with_both_chances_of_being_luck():
+    verdict, said = decide(compare(*scores(30, 0, 60)), false_answers=FalseAnswers(40, 0, 0))
+    assert verdict is Verdict.BETTER and "under 2%" in said and "about 3%" in said

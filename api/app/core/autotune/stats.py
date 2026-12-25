@@ -35,8 +35,17 @@ MIN_QUESTIONS = 60
 MIN_DOCUMENTS = 20
 MIN_GAIN = 0.03
 CHEAPER_QUESTIONS = 150
+CHEAPER_DOCUMENTS = 30
 CHEAPER_MARGIN = 0.05
 MAX_FALSE_ANSWER_RISE = 0.05
+# With more of the sealed questions than this left out because the model gave no usable reply, nothing is decided.
+MAX_UNDECIDED = 0.05
+
+# What simulated rounds through ``decide`` gave for setups that are no better than the current one.
+LUCK = (
+    "A setup that is no better is called better in under 2% of single decisions, "
+    f"and in up to about 3% of sealed sets over the {SEALED_USES} times each may be used."
+)
 
 
 class Verdict(str, Enum):
@@ -162,7 +171,7 @@ def judge(
         return Verdict.WORSE
     if result.p_value <= bar and result.low > 0:
         return Verdict.BETTER
-    if cheaper and result.low > -margin and result.documents >= 30:
+    if cheaper and result.low > -margin and result.documents >= CHEAPER_DOCUMENTS:
         return Verdict.CHEAPER
     return Verdict.NOT_PROVEN
 
@@ -178,12 +187,12 @@ class FalseAnswers:
 
 def too_small(questions: int, documents: int, *, cheaper: bool = False) -> str | None:
     """Why an exam of this size cannot prove a change, or None if it can."""
-    needed = CHEAPER_QUESTIONS if cheaper else MIN_QUESTIONS
-    if questions >= needed and documents >= MIN_DOCUMENTS:
+    needed, spread = (CHEAPER_QUESTIONS, CHEAPER_DOCUMENTS) if cheaper else (MIN_QUESTIONS, MIN_DOCUMENTS)
+    if questions >= needed and documents >= spread:
         return None
     return (
         f"The sealed test has {questions} answerable questions from {documents} documents. "
-        f"Proof needs at least {needed} from {MIN_DOCUMENTS}."
+        f"Proof needs at least {needed} from {spread}."
     )
 
 
@@ -233,4 +242,4 @@ def decide(
         )
     if verdict is Verdict.CHEAPER:
         return verdict, f"{record}. It is faster, and a loss of {CHEAPER_MARGIN} or more is ruled out."
-    return verdict, f"{record}. That is more than luck explains."
+    return verdict, f"{record}. {LUCK}"

@@ -14,6 +14,7 @@ from app.core.autotune.job import ExamError
 from app.core.autotune.model import Passage
 from app.core.autotune.stats import FalseAnswers, Verdict, compare, decide
 from app.core.autotune.store import Gold, Question
+from app.core.providers import ProviderError
 from app.schemas.config import AppConfig
 
 NAMES = ["current", "no_rerank", "keyword_lean", "meaning_lean", "other_fusion", "smaller_chunks", "larger_chunks", "deeper"]
@@ -250,6 +251,56 @@ def test_better_search_that_answers_what_it_should_refuse_is_not_accepted(script
     monkeypatch.setattr(container.exam, "_false_answers", rise)
     run = tune(container)
     assert run["verdict"] == "not_proven" and "should refuse" in run["reason"]
+
+
+def test_a_failed_model_call_leaves_the_question_out_for_both_setups(scripted, model, monkeypatch):
+    container, script = scripted
+    script["place"] = lambda setup, q: 1 if setup == "deeper" else 3
+    names = [q.text.split()[3] for q in container.exam.store.questions() if not q.answerable and q.split == "sealed"]
+    real = model.chat
+    silent = names[:2]
+
+    async def sometimes(messages, **options):
+        asked = messages[-1]["content"]
+        if any(f"the {name} cost" in asked for name in silent):
+            if silent[0] in asked:
+                raise ProviderError("busy")
+            return "I cannot say."
+        return await real(messages, **options)
+
+    monkeypatch.setattr(model, "chat", sometimes)
+    run = tune(container)
+    assert run["verdict"] == "better" and run["undecided"] == 2
+    assert run["refusals"]["questions"] == len(names) - 2, "a failed call is not a correct refusal"
+
+    new_settings(container, 1)
+    silent[:] = names
+    run = tune(container)
+    assert run["verdict"] == "not_proven" and run["no_decision"] and "gave no usable reply on 36 of 144" in run["reason"]
+    used = len(container.exam.store.get("sealed_uses"))
+    silent.clear()
+    again = tune(container)
+    assert (again["id"], again["verdict"], again["undecided"]) == (run["id"], "better", 0)
+    assert len(container.exam.store.get("sealed_uses")) == used, "the same comparison pays once"
+
+
+def test_questions_with_an_unjudged_passage_count_for_neither_setup(scripted, monkeypatch):
+    container, script = scripted
+    script["place"] = lambda setup, q: 1 if setup == "deeper" else 3
+    real = exam_module.pool
+
+    async def some_undecided(job, store, questions, *args):
+        await real(job, store, questions, *args)
+        return {q.fact_id for q in questions[: some_undecided.many]}
+
+    monkeypatch.setattr(exam_module, "pool", some_undecided)
+    some_undecided.many = 7
+    run = tune(container)
+    assert (run["verdict"], run["undecided"], run["comparison"]["questions"]) == ("better", 7, 101)
+    some_undecided.many = 8  # More than 5% of the 144 sealed questions.
+    new_settings(container, 1)
+    run = tune(container)
+    assert (run["verdict"], run["no_decision"], run["undecided"]) == ("not_proven", True, 8)
 
 
 def test_without_refusals_or_with_a_loss_on_the_users_questions_nothing_is_proven():

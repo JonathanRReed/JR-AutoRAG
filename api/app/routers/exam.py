@@ -17,7 +17,7 @@ from ..core.audit import AuditAction
 from ..core.autotune.exam import Exam, ExamError
 from ..core.autotune.job import Job
 from ..core.autotune.scoring import clusters
-from ..core.autotune.stats import SEALED_USES, too_small
+from ..core.autotune.stats import LUCK, SEALED_USES, too_small
 from ..core.autotune.store import Question
 from ..schemas.exam import (
     BuildRequest,
@@ -146,7 +146,7 @@ def overview(exam: Exam = Depends(get_exam)) -> ExamOverview:
             answerable=len(sealed), documents=sealed_documents,
             uses_left=max(0, SEALED_USES - len(exam.store.get("sealed_uses", []))),
             ready=not short_of,
-            short_of=short_of,
+            short_of=short_of, luck=LUCK,
         ),
         model=name, model_note=model_note, model_calls=calls,
         model_seconds=round(exam.store.get("model_seconds", 0), 1),

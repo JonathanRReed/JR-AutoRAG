@@ -20,7 +20,7 @@ from ..source_screening import SourceScreener
 from . import job as jobs
 from .job import ExamError, Job
 from .judge import Decider, model_decider, rule_on
-from .model import LocalModel, Passage, local_model
+from .model import LocalModel, NoReply, Passage, local_model
 from .scoring import FOUND_WITHIN, clusters, found, pool, score
 from .setups import DEPTH, Bench, Searcher, Setup, candidates, milliseconds, ready_for_exam, ready_to_tune, with_setup
 from .spans import content_words, find_all, find_quote, forget_texts, has_answer, own_words, sentences, share
@@ -28,6 +28,7 @@ from .stats import (
     ALPHA,
     CHEAPER_MARGIN,
     MAX_FALSE_ANSWER_RISE,
+    MAX_UNDECIDED,
     SEALED_USES,
     Comparison,
     FalseAnswers,
@@ -105,15 +106,14 @@ class Exam:
     def build(self, target: int = 150, minutes: float = 60) -> Job:
         config = self._container.config_store.read()
         ready_for_exam(self._container, config)
-        model, why_not = self._model(config)
-        if model is None:
-            raise ExamError(why_not)
+        self._model(config)
         return self._start("build", minutes, lambda job: self._build(job, target))
 
     def tune(self, minutes: float = 60) -> Job:
         config = self._container.config_store.read()
         ready_for_exam(self._container, config)
         ready_to_tune(config)
+        self._model(config)
         return self._start("tune", minutes, self._tune)
 
     # --- documents ---
@@ -190,11 +190,14 @@ class Exam:
 
     def model_name(self) -> tuple[str | None, str]:
         """The local model the exam would use, or why it has none."""
-        model, why_not = self._model(self._container.config_store.read())
+        model, why_not = local_model(self._container, self._container.config_store.read())
         return (model.name if model else None), why_not
 
-    def _model(self, config: AppConfig) -> tuple[LocalModel | None, str]:
-        return local_model(self._container, config)
+    def _model(self, config: AppConfig) -> LocalModel:
+        model, why_not = local_model(self._container, config)
+        if model is None:
+            raise ExamError(why_not)
+        return model
 
     async def _search_for(self, searcher: Searcher, question: Question, depth: int = DEPTH) -> list[Passage]:
         return self._own(await searcher.search(question.text, depth, self._visible_to(question)))
@@ -243,9 +246,7 @@ class Exam:
         if not sources:
             raise ExamError("There are no documents the exam can use yet.")
         self._follow(sources)
-        model, why_not = self._model(config)
-        if model is None:
-            raise ExamError(why_not)
+        model = self._model(config)
         searcher = Bench(self._container, config).searcher(Setup("current", ""), job)
         await self._recheck_refusals(job, searcher, model_decider(model), [])
         await self._write_until(job, model, searcher, sources, target)
@@ -483,9 +484,15 @@ class Exam:
             self.store.mark(q.id, q.status, q.reason)
 
     @staticmethod
-    async def _answered(job: Job, model: LocalModel, q: Question, hits: Sequence[Passage]) -> bool:
-        """Whether the model answers from these passages, for a question it should refuse."""
-        return bool(hits) and bool((await answers_from(job, model, hits, [q.text]))[0])
+    async def _answered(job: Job, model: LocalModel, q: Question, hits: Sequence[Passage]) -> bool | None:
+        """Whether the model answers from these passages, for a question it should refuse. None when the call failed."""
+        if not hits:
+            return False
+        try:
+            given = (await answers_from(job, model, hits, [q.text]))[0]
+        except NoReply:
+            return None
+        return None if given is None else bool(given)
 
     # --- tuning ---
 
@@ -509,13 +516,13 @@ class Exam:
         if len(practice) < MIN_PRACTICE:
             raise ExamError(f"Tuning needs at least {MIN_PRACTICE} practice questions and there are {len(practice)}. "
                             "Build a larger exam first.")
-        model, why_not = self._model(config)
+        model = self._model(config)
         state = self._state_key(config)
-        key = _digest(state, sorted((q.id, q.text, q.answer) for q in questions), model is not None)
+        key = _digest(state, sorted((q.id, q.text, q.answer) for q in questions))
         run = self._open_tuning(job, key, questions)
-        run.update(state=state, user_comparison=None, refusals=None)
+        run.update(state=state, user_comparison=None, refusals=None, undecided=0, no_decision=False)
 
-        decider = model_decider(model) if model else None
+        decider = model_decider(model)
         bench = Bench(self._container, config)
         dense = bool(self._container.retrieval_engine.model_status()["dense_enabled"])
         setups = candidates(config, dense=dense)
@@ -525,7 +532,12 @@ class Exam:
         for number, setup in enumerate(ordered, 1):
             tried[setup.id] = await self._hits(
                 job, run["id"], setup, bench, practice, f"Trying setup {number} of {len(ordered)}: {setup.label}")
-        pooled = await pool(job, self.store, practice, list(tried.values()), decider, self._located)
+        undecided = await pool(job, self.store, practice, list(tried.values()), decider, self._located)
+        judged = [q for q in practice if q.fact_id not in undecided]
+        if len(judged) < MIN_PRACTICE:
+            raise ExamError(f"The local model gave no usable reply about {len(practice) - len(judged)} of "
+                            f"{len(practice)} practice questions. Check that it is running, then compare again.")
+        run["undecided"], practice = len(practice) - len(judged), judged
         scores = {s.id: [score(q, tried[s.id][q.id]) for q in practice] for s in setups}
         if run.get("frozen"):
             # A stopped run already chose, and may have opened the sealed questions since. It keeps its choice.
@@ -538,7 +550,6 @@ class Exam:
             "found": sum(found(q, tried[s.id][q.id]) for q in practice), "questions": len(practice),
             "challenger": challenger is not None and s.id == challenger.id,
         } for s in setups]
-        run["undecided"] = pooled.undecided
         if challenger is None:
             rival = max(setups[1:], key=lambda s: statistics.fmean(scores[s.id]))
             result = compare(scores["current"], scores[rival.id], groups, alpha=ALPHA / SEALED_USES)
@@ -566,7 +577,7 @@ class Exam:
         """Continue a stopped comparison of exactly the same things, or start a new one."""
         last = next(iter(self.store.runs()), None)
         if last is not None and last["key"] == key:
-            if last["status"] == "finished":
+            if last["status"] == "finished" and not last.get("no_decision"):
                 raise ExamError("Nothing has changed since the last comparison, so its result still stands. "
                                 "Asking the sealed questions again would only use them up.")
             last["status"] = "running"
@@ -601,7 +612,7 @@ class Exam:
 
     async def _open_sealed(
         self, job: Job, run: dict[str, Any], bench: Bench, current: Setup, challenger: Setup,
-        cheaper: bool, sealed: Sequence[Question], model: LocalModel | None, decider: Decider | None,
+        cheaper: bool, sealed: Sequence[Question], model: LocalModel, decider: Decider,
     ) -> str:
         answerable = [q for q in sealed if q.answerable]
         with self.store.writing():
@@ -612,8 +623,11 @@ class Exam:
                 self.store.set("sealed_uses", uses)
         pair = (current, challenger)
         hits = {s.id: await self._hits(job, run["id"], s, bench, answerable, f"Sealed questions: {s.label}") for s in pair}
-        pooled = await pool(job, self.store, answerable, list(hits.values()), decider, self._located)
-        run["undecided"] += pooled.undecided
+        undecided = await pool(job, self.store, answerable, list(hits.values()), decider, self._located)
+        run["undecided"] = sum(q.fact_id in undecided for q in answerable)
+        if run["undecided"] > MAX_UNDECIDED * len(sealed):
+            return self._no_decision(job, run, challenger, len(sealed))
+        answerable = [q for q in answerable if q.fact_id not in undecided]
         scores = {s.id: [score(q, hits[s.id][q.id]) for q in answerable] for s in pair}
         result = compare(scores["current"], scores[challenger.id], clusters(answerable), alpha=ALPHA / SEALED_USES)
         own = [i for i, q in enumerate(answerable) if q.source == "user"]
@@ -623,29 +637,42 @@ class Exam:
         verdict, reason = decide(result, cheaper=cheaper, user=user, false_answers=FalseAnswers(1, 0, 0))
         if verdict in (Verdict.BETTER, Verdict.CHEAPER):
             # Only a setup that has otherwise passed is worth the slow refusal check.
-            refusals = await self._false_answers(job, bench, pair, [q for q in sealed if not q.answerable], model)
-            run["refusals"] = {**asdict(refusals), "allowed_rise": MAX_FALSE_ANSWER_RISE} if refusals else None
+            to_refuse = [q for q in sealed if not q.answerable]
+            refusals = await self._false_answers(job, bench, pair, to_refuse, model)
+            run["undecided"] += len(to_refuse) - refusals.questions
+            if run["undecided"] > MAX_UNDECIDED * len(sealed):
+                return self._no_decision(job, run, challenger, len(sealed))
+            run["refusals"] = {**asdict(refusals), "allowed_rise": MAX_FALSE_ANSWER_RISE}
             verdict, reason = decide(result, cheaper=cheaper, user=user, false_answers=refusals)
         return self._finish_tuning(job, run, verdict, f"{challenger.label}: {reason}", result, "sealed", answerable,
                                    scores, challenger)
 
     async def _false_answers(
-        self, job: Job, bench: Bench, pair: tuple[Setup, Setup], questions: Sequence[Question], model: LocalModel | None
-    ) -> FalseAnswers | None:
-        if model is None or not questions:
-            return None
+        self, job: Job, bench: Bench, pair: tuple[Setup, Setup], questions: Sequence[Question], model: LocalModel
+    ) -> FalseAnswers:
+        """What each setup makes the model answer that it should refuse. A failed call leaves its question out for both."""
         found_by = []
         for setup in pair:
             searcher = bench.searcher(setup, job)
             found_by.append([await self._search_for(searcher, q, FOUND_WITHIN) for q in questions])
-        answered = [0, 0]
+        asked = before = after = 0
         for number, (q, now, then) in enumerate(zip(questions, *found_by, strict=True)):
             job.step("Checking questions that should be refused", number, len(questions))
             first = await self._answered(job, model, q, now)
             second = first if _positions(now) == _positions(then) else await self._answered(job, model, q, then)
-            answered[0] += first
-            answered[1] += second
-        return FalseAnswers(len(questions), *answered)
+            if first is not None and second is not None:
+                asked, before, after = asked + 1, before + first, after + second
+        return FalseAnswers(asked, before, after)
+
+    def _no_decision(self, job: Job, run: dict[str, Any], challenger: Setup, asked: int) -> str:
+        """Too many model calls failed. The same comparison may be run again, which costs no further use."""
+        reason = (f"No decision. The local model gave no usable reply on {run['undecided']} of {asked} sealed questions, "
+                  f"and at most {MAX_UNDECIDED:.0%} may be left out. Check that it is running, then compare again.")
+        run.update(status="finished", verdict=Verdict.NOT_PROVEN.value, no_decision=True, reason=reason,
+                   compared_on="sealed", challenger=challenger.id, seconds=round(time.time() - job.started_at, 1),
+                   model_calls=job.model_calls)
+        self.store.save_run(run)
+        return reason
 
     def _finish_tuning(
         self, job: Job, run: dict[str, Any], verdict: Verdict, reason: str, result: Comparison,

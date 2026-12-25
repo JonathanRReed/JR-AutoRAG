@@ -111,6 +111,7 @@ class SealedState(BaseModel):
     uses_left: int
     ready: bool
     short_of: str = Field(description="What is missing before a comparison can prove anything, or empty.")
+    luck: str = Field(description="How often a setup that is no better is called better, in words for the user.")
 
 
 class ExamOverview(BaseModel):
@@ -200,7 +201,9 @@ class RunView(RunSummary):
     user_comparison: ComparisonView | None = None
     refusals: RefusalResult | None = None
     changed_questions: list[ChangedQuestion] = []
-    undecided: int = Field(default=0, description="Passages nothing could judge. They count as not answering.")
+    undecided: int = Field(
+        default=0, description="Questions left out for both setups because the model gave no usable reply about them.")
+    no_decision: bool = Field(default=False, description="Too many were left out. Run the comparison again.")
 
 
 ExamOverview.model_rebuild()

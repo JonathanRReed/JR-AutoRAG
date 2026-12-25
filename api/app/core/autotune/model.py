@@ -33,6 +33,10 @@ class Passage:
     trust: str = "unverified"
 
 
+class NoReply(ExamError):
+    """The model could not be reached or refused the call. Says nothing about the question asked."""
+
+
 class LocalModel:
     def __init__(self, provider: LLMProvider, name: str) -> None:
         self._provider = provider
@@ -88,7 +92,7 @@ class LocalModel:
             job.check()
             return None
         except ProviderError as exc:
-            raise ExamError(f"The local model {self.name} did not answer. Check that it is running, then continue.") from exc
+            raise NoReply(f"The local model {self.name} did not answer. Check that it is running, then continue.") from exc
         finally:
             job.model_seconds += time.monotonic() - started
         return _json_object(reply)

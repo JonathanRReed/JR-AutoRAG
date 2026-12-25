@@ -193,12 +193,15 @@ async def _round_trip(
     given = await answers_from(
         job, model, [Passage(source.id, source.title, 0, 0, quote, source.trust)], [w for _, w in questions]
     )
-    kept = [q for q, reply in zip(questions, given, strict=True) if same_answer(answer, reply)]
+    kept = [q for q, reply in zip(questions, given, strict=True) if reply and same_answer(answer, reply)]
     return kept, "The quote alone does not answer the question."
 
 
-async def answers_from(job: Job, model: LocalModel, passages: Sequence[Passage], questions: Sequence[str]) -> list[str]:
-    """Answer short questions from these passages only. An empty string means the model found no answer."""
+async def answers_from(job: Job, model: LocalModel, passages: Sequence[Passage], questions: Sequence[str]) -> list[str | None]:
+    """Answer short questions from these passages only.
+
+    An empty string means the model found no answer. None means it gave no usable reply, which is not the same.
+    """
     schema = {
         "type": "object",
         "properties": {"answers": {"type": "array", "items": {"type": "string"}}},
@@ -216,9 +219,14 @@ async def answers_from(job: Job, model: LocalModel, passages: Sequence[Passage],
         max_tokens=60 + 60 * len(questions),
     )
     given = reply.get("answers") if reply else None
-    answers = [text_of(a) for a in given] if isinstance(given, list) else []
-    answers = ["" if refused(a) else a for a in answers[: len(questions)]]
-    return answers + [""] * (len(questions) - len(answers))
+    return [_read(given[n]) if isinstance(given, list) and n < len(given) else None for n in range(len(questions))]
+
+
+def _read(value: Any) -> str | None:
+    answer = text_of(value)
+    if not answer and value != "":
+        return None  # Not text, or far too long to be one short answer.
+    return "" if refused(answer) else answer
 
 
 def refused(answer: str) -> bool:
@@ -283,10 +291,12 @@ async def write_pair(
                for g, key in zip(golds, ("quote_1", "quote_2"), strict=True))
     ):
         return None
-    if not same_answer(answer, (await answers_from(job, model, shown, [wording]))[0]):
+    from_both = (await answers_from(job, model, shown, [wording]))[0]
+    if not from_both or not same_answer(answer, from_both):
         return None
     holder = next(p for p in shown if has_answer(p.text, answer))
-    if same_answer(answer, (await answers_from(job, model, [holder], [wording]))[0]):
+    from_one = (await answers_from(job, model, [holder], [wording]))[0]
+    if from_one is None or same_answer(answer, from_one):
         return None
     return Question(
         text=wording, style="two_passage", answer=answer, fact_id=uuid.uuid4().hex, split=a.split,
