@@ -446,7 +446,9 @@ def test_one_passage_the_model_cannot_handle_is_left_out_and_holds_nothing_up(co
     assert not container.exam.unfinished()
 
 
-def test_passages_without_a_question_in_them_cannot_stop_every_build(container, model, monkeypatch):
+@pytest.mark.parametrize("seed", [5, 6])  # With the first, five such passages stand in a row after others that worked.
+def test_passages_without_a_question_in_them_cannot_stop_every_build(container, model, monkeypatch, seed):
+    container.exam.store.set("seed", seed)
     real, names = model.reply, [container.document_store.get(d).text.split()[1] for d in fill(container, 5, facts=1)]
     monkeypatch.setattr(model, "reply", lambda fields, prompt: {} if any(n in prompt for n in names) else real(fields, prompt))
     job = container.exam.build(20)
@@ -459,6 +461,16 @@ def test_passages_without_a_question_in_them_cannot_stop_every_build(container, 
     finish(container.exam.build(300))  # The model answers about all the others, so now those five are to blame.
     assert container.exam.store.skipped_passages()["The model did not reply in the right form."] >= 5
     assert not container.exam.store.waiting_passages()
+
+
+def test_a_model_that_stops_replying_in_a_later_build_is_to_blame_and_not_the_passages(container, model, monkeypatch):
+    fill(container, 6)
+    finish(container.exam.build(5))
+    kept = len(container.exam.store.questions())
+    monkeypatch.setattr(model, "reply", lambda fields, prompt: {})
+    job = wait(container.exam.build(300))
+    assert job.status == "failed" and "gave no usable reply" in job.message
+    assert len(container.exam.store.questions()) == kept and not container.exam.store.skipped_passages()
 
 
 def test_new_text_in_the_place_of_a_passage_without_reply_gets_its_turn(container, model, monkeypatch):

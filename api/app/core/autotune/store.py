@@ -281,6 +281,10 @@ class ExamStore:
         return {tuple(r) for r in self._rows(
             "SELECT document_id, start, end FROM passages WHERE status = 'waiting' AND reason != ''")}
 
+    def written_passages(self) -> list[tuple[str, int, int]]:
+        """Passages that gave a question."""
+        return [tuple(r) for r in self._rows("SELECT document_id, start, end FROM passages WHERE status = 'written'")]
+
     def forget_plans(self) -> None:
         """Drop the passages nobody has tried yet, so that the next plan is drawn from every document."""
         with self.writing() as conn:

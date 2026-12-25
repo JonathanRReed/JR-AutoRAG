@@ -416,7 +416,7 @@ class Exam:
                         sample_passages(pool_of, max(5, short // 2), seed + len(taken), taken, self._private)):
                     continue
                 if not waiting:
-                    if silent and not heard:
+                    if silent and not heard and not await self._still_writes(job, model, sources):
                         self._stop_unheard(silent)
                     self._give_up(silent)
                     return False
@@ -437,7 +437,10 @@ class Exam:
                     continue
                 silent[place] = source.digest
                 if len(silent) >= MAX_SILENT:
-                    self._stop_unheard(silent)
+                    if not await self._still_writes(job, model, sources):
+                        self._stop_unheard(silent)
+                    self._give_up(silent)
+                    silent, heard = {}, True
                 continue
             self._give_up(silent)
             silent, heard = {}, True
@@ -457,6 +460,13 @@ class Exam:
     def _documents_now(self) -> tuple[Any, ...]:
         store = self._container.document_store
         return store.get_revision(), store.get_screening_revision()
+
+    async def _still_writes(self, job: Job, model: LocalModel, sources: dict[str, Source]) -> bool:
+        """Whether the model replies about a passage that gave a question before. If so, it is not to blame for the others."""
+        for place in self.store.written_passages():
+            if place[0] in sources and place[2] <= len(sources[place[0]].text):
+                return (await write(job, model, sources[place[0]], place)).dropped != NO_REPLY
+        return False
 
     def _give_up(self, places: Iterable[tuple[str, int, int]]) -> None:
         for place in places:
