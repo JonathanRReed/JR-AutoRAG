@@ -2,13 +2,6 @@
 
 ## Unreleased
 
-### Chat keeps its answers and its document choice
-
-- **A failed question stays in its own chat.** Opening another chat, starting a new chat, clearing history or deleting that chat no longer shows that error or Retry button. Returning to the first chat still shows its error and Retry, and Retry can only replace the answer to its own question in its own chat.
-- **Regenerate keeps the old answer until the new one finishes.** Cancelling Regenerate, hitting an error, reloading the page or opening another chat leaves the previous answer on screen and in saved chats. The old answer is replaced only when the new answer arrives in full.
-- **Picked documents survive a reload.** Reloading no longer resets the document picker to all documents before the library loads, a failed library load clears nothing, and a question asked before the library loads still sends the picked documents. If a picked document is no longer in the library, it is dropped; if none of the picked documents remain, Chat tells you they are gone and waits for you to pick other documents or search all documents instead of silently searching everything. That notice stays after a reload.
-- **Deleting the open chat starts a new one.** So does clearing the history. A question still running in a deleted chat is stopped, and what you had typed stays.
-
 ### A golden-set run no longer counts an unanswered question as a wrong answer
 
 When the model was down, returned a blank reply, or was not configured during a run, each question without a real answer was scored like a bad answer. Now:
@@ -58,6 +51,13 @@ Original PDF pages used to be blocked whenever personal-detail redaction was on,
 - **The first visit is 230 KB, down from 1,165 KB.** `bun start` now builds the console once, sends it compressed, loads the Markdown reader with the first answer, and lets the browser keep files whose content has not changed. Both figures are every byte Chromium received until the page was quiet, fonts included, with no API running, the same in three runs each.
 - **`bun start` runs `src/serve.ts`.** `src/index.ts` is the development server only. A missing file is now a 404 instead of the page.
 - **`bun run build` takes only `--outdir`.** It passed any other flag straight to Bun, and nothing used that. It empties that folder first, so it now refuses one that holds anything other than an earlier build. `--outdir src` used to delete `src`.
+
+### Chat keeps its answers and its document choice
+
+- **A failed question stays in its own chat.** Opening another chat, starting a new chat, clearing history or deleting that chat no longer shows that error or Retry button. Returning to the first chat still shows its error and Retry, and Retry can only replace the answer to its own question in its own chat.
+- **Regenerate keeps the old answer until the new one finishes.** Cancelling Regenerate, hitting an error, reloading the page or opening another chat leaves the previous answer on screen and in saved chats. The old answer is replaced only when the new answer arrives in full.
+- **Picked documents survive a reload.** Reloading no longer resets the document picker to all documents before the library loads, a failed library load clears nothing, and a question asked before the library loads still sends the picked documents. If a picked document is no longer in the library, it is dropped; if none of the picked documents remain, Chat tells you they are gone and waits for you to pick other documents or search all documents instead of silently searching everything. That notice stays after a reload.
+- **Deleting the open chat starts a new one.** So does clearing the history. A question still running in a deleted chat is stopped, and what you had typed stays.
 
 ### Tests no longer load the real search models
 
