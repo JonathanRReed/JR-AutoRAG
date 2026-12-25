@@ -1,0 +1,433 @@
+"""Read a PDF one page at a time, and know which pages were not read.
+
+A file can hold typed pages, scanned pages and blank pages. Each page is judged by
+itself, so a typed cover cannot hide the scans behind it.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any, Literal
+
+logger = logging.getLogger(__name__)
+
+# About 630 x 630 pixels. Logos and icons are smaller; a scanned page is far larger.
+LARGE_PICTURE_PIXELS = 400_000
+# Letters drawn as shapes leave a long page program and no text. Rules and boxes are short.
+DRAWN_PAGE_BYTES = 4_000
+# A rule, a frame or a box round the page takes a few strokes. More than this may be words drawn as shapes.
+DECORATIVE_STROKES = 8
+FULL_PAGE_CHARACTERS = 400
+# Fewer letters than this may be a page number or specks, unless the reader was sure of them.
+USABLE_WITHOUT_A_SCORE = 40
+# Tesseract gives a score to every page. Below this its words are mostly wrong, as on a sideways or faint scan.
+RELIABLE_OCR_CONFIDENCE = 0.5
+# Commands packed into more bytes than this say something. An empty page packs into about eight.
+EMPTY_PACKED_BYTES = 32
+# Stop walking nested Form XObjects after this many unique forms per page.
+MAX_FORM_VISITS = 64
+# The text layer holds the author's own characters, so what it gives is exact.
+TEXT_LAYER_CONFIDENCE = 0.95
+UNREADABLE_PDF_WARNING = (
+    "This PDF could not be read. It may be damaged or protected with a password."
+)
+
+PageState = Literal["text", "ocr", "blank", "picture", "unread"]
+# Where a string, a comment or a picture written into the drawing commands begins.
+_DATA_RE = re.compile(rb"[(%]|(?<![^\s\x00()<>\[\]{}%])BI(?=[\s\x00/])")
+_STRING_PART_RE = re.compile(rb"\\.|[()]", re.DOTALL)
+_INLINE_ID_RE = re.compile(rb"[\s()<>[\]{}/%]ID(?=[ \t\r\n\f])")
+# Encoded picture data may end in ">" with "EI" right behind it.
+_INLINE_EI_RE = re.compile(rb"[ \t\r\n\f>]EI(?=$|[ \t\r\n\f()<>[\]{}/%])")
+_INLINE_WIDTH_RE = re.compile(rb"/(?:Width|W)\s+(\d+)\b")
+_INLINE_HEIGHT_RE = re.compile(rb"/(?:Height|H)\s+(\d+)\b")
+_PATH_RE = re.compile(rb"(?<![^\s\])>])(re|[lcvynsSF]|[fbB]\*?)(?![^\s\[(<%/])")
+_TEXT_PART_RE = re.compile(rb"(?<![^\s\])>])(BT|ET)(?![^\s\[(<%/])")
+_USES = (
+    ("/XObject", re.compile(rb"/([^\s/<>\[\]()]+)\s+Do\b")),
+    ("/Pattern", re.compile(rb"/([^\s/<>\[\]()]+)\s+(?:scn|SCN)\b")),
+)
+# Notes that show no text of their own on the page.
+_NOT_PAINTED_NOTES = ("/Link", "/Popup")
+_HIDDEN_NOTE = 0b100010  # the flags Hidden and NoView
+
+
+@dataclass
+class PdfPage:
+    number: int
+    text: str = ""
+    picture_pixels: int = 0
+    drawn: bool = False
+    painted: bool = False  # Something more than a line or a frame is drawn, however little.
+    failed: bool = False
+    not_sent: bool = False  # Only a model on another computer could have read it, and that is not allowed.
+    state: PageState = "text"
+    confidence: float = TEXT_LAYER_CONFIDENCE
+    engine: str = "pypdf"
+
+
+def readable_characters(text: str) -> int:
+    return sum(1 for ch in text if ch.isalnum())
+
+
+def _is_control(ch: str) -> bool:
+    if ch in ("\t", "\n", "\r", "\f"):
+        return False
+    code = ord(ch)
+    return code < 0x20 or 0x7F <= code <= 0x9F
+
+
+def is_garbled(text: str) -> bool:
+    """A font without a character map gives symbols that nobody can read."""
+    visible = sum(1 for ch in text if not ch.isspace() or _is_control(ch))
+    if not visible:
+        return False
+    lost = sum(1 for ch in text if ch == "\ufffd" or "\ue000" <= ch <= "\uf8ff" or _is_control(ch))
+    lost += sum(len(match) for match in re.findall(r"\(cid:\d+\)", text))
+    if lost / visible > 0.2:
+        return True
+    # Many different signs and not one letter or digit: the font gives the wrong ones.
+    return not readable_characters(text) and len({ch for ch in text if not ch.isspace()}) >= 8
+
+
+def text_score(text: str) -> float:
+    """0 to 1: how much a page's text looks like a page of text."""
+    readable = readable_characters(text)
+    if not readable or is_garbled(text):
+        return 0.0
+    visible = sum(1 for ch in text if not ch.isspace())
+    return 0.5 * min(readable / FULL_PAGE_CHARACTERS, 1.0) + 0.5 * readable / visible
+
+
+def needs_ocr(page: PdfPage, *, threshold: float, min_characters: int) -> bool:
+    if page.failed or is_garbled(page.text):
+        return True
+    readable = readable_characters(page.text)
+    if not readable:
+        return bool(page.picture_pixels or page.drawn or page.painted)
+    if page.picture_pixels < LARGE_PICTURE_PIXELS and not page.drawn:
+        return False
+    score = text_score(page.text) * (0.5 if readable < min_characters else 1.0)
+    return score < threshold or (page.picture_pixels >= LARGE_PICTURE_PIXELS and readable < FULL_PAGE_CHARACTERS)
+
+
+def page_without_a_look(number: int, text: str = "", engine: str = "pypdf") -> PdfPage:
+    """A page of a file that pypdf cannot open. Nobody knows what is drawn on it, so it may be a scan."""
+    text = text if text.strip() else ""
+    return PdfPage(number, text, picture_pixels=LARGE_PICTURE_PIXELS, failed=not text or is_garbled(text), engine=engine)
+
+
+def look_at_pages(reader: Any) -> list[PdfPage]:
+    pages: list[PdfPage] = []
+    for number, source in enumerate(reader.pages, 1):
+        page = PdfPage(number)
+        try:
+            page.text = source.extract_text() or ""
+        except Exception:
+            logger.info("The text layer of PDF page %d could not be read", number, exc_info=True)
+            page.failed = True
+        readable = readable_characters(page.text)
+        if readable < FULL_PAGE_CHARACTERS:
+            drawing = _what_is_drawn(source)
+            page.picture_pixels = drawing.pixels
+            # Commands that show text say nothing new once their letters are known.
+            page.drawn = (drawing.shape_bytes if readable else drawing.total_bytes) >= DRAWN_PAGE_BYTES
+            page.painted = drawing.strokes > DECORATIVE_STROKES or drawing.text_in_notes
+        pages.append(page)
+    return pages
+
+
+def _page_resources(source: Any) -> Any:
+    """A page may take its resources from the page tree above it."""
+    node = source
+    for _ in range(MAX_FORM_VISITS):  # a damaged tree can point back at itself
+        if node.get("/Resources") is not None or node.get("/Parent") is None:
+            return node.get("/Resources")
+        node = node["/Parent"].get_object()
+    raise ValueError("the page tree does not end")
+
+
+def _what_is_drawn(source: Any) -> _Drawing:
+    drawing = _Drawing()
+    try:
+        contents = source.get_contents()
+        resources = _page_resources(source)
+        drawing.add(contents.get_data() if contents is not None else b"", resources)
+        if not _commands_are_whole(source):
+            drawing.not_known()
+        drawing.add_notes(source.get("/Annots"), resources)
+    except Exception:
+        # Not knowing is a reason to look at the page, not to call it blank.
+        logger.info("The drawing commands of a PDF page could not be read", exc_info=True)
+        drawing.not_known()
+    return drawing
+
+
+def _commands_are_whole(source: Any) -> bool:
+    """False if a part of the page's commands is missing from the file or cannot be unpacked."""
+    listed = source.get("/Contents")
+    if listed is None or (_present(listed) is None and not hasattr(source.raw_get("/Contents"), "idnum")):
+        return True  # no commands at all, or a plain "null"
+    for item in listed if isinstance(listed, list) else [listed]:
+        part = item.get_object()
+        if not hasattr(part, "get_data"):
+            return False
+        if len(getattr(part, "_data", b"")) > EMPTY_PACKED_BYTES and not part.get_data():
+            return False
+    return True
+
+
+def _present(item: Any) -> Any:
+    """The object itself, or None for PDF's own "null" and for an object the file does not hold."""
+    from pypdf.generic import NullObject  # pypdf is loaded only once a PDF is read
+
+    found = item.get_object() if item is not None else None
+    return None if isinstance(found, NullObject) else found
+
+
+class _Drawing:
+    """What a page draws, with the forms, patterns and notes it uses.
+
+    Only what the page uses counts: many files list every picture of the
+    document in the resources of each page.
+    """
+
+    def __init__(self) -> None:
+        self.pixels = 0
+        self.total_bytes = 0  # The drawing commands, without picture data.
+        self.shape_bytes = 0  # The same without strings and text commands.
+        self.strokes = 0
+        self.text_in_notes = False
+        self._seen: set[tuple[Any, ...]] = set()
+
+    def not_known(self) -> None:
+        """Something here could not be followed, so the page may hold a scan."""
+        self.pixels = max(self.pixels, LARGE_PICTURE_PIXELS)
+
+    def add(self, program: bytes, resources: Any) -> None:
+        commands, pixels, picture_bytes, complete = _without_data(program)
+        self.pixels += pixels
+        if not complete:
+            self.not_known()
+        self.total_bytes += len(program) - picture_bytes
+        self.shape_bytes += len(commands) - _text_bytes(commands)
+        if self.total_bytes < DRAWN_PAGE_BYTES:  # A longer program counts by its length alone.
+            self.strokes += _painted_strokes(commands)
+        for kind, use in _USES:
+            names = sorted(set(use.findall(commands)))
+            listed = resources.get_object().get(kind) if names and resources is not None else None
+            listed = listed.get_object() if listed is not None else {}
+            for name in names:
+                item = listed.get("/" + _plain_name(name))
+                if item is None:
+                    self.not_known()
+                else:
+                    self._follow(item, resources)
+
+    def add_notes(self, notes: Any, resources: Any) -> None:
+        """Stamps, form fields and other notes that are painted on top of the page."""
+        for note in map(_present, _present(notes) or ()):
+            if note is None or note.get("/Subtype") in _NOT_PAINTED_NOTES or int(note.get("/F", 0)) & _HIDDEN_NOTE:
+                continue
+            looks = _present(note.get("/AP"))
+            look = looks.raw_get("/N") if looks is not None and "/N" in looks else None
+            shown = _present(look)
+            if shown is not None and not hasattr(shown, "get_data"):
+                state = note.get("/AS")  # One look for each state, such as a ticked box.
+                look = shown.raw_get(state) if state in shown else None
+                shown = _present(look)
+            if shown is not None:
+                before = self.total_bytes - self.shape_bytes
+                self._follow(look, resources)
+                self.text_in_notes |= self.total_bytes - self.shape_bytes > before
+
+    def _follow(self, reference: Any, resources: Any) -> None:
+        item = reference.get_object()
+        if item.get("/Subtype") == "/Image":
+            self.pixels += int(item.get("/Width", 0)) * int(item.get("/Height", 0)) or LARGE_PICTURE_PIXELS
+        elif hasattr(item, "get_data"):  # A form or a tile. A pattern without data is a colour gradient.
+            key = _form_key(reference, item)
+            if key in self._seen:
+                return
+            if len(self._seen) >= MAX_FORM_VISITS:
+                self.not_known()
+                return
+            self._seen.add(key)
+            self.add(item.get_data(), item.get("/Resources", resources))
+
+
+def _plain_name(name: bytes) -> str:
+    """"/Im#200" in the commands is the name "Im 0"."""
+    raw = re.sub(rb"#([0-9A-Fa-f]{2})", lambda match: bytes([int(match[1], 16)]), name)
+    try:
+        return raw.decode()
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
+def _text_bytes(commands: bytes) -> int:
+    """The length of the parts that show text (BT ... ET)."""
+    total, start = 0, None
+    for match in _TEXT_PART_RE.finditer(commands):
+        if match[1] == b"BT":
+            start = match.start() if start is None else start
+        elif start is not None:
+            total, start = total + match.end() - start, None
+    return total
+
+
+def _painted_strokes(commands: bytes) -> int:
+    """How many path segments a page paints. A path that only clips paints nothing."""
+    painted = waiting = 0
+    for match in _PATH_RE.finditer(commands):
+        operator = match[1]
+        if operator in (b"re", b"l", b"c", b"v", b"y"):
+            waiting += 1
+            continue
+        if operator != b"n":
+            painted += waiting
+        waiting = 0
+    return painted
+
+
+def _form_key(raw_item: Any, item: Any) -> tuple[Any, ...]:
+    ref = raw_item if hasattr(raw_item, "idnum") else getattr(item, "indirect_reference", None)
+    if ref is not None and hasattr(ref, "idnum"):
+        return ("ref", ref.idnum, getattr(ref, "generation", 0))
+    return ("id", id(item))
+
+
+def _string_end(program: bytes, start: int) -> int | None:
+    depth = 0
+    for match in _STRING_PART_RE.finditer(program, start):
+        if match[0] == b"(":
+            depth += 1
+        elif match[0] == b")":
+            depth -= 1
+            if not depth:
+                return match.end()
+    return None
+
+
+def _without_data(program: bytes) -> tuple[bytes, int, int, bool]:
+    """The bare commands, the pixels and bytes of the pictures written into them, and whether all could be followed.
+
+    A string or a picture without an end stops the reading: what follows may be anything.
+    """
+    kept: list[bytes] = []
+    pixels = picture_bytes = pos = 0
+    complete = True
+    while found := _DATA_RE.search(program, pos):
+        kept.append(program[pos:found.start()])
+        if found[0] == b"%":
+            line_end = re.compile(rb"[\r\n]").search(program, found.end())
+            end = line_end.end() if line_end else len(program)
+        elif found[0] == b"(":
+            end = _string_end(program, found.start())
+        else:
+            head = _INLINE_ID_RE.search(program, found.end(), found.end() + 4096)
+            header = program[found.end():head.start() + 1] if head else b""
+            if b"/" not in header:  # not a picture after all
+                kept.append(found[0])
+                pos = found.end()
+                continue
+            data_end = _INLINE_EI_RE.search(program, head.end() + 1)
+            end = data_end.end() if data_end else None
+            if data_end:
+                width, height = _INLINE_WIDTH_RE.search(header), _INLINE_HEIGHT_RE.search(header)
+                pixels += (int(width[1]) * int(height[1]) if width and height else 0) or LARGE_PICTURE_PIXELS
+                picture_bytes += max(0, data_end.start() - head.end() - 1)
+        if end is None:
+            complete, pos = False, len(program)
+            break
+        kept.append(b" ")
+        pos = end
+    kept.append(program[pos:])
+    return b"".join(kept), pixels, picture_bytes, complete
+
+
+def read_pdf_pages(reader_cls: Any, content: bytes) -> list[PdfPage]:
+    """The pages of a PDF, or none if the file cannot be opened."""
+    if reader_cls is None:
+        return []
+    try:
+        reader = reader_cls(io.BytesIO(content), strict=False)
+        if getattr(reader, "is_encrypted", False) and not reader.decrypt(""):
+            return []
+        return look_at_pages(reader)
+    except Exception as exc:
+        logger.warning("PDF could not be opened by pypdf: %s", type(exc).__name__)
+        return []
+
+
+def page_ranges(numbers: Iterable[int]) -> str:
+    """[2, 3, 4, 9] as "2-4, 9"."""
+    spans: list[list[int]] = []
+    for number in sorted(set(numbers)):
+        if spans and number == spans[-1][1] + 1:
+            spans[-1][1] = number
+        else:
+            spans.append([number, number])
+    return ", ".join(str(first) if first == last else f"{first}-{last}" for first, last in spans)
+
+
+def parse_page_ranges(spec: str) -> set[int]:
+    """Parse "2-4, 9" back into {2, 3, 4, 9}."""
+    numbers: set[int] = set()
+    for part in spec.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            start_str, end_str = token.split("-", 1)
+            if start_str.strip().isdigit() and end_str.strip().isdigit():
+                start, end = int(start_str.strip()), int(end_str.strip())
+                if start <= end:
+                    numbers.update(range(start, end + 1))
+        elif token.isdigit():
+            numbers.add(int(token))
+    return numbers
+
+
+def is_unread(page: PdfPage) -> bool:
+    """Nothing could be read, or only words nobody should rely on. Such words stay searchable."""
+    guessed = page.state == "ocr" and page.engine == "tesseract" and page.confidence < RELIABLE_OCR_CONFIDENCE
+    return page.state == "unread" or guessed
+
+
+def reading_report(pages: list[PdfPage]) -> dict[str, str]:
+    """What was read and what was not, for the document's metadata."""
+    report = {"pages_total": str(len(pages))}
+    for state, key in (("ocr", "pages_ocr"), ("unread", "pages_unread"), ("picture", "pages_without_words"), ("blank", "pages_blank")):
+        numbers = [page.number for page in pages if (is_unread(page) if state == "unread" else page.state == state)]
+        if numbers:
+            report[key] = page_ranges(numbers)
+    if any(page.state == "unread" and page.not_sent for page in pages):
+        report["cloud_reading"] = "off"
+    return report
+
+
+def reading_warnings(metadata: dict[str, str]) -> list[str]:
+    if metadata.get("extraction_method") == "pdf_failed" and metadata.get("pages_total") == "0":
+        return [UNREADABLE_PDF_WARNING]
+    unread = metadata.get("pages_unread")
+    if not unread:
+        return []
+    one = unread.isdigit()
+    warning = (
+        f"{'Page' if one else 'Pages'} {unread} of {metadata.get('pages_total', '?')} "
+        f"could not be fully read, so answers may miss what is on {'it' if one else 'them'}."
+    )
+    if metadata.get("cloud_reading") == "off":
+        warning += " Cloud reading is off, so no page was sent to a model on another computer."
+    return [warning]
+
+
+def reading_confidence(pages: list[PdfPage]) -> float:
+    """The mean over pages that hold something. An unread page counts as zero."""
+    scores = [0.0 if is_unread(page) else page.confidence for page in pages if page.state not in ("blank", "picture")]
+    return sum(scores) / len(scores) if scores else 0.0

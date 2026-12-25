@@ -13,6 +13,8 @@ export const trustPath = (documentId: string) => `/documents/${encodeURIComponen
 
 export function trustErrorMessage(status: number): string {
     switch (status) {
+        case 400:
+            return "Could not check which text you saw. Reload the documents and review it again.";
         case 401:
             return "The API key was not accepted.";
         case 403:
@@ -22,7 +24,7 @@ export function trustErrorMessage(status: number): string {
         case 405:
             return "This API version cannot change document trust.";
         case 409:
-            return "The document changed after it was screened. Reload the documents and review it again.";
+            return "The document text changed after it was loaded. Read the updated text and decide again.";
         case 422:
             return "The API did not accept this trust level.";
         default:
@@ -34,13 +36,19 @@ export async function requestDocumentTrust(
     fetcher: TrustFetcher,
     documentId: string,
     trustLevel: TrustLevel,
+    contentSha256?: string | null,
 ): Promise<TrustUpdateResult> {
+    const payload: { trust_level: TrustLevel; content_sha256?: string } = { trust_level: trustLevel };
+    const digest = typeof contentSha256 === "string" ? contentSha256.trim() : "";
+    if (trustLevel === "verified" && digest) {
+        payload.content_sha256 = digest;
+    }
     let response: Response;
     try {
         response = await fetcher(trustPath(documentId), {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ trust_level: trustLevel }),
+            body: JSON.stringify(payload),
         });
     } catch {
         return { ok: false, status: null, message: "Could not reach the API. Check the connection and try again." };

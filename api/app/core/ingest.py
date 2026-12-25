@@ -39,13 +39,27 @@ from .document_parser import DocumentParserRouter, parser_result_from_text, pars
 from .langextract_enricher import LangExtractEnricher
 from .local_first import LocalFirstRegistry
 from .markdown_text import is_markdown_upload, strip_markdown, without_markup_characters
-from .ocr import OCRRouter
+from .ocr import OCRRouter, PAGE_TIMEOUT_SECONDS, _count_pages, active_pdf_session, pdf_read_session
 from .office_text import (
     _finalize_notes,
     extract_eml_text,
     extract_html_text,
     extract_pptx_text,
     extract_xlsx_text,
+)
+from .pdf_pages import (
+    USABLE_WITHOUT_A_SCORE,
+    PdfPage,
+    is_garbled,
+    page_ranges,
+    page_without_a_look,
+    parse_page_ranges,
+    read_pdf_pages,
+    readable_characters,
+    reading_confidence,
+    reading_report,
+    reading_warnings,
+    text_score,
 )
 from .prompt_guard import ThreatLevel, sanitize_at_ingest
 from .retrieval import RetrievalEngine
@@ -100,6 +114,21 @@ _OFFICE_WEB_EXTRACTION_METHODS = frozenset({
     "html_native",
 })
 logger = logging.getLogger(__name__)
+
+
+def _split_pdftotext_pages(raw: str) -> list[str]:
+    """Split pdftotext output into pages after removing at most one trailing form feed."""
+    if not raw:
+        return []
+    if raw.endswith("\f"):
+        raw = raw[:-1]
+    return raw.split("\f")
+
+
+def _strip_one_form_feed(raw: str) -> str:
+    if raw.endswith("\f"):
+        raw = raw[:-1]
+    return raw.strip("\n")
 
 
 @dataclass
@@ -309,18 +338,51 @@ class IngestPipeline:
         meta.setdefault("original_filename", meta["filename"])
         meta.setdefault("content_type", mimetypes.guess_type(meta["filename"])[0] or "text/plain")
         meta["filesize"] = str(len(content))
-        text, extraction_metadata = self._extract_text_with_metadata(content, meta)
-        server_read_notes = extraction_metadata.get("read_notes")
+        pdf_pages: list[PdfPage] = []
+        text, extraction_metadata = self._extract_text_with_metadata(content, meta, pdf_pages)
+        page_texts = [(page.number, page.text) for page in pdf_pages if page.text.strip()]
         meta.update(extraction_metadata)
-        if "parser_preview_json" not in meta:
+        server_read_notes = extraction_metadata.get("read_notes")
+        is_office_web = extraction_metadata.get("extraction_method") in _OFFICE_WEB_EXTRACTION_METHODS
+        if "parser_preview_json" not in meta and is_office_web:
             extraction_confidence = self._metadata_float(extraction_metadata, "extraction_confidence")
             if extraction_confidence <= 0:
                 extraction_confidence = self._metadata_float(extraction_metadata, "text_extraction_confidence")
-            is_office_web = extraction_metadata.get("extraction_method") in _OFFICE_WEB_EXTRACTION_METHODS
-            if is_office_web:
-                try:
-                    if text.strip():
-                        # Built-in reader text wins whenever it has any text.
+            try:
+                if text.strip():
+                    # Built-in reader text wins whenever it has any text.
+                    preview_result = parser_result_from_text(
+                        text=text,
+                        hash_headings=True,
+                        provider="native",
+                        engine=extraction_metadata.get("extraction_engine", "stored-text"),
+                        confidence=extraction_confidence,
+                        used_ocr=False,
+                    )
+                else:
+                    parser_result = self._parser_router.parse(content, meta)
+                    if parser_result.provider == "docling" and parser_result.text.strip():
+                        text = parser_result.text
+                        preview_result = parser_result
+                        extraction_metadata["extraction_method"] = "docling_text"
+                        extraction_metadata["extraction_engine"] = parser_result.engine
+                        meta["extraction_method"] = "docling_text"
+                        meta["extraction_engine"] = parser_result.engine
+                        existing_notes: list[str] = []
+                        if server_read_notes:
+                            try:
+                                parsed_notes = json.loads(server_read_notes)
+                                if isinstance(parsed_notes, list):
+                                    existing_notes = [str(n) for n in parsed_notes]
+                            except Exception:
+                                existing_notes = []
+                        existing_notes.append(
+                            "Text was read by Docling because the built-in reader found no text"
+                        )
+                        server_read_notes = json.dumps(_finalize_notes(existing_notes))
+                        extraction_metadata["read_notes"] = server_read_notes
+                        meta["read_notes"] = server_read_notes
+                    else:
                         preview_result = parser_result_from_text(
                             text=text,
                             hash_headings=True,
@@ -328,92 +390,131 @@ class IngestPipeline:
                             engine=extraction_metadata.get("extraction_engine", "stored-text"),
                             confidence=extraction_confidence,
                             used_ocr=False,
-                        )
-                    else:
-                        parser_result = self._parser_router.parse(content, meta)
-                        if parser_result.provider == "docling" and parser_result.text.strip():
-                            text = parser_result.text
-                            preview_result = parser_result
-                            extraction_metadata["extraction_method"] = "docling_text"
-                            extraction_metadata["extraction_engine"] = parser_result.engine
-                            meta["extraction_method"] = "docling_text"
-                            meta["extraction_engine"] = parser_result.engine
-                            existing_notes: list[str] = []
-                            if server_read_notes:
-                                try:
-                                    parsed_notes = json.loads(server_read_notes)
-                                    if isinstance(parsed_notes, list):
-                                        existing_notes = [str(n) for n in parsed_notes]
-                                except Exception:
-                                    existing_notes = []
-                            existing_notes.append(
-                                "Text was read by Docling because the built-in reader found no text"
-                            )
-                            server_read_notes = json.dumps(_finalize_notes(existing_notes))
-                            extraction_metadata["read_notes"] = server_read_notes
-                            meta["read_notes"] = server_read_notes
-                        else:
-                            preview_result = parser_result_from_text(
-                                text=text,
-                                hash_headings=True,
-                                provider="native",
-                                engine=extraction_metadata.get("extraction_engine", "stored-text"),
-                                confidence=extraction_confidence,
-                                used_ocr=False,
-                                raw_metadata={"parser_warning": ",".join(parser_result.warnings)},
-                            )
-                    meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
-                except Exception as exc:
-                    meta["parser_provider"] = meta.get("parser_provider", "native")
-                    meta["parser_warning"] = str(exc)
-                    preview_result = parser_result_from_text(
-                        text=text,
-                        hash_headings=True,
-                        provider="native",
-                        engine=extraction_metadata.get("extraction_engine", "stored-text"),
-                        confidence=max(extraction_confidence, 0.0),
-                        used_ocr=False,
-                        raw_metadata={"parser_warning": str(exc)},
-                    )
-                    meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
-            else:
-                try:
-                    parser_result = self._parser_router.parse(content, meta)
-                    if (
-                        parser_result.provider == "docling"
-                        and parser_result.text.strip()
-                        and parser_result.confidence >= extraction_confidence
-                    ):
-                        text = parser_result.text
-                        preview_result = parser_result
-                        if is_markdown_upload(meta):
-                            # The stored text is the parser's from here on, not the
-                            # Markdown extractor's, so its "#" lines are headings.
-                            meta["extraction_method"] = f"{parser_result.provider}_text"
-                    else:
-                        preview_result = parser_result_from_text(
-                            text=text,
-                            hash_headings=not is_markdown_upload(extraction_metadata),
-                            provider=parser_result.provider,
-                            engine=extraction_metadata.get("extraction_engine", parser_result.engine),
-                            confidence=max(extraction_confidence, parser_result.confidence),
-                            used_ocr=str(extraction_metadata.get("ocr_used", "")).lower() == "true",
                             raw_metadata={"parser_warning": ",".join(parser_result.warnings)},
                         )
-                    meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
-                except Exception as exc:
-                    meta["parser_provider"] = meta.get("parser_provider", "native")
-                    meta["parser_warning"] = str(exc)
+                meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
+            except Exception as exc:
+                meta["parser_provider"] = meta.get("parser_provider", "native")
+                meta["parser_warning"] = str(exc)
+                preview_result = parser_result_from_text(
+                    text=text,
+                    hash_headings=True,
+                    provider="native",
+                    engine=extraction_metadata.get("extraction_engine", "stored-text"),
+                    confidence=max(extraction_confidence, 0.0),
+                    used_ocr=False,
+                    raw_metadata={"parser_warning": str(exc)},
+                )
+                meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
+        elif "parser_preview_json" not in meta:
+            extraction_confidence = self._metadata_float(extraction_metadata, "extraction_confidence")
+            try:
+                parser_result = self._parser_router.parse(content, meta)
+                has_unread = bool(extraction_metadata.get("pages_unread")) or (
+                    extraction_metadata.get("extraction_method") == "pdf_failed"
+                )
+                docling_clean = re.sub(r"<!--.*?-->", "", parser_result.text, flags=re.DOTALL)
+                docling_readable = 0 if is_garbled(docling_clean) else readable_characters(docling_clean)
+                our_readable = (
+                    0
+                    if extraction_metadata.get("extraction_method") == "pdf_failed"
+                    else readable_characters(text)
+                )
+                docling_has_more = docling_readable > our_readable
+                docling_letters = {
+                    page.number: readable_characters(re.sub(r"<!--.*?-->", "", page.text, flags=re.DOTALL))
+                    for page in parser_result.pages
+                    if parser_result.pages_known and not is_garbled(page.text)
+                }
+
+                def docling_holds(page: PdfPage, share: float) -> bool:
+                    wanted = max(USABLE_WITHOUT_A_SCORE, readable_characters(page.text) * share)
+                    return docling_letters.get(page.number, 0) >= wanted
+
+                # A page we could not read counts as read by Docling if it found clearly more there.
+                docling_read_pages = {
+                    page.number for page in pdf_pages if docling_holds(page, 1.5 if page.state == "unread" else 0.67)
+                }
+                # Its text takes the place of ours, so it must hold about as much of every page, also of
+                # the few typed lines on a page we could not read. Without page numbers from Docling,
+                # only pages read by OCR are known to be at risk.
+                keeps_our_text = all(
+                    docling_holds(page, 0.67)
+                    for page in pdf_pages
+                    if (page.state == "ocr" or parser_result.pages_known)
+                    and readable_characters(page.text) >= USABLE_WITHOUT_A_SCORE
+                )
+                if (
+                    parser_result.provider == "docling"
+                    and parser_result.text.strip()
+                    and parser_result.confidence >= extraction_confidence
+                    and (not has_unread or docling_has_more)
+                    and keeps_our_text
+                ):
+                    text = parser_result.text
+                    preview_result = parser_result
+                    unread_numbers = parse_page_ranges(extraction_metadata.get("pages_unread", ""))
+                    still_unread = sorted(unread_numbers - docling_read_pages)
+                    for key in ("pages_ocr", "pages_unread", "pages_without_words", "pages_blank"):
+                        meta.pop(key, None)
+                    if still_unread:
+                        meta["pages_unread"] = page_ranges(still_unread)
+                        total_str = meta.get("pages_total", "")
+                        if total_str.isdigit() and int(total_str) > 0:
+                            total = int(total_str)
+                            preview_result.confidence = min(
+                                preview_result.confidence,
+                                max(0.0, (total - len(still_unread)) / total),
+                            )
+                        for warning in reading_warnings(meta):
+                            if warning not in preview_result.warnings:
+                                preview_result.warnings.append(warning)
+                    else:
+                        meta.pop("cloud_reading", None)
+                        if meta.get("extraction_method") == "pdf_failed":
+                            meta["extraction_method"] = f"{parser_result.provider}_text"
+                    if is_markdown_upload(meta):
+                        # The stored text is the parser's from here on, not the
+                        # Markdown extractor's, so its "#" lines are headings.
+                        meta["extraction_method"] = f"{parser_result.provider}_text"
+                else:
                     preview_result = parser_result_from_text(
                         text=text,
                         hash_headings=not is_markdown_upload(extraction_metadata),
-                        provider="native",
-                        engine=extraction_metadata.get("extraction_engine", "stored-text"),
-                        confidence=max(extraction_confidence, 0.0),
+                        provider="native" if parser_result.provider == "docling" else parser_result.provider,
+                        engine=extraction_metadata.get("extraction_engine", parser_result.engine),
+                        # The fallback parser never reads the file's format, so
+                        # its own confidence says nothing about this text.
+                        confidence=extraction_confidence,
                         used_ocr=str(extraction_metadata.get("ocr_used", "")).lower() == "true",
-                        raw_metadata={"parser_warning": str(exc)},
+                        raw_metadata={"parser_warning": ",".join(parser_result.warnings)},
+                        page_texts=page_texts,
                     )
-                    meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
+                    preview_result.warnings = reading_warnings(extraction_metadata)
+                pages_total = meta.get("pages_total", "")
+                if pages_total.isdigit():
+                    total_int = int(pages_total)
+                    if total_int > 0 or preview_result.provider != "docling" or not docling_has_more:
+                        preview_result.page_count = total_int
+                meta.update(parser_result_to_metadata(preview_result, meta))
+            except Exception as exc:
+                meta["parser_provider"] = meta.get("parser_provider", "native")
+                meta["parser_warning"] = str(exc)
+                preview_result = parser_result_from_text(
+                    text=text,
+                    hash_headings=not is_markdown_upload(extraction_metadata),
+                    provider="native",
+                    engine=extraction_metadata.get("extraction_engine", "stored-text"),
+                    confidence=max(extraction_confidence, 0.0),
+                    used_ocr=str(extraction_metadata.get("ocr_used", "")).lower() == "true",
+                    raw_metadata={"parser_warning": str(exc)},
+                    page_texts=page_texts,
+                )
+                preview_result.warnings = reading_warnings(extraction_metadata)
+                pages_total = meta.get("pages_total", "")
+                if pages_total.isdigit():
+                    preview_result.page_count = int(pages_total)
+                meta.update(parser_result_to_metadata(preview_result, meta))
         return self.ingest_text(
             title=title,
             text=text,
@@ -774,7 +875,9 @@ class IngestPipeline:
         self,
         content: bytes,
         metadata: dict[str, str] | None = None,
+        pdf_pages: list[PdfPage] | None = None,
     ) -> tuple[str, dict[str, str]]:
+        """The text and how it was read. For a PDF, its pages are added to `pdf_pages`."""
         if self._policy_registry is not None:
             self._policy_registry.ensure_runtime_allowed("document_parser")
         ext = self._infer_extension(metadata)
@@ -791,7 +894,7 @@ class IngestPipeline:
                 ocr_policy=self._resolve_ocr_policy(metadata).value,
             )
         if ext == ".pdf":
-            return self._extract_pdf_with_routing(content, metadata)
+            return self._extract_pdf_with_routing(content, metadata, pdf_pages)
         if ext in {".doc", ".docx"}:
             text = ""
             method = "docx_native" if ext == ".docx" else "doc_legacy"
@@ -864,103 +967,152 @@ class IngestPipeline:
         self,
         content: bytes,
         metadata: dict[str, str] | None = None,
+        pdf_pages: list[PdfPage] | None = None,
     ) -> tuple[str, dict[str, str]]:
-        native_text = self._extract_pdf_text(content)
-        native_confidence = self._estimate_text_confidence(native_text)
-
-        extracted_text = native_text
-        extraction_engine = "pypdf"
-        extraction_method = "native_text"
-        extraction_confidence = native_confidence
-
-        if native_confidence < 0.9:
-            pdftotext_text = self._extract_pdf_text_pdftotext(content)
-            pdftotext_confidence = self._estimate_text_confidence(pdftotext_text)
-            if pdftotext_confidence > extraction_confidence:
-                extracted_text = pdftotext_text
-                extraction_engine = "pdftotext"
-                extraction_method = "layout_text"
-                extraction_confidence = pdftotext_confidence
-
         ocr_policy = self._resolve_ocr_policy(metadata)
         if ocr_policy != OCRPolicy.OFF and self._policy_registry is not None:
             self._policy_registry.ensure_runtime_allowed("ocr")
-
         router = OCRRouter(
             self._read_ocr_settings(metadata),
             provider_config=self._read_provider_config(),
             vision_model=self._read_vision_model(),
             vision_max_pages=self._read_vision_max_pages(),
         )
-        routed = router.route(extracted_text, content)
+        with pdf_read_session(content):
+            pages = self._extract_pdf_pages(content)
+            pages = router.read(content, pages)
+        if pdf_pages is not None:
+            pdf_pages.extend(pages)
 
-        final_text = routed.text.strip() or extracted_text.strip()
-        final_method = routed.method or extraction_method
-        final_engine = routed.engine or extraction_engine
-        final_confidence = max(routed.confidence, extraction_confidence if final_text == extracted_text.strip() else 0.0)
-
-        if not final_text:
-            final_text = (
+        text = "\n".join(page.text for page in pages)
+        engines = list(dict.fromkeys(page.engine for page in pages if page.text.strip()))
+        used_ocr = any(page.state == "ocr" for page in pages)
+        if not text.strip():
+            text = (
                 "(PDF extraction failed: no text found. "
                 "If this is a scanned PDF, install poppler + tesseract for OCR. "
                 "If it is text-based, try re-exporting the PDF.)"
             )
-            final_method = "pdf_failed"
-            final_engine = "none"
-            final_confidence = 0.0
+            method = "pdf_failed"
+        elif not used_ocr:
+            method = "native_text"
+        elif ocr_policy == OCRPolicy.HYBRID:
+            method = "hybrid_ocr"
+        else:
+            method = "dedicated_ocr" if "tesseract" in engines else "vision_model"
 
-        return final_text, self._build_extraction_metadata(
-            extraction_method=final_method,
-            extraction_engine=final_engine,
-            extraction_confidence=final_confidence,
+        details = self._build_extraction_metadata(
+            extraction_method=method,
+            extraction_engine=",".join(engines) or "none",
+            extraction_confidence=reading_confidence(pages),
             ocr_policy=ocr_policy.value,
-            text_extraction_confidence=extraction_confidence,
-            ocr_used=routed.used_ocr,
-            ocr_attempted=",".join(routed.attempted),
+            ocr_used=used_ocr,
+            ocr_attempted=",".join(router.attempted),
         )
+        return text, details | reading_report(pages)
+
+    def _extract_pdf_pages(self, content: bytes) -> list[PdfPage]:
+        """Each page's text layer, from whichever reader gets more of it."""
+        with pdf_read_session(content) as session:
+            pages = read_pdf_pages(_get_pdf_reader(), content)
+            if not pages:
+                # pypdf could not open the file: still try pdftotext before OCR.
+                others = _split_pdftotext_pages(self._extract_pdf_text_pdftotext(content))
+                count = _count_pages(session.temp_pdf.path, timeout=session.page_timeout_remaining())
+                if others and (count == 0 or len(others) == count):
+                    return [
+                        page_without_a_look(number, raw_page.strip("\n"), "pdftotext")
+                        for number, raw_page in enumerate(others, 1)
+                    ]
+                if count > 0:
+                    pages = [page_without_a_look(number) for number in range(1, count + 1)]
+                    self._fill_weak_pages_with_pdftotext_single(content, pages, session)
+                    return pages
+                return []
+
+            weak = [page for page in pages if page.failed or text_score(page.text) < 0.5]
+            if weak:
+                others = _split_pdftotext_pages(self._extract_pdf_text_pdftotext(content))
+                if len(others) == len(pages):
+                    for page in weak:
+                        other = others[page.number - 1]
+                        if text_score(other) > text_score(page.text):
+                            page.text, page.engine, page.failed = other.strip("\n"), "pdftotext", False
+                elif others:
+                    # Page counts disagreed (for example, an embedded form feed): ask per weak page.
+                    self._fill_weak_pages_with_pdftotext_single(content, weak, session)
+            return pages
+
+    def _fill_weak_pages_with_pdftotext_single(
+        self,
+        content: bytes,
+        weak_pages: list[PdfPage],
+        session: Any,
+    ) -> None:
+        for page in weak_pages:
+            remaining = session.page_timeout_remaining()
+            if remaining <= 0:
+                break
+            other = _strip_one_form_feed(
+                self._extract_pdf_page_pdftotext(content, page.number, timeout=remaining)
+            )
+            if text_score(other) > text_score(page.text):
+                page.text, page.engine, page.failed = other, "pdftotext", False
 
     def _extract_markdown(self, content: bytes) -> str:
         return strip_markdown(content.decode("utf-8", errors="ignore"))
 
-    def _extract_pdf_text(self, content: bytes) -> str:
-        reader_cls = _get_pdf_reader()
-        if not reader_cls:
-            return ""
-        try:
-            reader = reader_cls(io.BytesIO(content), strict=False)
-            if getattr(reader, "is_encrypted", False):
-                try:
-                    reader.decrypt("")  # type: ignore[attr-defined]
-                except Exception:
-                    return ""
-            pages = [page.extract_text() or "" for page in reader.pages]
-            return "\n".join(pages)
-        except Exception as exc:
-            print(f"Error extracting PDF text: {exc}")
-            return ""
-
     def _extract_pdf_text_pdftotext(self, content: bytes) -> str:
         """Fallback PDF extraction using pdftotext if installed."""
+        return self._run_pdftotext(content)
+
+    def _extract_pdf_page_pdftotext(
+        self,
+        content: bytes,
+        page_number: int,
+        *,
+        timeout: float | None = None,
+    ) -> str:
+        """Extract one page with pdftotext -f N -l N."""
+        return self._run_pdftotext(content, page_number=page_number, timeout=timeout)
+
+    def _run_pdftotext(
+        self,
+        content: bytes,
+        *,
+        page_number: int | None = None,
+        timeout: float | None = None,
+    ) -> str:
         try:
             pdftotext_bin = shutil.which("pdftotext")
             if not pdftotext_bin:
                 return ""
-            with tempfile.TemporaryDirectory() as tmpdir:
-                pdf_path = Path(tmpdir) / "input.pdf"
-                txt_path = Path(tmpdir) / "output.txt"
-                pdf_path.write_bytes(content)
-                result = subprocess.run(
-                    [pdftotext_bin, "-enc", "UTF-8", str(pdf_path), str(txt_path)],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if result.returncode != 0:
-                    return ""
-                if not txt_path.exists():
-                    return ""
-                return txt_path.read_text(encoding="utf-8", errors="ignore")
+            session = active_pdf_session()
+            effective_timeout = (
+                timeout
+                if timeout is not None
+                else (session.page_timeout_remaining() if session is not None else PAGE_TIMEOUT_SECONDS)
+            )
+            if effective_timeout <= 0:
+                return ""
+            with pdf_read_session(content) as active:
+                pdf_path = active.temp_pdf.path
+                with tempfile.TemporaryDirectory(prefix="jr-pdftotext-") as tmpdir:
+                    txt_path = Path(tmpdir) / "output.txt"
+                    cmd = [pdftotext_bin, "-enc", "UTF-8"]
+                    if page_number is not None:
+                        cmd.extend(["-f", str(page_number), "-l", str(page_number)])
+                    cmd.extend([str(pdf_path), str(txt_path)])
+                    result = subprocess.run(
+                        cmd,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=effective_timeout,
+                    )
+                    if result.returncode != 0 or not txt_path.exists():
+                        return ""
+                    return txt_path.read_text(encoding="utf-8", errors="ignore")
         except Exception:
             return ""
 
@@ -1083,16 +1235,6 @@ class IngestPipeline:
             start = hit + len(marker)
         return text[start:].strip()
 
-    def _estimate_text_confidence(self, text: str) -> float:
-        stripped = text.strip()
-        if not stripped:
-            return 0.0
-        alpha = sum(1 for ch in stripped if ch.isalpha())
-        printable = sum(1 for ch in stripped if ch.isprintable() and not ch.isspace())
-        density = min(len(stripped) / 600.0, 1.0)
-        alpha_ratio = alpha / max(printable, 1)
-        return max(0.0, min((density * 0.55) + (alpha_ratio * 0.45), 1.0))
-
     def _resolve_ocr_policy(self, metadata: dict[str, str] | None = None) -> OCRPolicy:
         override = (metadata or {}).get("ocr_policy", "").strip().lower()
         if override:
@@ -1163,7 +1305,6 @@ class IngestPipeline:
         extraction_engine: str,
         extraction_confidence: float,
         ocr_policy: str,
-        text_extraction_confidence: float | None = None,
         ocr_used: bool = False,
         ocr_attempted: str = "",
         read_notes: list[str] | None = None,
@@ -1176,8 +1317,6 @@ class IngestPipeline:
             "ocr_used": "true" if ocr_used else "false",
             "last_indexed_at": datetime.now(UTC).isoformat(),
         }
-        if text_extraction_confidence is not None:
-            details["text_extraction_confidence"] = f"{text_extraction_confidence:.3f}"
         if ocr_attempted:
             details["ocr_attempted"] = ocr_attempted
         if read_notes is not None:
