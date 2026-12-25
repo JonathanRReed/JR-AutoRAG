@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any
 
+from .added_lines import added_lines
 from .chunking import Chunk, _trim_span
 from .contextual_enrichment import ContextualEnricher
 from .document_parser import _is_table_header_pair
@@ -18,12 +19,6 @@ if TYPE_CHECKING:
     from .binary_vector_store import MilvusSearchResult
     from .documents import Document
 
-# Set on every text stored since uploads are no longer cut before they are stored.
-STORED_AS_READ = "stored_as_read"
-# Before that, each piece of the stored text began with these lines, and the piece was cut again for the index.
-_ADDED_LINES = re.compile(
-    r"(?:\A|(?<=\n\n))(?:Document: (?P<title>[^\n]*)\n(?:Section: (?P<section>[^\n]*)\n)?(?:Context: [^\n]*\n(?:(?!Document: |---\n)[^\n]*\n)*?)?---\n"
-    r"|\[Document: (?P<plain_title>[^\n\]]*)\][^\n]*\n)")
 _ROW_END = re.compile(r"[^\s|](?=[\s|])\|?")
 
 
@@ -31,11 +26,6 @@ def searched_text(chunk: Chunk | MilvusSearchResult) -> str:
     """What the search models and the keyword index read for a passage."""
     lead = (chunk.metadata or {}).get("lead")
     return f"{lead}\n{chunk.text}" if lead else chunk.text
-
-
-def holds_added_lines(doc: Document, first: Chunk) -> bool:
-    """True when the index still has the lines that an older version put in front of each piece of this text."""
-    return first.start_char == 0 and STORED_AS_READ not in doc.metadata and _ADDED_LINES.match(doc.text) is not None
 
 
 def cut_passages(doc: Document, chunker: Any, target: int) -> list[Chunk]:
@@ -53,11 +43,9 @@ def cut_passages(doc: Document, chunker: Any, target: int) -> list[Chunk]:
 
 def _parts(doc: Document) -> list[tuple[int, int, str, Any]]:
     """(start, end, title, headings) of the whole text, or of each piece of a text stored by an older version."""
-    added = [] if STORED_AS_READ in doc.metadata else list(_ADDED_LINES.finditer(doc.text))
-    if added and not doc.text[:added[0].start()].strip():
-        ends = [match.start() for match in added[1:]] + [len(doc.text)]
-        return [(match.end(), end, match["title"] or match["plain_title"] or "", match["section"] or "")
-                for match, end in zip(added, ends, strict=True)]
+    if added := added_lines(doc):
+        ends = [lines.start for lines in added[1:]] + [len(doc.text)]
+        return [(lines.end, end, lines.title, lines.section) for lines, end in zip(added, ends, strict=True)]
     enricher, hash_headings = ContextualEnricher(), uses_hash_headings(doc.metadata)
     title = enricher.extract_document_title(doc.text, doc.metadata.get("filename") or doc.title, hash_headings=hash_headings)
     return [(0, len(doc.text), title, enricher._index_headings(doc.text, hash_headings=hash_headings))]

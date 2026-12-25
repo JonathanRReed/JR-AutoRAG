@@ -47,11 +47,12 @@ from ..model_store import (
     EXTRA_COMMAND, GET_COMMAND, LIGHT_MODELS, LOAD_LOCK, ModelMissing, can_load_again, load_reranker, shared_model,
 )
 from .cache import get_cache_manager
+from .added_lines import added_lines
 from .chunking import Chunk, ChunkingStrategy, get_chunker
 from .documents import Document, DocumentStore
 from .markdown_text import uses_hash_headings
 from .hierarchy import DocumentTree
-from .passages import cut_passages, holds_added_lines, searched_text
+from .passages import cut_passages, searched_text
 from .paths import data_path
 from .postings import Postings, best
 from .secrets_vault import get_secrets_vault
@@ -1834,10 +1835,10 @@ class HybridRetrievalEngine:
     def indexed_by_older_version(self) -> bool:
         """True when a rebuild would cut some of the texts better than the index has them."""
         with self._index_lock:
-            starts = [(doc_id, chunk) for doc_id, chunk in self._chunks
+            # A passage from the very start of a text that begins with added lines has them in it.
+            starts = [doc_id for doc_id, chunk in self._chunks
                       if chunk.start_char == 0 and chunk.text.startswith(("Document: ", "[Document: "))]
-        return any(doc is not None and holds_added_lines(doc, chunk)
-                   for doc, chunk in ((self._docs.get(doc_id), chunk) for doc_id, chunk in starts))
+        return any(doc is not None and added_lines(doc) for doc in map(self._docs.get, starts))
 
     def rebuild_seconds(self) -> float | None:
         """About how long a rebuild takes here, from the time the search model needs for a few passages. None when unknown."""

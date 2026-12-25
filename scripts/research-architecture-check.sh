@@ -22,7 +22,7 @@ required_markers = (
     "### Phase 2: SOTA Retrieval Upgrades",
     "Late Chunking",
     "Per-Query Hybrid Weights",
-    "Contextual Enrichment as Default",
+    "Title and section beside each passage",
     "### Phase 3: Eval Gates CI Integration",
     "### Phase 4: Security Hardening",
     "Canary Token Manager",
