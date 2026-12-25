@@ -2,13 +2,15 @@
 
 import pytest
 
+from app.core.answer_confidence import build_confidence_block
+from app.core.answer_prompt import REFUSAL
 from app.core.gatherer import EvidenceChunk
 from app.core.hallucination_firewall import HallucinationFirewall
 
 
-def verify(answer, *texts):
+def verify(answer, *texts, query=""):
     chunks = [EvidenceChunk(f"source-{n}", "Source", text, 1.0) for n, text in enumerate(texts, 1)]
-    return HallucinationFirewall().verify(answer, chunks, "")
+    return HallucinationFirewall().verify(answer, chunks, query)
 
 
 def test_citation_marker_is_not_evidence():
@@ -47,11 +49,70 @@ def test_every_line_of_a_list_is_checked():
 
 
 @pytest.mark.parametrize("answer", [
-    "I cannot answer this question because the information is not available in the current knowledge base.",
+    REFUSAL,
     "The documents do not say who the chief executive is.",
+    "The provided documents do not contain information about the refund limit.",
+    "There is no mention of a refund limit in the sources.",
+    "I couldn't find any details about the refund limit in your documents.",
+    "The available documents do not specify the refund limit.",
+    "This information is not available in the current knowledge base.",
+    "The refund limit is not mentioned in these passages.",
+    "I cannot determine the refund limit from the provided sources.",
+    "Your documents do not cover the refund limit.",
+    "I am unable to find the refund limit in the documents.",
+    "There is no information about the refund limit within the available documents.",
+    "The documents do not mention a limit; I cannot answer this question.",
+    "The documents do not mention a limit, and there is no mention of a cap in the sources.",
 ])
 def test_saying_the_documents_do_not_cover_it_is_not_a_claim(answer):
     result = verify(answer, "Leave is 25 days.")
+    assert result.declined
+    assert result.total_claims == 0
+
+
+def test_false_claim_next_to_refusal_is_checked():
+    result = verify(
+        "Refunds take 30 days [1]. The documents do not mention a limit, but the refund fee is 900 pounds [9].",
+        "Refunds take 30 days. The refund fee is 25 pounds.",
+        query="How long do refunds take and what is the refund limit?",
+    )
+    assert result.total_claims == 2
+    assert len(result.flagged_claims) == 1
+    assert result.claim_verifications[1]["status"] == "invalid_citation"
+    assert build_confidence_block(result.claim_verifications)["support"] != "supported"
+
+
+@pytest.mark.parametrize("answer", [
+    "The documents do not mention a limit [1].",
+    "The documents do not mention a limit of 900 pounds.",
+    "The documents do not mention a limit; the refund fee is high.",
+    "The documents do not mention a limit, and the refund fee is high.",
+    "The documents do not mention a limit, or the manager decides.",
+    "The documents do not mention a limit, but the fee applies.",
+    "The documents do not mention a limit, however the fee applies.",
+    "Although the documents do not mention a limit, refunds are free.",
+    "The documents do not mention a limit, though refunds are free.",
+    "While the documents do not mention a limit, refunds are free.",
+    "The documents do not mention a limit, whereas fees apply.",
+    "The documents do not mention a limit; instead, fees apply.",
+    "The documents do not mention a limit, except for travel.",
+    "The documents do not mention a limit and the fee applies.",
+    "The documents do not mention a limit and it costs extra.",
+    "The documents do not mention a limit and they charge a fee.",
+    "The documents do not mention a limit and there is a fee.",
+])
+def test_refusal_with_citation_extra_number_or_claim_clause_is_checked(answer):
+    result = verify(answer, "Refunds take 30 days.", query="What is the refund limit?")
+    assert not result.declined
+    assert result.total_claims == 1
+
+
+def test_refusal_may_repeat_a_number_from_the_question():
+    result = verify(
+        "The documents do not mention a 900 pound limit.",
+        "Refunds take 30 days.",
+        query="Is there a 900 pound limit?",
+    )
     assert result.declined
     assert result.total_claims == 0
 

@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from .answer_prompt import REFUSAL
 from .evidence_packing import stem
 
 if TYPE_CHECKING:
@@ -48,6 +49,30 @@ _REFUSAL_RE = re.compile(
     rf"|(?:\b(?:not|no)\b|n't)[^.]*\b{_GAP}\b[^.]*\b{_SUBJECT}\b",
     re.IGNORECASE,
 )
+_LEADING_CONTRAST_RE = re.compile(r"^(?:although|though|while|whereas)\b\s*", re.IGNORECASE)
+_CLAUSE_SPLIT_RE = re.compile(
+    r"\s*;\s*"
+    r"|,\s*(?:and|or)\b\s*"
+    r"|(?:,\s*)?\b(?:but|however|although|though|while|whereas|instead|except)\b\s*"
+    r"|\band\b(?=\s+(?:the|it|they|you|your|he|she|we|there|this|that)\b)\s*",
+    re.IGNORECASE,
+)
+
+
+def _split_clauses(sentence: str) -> list[str]:
+    text = sentence.strip()
+    leading = _LEADING_CONTRAST_RE.match(text)
+    if leading:
+        parts = text[leading.end():].split(",", 1)
+    else:
+        parts = [text]
+    clauses: list[str] = []
+    for part in parts:
+        for piece in _CLAUSE_SPLIT_RE.split(part):
+            cleaned = piece.strip(" ,;.")
+            if cleaned:
+                clauses.append(cleaned)
+    return clauses
 
 
 class HallucinationFirewall:
@@ -237,6 +262,18 @@ class HallucinationFirewall:
         """Check if sentence has citation markers."""
         return bool(self._extract_citations(sentence))
 
+    def _is_refusal(self, sentence: str, query_numbers: set[str]) -> bool:
+        """True only when the whole sentence says the sources lack the answer."""
+        if sentence.strip() == REFUSAL:
+            return True
+        if self._has_citation(sentence):
+            return False
+        sentence_numbers = self._numbers_in_source(sentence)
+        if sentence_numbers and not sentence_numbers.issubset(query_numbers):
+            return False
+        clauses = _split_clauses(sentence)
+        return bool(clauses) and all(_REFUSAL_RE.search(clause) for clause in clauses)
+
     def _is_meta_sentence(self, sentence: str) -> bool:
         """Check if a sentence is a heading, a lead-in or filler, not a claim."""
         lower = sentence.lower().strip()
@@ -327,6 +364,7 @@ class HallucinationFirewall:
                     title_lookup.setdefault(title_key, []).append(idx)
 
         parts = self._SENTENCE_PARTS_RE.split(answer)
+        query_numbers = self._numbers_in_source(query) | self._extract_numbers(query)
 
         flagged: list[str] = []
         verified_count = 0
@@ -342,7 +380,7 @@ class HallucinationFirewall:
 
             if self._is_meta_sentence(sentence):
                 continue
-            if _REFUSAL_RE.search(sentence):
+            if self._is_refusal(sentence, query_numbers):
                 # Saying that something is not in the documents is not a claim about them.
                 refusals += 1
                 continue
