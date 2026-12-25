@@ -109,7 +109,7 @@ def test_words_in_place_of_a_key_are_fine_for_a_local_server(keys):
 
 
 @pytest.mark.parametrize("name", ["OpenAI", "Ollama Cloud", "OpenRouter"])
-def test_a_damaged_key_that_was_saved_before_is_never_repeated(keys, monkeypatch, name):
+def test_a_damaged_key_that_was_saved_before_is_never_repeated(keys, monkeypatch, caplog, capsys, name):
     provider = {
         "OpenAI": OPENAI, "Ollama Cloud": OLLAMA_CLOUD, "OpenRouter": {"name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1"},
     }[name]
@@ -121,6 +121,8 @@ def test_a_damaged_key_that_was_saved_before_is_never_repeated(keys, monkeypatch
     assert "made-up" not in str(refused.value)
     with pytest.raises(ProviderError, match="Copy the key again"):
         RemoteEmbeddingClient(model="text-embedding-3-small", api_key="made-up-first\nhalf").encode(["hello"])
+    printed = capsys.readouterr()
+    assert "made-up" not in caplog.text + printed.out + printed.err
 
 
 def test_a_failed_write_keeps_the_old_keys_and_does_not_look_saved(keys, monkeypatch):
