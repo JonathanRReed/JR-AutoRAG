@@ -78,6 +78,64 @@ def _chunks_from_spans(
     return chunks or [Chunk(text="", index=0, start_char=0, end_char=0)]
 
 
+_NON_SENTENCE_ABBREVS = frozenset({
+    "al", "ch", "co", "dr", "ed", "eds", "eq", "fig", "figs", "inc", "jr",
+    "ltd", "mr", "mrs", "ms", "no", "nos", "p", "pp", "prof", "ref", "rev",
+    "sec", "sr", "st", "vol", "vols", "vs",
+})
+# These stand in front of a number. "No. The pier is shut." is two sentences.
+_BEFORE_A_NUMBER = frozenset({"no", "nos", "p", "pp"})
+_SENTENCE_BOUNDARY_RE = re.compile(
+    r"(?P<para>\r?\n[ \t]*\r?\n)"
+    r"|(?P<punct>[.!?][\"'\u201d\u2019)\]]*)(?P<space>\s+)(?=[\[\(\"'*\u201c\u2018A-Z0-9])"
+    r"|(?P<ref>\))(?P<ref_space>\s+)(?=(?:\[\d+\]|\(\d+\))\s)"
+)
+
+
+def _sentence_spans(text: str, longest: int) -> list[tuple[int, int]]:
+    """Split text into sentence/paragraph spans without breaking on initials or abbreviations.
+
+    "grade A. Their" ends a sentence, "A. Smith" doesn't, and the letters can't tell. So a sentence
+    over the longest length is split at those full stops too, and a list of names can't become one sentence.
+    """
+    spans: list[tuple[int, int]] = []
+    start = 0
+    passed_over: list[tuple[int, int]] = []
+
+    def add(split_end: int, next_start: int) -> None:
+        nonlocal start
+        ends = passed_over if split_end - start > longest else []
+        for piece_end, piece_next in (*ends, (split_end, next_start)):
+            left, right = _trim_span(text, start, piece_end)
+            if left < right:
+                spans.append((left, right))
+            start = piece_next
+        passed_over.clear()
+
+    for match in _SENTENCE_BOUNDARY_RE.finditer(text):
+        if match.group("para") is not None:
+            split_end, next_start = match.start(), match.end()
+        elif match.group("ref") is not None:
+            split_end, next_start = match.end("ref"), match.end("ref_space")
+        else:
+            punct_start = match.start("punct")
+            split_end, next_start = match.end("punct"), match.end("space")
+            if text[punct_start] == ".":
+                word_start = punct_start
+                while word_start > 0 and text[word_start - 1].isalpha():
+                    word_start -= 1
+                word = text[word_start:punct_start]
+                known = word.lower() in _NON_SENTENCE_ABBREVS and (
+                    word.lower() not in _BEFORE_A_NUMBER or text[match.end("space")].isdigit()
+                )
+                if known or (len(word) == 1 and word.isupper()):
+                    passed_over.append((split_end, next_start))
+                    continue
+        add(split_end, next_start)
+    add(len(text), len(text))
+    return spans
+
+
 class FixedChunker:
     """Paragraph-based chunking with exact source spans (backward compatible)."""
 
@@ -126,10 +184,7 @@ class SemanticChunker:
 
     def _split_sentences(self, text: str) -> list[str]:
         """Split text into sentences."""
-        # Simple sentence splitter - handles common cases
-        pattern = r'(?<=[.!?])\s+(?=[A-Z])'
-        sentences = re.split(pattern, text)
-        return [s.strip() for s in sentences if s.strip()]
+        return [text[start:end] for start, end in _sentence_spans(text, self._target_size)]
 
     def _find_semantic_boundaries(self, sentences: list[str]) -> list[int]:
         """Find indices where semantic shifts occur."""
@@ -162,7 +217,7 @@ class SemanticChunker:
         return boundaries
 
     def chunk(self, text: str) -> list[Chunk]:
-        sentence_spans = _segment_spans(text, r"(?<=[.!?])\s+(?=[A-Z])")
+        sentence_spans = _sentence_spans(text, self._target_size)
         if not sentence_spans:
             return _chunks_from_spans(text, [])
         sentences = [text[start:end] for start, end in sentence_spans]

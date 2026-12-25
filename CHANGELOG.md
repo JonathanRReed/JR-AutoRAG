@@ -11,12 +11,36 @@ The app cut every uploaded text into passages, wrote a title, a section and key 
 - **A library from before keeps working as it is.** Its index opens unchanged, nothing is computed again and no file has to be uploaded again. **Clear All Caches** rebuilds the index, and then the old texts are cut once too, without the lines that were added. Only a new upload also replaces the stored text.
 - **A file's name is no longer part of its text.** It only helps the search, when the text has no title of its own.
 
+### Running heads no longer cut the text of a PDF
+
+The title of a report, a page number or a licence line at the top or bottom of each page used to stand in the middle of the text, often in the middle of a sentence.
+
+- **Such lines are set apart, not thrown away.** They may hold the date of a report. Each one stands in a list at the end of the document, with its pages and beside the lines it stood with, and search still finds it. Only a number that is that of its own page is left out. A line whose number goes up by one through more than 20 pages is listed with its first and its last page.
+- **Free space on the page decides.** A line must stand near the edge with space between it and the text, and be no larger than a title. In a PDF with three or more pages of text it must also come back at the same height on another page, and from ten pages on, on two others.
+- **In a file of one or two pages the app is careful,** because there is little to compare. A line leaves the text only when it is small, looks like a licence line, a web address or a page number, repeats the title, or stands on a page cut out of a longer document. So some running heads stay in the text there.
+- **Headings, table rows, amounts that differ and list items stay in place.** With the built-in reader a table row is known by its columns, so a row in one piece can still end up in the list. Sideways pages, scans and pages with a drawing inside a drawing are not changed.
+- **Darkline: a number alone at the top or bottom of a page is kept** unless it is the number of the page. It could be a total.
+- **A PDF uploaded before this change keeps its old text.** Delete it and upload it again.
+
+### More tables in PDFs keep their rows and columns
+
+This applies to typed pages read with the optional Darkline reader. Where Darkline finds no table, or puts two columns into one, the app now reads the table again from the place of each word on the page.
+
+- **On practice pages it helps.** On the 87 typed practice files with tables from the public olmOCR-bench, 355 of 461 checks on table cells pass, against 327 before. Nearly all of that gain is on the half of the files that was looked at while this was built (170 against 143). On the other half it is 185 against 184, so expect little on tables that Darkline already reads.
+- **When in doubt, the page stays as Darkline gave it.** That is so when a letter or a sign would come or go, when a value beside the table reads the same as one in it, when the new table would have fewer columns, and when there is a link in it. Lines are joined into one row only when they plainly are the rest of a cell.
+- **Screening for instructions to the assistant also reads the rows of a table as lines.**
+- **Tables with drawn lines are left to Darkline,** because it reads those well.
+- **Known limits:** tables on scanned pages are not read this way yet, two tables side by side can still be joined, and some cells that wrap over several lines still take a row for each line. Reading takes longer: 600 pages went from 0.5 to 2.8 seconds in Darkline's part of the work.
+
 ### Small search models, and a start that does not wait for them
 
 - **Search can run without PyTorch.** Settings offers small embedding models (Bekko a8m and a25m, Granite 97M) and rerankers (Ettin, English only) that run on ONNX Runtime. Their files are pinned by revision, size and SHA-256 and checked before they are loaded. The settings still start with EmbeddingGemma 2 and the MiniLM reranker, and saved choices stay as they are.
 - **A new install searches by keywords only until a search model has been fetched.** `bun run api:sync` alone is no longer enough. For the engine people had before, run `bun run api:sync:ml` and then `bun run models:get`. For the light engine, `bun run api:sync` is enough: fetch the light models, then choose them in Settings. `bun run doctor` says when the search model is not ready, with the command to run.
-- **The small models need far less, and find slightly less.** Bekko a25m with Ettin 32M used about a seventh of the memory of the default models and a third of the time to index 200 short files on a Mac. The right passage was among the first ten results for 94 of 100 questions, against 96 with the default models (four public question sets, 728 questions). A question took about as long as before.
+- **The small models need far less, and find slightly less.** Bekko a25m with Ettin 32M used about a seventh of the memory of the default models and a third of the time to index 200 short files on a Mac. The right passage was among the first ten results for 94 of 100 questions, against 96 with the default models (four public question sets, 728 questions, with the texts placed straight in the library instead of uploaded). A question took about as long as before.
 - **On upgrade: PyTorch, Docling and Sentence Transformers moved to `bun run api:sync:ml`.** `bun run api:sync` no longer installs them, and does not remove them if they are there. The Docker image has never had them. Without them the app reads PDF, Word, Excel, PowerPoint, email, web page, Markdown and text files with its own readers, and refuses old `.doc` files and pictures with the command to run.
+- **A larger light reranker is a choice too.** Ettin 68M (74 MB, English) reads the found passages more slowly than Ettin 32M. Set **Rerank Pool** to 50 with it, the number it was tested with. In one round on a busy Mac a question then took 3.3 seconds instead of 1.4. Nothing changes unless you choose it.
+- **Settings say what a search model still needs** ("not downloaded", "needs the optional PyTorch packages") and which of the two models a note is about.
+- **Removing a larger model in Settings works.** The button always ended in an error. It deletes that model from the Hugging Face folder, which other programs on the computer may use too.
 - **No model is downloaded without being asked for.** `bun run models:get` and the download buttons in Settings do it, and refuse a model that could not run on this computer.
 - **The API answers while models load.** Until then search goes by keywords, and `/readyz` says so. Documents can be added, replaced and deleted meanwhile.
 - **A file is recognised by its first bytes,** so a Word file or PDF with a wrong or missing ending is read. A file that is neither a known document nor UTF-8 text is refused. Before, a note about its type was stored as if it were its text.
@@ -27,11 +51,17 @@ The app cut every uploaded text into passages, wrote a title, a section and key 
 Tables and multi-column pages in PDFs now have an optional local reader, Darkline 1.5.14, without needing the large Docling install. It was tried on a public practice set and runs with no network and no account.
 
 - **Install with `bun run pdf:sync`.** Downloads Darkline 1.5.14 for macOS (arm64, x64) or Linux (arm64, x64 musl), checks its SHA-256 hash, and puts it in `tools/` inside the app's data folder. The app never downloads it on its own and checks the file's hash once per start before first use. Darkline is not on Windows yet, where the built-in reader stays in use. You can point to your own copy with `AUTORAG_DARKLINE_PATH`; that copy is not checksum-checked.
-- **Used only for typed pages, with safe fallback.** Darkline runs once per PDF in an empty temporary folder with a clean environment, a time limit from the PDF session, and an output size cap. Typed pages take Darkline's text (`extraction_engine` lists `darkline`) when Darkline read the page and kept enough of its letters; scans, OCR, blank pages, and unread warnings stay as they are. Any fault, bad checksum, missing binary, timeout, or suspect page marker falls back to the built-in reader with one warning line and no document text.
+- **Used only for typed pages, with safe fallback.** Darkline runs once per PDF in an empty temporary folder with a clean environment, a time limit from the PDF session, and an output size cap. Typed pages take Darkline's text (`extraction_engine` lists `darkline`) when Darkline read the page and kept enough of its letters. On a page that also went to OCR for a picture, Darkline's tables are kept and the words from the picture are added below. On a page where Darkline could not name every sign, its text is used only when the words and the numbers agree with the page. Scans, blank pages, and unread warnings stay as they are. Any fault, bad checksum, missing binary, timeout, or suspect page marker falls back to the built-in reader with one warning line and no document text.
 - **Headings, tables, and signs arrive cleanly.** Headings become sections, a table stays whole as far as chunk size allows and keeps its header row when it is split, unless the header fills more than half a chunk, and escaped Markdown signs (`\_`, `\*`, `\<`) are unescaped before storage and search. `bun run doctor` reports whether Darkline is installed.
 - **What Darkline leaves out is kept.** Darkline drops running heads, which may hold the date of a report. Lines of the page that are missing from its text are added below it, each one once per document. A page number is left out only when it stands where one belongs and looks like one. Footnotes are numbered from 1 in the order Darkline meets them, so their numbers can differ from the page.
 - **The original page still shows the passage.** Table lines and other signs that Darkline adds are left out of the comparison with the page.
 - **A PDF uploaded before this change keeps its old text.** Delete it and upload it again to read it with Darkline.
+
+### Passages end where sentences end, and parts of a table overlap
+
+- **A sentence is no longer cut after an initial or a short form,** such as "A. Smith", "Vol. 12" or "No. 3", with semantic chunking. In a sentence longer than a whole passage it still is, so a long list of names is split.
+- **A table that is split repeats its last row** at the start of the next part, below the header, when chunk overlap is on and the row fits. Parts of a table may be up to 800 characters, also with a smaller chunk size.
+- **The first start after the update takes longer,** because the search index is built again. Passages that did not change are not embedded again. Tables in files you already uploaded are split the new way only after you delete the file and upload it again.
 
 ### Words that a PDF splits at the end of a line are whole again
 

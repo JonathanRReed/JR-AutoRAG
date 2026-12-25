@@ -282,9 +282,11 @@ export type InstallReportResponse = {
     redaction: Record<string, string>;
 };
 
+export type ModelState = "installed" | "missing" | "needs_extra" | "unavailable" | "unknown" | "error";
+
 export type ModelStatus = {
-    embedding: "installed" | "missing" | "unknown" | "error";
-    reranker: "installed" | "missing" | "unknown" | "error";
+    embedding: ModelState;
+    reranker: ModelState;
     embedding_message?: string;
     reranker_message?: string;
     deployment_profile?: DeploymentProfile;
