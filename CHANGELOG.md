@@ -7,7 +7,7 @@
 A PDF with many scanned pages can take up to 15 minutes to read, but the upload request gave up after 10. The console showed an error while the app went on reading, so people uploaded the file again.
 
 - **An upload may now take 20 minutes,** longer than the time limit for one PDF. If it still runs out, the console says that the file is being read and may yet appear in the Library.
-- **A folder scan that takes longer than five minutes says that it is still running.** It always went on, but the message only said that the request had timed out.
+- **A script that starts a folder scan is told that it is still running** when it takes longer than five minutes. It always went on, but the message only said that the request had timed out. The console stops waiting sooner and has its own message.
 
 ### A golden-set run no longer counts an unanswered question as a wrong answer
 
