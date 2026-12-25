@@ -1890,8 +1890,12 @@ export function App() {
     liveSessionIds.delete(id);
     setSavedSessions(prev => prev.filter(s => s.id !== id));
     if (activeQuerySessionId === id) void handleCancelQuery();
+    // After a reload the chat on screen has no id yet, only the same messages as its saved copy.
+    const saved = savedSessions.find(s => s.id === id);
+    const onScreen = currentSessionId === null && chatHistory.length > 0
+      && JSON.stringify(saved?.history) === JSON.stringify(chatHistory);
     // The open chat is gone, so what is typed next starts a new one.
-    if (currentSessionId === id) startChat(question);
+    if (currentSessionId === id || onScreen) startChat(question);
   };
 
   const handleEvaluation = async () => {

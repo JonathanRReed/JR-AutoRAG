@@ -572,6 +572,20 @@ describe("Deleting the open chat", () => {
     });
   }
 
+  test("after a reload, deleting the chat on screen clears it, and deleting another one does not", async () => {
+    await mount();
+    await askAndFinish("Old question", "Old answer");
+    await clickSidebarNewChat();
+    await askAndFinish("First question", "First answer");
+    await reload();
+    await deleteSession("Old question");
+    expect(queryPanelText()).toContain("First answer");
+    await deleteSession("First question");
+    expect(queryPanelText()).not.toContain("First answer");
+    await askAndFinish("Second question", "Second answer");
+    expect(savedSessionsFromStorage().map(s => s.history.length)).toEqual([2]);
+  });
+
   test("deleting another chat leaves the running question alone, and a chat without it says why it cannot ask", async () => {
     await mount();
     await askAndFinish("Old question", "Old answer");
