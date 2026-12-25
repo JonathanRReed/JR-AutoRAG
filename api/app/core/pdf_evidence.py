@@ -1,4 +1,4 @@
-"""Exact, local original-PDF evidence. No OCR or fuzzy coordinate guesses."""
+"""Exact, local original-PDF evidence. No OCR or fuzzy coordinate guesses: only words that are on the page once are marked."""
 from __future__ import annotations
 
 import base64
@@ -12,7 +12,15 @@ import unicodedata
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-_HYPHEN_AFTER_LETTER = re.compile(r"(?<=[^\W\d_])[-\u2010\u00ad]")
+# The lines ingestion puts above each passage. They are not on the page.
+_ADDED_HEADER = re.compile(r"^Document: [^\n]*\n(?:(?!Document: |---\n).*\n)*?---\n|^\[Document: [^\n]*\]\n", re.MULTILINE)
+_PAGE_BREAK = re.compile(r"\[PAGE_BREAK\]|\f")
+# Signs that differ between a page and its stored text: hyphens at line ends, Markdown, table lines, bullets.
+# A point, comma or dash inside a number stays, so 1.5 is never taken for 15.
+_NOT_COMPARED = re.compile(r"(?!(?<=\d)[.,:/\u2010-\u2015-]\d)[\W_]")
+_BLOCK = re.compile(r"\n\s*\n|\n(?=\s*(?:[-*+|#]|\d+[.)])\s)")
+_MIN_PART_FOUND = 0.5
+_CONTROL = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 MAX_PDF_BYTES = 20 * 1024 * 1024
 MAX_PAGES = 100
 
@@ -22,8 +30,38 @@ class PDFEvidenceUnavailable(ValueError):
 
 
 def _bare(word: str) -> str:
-    """A word without what the stored text may have changed: hyphens at line ends and letters drawn as one sign."""
-    return _HYPHEN_AFTER_LETTER.sub("", unicodedata.normalize("NFKC", word))
+    """The letters and numbers of a word, which are the same on the page and in the stored text."""
+    return _NOT_COMPARED.sub("", unicodedata.normalize("NFKC", word))
+
+
+def _parts(text: str, start: int, end: int) -> list[str]:
+    """The paragraphs, list items and table rows of a passage, without the lines ingestion added."""
+    pieces, cursor = [], start
+    for gap in sorted((*_ADDED_HEADER.finditer(text), *_PAGE_BREAK.finditer(text)), key=re.Match.start):
+        if gap.end() > cursor and gap.start() < end:
+            pieces.append(text[cursor:max(cursor, gap.start())])
+            cursor = max(cursor, gap.end())
+    if cursor < end:
+        pieces.append(text[cursor:end])
+    return [block for piece in pieces for block in _BLOCK.split(piece)]
+
+
+def _find_words(needle: str, words: list, values: list[str]) -> list[list]:
+    """Every run of whole words on a page that reads exactly like the needle. Two are enough to know it is not the only one."""
+    joined = "".join(values)
+    starts, ends, offset = {}, {}, 0
+    for i, value in enumerate(values):
+        starts[offset] = i
+        offset += len(value)
+        ends[offset] = i
+    found: list[list] = []
+    at = joined.find(needle)
+    while at >= 0 and len(found) < 2:
+        first, last = starts.get(at), ends.get(at + len(needle))
+        if first is not None and last is not None:
+            found.append(words[first:last + 1])
+        at = joined.find(needle, at + 1)
+    return found
 
 
 def render_pdf_evidence(content: bytes, text: str, start: int, end: int) -> dict:
@@ -40,14 +78,9 @@ def render_pdf_evidence(content: bytes, text: str, start: int, end: int) -> dict
         reader = PdfReader(io.BytesIO(content))
         if reader.is_encrypted or not 0 < len(reader.pages) <= MAX_PAGES:
             raise PDFEvidenceUnavailable("Encrypted or oversized PDF is unsupported")
-        selection = text[start:end]
-        # Enrichment adds context before a separator. Only the original
-        # whole-word body can be localized, never the generated header.
-        if selection.startswith("Document: ") and "\n---\n" in selection:
-            selection = selection.split("\n---\n", 1)[1]
         # Words are compared without the spaces between them, because a word split over two lines has one too many.
-        needle = "".join(map(_bare, selection.split()))
-        if not needle:
+        needles = list(dict.fromkeys(filter(None, ("".join(map(_bare, part.split())) for part in _parts(text, start, end)))))
+        if not needles:
             raise PDFEvidenceUnavailable("Citation contains no text")
         with tempfile.TemporaryDirectory(prefix="jr-pdf-evidence-") as directory:
             source = Path(directory) / "source.pdf"
@@ -57,33 +90,27 @@ def render_pdf_evidence(content: bytes, text: str, start: int, end: int) -> dict
                            check=True, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if bbox.stat().st_size > 16 * 1024 * 1024:
                 raise PDFEvidenceUnavailable("PDF text exceeds the supported limits")
-            root = ET.parse(bbox).getroot()
-            matches = []
-            for page_number, page in enumerate(root.iter("{http://www.w3.org/1999/xhtml}page"), 1):
+            # Some fonts give control characters, which XML does not allow.
+            root = ET.fromstring(_CONTROL.sub(b"", bbox.read_bytes()))
+            pages = []
+            for page in root.iter("{http://www.w3.org/1999/xhtml}page"):
                 read = ((word, _bare("".join("".join(word.itertext()).split()))) for word in page.iter("{http://www.w3.org/1999/xhtml}word"))
-                words, values = [], []
-                for word, value in read:
-                    if value:
-                        words.append(word)
-                        values.append(value)
-                joined = "".join(values)
-                offsets = []
-                offset = 0
-                for value in values:
-                    offsets.append((offset, offset + len(value)))
-                    offset += len(value)
-                starts = {a: i for i, (a, _) in enumerate(offsets)}
-                ends = {b: i for i, (_, b) in enumerate(offsets)}
-                for match in re.finditer("(?=" + re.escape(needle) + ")", joined):
-                    first = starts.get(match.start())
-                    last = ends.get(match.start() + len(needle))
-                    if first is not None and last is not None:
-                        matches.append((page_number, page, words[first:last + 1]))
-                        if len(matches) > 1:
-                            raise PDFEvidenceUnavailable("Citation has no unique exact whole-word match in the original PDF")
-            if len(matches) != 1:
+                pages.append((page, [(word, value) for word, value in read if value]))
+            marked: dict[int, list] = {}
+            for needle in needles:
+                matches = []
+                for number, (_, read) in enumerate(pages):
+                    matches += [(number, found) for found in _find_words(needle, [w for w, _ in read], [v for _, v in read])]
+                    if len(matches) > 1:
+                        break
+                if len(matches) == 1:
+                    marked.setdefault(matches[0][0], []).append((len(needle), matches[0][1]))
+            # A row such as "Total 0" may stand on many pages. The rest of its passage can still show where it is.
+            best = max(marked, key=lambda number: sum(size for size, _ in marked[number]), default=None)
+            if best is None or sum(size for size, _ in marked[best]) < _MIN_PART_FOUND * sum(map(len, needles)):
                 raise PDFEvidenceUnavailable("Citation has no unique exact whole-word match in the original PDF")
-            page_number, page, words = matches[0]
+            page_number, page = best + 1, pages[best][0]
+            words = [word for _, found in marked[best] for word in found]
             width, height = float(page.attrib["width"]), float(page.attrib["height"])
             if not all(math.isfinite(v) and 0 < v <= 20000 for v in (width, height)):
                 raise PDFEvidenceUnavailable("PDF page dimensions are unsupported")

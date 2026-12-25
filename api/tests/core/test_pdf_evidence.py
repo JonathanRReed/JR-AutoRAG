@@ -113,6 +113,48 @@ def test_page_search_finds_a_word_split_over_two_lines():
     assert [page["page_number"] for page in found["pages"]] == [1]
 
 
+needs_poppler = pytest.mark.skipif(not shutil.which("pdftotext") or not shutil.which("pdftoppm"), reason="Poppler unavailable")
+
+
+def on_page(content, text, selected=None):
+    start = text.index(selected) if selected else 0
+    return render_pdf_evidence(content, text, start, start + len(selected or text))["page_number"]
+
+
+@needs_poppler
+def test_a_passage_with_markdown_signs_and_added_lines_is_found():
+    content = pdf_bytes(("Other page.", "Harbour fees) Tj 0 -16 Td (Dinghy 80) Tj 0 -16 Td (Yacht 340) Tj 0 -16 Td (Pay on arrival at the office."))
+    passage = (
+        "Document: fees.pdf\nSection: Fees\nContext: something else. Key topics: Boat\n---\n"
+        "## **Harbour fees**\n\n| Dinghy | 80 |\n| --- | --- |\n| Yacht | 340 |\n\n"
+        "Document: fees.pdf\nSection: Paying\n---\n- Pay on *arrival* at the office."
+    )
+    assert on_page(content, passage) == 2
+    assert on_page(content, passage, "topics: Boat\n---\n## **Harbour fees**\n\n| Dinghy | 80 |") == 2
+
+
+@needs_poppler
+def test_text_that_is_mostly_not_on_the_page_gets_no_highlight():
+    content = pdf_bytes(("Harbour fees for the summer",))
+    for text in ("Harbour fees\n\nThis long paragraph is nowhere in the file at all.", "| --- | --- |", "- \n\n**"):
+        with pytest.raises(PDFEvidenceUnavailable):
+            on_page(content, text)
+
+
+@needs_poppler
+def test_a_number_is_never_taken_for_another_one():
+    content = pdf_bytes(("The dose is 15 mg, given 3 times",))
+    assert on_page(content, "dose is 15 mg") == 1
+    for text in ("dose is 1.5 mg", "dose is 1,5 mg", "dose is 1-5 mg"):
+        with pytest.raises(PDFEvidenceUnavailable):
+            on_page(content, text)
+
+
+@needs_poppler
+def test_one_control_character_does_not_end_all_highlights():
+    assert on_page(pdf_bytes(("The clinic \\001 opens at eight.",)), "opens at eight") == 1
+
+
 def test_missing_renderer_and_bad_range(monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda _: None)
     with pytest.raises(PDFEvidenceUnavailable, match="renderer"):
