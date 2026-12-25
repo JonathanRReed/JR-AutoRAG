@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### "Mark verified" approves only the text you loaded
+
+- **Documents and screened sources carry a digest of their text.** `GET /documents` and resolved `withheld_sources` and `flagged_sources` in query responses now include `content_sha256` computed from the same text read from the store. Documents a caller may not read are still excluded.
+- **Marking a document verified requires its digest.** The console sends `content_sha256` when you click **Mark verified**. `PUT /documents/{id}/trust` returns HTTP 400 when `trust_level` is `"verified"` without `content_sha256`. Marking a document `"unverified"` still needs no digest.
+- **Changed text is reloaded instead of approved unread.** If a document changed after it was loaded, the server returns HTTP 409. The console tells you the text changed, loads the updated document again without retrying by itself, and lets you read the new text and decide again.
+
 ### The web server serves the console and nothing else
 
 - **It answers only this computer.** `bun start` and `bun dev` now listen on `127.0.0.1`. They used to listen on every network address. To open the console from another computer, set `WEB_HOST=0.0.0.0`. The web container sets it itself; its port is still published to this computer only.
