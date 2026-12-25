@@ -16,6 +16,7 @@ export interface DocumentReaderDrawerProps {
     onAskAboutDocument: (doc: DocumentOut) => void;
     onToggleTrust?: (doc: DocumentOut) => void;
     isTrustPending?: boolean;
+    trustNotice?: string | null;
     showOriginalPages?: boolean;
 }
 
@@ -30,6 +31,7 @@ export function DocumentReaderDrawer({
     onAskAboutDocument,
     onToggleTrust,
     isTrustPending = false,
+    trustNotice = null,
     showOriginalPages = false,
 }: DocumentReaderDrawerProps) {
     const requests = useRequestOwner(baseUrl, apiKey);
@@ -43,6 +45,7 @@ export function DocumentReaderDrawer({
 
     const isOpen = doc !== null;
     const docId = doc?.id ?? null;
+    const docDigest = doc?.content_sha256 ?? "";
 
     // Capture trigger focus on open and restore it on close/unmount unless handing focus to Query composer.
     useEffect(() => {
@@ -101,7 +104,7 @@ export function DocumentReaderDrawer({
             clearTimeout(timeoutId);
             operation.abort();
         };
-    }, [docId, baseUrl, apiKey, requests]);
+    }, [docId, docDigest, baseUrl, apiKey, requests]);
 
     // Capture-phase Escape close and Tab focus trap.
     useEffect(() => {
@@ -227,6 +230,16 @@ export function DocumentReaderDrawer({
                         <X className="size-4" aria-hidden="true" />
                     </Button>
                 </div>
+
+                {trustNotice && (
+                    <div
+                        role="status"
+                        data-testid="reader-trust-notice"
+                        className="border-b border-destructive/30 bg-destructive/5 px-5 py-2.5 text-xs text-destructive"
+                    >
+                        {trustNotice}
+                    </div>
+                )}
 
                 {preview && preview.warnings.length > 0 && (
                     <div className="border-b border-warning/30 bg-warning/5 px-5 py-2.5 text-xs text-warning">

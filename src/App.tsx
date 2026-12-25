@@ -406,6 +406,10 @@ export function App() {
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
   const [readerDocumentId, setReaderDocumentId] = useState<string | null>(null);
+  const [readerTrustNotice, setReaderTrustNotice] = useState<string | null>(null);
+  useEffect(() => {
+    setReaderTrustNotice(null);
+  }, [readerDocumentId]);
   const [docSearchQuery, setDocSearchQuery] = useState("");
   const [highlightedDocumentId, setHighlightedDocumentId] = useState<string | null>(null);
   const [copiedDoctorCmd, setCopiedDoctorCmd] = useState(false);
@@ -775,13 +779,42 @@ export function App() {
     }
   };
 
+  const reloadDocuments = async (scope: ConnectionScope): Promise<boolean> => {
+    try {
+      const docs = await fetchJson<DocumentOut[]>(scope, "/documents");
+      if (!isCurrentScope(scope)) return false;
+      setDocuments(docs);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   // Trust goes to the connection applied when the user confirmed, through the
   // same scoped transport (base URL and key) as every other document call.
-  const handleSetDocumentTrust = async (documentId: string, trustLevel: TrustLevel): Promise<TrustUpdateResult> => {
+  const handleSetDocumentTrust = async (
+    documentId: string,
+    trustLevel: TrustLevel,
+    contentSha256?: string | null,
+  ): Promise<TrustUpdateResult> => {
     const scope = currentScope();
-    const result = await requestDocumentTrust((path, init) => scopedFetch(scope, path, init), documentId, trustLevel);
-    if (result.ok && isCurrentScope(scope)) {
+    const result = await requestDocumentTrust(
+      (path, init) => scopedFetch(scope, path, init),
+      documentId,
+      trustLevel,
+      contentSha256,
+    );
+    if (!isCurrentScope(scope)) return result;
+    if (result.ok) {
       void refreshAll(scope);
+    } else if (result.status === 409) {
+      const reloaded = await reloadDocuments(scope);
+      if (!reloaded) {
+        return {
+          ...result,
+          message: "The document text changed, and the updated text could not be loaded. Reload documents and review it again.",
+        };
+      }
     }
     return result;
   };
@@ -792,11 +825,15 @@ export function App() {
   // worse, name a different document there. Trust actions from the answer are
   // only offered while the answer's connection is the applied one.
   const answerTrustAllowed = queryResultScope !== null && isCurrentScope(queryResultScope);
-  const handleSetDocumentTrustFromAnswer = async (documentId: string, trustLevel: TrustLevel): Promise<TrustUpdateResult> => {
+  const handleSetDocumentTrustFromAnswer = async (
+    documentId: string,
+    trustLevel: TrustLevel,
+    contentSha256?: string | null,
+  ): Promise<TrustUpdateResult> => {
     if (queryResultScope === null || !isCurrentScope(queryResultScope)) {
       return { ok: false, status: null, message: "This answer came from another connection. Ask again to change its sources." };
     }
-    return handleSetDocumentTrust(documentId, trustLevel);
+    return handleSetDocumentTrust(documentId, trustLevel, contentSha256);
   };
 
   const handleToggleDocumentTrust = async (doc: DocumentOut) => {
@@ -808,13 +845,15 @@ export function App() {
       return;
     }
     const scope = currentScope();
+    if (readerDocumentId === doc.id) setReaderTrustNotice(null);
     setTrustPendingId(doc.id);
-    const result = await handleSetDocumentTrust(doc.id, next);
+    const result = await handleSetDocumentTrust(doc.id, next, doc.content_sha256);
     setTrustPendingId(null);
     if (!isCurrentScope(scope)) return;
     if (result.ok) {
       toast({ title: next === "verified" ? "Marked verified" : "Marked unverified", description: doc.title, variant: "success" });
     } else {
+      if (readerDocumentId === doc.id) setReaderTrustNotice(result.message);
       toast({ title: "Trust not changed", description: result.message, variant: "error" });
     }
   };
@@ -2664,6 +2703,13 @@ export function App() {
                       setActiveTab("quality");
                     } : undefined}
                     onSetDocumentTrust={answerTrustAllowed ? handleSetDocumentTrustFromAnswer : undefined}
+                    onReviewWithheldDocument={answerTrustAllowed ? (documentId: string) => {
+                      if (documents.some(doc => doc.id === documentId)) {
+                        setReaderDocumentId(documentId);
+                      } else {
+                        toast({ title: "Document not found", description: "This document no longer exists.", variant: "error" });
+                      }
+                    } : undefined}
                     trustActionNote={answerTrustAllowed ? undefined : "This answer came from another connection or a saved session. Ask again to change its sources."}
                     onPresetChange={handlePresetChange}
                     lastQueryError={lastQueryError}
@@ -2796,6 +2842,7 @@ export function App() {
             onClose={() => setReaderDocumentId(null)}
             onToggleTrust={doc => void handleToggleDocumentTrust(doc)}
             isTrustPending={trustPendingId === readerDocument.id}
+            trustNotice={readerTrustNotice}
             showOriginalPages={originalPagesAllowed}
             onAskAboutDocument={doc => {
               setSelectedDocumentIds([doc.id]);
