@@ -30,6 +30,7 @@ from .core import (
     SmartPlanner,  # Phase 2: Smart planning
     TelemetryStore,
 )
+from .core.autotune.exam import Exam
 from .core.orchestrator import planner_config_state, restore_planner_config_state
 from .core.paths import configured_data_dir, migrate_legacy_files, set_active_data_dir
 from .schemas.config import AppConfig, ProviderConfig
@@ -187,6 +188,7 @@ class ServiceContainer:
             document_store=self.document_store,
         )
         self.orchestrator.rebuild(cfg)
+        self.exam = Exam(self)
         self.ingest.set_on_index_updated(self.orchestrator.sync_derived_from_retriever)
 
         # Register orchestrator in global state for traces.py access

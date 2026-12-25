@@ -183,6 +183,8 @@ def _clean_up_after_delete(
     cleared: dict[str, Any] = {}
     steps: list[Callable[[], Any]] = [
         *([remove_acls] if remove_acls is not None else []),
+        # Before the slow rebuild: exam questions quote the document.
+        lambda: container.exam.forget_deleted(),
         lambda: _rebuild_index_after_delete(container),
         # Two steps: a failure clearing one cache must not skip the other.
         lambda: get_cache_manager().queries.invalidate_all(),
