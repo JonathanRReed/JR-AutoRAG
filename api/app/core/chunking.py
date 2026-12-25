@@ -88,7 +88,7 @@ class FixedChunker:
         self._overlap = overlap
 
     def chunk(self, text: str) -> list[Chunk]:
-        paragraphs = _segment_spans(text, r"\r?\n[ \t]*\r?\n")
+        paragraphs = _segment_spans(text, r"\r?\n[ \t]*\r?\n|\r[ \t]*\r|\f")
         spans = []
         current: tuple[int, int] | None = None
         for start, end in paragraphs:

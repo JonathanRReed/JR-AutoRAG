@@ -10,10 +10,11 @@ import subprocess
 import tempfile
 import unicodedata
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable
 from pathlib import Path
 
-# The lines ingestion puts above each passage. They are not on the page.
-_ADDED_HEADER = re.compile(r"^Document: [^\n]*\n(?:(?!Document: |---\n).*\n)*?---\n|^\[Document: [^\n]*\]\n", re.MULTILINE)
+from .added_lines import AddedLines
+
 _PAGE_BREAK = re.compile(r"\[PAGE_BREAK\]|\f")
 # Markdown, table lines, bullets and punctuation can differ between a page and its stored text. Hyphens are
 # compared on their own. A point, comma or dash inside a number stays, and so does a sign in front of one, so
@@ -69,13 +70,14 @@ class _Line:
         self.letters = "".join(letters)
 
 
-def _parts(text: str, start: int, end: int) -> list[str]:
-    """The paragraphs, list items and table rows of a passage, without the lines ingestion added."""
+def _parts(text: str, start: int, end: int, added: Iterable[AddedLines]) -> list[str]:
+    """The paragraphs, list items and table rows of a passage, without the lines an older version added."""
     pieces, cursor = [], start
-    for gap in sorted((*_ADDED_HEADER.finditer(text), *_PAGE_BREAK.finditer(text)), key=re.Match.start):
-        if gap.end() > cursor and gap.start() < end:
-            pieces.append(text[cursor:max(cursor, gap.start())])
-            cursor = max(cursor, gap.end())
+    gaps = [(lines.start, lines.end) for lines in added] + [gap.span() for gap in _PAGE_BREAK.finditer(text)]
+    for gap_start, gap_end in sorted(gaps):
+        if gap_end > cursor and gap_start < end:
+            pieces.append(text[cursor:max(cursor, gap_start)])
+            cursor = max(cursor, gap_end)
     if cursor < end:
         pieces.append(text[cursor:end])
     return [block for piece in pieces for block in _BLOCK.split(piece)]
@@ -112,7 +114,7 @@ def _find_words(quote: _Line, page: _Line, budget: list[int]) -> list[tuple[int,
     return found
 
 
-def render_pdf_evidence(content: bytes, text: str, start: int, end: int) -> dict:
+def render_pdf_evidence(content: bytes, text: str, start: int, end: int, added: Iterable[AddedLines] = ()) -> dict:
     if not (0 <= start < end <= len(text)) or end - start > 4000:
         raise PDFEvidenceUnavailable("Citation range is invalid or too large")
     if len(content) > MAX_PDF_BYTES or not content.startswith(b"%PDF-"):
@@ -126,7 +128,7 @@ def render_pdf_evidence(content: bytes, text: str, start: int, end: int) -> dict
         reader = PdfReader(io.BytesIO(content))
         if reader.is_encrypted or not 0 < len(reader.pages) <= MAX_PAGES:
             raise PDFEvidenceUnavailable("Encrypted or oversized PDF is unsupported")
-        parts = _parts(text, start, end)
+        parts = _parts(text, start, end, added)
         quotes = [part for part in parts if _Line(part.split()).letters]
         if not quotes:
             raise PDFEvidenceUnavailable("Citation contains no text")

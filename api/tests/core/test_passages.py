@@ -2,6 +2,7 @@
 
 import json
 import re
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +12,9 @@ from app.core.chunking import Chunk, ChunkingStrategy, get_chunker
 from app.core.documents import Document, DocumentStore
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.ingest import IngestPipeline
-from app.core.passages import STORED_AS_READ, cut_passages, repeat_table_heads, searched_text
+from app.core.added_lines import STORED_AS_READ, AddedLines, added_lines
+from app.core.passages import cut_passages, repeat_table_heads, searched_text
+from app.schemas.config import AppConfig, RetrievalDefaults
 
 OLD = json.loads((Path(__file__).resolve().parents[1] / "fixtures" / "stored_before_one_cut.json").read_text())
 READ: str = OLD["read"]
@@ -94,8 +97,77 @@ def test_a_text_stored_before_is_cut_without_the_lines_that_were_added():
     assert not any(line in chunk.text for chunk in chunks for line in ("Document: ", "Section: ", "Key topics:"))
     assert set(WORDS.findall(READ)) <= set(WORDS.findall(" ".join(chunk.text for chunk in chunks)))
     assert next(chunk for chunk in chunks if "red flag" in chunk.text).metadata["lead"] == "Harbour handbook\nStorms"
-    plain = _cut("[Document: notes.txt] [Date: 2026-12-02]\nFirst part.\n\n[Document: notes.txt] [Date: 2026-12-02]\nSecond part.", {"a": "b"})
-    assert [(chunk.text, chunk.metadata["lead"]) for chunk in plain] == [("First part.", "notes.txt"), ("Second part.", "notes.txt")]
+    head = "[Document: Harbour] [Date: 2026-12-02] [Author: K. [Kay] Lamb]\n"
+    plain = _cut(f"{head}First part.\n\n{head}Second part.", {"a": "b"})
+    assert [(chunk.text, chunk.metadata["lead"]) for chunk in plain] == [("First part.", "Harbour"), ("Second part.", "Harbour")]
+
+
+def _before(title: str, *pieces: str) -> str:
+    """A text as an older version stored it."""
+    def said(piece: str) -> str:
+        first = re.split(r"[.!?]+", piece.strip())[0].strip()
+        first = first[:97] + "..." if len(first) > 100 else first
+        names = list(dict.fromkeys(re.findall(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\b", piece)))[:3]
+        return f"{first}. Key topics: {', '.join(names)}" if names and first else first or piece[:100] + "..." * (len(piece) > 100)
+    return "\n\n".join(f"Document: {title}\nSection: Part\nContext: {said(piece)}\n---\n{piece}" for piece in pieces)
+
+
+LEASE = "Document: Lease agreement\nSection: Rent\nContext: signed in May\n---\nThe rent is 900 euros."
+
+
+@pytest.mark.parametrize("piece", [
+    LEASE,
+    LEASE.replace("\n", "\r\n"),
+    f"The papers follow.\n\n{LEASE}",
+    f"The papers follow.\r\n\r\nDocument: Deed\r\n---\r\nIt was signed.\n\n{LEASE.replace('Lease agreement', 'Harbour')}",
+    "---\ntitle: Lamp rules\nowner: Kay\n---\n\nThe lamp is lit at dusk.",
+    "Lamp rules\n---\nThe lamp is lit at dusk",
+    "Lamp rules\n---",
+    "---\n---\n" + "a long line without an end " * 9,
+    "... and so on",
+    "!" * 130,
+    "[Document: Deed]\nIt was signed.",
+    "\n".join(f"Anna Bell{'abcdefghij'[n % 10]}" for n in range(500)),
+])
+def test_of_an_old_text_only_the_added_lines_are_left_out(piece):
+    stored = _before("Harbour", piece, "In between.", piece)
+    kept = [stored[a.end:b.start].removesuffix("\n\n") for a, b in pairwise([*added_lines(Document("d", "x", stored, {})),
+                                                                          AddedLines(len(stored), 0, "", "")])]
+    assert kept == [piece, "In between.", piece]
+    assert added_lines(Document("d", "x", stored, {STORED_AS_READ: "true"})) == []
+
+
+def test_headings_that_an_older_version_took_for_one_are_left_out_too():
+    # As 0.3.2 stored it.
+    text = ("Document: Lease of a house\nContext: Lease of a house. Key topics: Lease\n---\nLease of a house\n\n"
+            "Document: Lease of a house\nSection: TERMS AND CONDITIONS\n\nDEFINITIONS\nContext: The house is the one at the old quay. "
+            "Key topics: The\n---\nThe house is the one at the old quay. The rent is paid each month.")
+    first, last = _cut(text, {"filename": "lease.txt"})
+    assert first.text == "Lease of a house" and last.text == "The house is the one at the old quay. The rent is paid each month."
+    assert last.metadata["lead"] == "Lease of a house\nTERMS AND CONDITIONS DEFINITIONS"
+
+
+@pytest.mark.parametrize("text", [
+    LEASE, "Document: Deed\n---\nIt was signed.", "[Document: Deed]\nIt was signed.", "Document: Deed\nContext: \n---\nIt was signed.",
+    "Document: Deed\nContext: It...\n---\nIt was signed.", "Document: Deed\nContext: It was\n---\nIt was signed.", f"\n{_before('Deed', 'It was signed.')}",
+    "Document: Lease\nContext: The rent. Key topics: the rent and who pays it.\nEach tenant pays on the first day.\n---\nThe rent. It is 900 euros.",
+])
+def test_a_text_that_no_older_version_wrote_keeps_every_line(text):
+    assert added_lines(Document("d", "Harbour", text, {})) == []
+
+
+def test_small_passages_do_not_repeat_the_head_of_a_table_for_every_row(engine):
+    search = engine()
+    pipeline = IngestPipeline(search._docs, search, config_getter=lambda: AppConfig(retrieval=RetrievalDefaults(chunk_size=80)))
+    result = pipeline.ingest_text("harbour.md", READ, {"filename": "harbour.txt"}, sync=True)
+    assert search._docs.get(result.document_id).text == repeat_table_heads(READ, 200) != repeat_table_heads(READ, 80)
+
+
+@pytest.mark.parametrize("end", ["\f", "\r\r"])
+def test_a_page_and_an_empty_line_end_a_passage(end):
+    pages = end.join(f"Page {n}. " + "The lamp is lit at dusk by the keeper. " * 9 for n in range(30))
+    chunks = cut_passages(Document("d", "x", pages, {STORED_AS_READ: "true"}), get_chunker("fixed", target_size=800), 800)
+    assert max(len(chunk.text) for chunk in chunks) <= 800
 
 
 def test_a_new_text_that_looks_like_an_old_one_loses_nothing():

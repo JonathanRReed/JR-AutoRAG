@@ -26,7 +26,8 @@ from app.core.chunking import get_chunker
 from app.core.documents import Document, DocumentStore
 from app.core.ingest import IngestPipeline
 from app.core.ocr import pdf_read_session
-from app.core.passages import STORED_AS_READ, _split_markdown_table, cut_passages, repeat_table_heads
+from app.core.added_lines import STORED_AS_READ
+from app.core.passages import _split_markdown_table, cut_passages, repeat_table_heads
 from app.core.pdf_pages import PdfPage, needs_ocr
 
 REAL_DARKLINE = Path.home() / ".t3/projects/jr-autorag-nextgen/tools/darkline-1.5.14/x/darkline"

@@ -29,6 +29,7 @@ import subprocess
 from typing import Any
 
 from ..schemas.config import AppConfig, OCRPolicy, ProviderConfig, RetrievalDefaults
+from .added_lines import STORED_AS_READ
 from .archive_safety import validate_docx_archive
 from .audit import AuditAction, AuditEntry, get_audit_log
 from ..model_store import EXTRA_COMMAND
@@ -59,7 +60,7 @@ from .office_text import (
     extract_pptx_text,
     extract_xlsx_text,
 )
-from .passages import STORED_AS_READ, cut_passages, repeat_table_heads
+from .passages import cut_passages, repeat_table_heads
 from .pdf_pages import (
     USABLE_WITHOUT_A_SCORE,
     PdfPage,
@@ -266,7 +267,7 @@ class IngestPipeline:
         meta["content_hash"] = content_hash
 
         target, chunker = self._chunker()
-        stored_text = repeat_table_heads(augmented_text, target)
+        stored_text = repeat_table_heads(augmented_text, max(target, 200))
         meta[STORED_AS_READ] = "true"
         # As the index will cut it, unless the search model also has a say in where passages end.
         chunks = cut_passages(Document("", title, stored_text, meta), chunker, target)
