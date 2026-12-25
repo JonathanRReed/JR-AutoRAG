@@ -72,17 +72,6 @@ When the model could not be reached, the text "Provider request failed; check se
 
 The console now runs, builds and tests on Bun 1.5.0, and is checked with TypeScript 7.1.2. The package manager pin, the web container and its digest, CI, the lock file and `bun run doctor` all name the same release. An older Bun gets a warning from `doctor`, not a failure.
 
-### An exam written from your own documents
-
-`/exam` builds a test from the stored documents with the local model, checks what search can and cannot find, compares up to eight search setups and applies one when asked. The console does not show it yet.
-
-- **Questions rest on quoted words.** Each one is tied to a document and the exact words that answer it, not to a chunk or a position. It survives a new chunk size, and is marked as needing a check when the words are gone. About a quarter of the questions have no answer in the documents, and that is checked with keyword search, meaning search and a judge.
-- **Proof, not luck.** Setups are chosen on 40% of the documents. One is then put to sealed questions from the other 60%, which can be used three times. It is accepted only with at least 60 sealed questions from 20 documents, a gain of 0.03 or more in mean reciprocal rank that luck does not explain, no loss on questions you wrote, and no real rise in answers to questions it should refuse. The rule keeps the chance of accepting a useless setup in one exam at 5%.
-- **It keeps up with changes.** After documents change, only the questions the change can affect are searched again, without a model. Writing questions for new text on its own is a setting, and off.
-- **What it is not.** The questions are written by a model, so a score compares setups. It is not your accuracy, and every result says so.
-- **Deleting a document deletes its questions and quotes.** See [The Exam](SECURITY.md#the-exam).
-- The older `/experiments` routes still work until the console moves over.
-
 ### A hallucination check that crashes no longer counts as a pass
 
 When the hallucination firewall raised an error, the answer still went out, which is right, but the trace and `metrics.firewall_pass_rate` reported a pass rate of 1.0, the same as a clean pass. Now:
@@ -107,6 +96,17 @@ A `.md` upload used to lose every `#`, `*`, backtick and `>` in the file, and ev
 - **`### System`.** As a heading it still does not match the phrase guard, since its marker is removed. Inside a code block or in the middle of a line the same text is now kept. The guard matches it there and replaces it with `[FILTERED]`, as it does for pasted text.
 - **Headings.** Several steps read a line starting with `#` as a heading. The extractor removes heading markers, so nearly every `#` line left in a Markdown upload is a comment inside a code block. Those steps now skip `#` lines for a Markdown upload: the "Document:" and "Section:" lines added to each chunk, the parser preview, and the document tree built when a document is indexed. The title comes from the first line, or from the file name when the first line is blank, as it did before. If Docling is installed and its text is stored in place of the extracted text, the `#` lines of that text are still read as headings.
 - **Known limits.** Pasted text and `.txt` uploads are screened as written, as they always were, so a stray marker between two words can still hide a phrase from the detector there. Two steps that work from chunk text and not from the document still read a `#` line as a heading in a Markdown upload: the RAPTOR artifact build, and the tree the orchestrator builds when the retriever gave it none. The fallback paragraph chunker, used only when the chunking module cannot load, does too. Pasted text and `.txt` uploads with a code block already worked this way.
+
+### An exam written from your own documents
+
+`/exam` builds a test from the stored documents with the local model, checks what search can and cannot find, compares up to eight search setups and applies one when asked. The console does not show it yet.
+
+- **Questions rest on quoted words.** Each one is tied to a document and the exact words that answer it, not to a chunk or a position. It survives a new chunk size, and is marked as needing a check when the words are gone. About a quarter of the questions have no answer in the documents, and that is checked with keyword search, meaning search and a judge.
+- **Proof, not luck.** Setups are chosen on 40% of the documents. One is then put to sealed questions from the other 60%, which can be used three times. It is accepted only with at least 60 sealed questions from 20 documents, a gain of 0.03 or more in mean reciprocal rank that luck does not explain, no loss on questions you wrote, and no real rise in answers to questions it should refuse. The rule keeps the chance of accepting a useless setup in one exam at 5%.
+- **It keeps up with changes.** After documents change, only the questions the change can affect are searched again, without a model. Writing questions for new text on its own is a setting, and off.
+- **What it is not.** The questions are written by a model, so a score compares setups. It is not your accuracy, and every result says so.
+- **Deleting a document deletes its questions and quotes.** See [The Exam](SECURITY.md#the-exam).
+- The older `/experiments` routes still work until the console moves over.
 
 ### The RAGFuzz counts, restated by distinct prompt (2026-12-03)
 
