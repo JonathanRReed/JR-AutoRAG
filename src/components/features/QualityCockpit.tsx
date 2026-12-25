@@ -37,7 +37,20 @@ type BenchmarkCase = {
 
 const sourceLabelCount = (run?: EvalRunSummary) => asRecord(run?.audit?.golden_set).source_label_count;
 
+const caseCount = (run?: EvalRunSummary) => Number(asRecord(run?.audit?.golden_set).case_count ?? 0);
+const answeredCount = (run?: EvalRunSummary) => {
+  const goldenSet = asRecord(run?.audit?.golden_set);
+  const cases = caseCount(run);
+  return Number(goldenSet.answered_count ?? cases);
+};
+/** Questions the model failed to answer. They are left out of the answer scores. */
+const unansweredCount = (run?: EvalRunSummary) => Math.max(0, caseCount(run) - answeredCount(run));
+const nothingAnswered = (run?: EvalRunSummary) =>
+  unansweredCount(run) > 0 && answeredCount(run) <= 0;
+
 const FETCH_TIMEOUT_MS = 15_000;
+const RANKING_TIMEOUT_MS = 130_000;
+const BENCHMARK_TIMEOUT_MS = 900_000;
 
 const toMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -118,8 +131,7 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
   );
 
   const refresh = async () => {
-    const operation = requests.start("quality-refresh");
-    const timeoutId = setTimeout(() => operation.abort(), FETCH_TIMEOUT_MS);
+    const operation = requests.start("quality-refresh", { timeoutMs: FETCH_TIMEOUT_MS });
     setIsLoading(true);
     setError("");
     try {
@@ -154,22 +166,21 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
       }
       if (failures.length === 3) {
         setError(failures[0] ?? "Could not load quality metrics.");
+      } else if (operation.timedOut) {
+        setError(operation.timeoutMessage);
       }
     } catch (caught) {
       if (!operation.current()) return;
       setError(toMessage(caught));
     } finally {
-      clearTimeout(timeoutId);
       if (operation.current()) setIsLoading(false);
       operation.finish();
     }
   };
 
   const loadPreview = async (documentId: string) => {
-    const operation = requests.start("document-preview");
-    const timeoutId = setTimeout(() => operation.abort(), FETCH_TIMEOUT_MS);
+    const operation = requests.start("document-preview", { timeoutMs: FETCH_TIMEOUT_MS });
     if (!documentId) {
-      clearTimeout(timeoutId);
       setPreview(null);
       operation.finish();
       return;
@@ -186,7 +197,6 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
       if (!operation.current()) return;
       setError(toMessage(caught));
     } finally {
-      clearTimeout(timeoutId);
       operation.finish();
     }
   };
@@ -219,14 +229,10 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
   };
 
   const updateRanking = async (action: { examples: SearchExample[] } | { id: string; change: "promote" | "rollback" }) => {
-    const operation = requests.start("ranking");
-    const timeoutId = setTimeout(() => {
-      if (operation.current()) {
-        setError("The ranking request timed out. Refresh to check its status.");
-        setIsRunningExperiment(false);
-        operation.abort();
-      }
-    }, 130_000);
+    const operation = requests.start("ranking", {
+      timeoutMs: RANKING_TIMEOUT_MS,
+      timeoutMessage: "The ranking request took too long, so this page stopped waiting. The server may still be working on it. Click Refresh to check its status.",
+    });
     setIsRunningExperiment(true);
     setError("");
     try {
@@ -247,20 +253,16 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
     } catch (caught) {
       if (operation.current()) setError(toMessage(caught));
     } finally {
-      clearTimeout(timeoutId);
       if (operation.current()) setIsRunningExperiment(false);
       operation.finish();
     }
   };
 
   const runClientReadinessBenchmark = async (editLabels = false) => {
-    const operation = requests.start();
-    const timeoutId = setTimeout(() => {
-      if (!operation.current()) return;
-      setIsRunningClientReadiness(false);
-      setError("The benchmark request timed out. Refresh to check for results.");
-      operation.abort();
-    }, 120_000);
+    const operation = requests.start(undefined, {
+      timeoutMs: BENCHMARK_TIMEOUT_MS,
+      timeoutMessage: "The benchmark request took too long, so this page stopped waiting. The server may still be working on it. Click Refresh to check for results.",
+    });
     setIsRunningClientReadiness(true);
     setError("");
     try {
@@ -294,15 +296,13 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
       if (!operation.current()) return;
       setError(toMessage(caught));
     } finally {
-      clearTimeout(timeoutId);
       if (operation.current()) setIsRunningClientReadiness(false);
       operation.finish();
     }
   };
 
   const downloadEvalReport = async (run: EvalRunSummary) => {
-    const operation = requests.start();
-    const timeoutId = setTimeout(() => operation.abort(), FETCH_TIMEOUT_MS);
+    const operation = requests.start(undefined, { timeoutMs: FETCH_TIMEOUT_MS });
     setDownloadingReportId(run.run_id);
     setError("");
     try {
@@ -323,7 +323,6 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
       if (!operation.current()) return;
       setError(toMessage(caught));
     } finally {
-      clearTimeout(timeoutId);
       if (operation.current()) setDownloadingReportId("");
       operation.finish();
     }
@@ -360,6 +359,7 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
   );
   const clientReadinessReady =
     Boolean(clientReadinessEval?.report_sha256) && Number(sourceLabelCount(clientReadinessEval)) > 0 &&
+    unansweredCount(clientReadinessEval) === 0 &&
     missingClientReadinessTags.length === 0 &&
     failedClientReadinessMetrics.length === 0;
   const latestCorpusFingerprint = auditString(latestEval, "corpus", "fingerprint");
@@ -605,14 +605,16 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
                     {Object.entries(clientReadinessMetrics).map(([name, value]) => (
                       <div key={name} className="flex items-center justify-between gap-3 rounded-md border border-border/50 px-3 py-2">
                         <span className="text-xs text-muted-foreground">{name}</span>
-                        <span className="font-mono text-xs font-semibold tabular-nums">{name === "Recall" && !sourceLabelCount(clientReadinessEval) ? "Unscored" : formatScore(value)}</span>
+                        <span className="font-mono text-xs font-semibold tabular-nums">{(name === "Recall" ? !sourceLabelCount(clientReadinessEval) : nothingAnswered(clientReadinessEval)) ? "Unscored" : formatScore(value)}</span>
                       </div>
                     ))}
                   </div>
                 ) : null}
                 {!clientReadinessReady ? (
                   <div className="mt-3 text-xs text-muted-foreground">
-                    {clientReadinessEval && !sourceLabelCount(clientReadinessEval)
+                    {unansweredCount(clientReadinessEval) > 0
+                      ? `The model failed to answer ${unansweredCount(clientReadinessEval)} of ${asRecord(clientReadinessEval?.audit?.golden_set).case_count} questions. They are left out of the answer scores. Check the model, then run the benchmark again.`
+                      : clientReadinessEval && !sourceLabelCount(clientReadinessEval)
                       ? "Choose expected files to measure retrieval recall."
                       : missingClientReadinessTags.length > 0
                       ? `Missing coverage: ${missingClientReadinessTags.join(", ")}`
@@ -673,9 +675,14 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
                     </div>
                     <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 bg-background p-3">
                       <span className="text-sm text-muted-foreground">Faithfulness</span>
-                      <span className="font-mono text-sm font-semibold tabular-nums">{formatScore(latestEval.answer_metrics.faithfulness)}</span>
+                      <span className="font-mono text-sm font-semibold tabular-nums">{nothingAnswered(latestEval) ? "Unscored" : formatScore(latestEval.answer_metrics.faithfulness)}</span>
                     </div>
                   </div>
+                  {unansweredCount(latestEval) > 0 ? (
+                    <div className="text-xs text-muted-foreground">
+                      {answeredCount(latestEval)} of {caseCount(latestEval)} questions answered. Unanswered questions are left out of answer scores.
+                    </div>
+                  ) : null}
                 </>
               )}
             </CardContent>

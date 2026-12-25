@@ -31,7 +31,7 @@ from ..schemas.config import AppConfig, OCRPolicy, ProviderConfig
 from .archive_safety import validate_docx_archive
 from .audit import AuditAction, AuditEntry, get_audit_log
 from .chunking import Chunk
-from .contextual_enrichment import ContextualEnricher, EnrichmentConfig
+from .contextual_enrichment import ContextualEnricher, EnrichmentConfig, locate_chunks
 from .directive_detector import combine_scans
 from .documents import DocumentStore
 from .document_parser import DocumentParserRouter, parser_result_from_text, parser_result_to_metadata
@@ -698,18 +698,13 @@ class IngestPipeline:
         the simple header prepend if enrichment fails.
         """
         try:
-            chunk_objs: list[Chunk] = []
-            char_pos = 0
-            for i, text in enumerate(chunks):
-                stripped = text.strip()
-                if stripped:
-                    chunk_objs.append(Chunk(
-                        text=stripped,
-                        index=i,
-                        start_char=char_pos,
-                        end_char=char_pos + len(stripped),
-                    ))
-                char_pos += len(text) + 2  # approximate gap
+            texts = [stripped for text in chunks if (stripped := text.strip())]
+            # A chunk that is not in the document as written has no known place, so no section is named for it.
+            places = [place or (-1, -1) for place in locate_chunks(document_text, texts)]
+            chunk_objs = [
+                Chunk(text=text, index=index, start_char=start, end_char=end)
+                for index, (text, (start, end)) in enumerate(zip(texts, places, strict=True))
+            ]
 
             enriched = self._enricher.enrich_chunks_sync(
                 chunks=chunk_objs,
@@ -1081,7 +1076,7 @@ class IngestPipeline:
             candidate = f"{current}\n\n{section}".strip() if current else section
             if current and len(candidate) > target:
                 chunks.append(current.strip())
-                current = current[-overlap:].strip()
+                current = self._overlap_tail(current, overlap)
                 candidate = f"{current}\n\n{section}".strip() if current else section
             if len(section) > target * 1.25:
                 paragraphs = [p.strip() for p in section.split("\n\n") if p.strip()]
@@ -1089,13 +1084,25 @@ class IngestPipeline:
                     candidate = f"{current}\n\n{para}".strip() if current else para
                     if current and len(candidate) > target:
                         chunks.append(current.strip())
-                        current = current[-overlap:].strip()
+                        current = self._overlap_tail(current, overlap)
                     current = f"{current}\n\n{para}".strip() if current else para
             else:
                 current = candidate
         if current.strip():
             chunks.append(current.strip())
         return chunks or [text.strip()]
+
+    @staticmethod
+    def _overlap_tail(text: str, overlap: int) -> str:
+        """Take trailing overlap characters without cutting a [PAGE_BREAK] marker in half."""
+        if overlap <= 0:
+            return ""
+        start = max(0, len(text) - overlap)
+        marker = "[PAGE_BREAK]"
+        hit = text.find(marker, max(0, start - len(marker) + 1), start + len(marker) - 1)
+        if hit != -1 and hit < start < hit + len(marker):
+            start = hit + len(marker)
+        return text[start:].strip()
 
     def _resolve_ocr_policy(self, metadata: dict[str, str] | None = None) -> OCRPolicy:
         override = (metadata or {}).get("ocr_policy", "").strip().lower()

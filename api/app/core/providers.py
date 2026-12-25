@@ -126,6 +126,71 @@ def _extract_stream_error(data: Any) -> str | None:
         return str(err.get("message") or err.get("error") or err.get("code") or err)
     return str(err)
 
+
+def _message_text(message: Any, error: str) -> str:
+    """Text of a chat reply. Null content is a blank reply; some servers send a list of text parts."""
+    if not isinstance(message, dict) or "content" not in message:
+        raise ProviderError(error)
+    content = message["content"]
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str)
+        )
+    raise ProviderError(error)
+
+
+def _extract_ollama_chat_content(data: Any) -> str:
+    """Extract reply content from Ollama /api/chat JSON, raising on missing fields."""
+    if not isinstance(data, dict):
+        raise ProviderError("Ollama returned an invalid reply.")
+    if err_msg := _extract_stream_error(data):
+        raise ProviderError(f"Ollama error: {err_msg}")
+    return _message_text(data.get("message"), "Ollama returned no reply message.")
+
+
+def _extract_ollama_generate_text(data: Any) -> str:
+    """Extract reply text from Ollama /api/generate JSON, raising on missing fields."""
+    if not isinstance(data, dict):
+        raise ProviderError("Ollama returned an invalid reply.")
+    if err_msg := _extract_stream_error(data):
+        raise ProviderError(f"Ollama error: {err_msg}")
+    if not isinstance(data.get("response"), str):
+        raise ProviderError("Ollama returned no reply text.")
+    return data["response"]
+
+
+def _extract_openai_chat_content(data: Any, provider_name: str = "Provider") -> str:
+    """Extract reply content from OpenAI-style chat JSON, raising on missing choices."""
+    if not isinstance(data, dict):
+        raise ProviderError(f"{provider_name} returned an invalid reply.")
+    if err_msg := _extract_stream_error(data):
+        raise ProviderError(f"{provider_name} error: {err_msg}")
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ProviderError(f"{provider_name} returned no choices.")
+    first = choices[0]
+    message = first.get("message") if isinstance(first, dict) else None
+    return _message_text(message, f"{provider_name} returned no reply message.")
+
+
+def _extract_openai_completion_text(data: Any, provider_name: str = "Provider") -> str:
+    """Extract reply text from OpenAI-style completion JSON, raising on missing choices."""
+    if not isinstance(data, dict):
+        raise ProviderError(f"{provider_name} returned an invalid reply.")
+    if err_msg := _extract_stream_error(data):
+        raise ProviderError(f"{provider_name} error: {err_msg}")
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ProviderError(f"{provider_name} returned no choices.")
+    first = choices[0]
+    if not isinstance(first, dict) or not isinstance(first.get("text"), str):
+        raise ProviderError(f"{provider_name} returned no completion text.")
+    return first["text"]
+
 _TRUSTED_CLOUD_SECRET_KEYS = {
     "https://api.openai.com": "OPENAI_API_KEY",
     "https://openrouter.ai": "OPENROUTER_API_KEY",
@@ -364,6 +429,8 @@ class _HTTPProvider(LLMProvider):
             raise ProviderError(f"Provider error {exc.response.status_code}: {exc}") from exc
         except httpx.HTTPError as exc:
             raise ProviderError(f"Provider request failed ({type(exc).__name__}): {exc}") from exc
+        except ValueError as exc:
+            raise ProviderError("Provider returned invalid JSON.") from exc
 
     async def _iter_openai_sse_stream(
         self,
@@ -472,6 +539,8 @@ class OllamaProvider(_HTTPProvider):
             raise ProviderError(f"Ollama error {exc.response.status_code}: {exc}") from exc
         except httpx.HTTPError as exc:
             raise ProviderError(f"Ollama request failed ({type(exc).__name__}): {exc}") from exc
+        except ValueError as exc:
+            raise ProviderError("Ollama returned invalid JSON.") from exc
 
     async def chat(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> str:
         model = kwargs.get("model") or self.default_model or "qwen3.5:4b"
@@ -482,7 +551,7 @@ class OllamaProvider(_HTTPProvider):
             **_ollama_generation_controls(kwargs),
         }
         data = await self._post("/api/chat", payload)
-        return (data.get("message") or {}).get("content") or ""
+        return _extract_ollama_chat_content(data)
 
     async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any):
         model = kwargs.get("model") or self.default_model or "qwen3.5:4b"
@@ -526,7 +595,7 @@ class OllamaProvider(_HTTPProvider):
         payload = {"model": model, "prompt": prompt, "stream": False,
                    **_ollama_generation_controls(kwargs)}
         data = await self._post("/api/generate", payload)
-        return data.get("response") or ""
+        return _extract_ollama_generate_text(data)
 
 
 class OllamaCloudProvider(OllamaProvider):
@@ -587,8 +656,7 @@ class LMStudioProvider(_HTTPProvider):
         if kwargs.get("max_tokens") is not None:
             payload["max_tokens"] = kwargs["max_tokens"]
         data = await self._post("/v1/chat/completions", payload)
-        choices = data.get("choices") or []
-        return ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+        return _extract_openai_chat_content(data, "LM Studio")
 
     async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> AsyncIterator[str]:
         model = kwargs.get("model") or self.default_model or "gpt-3.5-turbo"
@@ -612,8 +680,7 @@ class LMStudioProvider(_HTTPProvider):
         model = kwargs.get("model") or self.default_model or "gpt-3.5-turbo-instruct"
         payload = {"model": model, "prompt": prompt}
         data = await self._post("/v1/completions", payload)
-        choices = data.get("choices") or []
-        return (choices[0].get("text") or "") if choices else ""
+        return _extract_openai_completion_text(data, "LM Studio")
 
 
 class CloudProvider(_HTTPProvider):
@@ -637,6 +704,8 @@ class CloudProvider(_HTTPProvider):
             raise ProviderError(f"Cloud provider error {exc.response.status_code}: {exc}") from exc
         except httpx.HTTPError as exc:
             raise ProviderError(f"Cloud provider request failed ({type(exc).__name__}): {exc}") from exc
+        except ValueError as exc:
+            raise ProviderError("Cloud provider returned invalid JSON.") from exc
 
     async def chat(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> str:
         model = kwargs.get("model") or self.default_model or "gpt-4o-mini"
@@ -646,8 +715,7 @@ class CloudProvider(_HTTPProvider):
         if kwargs.get("max_tokens") is not None:
             payload["max_tokens"] = kwargs["max_tokens"]
         data = await self._post("/v1/chat/completions", payload)
-        choices = data.get("choices") or []
-        return ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+        return _extract_openai_chat_content(data, "Cloud provider")
 
     async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> AsyncIterator[str]:
         model = kwargs.get("model") or self.default_model or "gpt-4o-mini"
@@ -672,8 +740,7 @@ class CloudProvider(_HTTPProvider):
         model = kwargs.get("model") or self.default_model or "gpt-4o-mini"
         payload = {"model": model, "prompt": prompt}
         data = await self._post("/v1/completions", payload)
-        choices = data.get("choices") or []
-        return (choices[0].get("text") or "") if choices else ""
+        return _extract_openai_completion_text(data, "Cloud provider")
 
 
 class OpenRouterProvider(_HTTPProvider):
@@ -717,6 +784,8 @@ class OpenRouterProvider(_HTTPProvider):
             raise ProviderError(f"OpenRouter error {exc.response.status_code}: {exc}") from exc
         except httpx.HTTPError as exc:
             raise ProviderError(f"OpenRouter request failed ({type(exc).__name__}): {exc}") from exc
+        except ValueError as exc:
+            raise ProviderError("OpenRouter returned invalid JSON.") from exc
 
     async def chat(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> str:
         model = kwargs.get("model") or self.default_model
@@ -730,8 +799,7 @@ class OpenRouterProvider(_HTTPProvider):
             payload["max_tokens"] = kwargs["max_tokens"]
 
         data = await self._post("/chat/completions", payload)
-        choices = data.get("choices") or []
-        return ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+        return _extract_openai_chat_content(data, "OpenRouter")
 
     async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> AsyncIterator[str]:
         model = kwargs.get("model") or self.default_model
