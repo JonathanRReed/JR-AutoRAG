@@ -252,6 +252,7 @@ def _document_out(doc: Document, trust: TrustRecord | None) -> DocumentOut:
         text=doc.text,
         metadata=doc.metadata,
         trust_level=effective_trust(doc, trust),
+        content_sha256=content_sha256(doc.text),
     )
 
 
@@ -517,11 +518,17 @@ def set_document_trust(
     """
     if get_auth().require_auth() and "admin" not in getattr(request.state, "scopes", []):
         raise HTTPException(status_code=403, detail="Admin scope required to change document trust")
+    provided_digest = (payload.content_sha256 or "").strip()
+    if payload.trust_level == "verified" and not provided_digest:
+        raise HTTPException(
+            status_code=400,
+            detail="Send content_sha256 for the text you reviewed to mark a document verified",
+        )
     store = container.document_store
     doc = store.get(document_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    expected = payload.content_sha256 or content_sha256(doc.text)
+    expected = provided_digest or content_sha256(doc.text)
     previous_level = effective_trust(doc, store.get_trust(document_id))
     try:
         record = store.set_trust(document_id, payload.trust_level, expected)

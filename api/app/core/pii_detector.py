@@ -511,6 +511,7 @@ _IDENTIFIER_KEYS = frozenset({
     "chunks_used",
     "conversation_id",
     "config_hash",
+    "content_sha256",
     "fingerprint",
     "corpus_version",
     "preset_id",

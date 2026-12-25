@@ -243,7 +243,7 @@ class SourceAssessment:
         return self.reason == REASON_UNRESOLVED_SOURCE
 
     def to_public(self) -> dict[str, Any]:
-        return {
+        public: dict[str, Any] = {
             "document_id": self.document_id,
             "title": self.title,
             "trust_level": self.trust_level,
@@ -251,6 +251,9 @@ class SourceAssessment:
             "detector": ",".join(self.detectors),
             "matched_spans": list(self.matched_spans),
         }
+        if self.content_sha256:
+            public["content_sha256"] = self.content_sha256
+        return public
 
 
 @dataclass
