@@ -45,6 +45,7 @@ from .writer import (
     disputed,
     linked_pairs,
     not_repeated,
+    replies_about,
     sample_passages,
     write,
     write_pair,
@@ -57,6 +58,8 @@ MIN_PRACTICE = 10
 WORDS_GONE = "The words it was written from are no longer in the document."
 # So many passages in a row without a usable reply is the model's fault and not theirs.
 MAX_SILENT = 5
+# Passages with an earlier reply that the model is asked about again, before it gets the blame.
+KNOWN_TRIES = 3
 # The part of an exam that should be sealed questions with an answer: 60% of the documents, less the refusals.
 SEALED_PART = 0.6 * (1 - REFUSAL_SHARE)
 # "Cheaper" has to be something a person would notice.
@@ -385,7 +388,6 @@ class Exam:
                 self.store.set("seed", seed)
         # Passages without a usable reply since the last one that had one, and the text each was cut from.
         silent: dict[tuple[str, int, int], str] = {}
-        heard = False
         read = self._documents_now()
         while True:
             if (now := self._documents_now()) != read:
@@ -416,10 +418,11 @@ class Exam:
                         sample_passages(pool_of, max(5, short // 2), seed + len(taken), taken, self._private)):
                     continue
                 if not waiting:
-                    if silent and not heard and not await self._still_writes(job, model, sources):
-                        self._stop_unheard(silent)
-                    self._give_up(silent)
-                    return False
+                    if not silent:
+                        return False
+                    await self._blame(job, model, sources, silent)
+                    silent = {}
+                    continue
                 place = waiting[0]
             source = sources[place[0]]
             if place[2] > len(source.text):
@@ -430,20 +433,14 @@ class Exam:
             if questions and (why := await self._why_not(job, searcher, model, questions[0])):
                 questions, draft.dropped = [], why
             if draft.dropped == NO_REPLY:
-                # It stays waiting. Only a usable reply later on shows that the passage was to blame,
-                # or an earlier build that got none either, when the model does answer in this one.
-                if heard and place in unheard:
-                    self._give_up([place])
-                    continue
+                # It stays waiting. Only a usable reply later on shows that the passage was to blame.
                 silent[place] = source.digest
                 if len(silent) >= MAX_SILENT:
-                    if not await self._still_writes(job, model, sources):
-                        self._stop_unheard(silent)
-                    self._give_up(silent)
-                    silent, heard = {}, True
+                    await self._blame(job, model, sources, silent)
+                    silent = {}
                 continue
-            self._give_up(silent)
-            silent, heard = {}, True
+            self._pass_over(silent)
+            silent = {}
             side = self.store.side([source.id])
             need_refusal = self._too_few_refusals(side)
             if need_refusal and draft.missing and not self._private(draft.missing):
@@ -461,16 +458,21 @@ class Exam:
         store = self._container.document_store
         return store.get_revision(), store.get_screening_revision()
 
-    async def _still_writes(self, job: Job, model: LocalModel, sources: dict[str, Source]) -> bool:
-        """Whether the model replies about a passage that gave a question before. If so, it is not to blame for the others."""
-        for place in self.store.written_passages():
-            if place[0] in sources and place[2] <= len(sources[place[0]].text):
-                return (await write(job, model, sources[place[0]], place)).dropped != NO_REPLY
-        return False
+    async def _blame(
+        self, job: Job, model: LocalModel, sources: dict[str, Source], places: Collection[tuple[str, int, int]]
+    ) -> None:
+        """Ask again about passages that had a reply before. With no reply now either, the model is to blame: stop."""
+        known = [p for p in self.store.heard_passages(NO_REPLY) if p[0] in sources and p[2] <= len(sources[p[0]].text)]
+        for place in known[:KNOWN_TRIES]:
+            if await replies_about(job, model, sources[place[0]], place):
+                return self._pass_over(places)
+        self._stop_unheard(places)
 
-    def _give_up(self, places: Iterable[tuple[str, int, int]]) -> None:
+    def _pass_over(self, places: Iterable[tuple[str, int, int]]) -> None:
+        """Give each passage one more turn, after all the others, and give it up when that fails too."""
+        unheard = self.store.unheard_passages()
         for place in places:
-            self.store.finish_passage(place, "dropped", NO_REPLY)
+            self.store.finish_passage(place, "dropped" if place in unheard else "waiting", NO_REPLY)
 
     def _stop_unheard(self, places: Collection[tuple[str, int, int]]) -> NoReturn:
         """Stop the build, and have the next one begin with other passages."""
