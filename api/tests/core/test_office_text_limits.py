@@ -82,8 +82,8 @@ def _seconds(read, content: bytes) -> tuple[float, tuple[str, list[str]]]:
 
 @pytest.mark.parametrize(("mail", "note", "kept"), [
     (b"From: a@example.test\nSubject: Offer " + WORD * 900 + b"\n\nBody", "Subject header", "Subject: Offer word"),
-    (b"From: a@example.test\nTo: " + b"b@example.test, " * 900 + b"\nSubject: x\n\nBody", "To header", "To: b@example.test, b@"),
-    (b"From: a@example.test\nCc: " + b"b@example.test, " * 900 + b"\nSubject: x\n\nBody", "Cc header", "Cc: b@example.test, b@"),
+    (b"From: a@example.test\nTo: " + WORD + b"b@example.test, " * 900 + b"\nSubject: x\n\nBody", "To header", "b@example.test, b@example.test"),
+    (b"From: a@example.test\nCc: " + WORD + b"b@example.test, " * 900 + b"\nSubject: x\n\nBody", "Cc header", "b@example.test, b@example.test"),
     (b"From: Ann <a@example.test>, " + b"b@example.test, " * 900 + b"\nSubject: x\n\nBody", "From header", "From: Ann <a@example.test>"),
     (b"From: a@example.test\nContent-Type: text/plain; charset=utf-8" + b"; a=b" * 2500 + b"\n\nBody", "long header", "Body"),
     (b"From: a@example.test\nContent-Disposition: attachment; filename=" + b"a " * 6000 + b"\n\nBody", "long header", "From:"),
@@ -94,6 +94,22 @@ def test_a_very_long_email_header_is_shortened_and_said_so(mail: bytes, note: st
     assert kept in text
     assert any(note in line and "shortened" in line for line in notes)
     assert max(map(len, text.splitlines())) <= office_text.MAX_EML_HEADER_CHARS + 10
+
+
+@pytest.mark.parametrize("name", ["Person %d", "=?utf-8?q?Ren=C3=A9?= %d"])
+def test_a_mail_to_thousands_of_people_names_them_all(name: str) -> None:
+    people = [(name % i + f" <person{i}@example.test>").encode() for i in range(1_800)]
+    mail = b"From: a@example.test\nTo: " + b",\n ".join(people) + b"\nSubject: " + b"very " * 2_000 + b"long\n\nBody"
+    seconds, (text, notes) = _seconds(extract_eml_text, mail)
+    assert all(f"{name.replace('=?utf-8?q?Ren=C3=A9?=', 'René') % i} <person{i}@example.test>" in text for i in range(1_800))
+    assert "very long" in text and notes == [] and seconds < 2
+
+
+def test_a_list_of_people_is_not_cut_inside_an_address() -> None:
+    people = b", ".join(b"Person %d <person%d@example.test>" % (i, i) for i in range(4_000))
+    text, notes = extract_eml_text(b"From: a@example.test\nTo: " + people + b"\n\nBody")
+    assert re.search(r"Person (\d+) <person\1@example\.test>$", text.splitlines()[1])
+    assert notes == ["A very long To header of this email was shortened"]
 
 
 def test_a_long_header_that_is_not_read_costs_nothing_and_says_nothing() -> None:
@@ -119,7 +135,7 @@ def test_all_headers_of_an_email_share_one_limit(part: bytes) -> None:
 
 
 def test_the_more_long_headers_an_email_has_the_shorter_they_are_cut() -> None:
-    text, notes = extract_eml_text(_mail_with(b"Content-Type: message/rfc822\n\nSubject: %d " + b"word " * 1500 + b"\n\nbody", 400))
+    text, notes = extract_eml_text(_mail_with(b"Content-Type: message/rfc822\n\nSubject: %d =?utf-8?q?a?= " + b"word " * 1500 + b"\n\nbody", 400))
     subjects = [line for line in text.splitlines() if line.startswith("Subject:")]
     assert len(subjects) == 400 and text.count("body") == 400
     assert len(subjects[0]) > 7_000 and len(subjects[-1]) <= 210
@@ -192,7 +208,8 @@ def test_the_limit_on_work_counts_empty_cells_over_the_whole_workbook(monkeypatc
 def test_a_row_with_too_much_in_it_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(office_text, "MAX_XLSX_ROW_ELEMENTS", 500, raising=False)
     assert extract_xlsx_text(_workbook("<row>" + "<c/>" * 400 + "</row>"))[1] == ["Sheet S1 is empty"]
-    for sheet in ("<row>" + "<c/>" * 501 + "</row>", "<x/>" * 501):
+    # What stands inside another element than the sheet is kept until that ends, so it counts together.
+    for sheet in ("<row>" + "<c/>" * 501 + "</row>", "<x>" + "<y/>" * 501 + "</x>", "<x>" + "<row><c/></row>" * 300 + "</x>"):
         with pytest.raises(UnsafeArchiveError, match="too much content"):
             extract_xlsx_text(_workbook(sheet))
 
@@ -331,6 +348,13 @@ def test_a_table_with_many_rows_is_read_in_one_pass() -> None:
     assert text == "Slide 1\nlast" and seconds < 3
 
 
+def test_an_empty_cell_of_a_slide_is_left_as_it_is(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pptx.oxml.table import CT_TableCell
+
+    monkeypatch.setattr(CT_TableCell, "get_or_add_txBody", lambda _: pytest.fail("the slide was changed"))
+    assert extract_pptx_text(_deck(_table("<a:tr>" + "<a:tc/>" * 3 + "</a:tr>")))[0] == "Slide 1"
+
+
 def test_a_shape_without_a_stated_form_does_not_cost_the_whole_deck() -> None:
     shape = (
         '<p:sp><p:nvSpPr><p:cNvPr id="9" name="a"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/>'
@@ -385,6 +409,12 @@ def test_a_tag_with_thousands_of_attributes_is_refused(tag: bytes) -> None:
         extract_html_text(b"<p>before</p>" + tag % (b"a:b; " * 50_000) + b"after")
     page = b"From: a@example.test\nContent-Type: text/html\n\n" + tag % (b"a:b; " * 50_000) + b"after"
     assert "An HTML part of this email could not be read" in extract_eml_text(page)[1]
+
+
+def test_text_inside_nested_tables_is_tidied_once() -> None:
+    text, _ = extract_html_text(b"<table><tr><td>" * 32 + b"a\n" * 5_000 + b"</td></tr></table>" * 32)
+    assert text == ("a " * 5_000).strip()
+    assert office_text._clean_inline(text) is text  # Each table around it cleans it again, so that must cost nothing.
 
 
 def test_a_page_that_never_closes_its_tags_is_refused() -> None:

@@ -49,6 +49,8 @@ MAX_EML_NESTING_DEPTH, MAX_EML_BYTES, MAX_EML_PARTS = 32, 20 * 1024 * 1024, 2000
 # Python's header reader takes time with the square of the length, and much memory. The more work
 # the headers of a file have taken, the shorter the next ones are cut: (work so far, length).
 MAX_EML_HEADER_CHARS, MAX_EML_HEADER_WORK = 8_000, 500_000
+# These are read without it when they are longer, for example a list of hundreds of receivers.
+_EML_PLAIN_HEADERS, MAX_EML_PLAIN_HEADER_CHARS, MAX_EML_CODED_LINE_CHARS = {"to", "cc", "subject"}, 100_000, 1_000
 _EML_HEADER_STEPS = ((300_000, 200), (150_000, 1_000), (0, MAX_EML_HEADER_CHARS))
 MAX_EML_LINES, MAX_EML_HEADERS, MAX_EML_OPEN_PARTS = 1_000_000, 100_000, 64
 MAX_HTML_BYTES = 25 * 1024 * 1024
@@ -83,6 +85,8 @@ _META_CONTENT_TYPE_RE = re.compile(r"""<meta\b[^<>]{0,1024}\bhttp-equiv\s{0,16}=
 _CONTENT_CHARSET_RE = re.compile(r"""\bcharset\s{0,16}=\s{0,16}["']?\s{0,16}([A-Za-z0-9._-]+)""", re.IGNORECASE)
 _XML_ENCODING_RE = re.compile(r"""<\?xml\b[^<>]{0,1024}\bencoding\s{0,16}=\s{0,16}["']([A-Za-z0-9._-]+)["']""", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"[ \t\r\f\v]+")
+# Leaves a space that stands alone, so text that is clean already costs no memory when it is cleaned again.
+_UNTIDY_SPACE_RE = re.compile(r"[ \xa0\r\n\t\x0b\x0c\x85\u2028\u2029]{2,}|[\xa0\r\n\t\x0b\x0c\x85\u2028\u2029]")
 _LINE_END_CHARS_RE = re.compile(r"[\r\n\t\x0b\x0c\x85\u2028\u2029]+")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _CSS_COMMENT_RE = re.compile(r"/\*.*?(?:\*/|\Z)", re.DOTALL)
@@ -154,7 +158,7 @@ class TextBudget:
 def _clean_inline(text: str) -> str:
     if not text:
         return ""
-    return _WHITESPACE_RE.sub(" ", _LINE_END_CHARS_RE.sub(" ", text.replace("\xa0", " "))).strip()
+    return _UNTIDY_SPACE_RE.sub(" ", text).strip()
 
 
 def _sanitize_note_text(text: str, max_len: int = MAX_NOTE_CHARS) -> str:
@@ -381,7 +385,7 @@ class _XlsxSheets:
     def rows(self, stream: Any) -> Iterator[tuple[int, Any]]:
         """Yield each row's number and element. A row is gone once the next one is asked for."""
         data = None
-        number = held = 0
+        number = held = depth = 0
         names: set[str] = set()
         for event, elem in ET.iterparse(stream, events=("start", "end")):
             if event == "start":
@@ -392,14 +396,20 @@ class _XlsxSheets:
                 held += 1 + len(elem.tag) // 64
                 if held > MAX_XLSX_ROW_ELEMENTS or len(names) > MAX_XLSX_NAMES:
                     raise UnsafeArchiveError("XLSX file has too much content to read safely. Split it and add the parts.")
-                if data is None and _xml_local_name(elem.tag) == "sheetData":
+                if data is not None:
+                    depth += 1
+                elif _xml_local_name(elem.tag) == "sheetData":
                     data = elem
             elif elem is data:
                 return  # What follows the cells is not text, and some of it is costly to read.
-            elif data is not None and _xml_local_name(elem.tag) == "row":
-                stated = elem.get("r")
-                number = int(float(stated)) if stated else number + 1
-                yield number, elem
+            elif data is not None:
+                depth -= 1
+                if depth:
+                    continue  # Only what stands directly in the sheet can be let go of.
+                if _xml_local_name(elem.tag) == "row":
+                    stated = elem.get("r")
+                    number = int(float(stated)) if stated else number + 1
+                    yield number, elem
                 data.clear()
                 held = 0
                 if self.spent:
@@ -726,7 +736,8 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                             for row in table._tbl.tr_lst:
                                 if budget.exhausted:
                                     break
-                                cells = [budget.cap_cell(" ".join(_frame_lines(_Cell(cell, table).text_frame))) for cell in row.tc_lst]
+                                # Asking an empty cell for its text would add some to the slide.
+                                cells = [budget.cap_cell(" ".join(_frame_lines(_Cell(cell, table).text_frame))) if cell.txBody is not None else "" for cell in row.tc_lst]
                                 if (row_text := " | ".join(cells)).strip(" |"):
                                     _add_body(row_text)
                         elif shape.has_text_frame:
@@ -882,6 +893,8 @@ class _PlainHTMLParser(HTMLParser):
             if (attribute := _ATTRIBUTE_RE.match(rawdata, position)) is None:
                 break
             if attribute["name"].lower() in {"hidden", "style"}:
+                if attribute[0].count("&") > MAX_HTML_TAG_PARTS:
+                    raise ValueError(_LONG_TAG)
                 kept.append(attribute[0].strip("/ \t\n\r\f"))
             position = attribute.end()
         else:
@@ -1250,21 +1263,28 @@ class _HeaderLimits:
         self.work = self.count = 0
         self.notes: list[str] = []
 
-    def bounded(self, name: str, value: str) -> str:
-        """Shorten one raw header, and count it towards the limit of the file."""
+    def bounded(self, name: str, value: str) -> tuple[str, bool]:
+        """Shorten one raw header, and count it towards the limit of the file. Also says whether to read it plainly."""
         longest = next(chars for spent, chars in _EML_HEADER_STEPS if self.work >= spent)
         if name.lower().startswith("content-"):
             longest = max(longest, 1_000)  # What a part is matters more than a long list of names.
+        # Coded letters are looked for line by line, which takes time with the square of a line.
+        plainly = len(value) > longest and name.lower() in _EML_PLAIN_HEADERS and (
+            "=?" not in value or max(map(len, value.splitlines())) <= MAX_EML_CODED_LINE_CHARS
+        )
+        if plainly:
+            longest = MAX_EML_PLAIN_HEADER_CHARS
         if len(value) > longest:
-            cut = max(value.rfind(mark, longest - longest // 4, longest) for mark in " ,;\n")
-            value = value[: cut if cut > 0 else longest]
+            marks = (",;", " \n") if name.lower() in {"from", "to", "cc"} else (" ,;\n",)  # Not inside an address.
+            cuts = (max(value.rfind(mark, longest - longest // 4, longest) for mark in group) for group in marks)
+            value = value[: next((cut for cut in cuts if cut > 0), longest)]
             label = {"subject": "Subject ", "from": "From ", "to": "To ", "cc": "Cc "}.get(name.lower(), "")
             if (note := f"A very long {label}header of this email was shortened") not in self.notes:
                 self.notes.append(note)
-        self.work += 10 + len(value) + len(value) ** 2 // 6_000
+        self.work += 10 + (len(value) // 50 if plainly else len(value) + len(value) ** 2 // 6_000)
         if self.work > MAX_EML_HEADER_WORK:
             raise _UnsafeEmailError("EML file has too many long headers to read safely.")
-        return value
+        return value, plainly
 
 
 class _BoundedPolicy(email_policy.EmailPolicy):
@@ -1278,9 +1298,9 @@ class _BoundedPolicy(email_policy.EmailPolicy):
         limits, parse = _HeaderLimits(), super().header_fetch_parse
 
         def _read(name: str, value: str) -> str:
-            value = limits.bounded(name, value)
+            value, plainly = limits.bounded(name, value)
             try:
-                return parse(name, value)
+                return _decode_raw_header(value) if plainly else parse(name, value)
             except Exception:  # Some broken headers end the standard reader, for example with too many brackets.
                 return _decode_raw_header(value)
 
@@ -1321,7 +1341,7 @@ def _extract_email_headers(
             values = []
         if not values:
             try:
-                raws = [limits.bounded(k, raw) for k, raw in msg.raw_items() if k.lower() == name.lower()]
+                raws = [limits.bounded(k, raw)[0] for k, raw in msg.raw_items() if k.lower() == name.lower()]
                 values = [c for raw in raws if (c := _decode_raw_header(raw))]
             except _UnsafeEmailError:
                 raise
