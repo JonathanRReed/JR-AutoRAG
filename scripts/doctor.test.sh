@@ -55,6 +55,7 @@ required = {
     "api_dependencies",
     "ocr_tesseract",
     "ocr_poppler",
+    "pdf_darkline",
     "port_api",
     "port_web",
     "data_dir",
@@ -179,4 +180,41 @@ with open(sys.argv[1], encoding="utf-8") as handle:
     payload = json.load(handle)
 checks = {item["id"]: item for item in payload["checks"]}
 assert checks["watch_dirs"]["status"] == "warn", checks["watch_dirs"]
+PY
+
+# Darkline check warns on a bad checksum in tools/darkline and passes with AUTORAG_DARKLINE_PATH.
+dl_data_dir="${TMP_DIR}/dl-data"
+mkdir -p "${dl_data_dir}/tools"
+printf '#!/bin/sh\necho fake\n' > "${dl_data_dir}/tools/darkline"
+chmod +x "${dl_data_dir}/tools/darkline"
+dl_bad_json="${TMP_DIR}/doctor-darkline-bad.json"
+JR_DOCTOR_SKIP_PROVIDERS=1 \
+  JR_DATA_DIR="${dl_data_dir}" \
+  run_doctor "${dl_bad_json}" --json
+exit_matches_report "${dl_bad_json}"
+python3 - "${dl_bad_json}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    payload = json.load(handle)
+checks = {item["id"]: item for item in payload["checks"]}
+assert checks["pdf_darkline"]["status"] == "warn", checks["pdf_darkline"]
+assert "checksum" in checks["pdf_darkline"]["message"].lower()
+PY
+
+dl_override_json="${TMP_DIR}/doctor-darkline-override.json"
+JR_DOCTOR_SKIP_PROVIDERS=1 \
+  AUTORAG_DARKLINE_PATH="${dl_data_dir}/tools/darkline" \
+  run_doctor "${dl_override_json}" --json
+exit_matches_report "${dl_override_json}"
+python3 - "${dl_override_json}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    payload = json.load(handle)
+checks = {item["id"]: item for item in payload["checks"]}
+assert checks["pdf_darkline"]["status"] == "pass", checks["pdf_darkline"]
+assert "AUTORAG_DARKLINE_PATH" in checks["pdf_darkline"]["message"]
 PY

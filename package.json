@@ -19,6 +19,7 @@
     "dev": "bun --hot src/index.ts",
     "dev:all": "bash ./scripts/dev.sh",
     "api:sync": "uv sync --project api --all-groups --extra ml",
+    "pdf:sync": "python3 scripts/sync-darkline.py",
     "api:test": "cd api && uv run pytest",
     "api:lint": "cd api && uv run ruff check app tests",
     "start": "NODE_ENV=production bun src/serve.ts",
