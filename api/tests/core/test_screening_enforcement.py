@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import re
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -588,11 +589,12 @@ async def test_raptor_summary_of_replaced_text_is_not_used(tmp_path):
     orchestrator._retrieval = HybridRetrievalEngine.__new__(HybridRetrievalEngine)
     orchestrator._document_trees = {"desk": tree}
     orchestrator._artifact_source_digests = {"desk": content_sha256(ORDINARY_TEXT)}
+    found = [SimpleNamespace(doc_id="desk")]
 
-    assert await orchestrator._retrieve_with_raptor(QUESTION, None, [])
+    assert await orchestrator._retrieve_with_raptor(QUESTION, None, found)
 
     store.upsert(Document(id="desk", title="Service desk guide", text=ORDINARY_TEXT + " Updated.", metadata={}))
-    assert await orchestrator._retrieve_with_raptor(QUESTION, None, []) == []
+    assert await orchestrator._retrieve_with_raptor(QUESTION, None, found) == []
 
 
 @pytest.mark.asyncio

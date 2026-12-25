@@ -476,6 +476,9 @@ class _UnlessDeletedWriter:
         return call
 
 
+_OVERVIEWS_WHEN_NOTHING_FOUND = 5
+
+
 class Orchestrator:
     """Agentic RAG orchestrator with iterative retrieval and self-correction.
 
@@ -931,41 +934,34 @@ class Orchestrator:
         document_ids: list[str] | None,
         base_chunks: list,
     ) -> list:
-        """RAPTOR-style retrieval: add overview summaries to leaf chunks.
+        """Overviews of the documents that ``base_chunks`` come from, never of the whole library.
 
-        Retrieves high-level summaries from document hierarchy trees
-        to provide context alongside granular chunks.
+        "What is this about?" shares no word with any document. When nothing was found, the newest few speak for the library.
         """
-        from .gatherer import EvidenceChunk
-        enhanced_chunks = []
-
-        for doc_id, tree in self._document_trees.items():
-            if document_ids and doc_id not in document_ids:
-                continue
-
-            root = tree.get_node(tree.root_id)
-            if root and root.summary:
-                enhanced_chunks.append(EvidenceChunk(
-                    id=f"{doc_id}_overview",
-                    title=f"{root.title} (Overview)",
-                    snippet=root.summary,
-                    score=0.85,
-                    doc_id=doc_id,
-                ))
-
-            for child_id in root.children[:2] if root else []:
-                child = tree.get_node(child_id)
-                if child and child.summary:
-                    enhanced_chunks.append(EvidenceChunk(
-                        id=f"{doc_id}_{child_id}_summary",
-                        title=f"{child.title} (Summary)",
-                        snippet=child.summary,
-                        score=0.75,
-                        doc_id=doc_id,
-                    ))
-
+        allowed = {doc_id: tree for doc_id, tree in self._document_trees.items() if not document_ids or doc_id in document_ids}
         # Summaries derive from one document and share its standing.
-        return self._screen_derived(enhanced_chunks)
+        if found := dict.fromkeys(chunk.doc_id for chunk in base_chunks):
+            return self._screen_derived([part for doc_id in found if doc_id in allowed for part in self._overviews(doc_id, allowed[doc_id])])
+        newest: list[list] = []
+        for doc_id in reversed(allowed):
+            if passed := self._screen_derived(self._overviews(doc_id, allowed[doc_id])):
+                newest.append(passed)
+            if len(newest) == _OVERVIEWS_WHEN_NOTHING_FOUND:
+                break
+        return [part for parts in reversed(newest) for part in parts]
+
+    def _overviews(self, doc_id: str, tree: Any) -> list:
+        from .gatherer import EvidenceChunk
+
+        root = tree.get_node(tree.root_id)
+        if root is None:
+            return []
+        nodes = [(root, "overview", "Overview", 0.85)]
+        nodes += [(tree.get_node(child_id), f"{child_id}_summary", "Summary", 0.75) for child_id in root.children[:2]]
+        return [
+            EvidenceChunk(id=f"{doc_id}_{part}", title=f"{node.title[:200]} ({kind})", snippet=node.summary, score=score, doc_id=doc_id)
+            for node, part, kind, score in nodes if node and node.summary
+        ]
 
     def _normalize_graph_scope(self, document_ids: list[str] | None) -> tuple[str, ...] | None:
         """Return a stable GraphRAG document scope, or None for all documents.
@@ -2494,13 +2490,9 @@ class Orchestrator:
 
         rerank_enabled = False
 
-        cfg_use_raptor = bool(getattr(cfg_retrieval, "raptor", False))
         cfg_use_graph = bool(getattr(cfg_retrieval, "graph", False))
-        base_use_raptor = (
-            learned_route.decision == RouteDecision.RAPTOR
-            or cfg_use_raptor
-            or (budget_plan.use_raptor and bool(self._document_trees))
-        )
+        # Only the setting switches overviews on, or a search that found nothing. They cost time and letters in every call to the model.
+        base_use_raptor = bool(getattr(cfg_retrieval, "raptor", False))
         base_use_graph = (
             learned_route.decision == RouteDecision.GRAPH
             or cfg_use_graph
@@ -2847,13 +2839,10 @@ class Orchestrator:
                     step.dense_k = int(step.dense_k * widen_factor)
                     step.sparse_k = int(getattr(step, 'sparse_k', step.dense_k) * widen_factor)
                 iteration_details["new_dense_k"] = plan.steps[0].dense_k if plan.steps else 0
-                if not use_raptor and self._document_trees:
-                    use_raptor = True
-                    iteration_details["policy_enable_raptor"] = True
                 if not use_graph and self._graph_rag is not None:
                     use_graph = True
                     iteration_details["policy_enable_graph"] = True
-                if self._document_trees and iteration_details.get("raptor_chunks_added") is None:
+                if (use_raptor or not iteration_chunks) and self._document_trees and iteration_details.get("raptor_chunks_added") is None:
                     try:
                         raptor_chunks = await self._retrieve_with_raptor(
                             current_query, document_ids, iteration_chunks
