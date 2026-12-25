@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import codecs
 import io
 import re
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from collections.abc import Callable
 from pathlib import PurePosixPath
 
 MAX_ARCHIVE_MEMBERS = 2048
@@ -35,6 +37,9 @@ _SHARED_STRING = re.compile(rb"<(?:[^<>\s/]+:)?SI[\s/>]")
 _LONG_NAMESPACE = re.compile(
     rb"""(?<=\s)XMLNS(?::[^\s=<>"']{200}|(?::[^\s=<>"']{0,199})?(?:\s{100}|\s{0,99}=(?:\s{100}|\s{0,99}(?:"[^"<]{200}|'[^'<]{200}))))"""
 )
+# One of half that length is read, but what stands in the same part then counts for more.
+_LONGER_NAMESPACE = re.compile(rb"""(?<=\s)XMLNS(?::[^\s=<>"']{0,199})?\s{0,99}=\s{0,99}(?:"[^"<]{100}|'[^'<]{100})""")
+LONGER_NAMESPACE_WEIGHT = 3
 _LONG_NAMESPACE_CARRY = 700  # More than the pattern can span, for one that stands across two pieces.
 # In other encodings the scan below would not see the elements. Office writes UTF-8 or UTF-16.
 _XML_START = re.compile(rb"""[\s\xef\xbb\xbf\xff\xfe]*(?:<\?XML([^>]*)\?>|<(?!\?XML))""")
@@ -75,6 +80,28 @@ def _is_readable_xml(start: bytes) -> bool:
     return stated is None or _READABLE_ENCODING.fullmatch(stated[1]) is not None
 
 
+def _wide_encoding(start: bytes) -> str | None:
+    """The encoding of a part that spends two or four bytes on every sign, told as XML readers tell it."""
+    if start.startswith((codecs.BOM_UTF32_LE, b"<\0\0\0")):
+        return "utf-32-le"
+    if start.startswith((codecs.BOM_UTF32_BE, b"\0\0\0<")):
+        return "utf-32-be"
+    if start.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return "utf-16-le" if start.startswith(codecs.BOM_UTF16_LE) else "utf-16-be"
+    return "utf-16-be" if start[:1] == b"\0" else "utf-16-le" if start[1:2] == b"\0" else None
+
+
+def _one_byte_signs(start: bytes) -> Callable[[bytes], bytes]:
+    """How to turn the pieces of a part into text where a sign such as ``<`` is always that one byte.
+
+    In UTF-16 half of an ordinary letter can look like a quote or a space, so dropping the zero bytes is not enough.
+    """
+    if (encoding := _wide_encoding(start)) is None:
+        return lambda piece: piece.replace(b"\x00", b"")
+    decoder = codecs.getincrementaldecoder(encoding)("replace")
+    return lambda piece: decoder.decode(piece).encode("utf-8", "replace").replace(b"\x00", b"")
+
+
 def _scan_archive_member(
     member_file,
     *,
@@ -92,6 +119,8 @@ def _scan_archive_member(
     """
     carry = b""
     member_read = nodes = since_tag = 0
+    weight = 1
+    plainly: Callable[[bytes], bytes] | None = None
     while chunk := member_file.read(XML_SCAN_CHUNK_BYTES):
         member_read += len(chunk)
         if member_read > MAX_ARCHIVE_MEMBER_BYTES:
@@ -107,14 +136,16 @@ def _scan_archive_member(
                 f"{format_label} archive member exceeds the safe compression ratio."
             )
         if scan_xml:
-            # Stripping NUL bytes detects UTF-16/UTF-32 encoded DOCTYPE/ENTITY declarations too.
-            plain = chunk.replace(b"\x00", b"")
+            plainly = plainly or _one_byte_signs(chunk)
+            plain = plainly(chunk)
             nodes += plain.count(b"<") - plain.count(b"</") + plain.count(b"=")
             scanned = carry + plain.upper()
             if member_read == len(chunk) and not _is_readable_xml(scanned):
                 raise UnsafeArchiveError(f"{format_label} archive has a part in an unusual text encoding.")
             if _LONG_NAMESPACE.search(scanned):
                 raise UnsafeArchiveError(f"{format_label} archive has a namespace that is too long to read safely.")
+            if weight == 1 and _LONGER_NAMESPACE.search(scanned):
+                weight = LONGER_NAMESPACE_WEIGHT
             if any(marker in scanned for marker in FORBIDDEN_XML_MARKERS):
                 raise UnsafeArchiveError(
                     f"{format_label} archive contains a forbidden XML declaration."
@@ -130,7 +161,7 @@ def _scan_archive_member(
         raise UnsafeArchiveError(
             f"{format_label} archive member size does not match its header."
         )
-    return member_read, 0 if streamed else nodes
+    return member_read, 0 if streamed else nodes * weight
 
 
 def _part_kinds(archive: zipfile.ZipFile, members: list[tuple[zipfile.ZipInfo, str]]) -> dict[str, str] | None:
@@ -141,7 +172,7 @@ def _part_kinds(archive: zipfile.ZipFile, members: list[tuple[zipfile.ZipInfo, s
         return None
     with archive.open(member) as file:  # The size in the header may be a lie.
         raw = file.read(MAX_CONTENT_TYPES_BYTES + 1)
-    plain = raw.replace(b"\x00", b"")
+    plain = _one_byte_signs(raw)(raw)
     if len(raw) > MAX_CONTENT_TYPES_BYTES or b"<!" in plain.replace(b"<!--", b"") or _LONG_NAMESPACE.search(plain.upper()):
         return None
     try:

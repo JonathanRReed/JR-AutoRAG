@@ -197,12 +197,25 @@ def test_a_row_with_too_much_in_it_is_refused(monkeypatch: pytest.MonkeyPatch) -
             extract_xlsx_text(_workbook(sheet))
 
 
-def test_a_sheet_with_too_many_different_attribute_names_is_refused() -> None:
-    def cells(count: int) -> str:
-        return "<row><c><v>7</v></c>" + "".join(f'<c a{i}=""/>' for i in range(count)) + "</row>"
+def test_what_stands_under_a_longer_namespace_counts_for_more(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(archive_safety, "MAX_XML_TREE_NODES", 2_000)
 
-    assert extract_xlsx_text(_workbook(cells(9_000)))[0] == "Sheet: S1\n7"
-    for sheet in (cells(11_000), "<row " + " ".join(f'a{i}=""' for i in range(11_000)) + "/>"):
+    def book(length: int) -> bytes:
+        names = " ".join(f'p:a{i}=""' for i in range(1_000))
+        return _changed(_workbook("<row/>"), **{"xl__sharedStrings.xml": f'<sst xmlns="{MAIN}" xmlns:p="{"u" * length}" {names}/>'})
+
+    extract_xlsx_text(book(80))
+    with pytest.raises(UnsafeArchiveError, match="too much content"):
+        extract_xlsx_text(book(110))
+
+
+def test_a_sheet_with_too_many_different_names_is_refused() -> None:
+    def cells(count: int, cell: str) -> str:
+        return "<row><c><v>7</v></c>" + "".join(cell.format(i) for i in range(count)) + "</row>"
+
+    for cell in ('<c a{}=""/>', "<c{}/>"):
+        assert extract_xlsx_text(_workbook(cells(9_000, cell)))[0] == "Sheet: S1\n7"
+    for sheet in (cells(11_000, '<c a{}=""/>'), cells(11_000, "<c{}/>"), "<row " + " ".join(f'a{i}=""' for i in range(11_000)) + "/>"):
         with pytest.raises(UnsafeArchiveError, match="too much content"):
             extract_xlsx_text(_workbook(sheet))
 
@@ -256,6 +269,23 @@ def test_a_very_long_namespace_is_refused_wherever_it_stands() -> None:
     late = "<x>" + " " * (archive_safety.XML_SCAN_CHUNK_BYTES - 20) + '<a xmlns="' + "u" * 400 + '"/></x>'
     with pytest.raises(UnsafeArchiveError, match="namespace that is too long"):
         extract_xlsx_text(_changed(_workbook("<row/>"), **{"docProps__app.xml": late}))
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be"])
+def test_a_long_namespace_in_two_byte_text_is_refused_whatever_letters_stand_around_it(encoding: str) -> None:
+    long = "u" * 400
+    names = (f':a\u0120="{long}"', f'="{("u" * 100 + chr(0x122)) * 4}"', f'="{("u" * 100 + chr(0x13C)) * 4}"', f"='{('u' * 100 + chr(0x127)) * 4}'")
+    for start in ("", "\n"):
+        for name in names:
+            part = f"{start}<x xmlns{name}/>".encode(encoding)
+            with pytest.raises(UnsafeArchiveError, match="namespace that is too long"):
+                extract_xlsx_text(_changed(_workbook("<row/>"), **{"xl__styles.xml": part}))
+        # Also when it begins at the end of one piece of the scan.
+        late = f"{start}<x>{' ' * (archive_safety.XML_SCAN_CHUNK_BYTES // 2 - 30)}<a xmlns{names[0]}/></x>".encode(encoding)
+        with pytest.raises(UnsafeArchiveError, match="namespace that is too long"):
+            extract_xlsx_text(_changed(_workbook("<row/>"), **{"xl__styles.xml": late}))
+    honest = "<x>\u0120\u0122\u013c <!-- \u0127 --></x>".encode(encoding)
+    assert extract_xlsx_text(_changed(_workbook("<row><c><v>7</v></c></row>"), **{"docProps__app.xml": honest}))[0] == "Sheet: S1\n7"
 
 
 def test_a_part_in_an_encoding_that_hides_its_elements_is_refused() -> None:
