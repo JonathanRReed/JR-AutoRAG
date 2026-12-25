@@ -19,6 +19,10 @@ When the model was down, returned a blank reply, or was not configured during a 
 - **A damaged access file stops the API from starting.** The message names the file, which stays as it is, so you can repair it or put back a copy. While keys are required, each start logs how many documents have no rule and can be read by every key.
 - **A new document has its access rule before anyone can open it.** The rule used to be written after the document was indexed. A document added while all others are deleted keeps its rule.
 
+### Hiding personal data stays quick in long texts
+
+Every hidden value used to make a new copy of the whole text, so the time grew far faster than the text did. The values are now replaced in one pass. What is hidden has not changed.
+
 ### Provider keys stay where they belong
 
 - **A key is stored securely or not at all.** If secure storage failed, a key typed in the console was written to `config.json` as plain text, and nothing said so. Now the save is refused, the message says the key was not saved, and it names the environment variable you can use instead. A key that an older version left in `config.json` keeps working, moves to secure storage as soon as that works, and is named in the log until then. A key you type replaces it.
