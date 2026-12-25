@@ -115,9 +115,13 @@ def test_a_library_from_before_opens_without_embedding_anything_again(engine, mo
     new = engine()
     assert new.load_index()
     assert [chunk.text for _, chunk in new.get_chunk_records()] == passages and new._embedder.read == []
-    added = new._docs.add(title="Later", text="The new crane lifts twelve tons.", metadata={STORED_AS_READ: "true"})
+    added = new._docs.add(title="Later", text=(crane := "The new crane at the far end of the northern quay lifts twelve tons, twice as much as the crane that it replaced."), metadata={STORED_AS_READ: "true"})
     new.index_documents([added])
     assert len(new._embedder.read) == 1 and len(new._embeddings) == len(passages) + 1
+    assert new.save_index()
+    again = engine()
+    assert again.load_index() and again._embedder.read == []
+    assert [searched_text(chunk) for _, chunk in again.get_chunk_records()] == [*passages, f"Later\n{crane}"]
 
 
 def test_a_client_cannot_say_how_its_text_was_stored(engine):
