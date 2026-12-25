@@ -897,40 +897,55 @@ def test_shared_text_budget_caps_cells_and_documents_across_all_four_readers(
     assert BUDGET_EXCEEDED_NOTE in notes_eml
 
 
-def test_pptx_xml_part_and_total_limits_reject_before_opening(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(archive_safety, "MAX_PPTX_XML_PART_BYTES", 2048)
-    monkeypatch.setattr(archive_safety, "MAX_PPTX_TOTAL_XML_BYTES", 4096)
-
-    def _make_pptx_zip(parts: dict[str, bytes]) -> bytes:
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
-            zf.writestr("[Content_Types].xml", "<Types/>")
-            zf.writestr("ppt/presentation.xml", "<p:presentation/>")
-            for name, data in parts.items():
-                zf.writestr(name, data)
-        return buf.getvalue()
-
-    for bad_part in (
-        "ppt/slides/slide1.xml",
-        "ppt/notesSlides/notesSlide1.xml",
-        "ppt/slideLayouts/slideLayout1.xml",
-    ):
-        with pytest.raises(UnsafeArchiveError, match="size limit"):
-            validate_pptx_archive(_make_pptx_zip({bad_part: b"<x>" + b"A" * 2100 + b"</x>"}))
-
-    # Each slide <= 2048 bytes, but 3 slides exceed 4096 total
-    total_bad = _make_pptx_zip({
-        "ppt/slides/slide1.xml": b"<x>" + b"A" * 1600 + b"</x>",
-        "ppt/slides/slide2.xml": b"<x>" + b"B" * 1600 + b"</x>",
-        "ppt/slides/slide3.xml": b"<x>" + b"C" * 1600 + b"</x>",
-    })
-    with pytest.raises(UnsafeArchiveError, match="total size limit"):
-        validate_pptx_archive(total_bad)
+def _stored_zip(required_member: str, parts: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        for name, data in {required_member: b"<root/>", **parts}.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
 
 
-def test_xlsx_opens_workbook_once_and_enforces_shared_strings_limit(
+@pytest.mark.parametrize(
+    ("validate", "required", "parts"),
+    [
+        (validate_pptx_archive, "ppt/presentation.xml", ("ppt/slides/slide1.xml", "ppt/notesSlides/notesSlide1.xml")),
+        (validate_pptx_archive, "ppt/presentation.xml", ("ppt/diagrams/data1.xml", "ppt/slides/_rels/slide1.xml.rels")),
+        (validate_xlsx_archive, "xl/workbook.xml", ("xl/styles.xml", "xl/sharedStrings.xml")),
+        (archive_safety.validate_docx_archive, "word/document.xml", ("word/footnotes.xml", "word/styles.xml")),
+    ],
+)
+def test_office_files_are_limited_by_elements_and_not_by_plain_size(monkeypatch, validate, required, parts) -> None:
+    monkeypatch.setattr(archive_safety, "MAX_XML_TREE_NODES", 1000)
+    long_text = b"<x>" + b"plain words " * 50_000 + b"</x>"
+    validate(_stored_zip(required, dict.fromkeys(parts, long_text)))
+    validate(_stored_zip(required, dict.fromkeys(parts, b"<x>" + b"<y></y>" * 400 + b"</x>")))
+    for crowded in (b"<y/>" * 600, b'<y a="" b=""/>' * 200, "<y/>".encode("utf-16-le") * 600):
+        with pytest.raises(UnsafeArchiveError, match="too much content"):
+            validate(_stored_zip(required, dict.fromkeys(parts, b"<x>" + crowded + b"</x>")))
+    monkeypatch.setattr(archive_safety, "MAX_XML_TREE_BYTES", 1000)
+    with pytest.raises(UnsafeArchiveError, match="too much content"):
+        validate(_stored_zip(required, dict.fromkeys(parts, long_text)))
+
+
+def test_worksheets_do_not_count_but_shared_strings_put_there_do(monkeypatch) -> None:
+    monkeypatch.setattr(archive_safety, "MAX_XML_TREE_NODES", 1000)
+    rows = b"<worksheet>" + b'<c r="A1"><f t="shared" si="0"/><is><t>a</t></is></c>' * 2000 + b"</worksheet>"
+    validate_xlsx_archive(_stored_zip("xl/workbook.xml", {"xl/worksheets/sheet1.xml": rows}))
+    for item in (b"<si/>", b"<x:si><t/></x:si>"):
+        with pytest.raises(UnsafeArchiveError, match="too much content"):
+            validate_xlsx_archive(_stored_zip("xl/workbook.xml", {"xl/worksheets/s.xml": b"<sst>" + item * 2000 + b"</sst>"}))
+
+
+def test_a_deck_with_many_photos_and_a_long_report_are_accepted() -> None:
+    photos = {f"ppt/media/image{i}.jpg": bytes(12 * 1024 * 1024) for i in range(8)}
+    validate_pptx_archive(_stored_zip("ppt/presentation.xml", photos))
+    # About 700 pages as Word writes them: a run with its properties per few words.
+    page = b'<w:p w:rsidR="00A1"><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t>' + b"some words " * 8 + b"</w:t></w:r></w:p>"
+    archive_safety.validate_docx_archive(_stored_zip("word/document.xml", {"word/body.xml": page * 35 * 700}))
+
+
+def test_xlsx_opens_workbook_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Single workbook load even with uncached formulas
@@ -954,16 +969,6 @@ def test_xlsx_opens_workbook_once_and_enforces_shared_strings_limit(
     assert load_calls == 1
     assert "10" in text
     assert "Sheet Calc has 1 formula with no saved value" in notes
-
-    # sharedStrings.xml size limit
-    monkeypatch.setattr(archive_safety, "MAX_XLSX_SHARED_STRINGS_BYTES", 1024)
-    big_ss_buf = io.BytesIO()
-    with zipfile.ZipFile(big_ss_buf, "w", compression=zipfile.ZIP_STORED) as zf:
-        zf.writestr("[Content_Types].xml", "<Types/>")
-        zf.writestr("xl/workbook.xml", "<workbook/>")
-        zf.writestr("xl/sharedStrings.xml", b"<sst>" + b"a" * 1200 + b"</sst>")
-    with pytest.raises(UnsafeArchiveError, match="sharedStrings.xml"):
-        validate_xlsx_archive(big_ss_buf.getvalue())
 
 
 def test_non_text_codecs_do_not_raise_lookup_error_and_are_noted() -> None:
@@ -1683,54 +1688,10 @@ def test_spoofed_zip_header_size_refused_without_unbounded_read_or_500(tmp_path:
         assert "XLSX" in resp.json()["detail"]
 
 
-def test_memory_bounds_enforce_styles_diagrams_docx_eml_and_html_limits(
+def test_email_and_web_page_limits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Every sub-limit is strictly reachable below its parent cap
-    assert archive_safety.MAX_XLSX_STYLES_BYTES < archive_safety.MAX_ARCHIVE_MEMBER_BYTES
-    assert archive_safety.MAX_XLSX_SHARED_STRINGS_BYTES < archive_safety.MAX_ARCHIVE_MEMBER_BYTES
-    assert archive_safety.MAX_XLSX_WORKBOOK_BYTES < archive_safety.MAX_ARCHIVE_MEMBER_BYTES
-    assert archive_safety.MAX_PPTX_XML_PART_BYTES < archive_safety.MAX_PPTX_TOTAL_XML_BYTES
-    assert archive_safety.MAX_PPTX_TOTAL_XML_BYTES < archive_safety.MAX_ARCHIVE_UNCOMPRESSED_BYTES
-    assert archive_safety.MAX_DOCX_TOTAL_XML_BYTES < archive_safety.MAX_ARCHIVE_MEMBER_BYTES
-
-    def _stored_zip(entries: dict[str, bytes]) -> bytes:
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
-            for k, v in entries.items():
-                zf.writestr(k, v)
-        return buf.getvalue()
-
-    # 1. XLSX styles.xml cap
-    monkeypatch.setattr(archive_safety, "MAX_XLSX_STYLES_BYTES", 512)
-    big_styles = _stored_zip({
-        "[Content_Types].xml": b"<Types/>",
-        "xl/workbook.xml": b"<workbook/>",
-        "xl/styles.xml": b"<styleSheet>" + b"a" * 600 + b"</styleSheet>",
-    })
-    with pytest.raises(UnsafeArchiveError, match="styles.xml"):
-        validate_xlsx_archive(big_styles)
-
-    # 2. PPTX diagram XML is bounded under PPTX XML part & total limits
-    monkeypatch.setattr(archive_safety, "MAX_PPTX_XML_PART_BYTES", 512)
-    big_diagram = _stored_zip({
-        "[Content_Types].xml": b"<Types/>",
-        "ppt/presentation.xml": b"<p:presentation/>",
-        "ppt/diagrams/data1.xml": b"<dgm:dataModel>" + b"a" * 600 + b"</dgm:dataModel>",
-    })
-    with pytest.raises(UnsafeArchiveError, match="size limit"):
-        validate_pptx_archive(big_diagram)
-
-    # 3. DOCX total XML cap
-    monkeypatch.setattr(archive_safety, "MAX_DOCX_TOTAL_XML_BYTES", 512)
-    big_docx = _stored_zip({
-        "[Content_Types].xml": b"<Types/>",
-        "word/document.xml": b"<w:document>" + b"a" * 600 + b"</w:document>",
-    })
-    with pytest.raises(UnsafeArchiveError, match="DOCX XML"):
-        archive_safety.validate_docx_archive(big_docx)
-
-    # 4. EML part count cap and byte cap; HTML byte cap
+    # EML part count cap and byte cap; HTML byte cap
     monkeypatch.setattr(office_text, "MAX_EML_PARTS", 5)
     many_parts = (
         b'From: a@example.test\r\nSubject: Many\r\nMIME-Version: 1.0\r\n'
