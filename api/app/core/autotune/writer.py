@@ -15,7 +15,6 @@ from typing import Any
 
 from ..directive_detector import detect_assistant_directives
 from ..prompt_guard import ThreatLevel, get_prompt_guard
-from ..question_drafts import draft_questions
 from .job import Job
 from .model import LocalModel, Passage, text_of
 from .spans import (
@@ -295,26 +294,6 @@ async def write_pair(
         overlap=round(share(content_words(wording), content_words(" ".join(g.quote for g in golds))), 3),
         origin_document_id=a.origin_document_id, writer=model.name,
     )
-
-
-# --- without a model ---
-
-def pattern_questions(store: Any, sources: dict[str, Source], limit: int) -> list[Question]:
-    """The old sentence patterns. They copy the document's own words, which flatters keyword search."""
-    questions = []
-    for draft in draft_questions(store, lambda text: text, limit):
-        source = sources.get(draft["document_id"])
-        span = find_quote(source.text, draft["reference"]) if source else None
-        if source is None or span is None or not stands_alone(draft["question"]):
-            continue
-        quote = source.text[slice(*span)]
-        questions.append(Question(
-            text=draft["question"], style="natural", answer=quote, fact_id=uuid.uuid4().hex, split="",
-            gold=[Gold(0, source.id, quote)],
-            overlap=round(share(content_words(draft["question"]), content_words(quote)), 3),
-            origin_document_id=source.id, writer="patterns",
-        ))
-    return questions
 
 
 def not_repeated(new: Iterable[Question], existing: Iterable[Question]) -> list[Question]:

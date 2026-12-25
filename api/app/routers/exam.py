@@ -132,7 +132,6 @@ def overview(exam: Exam = Depends(get_exam)) -> ExamOverview:
     sealed = [q for q in active if q.split == "sealed" and q.answerable]
     sealed_documents = len(set(clusters(sealed)))
     short_of = too_small(len(sealed), sealed_documents) or ""
-    weak = any(q.writer == "patterns" for q in active)
     runs = exam.store.runs()
     calls = exam.store.get("model_calls", 0)
     written = sum(q.source != "user" for q in everything)
@@ -154,10 +153,10 @@ def overview(exam: Exam = Depends(get_exam)) -> ExamOverview:
         sealed=SealedState(
             answerable=len(sealed), documents=sealed_documents,
             uses_left=max(0, SEALED_USES - len(exam.store.get("sealed_uses", []))),
-            ready=not short_of and not weak,
-            short_of=short_of or ("Questions from sentence patterns cannot prove a change." if weak else ""),
+            ready=not short_of,
+            short_of=short_of,
         ),
-        weak=weak, model=name, model_note=model_note, model_calls=calls,
+        model=name, model_note=model_note, model_calls=calls,
         model_seconds=round(exam.store.get("model_seconds", 0), 1),
         model_calls_per_question=round(calls / written, 2) if written and calls else None,
         passages_skipped=exam.store.skipped_passages(), settings=ExamSettings(**exam.settings()),
@@ -172,7 +171,7 @@ def overview(exam: Exam = Depends(get_exam)) -> ExamOverview:
 @router.post("/build", response_model=JobView, status_code=202)
 def build(payload: BuildRequest, request: Request, exam: Exam = Depends(get_exam)) -> JobView:
     with _told_plainly():
-        job = exam.build(payload.target, payload.minutes, payload.use_model)
+        job = exam.build(payload.target, payload.minutes)
     audit_trail.record(request, AuditAction.EVAL_RUN, {"kind": "exam_build", "job_id": job.id, "target": payload.target})
     return _job(job)
 

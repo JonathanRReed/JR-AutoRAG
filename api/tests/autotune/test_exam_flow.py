@@ -95,15 +95,16 @@ def test_a_cloud_model_is_never_used(container, monkeypatch):
     fill(container, 6)
     use_provider(container, "https://api.openai.com/v1", "hybrid")
     monkeypatch.setattr(container.orchestrator, "build_provider", lambda config: pytest.fail("the cloud model was built"))
-    job = finish(container.exam.build(20))
-    assert "own machine" in job.message
-    assert {q.writer for q in container.exam.store.questions()} <= {"patterns"}
+    with pytest.raises(ExamError, match="own machine"):
+        container.exam.build(20)
+    assert container.exam.store.questions(status=None) == []
 
 
-def test_without_a_model_the_exam_is_simple_and_says_so(container):
+def test_without_a_model_the_exam_says_so_in_one_sentence(container):
     fill(container, 6)
-    job = finish(container.exam.build(20))
-    assert "suggest a change, not prove one" in job.message and job.model_calls == 0
+    with pytest.raises(ExamError, match=r"^No answering model is set up\.$"):
+        container.exam.build(20)
+    assert container.exam.store.questions(status=None) == []
 
 
 def test_only_affected_questions_are_searched_again_and_losses_are_named(built, model: FakeModel, monkeypatch):

@@ -43,7 +43,6 @@ from .writer import (
     answers_from,
     linked_pairs,
     not_repeated,
-    pattern_questions,
     sample_passages,
     write,
     write_pair,
@@ -120,9 +119,13 @@ class Exam:
         jobs.start(job, work, finished)
         return job
 
-    def build(self, target: int = 150, minutes: float = 60, use_model: bool = True) -> Job:
-        ready_for_exam(self._container, self._container.config_store.read())
-        return self._start("build", minutes, lambda job: self._build(job, target, use_model))
+    def build(self, target: int = 150, minutes: float = 60) -> Job:
+        config = self._container.config_store.read()
+        ready_for_exam(self._container, config)
+        model, why_not = self._model(config)
+        if model is None:
+            raise ExamError(why_not)
+        return self._start("build", minutes, lambda job: self._build(job, target))
 
     def check(self, *, answers: bool = False, write_new: bool = False, use_model: bool = True,
               minutes: float = 30, trigger: str = "you") -> Job:
@@ -300,7 +303,7 @@ class Exam:
 
     # --- building ---
 
-    async def _build(self, job: Job, target: int, use_model: bool) -> str:
+    async def _build(self, job: Job, target: int) -> str:
         config = self._container.config_store.read()
         job.step("Reading your documents")
         sources = self.sources()
@@ -310,30 +313,15 @@ class Exam:
         self._follow(sources)
         if first_time:
             self.store.set("changes", {})  # Nothing changed for an exam that does not exist yet.
-        model, why_not = self._model(config, use_model)
+        model, why_not = self._model(config)
         if model is None:
-            return self._build_from_patterns(sources, target, why_not)
-        for q in self.store.questions(status=None):
-            if q.writer == "patterns" and q.source == "machine":
-                self.store.delete_question(q.id)
+            raise ExamError(why_not)
         searcher = Bench(self._container, config).searcher(Setup("current", ""), job)
         await self._recheck_refusals(job, searcher, model_decider(model), [])
         await self._write_until(job, model, searcher, sources, target)
         await self._write_pairs(job, model, sources, round(target * PAIR_SHARE))
         counts = self._counts()
         return f"Your exam has {counts['answerable']} questions to answer and {counts['unanswerable']} to refuse."
-
-    def _build_from_patterns(self, sources: dict[str, Source], target: int, why_not: str) -> str:
-        existing = self.store.questions(status=None)
-        if any(q.writer not in ("", "patterns") for q in existing):
-            return f"{why_not} The questions you already have were kept and none were added."
-        fresh = [q for q in pattern_questions(self._container.document_store, sources, target)
-                 if not self._private(f"{q.text} {q.answer}")]
-        saved = self._save_new(fresh, existing)
-        return (
-            f"{why_not} Wrote {saved} simple questions from sentence patterns instead. They copy your documents' own "
-            "words, so they can only suggest a change, not prove one."
-        )
 
     def _save_new(self, questions: Sequence[Question], existing: Iterable[Question]) -> int:
         kept = not_repeated(questions, existing)
@@ -745,7 +733,6 @@ class Exam:
             raise ExamError(f"Tuning needs at least {MIN_PRACTICE} practice questions and there are {len(practice)}. "
                             "Build a larger exam first.")
         model, why_not = self._model(config)
-        weak = any(q.writer == "patterns" for q in questions)
         state = self._state_key(config)
         key = _digest(state, sorted((q.id, q.text, q.answer) for q in questions), model is not None)
         run = self._open_tuning(job, key, questions)
@@ -789,13 +776,12 @@ class Exam:
         on_practice = compare(scores["current"], scores[challenger.id], groups, alpha=ALPHA / SEALED_USES)
         answerable = [q for q in sealed if q.answerable]
         small = too_small(len(answerable), len(set(clusters(answerable))), cheaper=cheaper)
-        if weak or small:
-            why = "The questions came from sentence patterns, which favour keyword search." if weak else small
+        if small:
             return self._finish_tuning(
                 job, run, Verdict.NOT_PROVEN,
-                f"{challenger.label} looks better on practice questions, but this is a suggestion, not proof. {why}"
+                f"{challenger.label} looks better on practice questions, but this is a suggestion, not proof. {small}"
                 if on_practice.gain > 0 else
-                f"{challenger.label} is faster and about as good on practice questions, but that is not proof. {why}",
+                f"{challenger.label} is faster and about as good on practice questions, but that is not proof. {small}",
                 on_practice, "practice", practice, scores, challenger)
         return await self._open_sealed(job, run, bench, setups[0], challenger, cheaper, sealed, model, decider)
 

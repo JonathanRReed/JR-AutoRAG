@@ -19,7 +19,6 @@ class _Request(BaseModel):
 class BuildRequest(_Request):
     target: int = Field(default=150, ge=10, le=600, description="Questions the exam should hold when it is done.")
     minutes: float = Field(default=60, gt=0, le=720)
-    use_model: bool = Field(default=True, description="Off writes simple questions from sentence patterns.")
 
 
 class RunRequest(_Request):
@@ -125,7 +124,6 @@ class SealedState(BaseModel):
 class ExamOverview(BaseModel):
     counts: Counts
     sealed: SealedState
-    weak: bool = Field(description="Some questions came from sentence patterns, so results can only suggest a change.")
     model: str | None
     model_note: str
     model_calls: int = Field(description="Calls to the local model since the exam was started.")

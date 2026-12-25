@@ -260,15 +260,3 @@ def test_without_refusals_or_with_a_loss_on_the_users_questions_nothing_is_prove
     assert decide(strong, false_answers=fine, user=compare([1.0, 0.5], [0.5, 0.5]))[0] is Verdict.NOT_PROVEN
     small = compare([0.2] * 59, [0.9] * 59, list(range(59)))
     assert decide(small, false_answers=fine)[0] is Verdict.NOT_PROVEN
-
-
-def test_pattern_questions_only_ever_suggest(scripted, model: FakeModel):
-    container, script = scripted
-    store = container.exam.store
-    q = store.questions()[0]
-    q.writer = "patterns"
-    store.save([q])
-    script["place"] = lambda setup, q: 1 if setup == "deeper" else 3
-    run = tune(container)
-    assert run["verdict"] == "not_proven" and "suggestion, not proof" in run["reason"]
-    assert store.get("sealed_uses", []) == []
