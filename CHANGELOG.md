@@ -12,6 +12,15 @@ When the model was down, returned a blank reply, or was not configured during a 
 - **Optimize says what happened.** The latest-run card shows "x of y questions answered" for any partly answered run, the client-readiness card explains missing answers, and answer scores show "Unscored" when no questions were answered.
 - **Comparing two runs skips answer scores when either run has unanswered questions.** `citation_coverage`, `faithfulness` and `completeness` are `null` with no answer regression or gain, and `not_compared` gives the reason and each run's unanswered count. Search scores (`recall_at_k`, `mrr`, `ndcg`) are still compared. For an older saved run without `answered_count`, unanswered questions are counted from its saved case results when present; otherwise it is compared as before.
 
+### Provider keys stay where they belong
+
+- **A key is stored securely or not at all.** If secure storage failed, a key typed in the console was written to `config.json` as plain text, and nothing said so. Now the save is refused, the message says the key was not saved, and it names the environment variable you can use instead. A key that an older version left in `config.json` keeps working, moves to secure storage as soon as that works, and is named in the log until then. A key you type replaces it.
+- **Saved keys can be removed.** Settings lists the keys the server holds, by name and never by value, with a Remove button. The key is deleted from the keychain, the vault and `config.json`, and the running provider, and search with an OpenAI embedding model, stop using it at once. An empty key field still means "keep the saved one". `GET /config/provider-keys` and `DELETE /config/provider-keys/{name}` do the same, for admin keys.
+- **An old key is not lost by accident.** While secure storage is broken, a change that would delete a provider's only key still in `config.json` is refused, with the way out. If the file holds two different keys for one provider, only one of them is kept. If removing a key fails half-way, the key stays in the list so you can try again.
+- **Search by meaning comes back with the key.** Documents added while the OpenAI key was missing are indexed when you save a working key again, without a restart. If you saved a wrong key first, restart the API after saving the right one.
+- **A provider card sends only its own key.** Applying Ollama Cloud or OpenRouter with an empty key field now keeps the key saved for that provider.
+- **A failed write no longer damages the vault.** It is written beside the old file and moved into place. `cryptography`, which it needs, is now a declared dependency.
+
 ### The web server serves the console and nothing else
 
 - **It answers only this computer.** `bun start` and `bun dev` now listen on `127.0.0.1`. They used to listen on every network address. To open the console from another computer, set `WEB_HOST=0.0.0.0`. The web container sets it itself; its port is still published to this computer only.
