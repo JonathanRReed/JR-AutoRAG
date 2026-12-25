@@ -10,6 +10,9 @@ const about = (seconds: number | null) => {
   return `It takes about ${minutes} ${minutes === 1 ? "minute" : "minutes"}.`;
 };
 
+/** A request that fails sooner never reached the app, so no rebuild is running. */
+const REFUSED_WITHIN_MS = 3_000;
+
 /** Offers one rebuild when an older version made the search index. Nothing starts by itself. */
 export function OlderIndexNote({ baseUrl, apiKey, onRebuilt }: { baseUrl: string; apiKey: string; onRebuilt?: () => void }) {
   const [seconds, setSeconds] = useState<number | null>(null);
@@ -39,19 +42,25 @@ export function OlderIndexNote({ baseUrl, apiKey, onRebuilt }: { baseUrl: string
 
   const outcome = useRef<HTMLParagraphElement>(null);
   const over = state === "done" || state === "unsure";
-  // The button is gone then, and with it the place of the keyboard.
+  // If the keyboard was on the button, its place is gone now. If someone is typing elsewhere, it stays there.
   useEffect(() => {
-    if (over) outcome.current?.focus();
+    if (over && document.activeElement === document.body) outcome.current?.focus({ preventScroll: true });
   }, [over]);
 
   const rebuild = async () => {
     if (state === "working") return;
     setState("working");
     setProblem("");
+    const started = Date.now();
     const answer = await fetch(buildApiUrl(baseUrl, "/api/cache/rebuild"), { method: "POST", headers }).catch(() => null);
     if (answer?.ok) {
       setState("done");
       onRebuilt?.();
+      return;
+    }
+    if (!answer && Date.now() - started < REFUSED_WITHIN_MS) {
+      setProblem("The app can't be reached. Is it still running?");
+      setState("offered");
       return;
     }
     // The request ended, the work may not have. A second press would do all of it again.
@@ -70,7 +79,7 @@ export function OlderIndexNote({ baseUrl, apiKey, onRebuilt }: { baseUrl: string
         <p role="status" ref={outcome} tabIndex={-1} className={over ? "outline-none" : "sr-only"}>
           {state === "working" && "Rebuilding your library."}
           {state === "done" && "Your library is rebuilt."}
-          {state === "unsure" && "The app did not answer in time. Your library may still be being rebuilt, and questions find it again when that is done. Open Settings later: if a rebuild is still needed, this note comes back."}
+          {state === "unsure" && "The app did not answer in time. Your library may still be being rebuilt, and questions find it again when that is done. Reload this page later: if a rebuild is still needed, this note comes back."}
         </p>
         {!over && (
           <>

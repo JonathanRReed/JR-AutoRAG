@@ -90,7 +90,14 @@ test("a rebuild is offered for an older index, and starts only when asked", asyn
 });
 
 test("a rebuild that takes longer than the request is not offered a second time", async () => {
-  const slow = [() => Promise.resolve(new Response("Request timed out", { status: 504 })), () => Promise.reject(new Error("gone"))];
+  const now = Date.now;
+  const slow = [
+    () => Promise.resolve(new Response("Request timed out", { status: 504 })),
+    () => {
+      Date.now = () => now() + 300_000; // The browser gives up after five minutes.
+      return Promise.reject(new Error("gone"));
+    },
+  ];
   for (const rebuild of slow) {
     const note = await show({ older: Response.json({ older: true, rebuild_seconds: 130 }), rebuild });
     await note.press("Rebuild the library");
@@ -98,6 +105,30 @@ test("a rebuild that takes longer than the request is not offered a second time"
     expect(note.box.textContent).not.toContain("Rebuild the library");
     expect(note.rebuilt()).toBe(0);
   }
+  Date.now = now;
+});
+
+test("an app that can't be reached is not said to be rebuilding", async () => {
+  const note = await show({ older: Response.json({ older: true, rebuild_seconds: 130 }), rebuild: () => Promise.reject(new Error("refused")) });
+  await note.press("Rebuild the library");
+  expect(note.box.querySelector('[role="alert"]')!.textContent).toContain("can't be reached");
+  expect(note.box.textContent).toContain("Rebuild the library");
+  expect(note.box.textContent).not.toContain("may still be being rebuilt");
+});
+
+test("the end of a rebuild leaves the keyboard with someone who is typing", async () => {
+  let finish = (_: Response) => {};
+  const note = await show({
+    older: Response.json({ older: true, rebuild_seconds: 130 }),
+    rebuild: () => new Promise<Response>(resolve => { finish = resolve; }),
+  });
+  const field = document.body.appendChild(document.createElement("input"));
+  await note.press("Rebuild the library");
+  field.focus();
+  finish(Response.json({ status: "rebuilt" }));
+  await settle();
+  expect(note.box.textContent).toContain("Your library is rebuilt.");
+  expect(document.activeElement).toBe(field);
 });
 
 test("a dismissed offer does not come back", async () => {
