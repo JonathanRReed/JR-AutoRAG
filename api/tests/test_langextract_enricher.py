@@ -4,6 +4,8 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from app.core.documents import DocumentStore
 from app.core.ingest import IngestPipeline
 from app.core.langextract_enricher import LangExtractEnricher
@@ -50,6 +52,17 @@ def test_resolve_model_openai_compatible() -> None:
     assert resolved["provider"] == "openai"
     assert resolved["model_id"] == "openai/gpt-4o-mini"
     assert resolved["provider_kwargs"]["base_url"] == "https://openrouter.ai/api/v1"
+
+
+@pytest.mark.parametrize("name, base_url", [("Ollama", "http://127.0.0.1:9"), ("LM Studio", "http://127.0.0.1:9/v1")])
+def test_a_damaged_key_is_never_repeated(tmp_path, name, base_url) -> None:
+    provider = ProviderConfig(name=name, base_url=base_url, gatherer_model="model", api_key="made-up-first\nhalf")
+    result = LangExtractEnricher(data_dir=tmp_path).extract(
+        text="Ann works at the harbour office.", provider=provider, profile="generic_entities_v1", prompt_override=None,
+        timeout=5, model_source="gatherer", max_chars=1000, max_synthetic_facts=5,
+    )
+    assert "Copy the key again" in result["error"]
+    assert "made-up" not in str(result)
 
 
 def test_resolve_model_unsupported_provider_skips() -> None:

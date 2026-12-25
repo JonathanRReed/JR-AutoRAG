@@ -365,6 +365,12 @@ def _is_trusted_cloud_provider_url(base_url: str) -> bool:
     return _normalized_origin(base_url) in _TRUSTED_CLOUD_SECRET_KEYS
 
 
+DAMAGED_KEY = (
+    "The saved key holds a line break or a sign that no key has, so it can't be sent. "
+    "Copy the key again and save it in Settings."
+)
+
+
 def key_is_whole(key: str) -> bool:
     """False for a key with a line break or a sign no key has. "not needed" is fine: local servers take any words."""
     return all(" " <= sign <= "~" for sign in key)
@@ -373,10 +379,7 @@ def key_is_whole(key: str) -> bool:
 def bearer(key: str) -> str:
     """The Authorization value. A damaged key is stopped here: the error of the request would repeat it."""
     if not key_is_whole(key.strip()):
-        raise ProviderError(
-            "The saved key holds a line break or a sign that no key has, so it can't be sent. "
-            "Copy the key again and save it in Settings."
-        )
+        raise ProviderError(DAMAGED_KEY)
     return f"Bearer {key.strip()}"
 
 

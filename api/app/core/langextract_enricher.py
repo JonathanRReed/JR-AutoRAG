@@ -10,7 +10,7 @@ from typing import Any
 from ..schemas.config import AppConfig, ProviderConfig
 from .langextract_profiles import resolve_profile
 from .paths import get_data_dir
-from .providers import resolve_provider_api_key
+from .providers import DAMAGED_KEY, key_is_whole, resolve_provider_api_key
 
 
 class LangExtractEnricher:
@@ -71,6 +71,15 @@ class LangExtractEnricher:
             base_url,
             provider.api_key,
         )
+        if resolved_key and not key_is_whole(resolved_key):
+            # The library puts the key in a header itself, and the error of that would repeat it.
+            return {
+                "status": "skipped_damaged_key",
+                "reason": DAMAGED_KEY,
+                "provider": None,
+                "model_id": model_id,
+                "provider_kwargs": {},
+            }
 
         if "ollama" in provider_name and "ollama.com" not in base_lower:
             kwargs: dict[str, Any] = {
