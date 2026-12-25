@@ -2291,7 +2291,8 @@ export function App() {
   const filteredDocuments = docSearchQuery.trim()
     ? documents.filter(doc =>
       doc.title.toLowerCase().includes(docSearchQuery.trim().toLowerCase()) ||
-      (doc.metadata?.source ?? "").toLowerCase().includes(docSearchQuery.trim().toLowerCase())
+      `${doc.metadata?.source ?? ""} ${doc.metadata?.watch_file ?? ""} ${doc.metadata?.watch_missing ? "file not found" : ""}`
+        .toLowerCase().includes(docSearchQuery.trim().toLowerCase())
     )
     : documents;
 
@@ -2656,7 +2657,15 @@ export function App() {
                                       {doc.title}
                                     </button>
                                     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{doc.metadata?.source || "text"}</span>
+                                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{doc.metadata?.source || doc.metadata?.watch_file || "text"}</span>
+                                      {doc.metadata?.watch_missing && (
+                                        <span
+                                          className="rounded bg-warning/15 px-1.5 py-0.5 text-[11px] font-medium text-warning"
+                                          title="The file is no longer in its watched folder, or its disk is not connected. Delete the document if you no longer need it."
+                                        >
+                                          File not found
+                                        </span>
+                                      )}
                                       {doc.created_at && <span>{formatDateTime(doc.created_at)}</span>}
                                       <span className="font-mono tabular-nums">{doc.chunk_count ?? 0} chunks</span>
                                       {doc.trust_level && <TrustLabel level={doc.trust_level} />}

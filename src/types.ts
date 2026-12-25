@@ -589,7 +589,6 @@ export type WatcherConfigUpdatePayload = {
     stability_seconds?: number;
     recursive?: boolean;
     max_file_bytes?: number;
-    delete_missing?: boolean;
 };
 
 export type WatcherStatusPayload = {
@@ -601,7 +600,6 @@ export type WatcherStatusPayload = {
     stability_seconds?: number;
     recursive?: boolean;
     max_file_bytes?: number;
-    delete_missing?: boolean;
     tracked_files: number;
     pending_stable_files: number;
     dead_letter_count: number;
