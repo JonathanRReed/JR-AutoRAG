@@ -36,8 +36,13 @@ _MOSTLY_TEXT = 0.7  # of the letters stand in such cells: columns of a page and 
 _MOST_WORDS, _MOST_ROWS, _MOST_PARTS = 5_000, 400, 24
 
 # On a scan a wide gap between words is often only an old typewriter or a bent page. A table there has this many rows,
-# and this share of its cells are numbers.
-_SCANNED_ROWS, _SCANNED_NUMBERS = 5, 1 / 3
+# this share of its cells filled, and this share of those are numbers.
+_SCANNED_ROWS, _SCANNED_FILLED, _SCANNED_NUMBERS = 5, 0.55, 1 / 3
+# OCR draws its boxes close around the letters, so that a space looks wider than in a typed page.
+_SCANNED_SPACE = 1.7
+_THOUSANDS_RE = re.compile(r"[^\w\s]{0,2}\d{1,3}"), re.compile(r"\d{3}(?:[.,]\d+)?\D{0,2}")
+# Of the letter height, from one side of a table to the other.
+_STILL_LEVEL, _QUITE_LEVEL = 0.25, 0.1
 
 _LEADER_RE = re.compile(r"(?:[.\u2026_\u00b7\u2022] ?){8}")
 _DRAWN_LINE_RE = re.compile(r"[|\[\]{}]|[|_]+")  # A line between two columns, as Tesseract reads it.
@@ -300,7 +305,66 @@ def _without_sentences(table: list[Cells], words: list[Word]) -> tuple[list[Cell
 
 def _is_sure_on_a_scan(table: Sequence[Cells]) -> bool:
     full = [cell for cells in table for cell in cells if cell]
-    return len(table) >= _SCANNED_ROWS and sum(map(_is_number, full)) >= _SCANNED_NUMBERS * len(full)
+    if len(table) < _SCANNED_ROWS or len(full) < _SCANNED_FILLED * len(table) * len(table[0]):
+        return False
+    # A column of sentences that run on from row to row is text beside a table.
+    for column in zip(*table, strict=True):
+        below = [cell for cell in column[1:] if len(cell) >= _RUNNING_TEXT]
+        if len(below) >= 3 and 2 * sum(cell[0].islower() for cell in below) >= len(below):
+            return False
+    return sum(map(_is_number, full)) >= _SCANNED_NUMBERS * len(full)
+
+
+def _with_whole_amounts(line: list[Word], size: float) -> list[Word]:
+    """The line with no space inside "1 250", so that no column can end there."""
+    out = line[:1]
+    for word in line[1:]:
+        near = 0 < word.left - out[-1].right <= 1.1 * size
+        if near and _THOUSANDS_RE[0].fullmatch(out[-1].text) and _THOUSANDS_RE[1].fullmatch(word.text):
+            word = word._replace(left=out[-1].right)
+        out.append(word)
+    return out
+
+
+def _slope(words: Sequence[Word]) -> float:
+    """How far a line of words goes down for each step to the right."""
+    across, down = [(w.left + w.right) / 2 for w in words], [(w.top + w.bottom) / 2 for w in words]
+    x, y = statistics.fmean(across), statistics.fmean(down)
+    spread = sum((a - x) ** 2 for a in across)
+    return sum((a - x) * (b - y) for a, b in zip(across, down, strict=True)) / spread if spread else 0.0
+
+
+def _straightened(lines: Sequence[Sequence[Word]], height: float) -> tuple[list[list[Word]], bool]:
+    """The lines as they would stand on a page that was not laid askew, and whether a long line showed how far it was."""
+    known = sorted(
+        (_slope(line), line[-1].right - line[0].left) for line in lines if len(line) > 2 and line[-1].right - line[0].left > 10 * height
+    )
+    half, slope = sum(width for _, width in known) / 2, 0.0
+    for slope, width in known:
+        half -= width
+        if half <= 0:
+            break
+    return [[w._replace(top=w.top - slope * w.left, bottom=w.bottom - slope * w.left) for w in line] for line in lines], bool(known)
+
+
+def _rows_agree(words: list[Word], line_of: dict[int, int], size: float, straight: bool) -> bool:
+    """Whether the rows are level and tear no line of the OCR in two. Otherwise they may mix two lines of the page.
+
+    On a page that plainly is level, a few words may stand in another row than the OCR says: then it is the OCR that
+    slipped into the next line.
+    """
+    rows = _rows(words, size)
+    row_of: dict[int, int] = {}
+    torn = sum(row_of.setdefault(line_of[id(word)], k) != k for k, row in enumerate(rows) for word in row.words)
+    width = max(w.right for w in words) - min(w.left for w in words)
+    level = statistics.median([abs(_slope(row.words)) * width / row.height for row in rows if len(row.words) > 2] or [0.0])
+    if not straight:
+        # Nobody knows how far the page is turned, so the words of a row must stand at the same height.
+        middles = [[(w.top + w.bottom) / 2 for w in row.words] for row in rows if len(row.words) > 1]
+        level = max(level, statistics.median((max(row) - min(row)) / rows[0].height for row in middles))
+    if not straight or torn:
+        return level <= _QUITE_LEVEL and torn <= 0.1 * len(words)
+    return level <= _STILL_LEVEL
 
 
 def _is_running_text(cells: Sequence[str]) -> bool:
@@ -601,16 +665,31 @@ def lines_with_tables(lines: Sequence[Sequence[Word]]) -> str:
 
     A table stands where its first line stood. Words beside it stay in their own lines.
     """
-    words = [word for line in lines for word in line if not _DRAWN_LINE_RE.fullmatch(word.text)]
-    words = [w for w in words if w.right > w.left and w.bottom > w.top and len(w.text.split()) == 1]
+    plain = "\n".join(" ".join(word.text for word in line) for line in lines)
+    kept = [
+        [w for w in line if w.right > w.left and w.bottom > w.top and len(w.text.split()) == 1 and not _DRAWN_LINE_RE.fullmatch(w.text)]
+        for line in lines
+    ]
+    count = sum(map(len, kept))
+    if not 6 <= count <= _MOST_WORDS or len({round(word.top) for line in kept for word in line}) > _MOST_ROWS:
+        return plain
+    size = _SCANNED_SPACE * _letter_height([word for line in kept for word in line])
+    turned, straight = _straightened(kept, size)
+    level = [_with_whole_amounts(line, size) for line in turned]
+    line_of = {id(word): k for k, line in enumerate(level) for word in line}
     tables: list[list[Cells]] = []
-    table_of: dict[int, int] = {}
-    if 6 <= len(words) <= _MOST_WORDS and len({round(word.top) for word in words}) <= _MOST_ROWS:
-        for found in find_tables(words):
-            table, table_words = _without_sentences(*found)
-            if _is_sure_on_a_scan(table):
-                table_of.update((id(word), len(tables)) for word in table_words)
-                tables.append(table)
+    chosen: dict[int, int] = {}
+    for found in find_tables([word for line in level for word in line], size):
+        table, table_words = _without_sentences(*found)
+        if _is_sure_on_a_scan(table) and _rows_agree(table_words, line_of, size, straight):
+            chosen.update((id(word), len(tables)) for word in table_words)
+            tables.append(table)
+    if not tables:
+        return plain
+    table_of = {
+        id(word): chosen[id(moved)]
+        for line, straight in zip(kept, level, strict=True) for word, moved in zip(line, straight, strict=True) if id(moved) in chosen
+    }
     parts: list[str] = []
     placed: set[int] = set()
     for line in lines:

@@ -128,7 +128,7 @@ def effective_trust(document: Document | None, record: TrustRecord | None) -> Tr
     return TRUST_VERIFIED
 
 
-_TABLE_ROW_RE = re.compile(r"^\|.*\|[ \t]*$", re.MULTILINE)
+_TABLE_ROW_RE = re.compile(r"^[^\n|]*\|[^\n]*", re.MULTILINE)  # With or without bars at its ends.
 _CELL_MARKS_RE = re.compile(r"\\?\||(?<=[|\s:]):?-{3,}:?(?=[|\s:])")
 
 
