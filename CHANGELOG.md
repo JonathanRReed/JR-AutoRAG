@@ -12,6 +12,20 @@ When the model was down, returned a blank reply, or was not configured during a 
 - **Optimize says what happened.** The latest-run card shows "x of y questions answered" for any partly answered run, the client-readiness card explains missing answers, and answer scores show "Unscored" when no questions were answered.
 - **Comparing two runs skips answer scores when either run has unanswered questions.** `citation_coverage`, `faithfulness` and `completeness` are `null` with no answer regression or gain, and `not_compared` gives the reason and each run's unanswered count. Search scores (`recall_at_k`, `mrr`, `ndcg`) are still compared. For an older saved run without `answered_count`, unanswered questions are counted from its saved case results when present; otherwise it is compared as before.
 
+### A PDF is read page by page, and pages that cannot be read are named
+
+Whether to run OCR used to be decided once for a whole PDF. A file with a typed cover and scanned pages behind it counted as fully read once the cover held about 600 letters, and the scans were dropped without a word. Now:
+
+- **Each page is judged alone.** A page with little text, or text that is garbled, and with something drawn on it goes to OCR. A page with plenty of typed text keeps it and is never sent to OCR.
+- **Typed text is not replaced by a guess.** OCR text is used in its place only when it holds clearly more and the OCR engine is reasonably sure of it. If OCR saw clearly more words but is not sure of them, the typed text stays and the page is named as not fully read. On a page without typed text, such as a sideways or faint scan, the words Tesseract was not sure of are kept for search, and the page is named too.
+- **A page that could not be fully read is named.** The reader drawer, the Optimize preview, and the document's row in the Library say, for example, "Pages 2-5 of 5 could not be fully read, so answers may miss what is on them", and show the PDF's real page count. A PDF that cannot be opened at all warns that it may be damaged or protected with a password. Unread pages count as zero in the extraction confidence. Before, that confidence could read 1.0 for a file whose scans were lost.
+- **Time and size limits per PDF.** Drawing a page and reading it with Tesseract each stop after 30 seconds, a vision model gets 90 seconds a page, page images are capped in size, and one PDF stops after 15 minutes. Pages that hit a limit are marked unread rather than lost.
+- **Blank pages and pictures without words** are recorded apart from unread pages and give no warning. A page counts as blank only when nothing but a few lines is drawn on it. The other way round, a page can be named although no words were missed: without Tesseract the app cannot look at a page, so one with little text and a photo, a table, form fields or many drawn lines may be named. So may a scan that already carries its own searchable text, if that text is short.
+- **When the app cannot tell, it says unread.** If a PDF is too damaged for the normal reader, its short pages are treated as possible scans. If Docling is installed, a page leaves the unread list only when Docling itself puts enough text on that page, and Docling's text replaces the app's own only when it holds about as much of every page the app had read. If Docling does not say which text is on which page, the app can check this only for scanned pages. Text typed into a comment box on a page is not read.
+- **The Optimize preview shows the real page of each part.** It used to say "Page 1" for all of them. Where the page is not known, it shows none.
+- **Scanned pages stay on this computer unless you allow otherwise.** A page picture goes to a model in the cloud or on another machine only when **Send scanned pages to a model on another computer** is on in Settings (`ingest.ocr.allow_cloud_fallback`). It is off by default. The setting existed before but was not applied to scanned pages. If your vision model runs elsewhere, including on your home network or as an Ollama cloud model, turn it on to keep using it. Until then those pages are named as unread, with the reason. The local-only and client-safe profiles do not allow it.
+- **A PDF uploaded before this change keeps its old text.** Delete it and upload it again to read its scanned pages.
+
 ### Keys with fewer rights, and an access file that fails closed
 
 - **You can give out a key that is not an administrator.** Keys in the new settings `AUTORAG_READ_KEYS` and `AUTORAG_WRITE_KEYS` can read and ask, or also add documents. They see only the documents open to them. **On upgrade:** keys in `AUTORAG_API_KEYS` keep working and keep all rights, so move a key to one of the new settings if its holder should have less. `SECURITY.md` lists what each kind can do.
@@ -19,12 +33,18 @@ When the model was down, returned a blank reply, or was not configured during a 
 - **A damaged access file stops the API from starting.** The message names the file, which stays as it is, so you can repair it or put back a copy. While keys are required, each start logs how many documents have no rule and can be read by every key.
 - **A new document has its access rule before anyone can open it.** The rule used to be written after the document was indexed. A document added while all others are deleted keeps its rule.
 
+### Hiding personal data stays quick in long texts
+
+Every hidden value used to make a new copy of the whole text, so the time grew far faster than the text did. The values are now replaced in one pass. What is hidden has not changed.
+
 ### Provider keys stay where they belong
 
 - **A key is stored securely or not at all.** If secure storage failed, a key typed in the console was written to `config.json` as plain text, and nothing said so. Now the save is refused, the message says the key was not saved, and it names the environment variable you can use instead. A key that an older version left in `config.json` keeps working, moves to secure storage as soon as that works, and is named in the log until then. A key you type replaces it.
+- **A badly pasted key is refused.** A key with a line break inside can't work, so it is not saved, and the message says to copy it again. One that was saved before is no longer sent.
+- **Fact extraction uses only the key of its own provider.** A provider without a saved key gets none. A server on this computer that needs no key now works without one.
 - **Saved keys can be removed.** Settings lists the keys the server holds, by name and never by value, with a Remove button. The key is deleted from the keychain, the vault and `config.json`, and the running provider, and search with an OpenAI embedding model, stop using it at once. An empty key field still means "keep the saved one". `GET /config/provider-keys` and `DELETE /config/provider-keys/{name}` do the same, for admin keys.
 - **An old key is not lost by accident.** While secure storage is broken, a change that would delete a provider's only key still in `config.json` is refused, with the way out. If the file holds two different keys for one provider, only one of them is kept. If removing a key fails half-way, the key stays in the list so you can try again.
-- **Search by meaning comes back with the key.** Documents added while the OpenAI key was missing are indexed when you save a working key again, without a restart. If you saved a wrong key first, restart the API after saving the right one.
+- **Search by meaning comes back with the key.** Documents added while the OpenAI key was missing or wrong are indexed when you save a working key, without a restart.
 - **A provider card sends only its own key.** Applying Ollama Cloud or OpenRouter with an empty key field now keeps the key saved for that provider.
 - **A failed write no longer damages the vault.** It is written beside the old file and moved into place. `cryptography`, which it needs, is now a declared dependency.
 
@@ -113,6 +133,13 @@ When the hallucination firewall raised an error, the answer still went out, whic
 - **No result instead of a pass.** `firewall_pass_rate` is `null`, and the trace has a `verification` step (or the retry step that crashed) with status `failed` and `pass_rate` `null`. The telemetry average already skips `null` rates.
 - **Confidence reads "medium" at most.** A crashed check leaves the answer unverified, so `confidence.overall` is capped at 0.7 and `capped_by` names `hallucination_check_error`. The console says the score was lowered by "a hallucination check that failed to run". A check that is turned off still caps nothing.
 - **The commented-out corrective retry is gone.** It stays off because it caused 20-minute delays; a short comment says so.
+
+### "Mark verified" approves only the text you loaded
+
+- **Documents and screened sources carry a digest of their text.** `GET /documents` and resolved `withheld_sources` and `flagged_sources` in query responses now include `content_sha256` computed from the same text read from the store. Documents a caller may not read are still excluded.
+- **Marking a document verified requires its digest.** The console sends `content_sha256` when you click **Mark verified**. `PUT /documents/{id}/trust` returns HTTP 400 when `trust_level` is `"verified"` without `content_sha256`. Marking a document `"unverified"` still needs no digest.
+- **Changed text is reloaded instead of approved unread.** If a document changed after it was loaded, the server returns HTTP 409. The console tells you the text changed, loads the updated document again without retrying by itself, and lets you read the new text and decide again. From the Library list, which shows only titles, it opens the document for that.
+- **An answer that arrives at once is shown.** In a new chat, an answer that came before the page had drawn the question was saved but not shown.
 
 ### Uploading a Markdown file keeps its text and removes only the markup
 

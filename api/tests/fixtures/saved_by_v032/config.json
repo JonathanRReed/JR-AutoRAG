@@ -1,0 +1,393 @@
+{
+  "profile": "Default",
+  "deployment_profile": "cloud_accelerated",
+  "data_policy": {
+    "classification": "client_confidential",
+    "storage_boundary": "client_owned",
+    "managed_cloud_hosting_allowed": false,
+    "external_model_calls_allowed": false,
+    "pii_redaction_required": true,
+    "document_retention_days": 30,
+    "trace_retention_days": 14,
+    "retention_enforcement": "report",
+    "report_export_mode": "redacted_by_default",
+    "client_handoff_required": true,
+    "operator_review_required": true
+  },
+  "provider": {
+    "name": "OpenAI",
+    "base_url": "https://api.openai.com/v1",
+    "planner_model": "gpt-4o-mini",
+    "gatherer_model": null,
+    "generator_model": "gpt-4o-mini",
+    "api_key": "made-up-openai-key"
+  },
+  "provider_profiles": [
+    {
+      "name": "work",
+      "provider": {
+        "name": "House",
+        "base_url": "https://models.example.org/v1",
+        "planner_model": null,
+        "gatherer_model": null,
+        "generator_model": null,
+        "api_key": "made-up-house-key"
+      }
+    }
+  ],
+  "retrieval": {
+    "hybrid": true,
+    "dense_k": 5,
+    "sparse_k": 10,
+    "dense_weight": 0.6,
+    "sparse_weight": 0.4,
+    "rerank_pool": 20,
+    "top_n": 5,
+    "compression": false,
+    "target_tokens": 1600,
+    "raptor": false,
+    "graph": false,
+    "coverage_target": 0.7,
+    "max_context_tokens": 4096,
+    "chunking_strategy": "semantic",
+    "embedding_model": "google/embeddinggemma-2",
+    "reranker_model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+    "use_reranking": true,
+    "use_colbert": false,
+    "colbert_model": "sentence-transformers/all-MiniLM-L6-v2",
+    "colbert_top_k": 12,
+    "chunk_size": 640,
+    "chunk_overlap": 50,
+    "planner_mode": "smart",
+    "flare_generation": true,
+    "enforce_evidence_contract": true,
+    "multi_resolution": true,
+    "recency_weight": 0.1,
+    "recency_half_life_days": 90.0,
+    "title_boost": 0.6,
+    "heading_boost": 0.4,
+    "proximity_weight": 0.5,
+    "diversity": 0.0,
+    "matryoshka_dim": 0,
+    "use_hyde": false,
+    "abstain_when_unverified": false,
+    "self_rag_critic": false,
+    "untrusted_directive_policy": "withhold",
+    "retrieval_mode": "float32",
+    "bq_enabled": false,
+    "bq_normalize": false,
+    "bq_rule": "sign_threshold_0",
+    "bq_two_stage": false,
+    "bq_stage1_candidates": 50,
+    "bq_fallback_enabled": true,
+    "bq_fallback_threshold": 500.0,
+    "milvus_host": "localhost",
+    "milvus_port": 19530,
+    "milvus_collection": "jr_autorag_chunks_bq",
+    "milvus_index_type": "BIN_FLAT",
+    "milvus_metric": "HAMMING",
+    "milvus_nlist": 128,
+    "milvus_nprobe": 16,
+    "langextract_enabled": false,
+    "langextract_profile_default": "generic_entities_v1",
+    "langextract_model_source": "gatherer",
+    "langextract_timeout_sec": 20,
+    "langextract_max_chars": 12000,
+    "langextract_max_synthetic_facts": 200
+  },
+  "ingest": {
+    "ocr": {
+      "policy": "auto",
+      "extractable_text_threshold": 0.65,
+      "min_characters": 80,
+      "allow_cloud_fallback": false,
+      "preferred_backends": [
+        "ocr.local.tesseract",
+        "ocr.local.vision"
+      ],
+      "dual_merge_strategy": "highest_confidence"
+    },
+    "parsing_stack": [
+      "native_text",
+      "layout_parser",
+      "ocr",
+      "vision_rescue"
+    ],
+    "attach_processing_trace": true
+  },
+  "backends": {
+    "document_parser": {
+      "subsystem": "document_parser",
+      "backend_id": "document_parser.local.native",
+      "label": "Native Parser Stack",
+      "enabled": true,
+      "capabilities": {
+        "mode": "local",
+        "requires_network": false,
+        "supports_batching": true,
+        "supports_streaming": false,
+        "supports_multimodal": false,
+        "estimated_latency_class": "low",
+        "estimated_memory_class": "low"
+      },
+      "settings": {}
+    },
+    "ocr": {
+      "subsystem": "ocr",
+      "backend_id": "ocr.local.tesseract",
+      "label": "Tesseract OCR",
+      "enabled": true,
+      "capabilities": {
+        "mode": "local",
+        "requires_network": false,
+        "supports_batching": true,
+        "supports_streaming": false,
+        "supports_multimodal": true,
+        "estimated_latency_class": "medium",
+        "estimated_memory_class": "low"
+      },
+      "settings": {
+        "vision_model": "",
+        "max_pages": 8
+      }
+    },
+    "embedding": {
+      "subsystem": "embedding",
+      "backend_id": "embedding.local.sentence_transformer",
+      "label": "Local Sentence Transformer",
+      "enabled": true,
+      "capabilities": {
+        "mode": "local",
+        "requires_network": false,
+        "supports_batching": true,
+        "supports_streaming": false,
+        "supports_multimodal": false,
+        "estimated_latency_class": "medium",
+        "estimated_memory_class": "medium"
+      },
+      "settings": {}
+    },
+    "reranker": {
+      "subsystem": "reranker",
+      "backend_id": "reranker.local.cross_encoder",
+      "label": "Local Cross Encoder",
+      "enabled": true,
+      "capabilities": {
+        "mode": "local",
+        "requires_network": false,
+        "supports_batching": true,
+        "supports_streaming": false,
+        "supports_multimodal": false,
+        "estimated_latency_class": "medium",
+        "estimated_memory_class": "medium"
+      },
+      "settings": {}
+    },
+    "vector_store": {
+      "subsystem": "vector_store",
+      "backend_id": "vector_store.local.hybrid",
+      "label": "Local Hybrid Vector Store",
+      "enabled": true,
+      "capabilities": {
+        "mode": "local",
+        "requires_network": false,
+        "supports_batching": true,
+        "supports_streaming": false,
+        "supports_multimodal": false,
+        "estimated_latency_class": "medium",
+        "estimated_memory_class": "high"
+      },
+      "settings": {}
+    },
+    "sparse_index": {
+      "subsystem": "sparse_index",
+      "backend_id": "sparse_index.local.bm25",
+      "label": "Local BM25",
+      "enabled": true,
+      "capabilities": {
+        "mode": "local",
+        "requires_network": false,
+        "supports_batching": true,
+        "supports_streaming": false,
+        "supports_multimodal": false,
+        "estimated_latency_class": "low",
+        "estimated_memory_class": "low"
+      },
+      "settings": {}
+    },
+    "graph_store": {
+      "subsystem": "graph_store",
+      "backend_id": "graph_store.local.in_process",
+      "label": "In-Process GraphRAG",
+      "enabled": true,
+      "capabilities": {
+        "mode": "local",
+        "requires_network": false,
+        "supports_batching": false,
+        "supports_streaming": false,
+        "supports_multimodal": false,
+        "estimated_latency_class": "medium",
+        "estimated_memory_class": "medium"
+      },
+      "settings": {}
+    },
+    "llm": {
+      "subsystem": "llm",
+      "backend_id": "llm.local.provider",
+      "label": "Configured Local Provider",
+      "enabled": true,
+      "capabilities": {
+        "mode": "local",
+        "requires_network": false,
+        "supports_batching": true,
+        "supports_streaming": true,
+        "supports_multimodal": true,
+        "estimated_latency_class": "medium",
+        "estimated_memory_class": "high"
+      },
+      "settings": {}
+    },
+    "memory": {
+      "subsystem": "memory",
+      "backend_id": "memory.local.session",
+      "label": "Local Memory Store",
+      "enabled": true,
+      "capabilities": {
+        "mode": "local",
+        "requires_network": false,
+        "supports_batching": false,
+        "supports_streaming": false,
+        "supports_multimodal": false,
+        "estimated_latency_class": "low",
+        "estimated_memory_class": "low"
+      },
+      "settings": {}
+    },
+    "eval": {
+      "subsystem": "eval",
+      "backend_id": "eval.local.harness",
+      "label": "Local Evaluation Harness",
+      "enabled": true,
+      "capabilities": {
+        "mode": "local",
+        "requires_network": false,
+        "supports_batching": true,
+        "supports_streaming": false,
+        "supports_multimodal": false,
+        "estimated_latency_class": "medium",
+        "estimated_memory_class": "medium"
+      },
+      "settings": {}
+    },
+    "telemetry": {
+      "subsystem": "telemetry",
+      "backend_id": "telemetry.local.json",
+      "label": "Local JSON Telemetry",
+      "enabled": true,
+      "capabilities": {
+        "mode": "local",
+        "requires_network": false,
+        "supports_batching": false,
+        "supports_streaming": false,
+        "supports_multimodal": false,
+        "estimated_latency_class": "low",
+        "estimated_memory_class": "low"
+      },
+      "settings": {}
+    }
+  },
+  "fallbacks": {
+    "document_parser": {
+      "enabled": true,
+      "order": [
+        "document_parser.local.native"
+      ],
+      "on_failure": "fallback"
+    },
+    "ocr": {
+      "enabled": true,
+      "order": [
+        "ocr.local.tesseract",
+        "ocr.local.vision"
+      ],
+      "on_failure": "fallback"
+    },
+    "embedding": {
+      "enabled": true,
+      "order": [
+        "embedding.local.sentence_transformer"
+      ],
+      "on_failure": "fallback"
+    },
+    "reranker": {
+      "enabled": true,
+      "order": [
+        "reranker.local.cross_encoder"
+      ],
+      "on_failure": "fallback"
+    },
+    "vector_store": {
+      "enabled": true,
+      "order": [
+        "vector_store.local.hybrid"
+      ],
+      "on_failure": "fallback"
+    },
+    "sparse_index": {
+      "enabled": true,
+      "order": [
+        "sparse_index.local.bm25"
+      ],
+      "on_failure": "fallback"
+    },
+    "graph_store": {
+      "enabled": true,
+      "order": [
+        "graph_store.local.in_process"
+      ],
+      "on_failure": "fallback"
+    },
+    "llm": {
+      "enabled": true,
+      "order": [
+        "llm.local.provider"
+      ],
+      "on_failure": "fallback"
+    },
+    "memory": {
+      "enabled": true,
+      "order": [
+        "memory.local.session"
+      ],
+      "on_failure": "fallback"
+    },
+    "eval": {
+      "enabled": true,
+      "order": [
+        "eval.local.harness"
+      ],
+      "on_failure": "fallback"
+    },
+    "telemetry": {
+      "enabled": true,
+      "order": [
+        "telemetry.local.json"
+      ],
+      "on_failure": "fallback"
+    }
+  },
+  "query_mode": "grounded",
+  "stage_budgets": {
+    "planner_timeout_ms": 3000,
+    "gatherer_timeout_ms": 12000,
+    "rerank_timeout_ms": 5000,
+    "compression_timeout_ms": 4000,
+    "generation_timeout_ms": 20000,
+    "verification_timeout_ms": 5000,
+    "total_timeout_ms": 60000,
+    "retrieval_token_budget": 8000,
+    "rerank_pool_budget": 50,
+    "compression_token_budget": 4000,
+    "answer_token_budget": 2000
+  }
+}

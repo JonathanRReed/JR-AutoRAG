@@ -600,6 +600,7 @@ def test_uuid_overlap_lookup_matches_a_linear_scan():
 
 def test_many_uuids_next_to_numbers_scan_in_near_linear_time():
     """A log of UUIDs each followed by a phone number must not cost their product."""
+    import gc
     import time
     import uuid
 
@@ -615,6 +616,11 @@ def test_many_uuids_next_to_numbers_scan_in_near_linear_time():
         return elapsed
 
     seconds_for(200)  # warm up
-    small, large = seconds_for(1_000), seconds_for(8_000)
-    # Eight times the input. A scan of every UUID per match would cost about 64 times as much.
+    # Python's garbage collector walks everything the whole test run holds, which can take longer than the scan.
+    gc.disable()
+    try:
+        small, large = seconds_for(1_000), seconds_for(8_000)
+    finally:
+        gc.enable()
+    # Eight times the input. A scan of every UUID per match, or a new copy of the text per match, costs far more.
     assert large < max(small, 0.01) * 24, (small, large)
