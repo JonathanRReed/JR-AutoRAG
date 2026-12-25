@@ -86,6 +86,7 @@ from .telemetry import (
     PUBLIC_PROVIDER_ERROR_MESSAGE,
     PipelineStep,
     TelemetryStore,
+    NO_PROVIDER_MESSAGE,
     is_provider_error_answer,
     Trace,
     pipeline_step_to_public_dict,
@@ -1801,6 +1802,8 @@ class Orchestrator:
                 step.status = "passed" if citation_result.final_pass else "flagged"
         claims = list(check.claim_verifications) if check is not None else []
 
+        # Read before the app adds words of its own below: they are not the model's answer.
+        answer_is_empty = not answer.strip()
         semantic_status = "disabled"
         if semantic_evidence.model_path() and no_generator_reason is None:
             with req.step("semantic_verification") as step:
@@ -1896,12 +1899,14 @@ class Orchestrator:
             conflicts=[conflict.to_dict() for conflict in conflicts.structured_conflicts],
             claim_verifications=claims,
             confidence=confidence,
+            answered=not (no_generator_reason or answer_is_empty),
             **({} if generation_failed else self._grounding(req, found=not not_found_by_keywords)),
         )
         result = redactor.result(self._attach_screening(result, report))
         result["trace_bundle_available"] = self._publish_trace_bundle(result, req, cache, confidence, citation_check)
         self._save_answer(req, cache, result, unusable=(
             "generation_failed" if generation_failed
+            else "empty_answer" if answer_is_empty
             else "verification_unavailable" if semantic_status == "unavailable"
             else KEYWORDS_ONLY if not_found_by_keywords else None
         ))
@@ -2480,6 +2485,7 @@ class Orchestrator:
         )
         return {
             "answer": answer,
+            "answered": True,  # A search that found nothing says so, and that is an answer.
             "chunks": [],
             "sources": [],
             "conflicts": [],
@@ -2519,9 +2525,9 @@ class Orchestrator:
 
     async def _generate_direct_answer(self, req: AnswerRequest) -> dict:
         """Answer small talk and arithmetic without a search."""
-        failed = False
+        failed = self._provider is None
         if self._provider is None:
-            answer = "No provider configured. Please select an LLM provider."
+            answer = NO_PROVIDER_MESSAGE
             req.note("generation", {"provider": "none", "mode": "direct_no_retrieval", "status": "error"})
         else:
             messages = [{"role": "system", "content": DIRECT_PROMPT}]
@@ -2535,6 +2541,7 @@ class Orchestrator:
             req, answer,
             metrics={"mode": "direct_no_retrieval"},
             remember=None if failed else {"chunks_used": [], "sources_count": 0, "query_type": "direct"},
+            answered=not failed and bool(answer.strip()),
         )
 
     def _no_evidence_response(self, req: AnswerRequest, plan: Any) -> dict:

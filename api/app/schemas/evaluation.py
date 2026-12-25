@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -68,6 +69,7 @@ class TestCaseResultSchema(BaseModel):
     answer_metrics: AnswerMetricsSchema
     duration_ms: float = 0.0
     trace_id: str = ""
+    answered: bool = True
 
 
 class EvalRunResultSchema(BaseModel):
@@ -104,3 +106,4 @@ class RunComparisonResult(BaseModel):
     retrieval: dict
     answer: dict
     regressions: list[str]
+    not_compared: dict[str, Any] | None = None

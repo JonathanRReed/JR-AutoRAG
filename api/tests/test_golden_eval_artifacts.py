@@ -14,11 +14,14 @@ from app.core.golden_eval import (
     GoldenSetStore,
     GoldenTestCase,
     compute_refusal_accuracy,
+    unanswered_count,
 )
 from app.main import app
 from app.routers import evaluation
 from app.core.orchestrator import Orchestrator
-from app.core.eval_gates import BUILTIN_DATASETS, install_builtin_datasets
+from app.core.eval_gates import BUILTIN_DATASETS, EvalThresholds, GatedEvaluator, install_builtin_datasets
+from app.core.install_report import _client_readiness_state
+from app.core.telemetry import PUBLIC_PROVIDER_ERROR_MESSAGE
 
 
 class FakeAuditOrchestrator:
@@ -291,3 +294,203 @@ def test_builtin_refresh_keeps_only_labels_for_matching_questions(tmp_path):
     updated = store.get_set("client_readiness")
     assert updated[0].expected_source_ids == ["a"]
     assert updated[1].expected_source_ids == []
+
+
+class ModelDownFor:
+    """Answers every question except the given ones, whose model request fails. The search still finds the source."""
+
+    def __init__(self, *failing: str) -> None:
+        self.failing = failing
+
+    async def answer(self, question):
+        failed = question in self.failing
+        return {
+            "answer": PUBLIC_PROVIDER_ERROR_MESSAGE if failed else "The notice period is 60 days [1].",
+            "sources": [{"id": "a-1", "source_document_ids": ["a"]}],
+            "metrics": {} if failed else {"faithfulness": 1.0, "coherence": 1.0},
+        }
+
+
+def _notice_period_set(store: GoldenSetStore) -> None:
+    store.create_set("notice", [
+        GoldenTestCase(question=q, expected_source_ids=["a"], expected_answer_points=["60 days"]) for q in ("one", "two")
+    ])
+
+
+@pytest.mark.asyncio
+async def test_a_failed_model_request_is_not_scored_as_a_wrong_answer(tmp_path):
+    store, runs = GoldenSetStore(tmp_path / "questions.json"), EvalRunStore(tmp_path / "runs.json")
+    _notice_period_set(store)
+    result = await GoldenSetEvaluator(store, runs).run_batch(ModelDownFor("two"), "notice")
+
+    assert [r.answered for r in result.individual_results] == [True, False]
+    assert result.answer_metrics.completeness == result.answer_metrics.faithfulness == 1.0
+    assert result.retrieval_metrics.citation_coverage == 1.0
+    assert result.retrieval_metrics.recall_at_k == 1.0, "the search ran for both questions"
+    assert result.audit["golden_set"]["answered_count"] == 1
+    assert runs.list_runs()[0]["audit"]["golden_set"]["answered_count"] == 1
+    assert unanswered_count(result.audit) == 1
+    assert unanswered_count({"golden_set": {"case_count": 9}}) == 0, "older runs did not record it"
+
+
+@pytest.mark.asyncio
+async def test_a_run_with_missing_answers_does_not_pass_the_gates(tmp_path):
+    store, runs = GoldenSetStore(tmp_path / "questions.json"), EvalRunStore(tmp_path / "runs.json")
+    _notice_period_set(store)
+    gates = GatedEvaluator(EvalThresholds.lenient(), store, runs)
+
+    assert (await gates.evaluate_with_gates(ModelDownFor(), "notice")).all_passed
+    partly = await gates.evaluate_with_gates(ModelDownFor("two"), "notice")
+    assert partly.failed_gates == ["questions_answered"]
+
+
+@pytest.mark.asyncio
+async def test_comparing_with_a_run_the_model_never_answered_marks_answers_not_compared(tmp_path):
+    store, runs = GoldenSetStore(tmp_path / "questions.json"), EvalRunStore(tmp_path / "runs.json")
+    _notice_period_set(store)
+    evaluator = GoldenSetEvaluator(store, runs)
+    good = await evaluator.run_batch(ModelDownFor(), "notice")
+    down = await evaluator.run_batch(ModelDownFor("one", "two"), "notice")
+
+    forward = evaluator.compare_runs(good.run_id, down.run_id)
+    assert forward["regressions"] == []
+    assert forward["not_compared"]["unanswered"] == {"a": 0, "b": 2}
+    assert forward["not_compared"]["reason"]
+    assert forward["retrieval"]["recall_at_k"]["delta"] == 0.0
+    assert forward["retrieval"]["citation_coverage"] is None
+    assert forward["answer"]["faithfulness"] is None
+    assert forward["answer"]["completeness"] is None
+
+    reverse = evaluator.compare_runs(down.run_id, good.run_id)
+    assert reverse["regressions"] == []
+    assert reverse["not_compared"]["unanswered"] == {"a": 2, "b": 0}
+    assert reverse["retrieval"]["citation_coverage"] is None
+    assert reverse["answer"]["faithfulness"] is None
+    assert reverse["answer"]["completeness"] is None
+
+    previous_evaluator = evaluation._evaluator
+    evaluation._evaluator = evaluator
+    try:
+        client = TestClient(app)
+        response = client.get(f"/evaluation/runs/{good.run_id}/compare/{down.run_id}")
+    finally:
+        evaluation._evaluator = previous_evaluator
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["not_compared"]["unanswered"] == {"a": 0, "b": 2}
+    assert payload["retrieval"]["citation_coverage"] is None
+    assert payload["answer"]["faithfulness"] is None
+    assert payload["answer"]["completeness"] is None
+
+    install_report = _client_readiness_state([{**down.to_dict(), "golden_set_name": "client_readiness"}])
+    assert "questions_answered" in install_report["failed_metrics"]
+
+
+@pytest.mark.asyncio
+async def test_comparing_partly_failed_runs_skips_answer_scores_in_both_directions(tmp_path):
+    class PartialWeakAnswers:
+        async def answer(self, question):
+            if question == "two":
+                return {
+                    "answer": PUBLIC_PROVIDER_ERROR_MESSAGE,
+                    "sources": [{"id": "b-1", "source_document_ids": ["b"]}],
+                    "metrics": {},
+                }
+            return {
+                "answer": "Unclear.",
+                "sources": [{"id": "b-1", "source_document_ids": ["b"]}],
+                "metrics": {"faithfulness": 0.2, "coherence": 0.2},
+            }
+
+    store, runs = GoldenSetStore(tmp_path / "questions.json"), EvalRunStore(tmp_path / "runs.json")
+    _notice_period_set(store)
+    evaluator = GoldenSetEvaluator(store, runs)
+    good = await evaluator.run_batch(ModelDownFor(), "notice")
+    partly = await evaluator.run_batch(PartialWeakAnswers(), "notice")
+
+    forward = evaluator.compare_runs(good.run_id, partly.run_id)
+    assert forward["not_compared"]["unanswered"] == {"a": 0, "b": 1}
+    assert forward["retrieval"]["citation_coverage"] is None
+    assert forward["answer"] == {"faithfulness": None, "completeness": None}
+    assert forward["retrieval"]["recall_at_k"]["before"] == 1.0
+    assert forward["retrieval"]["recall_at_k"]["after"] == 0.0
+    assert any(r.startswith("recall_at_k dropped") for r in forward["regressions"])
+    assert not any(r.startswith(("faithfulness", "completeness")) for r in forward["regressions"])
+
+    reverse = evaluator.compare_runs(partly.run_id, good.run_id)
+    assert reverse["not_compared"]["unanswered"] == {"a": 1, "b": 0}
+    assert reverse["retrieval"]["citation_coverage"] is None
+    assert reverse["answer"] == {"faithfulness": None, "completeness": None}
+    assert reverse["regressions"] == []
+
+    both_good = evaluator.compare_runs(good.run_id, good.run_id)
+    assert both_good["not_compared"] is None
+    assert both_good["retrieval"]["citation_coverage"]["delta"] == 0.0
+    assert both_good["answer"]["faithfulness"]["delta"] == 0.0
+    assert both_good["answer"]["completeness"]["delta"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_comparing_older_saved_run_infers_unanswered_from_saved_results_or_compares_as_before(tmp_path):
+    store, runs = GoldenSetStore(tmp_path / "questions.json"), EvalRunStore(tmp_path / "runs.json")
+    _notice_period_set(store)
+    evaluator = GoldenSetEvaluator(store, runs)
+    good = await evaluator.run_batch(ModelDownFor(), "notice")
+    older = await evaluator.run_batch(ModelDownFor("two"), "notice")
+
+    # Strip new fields to mimic a run saved before answered_count existed.
+    stored = runs._runs[older.run_id]
+    stored["audit"]["golden_set"].pop("answered_count", None)
+    for item in stored["individual_results"]:
+        item.pop("answered", None)
+    runs._save()
+
+    inferred = evaluator.compare_runs(good.run_id, older.run_id)
+    assert inferred["not_compared"]["unanswered"] == {"a": 0, "b": 1}
+    assert inferred["answer"] == {"faithfulness": None, "completeness": None}
+    assert inferred["retrieval"]["citation_coverage"] is None
+
+    # When saved case results are also absent, it cannot be known: compare as before.
+    stored["individual_results"] = []
+    Path(older.report_path).unlink(missing_ok=True)
+    runs._save()
+
+    unknown = evaluator.compare_runs(good.run_id, older.run_id)
+    assert unknown["not_compared"] is None
+    assert unknown["answer"]["faithfulness"] is not None
+    assert unknown["retrieval"]["citation_coverage"] is not None
+
+
+@pytest.mark.asyncio
+async def test_blank_reply_and_no_generator_fallback_count_as_not_answered(tmp_path):
+    class BlankAndNoGenerator:
+        async def answer(self, question):
+            if question == "one":
+                return {
+                    "answer": "   \n",
+                    "sources": [{"id": "a-1", "source_document_ids": ["a"]}],
+                    "metrics": {"faithfulness": 0.9, "coherence": 0.9},
+                }
+            return {
+                "answer": "(No provider configured.) Context summary:\nThe notice period is 60 days [1].",
+                "sources": [{"id": "a-1", "source_document_ids": ["a"]}],
+                "confidence": {
+                    "overall": 0.0,
+                    "capped_by": ["no_generator"],
+                    "reason": "No provider configured; the answer is a context summary, not a generated answer.",
+                },
+                "metrics": {"faithfulness": 0.9, "coherence": 0.9},
+            }
+
+    store, runs = GoldenSetStore(tmp_path / "questions.json"), EvalRunStore(tmp_path / "runs.json")
+    _notice_period_set(store)
+    gates = GatedEvaluator(EvalThresholds.lenient(), store, runs)
+
+    gated = await gates.evaluate_with_gates(BlankAndNoGenerator(), "notice")
+    result = gated.eval_result
+    assert [r.answered for r in result.individual_results] == [False, False]
+    assert result.audit["golden_set"]["answered_count"] == 0
+    assert unanswered_count(result.audit) == 2
+    assert result.retrieval_metrics.recall_at_k == 1.0
+    assert "questions_answered" in gated.failed_gates
+    assert "p95_latency" not in [check.name for check in gated.gate_checks], "no answers, so no answer time"
