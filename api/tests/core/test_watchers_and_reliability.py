@@ -1170,6 +1170,54 @@ async def test_a_name_that_was_free_for_a_while_may_belong_to_another_file(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("away_for", "both_kept"), [(600, False), (86400, True)])
+async def test_a_folder_that_is_made_again_much_later_may_hold_other_files(
+    isolated_env, tmp_path: Path, monkeypatch, away_for, both_kept
+) -> None:
+    """An export makes its folder again within minutes. A new "inbox" next month is another one."""
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    inbox = tmp_path / "watched" / "inbox"
+    inbox.mkdir(parents=True)
+    (inbox / "scan.txt").write_text("The rent contract.", encoding="utf-8")
+    await _watcher(container, inbox.parent, tmp_path).scan_once(force=True)
+    inbox.rename(tmp_path / "archive")
+    await _watcher(container, inbox.parent, tmp_path).scan_once(force=True)
+    now = time.time
+    monkeypatch.setattr(folder_watcher.time, "time", lambda: now() + away_for)
+    inbox.mkdir()
+    (inbox / "scan.txt").write_text("A recipe for soup.", encoding="utf-8")
+    await _watcher(container, inbox.parent, tmp_path).scan_once(force=True)
+    old = {"inbox/scan.txt": "The rent contract.", "inbox/scan.txt (2)": "A recipe for soup."}
+    assert _texts(container) == (old if both_kept else {"inbox/scan.txt": "A recipe for soup."})
+
+
+@pytest.mark.asyncio
+async def test_identical_files_of_two_folders_have_a_document_each(isolated_env, tmp_path: Path) -> None:
+    """Such as a form that two people fill in. Also after one of the folders was taken out of the list."""
+    _, container, _, _ = isolated_env
+    folders = [tmp_path / name for name in ("Ann", "Bob", "Cem")]
+    for folder in folders:
+        folder.mkdir()
+        (folder / "form.txt").write_text("Empty form.", encoding="utf-8")
+    watcher = _watcher(container, folders[0], tmp_path)
+    watcher._config = replace(watcher._config, watch_dirs=tuple(folders[:2]))
+    await watcher.scan_once(force=True)
+    assert _texts(container) == {"Ann/form.txt": "Empty form.", "Bob/form.txt": "Empty form."}
+
+    await watcher.remove_watch_dir(str(folders[1]))
+    watcher._config = replace(watcher._config, watch_dirs=(folders[0], folders[2]))
+    await watcher.scan_once(force=True)
+    (folders[2] / "form.txt").write_text("Filled in by Cem.", encoding="utf-8")
+    (folders[0] / "form.txt").write_text("Filled in by Ann.", encoding="utf-8")
+    await watcher.scan_once(force=True)
+    assert _texts(container) == {
+        "Ann/form.txt": "Filled in by Ann.", "Bob/form.txt": "Empty form.", "Cem/form.txt": "Filled in by Cem.",
+    }
+
+
+@pytest.mark.asyncio
 async def test_a_folder_that_is_added_again_from_a_new_disk_keeps_its_documents(isolated_env, tmp_path: Path) -> None:
     """Also when another folder was added meanwhile, which changes the titles that new files get."""
     from app.core.document_acl import get_acl_store
@@ -1395,11 +1443,14 @@ async def test_a_watched_folder_that_was_moved_keeps_its_documents(isolated_env,
     # Moved, and the new path given in AUTORAG_WATCH_DIRS.
     root = root.rename(tmp_path / "new")
     await _watcher(container, root, tmp_path).scan_once(force=True)
-    (root / "a.txt").write_text("The fee is twelve euros.", encoding="utf-8")
-    await _watcher(container, root, tmp_path).scan_once(force=True)
-    after, = container.document_store.list()
-    assert after.id == doc.id
-    assert "twelve euros" in after.text
+    assert [document.id for document in container.document_store.list()] == [doc.id]
+
+    # The document was not read from this file, but from one with the same bytes. An edit leaves it as it is.
+    for text in ("The fee is twelve euros.", "The fee is twenty euros."):
+        (root / "a.txt").write_text(text, encoding="utf-8")
+        await _watcher(container, root, tmp_path).scan_once(force=True)
+        assert _texts(container) == {"a.txt": "The fee is ten euros.", "a.txt (2)": text}
+        assert _not_found(container) == ["a.txt"]
 
     (root / "a.txt").unlink()
     assert (await _watcher(container, root, tmp_path).scan_once(force=True))["missing"] == 1
