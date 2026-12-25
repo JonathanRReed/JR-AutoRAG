@@ -50,6 +50,10 @@ def content_sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def normalize_title(title: str) -> str:
+    return title.strip().casefold()
+
+
 def _strip_authority_keys(metadata: Any) -> dict:
     if not isinstance(metadata, dict):
         return {}
@@ -200,7 +204,7 @@ class DocumentStore:
         self._conn.commit()
 
     def _normalize_title(self, title: str) -> str:
-        return title.strip().casefold()
+        return normalize_title(title)
 
     def _is_empty(self) -> bool:
         cursor = self._conn.execute("SELECT COUNT(*) AS count FROM documents")

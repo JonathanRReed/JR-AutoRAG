@@ -10,18 +10,45 @@ In the [December 14 SciFact comparison](docs/scifact-2026-12-14.md), hybrid retr
 
 ## Start locally
 
-Requires Bun 1.5+, Python 3.11+, and uv 0.12+.
+Requires Bun 1.5+, Python 3.11+, and uv 0.12+. Pick one of two search engines. You can change it later in Settings, which rebuilds the index.
+
+**Full engine, the default.** It took up to 5.6 GB of memory while indexing 200 short files.
 
 ```bash
 bun install
-bun run api:sync
+bun run api:sync:ml
+bun run models:get
 bun run doctor
 bun run dev:all
 ```
 
+**Light engine.** It took under 0.8 GB for the same files and a third of the time, without PyTorch. It finds the right passage slightly less often: among the first ten results for 94 of 100 questions, against 96.
+
+```bash
+bun install
+bun run api:sync
+bun run models:get hotchpotch/bekko-embedding-v1-a25m cross-encoder/ettin-reranker-32m-v1
+bun run doctor
+bun run dev:all
+```
+
+Then choose the same two models in Settings, under **Models and reranking**, and save. Until you do, search uses keywords only and `doctor` still asks for the default model.
+
 Open the console at `http://localhost:3000`; the API uses `http://localhost:8000`. Ollama normally uses port `11434`, and LM Studio uses `1234`.
 
-`api:sync` includes ML extras for Docling and local embeddings. Scanned PDFs also need Tesseract and Poppler:
+`api:sync` installs the core packages, which include the runtime for the light search models. `api:sync:ml` adds PyTorch, Docling and Sentence Transformers for layout-aware document parsing and the larger models. Neither command removes packages you already have.
+
+Nothing downloads a search model until you ask. `bun run models:get` without a name fetches the ones your settings use; the download buttons in Settings do the same. Until a model is there, search uses keywords only, and `/readyz` says so. The API answers while models load.
+
+For better reading of tables and multi-column PDFs without installing Docling, you can add the optional Darkline 1.5.14 reader (a single local program, no network or account, tried on a public practice set):
+
+```bash
+bun run pdf:sync
+```
+
+`pdf:sync` downloads Darkline 1.5.14 for macOS (arm64, x64) or Linux (arm64, x64 musl), checks its SHA-256 hash, and places it in `tools/` inside the app's data folder. The app never downloads it on its own, and checks the file's hash once per start before running it. Darkline is not on Windows yet; on Windows JR AutoRAG keeps using its built-in PDF reader. To use your own copy instead, set `AUTORAG_DARKLINE_PATH` (that copy is not checksum-checked). A PDF added earlier keeps its old text; delete it and upload it again to re-read it with Darkline.
+
+Scanned PDFs also need Tesseract and Poppler:
 
 ```bash
 # macOS
@@ -40,7 +67,7 @@ PORT=3001 BUN_PUBLIC_BROWSER_API_BASE_URL=http://127.0.0.1:8000 bun --hot src/in
 
 ## Ask a document question
 
-Open **Library** to import a PDF, DOCX, Markdown or text file, or paste text. When indexing finishes, open **Ask**. Select files in the question box, type your question and press Enter. Click a citation to read the passage. **Settings** contains the API address, credentials, provider and model controls. Setup and Metrics are under Settings.
+Open **Library** to import a PDF, DOCX, XLSX, PPTX, EML, HTML, Markdown or text file, or paste text. When indexing finishes, open **Ask**. Select files in the question box, type your question and press Enter. Click a citation to read the passage. **Settings** contains the API address, credentials, provider and model controls. Setup and Metrics are under Settings.
 
 For short follow-ups, retrieval can use the previous user question from accepted chat history. Research questions can follow up to two named references to policies, sections or appendices inside the authorized collection. The search scans at most 64 documents and one million characters. Ambiguous references are skipped. For pipe-delimited or tab-separated tables, search can return the matching row with the original header.
 
@@ -125,17 +152,22 @@ describes the order passages get when a question needs more than one search.
 
 Embeddings power semantic retrieval: the encoder turns source chunks and queries
 into comparable vectors. They are separate from the chat/generation model and
-run locally through the optional ML runtime installed by `bun run api:sync`.
+run locally. The light models (Bekko a8m and a25m, Granite 97M, and the Ettin
+rerankers, which are English only) are int8 files for ONNX Runtime and need no
+PyTorch. Their files are pinned by revision, size and SHA-256, a broken download
+continues where it stopped, and they work offline afterwards. They are kept in
+`~/.cache/jr-autorag/models` (`%LOCALAPPDATA%\jr-autorag\models` on Windows), or
+in `JR_MODEL_DIR`. All other models need `bun run api:sync:ml`.
 
 New configurations use the pinned EmbeddingGemma 2 text profile. Settings also offers
 Harrier 0.6B as an alternative and Qwen3 Embedding 4B for higher-memory
 machines. These are curated options, not a guarantee of best quality on every
 corpus. Existing saved model selections, including legacy BGE, are preserved.
 Switching models requires rebuilding vectors; source documents are retained.
-The three profiles pin revisions, query/document prompts, dimensions, and
+Built-in profiles pin revisions, query/document prompts, dimensions, and
 normalization so incompatible vectors cannot share an index or cache.
 
-Built-in profiles use FP32 and automatic device selection. Set
+The larger built-in profiles use FP32 and automatic device selection. Set
 `AUTORAG_EMBEDDING_DEVICE=cpu` to force CPU. Qwen4B needs substantial memory
 (roughly 16 GB for FP32 weights alone, plus runtime/index overhead) and has not
 been inference-tested on this development machine. EmbeddingGemma 2 is text-only
@@ -175,6 +207,7 @@ Do not commit documents, data directories, `.env` files, credentials, or traces 
 | `WEB_HOST` | `127.0.0.1`; the address the web server listens on. For other computers, see "Open the console from another computer" in `SECURITY.md` |
 | `JR_DEMO_MODE` | Unset; `1`, `true`, or `yes` enables disposable demo mode |
 | `JR_DATA_DIR` | Unset; where every store writes local state |
+| `AUTORAG_DARKLINE_PATH` | Unset; path to your own Darkline executable. Not checksum-checked |
 | `AUTORAG_PII_REDACT` | `false`; turns PII redaction on for a config that does not require it, and always blocks original PDF pages |
 | `AUTORAG_AUTH_ENABLED` | `false`; requires API keys when enabled |
 | `AUTORAG_API_KEYS` | Unset; comma-separated keys with all rights |
@@ -223,7 +256,8 @@ Version 0.3.2 closes the four limits 0.3.1 left open as issues. An index rebuild
 | `GET /config/policy` | The data policy as it is running: redaction, original PDF pages, retention and what is past it, and the fields that are recorded only |
 | `POST /retention/purge` | What is past the retention periods. Deletes it with `dry_run=false` |
 | `GET /providers/local` | Discover Ollama and LM Studio |
-| `POST /documents/upload`, `POST /documents/text` | Import files or text |
+| `POST /documents/upload`, `POST /documents/text` | Import files or text. With `background=true` an upload answers at once with an `upload_id` |
+| `GET /documents/reading/{upload_id}` | Whether that file is still being read, stored, or failed |
 | `GET /documents`, `DELETE /documents/{id}` | List documents with their trust level, or delete one |
 | `GET /documents/{id}/page`, `POST /documents/{id}/page-search` | Highlight a citation or search original pages when policy permits |
 | `POST /experiments/drafts`, `POST /experiments/pipeline` | Generate review questions or compare disposable pipelines |
@@ -311,6 +345,8 @@ The handoff gate requires valid hashes, all required artifacts, ready installati
 | No providers | Start Ollama or LM Studio, then rescan |
 | Context summary instead of an answer | Apply a provider in Settings |
 | Scanned PDF has no text | Install Poppler and Tesseract, then restart the API |
+| PDF tables or columns are jumbled | Run `bun run pdf:sync` (macOS or Linux) and check `bun run doctor`, then re-upload the PDF |
+| Darkline missing, wrong checksum, crashed, or timed out | JR AutoRAG logs one warning without document text and falls back to the built-in PDF reader; run `bun run pdf:sync` to reinstall the verified 1.5.14 binary |
 | CORS error on another local port | Add the exact origin to `AUTORAG_ALLOWED_ORIGINS` |
 | Rate limits during a demo | Use demo mode or adjust the local test limit |
 

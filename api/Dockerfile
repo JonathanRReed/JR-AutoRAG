@@ -11,7 +11,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.5@sha256:e85be844203885286c60ffad8a858d48a
 WORKDIR /app
 
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-dev --no-install-project
+RUN uv sync --locked --no-dev --no-install-project --extra langextract
 
 ENV PATH="/app/.venv/bin:${PATH}" \
     AUTORAG_EXPOSE=true \

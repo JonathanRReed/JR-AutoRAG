@@ -428,13 +428,24 @@ export type IngestResponse = {
     chunk_count: number;
 };
 
+// A file the server reads in the background. An API before 0.3.3 answers an upload with IngestResponse instead.
+export type UploadStatus = {
+    upload_id: string;
+    title: string;
+    status: "reading" | "stored" | "failed";
+    document_id?: string | null;
+    chunk_count?: number | null;
+    error?: string | null;
+};
+
 // One user-initiated multi-file upload. It captures the applied connection once,
 // when the user picks the files. Every upload request and ready-poll in the batch
 // uses that scope, nothing is sent once it has been replaced, and `isCurrent`
 // lets the caller stop the rest of the batch without inspecting errors.
 export type UploadBatch = Readonly<{
     isCurrent: () => boolean;
-    upload: (file: File) => Promise<IngestResponse>;
+    // `reading` is called while the server reads the file, with the whole minutes so far.
+    upload: (file: File, reading?: (minutes: number) => void) => Promise<IngestResponse>;
     waitUntilReady: (upload: IngestResponse, label?: string) => Promise<void>;
 }>;
 

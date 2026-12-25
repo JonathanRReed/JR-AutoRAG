@@ -325,6 +325,8 @@ Rate limits are applied per API key (if authenticated) or per IP address.
 | `/evaluation/run` | 900s |
 | Default | 60s |
 
+For `/documents/upload`, 1200s is how long a waiting request stays open before it answers 504 while reading goes on in the background. With `background=true`, the upload answers 202 at once and reading is not cut off by this route timeout.
+
 ## Audit Logging
 
 The audit log is JSONL, one file per day, under `audit/` in the data directory (`data/audit/` unless `JR_DATA_DIR` says otherwise).
@@ -360,7 +362,7 @@ The audit log is JSONL, one file per day, under `audit/` in the data directory (
 
 Entries hold ids, titles, levels and section names. They never hold question text, answer text, document text or secret values. The trace holds the question and answer, redacted when the data policy requires it.
 
-A state-changing route writes its entry before it reports success. If the write fails, the route fails. Queries are the exception: a failed audit write is logged and the answer still goes out.
+A state-changing route writes its entry before it reports success. If the write fails, the route fails. Two exceptions log the failed write and keep going: queries still return their answer, and a background upload still reports `stored` once the document is written. The same write can fail after a waiting upload has already answered 504; then the document is stored and the failure is only in the log.
 
 Before version 0.2.0 this section said all operations were logged. Only auth events and startup lines were (#186).
 
@@ -582,6 +584,18 @@ The older phrase filter still runs at ingest. It replaces a short list of known 
 - A request keeps at most 2,000 distinct values in memory. Past that it keeps redacting by pattern and sets `metrics.value_memory_full`.
 - Golden sets and experiment configs store the questions the operator typed. Only the copies in results and reports are redacted. `/rag/audit/canary-check` returns the caller's canary token unchanged.
 
+## The Exam
+
+`/exam` writes test questions from the stored documents, compares search setups on them and applies a setup when asked. Every route needs admin scope, because questions and quotes can come from any document whatever its ACL.
+
+- **Which documents.** Only those that are ready and not withheld. A document in which the detector found text addressed to an assistant stays out even under the `flag` policy, unless an operator marked it verified. A passage the phrase guard or the detector matches is not used either, and neither is one whose title or neighbouring text they match.
+- **Which model.** The configured answering model, and only when its address is local or client-owned. A cloud provider is never used for this, even under a profile that allows one for answers. Without a local model the exam does not write questions and says so.
+- **Document text is data.** Passages go to the model inside the same random boundary and rule as in an answer. That does not make a small model immune, so code checks each reply: a quote must be in the document word for word, the answer must be in the quote as whole words, a question must be worded as a question, and a passage counts as an answer only with a quote that code finds and that is about the question. A document can still state something false in plain words, and the exam will then ask about it.
+- **Private data.** With redaction on, a machine-written question is dropped if redaction would change it or its answer. A question an operator types is stored as typed and redacted in responses, like golden sets. Quotes are stored as they stand in the document and redacted in responses.
+- **Withdrawn documents.** When a document's trust is taken away, the next `/exam` reply no longer holds any question or quote from it, as after a deletion. They leave `exam.db` at that same request, not before. If the text is replaced as well before that request, it counts as a changed document, below. When a document can't be read at that moment, `/exam` answers 503 and shows and changes nothing. The document then starts again as a new one, if screening still allows it.
+- **Changed documents.** When the quoted words are gone from a document that was replaced, the question is no longer used. It is marked as needing a check and keeps the old quote, so an operator can see what is missing. A question that hid the document to have no answer is retired. Every question without an answer is checked again after any new text. The quote goes when the question or the document is deleted. To remove words from every store, delete the document and upload the new version.
+- **Applying.** A comparison never changes a setting or the live index. Apply changes only the settings named in the result, is refused when a document, the screening state or any setting has changed since, and is written to the audit log, as is undo.
+
 ## Retention
 
 `data_policy.document_retention_days` (default 30) and `data_policy.trace_retention_days` (default 14) were stored and reported and nothing acted on them (#173). Since version 0.3.0 `data_policy.retention_enforcement` decides.
@@ -598,6 +612,8 @@ The older phrase filter still runs at ingest. It replaces a short list of known 
 **What a delete does to saved answers:** since version 0.3.2 deleting any document, by any route, deletes every trace and rewrites `traces.json`, clears the last trace bundle, and removes the decision logger's own files (`gate_decisions_*`, `route_decisions_*`, `retrieval_verdicts_*`, `answer_quality_*`, `hard_negatives_*`) with its unflushed entries (#210). A trace does not record which documents its answer came from, so this cannot be done for one document. Other files in the training log directory are left alone. The routes are `DELETE /documents/{id}`, `DELETE /documents`, `DELETE /onboarding/demo`, the retention purge and `DELETE /rag/audit/poison/{id}`. A RAGFuzz poison injection whose indexing failed is removed the same way and clears the same things, without a delete audit entry that carries the counts. An ingest whose ACL could not be written stores nothing. A delete still returns 204. Its audit entry carries `traces_cleared`, `trace_bundle_cleared` and `training_log_files_cleared`. The retention purge result carries the same three keys, beside `traces_deleted` and the other counts by age, and writes a `kind: saved_answers` audit entry.
 
 A query that was running when the delete landed records its trace with the answer replaced by "Not kept: a document was deleted while this answer was being written." and its step details emptied. The question, the metrics, the step names, the timings and the status stay. It publishes no trace bundle, and the training log entries it would have written after the delete are dropped.
+
+**What a delete does to the exam:** `exam.db` in the data directory holds the questions of the [exam](#the-exam), their answers and the quotes that answer them. Deleting a document by any of these routes deletes every question written from it, every quote taken from it, and what was judged about it, before the index is rebuilt. A question that needs two passages goes with either document. The database overwrites deleted rows and its write-ahead log is emptied, so the text is not left in the file. Runs keep ids, scores and dates and no text. If an older version without the exam deleted a document in the meantime, its questions go when this version starts. A document that screening starts to withhold is treated as deleted at the next `/exam` request.
 
 **What the training logs hold:** the question, scores, lengths and the gate's reasoning line. With redaction on, which is the default, that is all. With redaction off, the retrieval entries also hold the query that was searched and up to five terms of the question that no chunk covered. A searched query can be a rewritten one. With HyDE on it starts as a passage a model wrote from the question. After a retrieval round it can be the question plus two words taken from the retrieved chunks, two more each round, or one line the evaluator model wrote after reading the retrieved passages, and that line can repeat their words. So with redaction off a training log can carry a line of document text. No chunk is logged whole.
 

@@ -46,7 +46,7 @@ from .gatherer import EvidenceChunk, Gatherer, aggregate_evidence, merge_adjacen
 from .graph_rag import GraphRAG
 from .hallucination_firewall import FirewallResult, HallucinationFirewall
 from .hierarchy import DocumentTree, HierarchyBuilder
-from .hybrid_retrieval import EmbeddingModelPreset
+from .hybrid_retrieval import MODEL_MESSAGES, EmbeddingModelPreset
 from .hyde import get_hyde_generator
 from .legacy_filter import LEGACY_FILTER_VERSION
 from .local_first import LocalFirstRegistry
@@ -694,6 +694,14 @@ class Orchestrator:
                 self._graph_ready = False
                 self._graph_scope_document_ids = None
             self._sync_artifact_status()
+
+    def release_artifact_builder(self) -> None:
+        """Cut the link from the process-wide artifact builder back to this orchestrator.
+
+        The builder keeps a screener with the strictest policy: without one, a build would screen nothing.
+        """
+        if getattr(self._artifact_builder, "_source_screener", None) is self._source_screener:
+            self._artifact_builder.set_source_screener(SourceScreener(self._document_store))
 
     def set_planner(self, planner: Planner) -> None:
         self._planner = planner
@@ -1851,6 +1859,9 @@ class Orchestrator:
                 try:
                     verdict = await asyncio.to_thread(semantic_evidence.verify_claims, claims, chunks)
                     semantic_status = "passed" if verdict["passed"] else "insufficient"
+                except semantic_evidence.EvidenceRuntimeUnavailable as exc:
+                    verdict = {"passed": False, "claims": len(claims), "unavailable": True, "error": str(exc)}
+                    semantic_status = "needs_extra"
                 except Exception:
                     verdict = {"passed": False, "claims": len(claims), "unavailable": True}
                     semantic_status = "unavailable"
@@ -1858,7 +1869,9 @@ class Orchestrator:
             if not verdict["passed"]:
                 passed = False
                 if query_mode == QueryMode.GROUNDED:
-                    answer = ("I couldn't verify this answer because the local evidence model is unavailable."
+                    answer = (f"I couldn't verify this answer because {verdict['error']}"
+                              if semantic_status == "needs_extra" else
+                              "I couldn't verify this answer because the local evidence model is unavailable."
                               if semantic_status == "unavailable" else
                               "I couldn't verify every claim against the cited passages. Review the sources or narrow the question.")
 
@@ -1876,7 +1889,7 @@ class Orchestrator:
             claims,
             declined=declined,
             keywords_only=req.keywords_only,
-            check_failed=check is None or semantic_status == "unavailable",
+            check_failed=check is None or semantic_status in ("unavailable", "needs_extra"),
             truncated=truncated,
             no_documents_used=no_documents_used,
             no_generator_reason=no_generator_reason,
@@ -1959,7 +1972,7 @@ class Orchestrator:
             else "truncated" if truncated
             else "verification_unavailable" if check is None and not no_documents_used
             else "empty_answer" if answer_is_empty
-            else "verification_unavailable" if semantic_status == "unavailable"
+            else "verification_unavailable" if semantic_status in ("unavailable", "needs_extra")
             else KEYWORDS_ONLY if not_found_by_keywords else None
         ))
         return result
@@ -3094,8 +3107,9 @@ class Orchestrator:
         embedding = model_status.get("embedding_model", {}) if isinstance(model_status, dict) else {}
         embedding_state = embedding.get("status", "unknown") if isinstance(embedding, dict) else "unknown"
         checks["embedding_model"] = {
-            "status": "warn" if embedding_state in {"failed", "unknown"} else "ok",
-            "message": None if embedding_state not in {"failed", "unknown"} else "Embedding model is not ready; sparse retrieval may still work",
+            "status": "ok" if embedding_state in {"ready", "pending"} else "warn",
+            "message": MODEL_MESSAGES["embedding_model"].get(
+                embedding_state, "Embedding model is not ready; sparse retrieval may still work" if embedding_state == "unknown" else None),
             "details": {
                 "state": embedding_state,
                 "model": embedding.get("name") if isinstance(embedding, dict) else config.get("embedding_model"),
@@ -3107,10 +3121,11 @@ class Orchestrator:
         reranker_state = reranker.get("status", "disabled") if isinstance(reranker, dict) else "disabled"
         use_reranking = bool(config.get("use_reranking", False))
         checks["reranker_model"] = {
-            "status": "warn" if use_reranking and reranker_state in {"failed", "unknown"} else "ok",
+            "status": "warn" if use_reranking and reranker_state not in {"ready", "pending", "disabled"} else "ok",
             "message": (
-                "Reranker is enabled but not ready"
-                if use_reranking and reranker_state in {"failed", "unknown"}
+                MODEL_MESSAGES["reranker_model"].get(
+                    reranker_state, "Reranker is enabled but not ready" if reranker_state == "unknown" else None)
+                if use_reranking
                 else None
             ),
             "details": {

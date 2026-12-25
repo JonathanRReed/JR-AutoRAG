@@ -10,7 +10,9 @@ import threading
 from functools import lru_cache
 from pathlib import Path
 
+from ..model_store import EXTRA_COMMAND
 from .pdf_evidence import MAX_PDF_BYTES, PDFEvidenceUnavailable
+from .pdf_pages import PdfPage, tidy_text_layers
 
 _WINDOW = 12
 _MODEL_LOCK = threading.Lock()
@@ -18,7 +20,12 @@ _MODEL_LOCK = threading.Lock()
 
 @lru_cache(maxsize=1)
 def _load_clip(path):
-    from transformers import CLIPImageProcessor, CLIPModel, CLIPTokenizer
+    try:
+        from transformers import CLIPImageProcessor, CLIPModel, CLIPTokenizer
+    except ImportError as exc:
+        raise PDFEvidenceUnavailable(
+            f"Picture search needs the optional PyTorch packages. Install them with: {EXTRA_COMMAND}"
+        ) from exc
 
     if not Path(path).is_dir():
         raise ValueError("Missing local CLIP directory")
@@ -29,7 +36,12 @@ def _load_clip(path):
 
 
 def visual_scores(path, images, question):
-    import torch
+    try:
+        import torch
+    except ImportError as exc:
+        raise PDFEvidenceUnavailable(
+            f"Picture search needs the optional PyTorch packages. Install them with: {EXTRA_COMMAND}"
+        ) from exc
 
     with _MODEL_LOCK, torch.inference_mode():
         model, tokenizer, processor = _load_clip(path)
@@ -67,8 +79,10 @@ def search_pages(content: bytes, question: str, first_page: int) -> dict:
         if reader.is_encrypted or not 1 <= first_page <= count:
             raise PDFEvidenceUnavailable("Unavailable page range")
         last = min(count, first_page + _WINDOW - 1)
-        texts = [(reader.pages[i].extract_text(extraction_mode="layout") or "")[:50000]
+        pages = [PdfPage(i + 1, (reader.pages[i].extract_text(extraction_mode="layout") or "")[:50000], engine="pypdf")
                  for i in range(first_page - 1, last)]
+        tidy_text_layers(pages)  # As the stored text, so that a word split over two lines is found here too.
+        texts = [page.text for page in pages]
         path = os.environ.get("AUTORAG_CLIP_MODEL_PATH", "").strip()
         visual = None
         if path:

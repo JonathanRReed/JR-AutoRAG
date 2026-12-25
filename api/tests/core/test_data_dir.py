@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
@@ -91,7 +92,7 @@ def _exercise_stores(container: ServiceContainer) -> str:
 def _assert_everything_under(data_dir: Path) -> None:
     chunk_files = list((data_dir / "indexes").glob("*_chunks.json"))
     assert chunk_files, f"no index files in {data_dir / 'indexes'}"
-    assert any(PROBE in f.read_text() for f in chunk_files)
+    assert any(json.loads(f.read_text())["spans"] for f in chunk_files)
     assert (data_dir / "documents.db").is_file()
     assert (data_dir / "query_cache.db").is_file()
     assert list((data_dir / "audit").glob("audit_*.jsonl"))

@@ -41,12 +41,52 @@ With the shipped settings, a feature called FLARE sat between your question and 
 - **A year in brackets is not a source.** `[2024]` in an answer was read as a citation of source 2024 and reported as a broken one. A source number has at most three digits.
 - **Old settings still load.** A saved `flare_generation` is ignored. `metrics.flare_retrievals`, the FLARE trigger rate in the monitoring endpoints and the `flare_generation` value of `history_not_sent_reason` are gone.
 
+### Small search models, and a start that does not wait for them
+
+- **Search can run without PyTorch.** Settings offers small embedding models (Bekko a8m and a25m, Granite 97M) and rerankers (Ettin, English only) that run on ONNX Runtime. Their files are pinned by revision, size and SHA-256 and checked before they are loaded. The settings still start with EmbeddingGemma 2 and the MiniLM reranker, and saved choices stay as they are.
+- **A new install searches by keywords only until a search model has been fetched.** `bun run api:sync` alone is no longer enough. For the engine people had before, run `bun run api:sync:ml` and then `bun run models:get`. For the light engine, `bun run api:sync` is enough: fetch the light models, then choose them in Settings. `bun run doctor` says when the search model is not ready, with the command to run.
+- **The small models need far less, and find slightly less.** Bekko a25m with Ettin 32M used about a seventh of the memory of the default models and a third of the time to index 200 short files on a Mac. The right passage was among the first ten results for 94 of 100 questions, against 96 with the default models (four public question sets, 728 questions). A question took about as long as before.
+- **On upgrade: PyTorch, Docling and Sentence Transformers moved to `bun run api:sync:ml`.** `bun run api:sync` no longer installs them, and does not remove them if they are there. The Docker image has never had them. Without them the app reads PDF, Word, Excel, PowerPoint, email, web page, Markdown and text files with its own readers, and refuses old `.doc` files and pictures with the command to run.
+- **No model is downloaded without being asked for.** `bun run models:get` and the download buttons in Settings do it, and refuse a model that could not run on this computer.
+- **The API answers while models load.** Until then search goes by keywords, and `/readyz` says so. Documents can be added, replaced and deleted meanwhile.
+- **A file is recognised by its first bytes,** so a Word file or PDF with a wrong or missing ending is read. A file that is neither a known document nor UTF-8 text is refused. Before, a note about its type was stored as if it were its text.
+- **The saved index no longer holds the text a second time.** It keeps the place of each passage instead of its words, and the separate keyword files are removed at the next save. Going back to an earlier version works; it rebuilds the index once.
+
+### Optional Darkline reader for typed PDF pages
+
+Tables and multi-column pages in PDFs now have an optional local reader, Darkline 1.5.14, without needing the large Docling install. It was tried on a public practice set and runs with no network and no account.
+
+- **Install with `bun run pdf:sync`.** Downloads Darkline 1.5.14 for macOS (arm64, x64) or Linux (arm64, x64 musl), checks its SHA-256 hash, and puts it in `tools/` inside the app's data folder. The app never downloads it on its own and checks the file's hash once per start before first use. Darkline is not on Windows yet, where the built-in reader stays in use. You can point to your own copy with `AUTORAG_DARKLINE_PATH`; that copy is not checksum-checked.
+- **Used only for typed pages, with safe fallback.** Darkline runs once per PDF in an empty temporary folder with a clean environment, a time limit from the PDF session, and an output size cap. Typed pages take Darkline's text (`extraction_engine` lists `darkline`) when Darkline read the page and kept enough of its letters; scans, OCR, blank pages, and unread warnings stay as they are. Any fault, bad checksum, missing binary, timeout, or suspect page marker falls back to the built-in reader with one warning line and no document text.
+- **Headings, tables, and signs arrive cleanly.** Headings become sections, a table stays whole as far as chunk size allows and keeps its header row when it is split, unless the header fills more than half a chunk, and escaped Markdown signs (`\_`, `\*`, `\<`) are unescaped before storage and search. `bun run doctor` reports whether Darkline is installed.
+- **What Darkline leaves out is kept.** Darkline drops running heads, which may hold the date of a report. Lines of the page that are missing from its text are added below it, each one once per document. A page number is left out only when it stands where one belongs and looks like one. Footnotes are numbered from 1 in the order Darkline meets them, so their numbers can differ from the page.
+- **The original page still shows the passage.** Table lines and other signs that Darkline adds are left out of the comparison with the page.
+- **A PDF uploaded before this change keeps its old text.** Delete it and upload it again to read it with Darkline.
+
+### Words that a PDF splits at the end of a line are whole again
+
+Printed columns split many words, and the app stored the halves: "labo-" on one line and "ratory" on the next. A search for "laboratory" missed them, and a quote showed them broken. Now:
+
+- **A split word is put back together,** in typed pages and in scanned ones. Whether the hyphen belongs to the word, as in "well-known", is looked up in the rest of the document first. A compound that appears only once, split at its own hyphen, can lose it. Addresses, file names, code, formulas and Markdown tables are left as they are.
+- **The original page shows a cited passage more often.** A quote with a repaired word is still marked. A passage is now looked up part by part, without the lines the app itself adds above it. Only words found exactly once are marked, and at least half of the passage must be found. One odd character in a file no longer turns all its highlights off.
+- **Letters that a font joins into one sign are letters again.** "Specifically" could be stored as "Speci/f_ically" or with one sign for "fi".
+- **A PDF uploaded before this change keeps its old text.** Delete it and upload it again to repair its words. Text read by Docling is not changed by this.
+
 ### A long scan no longer looks like a failed upload
 
 A PDF with many scanned pages can take up to 15 minutes to read, but the upload request gave up after 10. The console showed an error while the app went on reading, so people uploaded the file again.
 
 - **An upload may now take 20 minutes,** longer than the time limit for one PDF. If it still runs out, the console says that the file is being read and may yet appear in the Library.
 - **A script that starts a folder scan is told that it is still running** when it takes longer than five minutes. It always went on, but the message only said that the request had timed out. The console stops waiting sooner and has its own message.
+
+### Long uploads are read in the background
+
+- **The upload answers at once and the pages are read in the background.** The console says that the file is being read, and for how long, until it is stored or has failed. A lost answer or broken reply in between does not end it; a 401 or 403 stops at once and asks you to sign in again.
+- **A second upload with the same title is refused while the first is being read.** Titles are compared the same way as in the document store (trimmed and case-insensitive). It used to be read as well, only to be refused at the end.
+- **If the app stops while it is reading a file, it says so after the restart.** The Library names the file and asks you to upload it again, until you dismiss the note or the document arrives by upload or as text.
+- **Scripts keep waiting by default, with two new errors.** `POST /documents/upload` still waits and answers with the document, for up to 20 minutes, and after that with a message that the file may still appear in the Library. While another upload with the same title is being read, it now gets a 409 right away instead of reading the file a second time and failing with 400 at the end (and a waiting upload cut off by shutdown gets a 503). With `background=true` it answers at once with status 202 and an `upload_id`, and `GET /documents/reading/{upload_id}` says whether the file is being read, is stored or has failed.
+
+If you reload the page during a long scan, the progress is no longer shown, but the file still arrives in the Library. Eight files are read at the same time, and at most 32 unfinished uploads in total (counting the ones being read and any waiting uploads) can be active before another `background=true` upload answers 503. On `SIGTERM`, uvicorn still waits for any open upload request that a script is waiting on. For background uploads, shutdown waits up to 30 seconds for documents that are already being stored; files that were still being read or waiting their turn are given up, with nothing stored, and have to be uploaded again.
 
 ### A golden-set run no longer counts an unanswered question as a wrong answer
 
@@ -158,11 +198,36 @@ When the model could not be reached, the text "Provider request failed; check se
 - **A model that is down is asked once.** The checks after the answer no longer trigger more requests to it.
 - **Error texts saved by earlier versions are cleaned up.** One found in the answer cache is deleted and the question is answered again. One in a chat saved in the browser stays visible there, but is no longer sent to the model as an earlier answer.
 
+### Spreadsheets, slide decks, emails and web pages are now read
+
+Uploading a `.xlsx`, `.pptx` or `.eml` file used to store the placeholder `(Binary content: .xlsx)`, and `.html` and `.htm` files were rejected by the upload picker. All four formats are now read locally into indexed text. Each document's metadata stores a server-owned JSON list under `read_notes` (at most 50 notes of 200 characters, with file names cut to 80 characters) for anything that was skipped, hidden or shortened. The document reader in the Library shows these notes as plain text under **What was not read**.
+
+- **Spreadsheets (`.xlsx`).** Each sheet is read once, as a stream, using cached formula values. Workbooks in the strict Open XML format are read too. When a workbook's styles cannot be read, the reader still extracts the values and notes that dates may appear as numbers. Each sheet starts with `Sheet: NAME` followed by rows joined with ` | `. Dates use ISO format, whole numbers below `2^53` drop `.0`, and empty rows are skipped. Hidden sheets are read and noted (`Sheet X is hidden`), along with empty sheets, chart sheets, unread comments, charts and text boxes, uncached formulas, and row, column, cell or text-length caps.
+- **Presentations (`.pptx`).** Read with `python-pptx`. Each slide starts with `Slide N: TITLE`, followed by text boxes, group shapes, table rows joined with ` | `, SmartArt text (`ppt/diagrams/data*.xml`), and speaker notes under `Notes:`. Unread comments and charts, shapes in a newer format, picture-only slides, empty slides and decks without slides are noted.
+- **Emails (`.eml`).** Read with Python's `email` package. Keeps `From`, `To`, `Cc`, `Date` and `Subject`, joining repeated `To` and `Cc` headers, showing every `From` header (and noting when more than one sender is named), ignoring lone `\r` inside headers, and writing `Message:` before the body. Chooses between `text/plain` and `text/html` only among the direct parts of each `multipart/alternative` (taking HTML when plain text is empty) and keeps all other parts in order. Forwarded messages and digests include their inner headers under `Forwarded message`, and `message/delivery-status` reports are kept as lines. Handles quoted-printable, base64 and legacy charsets, and treats non-text codec names as unknown charsets. Attachments — including named text parts not marked inline — are listed in `read_notes` and are not read, also when they hang inside the version of the text that was not chosen.
+- **Web pages (`.html`, `.htm`).** Read with Python's `html.parser` with no network requests. Keeps the page title (ignoring `<title>` inside `<svg>`), headings, paragraphs, list items, nested tables in document order, and `<pre>` spacing. Drops `script`, `style`, `noscript`, `template`, comments, and elements hidden by `hidden` or inline styles (`display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`), noting how many hidden parts and images were left out. Sniffs declared charsets in the first 64 KB, treats `iso-8859-1` and `latin-1` as Windows-1252, and notes when the encoding was guessed. HTML emails follow the same rules.
+- **Safety, limits and screening.** All four readers share one text budget: at most 32,767 characters per cell and 5,000,000 characters per document, noting when reading stops early. An office file is checked before it is opened: up to 128 MB unpacked, and at most 800,000 XML elements and attributes for Excel and PowerPoint or 2,000,000 for Word. Worksheets are read row by row and do not count, nor do the parts of a workbook that are not read, such as saved pivot data. A file over a limit is refused, with the advice to split it. The upload page takes files up to 25 MB, so a deck with many photos can be too big for it. The same checks now apply to `.docx`. Built-in reader output wins whenever it is non-empty; Docling runs only when the built-in reader finds no text. Broken, encrypted or password-protected files raise a clear error. Extracted text passes through the same chunking, planted-instruction screening and PII redaction as other formats.
+- **Limits.** The reader puts a limit on the work and memory one file may take: the length of an email header and of all headers together, the lines and nesting of an email, the cells of a workbook with the empty ones, and the length of one HTML tag. A header or workbook that was cut short is named in `read_notes`; a file that cannot be read within the limits is refused with a plain message.
+- **Accepted file lists.** The console upload picker and the local folder watcher now accept `.xlsx`, `.pptx`, `.eml`, `.html` and `.htm`.
+
 ### Timed-out requests say so and free their buttons
 
 - **Slow actions no longer leave buttons stuck without a message.** When a watched-folder action, Optimize refresh, document preview, evaluation report export, or index-panel scan takes longer than the page waits, the button or spinner clears and a message explains that the server may still be working on it. Watched-folder and index-panel timeouts also read the latest state from the server again.
 - **Client Readiness benchmarks can run up to 15 minutes.** Both `/evaluation/batch/...` (and `/evaluation/gates/...`) on the server and the Run Client Readiness button now wait 900 seconds instead of timing out at 60 or 120 seconds while the run continues in the background. The unused `/evaluation/run` timeout entry was removed.
 - **Quick Text Ingest keeps your draft.** Uploading a file no longer clears the Quick Text title or snippet, and finishing a text ingest clears those fields only when they still match what was sent.
+
+### An exam written from your own documents
+
+`/exam` builds a test from the stored documents with the local model, compares up to eight search setups and applies one when asked. The console does not show it yet.
+
+- **Questions rest on quoted words.** Each one is tied to a document and the exact words that answer it, not to a chunk or a position. It survives a new chunk size, and is marked as needing a check when the words are gone. About a quarter of the questions have no answer in the documents, and that is checked with keyword search, meaning search and a judge.
+- **Bad questions are dropped.** A question goes when the model can answer it without any document, when another passage gives a different answer, when it only repeats another one, or when its passage gives the model orders.
+- **You need to write none.** The local model writes them, and you can add your own. Without a local model there is no exam, and it says so. A build that stops halfway stays marked as unfinished, also after a restart, and the next build goes on with it.
+- **Proof, not luck.** Setups are chosen on 40% of the documents. One is then put to sealed questions from the other 60%, which can be used three times. It is accepted only with at least 60 sealed questions from 20 documents, a gain of 0.03 or more in mean reciprocal rank that luck does not explain, no loss on questions you wrote, and no real rise in answers to questions it should refuse. After the third use, a build writes new sealed questions. A faster setup that is only as good needs 150 questions from 30 documents. In simulated rounds, a setup that is no better was called better in under 2% of single decisions, and in up to about 4% of sealed sets over the three times each may be used.
+- **A silent model is not a result.** When a model call fails, the question counts for neither setup. When that happens to more than 5% of the sealed questions there is no decision, and the result says why.
+- **What it is not.** The questions are written by a model, so a score compares setups. It is not your accuracy, and every result says so.
+- **Deleting a document deletes its questions and quotes.** So does taking away its trust. See [The Exam](SECURITY.md#the-exam).
+- The older `/experiments` routes still work until the console moves over.
 
 ### Bun 1.5 and TypeScript 7.1
 

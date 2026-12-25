@@ -28,6 +28,7 @@ from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
 from app.core.providers import ProviderFactory
+from app.core.semantic_evidence import EvidenceRuntimeUnavailable
 from app.core.source_screening import (
     SourceScreener,
     begin_screening_report,
@@ -673,10 +674,15 @@ RENEWAL_TEXT = "Badge renewal rules: the renewal limit is five weeks after expir
 
 
 @pytest.mark.asyncio
-async def test_unavailable_nli_withholds_unverified_draft_and_skips_cache(tmp_path, monkeypatch):
+@pytest.mark.parametrize("trouble", [ZeroDivisionError(), EvidenceRuntimeUnavailable("its packages are unavailable")])
+async def test_unavailable_nli_withholds_unverified_draft_and_skips_cache(tmp_path, monkeypatch, trouble):
     pipeline, provider, _ = build_pipeline(tmp_path, monkeypatch, [("desk", "Service desk", ORDINARY_TEXT)])
     monkeypatch.setenv("AUTORAG_NLI_MODEL_PATH", str(tmp_path / "missing"))
-    monkeypatch.setattr("app.core.semantic_evidence.verify_claims", lambda *args: 1 / 0)
+
+    def fail(*args):
+        raise trouble
+
+    monkeypatch.setattr("app.core.semantic_evidence.verify_claims", fail)
     emitted = []
     result = await ask(pipeline, on_token=emitted.append)
     assert emitted == [result["answer"]]

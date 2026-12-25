@@ -62,6 +62,17 @@ class IngestResponse(BaseModel):
     chunk_count: int
 
 
+class UploadStatus(BaseModel):
+    """A file that is read in the background. The document exists once the status is "stored"."""
+
+    upload_id: str
+    title: str
+    status: Literal["reading", "stored", "failed"]
+    document_id: str | None = None
+    chunk_count: int | None = None
+    error: str | None = None
+
+
 class ParsedBlock(BaseModel):
     type: str
     text: str = ""

@@ -55,6 +55,7 @@ required = {
     "api_dependencies",
     "ocr_tesseract",
     "ocr_poppler",
+    "pdf_darkline",
     "port_api",
     "port_web",
     "data_dir",
@@ -179,4 +180,56 @@ with open(sys.argv[1], encoding="utf-8") as handle:
     payload = json.load(handle)
 checks = {item["id"]: item for item in payload["checks"]}
 assert checks["watch_dirs"]["status"] == "warn", checks["watch_dirs"]
+PY
+
+# Without a downloaded search model the doctor says so and names the command.
+no_model_json="${TMP_DIR}/doctor-no-model.json"
+JR_DOCTOR_SKIP_PROVIDERS=1 JR_DATA_DIR="${TMP_DIR}/no-model" HF_HOME="${TMP_DIR}/no-hf" HF_HUB_CACHE="${TMP_DIR}/no-hf" \
+  run_doctor "${no_model_json}" --json
+python3 - "${no_model_json}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    checks = {item["id"]: item for item in json.load(handle)["checks"]}
+if checks["api_dependencies"]["status"] == "pass":  # The model check needs the app's packages.
+    found = checks["search_model"]
+    assert found["status"] == "warn" and "bun run models:get" in json.dumps(found), found
+PY
+
+# Darkline check warns on a bad checksum in tools/darkline and passes with AUTORAG_DARKLINE_PATH.
+dl_data_dir="${TMP_DIR}/dl-data"
+mkdir -p "${dl_data_dir}/tools"
+printf '#!/bin/sh\necho fake\n' > "${dl_data_dir}/tools/darkline"
+chmod +x "${dl_data_dir}/tools/darkline"
+dl_bad_json="${TMP_DIR}/doctor-darkline-bad.json"
+JR_DOCTOR_SKIP_PROVIDERS=1 \
+  JR_DATA_DIR="${dl_data_dir}" \
+  run_doctor "${dl_bad_json}" --json
+exit_matches_report "${dl_bad_json}"
+python3 - "${dl_bad_json}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    payload = json.load(handle)
+checks = {item["id"]: item for item in payload["checks"]}
+assert checks["pdf_darkline"]["status"] == "warn", checks["pdf_darkline"]
+assert "checksum" in checks["pdf_darkline"]["message"].lower()
+PY
+
+dl_override_json="${TMP_DIR}/doctor-darkline-override.json"
+JR_DOCTOR_SKIP_PROVIDERS=1 \
+  AUTORAG_DARKLINE_PATH="${dl_data_dir}/tools/darkline" \
+  run_doctor "${dl_override_json}" --json
+exit_matches_report "${dl_override_json}"
+python3 - "${dl_override_json}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    payload = json.load(handle)
+checks = {item["id"]: item for item in payload["checks"]}
+assert checks["pdf_darkline"]["status"] == "pass", checks["pdf_darkline"]
+assert "AUTORAG_DARKLINE_PATH" in checks["pdf_darkline"]["message"]
 PY

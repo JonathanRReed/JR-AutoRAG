@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import logging
 import mimetypes
 import tempfile
@@ -30,19 +31,41 @@ from typing import Any
 from ..schemas.config import AppConfig, OCRPolicy, ProviderConfig
 from .archive_safety import validate_docx_archive
 from .audit import AuditAction, AuditEntry, get_audit_log
+from ..model_store import EXTRA_COMMAND
 from .chunking import Chunk
 from .contextual_enrichment import ContextualEnricher, EnrichmentConfig, locate_chunks
+from .darkline import (
+    darkline_keeps_enough_letters,
+    lines_left_out,
+    read_pdf_with_darkline,
+    resolve_darkline_binary,
+)
 from .directive_detector import combine_scans
 from .documents import DocumentStore
-from .document_parser import DocumentParserRouter, parser_result_from_text, parser_result_to_metadata
+from .document_parser import (
+    DOCLING_ONLY_SUFFIXES,
+    DocumentParserRouter,
+    _is_table_header_pair,
+    _split_markdown_blocks,
+    parser_result_from_text,
+    parser_result_to_metadata,
+)
 from .langextract_enricher import LangExtractEnricher
 from .local_first import LocalFirstRegistry
-from .markdown_text import is_markdown_upload, strip_markdown, without_markup_characters
+from .markdown_text import is_markdown_upload, strip_markdown, uses_hash_headings, without_markup_characters
 from .ocr import OCRRouter, PAGE_TIMEOUT_SECONDS, _count_pages, active_pdf_session, pdf_read_session
+from .office_text import (
+    _finalize_notes,
+    extract_eml_text,
+    extract_html_text,
+    extract_pptx_text,
+    extract_xlsx_text,
+)
 from .pdf_pages import (
     USABLE_WITHOUT_A_SCORE,
     PdfPage,
     is_garbled,
+    needs_ocr,
     page_ranges,
     page_without_a_look,
     parse_page_ranges,
@@ -52,6 +75,7 @@ from .pdf_pages import (
     reading_report,
     reading_warnings,
     text_score,
+    tidy_text_layers,
 )
 from .prompt_guard import ThreatLevel, sanitize_at_ingest
 from .retrieval import RetrievalEngine
@@ -99,6 +123,13 @@ _INDEX_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autorag-
 _INDEX_LOCK = Lock()
 _LANGEXTRACT_SYNTHETIC_BEGIN = "[[LANGEXTRACT_SYNTHETIC_FACTS_BEGIN]]"
 _LANGEXTRACT_SYNTHETIC_END = "[[LANGEXTRACT_SYNTHETIC_FACTS_END]]"
+_BINARY_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_OFFICE_WEB_EXTRACTION_METHODS = frozenset({
+    "xlsx_native",
+    "pptx_native",
+    "eml_native",
+    "html_native",
+})
 logger = logging.getLogger(__name__)
 
 
@@ -115,6 +146,47 @@ def _strip_one_form_feed(raw: str) -> str:
     if raw.endswith("\f"):
         raw = raw[:-1]
     return raw.strip("\n")
+
+
+def _is_markdown_table(block: str) -> bool:
+    lines = block.split("\n")
+    return len(lines) >= 2 and _is_table_header_pair(lines[0], lines[1])
+
+
+def _split_markdown_table(table: str, target: int) -> list[str]:
+    """Split a table between its rows, each part with the header. A row longer than a part is cut between words or cells.
+
+    A header stays only on the first part when the parts would hold little else.
+    """
+    if len(table) <= target:
+        return [table]
+    header, body = "\n".join(table.split("\n")[:2]) + "\n", table.split("\n")[2:]
+    if len(header) <= target // 2:
+        parts = _pack_rows(body, target - len(header))
+        if len(parts) * len(header) <= len(table):
+            return [header + part for part in parts]
+    return _pack_rows(table.split("\n"), target)
+
+
+def _pack_rows(rows: list[str], room: int) -> list[str]:
+    parts: list[str] = []
+    current = ""
+    for row in rows:
+        while len(row) > room:
+            ends = [match.end() for match in re.finditer(r"[^\s|](?=[\s|])\|?", row[:room + 1]) if match.end() <= room]
+            cut = ends[-1] if ends else room
+            if current:
+                parts.append(current)
+                current = ""
+            parts.append(row[:cut])
+            row = row[cut:].lstrip()
+        if current and len(current) + 1 + len(row) > room:
+            parts.append(current)
+            current = ""
+        current = f"{current}\n{row}" if current else row
+    if current:
+        parts.append(current)
+    return parts
 
 
 @dataclass
@@ -176,9 +248,13 @@ class IngestPipeline:
         on_duplicate: str = "reject",
         original_pdf: bytes | None = None,
         before_store: Callable[[str], None] | None = None,
+        *,
+        _server_read_notes: str | None = None,
     ) -> IngestResult:
         """Ingest text with content hash tracking for change detection."""
         meta = self._prepare_metadata(metadata)
+        if _server_read_notes is not None:
+            meta["read_notes"] = _server_read_notes
         meta.setdefault("processing_status", "processing")
 
         guard_categories: set[str] = set()
@@ -315,19 +391,123 @@ class IngestPipeline:
     ) -> IngestResult:
         from .pdf_evidence import MAX_PDF_BYTES
 
-        meta = {**(metadata or {})}
+        meta = strip_server_owned_metadata(metadata)
         meta.setdefault("filename", title)
         meta.setdefault("original_filename", meta["filename"])
         meta.setdefault("content_type", mimetypes.guess_type(meta["filename"])[0] or "text/plain")
         meta["filesize"] = str(len(content))
+        ext = self._file_extension(content, meta)
+        # The readers go by the name, so a file with a wrong or missing ending is read under the right one.
+        read_meta = meta if self._infer_extension(meta) == ext else {**meta, "filename": f"upload{ext}"}
+        if ext in DOCLING_ONLY_SUFFIXES:
+            plain_doc = ext == ".doc" and not self._detect_magic_extension(content) and self._is_plain_text(content)
+            parser_result = None
+            if self._parser_router._docling.available():
+                try:
+                    parser_result = self._parser_router.parse(content, read_meta)
+                except Exception:
+                    if not plain_doc:
+                        raise
+            elif not plain_doc:
+                raise ValueError(
+                    f"Reading {ext} files requires Docling, which is not installed. "
+                    f"Install the optional ML packages with: {EXTRA_COMMAND}"
+                )
+            if parser_result is not None and parser_result.text.strip():
+                extraction_metadata = self._build_extraction_metadata(
+                    extraction_method="docling_text",
+                    extraction_engine=parser_result.engine,
+                    extraction_confidence=parser_result.confidence,
+                    ocr_policy=self._resolve_ocr_policy(meta).value,
+                    ocr_used=parser_result.used_ocr,
+                )
+                meta.update(extraction_metadata)
+                meta.update(parser_result_to_metadata(parser_result, meta))
+                return self.ingest_text(
+                    title=title,
+                    text=parser_result.text,
+                    metadata=meta,
+                    sync=sync,
+                    langextract_profile_override=langextract_profile_override,
+                    langextract_prompt_override=langextract_prompt_override,
+                    on_duplicate=on_duplicate,
+                    before_store=before_store,
+                )
+            if not plain_doc:
+                raise ValueError(f"Docling could not extract readable text from this {ext} file.")
+            read_meta = {**meta, "filename": "upload.txt"}
         pdf_pages: list[PdfPage] = []
-        text, extraction_metadata = self._extract_text_with_metadata(content, meta, pdf_pages)
+        text, extraction_metadata = self._extract_text_with_metadata(content, read_meta, pdf_pages)
         page_texts = [(page.number, page.text) for page in pdf_pages if page.text.strip()]
         meta.update(extraction_metadata)
-        if "parser_preview_json" not in meta:
+        server_read_notes = extraction_metadata.get("read_notes")
+        is_office_web = extraction_metadata.get("extraction_method") in _OFFICE_WEB_EXTRACTION_METHODS
+        if "parser_preview_json" not in meta and is_office_web:
+            extraction_confidence = self._metadata_float(extraction_metadata, "extraction_confidence")
+            if extraction_confidence <= 0:
+                extraction_confidence = self._metadata_float(extraction_metadata, "text_extraction_confidence")
+            try:
+                if text.strip():
+                    # Built-in reader text wins whenever it has any text.
+                    preview_result = parser_result_from_text(
+                        text=text,
+                        hash_headings=False,
+                        provider="native",
+                        engine=extraction_metadata.get("extraction_engine", "stored-text"),
+                        confidence=extraction_confidence,
+                        used_ocr=False,
+                    )
+                else:
+                    parser_result = self._parser_router.parse(content, read_meta)
+                    if parser_result.provider == "docling" and parser_result.text.strip():
+                        text = parser_result.text
+                        preview_result = parser_result
+                        extraction_metadata["extraction_method"] = "docling_text"
+                        extraction_metadata["extraction_engine"] = parser_result.engine
+                        meta["extraction_method"] = "docling_text"
+                        meta["extraction_engine"] = parser_result.engine
+                        existing_notes: list[str] = []
+                        if server_read_notes:
+                            try:
+                                parsed_notes = json.loads(server_read_notes)
+                                if isinstance(parsed_notes, list):
+                                    existing_notes = [str(n) for n in parsed_notes]
+                            except Exception:
+                                existing_notes = []
+                        existing_notes.append(
+                            "Text was read by Docling because the built-in reader found no text"
+                        )
+                        server_read_notes = json.dumps(_finalize_notes(existing_notes))
+                        extraction_metadata["read_notes"] = server_read_notes
+                        meta["read_notes"] = server_read_notes
+                    else:
+                        preview_result = parser_result_from_text(
+                            text=text,
+                            hash_headings=False,
+                            provider="native",
+                            engine=extraction_metadata.get("extraction_engine", "stored-text"),
+                            confidence=extraction_confidence,
+                            used_ocr=False,
+                            raw_metadata={"parser_warning": ",".join(parser_result.warnings)},
+                        )
+                meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
+            except Exception as exc:
+                meta["parser_provider"] = meta.get("parser_provider", "native")
+                meta["parser_warning"] = str(exc)
+                preview_result = parser_result_from_text(
+                    text=text,
+                    hash_headings=False,
+                    provider="native",
+                    engine=extraction_metadata.get("extraction_engine", "stored-text"),
+                    confidence=max(extraction_confidence, 0.0),
+                    used_ocr=False,
+                    raw_metadata={"parser_warning": str(exc)},
+                )
+                meta.update(parser_result_to_metadata(preview_result, extraction_metadata))
+        elif "parser_preview_json" not in meta:
             extraction_confidence = self._metadata_float(extraction_metadata, "extraction_confidence")
             try:
-                parser_result = self._parser_router.parse(content, meta)
+                parser_result = self._parser_router.parse(content, read_meta)
                 has_unread = bool(extraction_metadata.get("pages_unread")) or (
                     extraction_metadata.get("extraction_method") == "pdf_failed"
                 )
@@ -398,7 +578,7 @@ class IngestPipeline:
                 else:
                     preview_result = parser_result_from_text(
                         text=text,
-                        hash_headings=not is_markdown_upload(extraction_metadata),
+                        hash_headings=uses_hash_headings(extraction_metadata),
                         provider="native" if parser_result.provider == "docling" else parser_result.provider,
                         engine=extraction_metadata.get("extraction_engine", parser_result.engine),
                         # The fallback parser never reads the file's format, so
@@ -420,7 +600,7 @@ class IngestPipeline:
                 meta["parser_warning"] = str(exc)
                 preview_result = parser_result_from_text(
                     text=text,
-                    hash_headings=not is_markdown_upload(extraction_metadata),
+                    hash_headings=uses_hash_headings(extraction_metadata),
                     provider="native",
                     engine=extraction_metadata.get("extraction_engine", "stored-text"),
                     confidence=max(extraction_confidence, 0.0),
@@ -443,6 +623,7 @@ class IngestPipeline:
             on_duplicate=on_duplicate,
             original_pdf=content if content.startswith(b"%PDF-") and len(content) <= MAX_PDF_BYTES else None,
             before_store=before_store,
+            _server_read_notes=server_read_notes,
         )
 
     def ingest_incremental(
@@ -719,7 +900,7 @@ class IngestPipeline:
                 filename=metadata.get("filename", doc_title) if metadata else doc_title,
                 # A Markdown upload has lost its heading markers, so a "# " line
                 # left in it is a comment inside a code block, not a heading.
-                hash_headings=not is_markdown_upload(metadata),
+                hash_headings=uses_hash_headings(metadata),
             )
             return [e.enriched_text for e in enriched]
         except Exception:
@@ -765,17 +946,41 @@ class IngestPipeline:
                 return (mimetypes.guess_extension(content_type) or "").lower()
         return ""
 
+    @staticmethod
+    def _is_plain_text(content: bytes) -> bool:
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        return bool(text.lstrip("\ufeff").strip()) and not _BINARY_CONTROL_RE.search(text)
+
+    def _file_extension(self, content: bytes, metadata: dict[str, str] | None) -> str:
+        """The ending that fits the first bytes, or the name's own when they tell nothing."""
+        return self._detect_magic_extension(content) or self._infer_extension(metadata)
+
     def _detect_magic_extension(self, content: bytes) -> str:
-        if content.startswith(b"%PDF"):
+        if content.startswith(b"%PDF-"):
             return ".pdf"
+        if content.startswith(b"\x89PNG\r\n\x1a\n"):
+            return ".png"
+        if content.startswith(b"\xff\xd8\xff"):
+            return ".jpg"
+        if content.startswith((b"II*\x00", b"MM\x00*")):
+            return ".tiff"
         if content[:4] == b"PK\x03\x04":
             try:
                 with zipfile.ZipFile(io.BytesIO(content)) as archive:
-                    if "word/document.xml" in archive.namelist():
+                    names = {name.replace("\\", "/") for name in archive.namelist()}
+                    if "word/document.xml" in names:
                         return ".docx"
+                    if "xl/workbook.xml" in names:
+                        return ".xlsx"
+                    if "ppt/presentation.xml" in names:
+                        return ".pptx"
             except Exception:
                 return ""
-        if content[:8] == b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1":
+        # Old Excel and Outlook files start with the same bytes, so look for the Word part too.
+        if content[:8] == b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1" and "WordDocument".encode("utf-16-le") in content:
             return ".doc"
         return ""
 
@@ -792,11 +997,7 @@ class IngestPipeline:
         """The text and how it was read. For a PDF, its pages are added to `pdf_pages`."""
         if self._policy_registry is not None:
             self._policy_registry.ensure_runtime_allowed("document_parser")
-        ext = self._infer_extension(metadata)
-        if not ext:
-            ext = self._detect_magic_extension(content)
-        if ext == ".docx":
-            validate_docx_archive(content)
+        ext = self._file_extension(content, metadata)
         if ext in {".md", ".markdown"}:
             text = self._extract_markdown(content)
             return text, self._build_extraction_metadata(
@@ -807,20 +1008,52 @@ class IngestPipeline:
             )
         if ext == ".pdf":
             return self._extract_pdf_with_routing(content, metadata, pdf_pages)
-        if ext in {".doc", ".docx"}:
-            text = ""
-            method = "docx_native" if ext == ".docx" else "doc_legacy"
-            if ext == ".docx":
-                text = self._extract_docx_text(content)
-            if ext == ".doc":
-                print("Tip: .doc files are legacy. Convert to .docx for better extraction.")
+        if ext == ".docx":
+            validate_docx_archive(content)
+            text = self._extract_docx_text(content)
             if text.strip():
                 return text, self._build_extraction_metadata(
-                    extraction_method=method,
+                    extraction_method="docx_native",
                     extraction_engine="python_docx",
                     extraction_confidence=0.95,
                     ocr_policy=self._resolve_ocr_policy(metadata).value,
                 )
+        if ext == ".xlsx":
+            text, notes = extract_xlsx_text(content)
+            return text, self._build_extraction_metadata(
+                extraction_method="xlsx_native",
+                extraction_engine="openpyxl",
+                extraction_confidence=0.95 if text.strip() else 0.0,
+                ocr_policy=self._resolve_ocr_policy(metadata).value,
+                read_notes=notes,
+            )
+        if ext == ".pptx":
+            text, notes = extract_pptx_text(content)
+            return text, self._build_extraction_metadata(
+                extraction_method="pptx_native",
+                extraction_engine="python_pptx",
+                extraction_confidence=0.95 if text.strip() else 0.0,
+                ocr_policy=self._resolve_ocr_policy(metadata).value,
+                read_notes=notes,
+            )
+        if ext == ".eml":
+            text, notes = extract_eml_text(content)
+            return text, self._build_extraction_metadata(
+                extraction_method="eml_native",
+                extraction_engine="email_stdlib",
+                extraction_confidence=0.95 if text.strip() else 0.0,
+                ocr_policy=self._resolve_ocr_policy(metadata).value,
+                read_notes=notes,
+            )
+        if ext in {".html", ".htm"}:
+            text, notes = extract_html_text(content)
+            return text, self._build_extraction_metadata(
+                extraction_method="html_native",
+                extraction_engine="html_parser",
+                extraction_confidence=0.95 if text.strip() else 0.0,
+                ocr_policy=self._resolve_ocr_policy(metadata).value,
+                read_notes=notes,
+            )
 
         try:
             text = content.decode("utf-8")
@@ -830,14 +1063,9 @@ class IngestPipeline:
                 extraction_confidence=1.0 if text.strip() else 0.0,
                 ocr_policy=self._resolve_ocr_policy(metadata).value,
             )
-        except UnicodeDecodeError:
-            text = f"(Binary content: {ext or 'unknown'})"
-            return text, self._build_extraction_metadata(
-                extraction_method="binary_unsupported",
-                extraction_engine="binary",
-                extraction_confidence=0.0,
-                ocr_policy=self._resolve_ocr_policy(metadata).value,
-            )
+        except UnicodeDecodeError as error:
+            raise ValueError("This file could not be read. It is not a supported document, "
+                             "and not plain text in UTF-8.") from error
 
     def _extract_pdf_with_routing(
         self,
@@ -848,19 +1076,24 @@ class IngestPipeline:
         ocr_policy = self._resolve_ocr_policy(metadata)
         if ocr_policy != OCRPolicy.OFF and self._policy_registry is not None:
             self._policy_registry.ensure_runtime_allowed("ocr")
+        ocr_settings = self._read_ocr_settings(metadata)
         router = OCRRouter(
-            self._read_ocr_settings(metadata),
+            ocr_settings,
             provider_config=self._read_provider_config(),
             vision_model=self._read_vision_model(),
             vision_max_pages=self._read_vision_max_pages(),
         )
         with pdf_read_session(content):
-            pages = self._extract_pdf_pages(content)
+            pages = self._extract_pdf_pages(content, ocr_settings=ocr_settings)
             pages = router.read(content, pages)
+        tidy_text_layers(pages)
         if pdf_pages is not None:
             pdf_pages.extend(pages)
 
-        text = "\n".join(page.text for page in pages)
+        if any(page.engine == "darkline" for page in pages):
+            text = "\n\n".join(page.text for page in pages if page.text)
+        else:
+            text = "\n".join(page.text for page in pages)
         engines = list(dict.fromkeys(page.engine for page in pages if page.text.strip()))
         used_ocr = any(page.state == "ocr" for page in pages)
         if not text.strip():
@@ -887,7 +1120,7 @@ class IngestPipeline:
         )
         return text, details | reading_report(pages)
 
-    def _extract_pdf_pages(self, content: bytes) -> list[PdfPage]:
+    def _extract_pdf_pages(self, content: bytes, ocr_settings: Any | None = None) -> list[PdfPage]:
         """Each page's text layer, from whichever reader gets more of it."""
         with pdf_read_session(content) as session:
             pages = read_pdf_pages(_get_pdf_reader(), content)
@@ -917,6 +1150,41 @@ class IngestPipeline:
                 elif others:
                     # Page counts disagreed (for example, an embedded form feed): ask per weak page.
                     self._fill_weak_pages_with_pdftotext_single(content, weak, session)
+
+            settings = ocr_settings if ocr_settings is not None else self._read_ocr_settings()
+            typed_pages = [
+                page
+                for page in pages
+                if not page.failed
+                and page.text.strip()
+                and not is_garbled(page.text)
+                and not needs_ocr(
+                    page,
+                    threshold=settings.extractable_text_threshold,
+                    min_characters=settings.min_characters,
+                )
+            ]
+            if typed_pages and resolve_darkline_binary() is not None:
+                darkline_pages = read_pdf_with_darkline(
+                    session.temp_pdf.path,
+                    expected_page_count=len(pages),
+                )
+                ours: dict[int, str] = {}
+                for page in typed_pages:
+                    candidate = darkline_pages.get(page.number)
+                    if (
+                        candidate
+                        and not is_garbled(candidate)
+                        and darkline_keeps_enough_letters(candidate, page.text, our_engine=page.engine)
+                    ):
+                        ours[page.number] = page.text
+                        page.text = candidate
+                        page.engine = "darkline"
+                # Darkline leaves out running heads and puts a paragraph that crosses pages on the first one.
+                left_out = lines_left_out(ours, {page.number: page.text for page in pages})
+                for page in pages:
+                    if page.number in left_out:
+                        page.text += "\n\n" + "\n".join(left_out[page.number])
             return pages
 
     def _fill_weak_pages_with_pdftotext_single(
@@ -1052,6 +1320,28 @@ class IngestPipeline:
                     target_size=target,
                     overlap=overlap,
                 )
+                blocks = _split_markdown_blocks(text)
+                if any(_is_markdown_table(block) for block in blocks):
+                    texts: list[str] = []
+                    prose_buf: list[str] = []
+
+                    def flush_prose() -> None:
+                        if not prose_buf:
+                            return
+                        joined = "\n\n".join(prose_buf)
+                        prose_buf.clear()
+                        for c in chunker.chunk(joined):
+                            if c.text and c.text.strip():
+                                texts.append(c.text)
+
+                    for block in blocks:
+                        if _is_markdown_table(block):
+                            flush_prose()
+                            texts.extend(_split_markdown_table(block, target))
+                        else:
+                            prose_buf.append(block)
+                    flush_prose()
+                    return texts or [text.strip()]
                 chunk_objs = chunker.chunk(text)
                 texts = [c.text for c in chunk_objs if c.text and c.text.strip()]
                 return texts or [text.strip()]
@@ -1061,33 +1351,46 @@ class IngestPipeline:
                 # is unavailable.
                 pass
 
-        clean = text.replace("\r", "").replace("\f", "\n\n[PAGE_BREAK]\n\n")
-        raw_blocks = [block.strip() for block in re.split(r"\n{2,}", clean) if block.strip()]
+        clean = text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n\n[PAGE_BREAK]\n\n")
+        raw_blocks = _split_markdown_blocks(clean)
 
-        sections: list[str] = []
+        sections: list[list[str]] = []
         pending: list[str] = []
         for block in raw_blocks:
             is_header = bool(re.match(r"^(#{1,6}\s+.+|[A-Z][A-Z0-9\s:/-]{4,}|Section\s+\d+[:.]?.*)$", block))
             if is_header and pending:
-                sections.append("\n\n".join(pending))
+                sections.append(pending)
                 pending = [block]
                 continue
             pending.append(block)
         if pending:
-            sections.append("\n\n".join(pending))
+            sections.append(pending)
 
         chunks: list[str] = []
         current = ""
         overlap = max(0, min(overlap or target // 8, target // 2))
-        for section in sections:
+        for section_blocks in sections:
+            section = "\n\n".join(section_blocks)
+            has_table = any(_is_markdown_table(b) for b in section_blocks)
             candidate = f"{current}\n\n{section}".strip() if current else section
             if current and len(candidate) > target:
                 chunks.append(current.strip())
-                current = self._overlap_tail(current, overlap)
+                current = self._overlap_tail(current, overlap) if not has_table else ""
                 candidate = f"{current}\n\n{section}".strip() if current else section
-            if len(section) > target * 1.25:
-                paragraphs = [p.strip() for p in section.split("\n\n") if p.strip()]
-                for para in paragraphs:
+            if len(section) > (target if has_table else target * 1.25):
+                for para in section_blocks:
+                    if _is_markdown_table(para):
+                        if len(para) <= target:
+                            if current and len(current) + 2 + len(para) > target:
+                                chunks.append(current.strip())
+                                current = ""
+                            current = f"{current}\n\n{para}".strip() if current else para
+                        else:
+                            if current:
+                                chunks.append(current.strip())
+                                current = ""
+                            chunks.extend(_split_markdown_table(para, target))
+                        continue
                     candidate = f"{current}\n\n{para}".strip() if current else para
                     if current and len(candidate) > target:
                         chunks.append(current.strip())
@@ -1183,6 +1486,7 @@ class IngestPipeline:
         ocr_policy: str,
         ocr_used: bool = False,
         ocr_attempted: str = "",
+        read_notes: list[str] | None = None,
     ) -> dict[str, str]:
         details = {
             "extraction_method": extraction_method,
@@ -1194,4 +1498,6 @@ class IngestPipeline:
         }
         if ocr_attempted:
             details["ocr_attempted"] = ocr_attempted
+        if read_notes is not None:
+            details["read_notes"] = json.dumps(read_notes)
         return details

@@ -19,8 +19,8 @@ def get_orchestrator() -> Optional["Orchestrator"]:
     """Get the global orchestrator instance."""
     return _orchestrator
 
-def set_orchestrator(orch: "Orchestrator") -> None:
-    """Set the global orchestrator instance."""
+def set_orchestrator(orch: Optional["Orchestrator"]) -> None:
+    """Set the global orchestrator instance. None forgets it."""
     global _orchestrator
     _orchestrator = orch
 

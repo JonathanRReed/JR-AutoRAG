@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import importlib.util
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..core import retention
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
+from .. import model_store
 from ..core.local_first import current_original_pages_state
 from ..embedding_profiles import EMBEDDING_PROFILES
 from ..core.providers import ProviderError, discover_models
@@ -31,6 +34,15 @@ def _model_revision(model_id: str) -> dict[str, str]:
 
 
 def _check_model_cached(model_id: str) -> tuple[str, str | None]:
+    light = model_store.LIGHT_MODELS.get(model_id)
+    if light is not None:
+        if not model_store._runtime_available():
+            return "unavailable", model_store.NEEDS_RUNTIME
+        if model_store.installed(model_id):
+            return "installed", None
+        return "missing", f"Not on this computer. The download is {light.size / 1e6:.0f} MB."
+    if importlib.util.find_spec("sentence_transformers") is None:
+        return "needs_extra", model_store.NEEDS_EXTRA
     try:
         from huggingface_hub import scan_cache_dir, snapshot_download
     except Exception as exc:
@@ -51,6 +63,14 @@ def _check_model_cached(model_id: str) -> tuple[str, str | None]:
 
 
 def _download_model(model_id: str) -> None:
+    if model_id in model_store.LIGHT_MODELS:
+        try:
+            model_store.fetch(model_id)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return
+    if importlib.util.find_spec("sentence_transformers") is None:
+        raise HTTPException(status_code=409, detail=model_store.NEEDS_EXTRA)
     try:
         from huggingface_hub import snapshot_download
     except Exception as exc:
@@ -62,6 +82,9 @@ def _download_model(model_id: str) -> None:
 
 
 def _delete_model_cache(model_id: str) -> None:
+    if model_id in model_store.LIGHT_MODELS:
+        model_store.remove(model_id)
+        return
     try:
         from huggingface_hub import scan_cache_dir
     except Exception as exc:
@@ -88,7 +111,8 @@ def _resolve_managed_model(payload: ModelDownloadRequest, container: ServiceCont
         if kind == "embedding"
         else cfg.retrieval.reranker_model
     )
-    if model != expected_model:
+    # The light models are a fixed, pinned list, and one must be here before it can be chosen.
+    if model != expected_model and model not in model_store.LIGHT_MODELS:
         raise HTTPException(
             status_code=403,
             detail=f"{kind} model management is limited to the configured model",
@@ -251,7 +275,10 @@ def quality_recommendations(
             "id": "enable-docling",
             "title": "Install Docling for structured parsing",
             "priority": "high",
-            "detail": "The parser adapter is ready and will prefer Docling when the package is installed locally.",
+            "detail": (
+                "The parser adapter is ready and will prefer Docling when the package is installed locally. "
+                f"Install it with: {model_store.EXTRA_COMMAND}"
+            ),
             "action": "parser",
         })
     if low_confidence:
@@ -302,6 +329,9 @@ def download_model(
 ):
     model = _resolve_managed_model(payload, container)
     _download_model(model)
+    # Search has been using keywords only. Load the new model and add the vectors.
+    container.retrieval_engine.start_loading(
+        retry=True, on_index_changed=container.orchestrator.sync_derived_from_retriever)
     return {"status": "ok", "model": model}
 
 

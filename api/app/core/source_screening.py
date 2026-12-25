@@ -92,6 +92,7 @@ SERVER_OWNED_METADATA_KEYS = frozenset({
     "processing_error",
     "processed_at",
     "content_hash",
+    "read_notes",
 })
 SERVER_OWNED_METADATA_PREFIXES = ("prompt_injection_",)
 

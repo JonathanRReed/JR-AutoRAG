@@ -65,8 +65,9 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         bq_config: BQRetrievalConfig | None = None,
         bq_enabled: bool = False,
         persist_path: str | Path | None = DEFAULT_INDEX_DIR,
+        load_models: bool = True,
     ) -> None:
-        super().__init__(documents, config=config, persist_path=persist_path)
+        super().__init__(documents, config=config, persist_path=persist_path, load_models=load_models)
         self._bq_config = bq_config or BQRetrievalConfig(default_mode=RetrievalModeV2.FLOAT32)
         self._bq_enabled = bool(bq_enabled) or self._bq_config.default_mode == RetrievalModeV2.BINARY
         self._bq_store: MilvusVectorStore | None = None
@@ -162,6 +163,10 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             self._bq_initialized = False
             self._bq_ready = False
             self._last_bq_error = f"Binary index update failed ({type(error).__name__})"
+
+    def _vectors_added(self) -> None:
+        if self._bq_enabled:
+            self._try_binary_update(self._build_bq_index)
 
     def get_last_bq_debug(self) -> dict[str, Any]:
         """Return the last binary retrieval debug payload (if any)."""

@@ -10,6 +10,7 @@ import logging
 from fastapi import APIRouter, status
 from fastapi.responses import JSONResponse
 
+from ..core.hybrid_retrieval import MODEL_MESSAGES
 from ..schemas.health import ReadinessCheck, ReadinessResponse
 from ..state import get_orchestrator
 
@@ -25,12 +26,18 @@ def healthz() -> dict[str, str]:
 
 
 def _public_readiness_response(response: ReadinessResponse) -> ReadinessResponse:
-    """Strip operator-only diagnostics from the unauthenticated readiness response."""
+    """Strip operator-only diagnostics from the unauthenticated readiness response.
+
+    The fixed sentences about a missing or loading model stay. They hold no names,
+    paths or counts, and tell a person why search is weaker and how to fix it.
+    """
     return ReadinessResponse(
         ready=response.ready,
         level=response.level,
         checks={
-            name: ReadinessCheck(status=check.status)
+            name: ReadinessCheck(
+                status=check.status,
+                message=check.message if check.message in MODEL_MESSAGES.get(name, {}).values() else None)
             for name, check in response.checks.items()
         },
     )

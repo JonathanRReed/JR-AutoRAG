@@ -225,7 +225,7 @@ class TestIncrementalIngestion:
 
         pipeline = IngestPipeline(Mock(), Mock())
         typed = "This is a complete PDF export with extractable text." * 5
-        pipeline._extract_pdf_pages = lambda content: [PdfPage(1, typed)]  # type: ignore[method-assign]
+        pipeline._extract_pdf_pages = lambda content, **_: [PdfPage(1, typed)]  # type: ignore[method-assign]
 
         text, metadata = pipeline._extract_text_with_metadata(b"%PDF-1.4", {"filename": "report.pdf"})
 
@@ -239,7 +239,7 @@ class TestIncrementalIngestion:
         from app.core.pdf_pages import PdfPage
 
         pipeline = IngestPipeline(Mock(), Mock())
-        pipeline._extract_pdf_pages = lambda content: [PdfPage(1, "x", picture_pixels=4_000_000)]  # type: ignore[method-assign]
+        pipeline._extract_pdf_pages = lambda content, **_: [PdfPage(1, "x", picture_pixels=4_000_000)]  # type: ignore[method-assign]
         monkeypatch.setattr(ocr, "_render_page", lambda source, number, timeout=None: Mock())
         monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
         monkeypatch.setattr(

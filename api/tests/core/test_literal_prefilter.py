@@ -43,7 +43,8 @@ def test_absent_phrase_skips_regex_scan_but_keeps_token_matches(tmp_path, monkey
 
     assert ranked == [(2, 8.0), (1, 2.0), (3, 1.0)]
     assert total == 3
-    assert scanned == ["orion launch", "orion launcher"]
+    # Only a passage that has every word can hold the phrase.
+    assert scanned == ["orion launch"]
 
 
 @pytest.mark.parametrize("query", ["cat", "CAT", " cat ", "c++", "a.b", "東京", ""])

@@ -136,6 +136,34 @@ class DocumentTree:
         )
 
 
+def _kmeans(points: np.ndarray, clusters: int, rng: np.random.Generator) -> tuple[np.ndarray, float]:
+    """One k-means run. Returns a label per point and the sum of squared distances."""
+    def squared(centres: np.ndarray) -> np.ndarray:
+        gaps = (points**2).sum(1)[:, None] - 2 * points @ centres.T + (centres**2).sum(1)[None]
+        return np.maximum(gaps, 0)
+
+    chosen = [int(rng.integers(len(points)))]
+    nearest = squared(points[chosen])[:, 0]
+    while len(chosen) < clusters:
+        total = float(nearest.sum())
+        pick = int(rng.choice(len(points), p=nearest / total)) if total > 0 else int(rng.integers(len(points)))
+        chosen.append(pick)
+        nearest = np.minimum(nearest, squared(points[[pick]])[:, 0])
+    centres = points[chosen].copy()
+    labels = None
+    for _ in range(300):
+        gaps = squared(centres)
+        updated = gaps.argmin(1)
+        if labels is not None and np.array_equal(updated, labels):
+            break
+        labels = updated
+        for label in range(clusters):
+            members = points[labels == label]
+            if len(members):
+                centres[label] = members.mean(0)
+    return labels, float(gaps[np.arange(len(points)), labels].sum())
+
+
 class HierarchyBuilder:
     """Builds document hierarchy trees from text.
 
@@ -426,8 +454,7 @@ class HierarchyBuilder:
     ) -> list[list[int]]:
         """Cluster embeddings using k-means.
 
-        Uses simple k-means clustering. Falls back to grouping by pairs
-        if sklearn is not available.
+        Lloyd's algorithm from k-means++ starts, with a fixed seed.
         """
         n_samples = len(embeddings)
 
@@ -438,28 +465,14 @@ class HierarchyBuilder:
         n_clusters = max(1, n_samples // 2)
         n_clusters = min(n_clusters, n_samples // min_cluster_size)
 
-        try:
-            from sklearn.cluster import KMeans
-
-            kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
-            labels = kmeans.fit_predict(embeddings)
-
-            clusters: dict[int, list[int]] = {}
-            for idx, label in enumerate(labels):
-                if label not in clusters:
-                    clusters[label] = []
-                clusters[label].append(idx)
-
-            return list(clusters.values())
-
-        except ImportError:
-            clusters = []
-            for i in range(0, n_samples, 2):
-                if i + 1 < n_samples:
-                    clusters.append([i, i + 1])
-                else:
-                    clusters.append([i])
-            return clusters
+        points = np.asarray(embeddings, dtype=np.float32)
+        rng = np.random.default_rng(42)
+        best_labels, best_cost = np.zeros(n_samples, dtype=int), np.inf
+        for _ in range(10):
+            labels, cost = _kmeans(points, n_clusters, rng)
+            if cost < best_cost:
+                best_labels, best_cost = labels, cost
+        return [np.flatnonzero(best_labels == label).tolist() for label in np.unique(best_labels)]
 
     def _summarize_cluster_extractive(self, texts: list[str]) -> str:
         """Generate extractive summary for a cluster (no LLM)."""
