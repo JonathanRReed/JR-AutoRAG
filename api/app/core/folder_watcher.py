@@ -1108,11 +1108,6 @@ class FolderWatcher:
 
         return cleared
 
-    def _rollback_ingested_document_sync(self, doc_id: str) -> None:
-        """Roll back a newly ingested document if ACL attachment fails."""
-        self._container.document_store.delete(doc_id)
-        self._clear_post_delete_state_sync([doc_id])
-
     def _ingest_candidate_sync(
         self,
         candidate: _DiscoveredFile,
@@ -1185,6 +1180,16 @@ class FolderWatcher:
                 title = f"{title} [watched:{candidate.root_name}]"
                 existing_doc = self._container.document_store.get_by_title(title)
 
+        auth_enabled = get_auth().require_auth()
+        default_public, new_doc_public = resolve_acl_defaults(auth_enabled)
+        enforcer = get_acl_enforcer(default_public=default_public)
+
+        def set_access_rule(document_id: str) -> None:
+            if enforcer.store.get(document_id) is None:
+                enforcer.create_acl_for_document(
+                    document_id, owner="folder_watcher", public=not auth_enabled or new_doc_public,
+                )
+
         content_type, _ = mimetypes.guess_type(verified_path.name)
         result = self._container.ingest.ingest_file(
             title=title,
@@ -1198,24 +1203,8 @@ class FolderWatcher:
             },
             sync=True,
             on_duplicate="replace",
+            before_store=set_access_rule,
         )
-
-        # Ensure default ACL is attached for new documents; roll back if ACL write fails.
-        auth_enabled = get_auth().require_auth()
-        default_public, new_doc_public = resolve_acl_defaults(auth_enabled)
-        enforcer = get_acl_enforcer(default_public=default_public)
-        if enforcer.store.get(result.document_id) is None:
-            try:
-                enforcer.create_acl_for_document(
-                    result.document_id,
-                    owner="folder_watcher",
-                    public=True if not auth_enabled else new_doc_public,
-                )
-            except Exception:
-                if existing_doc is None or existing_doc.id != result.document_id:
-                    with contextlib.suppress(Exception):
-                        self._rollback_ingested_document_sync(result.document_id)
-                raise
 
         get_cache_manager().queries.invalidate_all()
         get_disk_query_cache().clear()

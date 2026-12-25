@@ -160,6 +160,7 @@ class IngestPipeline:
         langextract_prompt_override: str | None = None,
         on_duplicate: str = "reject",
         original_pdf: bytes | None = None,
+        before_store: Callable[[str], None] | None = None,
         *,
         _server_read_notes: str | None = None,
     ) -> IngestResult:
@@ -239,7 +240,10 @@ class IngestPipeline:
         # as stored is scanned too. The stored result is the union: phrase
         # filtering can remove what the first scan found.
         directive_scan = combine_scans(directive_scan, scan_document_text(combined, title, markdown_upload))
-        doc = self._store.add(title=title, text=combined, metadata=meta, on_duplicate=on_duplicate, original_pdf=original_pdf)
+        doc = self._store.add(
+            title=title, text=combined, metadata=meta, on_duplicate=on_duplicate,
+            original_pdf=original_pdf, before_store=before_store,
+        )
         store_directive_scan(self._store, doc.id, directive_scan, combined)
 
         self._persist_langextract_artifact(doc.id, title, langextract_result, doc)
@@ -296,6 +300,7 @@ class IngestPipeline:
         langextract_profile_override: str | None = None,
         langextract_prompt_override: str | None = None,
         on_duplicate: str = "reject",
+        before_store: Callable[[str], None] | None = None,
     ) -> IngestResult:
         from .pdf_evidence import MAX_PDF_BYTES
 
@@ -418,6 +423,7 @@ class IngestPipeline:
             langextract_prompt_override=langextract_prompt_override,
             on_duplicate=on_duplicate,
             original_pdf=content if content.startswith(b"%PDF-") and len(content) <= MAX_PDF_BYTES else None,
+            before_store=before_store,
             _server_read_notes=server_read_notes,
         )
 
