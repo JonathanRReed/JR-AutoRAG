@@ -2,12 +2,6 @@
 
 ## Unreleased
 
-### Timed-out requests say so and free their buttons
-
-- **Slow actions no longer leave buttons stuck without a message.** When a watched-folder action, Optimize refresh, document preview, evaluation report export, or index-panel scan takes longer than the page waits, the button or spinner clears and a message explains that the server may still be working on it. Watched-folder and index-panel timeouts also read the latest state from the server again.
-- **Client Readiness benchmarks can run up to 15 minutes.** Both `/evaluation/batch/...` (and `/evaluation/gates/...`) on the server and the Run Client Readiness button now wait 900 seconds instead of timing out at 60 or 120 seconds while the run continues in the background. The unused `/evaluation/run` timeout entry was removed.
-- **Quick Text Ingest keeps your draft.** Uploading a file no longer clears the Quick Text title or snippet, and finishing a text ingest clears those fields only when they still match what was sent.
-
 ### A golden-set run no longer counts an unanswered question as a wrong answer
 
 When the model was down, returned a blank reply, or was not configured during a run, each question without a real answer was scored like a bad answer. Now:
@@ -73,6 +67,12 @@ When the model could not be reached, the text "Provider request failed; check se
 - **A model that is down is asked once.** The checks after the answer no longer trigger more requests to it.
 - **A good draft survives.** If a second attempt to improve an answer fails, the first draft is returned with its own check results.
 - **Error texts saved by earlier versions are cleaned up.** One found in the answer cache is deleted and the question is answered again. One in a chat saved in the browser stays visible there, but is no longer sent to the model as an earlier answer.
+
+### Timed-out requests say so and free their buttons
+
+- **Slow actions no longer leave buttons stuck without a message.** When a watched-folder action, Optimize refresh, document preview, evaluation report export, or index-panel scan takes longer than the page waits, the button or spinner clears and a message explains that the server may still be working on it. Watched-folder and index-panel timeouts also read the latest state from the server again.
+- **Client Readiness benchmarks can run up to 15 minutes.** Both `/evaluation/batch/...` (and `/evaluation/gates/...`) on the server and the Run Client Readiness button now wait 900 seconds instead of timing out at 60 or 120 seconds while the run continues in the background. The unused `/evaluation/run` timeout entry was removed.
+- **Quick Text Ingest keeps your draft.** Uploading a file no longer clears the Quick Text title or snippet, and finishing a text ingest clears those fields only when they still match what was sent.
 
 ### Bun 1.5 and TypeScript 7.1
 
