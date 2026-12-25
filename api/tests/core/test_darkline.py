@@ -403,10 +403,10 @@ def test_mixed_typed_and_scanned_pdf_runs_darkline_once_and_preserves_ocr_and_st
     fake = make_fake_darkline(
         tmp_path,
         f"""
-        import json
+        import json, sys
         from pathlib import Path
         with Path({str(calls_file)!r}).open("a") as f:
-            f.write("call\\n")
+            f.write(" ".join(sys.argv[1:4]) + "\\n")
         print(json.dumps({payload!r}))
         """,
     )
@@ -422,7 +422,8 @@ def test_mixed_typed_and_scanned_pdf_runs_darkline_once_and_preserves_ocr_and_st
     content = make_pdf(("typed", COVER), ("scan", "Mooring receipt"), ("blank", ""))
     text, meta, pages = extract_pdf(content, policy="auto")
 
-    assert len(calls_file.read_text().splitlines()) == 1
+    # The text is read once. The other two calls ask where the words and the tables stand.
+    assert calls_file.read_text().splitlines() == ["export --to md", "words --ocr off", "export --to json"]
     assert [(p.number, p.state, p.engine) for p in pages] == [
         (1, "text", "darkline"),
         (2, "ocr", "tesseract"),
@@ -446,7 +447,8 @@ def test_darkline_child_sees_clean_env_empty_cwd_and_absolute_path(
         f"""
         import json, os, sys
         from pathlib import Path
-        Path({str(report_file)!r}).write_text(json.dumps({{
+        report = Path({str(report_file)!r})
+        report.exists() or report.write_text(json.dumps({{
             "env": dict(os.environ),
             "cwd": os.getcwd(),
             "cwd_entries": os.listdir(os.getcwd()),
@@ -953,3 +955,40 @@ def test_an_unmapped_page_with_other_numbers_keeps_our_text():
     assert not darkline.darkline_keeps_enough_letters(page(2, 7, 5), ours, unmapped=True)
     # Digits of two scripts on one page: our text has the wrong ones.
     assert darkline.darkline_keeps_enough_letters(page(7, 2, 5), page(7, 2, 5).replace("7", "\u0d6d"), unmapped=True)
+
+
+def test_tables_on_pages_that_do_not_follow_each_other_are_repaired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """darkline names the places of tables for an unbroken run of pages only."""
+    table = "| Item | A B |\n| --- | --- |\n| Rope | 11 12 |\n| Sail | 21 22 |\n| Oars | 31 32 |"
+    rows = [("Item", "A", "B"), ("Rope", "11", "12"), ("Sail", "21", "22"), ("Oars", "31", "32")]
+    words = [
+        {"text": cell, "bbox": [left, 12 * k, left + 5 * len(cell), 12 * k + 10]}
+        for k, row in enumerate(rows) for left, cell in zip((0, 60, 84), row, strict=True)
+    ]
+    fake = make_fake_darkline(
+        tmp_path,
+        f"""
+        import json, sys
+        what, pages = sys.argv[1:4], sys.argv[-2]
+        table, words = {table!r}, {words!r}
+        if what == ["export", "--to", "md"]:
+            texts = [table, {COVER!r}, table]
+            content = "\\n\\n".join(f"<!-- page {{n}} -->\\n\\n{{text}}" for n, text in enumerate(texts, 1))
+            print(json.dumps({{"pages": [1, 2, 3], "failed_pages": [], "pages_without_text": [], "unmapped_pages": [], "content": content}}))
+        elif "," in pages:
+            sys.exit(2)
+        elif what[0] == "words":
+            for page in (1, 3):
+                print(json.dumps({{"page": page, "words": words}}))
+        else:
+            region = {{"rect": [0, 0, 94, 46]}}
+            print(json.dumps({{"blocks": [{{"kind": "table", "method": "stream", "region": {{**region, "page": n}}}} for n in (1, 3)]}}))
+        """,
+    )
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+    pdf = tmp_path / "three.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    pages = darkline.read_pdf_with_darkline(pdf, timeout=20)
+    for number in (1, 3):
+        assert pages[number].splitlines()[2:] == ["| Rope | 11 | 12 |", "| Sail | 21 | 22 |", "| Oars | 31 | 32 |"]
+    assert pages[2] == COVER.strip()

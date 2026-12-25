@@ -39,11 +39,23 @@ DARKLINE_MIN_LETTER_RATIO = 0.70
 # On pages darkline flags in unmapped_pages, require stronger letter and word agreement with our text layer.
 DARKLINE_UNMAPPED_MIN_RATIO = 0.85
 
+_READ_ARGUMENTS = (
+    "export", "--to", "md", "--ocr", "off", "--images", "none", "--page-markers", "--no-cache", "--json",
+)
+# Where the words and the tables stand. So many pages at a time: the places take 25 times the room of the text.
+# darkline gives tables for an unbroken run of pages only, so both are asked for from the first to the last page.
+_WORDS_ARGUMENTS = ("words", "--ocr", "off", "--json", "--pages")
+_AREAS_ARGUMENTS = ("export", "--to", "json", "--ocr", "off", "--images", "none", "--no-cache", "--pages")
+_PAGES_AT_A_TIME = 40
+_MOST_SECONDS_FOR_TABLES = 10.0
+
 _READ_CHUNK_BYTES = 65_536
 _PAGE_MARKER_RE = re.compile(r"^<!-- page (\d{1,7})(: [^\r\n]*)? -->$", re.MULTILINE)
 _INLINE_PAGE_MARKER_RE = re.compile(r"(?<!\\)<!--\s*page\s+\d+\b", re.IGNORECASE)
 _BACKSLASH_ESCAPE_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
 _HEADING_RE = re.compile(r"#{1,6}[ \t]+\S")
+# "9\u1d57\u02b0 January": nobody searches for it that way. A raised number such as 10\u2075 means something else and stays.
+_RAISED_ENDING_RE = re.compile(r"(?<=\d)(?:\u02e2\u1d57|\u207f\u1d48|\u02b3\u1d48|\u1d57\u02b0)")
 _ESCAPED_HASH_RE = re.compile(r"[ \t]*\\#{1,6}[ \t]")
 # The forms a page number has. Anything else, such as "$1", "10 kg" or "USD 5", may be a value and stays in the text.
 _PAGE_OF_RE = re.compile(
@@ -279,21 +291,10 @@ def _run_darkline_process(
     *,
     timeout: float,
     max_output_bytes: int,
+    arguments: tuple[str, ...] = _READ_ARGUMENTS,
+    instead: str = "using the built-in PDF reader",
 ) -> bytes | None:
-    cmd = [
-        str(binary.resolve()),
-        "export",
-        "--to",
-        "md",
-        "--ocr",
-        "off",
-        "--images",
-        "none",
-        "--page-markers",
-        "--no-cache",
-        "--json",
-        str(pdf_path.resolve()),
-    ]
+    cmd = [str(binary.resolve()), *arguments, str(pdf_path.resolve())]
     with tempfile.TemporaryDirectory(prefix="jr-darkline-") as work_dir:
         proc: subprocess.Popen[bytes] | None = None
         selector: selectors.BaseSelector | None = None
@@ -322,12 +323,12 @@ def _run_darkline_process(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     _kill_process_tree(proc)
-                    logger.warning("Darkline timed out after %.1fs; using the built-in PDF reader", timeout)
+                    logger.warning("Darkline timed out after %.1fs; %s", timeout, instead)
                     return None
                 events = selector.select(timeout=remaining)
                 if not events:
                     _kill_process_tree(proc)
-                    logger.warning("Darkline timed out after %.1fs; using the built-in PDF reader", timeout)
+                    logger.warning("Darkline timed out after %.1fs; %s", timeout, instead)
                     return None
                 try:
                     data = os.read(stdout_fd, _READ_CHUNK_BYTES)
@@ -339,8 +340,9 @@ def _run_darkline_process(
                 if total > max_output_bytes:
                     _kill_process_tree(proc)
                     logger.warning(
-                        "Darkline output exceeded %d bytes; using the built-in PDF reader",
+                        "Darkline output exceeded %d bytes; %s",
                         max_output_bytes,
+                        instead,
                     )
                     return None
                 chunks.append(data)
@@ -350,17 +352,17 @@ def _run_darkline_process(
                 returncode = proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
                 _kill_process_tree(proc)
-                logger.warning("Darkline timed out after %.1fs; using the built-in PDF reader", timeout)
+                logger.warning("Darkline timed out after %.1fs; %s", timeout, instead)
                 return None
 
             if returncode != 0:
-                logger.warning("Darkline exited with code %d; using the built-in PDF reader", returncode)
+                logger.warning("Darkline exited with code %d; %s", returncode, instead)
                 return None
             return b"".join(chunks)
         except Exception as exc:
             if proc is not None and proc.poll() is None:
                 _kill_process_tree(proc)
-            logger.warning("Darkline failed (%s); using the built-in PDF reader", type(exc).__name__)
+            logger.warning("Darkline failed (%s); %s", type(exc).__name__, instead)
             return None
         finally:
             if selector is not None:
@@ -387,6 +389,7 @@ def clean_darkline_markdown(text: str) -> str:
     """Remove the escapes darkline emits for literal signs, and let each heading stand alone."""
     if not text:
         return ""
+    text = _RAISED_ENDING_RE.sub(lambda m: unicodedata.normalize("NFKC", m.group(0)), text)
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     cleaned: list[str] = []
     for line in lines:
@@ -677,6 +680,7 @@ def read_pdf_with_darkline(
     effective_timeout = _effective_timeout(timeout)
     if effective_timeout <= 0:
         return {}
+    started = time.monotonic()
     raw = _run_darkline_process(
         binary,
         pdf_path,
@@ -693,4 +697,38 @@ def read_pdf_with_darkline(
     if parsed is None:
         logger.warning("Darkline returned unusable output; using the built-in PDF reader")
         return {}
-    return parsed
+    until = started + effective_timeout
+    return _with_repaired_tables(binary, pdf_path, parsed, min(until, time.monotonic() + _MOST_SECONDS_FOR_TABLES))
+
+
+def _with_repaired_tables(binary: Path, pdf_path: Path, pages: dict[int, str], until: float) -> dict[int, str]:
+    """The pages with their tables read again from where the words stand. Without those places they stay as they are."""
+    from .page_tables import parse_table_areas, parse_words, repair_page_tables
+
+    numbers = sorted(pages)
+    repaired = dict(pages)
+    for start in range(0, len(numbers), _PAGES_AT_A_TIME):
+        batch = numbers[start : start + _PAGES_AT_A_TIME]
+        with_tables = [number for number in batch if re.search(r"^\|", pages[number], re.MULTILINE)]
+        output = []
+        for arguments, wanted in ((_WORDS_ARGUMENTS, batch), (_AREAS_ARGUMENTS, with_tables)):
+            left = until - time.monotonic()
+            if wanted and left <= 0:
+                return repaired
+            output.append(
+                _run_darkline_process(
+                    binary, pdf_path, timeout=left, max_output_bytes=DARKLINE_MAX_OUTPUT_BYTES,
+                    arguments=(*arguments, f"{wanted[0]}-{wanted[-1]}"), instead="tables stay as they were read",
+                ) if wanted else b""
+            )
+        if output[0] is None:
+            return repaired
+        repaired.update(
+            repair_page_tables(
+                {number: pages[number] for number in batch},
+                parse_words(output[0]),
+                parse_table_areas(output[1] or b""),
+                until=until,
+            )
+        )
+    return repaired
