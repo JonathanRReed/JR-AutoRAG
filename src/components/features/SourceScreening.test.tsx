@@ -275,9 +275,10 @@ const renderChat = (queryResult: QueryResponse, extra: Record<string, unknown> =
 describe("chat answer with screening fields", () => {
     test("a response without any of the new fields renders as before", async () => {
         await renderChat(baseResult(), { onSetDocumentTrust: fakeTransport(200).onSetTrust });
-        for (const id of ["withheld-sources", "flagged-sources", "redaction-note", "answer-support"]) {
+        for (const id of ["withheld-sources", "flagged-sources", "redaction-note"]) {
             expect(container.querySelector(`[data-testid="${id}"]`)).toBeNull();
         }
+        expect(container.querySelector('[data-support="not_checked"]')!.textContent).toContain("earlier version");
         expect(container.querySelector("[data-trust]")).toBeNull();
         expect(container.querySelector('[aria-label^="Source 1"]')!.getAttribute("aria-label")).toBe("Source 1: Policy");
         expect(container.textContent).not.toContain("90%");
@@ -361,8 +362,31 @@ describe("answer support", () => {
         expect(container.querySelector(`[data-support="${support}"]`)!.textContent).toBe(`${label}Why.`);
     });
 
-    test("an answer saved by an earlier version shows no rating", async () => {
-        await render(createElement(ConfidenceIndicator, { confidence: { overall: 1 } }));
+    test("an answer saved by 0.3.2 with hallucination_pass false keeps its not supported warning", async () => {
+        const result = baseResult();
+        result.confidence = { overall: 0.4, hallucination_pass: false };
+        await renderChat(result);
+        const indicator = container.querySelector('[data-support="not_supported"]');
+        expect(indicator).not.toBeNull();
+        expect(indicator!.textContent).toContain("Not supported by its sources");
+        expect(indicator!.textContent).toContain("earlier version");
+        expect(container.querySelector('[role="alert"]')!.textContent).toContain("Not supported by its sources");
+    });
+
+    test.each([
+        ["hallucination_pass true", { overall: 0.9, hallucination_pass: true }],
+        ["hallucination_pass missing", { overall: 1 }],
+        ["hallucination_pass null", { overall: 0.4, hallucination_pass: null }],
+    ])("an answer saved by 0.3.2 with %s shows not checked with an earlier-version note", async (_label, confidence) => {
+        await render(createElement(ConfidenceIndicator, { confidence }));
+        const indicator = container.querySelector('[data-support="not_checked"]');
+        expect(indicator).not.toBeNull();
+        expect(indicator!.textContent).toContain("Not checked");
+        expect(indicator!.textContent).toContain("earlier version");
+    });
+
+    test("missing confidence renders nothing", async () => {
+        await render(createElement(ConfidenceIndicator, { confidence: undefined }));
         expect(container.textContent).toBe("");
     });
 });

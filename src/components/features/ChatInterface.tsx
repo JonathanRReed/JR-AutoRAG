@@ -42,7 +42,7 @@ import type { CitationSource } from "./AnswerMarkdown";
 import { DocumentScope, comparisonPrompt, isSearchable } from "./DocumentScope";
 import { OriginalPage, type ReadPage } from "./OriginalPage";
 import { PresetSelector } from "./PresetSelector";
-import { ConfidenceIndicator, supportLabel } from "./ConfidenceIndicator";
+import { ConfidenceIndicator, resolveSupport, supportLabel } from "./ConfidenceIndicator";
 import { QueryModeToggle } from "./QueryModeToggle";
 import { FlaggedSourcesNote, RedactionNote, TrustLabel, WithheldSourcesNotice, type SetDocumentTrust } from "./SourceScreening";
 import { formatSourceScore } from "@/lib/utils";
@@ -1995,13 +1995,17 @@ export function ChatInterface({
                                     </Alert>
                                 )}
 
-                                {!isQuerying && queryResult?.confidence?.support === "not_supported" && hasSources && (
-                                    <Alert variant="warning">
-                                        <ShieldCheck data-icon="inline-start" />
-                                        <AlertTitle>{supportLabel(queryResult.confidence)}</AlertTitle>
-                                        <AlertDescription>{queryResult.confidence.reason}</AlertDescription>
-                                    </Alert>
-                                )}
+                                {(() => {
+                                    const resolved = resolveSupport(queryResult?.confidence);
+                                    if (isQuerying || resolved?.support !== "not_supported" || !hasSources) return null;
+                                    return (
+                                        <Alert variant="warning">
+                                            <ShieldCheck data-icon="inline-start" />
+                                            <AlertTitle>{supportLabel(queryResult?.confidence)}</AlertTitle>
+                                            <AlertDescription>{resolved.reason}</AlertDescription>
+                                        </Alert>
+                                    );
+                                })()}
 
                                 {/* Shaped skeleton while waiting for first token */}
                                 {isQuerying && !liveQueryResult?.answer && (

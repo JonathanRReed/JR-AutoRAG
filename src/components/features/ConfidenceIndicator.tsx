@@ -11,23 +11,47 @@ const SUPPORT: Record<AnswerSupport, { label: string; tone: string; Icon: typeof
     not_checked: { label: "Not checked", tone: NEUTRAL, Icon: ShieldQuestion },
 };
 
-/** What the check after the answer found, in words, or null for an answer saved before there were words. */
+const LEGACY_NOT_SUPPORTED = "This answer is from an earlier version and failed its source check. Check the sources before you rely on it.";
+const LEGACY_NOT_CHECKED = "This answer is from an earlier version, before support was recorded in words.";
+
+/** Resolve support and reason, including for chats saved by earlier versions without `confidence.support`. */
+export function resolveSupport(
+    confidence: QueryResponse["confidence"],
+): { support: AnswerSupport; reason?: string } | null {
+    if (!confidence) return null;
+    if (confidence.support && SUPPORT[confidence.support]) {
+        return { support: confidence.support, reason: confidence.reason };
+    }
+    if (confidence.hallucination_pass === false) {
+        return {
+            support: "not_supported",
+            reason: confidence.reason ? `${confidence.reason} This answer is from an earlier version.` : LEGACY_NOT_SUPPORTED,
+        };
+    }
+    return {
+        support: "not_checked",
+        reason: confidence.reason ? `${confidence.reason} This answer is from an earlier version.` : LEGACY_NOT_CHECKED,
+    };
+}
+
+/** What the check after the answer found, in words, or null when no confidence block exists. */
 export function supportLabel(confidence: QueryResponse["confidence"]): string | null {
-    return (confidence?.support && SUPPORT[confidence.support]?.label) ?? null;
+    const resolved = resolveSupport(confidence);
+    return resolved ? SUPPORT[resolved.support].label : null;
 }
 
 export function ConfidenceIndicator({ confidence }: { confidence: QueryResponse["confidence"] }) {
-    const found = confidence?.support && SUPPORT[confidence.support];
-    if (!found) return null;
-    const { label, tone, Icon } = found;
+    const resolved = resolveSupport(confidence);
+    if (!resolved) return null;
+    const { label, tone, Icon } = SUPPORT[resolved.support];
     return (
-        <div data-testid="answer-support" data-support={confidence.support} className="flex items-start gap-2.5 rounded-xl border border-border/70 bg-card p-3.5">
+        <div data-testid="answer-support" data-support={resolved.support} className="flex items-start gap-2.5 rounded-xl border border-border/70 bg-card p-3.5">
             <span className={`rounded-lg border p-1.5 ${tone}`}>
                 <Icon className="h-4 w-4" aria-hidden="true" />
             </span>
             <div className="min-w-0 space-y-0.5">
                 <p className="text-sm font-medium text-foreground">{label}</p>
-                {confidence.reason && <p className="text-xs leading-relaxed text-muted-foreground">{confidence.reason}</p>}
+                {resolved.reason && <p className="text-xs leading-relaxed text-muted-foreground">{resolved.reason}</p>}
             </div>
         </div>
     );
