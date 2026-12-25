@@ -2135,8 +2135,10 @@ export function App() {
         body: formData,
       });
       if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ detail: resp.statusText }));
-        throw new Error(err.detail || "Upload failed");
+        const text = await resp.text();
+        let detail = text;
+        try { detail = JSON.parse(text).detail; } catch { /* a time limit answers in plain text */ }
+        throw new Error(detail || resp.statusText || "Upload failed");
       }
       const result: IngestResponse = await resp.json();
       if (!isCurrentScope(scope)) throw new StaleConnectionError();
