@@ -564,6 +564,7 @@ class HybridRetrievalEngine:
 
         self._chunks: list[tuple[str, Chunk]] = []  # (doc_id, chunk)
         self._embeddings: np.ndarray | None = None
+        self._vector_room: np.ndarray | None = None  # The array that _embeddings is the first part of.
         self._embeddings_model_name: str = ""
         self._bm25: WordIndex | None = None
         self._tokenized_corpus: list[list[str]] = []
@@ -2133,6 +2134,8 @@ class HybridRetrievalEngine:
                     self._chunked_without_embedder |= self._embedder is None
                     self._indexed_source_hashes.update(self._source_hashes(docs))
                     self._embeddings = vectors
+                    if vectors is None:
+                        self._vector_room = None
                     self._embeddings_model_name = self._embedder_model_id(self._embedder) if vectors is not None else ""
                     if replaced or self._index_shared or not self._follows_the_rest(ids):
                         self._put_in_order(passages, words, ids, trees)
@@ -2203,7 +2206,7 @@ class HybridRetrievalEngine:
         self._chunks = [chunks[row] for row in order]
         self._tokenized_corpus = [tokenized[row] for row in order]
         if self._embeddings is not None:
-            self._embeddings = self._embeddings[order]
+            self._embeddings, self._vector_room = self._embeddings[order], None
         self._bm25 = WordIndex(self._tokenized_corpus)
         self._trees = {doc_id: tree for doc_id, tree in self._trees.items() if doc_id not in ids} | trees
         self._forget_descriptions()
@@ -2247,10 +2250,21 @@ class HybridRetrievalEngine:
                 return None  # Stopped: the caller sees the change too, and leaves the index alone or drops it.
             if len(made) != len(passages):
                 raise ValueError("Embedding rows do not match indexed chunks")
-            return made if rows is None or not len(rows) else np.vstack([rows, made])
+            return made if rows is None or not len(rows) else self._rows_and(rows, made)
         except Exception as e:
             print(f"Warning: Incremental embedding failed: {e}")
             return None
+
+    def _rows_and(self, rows: np.ndarray, made: np.ndarray) -> np.ndarray:
+        """``rows`` followed by ``made``. There is room for an eighth more, so that not every file copies all rows."""
+        if made.dtype != rows.dtype or made.shape[1] != rows.shape[1]:
+            raise ValueError("Embedding dimensions do not match existing index")
+        total = len(rows) + len(made)
+        if self._vector_room is None or rows.base is not self._vector_room or total > len(self._vector_room):
+            self._vector_room = np.empty((total + total // 8 + 64, rows.shape[1]), dtype=rows.dtype)
+            self._vector_room[:len(rows)] = rows
+        self._vector_room[len(rows):total] = made
+        return self._vector_room[:total]
 
     def _documents_changed(self, doc_ids: set[str]) -> None:
         """Hook for engines that derive more data from the passages. Runs inside the mutation."""
@@ -2603,6 +2617,7 @@ class HybridRetrievalEngine:
         """Reset every ordinal-dependent structure while holding _index_lock."""
         self._chunks = []
         self._embeddings = None
+        self._vector_room = None
         self._embeddings_model_name = ""
         self._embedding_norms = None
         self._embedding_norms_key = None

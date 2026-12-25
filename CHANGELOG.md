@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Adding a file no longer gets slower as the library grows
+
+For every added file the app built the word index of the whole library again and wrote all of it to disk.
+
+- **An added file costs what that file costs.** Only its own passages are read, and they are appended to the index. A replaced file still takes longer in a large library, because its passages go back to their old place.
+- **A row of added files is saved once,** two seconds after the last one and at least every 30 seconds. If the app is killed before that, the next start builds the index again from the stored documents, with the search vectors it already has. Replaced or deleted text leaves the disk at once, as before.
+- **Files uploaded together no longer throw the index away.** A file stored while another was being indexed did that before, and the next question had to wait for a full build.
+- **A question asked during an upload gets its answer.** Files and questions take turns, and another upload no longer cancels a search.
+- **Passages keep the order of the stored documents,** also after a file was replaced, so equal scores are sorted as after a full build.
+
 ### An uploaded text is cut into passages once
 
 The app cut every uploaded text into passages, wrote a title, a section and key words above each one, joined them again, and then cut the result a second time for the search. The search model read each text about four times over, passages broke in odd places, and the added lines were stored as if they were part of the document.
