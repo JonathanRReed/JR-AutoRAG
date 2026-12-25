@@ -93,6 +93,17 @@ def test_public_recursive_config_rejects_invalid_overlap(size, overlap):
         RetrievalDefaults(chunking_strategy="recursive", chunk_size=size, chunk_overlap=overlap)
 
 
+def test_sentences_that_end_in_a_single_letter_do_not_grow_into_one_long_chunk():
+    grades = " ".join(f"The students in group {i} all passed with grade A. Their teacher was pleased" for i in range(60))
+    names = " ".join(f"Smith{i} J. Jones{i} K. Brown{i} L." for i in range(200))
+    for text in (grades, names):
+        for size in (250, 400):
+            chunks = get_chunker("semantic", target_size=size).chunk(text)
+            assert max(len(chunk.text) for chunk in chunks) < 1.5 * size
+            assert sum(len(chunk.text) for chunk in chunks) < 1.6 * len(text)
+            assert all(text[chunk.start_char:chunk.end_char] == chunk.text for chunk in chunks)
+
+
 def test_recursive_default_and_explicit_small_nonoverlapping_sizes_are_valid():
     from app.core.chunking import RecursiveChunker
 

@@ -19,6 +19,8 @@ import subprocess
 import tempfile
 import time
 import unicodedata
+from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,12 +37,26 @@ DARKLINE_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 # (lowest clean ratio 0.854 in sample PDFs, 0.798 in a large scanned book) while
 # rejecting pages where darkline dropped real body text (0.000 to 0.085).
 DARKLINE_MIN_LETTER_RATIO = 0.70
+# On pages darkline flags in unmapped_pages, require stronger letter and word agreement with our text layer.
+DARKLINE_UNMAPPED_MIN_RATIO = 0.85
+
+_READ_ARGUMENTS = (
+    "export", "--to", "md", "--ocr", "off", "--images", "none", "--page-markers", "--no-cache", "--json",
+)
+# Where the words and the tables stand. So many pages at a time: the places take 25 times the room of the text.
+# darkline gives tables for an unbroken run of pages only, so both are asked for from the first to the last page.
+_WORDS_ARGUMENTS = ("words", "--ocr", "off", "--json", "--pages")
+_AREAS_ARGUMENTS = ("export", "--to", "json", "--ocr", "off", "--images", "none", "--no-cache", "--pages")
+_PAGES_AT_A_TIME = 40
+_MOST_SECONDS_FOR_TABLES = 10.0
 
 _READ_CHUNK_BYTES = 65_536
 _PAGE_MARKER_RE = re.compile(r"^<!-- page (\d{1,7})(: [^\r\n]*)? -->$", re.MULTILINE)
 _INLINE_PAGE_MARKER_RE = re.compile(r"(?<!\\)<!--\s*page\s+\d+\b", re.IGNORECASE)
 _BACKSLASH_ESCAPE_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
 _HEADING_RE = re.compile(r"#{1,6}[ \t]+\S")
+# "9\u1d57\u02b0 January": nobody searches for it that way. A raised number such as 10\u2075 means something else and stays.
+_RAISED_ENDING_RE = re.compile(r"(?<=\d)(?:\u02e2\u1d57|\u207f\u1d48|\u02b3\u1d48|\u1d57\u02b0)")
 _ESCAPED_HASH_RE = re.compile(r"[ \t]*\\#{1,6}[ \t]")
 # The forms a page number has. Anything else, such as "$1", "10 kg" or "USD 5", may be a value and stays in the text.
 _PAGE_OF_RE = re.compile(
@@ -50,6 +66,12 @@ _ONLY_A_NUMBER_RE = re.compile(r"[\s|]*(?:([-\u2013\u2014])\s*(\d{1,5})\s*\1|\[(
 _HEAD_WORD = r"(?:[(\[]?[^\W\d_]{4,}[)\]]?|\((?:19|20)\d\d\))"  # Not "USD", "kg" or "May".
 _NUMBER_THEN_HEAD_RE = re.compile(rf"\s*(\d{{1,5}})(?:\s*\||\s)\s*(?={_HEAD_WORD}\s)")
 _HEAD_THEN_NUMBER_RE = re.compile(rf"(?:^|\s){_HEAD_WORD}(?:\s*\||\s)\s*(\d{{1,5}})$")
+_BETWEEN_DASHES_RE = re.compile(r"\s*([-\u2013\u2014])\s*\d{1,5}\s*\1\s*")
+# A word before a number that says what is counted, and that is not the page.
+_COUNTED_THING_RE = re.compile(
+    r"\b(?:invoice|receipt|order|ticket|case|claim|policy|account|item|exhibit|form|number|nummer|rechnung|file|batch|lot"
+    r"|unit|room|apartment|table|figure|section|chapter|question|employee|patient|customer|client)\s*\d+\s*$", re.IGNORECASE
+)
 # A page number stands in one of this many lines at the top or the bottom.
 _LINES_AT_AN_END = 3
 _LONGEST_HEAD_END = 200
@@ -59,9 +81,11 @@ _PAGES_WITH_HEAD = 3
 _MOST_LETTERS_SEARCHED = 2_000_000_000
 # Three neighbouring pages with more words than this are no real pages. They are not compared.
 _MOST_WORDS_COMPARED = 50_000
-# pypdf emits font glyph names like /seven.tab or /f_i when a font lacks a ToUnicode map.
+# pypdf emits font glyph names like /seven.tab, /f_i, /C176, or /BY/CX/CV when a font lacks a ToUnicode map.
 _PYPDF_GLYPH_NAME_RE = re.compile(
     r"(?<!:/)/[A-Za-z]+(?:\.(?:tab|oldstyle|osf|tnum|pnum|sc|sup|inf|lf|alt|numr|dnom)|_(?:[a-z]+_)*[a-z]+)"
+    r"|(?<![:/\w])/[CGg]\d{1,4}"
+    r"|(?<![:/\w])(?:/[A-Z][A-Z0-9]){2,}(?![a-z])"
 )
 
 
@@ -103,6 +127,23 @@ DARKLINE_RELEASES: dict[tuple[str, str], DarklineRelease] = {
         binary_sha256="e09727bab735ac62331aa7f2c44fe6a90c9ef0852692b28d76c9b60e60ca3865",
     ),
 }
+
+# PaddlePaddle's text recognition, Apache-2.0, as the makers of darkline publish it. 46 MB. Name: checksums of the model
+# and of its settings. darkline finds them as NAME/inference.onnx and NAME/inference.yml.
+SCAN_MODELS_VERSION = "ocr-models-source-1.0.0"
+SCAN_MODELS_BASE = f"https://github.com/anomalyco/darkline/releases/download/{SCAN_MODELS_VERSION}/"
+SCAN_MODELS = {
+    "PP-OCRv6_small_det": ("d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e", "193f435274bf9f0b5f71a929bbfbcf148282df7e633b34e7c373e8f44741b516"),
+    "PP-OCRv6_small_rec": ("5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634", "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1"),
+    "arabic_PP-OCRv5_mobile_rec": ("799113ebf267fbe742deb99eb36e8d42c9ddc5291ceacf92add41b4d52a59110", "21368419e6c016c31db55d316d59e11c128e1913e6e6fe10287084710043d3a6"),
+    "PP-LCNet_x1_0_doc_ori": ("af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92", "9e195eb729a8173588cd0e8a852c8b373aa606e79e77b4ac7d8346f5426caf26"),
+}
+# The first call recognises the words and says how sure it is of each. The second makes the text of the page from what the
+# first one left in the folder they share.
+_SCAN_WORDS_ARGUMENTS = ("ocr", "--json", "--force", "--engine", "paddle")
+_SCAN_TEXT_ARGUMENTS = (
+    "export", "--to", "md", "--ocr", "force", "--engine", "paddle", "--images", "none", "--page-markers", "--json",
+)
 
 _ARCH_ALIASES = {
     "arm64": "arm64",
@@ -164,12 +205,16 @@ def _log_once(key: str, message: str, *args: object) -> None:
 
 
 def _verify_managed_binary(path: Path, expected_sha256: str) -> bool:
+    return os.access(path, os.X_OK) and _has_checksum(path, expected_sha256, "the built-in PDF reader")
+
+
+def _has_checksum(path: Path, expected_sha256: str, instead: str) -> bool:
     try:
         resolved = path.resolve(strict=True)
         stat_result = resolved.stat()
     except OSError:
         return False
-    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+    if not resolved.is_file():
         return False
     cache_key = (
         str(resolved),
@@ -192,9 +237,10 @@ def _verify_managed_binary(path: Path, expected_sha256: str) -> bool:
     if not ok:
         _log_once(
             f"bad_checksum:{resolved}:{stat_result.st_mtime_ns}",
-            "Darkline at %s did not match the expected %s checksum; using the built-in PDF reader",
+            "Darkline at %s did not match the expected %s checksum; using %s",
             resolved,
             DARKLINE_VERSION,
+            instead,
         )
     return ok
 
@@ -235,6 +281,57 @@ def resolve_darkline_binary() -> Path | None:
     return managed.resolve()
 
 
+def scan_models_folder(tools: Path | None = None) -> Path:
+    return (tools or default_darkline_path().parent) / f"darkline-{SCAN_MODELS_VERSION}"
+
+
+def scan_reader_installed() -> bool:
+    """True when darkline and its models for scanned pages are here and are the ones we know."""
+    folder = scan_models_folder()
+    return resolve_darkline_binary() is not None and all(
+        _has_checksum(folder / name / file, checksum, "Tesseract for scanned pages")
+        for name, checksums in SCAN_MODELS.items()
+        for file, checksum in zip(("inference.onnx", "inference.yml"), checksums, strict=True)
+    )
+
+
+def read_scan_with_darkline(pdf_path: Path, page: int, *, timeout: float) -> tuple[str, float]:
+    """The text of one scanned page as Markdown, and how sure the reader is of it (0 to 1). Raises when it could not be read."""
+    binary = resolve_darkline_binary()
+    if binary is None:
+        raise RuntimeError("darkline is not installed")
+    until = time.monotonic() + timeout
+    models = ("--models", str(scan_models_folder().resolve()), "--pages", str(page))
+    with tempfile.TemporaryDirectory(prefix="jr-darkline-") as folder:
+
+        def run(arguments: tuple[str, ...]) -> bytes:
+            raw = _run_darkline_process(
+                binary,
+                pdf_path,
+                timeout=max(0.0, until - time.monotonic()),
+                max_output_bytes=DARKLINE_MAX_OUTPUT_BYTES,
+                arguments=(*arguments, *models),
+                instead="using Tesseract for this page",
+                folder=folder,
+            )
+            if raw is None:
+                raise TimeoutError("darkline page timeout") if time.monotonic() >= until else RuntimeError("darkline failed")
+            return raw
+
+        sure = _certainty(run(_SCAN_WORDS_ARGUMENTS))
+        pages = parse_darkline_json(run(_SCAN_TEXT_ARGUMENTS), unmapped_out=set())
+    if pages is None:
+        raise RuntimeError("darkline gave no usable output")
+    return pages.get(page, ""), sure
+
+
+def _certainty(raw: bytes) -> float:
+    """The mean certainty of the words, by their letters."""
+    words = [word for line in json.loads(raw)["lines"] for word in line["words"]]
+    letters = sum(len(word["text"]) for word in words)
+    return sum(len(word["text"]) * float(word["confidence"]) for word in words) / letters if letters else 0.0
+
+
 def _clean_env(work_dir: str) -> dict[str, str]:
     return {
         "PATH": "/usr/bin:/bin",
@@ -268,22 +365,12 @@ def _run_darkline_process(
     *,
     timeout: float,
     max_output_bytes: int,
+    arguments: tuple[str, ...] = _READ_ARGUMENTS,
+    instead: str = "using the built-in PDF reader",
+    folder: str | None = None,
 ) -> bytes | None:
-    cmd = [
-        str(binary.resolve()),
-        "export",
-        "--to",
-        "md",
-        "--ocr",
-        "off",
-        "--images",
-        "none",
-        "--page-markers",
-        "--no-cache",
-        "--json",
-        str(pdf_path.resolve()),
-    ]
-    with tempfile.TemporaryDirectory(prefix="jr-darkline-") as work_dir:
+    cmd = [str(binary.resolve()), *arguments, str(pdf_path.resolve())]
+    with nullcontext(folder) if folder else tempfile.TemporaryDirectory(prefix="jr-darkline-") as work_dir:
         proc: subprocess.Popen[bytes] | None = None
         selector: selectors.BaseSelector | None = None
         try:
@@ -311,12 +398,12 @@ def _run_darkline_process(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     _kill_process_tree(proc)
-                    logger.warning("Darkline timed out after %.1fs; using the built-in PDF reader", timeout)
+                    logger.warning("Darkline timed out after %.1fs; %s", timeout, instead)
                     return None
                 events = selector.select(timeout=remaining)
                 if not events:
                     _kill_process_tree(proc)
-                    logger.warning("Darkline timed out after %.1fs; using the built-in PDF reader", timeout)
+                    logger.warning("Darkline timed out after %.1fs; %s", timeout, instead)
                     return None
                 try:
                     data = os.read(stdout_fd, _READ_CHUNK_BYTES)
@@ -328,8 +415,9 @@ def _run_darkline_process(
                 if total > max_output_bytes:
                     _kill_process_tree(proc)
                     logger.warning(
-                        "Darkline output exceeded %d bytes; using the built-in PDF reader",
+                        "Darkline output exceeded %d bytes; %s",
                         max_output_bytes,
+                        instead,
                     )
                     return None
                 chunks.append(data)
@@ -339,17 +427,17 @@ def _run_darkline_process(
                 returncode = proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
                 _kill_process_tree(proc)
-                logger.warning("Darkline timed out after %.1fs; using the built-in PDF reader", timeout)
+                logger.warning("Darkline timed out after %.1fs; %s", timeout, instead)
                 return None
 
             if returncode != 0:
-                logger.warning("Darkline exited with code %d; using the built-in PDF reader", returncode)
+                logger.warning("Darkline exited with code %d; %s", returncode, instead)
                 return None
             return b"".join(chunks)
         except Exception as exc:
             if proc is not None and proc.poll() is None:
                 _kill_process_tree(proc)
-            logger.warning("Darkline failed (%s); using the built-in PDF reader", type(exc).__name__)
+            logger.warning("Darkline failed (%s); %s", type(exc).__name__, instead)
             return None
         finally:
             if selector is not None:
@@ -376,6 +464,7 @@ def clean_darkline_markdown(text: str) -> str:
     """Remove the escapes darkline emits for literal signs, and let each heading stand alone."""
     if not text:
         return ""
+    text = _RAISED_ENDING_RE.sub(lambda m: unicodedata.normalize("NFKC", m.group(0)), text)
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     cleaned: list[str] = []
     for line in lines:
@@ -399,6 +488,7 @@ def parse_darkline_json(
     raw: bytes,
     *,
     expected_page_count: int | None = None,
+    unmapped_out: set[int] | None = None,
 ) -> dict[int, str] | None:
     """Parse darkline JSON into {page_number: Markdown}, or None if anything is suspect.
 
@@ -468,8 +558,12 @@ def parse_darkline_json(
             if not note and body.strip():
                 return None
             continue
-        if page_num in unmapped_set or note:
+        if note:
             continue
+        if page_num in unmapped_set:
+            if unmapped_out is None:
+                continue
+            unmapped_out.add(page_num)
         cleaned = clean_darkline_markdown(body)
         if cleaned:
             result[page_num] = cleaned
@@ -479,7 +573,7 @@ def parse_darkline_json(
 def comparable_letter_count(text: str, *, engine: str = "pypdf") -> int:
     """Count letters and digits, collapsing pypdf's unmapped /glyph.tab names to one sign."""
     if engine == "pypdf" and "/" in text:
-        text = _PYPDF_GLYPH_NAME_RE.sub("x", text)
+        text = _PYPDF_GLYPH_NAME_RE.sub(lambda m: "x" * m.group(0).count("/"), text)
     return sum(1 for ch in text if ch.isalnum())
 
 
@@ -489,6 +583,7 @@ def darkline_keeps_enough_letters(
     *,
     our_engine: str = "pypdf",
     min_ratio: float = DARKLINE_MIN_LETTER_RATIO,
+    unmapped: bool = False,
 ) -> bool:
     """True when darkline kept enough of the page's letters to replace our text layer."""
     dl_letters = sum(1 for ch in darkline_text if ch.isalnum())
@@ -497,7 +592,30 @@ def darkline_keeps_enough_letters(
     our_letters = comparable_letter_count(our_text, engine=our_engine)
     if our_letters == 0:
         return True
-    return dl_letters >= our_letters * min_ratio
+    required_ratio = max(min_ratio, DARKLINE_UNMAPPED_MIN_RATIO) if unmapped else min_ratio
+    if dl_letters < our_letters * required_ratio:
+        return False
+    if unmapped:
+        our_clean = _PYPDF_GLYPH_NAME_RE.sub(" ", our_text) if our_engine == "pypdf" and "/" in our_text else our_text
+        our_words = Counter(word for word in _bare_words(our_clean) if len(word) >= 2)
+        if our_words:
+            dl_words = Counter(word for word in _bare_words(darkline_text) if len(word) >= 2)
+            shared = sum((our_words & dl_words).values())
+            if shared < sum(our_words.values()) * required_ratio:
+                return False
+        return _numbers_agree(darkline_text, our_clean)
+    return True
+
+
+def _numbers_agree(darkline_text: str, our_text: str) -> bool:
+    """Whether darkline has our numbers in our order. It may leave some out, such as the page number.
+
+    Digits of several scripts on one page come from a font without a map. Then ours are the wrong ones.
+    """
+    if len({ord(ch) - int(ch) for ch in our_text if ch.isdecimal()}) > 1:
+        return True
+    ours = iter(re.findall(r"\d+", our_text))
+    return all(number in ours for number in re.findall(r"\d+", darkline_text))
 
 
 def _bare(text: str) -> str:
@@ -528,8 +646,8 @@ def _page_number(line: str) -> tuple[int, str] | None:
 def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
     """By page and line, what is left of a line that holds the number of its page. Nothing, when that is all it is.
 
-    A number that goes up with the page is one, and so is a number alone at the top or the bottom. A year is not:
-    "2024" over one page and "2025" over the next say something.
+    A number that is that of the page, or goes up with it over several pages, is one. "Invoice 101" on one page and
+    "Invoice 102" on the next say something, and so do years and other numbers over a thousand.
     """
     result: dict[tuple[int, str], str] = {}
     moving: dict[tuple[str, int], set[tuple[int, str]]] = {}
@@ -543,11 +661,13 @@ def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
                 continue
             if found := _page_number(line):
                 value, rest = found
-                if not rest and (value == number or place in (0, len(lines) - 1)):
+                if not rest and (value == number or _BETWEEN_DASHES_RE.fullmatch(line)):
                     result[number, line] = ""
+                if value != number and (value >= 1000 or _COUNTED_THING_RE.search(line)):
+                    continue
                 moving.setdefault((rest, value - number), set()).add((number, line))
     for (rest, _), places in moving.items():
-        if len({number for number, _ in places}) >= (_PAGES_WITH_HEAD if rest else 2):
+        if len({number for number, _ in places}) >= _PAGES_WITH_HEAD:
             result.update(dict.fromkeys(places, rest))
     return result
 
@@ -626,6 +746,7 @@ def read_pdf_with_darkline(
     expected_page_count: int | None = None,
     timeout: float | None = None,
     max_output_bytes: int = DARKLINE_MAX_OUTPUT_BYTES,
+    unmapped_out: set[int] | None = None,
 ) -> dict[int, str]:
     """Run darkline once on pdf_path and return {page_number: Markdown} for usable pages."""
     binary = resolve_darkline_binary()
@@ -634,6 +755,7 @@ def read_pdf_with_darkline(
     effective_timeout = _effective_timeout(timeout)
     if effective_timeout <= 0:
         return {}
+    started = time.monotonic()
     raw = _run_darkline_process(
         binary,
         pdf_path,
@@ -642,8 +764,46 @@ def read_pdf_with_darkline(
     )
     if raw is None:
         return {}
-    parsed = parse_darkline_json(raw, expected_page_count=expected_page_count)
+    parsed = parse_darkline_json(
+        raw,
+        expected_page_count=expected_page_count,
+        unmapped_out=unmapped_out,
+    )
     if parsed is None:
         logger.warning("Darkline returned unusable output; using the built-in PDF reader")
         return {}
-    return parsed
+    until = started + effective_timeout
+    return _with_repaired_tables(binary, pdf_path, parsed, min(until, time.monotonic() + _MOST_SECONDS_FOR_TABLES))
+
+
+def _with_repaired_tables(binary: Path, pdf_path: Path, pages: dict[int, str], until: float) -> dict[int, str]:
+    """The pages with their tables read again from where the words stand. Without those places they stay as they are."""
+    from .page_tables import parse_table_areas, parse_words, repair_page_tables
+
+    numbers = sorted(pages)
+    repaired = dict(pages)
+    for start in range(0, len(numbers), _PAGES_AT_A_TIME):
+        batch = numbers[start : start + _PAGES_AT_A_TIME]
+        with_tables = [number for number in batch if re.search(r"^\|", pages[number], re.MULTILINE)]
+        output = []
+        for arguments, wanted in ((_WORDS_ARGUMENTS, batch), (_AREAS_ARGUMENTS, with_tables)):
+            left = until - time.monotonic()
+            if wanted and left <= 0:
+                return repaired
+            output.append(
+                _run_darkline_process(
+                    binary, pdf_path, timeout=left, max_output_bytes=DARKLINE_MAX_OUTPUT_BYTES,
+                    arguments=(*arguments, f"{wanted[0]}-{wanted[-1]}"), instead="tables stay as they were read",
+                ) if wanted else b""
+            )
+        if output[0] is None:
+            return repaired
+        repaired.update(
+            repair_page_tables(
+                {number: pages[number] for number in batch},
+                parse_words(output[0]),
+                parse_table_areas(output[1] or b""),
+                until=until,
+            )
+        )
+    return repaired

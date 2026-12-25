@@ -75,7 +75,7 @@ def _parts(doc: Document) -> list[tuple[int, int, str, Any]]:
 def _cut(text: str, start: int, end: int, chunker: Any, target: int) -> list[Chunk]:
     passages: list[Chunk] = []
     at = start
-    for table_start, table_end in [*_tables(text, start, end), (end, end)]:
+    for table_start, table_end in [*table_spans(text, start, end), (end, end)]:
         if text[at:table_start].strip():
             passages += [Chunk(piece.text, 0, at + piece.start_char, at + piece.end_char, piece.metadata)
                          for piece in chunker.chunk(text[at:table_start])]
@@ -84,7 +84,7 @@ def _cut(text: str, start: int, end: int, chunker: Any, target: int) -> list[Chu
     return passages
 
 
-def _tables(text: str, start: int, end: int) -> list[tuple[int, int]]:
+def table_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
     """Where the tables with a head and a line below it stand."""
     found: list[tuple[int, int]] = []
     if "|" not in text[start:end]:
@@ -129,7 +129,7 @@ def _rows_together(text: str, start: int, end: int, target: int) -> list[tuple[i
 def repeat_table_heads(text: str, target: int) -> str:
     """The text, with every long table as several, each with the head: a passage from the middle still names its columns."""
     pieces, at = [], 0
-    for start, end in _tables(text, 0, len(text)):
+    for start, end in table_spans(text, 0, len(text)):
         parts = _split_markdown_table(text[start:end], target)
         if len(parts) > 1:
             pieces += [text[at:start], "\n\n".join(parts)]

@@ -11,8 +11,10 @@ import logging
 import re
 import unicodedata
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
+
+from .page_edges import EdgeFinder, EdgeLine
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,8 @@ FULL_PAGE_CHARACTERS = 400
 USABLE_WITHOUT_A_SCORE = 40
 # Tesseract gives a score to every page. Below this its words are mostly wrong, as on a sideways or faint scan.
 RELIABLE_OCR_CONFIDENCE = 0.5
+# Darkline is surer of everything it reads, so its limit is higher.
+RELIABLE_DARKLINE_CONFIDENCE = 0.9
 # Commands packed into more bytes than this say something. An empty page packs into about eight.
 EMPTY_PACKED_BYTES = 32
 # Stop walking nested Form XObjects after this many unique forms per page.
@@ -69,6 +73,8 @@ class PdfPage:
     state: PageState = "text"
     confidence: float = TEXT_LAYER_CONFIDENCE
     engine: str = "pypdf"
+    edge_lines: list[EdgeLine] = field(default_factory=list)  # Set apart from the text by free space.
+    as_read: str = ""  # The text with those lines, when they were taken out of it.
 
 
 def readable_characters(text: str) -> int:
@@ -129,7 +135,9 @@ def look_at_pages(reader: Any) -> list[PdfPage]:
     for number, source in enumerate(reader.pages, 1):
         page = PdfPage(number)
         try:
-            page.text = source.extract_text() or ""
+            finder = EdgeFinder(source)
+            page.text = finder.read()
+            page.edge_lines = finder.lines()
         except Exception:
             logger.info("The text layer of PDF page %d could not be read", number, exc_info=True)
             page.failed = True
@@ -500,7 +508,8 @@ def parse_page_ranges(spec: str) -> set[int]:
 
 def is_unread(page: PdfPage) -> bool:
     """Nothing could be read, or only words nobody should rely on. Such words stay searchable."""
-    guessed = page.state == "ocr" and page.engine == "tesseract" and page.confidence < RELIABLE_OCR_CONFIDENCE
+    least = {"tesseract": RELIABLE_OCR_CONFIDENCE, "darkline-scan": RELIABLE_DARKLINE_CONFIDENCE}.get(page.engine, 0.0)
+    guessed = page.state == "ocr" and page.confidence < least
     return page.state == "unread" or guessed
 
 
