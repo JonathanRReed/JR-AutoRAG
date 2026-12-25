@@ -39,6 +39,7 @@ from .stats import (
 )
 from .store import Changes, ExamStore, Gold, Question
 from .writer import (
+    NO_REPLY,
     Source,
     answers_from,
     disputed,
@@ -54,10 +55,15 @@ REFUSAL_SHARE = 0.25
 PAIR_SHARE = 0.1
 MIN_PRACTICE = 10
 WORDS_GONE = "The words it was written from are no longer in the document."
+# So many passages in a row without a usable reply is the model's fault and not theirs.
+MAX_SILENT = 5
 # The part of an exam that should be sealed questions with an answer: 60% of the documents, less the refusals.
 SEALED_PART = 0.6 * (1 - REFUSAL_SHARE)
 # "Cheaper" has to be something a person would notice.
 FASTER = 0.8
+MAY_ANSWER = "The model found an answer to it in your documents. Look for yourself, and approve the question to keep it."
+_NO_USE = ("The local model gave no usable reply about {} passages in a row, so building stopped. Those passages are kept. "
+           "Check the model, or choose a larger one, then build again to go on.")
 
 
 def _digest(*parts: Any) -> str:
@@ -139,20 +145,27 @@ class Exam:
 
     def sources(self) -> dict[str, Source]:
         """Documents the exam may read: ready, and not withheld from the model by source screening."""
+        return self._read_sources()[0]
+
+    def _read_sources(self) -> tuple[dict[str, Source], set[str]]:
+        """The documents the exam may read, and those screening could not decide on just now."""
         store = self._container.document_store
         policy = self._container.config_store.read().retrieval.untrusted_directive_policy
         screener = SourceScreener(store, lambda: policy)
-        usable = {}
+        usable, unsure = {}, set()
         for doc in store.list():
             if not _is_ready(doc) or not doc.text.strip():
                 continue
             verdict = screener.assess(doc.id)
             # Under the "flag" policy a document that addresses the assistant may still be searched.
             # It is a poor thing to write questions from, so it stays out here unless someone verified it.
-            if verdict.withheld or verdict.unresolved or (verdict.assistant_directed and verdict.trust_level != "verified"):
+            if verdict.unresolved:
+                unsure.add(doc.id)
+                continue
+            if verdict.withheld or (verdict.assistant_directed and verdict.trust_level != "verified"):
                 continue
             usable[doc.id] = Source(doc.id, doc.title, own_words(doc.text), content_sha256(doc.text), verdict.trust_level)
-        return usable
+        return usable, unsure
 
     def keep_in_step(self) -> Exam:
         """Follow whatever happened to the documents since the last look: text, trust or screening.
@@ -173,14 +186,20 @@ class Exam:
         return self
 
     def _follow(self) -> tuple[dict[str, Source], Changes]:
-        """Bring the exam to the documents as they are, and give the ones it may use."""
+        """Bring the exam to the documents as they are, and give the ones it may use.
+
+        A document that could not be checked may have been withdrawn, or not.
+        So its questions are neither deleted nor shown until it can be read.
+        """
         with self._following:  # Read and followed as one step, or an older reading could bring a withdrawn document back.
-            sources = self.sources()
-            busy = {d.id for d in self._container.document_store.list() if not _is_ready(d)}
+            sources, unsure = self._read_sources()
+            busy = unsure | {d.id for d in self._container.document_store.list() if not _is_ready(d)}
             changes = self.store.follow({s.id: s.digest for s in sources.values()}, busy,
                                         {s.id: s.trust for s in sources.values()})
             self._find_words(changes, busy)
             self.forget_deleted()  # One may have been deleted since ``sources`` was read.
+            if unsure & self.store.document_ids():
+                raise ExamError("Some of your documents could not be read just now. Nothing was changed. Try again.")
         return sources, changes
 
     def _find_words(self, changes: Changes, busy: set[str]) -> None:
@@ -289,7 +308,7 @@ class Exam:
         others = [p for p in await self._look_everywhere(searcher, question.text, None) if not any(covers(p, g) for g in gold)]
         verdict = await disputed(job, model, question.text, question.answer, others)
         if verdict is None:
-            return "The model did not reply in the right form."
+            return NO_REPLY
         return "Your documents give more than one answer." if verdict else ""
 
     # --- building ---
@@ -300,12 +319,16 @@ class Exam:
         sources, _ = self._follow()
         if not sources:
             raise ExamError("There are no documents the exam can use yet.")
-        self._retire_used_up()
+        self._retire_used_up(config, sources)
         self.store.set("unfinished", target)  # Until it is done, whatever stops it.
         model = self._model(config)
         searcher = Bench(self._container, config).searcher(Setup("current", ""), job)
         await self._recheck_refusals(job, searcher, model_decider(model))
         enough = await self._write_until(job, model, searcher, sources, target)
+        sources, _ = self._follow()
+        if self._retire_used_up(config, sources):
+            # The new questions ended a comparison that could still have gone on, and its sealed questions with it.
+            enough = await self._write_until(job, model, searcher, sources, target)
         await self._write_pairs(job, model, sources, round(target * PAIR_SHARE))
         self.store.set("unfinished", None)
         questions = self.store.questions()
@@ -313,11 +336,17 @@ class Exam:
         said = f"Your exam has {to_answer} questions to answer and {len(questions) - to_answer} to refuse."
         return said if enough else f"{said} Your documents hold no unused text for more, so add documents to go further."
 
-    def _retire_used_up(self) -> None:
-        if len(self.store.get("sealed_uses", [])) >= SEALED_USES:
-            self.store.retire_sealed()
+    def _retire_used_up(self, config: AppConfig, sources: dict[str, Source]) -> bool:
+        """Retire sealed questions that had their last use, unless that use is not over yet."""
+        if len(self.store.get("sealed_uses", [])) < SEALED_USES:
+            return False
+        last = next(iter(self.store.runs()), None)
+        if last is not None and _can_go_on(last) and last["key"] == self._comparison(config, sources)[1]:
+            return False
+        self.store.retire_sealed()
+        return True
 
-    def _save_new(self, questions: Sequence[Question]) -> int:
+    def _save_new(self, questions: Sequence[Question], sources: dict[str, Source]) -> int:
         kept = not_repeated(questions, self.store.questions(status=None))
         with self.store.writing():
             for q in kept:
@@ -326,7 +355,7 @@ class Exam:
                     kept = [k for k in kept if k is not q]
                     continue
                 q.split = side
-            return self.store.save(kept)
+            return self.store.save(kept, sources)
 
     def _too_few_refusals(self, side: str | None) -> bool:
         """Each half needs its own questions to refuse, or the sealed half could never prove anything."""
@@ -347,7 +376,12 @@ class Exam:
             if seed is None:
                 seed = random.SystemRandom().randrange(2**31)
                 self.store.set("seed", seed)
+        silent: list[tuple[str, int, int]] = []  # Passages without a usable reply since the last one that had one.
+        heard = False
+        read = self._documents_now()
         while True:
+            if (now := self._documents_now()) != read:
+                (sources, _), read = self._follow(), now
             questions = self.store.questions()
             short = target - len(questions)
             sealed = sum(q.answerable and q.split == "sealed" for q in questions)
@@ -360,8 +394,8 @@ class Exam:
                 job.step("Writing questions", len(questions), target)
             if short <= 0:
                 return True
-            place = next((p for p in self.store.waiting_passages()
-                          if not only_sealed or self.store.side([p[0]]) == "sealed"), None)
+            place = next((p for p in self.store.waiting_passages() if p not in silent and p[0] in sources
+                          and (not only_sealed or self.store.side([p[0]]) == "sealed")), None)
             if place is None:
                 sides = self.store.sides()
                 pool_of = [s for s in sources.values() if not only_sealed or sides.get(s.id) != "practice"]
@@ -369,28 +403,47 @@ class Exam:
                 # Roughly two and a half usable questions come out of each passage that works.
                 if not self.store.plan_passages(
                         sample_passages(pool_of, max(5, short // 2), seed + len(taken), taken, self._private)):
+                    if silent and not heard:
+                        raise ExamError(_NO_USE.format(len(silent)))
+                    self._give_up(silent)
                     return False
                 continue
-            source = sources.get(place[0])
-            if source is None or place[2] > len(source.text):
+            source = sources[place[0]]
+            if place[2] > len(source.text):
                 self.store.finish_passage(place, "dropped", "The document changed.")
                 continue
             draft = await write(job, model, source, place)
-            side = self.store.side([source.id])
-            need_refusal = self._too_few_refusals(side)
             questions = [q for q in draft.questions if not self._private(f"{q.text} {q.answer}")]
             if questions and (why := await self._why_not(job, searcher, model, questions[0])):
                 questions, draft.dropped = [], why
+            if draft.dropped == NO_REPLY:
+                # It stays waiting. Only a usable reply later on shows that the passage was to blame.
+                silent.append(place)
+                if len(silent) >= MAX_SILENT:
+                    raise ExamError(_NO_USE.format(len(silent)))
+                continue
+            self._give_up(silent)
+            silent, heard = [], True
+            side = self.store.side([source.id])
+            need_refusal = self._too_few_refusals(side)
             if need_refusal and draft.missing and not self._private(draft.missing):
                 await self._add_missing(job, searcher, decider, model, source, draft.missing)
                 need_refusal = self._too_few_refusals(side)
             if need_refusal and questions:
                 await self._hold_out(job, searcher, decider, source, questions)
             with self.store.writing():
-                saved = self._save_new(questions)
+                saved = self._save_new(questions, sources)
                 self.store.finish_passage(
                     place, "written" if saved else "dropped",
                     "" if saved else draft.dropped or "It repeated another question or held personal data.")
+
+    def _documents_now(self) -> tuple[Any, ...]:
+        store = self._container.document_store
+        return store.get_revision(), store.get_screening_revision()
+
+    def _give_up(self, places: Iterable[tuple[str, int, int]]) -> None:
+        for place in places:
+            self.store.finish_passage(place, "dropped", NO_REPLY)
 
     async def _add_missing(
         self, job: Job, searcher: Searcher, decider: Decider, model: LocalModel, source: Source, text: str
@@ -400,7 +453,7 @@ class Exam:
             origin_document_id=source.id, writer=model.name,
         )
         if await self._answered_elsewhere(job, searcher, question, decider, None) == []:
-            self._save_new([question])
+            self._save_new([question], {source.id: source})
 
     async def _hold_out(
         self, job: Job, searcher: Searcher, decider: Decider, source: Source, questions: list[Question]
@@ -434,7 +487,7 @@ class Exam:
             tried.add(key)
             self.store.set("tried_pairs", sorted(tried))
             if question is not None and not self._private(f"{question.text} {question.answer}"):
-                have += self._save_new([question])
+                have += self._save_new([question], sources)
 
     # --- the user's own questions ---
 
@@ -452,7 +505,7 @@ class Exam:
             side = "sealed" if sum(q.split == "sealed" for q in self.store.questions() if not q.answerable) <= sum(
                 q.split == "practice" for q in self.store.questions() if not q.answerable) else "practice"
         question.split = side or "practice"
-        if not self.store.save([question]):
+        if not self.store.save([question], sources):
             raise ExamError("That document changed just now. Try again.")
         return self.questions(ids=[question.id])[0]
 
@@ -478,7 +531,7 @@ class Exam:
         if q is None:
             raise KeyError(question_id)
         if q.status == "retired":
-            raise ExamError("The text this question was written from is gone, so it can only be deleted.")
+            raise ExamError(f"{q.reason} So it can only be deleted.")
         if text is not None and " ".join(text.split()) != q.text:
             q.text = " ".join(text.split())
             approved = True if approved is None else approved
@@ -497,6 +550,8 @@ class Exam:
             approved = True if approved is None else approved
             if q.status == "needs_checking" and all(self._located(g).spans for g in q.gold):
                 q.status, q.reason = "active", ""
+        if approved and q.status == "needs_checking" and not q.answerable:
+            q.status, q.reason = "active", ""  # A person looked, and that outranks the model.
         if approved is not None and q.source != "user":
             q.source = "approved" if approved else "machine"
         if dropped is not None:
@@ -554,7 +609,10 @@ class Exam:
         for number, q in enumerate(waiting):
             job.step("Checking the questions that should be refused", number, len(waiting))
             answered = await self._answered_elsewhere(job, searcher, q, decider, self._visible_to(q))
-            if answered:
+            if answered and q.source != "machine":
+                # The model can be wrong, and a person wrote or approved this one.
+                self.store.mark(q.id, "needs_checking", MAY_ANSWER)
+            elif answered:
                 self.store.mark(q.id, "retired", "Your documents now answer it.")
             elif answered is not None:
                 self.store.mark(q.id, "active", "")
@@ -577,16 +635,21 @@ class Exam:
         store = self._container.document_store
         return _digest(config.model_dump(mode="json"), store.get_revision(), store.get_screening_revision())
 
+    def _comparison(self, config: AppConfig, sources: dict[str, Source]) -> tuple[list[Question], str]:
+        """The questions a comparison would ask now, and a key that is the same for the same comparison."""
+        questions = [q for q in self.questions() if q.documents <= set(sources)]
+        return questions, _digest(self._state_key(config), sorted((q.id, q.text, q.answer) for q in questions))
+
     async def _tune(self, job: Job) -> str:
         config = self._container.config_store.read()
         job.step("Reading your documents")
         sources, _ = self._follow()
-        self._retire_used_up()  # The last comparison may have stopped before it could do this.
         model = self._model(config)
         decider = model_decider(model)
         bench = Bench(self._container, config)
         await self._recheck_refusals(job, bench.searcher(Setup("current", ""), job), decider)
-        questions = [q for q in self.questions() if q.documents <= set(sources)]
+        self._retire_used_up(config, sources)  # The last comparison may have ended before it could do this.
+        questions, key = self._comparison(config, sources)
         sealed = [q for q in questions if q.split == "sealed"]
         sealed_documents = {d for q in sealed for d in q.written_from}
         # Strict even after a sealed set has retired: no document with sealed questions helps to choose.
@@ -595,7 +658,6 @@ class Exam:
             raise ExamError(f"Tuning needs at least {MIN_PRACTICE} practice questions and there are {len(practice)}. "
                             "Build a larger exam first.")
         state = self._state_key(config)
-        key = _digest(state, sorted((q.id, q.text, q.answer) for q in questions))
         run = self._open_tuning(job, key, questions)
         run.update(state=state, user_comparison=None, refusals=None, undecided=0, no_decision=False)
 
@@ -652,7 +714,7 @@ class Exam:
         """Continue a stopped comparison of exactly the same things, or start a new one."""
         last = next(iter(self.store.runs()), None)
         if last is not None and last["key"] == key:
-            if last["status"] == "finished" and not last.get("no_decision"):
+            if not _can_go_on(last):
                 raise ExamError("Nothing has changed since the last comparison, so its result still stands. "
                                 "Asking the sealed questions again would only use them up.")
             last["status"] = "running"
@@ -769,7 +831,7 @@ class Exam:
         )
         with self.store.writing():
             self.store.save_run(run)
-            self._retire_used_up()
+            self._retire_used_up(current, {})
         return reason
 
     # --- applying ---
@@ -823,6 +885,11 @@ class Exam:
             return stored
 
         self._container.apply_config(config, persist=persist)
+
+
+def _can_go_on(run: dict[str, Any]) -> bool:
+    """A comparison that stopped, or could not decide, goes on where it was and costs no further use."""
+    return run["status"] != "finished" or bool(run.get("no_decision"))
 
 
 def _figures(result: Comparison) -> dict[str, Any]:

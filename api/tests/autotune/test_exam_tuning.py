@@ -311,3 +311,25 @@ def test_without_refusals_or_with_a_loss_on_the_users_questions_nothing_is_prove
     assert decide(strong, false_answers=fine, user=compare([1.0, 0.5], [0.5, 0.5]))[0] is Verdict.NOT_PROVEN
     small = compare([0.2] * 59, [0.9] * 59, list(range(59)))
     assert decide(small, false_answers=fine)[0] is Verdict.NOT_PROVEN
+
+
+@pytest.mark.parametrize("build_between", [False, True])
+def test_a_third_use_that_could_not_decide_is_not_thrown_away(scripted, model, monkeypatch, build_between):
+    container, script = scripted
+    exam = container.exam
+    exam.store.set("sealed_uses", ["one", "two"])
+    script["place"] = lambda setup, q: 1 if setup == "deeper" else 3
+    real = model.chat
+
+    async def broken(messages, **options):
+        raise ProviderError("busy")
+
+    monkeypatch.setattr(model, "chat", broken)
+    run = tune(container)
+    assert run["no_decision"] and len(exam.store.get("sealed_uses")) == 3
+    monkeypatch.setattr(model, "chat", real)
+    if build_between:
+        finish(exam.build(len(exam.store.questions())))
+    again = tune(container)
+    assert (again["id"], again["verdict"], again["compared_on"]) == (run["id"], "better", "sealed")
+    assert exam.store.get("sealed_uses") == [], "now it was the last use, and they retire"

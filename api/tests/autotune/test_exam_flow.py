@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 
 import pytest
@@ -386,3 +387,108 @@ def test_a_question_with_two_answers_in_the_documents_is_dropped(container, mode
     with_answer = [q for q in container.exam.store.questions(status=None) if q.answer]
     assert with_answer and not any(name in q.text for q in with_answer for name in names)
     assert "Your documents give more than one answer." in container.exam.store.skipped_passages()
+
+
+def replace_text(container, document_id: str, text: str) -> None:
+    doc = container.document_store.get(document_id)
+    doc.text = text
+    container.document_store.upsert(doc)
+
+
+def test_one_failed_read_neither_deletes_nor_shows_a_question(container, client, monkeypatch):
+    fill(container, 3)
+    text = container.document_store.get("doc000").text
+    mine = container.exam.add_question("Who built it?", text[: text.index(".")].split()[-1], "doc000", "", True)
+    trust = container.document_store.get_trust
+    add(container, "Another", made_up(50))  # Something changed, so the next request looks at every document.
+
+    def locked(document_id):
+        if document_id == "doc000":
+            raise sqlite3.OperationalError("database is locked")
+        return trust(document_id)
+
+    monkeypatch.setattr(container.document_store, "get_trust", locked)
+    refused = client.get("/exam/questions")
+    assert refused.status_code == 503 and "Try again" in refused.json()["detail"]
+    assert client.post("/exam/job/cancel").status_code == 200, "a stop must work all the same"
+    monkeypatch.setattr(container.document_store, "get_trust", trust)
+    assert [q["id"] for q in client.get("/exam/questions").json()["questions"]] == [mine.id]
+
+
+def test_a_model_that_answers_rubbish_uses_up_no_passage(container, model, monkeypatch):
+    fill(container, 24)
+    real, broken = model.reply, True
+    monkeypatch.setattr(model, "reply", lambda fields, prompt: {} if broken else real(fields, prompt))
+    job = container.exam.build(60)
+    wait(job)
+    assert job.status == "failed" and "no usable reply" in job.message and len(model.prompts) < 10
+    assert container.exam.unfinished() and not container.exam.store.skipped_passages()
+    broken = False
+    finish(container.exam.build())
+    assert len(container.exam.store.questions()) >= 60 and not container.exam.unfinished()
+
+
+def test_a_model_that_breaks_partway_leaves_the_exam_unfinished(container, model, monkeypatch):
+    fill(container, 24)
+    real = model.reply
+    monkeypatch.setattr(model, "reply", lambda fields, prompt: real(fields, prompt) if len(model.prompts) < 40 else {})
+    job = container.exam.build(60)
+    wait(job)
+    assert job.status == "failed" and 0 < len(container.exam.store.questions()) < 60 and container.exam.unfinished()
+
+
+def test_one_passage_the_model_cannot_handle_is_left_out_and_holds_nothing_up(container, model, monkeypatch):
+    fill(container, 6)
+    real, name = model.reply, container.document_store.get("doc002").text.split()[1]
+    monkeypatch.setattr(model, "reply", lambda fields, prompt: {} if name in prompt else real(fields, prompt))
+    finish(container.exam.build(200))
+    assert container.exam.store.skipped_passages()["The model did not reply in the right form."] == 1
+    assert not container.exam.unfinished()
+
+
+def test_text_replaced_during_a_build_does_not_come_back(container, model, client, monkeypatch):
+    fill(container, 12)
+    real, gone = model.reply, []
+
+    def replaced_meanwhile(fields, prompt):
+        reply = real(fields, prompt)
+        if "natural" in fields and not gone:
+            gone.append(reply["quote"])
+            origin = next(d.id for d in container.document_store.list() if reply["quote"] in d.text)
+            replace_text(container, origin, made_up(70))
+            assert client.get("/exam/questions").status_code == 200
+        return reply
+
+    monkeypatch.setattr(model, "reply", replaced_meanwhile)
+    finish(container.exam.build(30))
+    kept = container.exam.store.questions(status=None)
+    assert len(kept) >= 30 and not any(g.quote == gone[0] for q in kept for g in q.gold)
+    for q in container.exam.questions():
+        assert all(g.spans for g in q.gold if q.answerable)
+
+
+def test_a_persons_own_question_outlives_a_wrong_judgement(container, model, monkeypatch):
+    fill(container, 6)
+    exam = container.exam
+    mine = exam.add_question("Which year did the ferry stop?", "", None, "", False)
+    add(container, "Another", made_up(50))
+
+    async def wrongly_found(job, searcher, question, decider, within):
+        return [Gold(0, "doc000", "The ferry stopped.")]
+
+    monkeypatch.setattr(exam, "_answered_elsewhere", wrongly_found)
+    finish(exam.build(5))
+    kept = exam.store.question(mine.id)
+    assert kept.status == "needs_checking" and "approve the question to keep it" in kept.reason
+    assert exam.edit_question(mine.id, approved=True).status == "active"
+
+
+def test_a_document_deleted_by_a_version_without_the_exam_is_forgotten_at_startup(built, monkeypatch):
+    from app import main
+
+    q = next(q for q in built.exam.store.questions() if q.answerable)
+    built.document_store.delete(q.origin_document_id)
+    path = built.data_dir / "exam.db"
+    assert q.gold[0].quote.encode() in path.read_bytes() + path.with_name("exam.db-wal").read_bytes()
+    main.forget_deleted_in_exam(built)
+    assert q.gold[0].quote.encode() not in path.read_bytes() + path.with_name("exam.db-wal").read_bytes()

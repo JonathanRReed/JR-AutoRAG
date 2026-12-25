@@ -64,7 +64,10 @@ def _told_plainly() -> Iterator[None]:
 
 def get_exam(container: ServiceContainer = Depends(get_container)) -> Exam:
     """The exam as the documents are now. Every route gets it here, so none can answer from withdrawn text."""
-    return container.exam.keep_in_step()
+    try:
+        return container.exam.keep_in_step()
+    except ExamError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
 def _job(job: Job) -> JobView:
@@ -184,7 +187,8 @@ def current_job(exam: Exam = Depends(get_exam)) -> JobView | None:
 
 
 @router.post("/job/cancel", response_model=JobView | None)
-def cancel_job(exam: Exam = Depends(get_exam)) -> JobView | None:
+def cancel_job(container: ServiceContainer = Depends(get_container)) -> JobView | None:
+    exam = container.exam  # Not followed first: a stop has to work while the documents can't be read.
     if exam.job is not None and exam.job.running:
         exam.job.cancel()
     return _job(exam.job) if exam.job else None

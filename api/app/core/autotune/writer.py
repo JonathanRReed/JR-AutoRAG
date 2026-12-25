@@ -34,6 +34,7 @@ from .spans import (
 from .store import Gold, Question
 
 NOT_FOUND = "NOT FOUND"
+NO_REPLY = "The model did not reply in the right form."
 MAX_PER_DOCUMENT = 10
 
 
@@ -140,8 +141,8 @@ async def write(job: Job, model: LocalModel, source: Source, place: tuple[str, i
     text = source.text[start:end]
     passage = Passage(source.id, source.title, start, end, text, source.trust)
     reply = await model.ask(job, _WRITE_TASK, [passage], _WRITE_REQUEST, _WRITE_SCHEMA)
-    if reply is None:
-        return Draft([], dropped="The model did not reply in the right form.")
+    if reply is None or not (text_of(reply.get("quote"), 700) or text_of(reply.get("answer"))):
+        return Draft([], dropped=NO_REPLY)
     missing = text_of(reply.get("missing"), 200)
     # A line lifted from the passage is something the passage says, not something it leaves open.
     if not asks(missing) or not stands_alone(missing) or gives_orders(missing) or find_quote(text, missing):
@@ -206,6 +207,8 @@ async def _round_trip(
     given = await answers_from(
         job, model, [Passage(source.id, source.title, 0, 0, quote, source.trust)], [w for _, w in questions]
     )
+    if all(reply is None for reply in given):
+        return [], NO_REPLY
     kept = [q for q, reply in zip(questions, given, strict=True) if reply and same_answer(answer, reply)]
     return kept, "The quote alone does not answer the question."
 
@@ -218,7 +221,7 @@ async def _needs_no_document(job: Job, model: LocalModel, question: str, answer:
         {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}, max_tokens=60)
     given = _read(reply.get("answer")) if reply else None
     if given is None:
-        return "The model did not reply in the right form."
+        return NO_REPLY
     return "The model knows the answer without your documents." if same_answer(answer, given) else ""
 
 

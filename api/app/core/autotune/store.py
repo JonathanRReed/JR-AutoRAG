@@ -205,17 +205,18 @@ class ExamStore:
     def question(self, question_id: str) -> Question | None:
         return next(iter(self.questions(ids=[question_id])), None)
 
-    def save(self, questions: Iterable[Question]) -> int:
+    def save(self, questions: Iterable[Question], written_from: dict[str, Any] | None = None) -> int:
         """Insert or replace questions, and add their gold spans to what is known.
 
         A question whose document was deleted while it was being written is
-        not saved: a delete must not be undone by work in progress.
+        not saved: a delete must not be undone by work in progress. Nor is one
+        whose document has other text by now than the ``written_from`` source.
         """
-        saved = 0
+        saved, sources = 0, written_from or {}
         with self.writing() as conn:
-            stored = self.document_ids()
+            stored = {r["document_id"]: r["content_sha256"] for r in conn.execute("SELECT * FROM documents")}
             for q in questions:
-                if not q.documents <= stored:
+                if any(d not in stored or (d in sources and stored[d] != sources[d].digest) for d in q.documents):
                     continue
                 saved += 1
                 conn.execute(
@@ -374,25 +375,21 @@ class ExamStore:
             self._flush()
         return changes
 
-    def forget(self, document_ids: Iterable[str] | None = None) -> int:
-        """Delete every question, quote and passage that came from these documents. None means all of them."""
+    def forget(self, document_ids: Iterable[str]) -> int:
+        """Delete every question, quote and passage that came from these documents."""
         with self.writing() as conn:
             before = conn.execute("SELECT COUNT(*) FROM questions").fetchone()[0]
-            if document_ids is None:
-                for table in ("questions", "gold", "ruled_out", "passages", "documents", "results"):
-                    conn.execute(f"DELETE FROM {table}")
-            else:
-                for document_id in document_ids:
-                    conn.execute("DELETE FROM questions WHERE origin_document_id = ?", (document_id,))
-                    for table in ("gold", "ruled_out", "passages", "documents"):
-                        conn.execute(f"DELETE FROM {table} WHERE document_id = ?", (document_id,))
-                # A question survives only while every part of its answer still has a source.
-                conn.execute(
-                    "DELETE FROM questions WHERE answerable = 1 AND "
-                    "(SELECT COUNT(DISTINCT part) FROM gold WHERE gold.fact_id = questions.fact_id) "
-                    "< CASE style WHEN 'two_passage' THEN 2 ELSE 1 END"
-                )
-                self._sweep(conn)
+            for document_id in document_ids:
+                conn.execute("DELETE FROM questions WHERE origin_document_id = ?", (document_id,))
+                for table in ("gold", "ruled_out", "passages", "documents"):
+                    conn.execute(f"DELETE FROM {table} WHERE document_id = ?", (document_id,))
+            # A question survives only while every part of its answer still has a source.
+            conn.execute(
+                "DELETE FROM questions WHERE answerable = 1 AND "
+                "(SELECT COUNT(DISTINCT part) FROM gold WHERE gold.fact_id = questions.fact_id) "
+                "< CASE style WHEN 'two_passage' THEN 2 ELSE 1 END"
+            )
+            self._sweep(conn)
             removed = before - conn.execute("SELECT COUNT(*) FROM questions").fetchone()[0]
         self._flush()
         return removed
