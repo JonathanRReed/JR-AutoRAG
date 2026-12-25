@@ -1822,13 +1822,16 @@ class Orchestrator:
             }
 
         self._stop_if_cancelled(req)
-        answer, generation = await self._answer_from_evidence(req, passages, conflicts.has_conflicts)
+        no_documents_used = query_mode == QueryMode.OPEN_DOMAIN and not passages
+        answer, generation = await self._answer_from_evidence(
+            req, passages, conflicts.has_conflicts, open_domain=query_mode == QueryMode.OPEN_DOMAIN,
+        )
         no_generator_reason = _no_generator_reason(generation)
         # The text is then an error message: nothing below may judge or save it.
         generation_failed = generation["status"] == "error"
         truncated = bool(generation.get("truncated"))
         check, passed, citation_check = None, None, {}
-        if not generation_failed and not truncated:
+        if not generation_failed and not truncated and not no_documents_used:
             check, passed = self._check_answer(req, answer, chunks)
             with req.step("citation_verification") as step:
                 citation_result = self._citation_verifier.verify(answer, chunks)
@@ -1839,7 +1842,7 @@ class Orchestrator:
         # Read before the app adds words of its own below: they are not the model's answer.
         answer_is_empty = not answer.strip()
         semantic_status = "disabled"
-        if semantic_evidence.model_path() and no_generator_reason is None and not truncated:
+        if semantic_evidence.model_path() and no_generator_reason is None and not truncated and not no_documents_used:
             with req.step("semantic_verification") as step:
                 try:
                     verdict = await asyncio.to_thread(semantic_evidence.verify_claims, claims, chunks)
@@ -1871,6 +1874,7 @@ class Orchestrator:
             keywords_only=req.keywords_only,
             check_failed=check is None or semantic_status == "unavailable",
             truncated=truncated,
+            no_documents_used=no_documents_used,
             no_generator_reason=no_generator_reason,
             hallucination_pass=passed,
             statements_skipped=check.statements_skipped if check is not None else 0,
@@ -2429,7 +2433,12 @@ class Orchestrator:
         return memory_text, kept_turns, omitted
 
     async def _answer_from_evidence(
-        self, req: AnswerRequest, passages: list[dict], sources_disagree: bool
+        self,
+        req: AnswerRequest,
+        passages: list[dict],
+        sources_disagree: bool,
+        *,
+        open_domain: bool = False,
     ) -> tuple[str, dict[str, Any]]:
         """The one model call that writes the answer."""
         # One random boundary per request delimits the retrieved passages.
@@ -2447,8 +2456,14 @@ class Orchestrator:
                 req.redactor.register(answer)
             return answer, details
 
-        sys_text = system_prompt(boundary, datamark_unverified=datamark, sources_disagree=sources_disagree)
-        usr_text = user_prompt(req.query, evidence)
+        if open_domain and not passages:
+            sys_text = DIRECT_PROMPT
+            usr_text = req.query
+            mode = "open_domain"
+        else:
+            sys_text = system_prompt(boundary, datamark_unverified=datamark, sources_disagree=sources_disagree)
+            usr_text = user_prompt(req.query, evidence)
+            mode = "standard"
         messages = [{"role": "system", "content": sys_text}]
         # History and memory were accepted under the screening the request
         # started with. If it moved since, neither is sent, and the response
@@ -2472,7 +2487,7 @@ class Orchestrator:
         return await self._write(
             req,
             messages,
-            {"num_citations": len(passages), "mode": "standard", "history_turns_omitted": turns_omitted},
+            {"num_citations": len(passages), "mode": mode, "history_turns_omitted": turns_omitted},
         )
 
     async def _write(

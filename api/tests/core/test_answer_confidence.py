@@ -189,3 +189,41 @@ async def test_truncated_reply_keeps_text_marks_not_checked_and_skips_cache(pipe
     second = await pipeline.answer(QUESTION)
     assert not second.get("from_cache")
     assert provider.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_open_mode_with_empty_library_uses_open_prompt_and_not_checked(tmp_path, monkeypatch):
+    from app.core.query_mode import QueryMode
+
+    cache = CacheManager()
+    disk_cache = DiskQueryCache(QueryCacheConfig(db_path=tmp_path / "query-cache.db"))
+    monkeypatch.setattr("app.core.orchestrator.get_cache_manager", lambda: cache)
+    monkeypatch.setattr("app.core.orchestrator.get_disk_query_cache", lambda: disk_cache)
+    store = DocumentStore(tmp_path / "documents.db")  # Empty library
+    engine = HybridRetrievalEngine(store, HybridConfig(
+        embedding_model="", use_reranking=False, recency_weight=0.0, chunking_strategy=ChunkingStrategy.FIXED,
+    ), persist_path=None)
+    engine._cache_manager = CacheManager()
+    engine.build()
+    config = AppConfig(retrieval=RetrievalDefaults(embedding_model="", use_reranking=False, planner_mode="simple"))
+    orchestrator = Orchestrator(
+        Planner(config), engine, Gatherer(engine), ProviderFactory(), TelemetryStore(tmp_path / "traces.json"),
+    )
+    orchestrator.rebuild(config)
+
+    seen_messages: list[list[dict]] = []
+
+    class RecordingProvider:
+        async def chat(self, messages, **kwargs):
+            seen_messages.append([dict(m) for m in messages])
+            return "Water boils at 100 degrees Celsius at sea level."
+
+    orchestrator._provider = RecordingProvider()
+    result = await orchestrator.answer("At what temperature does water boil?", query_mode=QueryMode.OPEN_DOMAIN)
+
+    assert seen_messages
+    sent = "\n".join(m["content"] for m in seen_messages[0])
+    assert "Use only the passages" not in sent
+    assert "### Knowledge base" not in sent
+    assert result["confidence"]["support"] == "not_checked"
+    assert "no document" in result["confidence"]["reason"].lower()
