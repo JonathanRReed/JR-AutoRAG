@@ -44,33 +44,58 @@ _ROMAN_PAGE = re.compile(
     r"^(?=[ivxlcdm]+$)m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$",
     re.IGNORECASE,
 )
-# "Chapter 2 ........ 12": a contents line without a title.
-_CONTENTS_LINE = re.compile(r"^[ \t]*\w+[ \t]+[\dIVXLCDM.]+[ \t]*[.…·•]{3,}[ \t]*\w*[ \t\r]*$", re.MULTILINE)
-_LEADER_TO_PAGE = re.compile(r"(?:[.…·•][ \t]?){3,}[ \t]*[\divxlcdm]+$", re.IGNORECASE)
-_DOT_LEADER_OR_PAGE = re.compile(r"^[.…·•]*(?:\d+(?:[–-]\d+)?)?[.…·•]*$")
+# "Intro ...... 3" and "Intro    3": the end of a line in a table of contents.
+_LEADER_TO_PAGE = re.compile(r"(?:(?:[.…·•][ \t]?){3,}[ \t]*|[ \t]{2,}|\t)(?:\d{1,4}|[ivxlcdm]+)$", re.IGNORECASE)
 
 
 def _is_valid_heading_match(match: re.Match[str]) -> bool:
     """Check heading rules that depend on groups (single-letter kinds and sentence titles)."""
-    if match["letter"] and match["kind"].lower() not in _LETTER_KINDS:
+    if match["letter"] and match["letter"] not in "LCDM" and match["kind"].lower() not in _LETTER_KINDS:
         return False
     if len(match["num"]) > 1 and match["num"].isalpha() and not _ROMAN_PAGE.fullmatch(match["num"]):
         return False  # "Section LLC", "Paper LLM"
     subtitle = (match["sep_title"] or match["space_title"] or "").strip()
-    if _LEADER_TO_PAGE.search(subtitle):
-        return False  # "Chapter 1. Intro ...... 3" is a line of the contents.
+    if _LEADER_TO_PAGE.search(subtitle) or (subtitle.isdigit() and len(subtitle) < 4):
+        return False  # "Chapter 1. Intro ...... 3" is a line of the contents, "Chapter 1 - 2" a page header.
     return not (subtitle.endswith(".") and len(subtitle.split()) > 4)
 
 
-def _is_toc_gap(gap: str) -> bool:
-    """True when text between numbered headings holds only space, dot leaders or page numbers."""
-    for token in _CONTENTS_LINE.sub("", gap).split():
-        if _DOT_LEADER_OR_PAGE.fullmatch(token):
-            continue
-        if _ROMAN_PAGE.fullmatch(token.strip(".…·•")):
-            continue
+def _is_only_page_numbers(text: str) -> bool:
+    """True for space, dot leaders and page numbers, as between the lines of a table of contents."""
+    if len(text) > 2000:
         return False
-    return True
+    words = (word.strip(".…·•") for word in text.split())
+    return all(not word or word.isdigit() or _ROMAN_PAGE.fullmatch(word) for word in words)
+
+
+def _part_key(match: re.Match[str]) -> tuple[str, str]:
+    return _same(match["kind"]), match["num"].upper()
+
+
+def _contents_lines(headings: list[re.Match[str]], document_text: str) -> set[int]:
+    """Where the entries of a table of contents start.
+
+    They follow each other with no text between them, at least two are of the
+    first one's kind ("Chapter 1", "Chapter 2"), and the first one comes again
+    further on, where the document itself begins.
+    """
+    last_at = {_part_key(match): index for index, match in enumerate(headings)}
+    found: set[int] = set()
+    first = 0
+    while first < len(headings):
+        key = _part_key(headings[first])
+        end = first + 1
+        while (
+            end < len(headings)
+            and _part_key(headings[end]) != key
+            and _is_only_page_numbers(document_text[headings[end - 1].end() : headings[end].start()])
+        ):
+            end += 1
+        entries = headings[first:end]
+        if last_at[key] >= end and sum(_part_key(entry)[0] == key[0] for entry in entries) > 1:
+            found.update(entry.start() for entry in entries if not entry["mark"])
+        first = end
+    return found
 
 
 def _with_repeated_kind(matches: list[re.Match[str]]) -> list[re.Match[str]]:
@@ -92,6 +117,7 @@ def _numbered_headings(document_text: str, hash_headings: bool) -> tuple[list[re
 
     Those are wrapped sentences, tables of contents and one-off 'X No. N' lines.
     """
+    document_text = document_text.replace("\f", "\n")  # A page may start with a heading.
     candidates: list[re.Match[str]] = []
     rejected: set[int] = set()
     prev_end = -2
@@ -106,7 +132,7 @@ def _numbered_headings(document_text: str, hash_headings: bool) -> tuple[list[re
         if next_start < len(document_text):
             next_end = document_text.find("\n", next_start)
             next_line = document_text[next_start : None if next_end < 0 else next_end].strip()
-            if next_line and next_line[0].islower() and not _is_toc_gap(next_line):
+            if next_line and next_line[0].islower() and not _is_only_page_numbers(next_line):
                 continue
         line_end = match.start() - 1
         before = document_text[document_text.rfind("\n", 0, max(0, line_end)) + 1 : max(0, line_end)].strip()
@@ -115,28 +141,15 @@ def _numbered_headings(document_text: str, hash_headings: bool) -> tuple[list[re
             or len(before) < 40
             or before.endswith(_SENTENCE_END)
             or prev_end == line_end
-            or _is_toc_gap(before)
+            or _is_only_page_numbers(before)
         ):
             candidates.append(match)
             rejected.discard(match.start())
             prev_end = match.end()
 
-    # Three or more numbered headings with no other text between them are a
-    # table of contents or a list, not headings. Where the first one comes
-    # again, the contents end and the document itself begins.
-    runs: list[list[re.Match[str]]] = []
-    for match in _with_repeated_kind(candidates):
-        run = runs[-1] if runs else []
-        if (
-            not run
-            or not _is_toc_gap(document_text[run[-1].end() : match.start()])
-            or (_same(match["kind"]), match["num"].upper()) == (_same(run[0]["kind"]), run[0]["num"].upper())
-        ):
-            runs.append([match])
-        else:
-            run.append(match)
-    rejected.update(match.start() for run in runs if len(run) >= 3 for match in run)
-    return _with_repeated_kind([match for run in runs if len(run) < 3 for match in run]), rejected
+    headings = _with_repeated_kind(candidates)
+    contents = _contents_lines(headings, document_text)
+    return _with_repeated_kind([match for match in headings if match.start() not in contents]), rejected | contents
 
 
 def locate_chunks(document_text: str, chunk_texts: list[str]) -> list[tuple[int, int] | None]:
@@ -327,13 +340,14 @@ Summary:"""
         ``extract_document_title``. A line of capitals under a numbered
         heading is named after both: "FEDERALIST No. 51 > MADISON".
         """
+        document_text = document_text.replace("\f", "\n")
         pattern = (
-            r'^#+[ \t]+(\S[^\r\n]*)\r?$|^([A-Z][A-Z \t]{4,}[A-Z])[ \t]*\r?$'
+            r'^#+[ \t]+(\S[^\r\n]*)\r?$|^([A-Z][A-Z \t]{4,58}[A-Z])[ \t]*\r?$'
             if hash_headings
-            else r'^()([A-Z][A-Z \t]{4,}[A-Z])[ \t]*\r?$'
+            else r'^()([A-Z][A-Z \t]{4,58}[A-Z])[ \t]*\r?$'
         )
         found, rejected = _numbered_headings(document_text, hash_headings)
-        numbered = {match.start(): match["title"].strip() for match in found}
+        numbered = {match.start(): match for match in found}
         plain = {
             match.start(): match
             for match in re.finditer(pattern, document_text, re.MULTILINE)
@@ -341,17 +355,27 @@ Summary:"""
         }
         starts: list[int] = []
         titles: list[str] = []
-        part = ""
+        # The numbered parts open here, the widest first: "Article I", then "Section 2".
+        parts: list[re.Match[str]] = []
         for start in sorted({*numbered, *plain}):
             if start in numbered:
-                if part and _same(numbered[start]) == _same(part):
-                    continue
-                title = part = numbered[start]
+                heading = numbered[start]
+                level = next((i for i, part in enumerate(parts) if _same(part["kind"]) == _same(heading["kind"])), None)
+                if level is not None:
+                    is_bare = not (heading["sep_title"] or heading["space_title"])
+                    if _part_key(parts[level]) == _part_key(heading) and (
+                        is_bare or _same(parts[level]["title"]) == _same(heading["title"])
+                    ):
+                        continue  # The part we are in, named again at the top of a page.
+                    del parts[level:]
+                parts.append(heading)
+                title = heading["title"].strip()
             elif plain[start].group(1):
-                title, part = plain[start].group(1).strip(), ""
+                title = plain[start].group(1).strip()
+                parts = []
             else:
                 capitals = " ".join(plain[start].group(2).split())
-                title = f"{part} > {capitals}" if part else capitals
+                title = f"{parts[-1]['title'].strip()} > {capitals}" if parts else capitals
             starts.append(start)
             titles.append(title)
         return starts, titles

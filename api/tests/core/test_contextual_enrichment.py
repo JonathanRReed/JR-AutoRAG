@@ -321,7 +321,23 @@ def test_table_of_contents_run_of_three_or_more_numbered_headings_is_ignored() -
 CONTENTS = "Chapter 1. Intro ........ 1\nChapter 2. Methods ...... 12\nChapter 3. Results ...... 28\n\n"
 
 
+LAW = "Title I. Government\nArticle I. Legislative Power\nSection 1. Vesting\nText.\nArticle II. Executive\nSection 1. President\nText."
+
+
 @pytest.mark.parametrize(("text", "headings"), [
+    # Three levels that open together are not a contents list, also when a page header repeats the first.
+    (LAW, ["Title I. Government", "Article I. Legislative Power", "Section 1. Vesting", "Article II. Executive", "Section 1. President"]),
+    ("Article I. Power\nSection 2. House\nText.\n\nArticle I. Power\nMore text.", ["Article I. Power", "Section 2. House"]),
+    ("# Part I\n## Chapter 1\n### Section 1.1\n\nBody.", ["Part I", "Chapter 1", "Section 1.1"]),
+    ("Chapter 1. Dawn\n\nChapter 2. Noon\n\nChapter 3. Dusk\n\nThe sun set.", ["Chapter 1. Dawn", "Chapter 2. Noon", "Chapter 3. Dusk"]),
+    # A PDF page that begins with a heading.
+    ("Chapter 1\n\nOne.\n\fChapter 2\n\nTwo.\n\fMETHODS\n\nThree.\n\f# Appendix\n\nFour.", ["Chapter 1", "Chapter 2", "Chapter 2 > METHODS", "Appendix"]),
+    # The chapter named again at the top of its later pages, with a page number or without its title.
+    ("Chapter 1. Field Work\n\nText.\n\nChapter 1 - 2\n\nText.\n\nChapter 1\n\nMore.", ["Chapter 1. Field Work"]),
+    # Contents lined up with spaces, and one of only two chapters.
+    ("Chapter 1. Intro    1\n1.1 Background    2\nChapter 2. Results    28\n\nAbstract\n\nChapter 1. Intro\nBody.", ["Chapter 1. Intro"]),
+    ("Chapter 1. Intro\nChapter 2. End\n\nPreface\n\nChapter 1. Intro\nBody.", ["Chapter 1. Intro"]),
+    ("Chapter XLIX\n\nA.\n\nChapter L\n\nB.", ["Chapter XLIX", "Chapter L"]),
     # The first chapter follows the contents with nothing in between.
     (CONTENTS + "Chapter 1. Intro\n\nBody.\n\nChapter 2. Methods\n\nBody.", ["Chapter 1. Intro", "Chapter 2. Methods"]),
     ("Chapter 1\nSection 1\nSection 2\nChapter 2\nSection 1\nSection 2\n\nPreface.\n\nChapter 1\n\nBody.", ["Chapter 1"]),
@@ -424,3 +440,14 @@ def test_numbered_heading_refinements() -> None:
         "Box No. 5",
         "Box No. 6",
     ]
+
+
+@pytest.mark.parametrize("text", [
+    "Chapter 1\n" + ("A " + "." * 200 + "!\n") * 24_000 + "Chapter 2\nBody.",
+    "Chapter 1\nA " + "." * 100_000 + "!\nChapter 2\nBody.",
+    "Chapter 1\n" + "." * 100_000 + "a\n\nChapter 2\nBody.",
+], ids=["many dotted lines", "one long dotted line", "one long dotted word"])
+def test_long_rows_of_dots_do_not_hold_up_reading(text: str) -> None:
+    started = time.perf_counter()
+    assert ContextualEnricher()._index_headings(text)[1] == ["Chapter 1", "Chapter 2"]
+    assert time.perf_counter() - started < 3  # About 0.2 s now, 12 s and more before.
