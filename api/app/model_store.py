@@ -5,7 +5,7 @@ Settings, or ``python -m app.model_store get`` (``bun run models:get``). Each fi
 fixed revision, size and SHA-256. A broken download continues where it stopped.
 
 After the check, the ONNX file is rewritten once so its weights sit in a separate file
-that ONNX Runtime maps into memory. That halves the memory of a loaded model.
+that ONNX Runtime can map into memory.
 """
 
 from __future__ import annotations
@@ -29,6 +29,9 @@ from typing import Any
 
 GET_COMMAND = "bun run models:get"
 EXTRA_COMMAND = "bun run api:sync:ml"
+NEEDS_EXTRA = f"This model needs the optional PyTorch packages. Install them with: {EXTRA_COMMAND}, or choose a light model."
+NEEDS_RUNTIME = ("The light models need ONNX Runtime, which is not installed. Run: bun run api:sync. "
+                 f"It has no version for Macs with an Intel processor; there, use another model after: {EXTRA_COMMAND}")
 
 
 class ModelMissing(RuntimeError):
@@ -90,7 +93,7 @@ def _ettin(size: str, revision: str, onnx: ModelFile, arm: ModelFile, *head: Mod
 LIGHT_MODELS: dict[str, LightModel] = {model.model_id: model for model in (
     LightModel(
         "hotchpotch/bekko-embedding-v1-a8m", "c721113d59a1d91b447450324f51c4b3332c924a",
-        "Bekko a8m · small and fast", "MIT", "many languages",
+        "Bekko a8m · smallest", "MIT", "many languages",
         ModelFile("onnx/model.onnx", 130099079, "96d8cc6199e96357b21b2fb12f6d7ffd2d4abc7b182fe94b5468fbd6dc819af7"),
         (ModelFile("tokenizer.json", 34363442, "8bd47075711f75a143d1b78e01a41cc65c1c591b00d3cfeffc23db07adce1392"),),
         pad_id=0, max_tokens=8192, dimensions=384, pooling="mean"),
@@ -255,9 +258,11 @@ def verify_installed(model: LightModel, *, remember: bool = True) -> Path:
     if derived is None:
         raise ModelIntegrityError(_repair_message(model, "ready.json is missing or invalid"))
 
+    expected = {item.path: (item.size, item.sha256) for item in model.files} | derived
+
     # Taken before the check, so a file that changes later, or meanwhile, is checked again.
     stamps = []
-    for name in (*(item.path for item in model.files), *derived):
+    for name in expected:
         with contextlib.suppress(OSError):
             state = (folder / name).stat()
             stamps.append((name, state.st_ino, state.st_size, state.st_mtime_ns))
@@ -267,20 +272,7 @@ def verify_installed(model: LightModel, *, remember: bool = True) -> Path:
             if cache_key in _verified:
                 return folder
 
-    for item in model.files:
-        try:
-            path = _safe_path(folder, item.path)
-        except ModelIntegrityError as exc:
-            raise ModelIntegrityError(_repair_message(model, "file path leaves the model folder")) from exc
-        if not path.is_file():
-            raise ModelIntegrityError(_repair_message(model, f"{Path(item.path).name} is missing"))
-        try:
-            if path.stat().st_size != item.size or _digest(path) != item.sha256:
-                raise ModelIntegrityError(_repair_message(model, f"{Path(item.path).name} does not match its pinned hash"))
-        except OSError as exc:
-            raise ModelIntegrityError(_repair_message(model, f"{Path(item.path).name} could not be read")) from exc
-
-    for name, (size, sha256) in derived.items():
+    for name, (size, sha256) in expected.items():
         try:
             path = _safe_path(folder, name)
         except ModelIntegrityError as exc:
@@ -289,7 +281,7 @@ def verify_installed(model: LightModel, *, remember: bool = True) -> Path:
             raise ModelIntegrityError(_repair_message(model, f"{name} is missing"))
         try:
             if path.stat().st_size != size or _digest(path) != sha256:
-                raise ModelIntegrityError(_repair_message(model, f"{name} does not match its recorded hash"))
+                raise ModelIntegrityError(_repair_message(model, f"{name} does not match its known hash"))
         except OSError as exc:
             raise ModelIntegrityError(_repair_message(model, f"{name} could not be read")) from exc
 
@@ -420,20 +412,6 @@ def _run_split(source: Path, folder: Path) -> None:
         raise ModelDownloadError("The model was downloaded but could not be prepared.")
 
 
-_folder_locks_guard = threading.Lock()
-_folder_locks: dict[Path, threading.Lock] = {}
-
-
-def _thread_lock_for(folder: Path) -> threading.Lock:
-    key = folder.resolve()
-    with _folder_locks_guard:
-        lock = _folder_locks.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _folder_locks[key] = lock
-        return lock
-
-
 def _clear_damaged_files(folder: Path) -> None:
     """Remove installed model files inside ``folder`` while keeping any active lock file."""
     if not folder.exists():
@@ -452,6 +430,8 @@ def fetch(model_id: str, on_progress: Callable[[int, int], None] | None = None) 
     from filelock import FileLock
     import httpx
 
+    if not _runtime_available():
+        raise ModelDownloadError(NEEDS_RUNTIME)
     model = LIGHT_MODELS[model_id]
     folder = model_dir(model)
     try:
@@ -460,7 +440,7 @@ def fetch(model_id: str, on_progress: Callable[[int, int], None] | None = None) 
     except OSError as error:
         raise _storage_error(error) from error
     try:
-        with _thread_lock_for(folder), file_lock:
+        with file_lock:
             try:
                 return verify_installed(model, remember=False)
             except ModelMissing:
@@ -559,11 +539,17 @@ def can_load_again(model: Any) -> bool:
     return any(known is model or known is inner for known in list(_loaded.values()))
 
 
+def _ready_folder(model: LightModel) -> Path:
+    if not _runtime_available():
+        raise RuntimeError(NEEDS_RUNTIME)
+    return verify_installed(model)
+
+
 def load_embedder(model_id: str):
     from .light_runtime import OnnxEmbedder
 
     model = LIGHT_MODELS[model_id]
-    folder = verify_installed(model)
+    folder = _ready_folder(model)
     return shared_model(("embedder", model_id, folder), lambda: OnnxEmbedder(
         folder / "model.onnx", folder / "tokenizer.json", pad_id=model.pad_id, max_tokens=model.max_tokens,
         pooling=model.pooling, dimensions=model.dimensions, prepared=True, model_id=model_id))
@@ -573,7 +559,7 @@ def load_reranker(model_id: str):
     from .light_runtime import OnnxReranker
 
     model = LIGHT_MODELS[model_id]
-    folder = verify_installed(model)
+    folder = _ready_folder(model)
     return shared_model(("reranker", model_id, folder), lambda: OnnxReranker(
         folder / "model.onnx", folder / "tokenizer.json", pad_id=model.pad_id, max_tokens=model.max_tokens,
         head_dir=folder if model.head else None, prepared=True, model_id=model_id))
@@ -599,6 +585,8 @@ def fetch_any(model_id: str, on_progress: Callable[[int, int], None] | None = No
     if model_id in LIGHT_MODELS:
         fetch(model_id, on_progress)
         return
+    if importlib.util.find_spec("sentence_transformers") is None:
+        raise ModelDownloadError(NEEDS_EXTRA)
     from huggingface_hub import snapshot_download
 
     from .embedding_profiles import EMBEDDING_PROFILES

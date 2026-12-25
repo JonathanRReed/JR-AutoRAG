@@ -4,8 +4,7 @@ Needs numpy, tokenizers and onnxruntime. Import it lazily: the API must start,
 and search by keywords, on a machine where onnxruntime has no build.
 
 Several small batches run side by side on one session, each on a single thread.
-For models this small that is faster than one batch on many threads, and it
-keeps the memory of a batch small.
+That keeps the memory of a batch small.
 """
 
 from __future__ import annotations

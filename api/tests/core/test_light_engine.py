@@ -211,7 +211,6 @@ def test_index_saved_by_an_older_version_still_loads(world, tmp_path):
     files = IndexPersistence(tmp_path / "indexes")
     metadata = files.load_dense_index("default", {d.id: d.text for d in store.list()})[2]
     files.save_dense_index("default", engine._embeddings, engine._chunks, metadata)
-    files.save_sparse_index("default", engine._bm25, engine._tokenized_corpus, metadata)
     old = make(store, tmp_path, model="")
     assert old.load_index()
     assert old._embeddings.dtype == np.float32
@@ -539,3 +538,36 @@ def test_a_missing_light_model_is_refused_before_the_first_index_is_built(world,
     with pytest.raises(_ReconfigurationRejected, match="bun run models:get"):
         engine.reconfigure(HybridConfig(embedding_model=OTHER_MODEL, use_reranking=False))
     assert engine._config.embedding_model == MODEL
+
+
+def test_documents_stored_before_the_first_index_are_found_while_vectors_are_made(world, tmp_path):
+    store, _, network, _ = world
+    engine = make(store, tmp_path)
+    engine.build()
+    network.gate = threading.Event()
+    engine.start_loading()
+    assert network.entered.wait(10)
+    # Two uploads in a row: both are stored before the first of them reaches the index, which is then thrown away.
+    first = store.add(title="Ferry", text="The ferry leaves the pier at nine.")
+    store.add(title="Tram", text="The tram stops beside the market.")
+    engine.index_documents([first])
+    network.gate = None
+    answers = [ask(engine, question) for question in ("ferry pier", "tram market", "bread yeast")]
+    network.entered.clear()
+    assert engine.wait_for_models(10)
+    assert [hits[0].document.text.split()[1] for hits in answers] == ["ferry", "tram", "rises"]
+
+
+def test_replacing_a_document_removes_the_words_an_older_version_kept_on_disk(world, tmp_path):
+    store, documents, _, _ = world
+    engine = make(store, tmp_path, load_models=True)
+    engine.build()
+    folder = tmp_path / "indexes"
+    old = [folder / name for name in ("default_bm25.json", "default_tokenized.json", "default_sparse_metadata.json")]
+    for file in old:
+        file.write_text('[["lighthouse", "keeper"]]')
+    new = Document(documents[0].id, "Doc 0", "The harbour office moved to a new street.", {})
+    store.upsert(new)
+    engine.index_documents([new])
+    assert make(store, tmp_path).load_index()
+    assert not any(file.exists() for file in old)

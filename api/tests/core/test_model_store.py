@@ -60,6 +60,7 @@ def site(tmp_path, monkeypatch):
         (folder / "model.onnx").write_bytes(source.read_bytes())
 
     monkeypatch.setattr(model_store, "_run_split", split)
+    monkeypatch.setattr(model_store, "_runtime_available", lambda: True)
     yield Handler
     server.shutdown()
 
@@ -266,6 +267,7 @@ def test_two_processes_fetching_same_model_download_once(tmp_path):
             "(ModelFile('tokenizer.json', len(words), hashlib.sha256(words).hexdigest()),), "
             "pad_id=0, max_tokens=8, dimensions=4, pooling='cls'); "
             "model_store.LIGHT_MODELS[m.model_id] = m; "
+            "model_store._runtime_available = lambda: True; "
             "model_store._run_split = lambda src, fld: (fld / 'model.onnx').write_bytes(src.read_bytes()); "
             "print(model_store.fetch(m.model_id))"
         )

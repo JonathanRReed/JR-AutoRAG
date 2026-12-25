@@ -21,7 +21,7 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 
@@ -40,13 +40,9 @@ from .persistence_validation import (
     validate_json,
     validate_metadata,
     validate_query_result,
-    validate_sparse,
     validate_trees,
     validate_vector,
 )
-
-if TYPE_CHECKING:
-    from rank_bm25 import BM25Okapi
 
 logger = logging.getLogger(__name__)
 
@@ -1124,6 +1120,9 @@ class IndexPersistence:
         _atomic_save_npy(path, embeddings)
         _atomic_write_text(self._chunks_path(index_name), json.dumps(data, allow_nan=False, separators=(",", ":")))
         _atomic_write_text(self._metadata_path(index_name), encode_json(metadata.to_dict()))
+        # Earlier versions kept the words of every passage here. Nothing updates them now, so they would outlive a document.
+        for old in (self._bm25_path(index_name), self._tokenized_path(index_name), self._metadata_path(f"{index_name}_sparse")):
+            old.unlink(missing_ok=True)
         return path
 
     @staticmethod
@@ -1171,54 +1170,6 @@ class IndexPersistence:
             validate_dense_array(embeddings, len(records), data["embedding_dimensions"])
             chunks = [(record["doc_id"], Chunk(**record["chunk"])) for record in records]
             return embeddings, chunks, metadata
-        except INVALID_DATA_ERRORS:
-            return None, None, None
-
-    def save_sparse_index(
-        self,
-        index_name: str,
-        bm25: BM25Okapi,
-        tokenized_corpus: list[list[str]],
-        metadata: IndexMetadata,
-    ) -> Path:
-        """Save validated BM25 parameters and tokenized corpus as JSON."""
-        params = {
-            "k1": getattr(bm25, "k1", 1.5),
-            "b": getattr(bm25, "b", 0.75),
-            "epsilon": getattr(bm25, "epsilon", 0.25),
-        }
-        validate_metadata(metadata.to_dict())
-        validate_sparse(params, tokenized_corpus, metadata.chunk_count)
-        params_json = encode_json(params)
-        corpus_json = encode_json(tokenized_corpus)
-        metadata_json = encode_json(metadata.to_dict())
-        path = self._bm25_path(index_name)
-        _atomic_write_text(path, params_json)
-        _atomic_write_text(self._tokenized_path(index_name), corpus_json)
-        _atomic_write_text(self._metadata_path(f"{index_name}_sparse"), metadata_json)
-        return path
-
-    def load_sparse_index(
-        self,
-        index_name: str,
-    ) -> tuple[Any | None, list | None, IndexMetadata | None]:
-        """Load safe sparse artifacts; legacy or invalid artifacts need rebuilding."""
-        try:
-            params = decode_json(self._bm25_path(index_name).read_bytes())
-            corpus = decode_json(self._tokenized_path(index_name).read_bytes())
-            metadata = IndexMetadata.from_dict(
-                decode_json(self._metadata_path(f"{index_name}_sparse").read_bytes())
-            )
-            validate_sparse(params, corpus, metadata.chunk_count)
-            from rank_bm25 import BM25Okapi
-
-            bm25 = BM25Okapi(
-                corpus,
-                k1=params.get("k1", 1.5),
-                b=params.get("b", 0.75),
-                epsilon=params.get("epsilon", 0.25),
-            )
-            return bm25, corpus, metadata
         except INVALID_DATA_ERRORS:
             return None, None, None
 

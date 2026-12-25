@@ -126,6 +126,10 @@ def test_a_file_that_is_not_text_is_refused_and_a_document_is_read_whatever_its_
             with pytest.raises(ValueError, match="could not be read"):
                 pipeline.ingest_file(name, content, {"filename": name}, sync=True)
         assert store.list() == []
+        for name in ("page.doc", "%PDF.txt"):
+            pipeline.ingest_file(name, f"%PDF is how some files start. {name}".encode(), {"filename": name}, sync=True)
+        assert all(doc.text.endswith(doc.metadata["filename"]) for doc in store.list()) and len(store.list()) == 2
+        store.clear()
         pipeline.ingest_file("letter.dat", letter.getvalue(), {"filename": "letter.dat"}, sync=True)
         assert len(store.list()) == 1 and store.list()[0].text.endswith("The ferry leaves at nine.")
         assert store.list()[0].metadata["filename"] == "letter.dat"
@@ -141,7 +145,19 @@ def test_without_pytorch_a_download_is_refused_and_says_what_to_install(monkeypa
     monkeypatch.setattr("huggingface_hub.snapshot_download", lambda **kwargs: downloads.append(kwargs))
     with pytest.raises(HTTPException, match=r"bun run api:sync:ml"):
         config_router._download_model("google/embeddinggemma-2")
+    assert model_store.main(["get", "google/embeddinggemma-2"]) == 1
     assert downloads == []
+
+
+def test_without_onnx_runtime_nothing_is_downloaded_and_the_way_out_is_named(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("JR_MODEL_DIR", str(tmp_path / "models"))
+    monkeypatch.setattr(model_store, "_runtime_available", lambda: False)
+    light = next(iter(model_store.LIGHT_MODELS))
+    assert model_store.main(["get", light]) == 1
+    assert "bun run api:sync" in capsys.readouterr().err
+    assert not (tmp_path / "models").exists()
+    with pytest.raises(RuntimeError, match="ONNX Runtime"):
+        model_store.load_embedder(light)
 
 
 @pytest.mark.parametrize("trouble", [ImportError("onnxruntime"), model_store.ModelIntegrityError("changed")])

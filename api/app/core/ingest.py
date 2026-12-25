@@ -16,6 +16,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable
+from contextlib import suppress
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -804,10 +805,17 @@ class IngestPipeline:
 
     def _file_extension(self, content: bytes, metadata: dict[str, str] | None) -> str:
         """The ending that fits the first bytes, or the name's own when they tell nothing."""
-        return self._detect_magic_extension(content) or self._infer_extension(metadata)
+        known = self._detect_magic_extension(content)
+        named = self._infer_extension(metadata)
+        if not known and named in DOCLING_ONLY_SUFFIXES:
+            # Web pages, RTF and plain text are often saved under the name of a Word file.
+            with suppress(UnicodeDecodeError):
+                content.decode("utf-8")
+                return ".txt"
+        return known or named
 
     def _detect_magic_extension(self, content: bytes) -> str:
-        if content.startswith(b"%PDF"):
+        if content.startswith(b"%PDF-"):
             return ".pdf"
         if content.startswith(b"\x89PNG\r\n\x1a\n"):
             return ".png"

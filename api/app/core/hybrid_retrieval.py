@@ -2500,8 +2500,7 @@ class HybridRetrievalEngine:
             print(f"HybridRetrievalEngine: Failed to save dense index: {e}")
             return False
 
-        # The keyword index is not saved. Building it from the passages is faster
-        # than reading it back, and it was larger than the text.
+        # The keyword index is not saved. It is built from the passages, and was larger than the text.
         if graph_data:
             try:
                 persistence.save_graph(
@@ -3704,7 +3703,8 @@ class HybridRetrievalEngine:
 
         if top_k <= 0:
             return []
-        if not self._chunks and not self.loading():
+        # With the model loaded, the loader is only making vectors, and a build does not wait for it.
+        if not self._chunks and (self._embedder is not None or not self.loading()):
             emit("Building retrieval index...", 0.0)
             self.build()
 

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Small search models, and a start that does not wait for them
+
+- **Search can run without PyTorch.** Settings offers small embedding models (Bekko a8m and a25m, Granite 97M) and rerankers (Ettin, English only) that run on ONNX Runtime. Their files are pinned by revision, size and SHA-256 and checked before they are loaded. A new install still starts with EmbeddingGemma 2 and the MiniLM reranker, and saved choices stay as they are.
+- **On upgrade: PyTorch, Docling and Sentence Transformers moved to `bun run api:sync:ml`.** `bun run api:sync` no longer installs them, and does not remove them if they are there. The Docker image has never had them. Without them the app reads PDF, Word, Markdown and text files with its own readers, and refuses `.pptx`, old `.doc` files and pictures with the command to run.
+- **No model is downloaded without being asked for.** `bun run models:get` and the Download button in Settings do it, and refuse a model that could not run on this computer.
+- **The API answers while models load.** Until then search goes by keywords, and `/readyz` says so. Documents can be added, replaced and deleted meanwhile.
+- **A file is recognised by its first bytes,** so a Word file or PDF with a wrong or missing ending is read. A file that is neither a known document nor UTF-8 text is refused. Before, a note about its type was stored as if it were its text.
+- **The saved index no longer holds the text a second time.** It keeps the place of each passage instead of its words, and the separate keyword files are removed at the next save. Going back to an earlier version works; it rebuilds the index once.
+
 ### A long scan no longer looks like a failed upload
 
 A PDF with many scanned pages can take up to 15 minutes to read, but the upload request gave up after 10. The console showed an error while the app went on reading, so people uploaded the file again.

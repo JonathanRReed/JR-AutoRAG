@@ -318,7 +318,7 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                     <p className="text-xs leading-relaxed text-muted-foreground">
-                                        Local embeddings need the ML extra and model download. Switching models rebuilds the index, and Qwen3 4B needs significantly more RAM.
+                                        Each model has to be downloaded first. The light ones need nothing else, and the others also need the optional PyTorch packages. Switching models rebuilds the index, and Qwen3 4B needs significantly more RAM.
                                     </p>
                                 </div>
                                 <div className="space-y-1.5">

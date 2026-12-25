@@ -26,8 +26,6 @@ from ..services import ServiceContainer, get_container
 from . import audit_trail
 
 router = APIRouter()
-NEEDS_EXTRA = (f"This model needs the optional PyTorch packages. Install them with: {model_store.EXTRA_COMMAND}, "
-               "or choose a light model.")
 
 
 def _model_revision(model_id: str) -> dict[str, str]:
@@ -38,13 +36,13 @@ def _model_revision(model_id: str) -> dict[str, str]:
 def _check_model_cached(model_id: str) -> tuple[str, str | None]:
     light = model_store.LIGHT_MODELS.get(model_id)
     if light is not None:
-        if importlib.util.find_spec("onnxruntime") is None:
-            return "unavailable", "ONNX Runtime is not installed on this machine, so this light model cannot run."
+        if not model_store._runtime_available():
+            return "unavailable", model_store.NEEDS_RUNTIME
         if model_store.installed(model_id):
             return "installed", None
         return "missing", f"Not on this computer. The download is {light.size / 1e6:.0f} MB."
     if importlib.util.find_spec("sentence_transformers") is None:
-        return "needs_extra", NEEDS_EXTRA
+        return "needs_extra", model_store.NEEDS_EXTRA
     try:
         from huggingface_hub import scan_cache_dir, snapshot_download
     except Exception as exc:
@@ -72,7 +70,7 @@ def _download_model(model_id: str) -> None:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return
     if importlib.util.find_spec("sentence_transformers") is None:
-        raise HTTPException(status_code=409, detail=NEEDS_EXTRA)
+        raise HTTPException(status_code=409, detail=model_store.NEEDS_EXTRA)
     try:
         from huggingface_hub import snapshot_download
     except Exception as exc:

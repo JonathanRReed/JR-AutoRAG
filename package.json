@@ -20,7 +20,7 @@
     "dev:all": "bash ./scripts/dev.sh",
     "api:sync": "uv sync --project api --all-groups --inexact",
     "api:sync:ml": "uv sync --project api --all-groups --inexact --extra ml",
-    "models:get": "uv run --project api --no-sync --directory api python -m app.model_store get",
+    "models:get": "uv run --no-sync --directory api python -m app.model_store get",
     "api:test": "cd api && uv run pytest",
     "api:lint": "cd api && uv run ruff check app tests",
     "start": "NODE_ENV=production bun src/serve.ts",
