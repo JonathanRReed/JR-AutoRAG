@@ -315,15 +315,44 @@ def _is_sure_on_a_scan(table: Sequence[Cells]) -> bool:
     return sum(map(_is_number, full)) >= _SCANNED_NUMBERS * len(full)
 
 
-def _with_whole_amounts(line: list[Word], size: float) -> list[Word]:
-    """The line with no space inside "1 250", so that no column can end there."""
-    out = line[:1]
-    for word in line[1:]:
-        near = 0 < word.left - out[-1].right <= 1.1 * size
-        if near and _THOUSANDS_RE[0].fullmatch(out[-1].text) and _THOUSANDS_RE[1].fullmatch(word.text):
-            word = word._replace(left=out[-1].right)
-        out.append(word)
-    return out
+def _cuts_amounts(table: Sequence[Cells], words: list[Word], size: float) -> bool:
+    """Whether two columns may be the halves of amounts such as "1 250": then every row that has both looks like that."""
+    close = {
+        (left.text, right.text)
+        for row in _rows(words, size) for left, right in zip(row.words, row.words[1:], strict=False)
+        if right.left - left.right <= 1.1 * size and _is_thousands(left.text, right.text)
+    }
+    for left, right in zip(columns := list(zip(*table, strict=True)), columns[1:], strict=False):
+        pairs = [(a.split()[-1], b.split()[0]) for a, b in zip(left, right, strict=True) if a and b and _is_number(b)]
+        if any(pair in close for pair in pairs) and all(_is_thousands(*pair) for pair in pairs if _is_number(pair[0])):
+            return True
+    return False
+
+
+def _is_thousands(left: str, right: str) -> bool:
+    return bool(_THOUSANDS_RE[0].fullmatch(left) and _THOUSANDS_RE[1].fullmatch(right))
+
+
+def _sinks(table: Sequence[Cells], words: list[Word], alone: Sequence[Word], size: float) -> bool:
+    """Whether a column begins or ends a row lower than the others, as on a page bent like an open book.
+
+    Its last value then is a row of its own, or stands alone just beside the table (`alone`: lines of one word). So do
+    the first word of the first column and the last value of the last one, when all rows are off by one.
+    """
+    rows = _rows(words, size)
+    pitch = statistics.median(b.middle - a.middle for a, b in zip(rows, rows[1:], strict=False))
+    near = {
+        end: [w for w in alone if 0 < side * ((w.top + w.bottom) / 2 - rows[end].middle) < 1.6 * pitch] for end, side in ((0, -1), (-1, 1))
+    }
+    for end, across in ((0, -1), (-1, 0)):
+        one, other = table[end], table[across]
+        if 2 * sum(map(bool, other)) <= len(other) and any(b and not a for a, b in zip(one, other, strict=True)):
+            return True
+        for word in near[across]:
+            in_column = [any(w.left < word.right + size and w.right > word.left - size for w in row.words) for row in rows]
+            if _is_number(word.text) and not in_column[end] and 2 * sum(in_column) > len(rows):
+                return True
+    return any(a.right + size < b.left or b.right + size < a.left for a in near[0] for b in near[-1])
 
 
 def _slope(words: Sequence[Word]) -> float:
@@ -334,20 +363,22 @@ def _slope(words: Sequence[Word]) -> float:
     return sum((a - x) * (b - y) for a, b in zip(across, down, strict=True)) / spread if spread else 0.0
 
 
-def _straightened(lines: Sequence[Sequence[Word]], height: float) -> tuple[list[list[Word]], bool]:
-    """The lines as they would stand on a page that was not laid askew, and whether a long line showed how far it was."""
-    known = sorted(
-        (_slope(line), line[-1].right - line[0].left) for line in lines if len(line) > 2 and line[-1].right - line[0].left > 10 * height
-    )
+def _is_long(line: Sequence[Word], size: float) -> bool:
+    return len(line) > 2 and line[-1].right - line[0].left > 10 * size
+
+
+def _straightened(lines: Sequence[Sequence[Word]], size: float) -> list[list[Word]]:
+    """The lines as they would stand on a page that was not laid askew. The long lines show how far it was."""
+    known = sorted((_slope(line), line[-1].right - line[0].left) for line in lines if _is_long(line, size))
     half, slope = sum(width for _, width in known) / 2, 0.0
     for slope, width in known:
         half -= width
         if half <= 0:
             break
-    return [[w._replace(top=w.top - slope * w.left, bottom=w.bottom - slope * w.left) for w in line] for line in lines], bool(known)
+    return [[w._replace(top=w.top - slope * w.left, bottom=w.bottom - slope * w.left) for w in line] for line in lines]
 
 
-def _rows_agree(words: list[Word], line_of: dict[int, int], size: float, straight: bool) -> bool:
+def _rows_agree(words: list[Word], line_of: dict[int, int], kept: Sequence[Sequence[Word]], origin: dict[int, Word], size: float) -> bool:
     """Whether the rows are level and tear no line of the OCR in two. Otherwise they may mix two lines of the page.
 
     On a page that plainly is level, a few words may stand in another row than the OCR says: then it is the OCR that
@@ -355,16 +386,25 @@ def _rows_agree(words: list[Word], line_of: dict[int, int], size: float, straigh
     """
     rows = _rows(words, size)
     row_of: dict[int, int] = {}
-    torn = sum(row_of.setdefault(line_of[id(word)], k) != k for k, row in enumerate(rows) for word in row.words)
-    width = max(w.right for w in words) - min(w.left for w in words)
+    torn = [word for k, row in enumerate(rows) for word in row.words if row_of.setdefault(line_of[id(word)], k) != k]
+    left, width = min(w.left for w in words), max(w.right for w in words) - min(w.left for w in words)
     level = statistics.median([abs(_slope(row.words)) * width / row.height for row in rows if len(row.words) > 2] or [0.0])
-    if not straight:
-        # Nobody knows how far the page is turned, so the words of a row must stand at the same height.
+    # Without a long line in the table itself, nobody knows how far it is turned: a title may be drawn aslant. Then its
+    # rows must be the same with and without the straightening, and the words of a row must stand at one height.
+    known = any(_is_long(kept[k], size) for k in {line_of[id(word)] for word in words})
+    if not known:
+        before = _rows([origin[id(word)] for word in words], size)
+        now = [{id(origin[id(word)]) for word in row.words} for row in rows]
+        if [{id(word) for word in row.words} for row in before] != now:
+            return False
         middles = [[(w.top + w.bottom) / 2 for w in row.words] for row in rows if len(row.words) > 1]
         level = max(level, statistics.median((max(row) - min(row)) / rows[0].height for row in middles))
-    if not straight or torn:
-        return level <= _QUITE_LEVEL and torn <= 0.1 * len(words)
-    return level <= _STILL_LEVEL
+    if known and not torn:
+        return level <= _STILL_LEVEL
+    # Words torn off in one place only are a column that sinks, and no slip of the OCR.
+    places = [(word.left - left) / width for word in torn]
+    in_one_place = len(torn) > 2 and max(places) - min(places) < 0.25
+    return level <= _QUITE_LEVEL and len(torn) <= 0.1 * len(words) and not in_one_place
 
 
 def _is_running_text(cells: Sequence[str]) -> bool:
@@ -674,22 +714,25 @@ def lines_with_tables(lines: Sequence[Sequence[Word]]) -> str:
     if not 6 <= count <= _MOST_WORDS or len({round(word.top) for line in kept for word in line}) > _MOST_ROWS:
         return plain
     size = _SCANNED_SPACE * _letter_height([word for line in kept for word in line])
-    turned, straight = _straightened(kept, size)
-    level = [_with_whole_amounts(line, size) for line in turned]
+    level = _straightened(kept, size)
     line_of = {id(word): k for k, line in enumerate(level) for word in line}
+    origin = {id(moved): word for line, straight in zip(kept, level, strict=True) for word, moved in zip(line, straight, strict=True)}
     tables: list[list[Cells]] = []
     chosen: dict[int, int] = {}
+    alone = [line[0] for line in level if len(line) == 1]
     for found in find_tables([word for line in level for word in line], size):
         table, table_words = _without_sentences(*found)
-        if _is_sure_on_a_scan(table) and _rows_agree(table_words, line_of, size, straight):
+        if not _is_sure_on_a_scan(table) or _cuts_amounts(table, table_words, size):
+            continue
+        inside = {id(word) for word in table_words}
+        if _sinks(table, table_words, [word for word in alone if id(word) not in inside], size):
+            continue
+        if _rows_agree(table_words, line_of, kept, origin, size):
             chosen.update((id(word), len(tables)) for word in table_words)
             tables.append(table)
     if not tables:
         return plain
-    table_of = {
-        id(word): chosen[id(moved)]
-        for line, straight in zip(kept, level, strict=True) for word, moved in zip(line, straight, strict=True) if id(moved) in chosen
-    }
+    table_of = {id(origin[moved]): number for moved, number in chosen.items()}
     parts: list[str] = []
     placed: set[int] = set()
     for line in lines:

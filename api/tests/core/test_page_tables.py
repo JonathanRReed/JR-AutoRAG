@@ -350,7 +350,37 @@ def test_an_amount_with_a_space_in_it_stays_whole():
     lines = [[w for w in words] for words in scanned(rows, (0, 300, 600))]
     for wider in (0, 6, 12):  # The space of a typewriter is wide.
         spread = [[w._replace(left=w.left + wider, right=w.right + wider) if len(w.text) == 3 and w.text.isdigit() else w for w in words] for words in lines]
-        assert lines_with_tables(spread) == markdown_of(rows)
+        read = lines_with_tables(spread)
+        assert read == markdown_of(rows) or "|" not in read
+        assert wider or "|" in read
+
+
+def test_close_columns_are_not_taken_for_thousands():
+    rows = [("Town", "Homes", "Crew"), ("Ghent", "61", "4415"), ("Bruges", "48", "1208"), ("Ypres", "70", "345"), ("Ostend", "93", "2087"), ("Aalst", "55", "1190")]
+    lines = [line(34 * k, (0, a), (300, b), (300 + 10 * len(b) + 18, c), size=20) for k, (a, b, c) in enumerate(rows[1:], 1)]
+    read = lines_with_tables([line(0, (0, "Town"), (270, "Homes"), (340, "Crew"), size=20), *lines])
+    assert read == markdown_of(rows) or "|" not in read
+
+
+def test_a_slanted_title_does_not_move_the_values_of_a_level_table():
+    rows = [("Port", "Boats"), *((name, str(3000 + 17 * k)) for k, name in enumerate(("Ghent", "Bruges", "Ypres", "Ostend", "Aalst", "Lier")))]
+    for step in range(-24, 25):
+        by_column = [[row[k]] for k in range(2) for row in scanned(rows, (0, 700), down=30)]
+        title = [w._replace(top=w.top - 90 + step / 400 * w.left, bottom=w.bottom - 90 + step / 400 * w.left) for w in line(0, (0, "The boats of all our ports in the year of the storm"), size=24)]
+        read = lines_with_tables([title, *by_column])
+        assert markdown_of(rows) in read or "|" not in read
+
+
+def test_two_columns_that_are_off_by_one_row_make_no_table():
+    names = ("Port", "Ghent", "Bruges", "Ypres", "Ostend", "Aalst", "Lier")
+    values = ("Boats", "1100", "1113", "1126", "1139", "1152", "1165")
+    turned = [line(34 * k, (0, name), size=20) for k, name in enumerate(names)] + [line(34 * k - 34, (700, value), size=20) for k, value in enumerate(values)]
+    assert "|" not in lines_with_tables([line(-120, (0, "A level title over the whole of the table below"), size=20), *turned])
+
+
+def test_a_column_that_sinks_by_a_row_makes_no_table():
+    lines = [[*words[:3], words[3]._replace(top=words[3].top + 34, bottom=words[3].bottom + 34)] for words in scanned(PORTS, (0, 300, 600, 900))]
+    assert "|" not in lines_with_tables([[row[k]] for k in range(4) for row in lines])
 
 
 def test_text_beside_a_scanned_table_is_no_column_of_it():
