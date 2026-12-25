@@ -19,7 +19,11 @@ logger = logging.getLogger(__name__)
 LARGE_PICTURE_PIXELS = 400_000
 # Letters drawn as shapes leave a long page program and no text. Rules and boxes are short.
 DRAWN_PAGE_BYTES = 4_000
+# A rule, a frame or a box round the page takes a few strokes. More than this may be words drawn as shapes.
+DECORATIVE_STROKES = 8
 FULL_PAGE_CHARACTERS = 400
+# Fewer letters than this may be a page number or specks, unless the reader was sure of them.
+USABLE_WITHOUT_A_SCORE = 40
 # Stop walking nested Form XObjects after this many unique forms per page.
 MAX_FORM_VISITS = 64
 # The text layer holds the author's own characters, so what it gives is exact.
@@ -32,7 +36,9 @@ PageState = Literal["text", "ocr", "blank", "picture", "unread"]
 _PDF_WHITESPACE = frozenset(b" \t\r\n\f\x00")
 _PDF_DELIMITERS = frozenset(b" \t\r\n\f\x00()<>[]{}/%")
 _INLINE_ID_RE = re.compile(rb"[\s()<>[\]{}/%]ID(?=[ \t\r\n\f])")
-_INLINE_EI_RE = re.compile(rb"[ \t\r\n\f]EI(?=$|[ \t\r\n\f()<>[\]{}/%])")
+# Encoded picture data may end in ">" with "EI" right behind it.
+_INLINE_EI_RE = re.compile(rb"[ \t\r\n\f>]EI(?=$|[ \t\r\n\f()<>[\]{}/%])")
+_PATH_RE = re.compile(rb"(?<![^\s\])>])(re|[lcvynsSF]|[fbB]\*?)(?![^\s\[(<%/])")
 _INLINE_WIDTH_RE = re.compile(rb"/(?:Width|W)\s+(\d+)\b")
 _INLINE_HEIGHT_RE = re.compile(rb"/(?:Height|H)\s+(\d+)\b")
 
@@ -43,6 +49,7 @@ class PdfPage:
     text: str = ""
     picture_pixels: int = 0
     drawn: bool = False
+    painted: bool = False  # Something more than a line or a frame is drawn, however little.
     failed: bool = False
     not_sent: bool = False  # Only a model on another computer could have read it, and that is not allowed.
     state: PageState = "text"
@@ -83,13 +90,19 @@ def text_score(text: str) -> float:
 def needs_ocr(page: PdfPage, *, threshold: float, min_characters: int) -> bool:
     if page.failed or is_garbled(page.text):
         return True
-    if not page.picture_pixels and not page.drawn:
-        return False
     readable = readable_characters(page.text)
+    if not readable:
+        return bool(page.picture_pixels or page.drawn or page.painted)
     if page.picture_pixels < LARGE_PICTURE_PIXELS and not page.drawn:
-        return readable == 0
+        return False
     score = text_score(page.text) * (0.5 if readable < min_characters else 1.0)
     return score < threshold or (page.picture_pixels >= LARGE_PICTURE_PIXELS and readable < FULL_PAGE_CHARACTERS)
+
+
+def page_without_a_look(number: int, text: str = "", engine: str = "pypdf") -> PdfPage:
+    """A page of a file that pypdf cannot open. Nobody knows what is drawn on it, so it may be a scan."""
+    text = text if text.strip() else ""
+    return PdfPage(number, text, picture_pixels=LARGE_PICTURE_PIXELS, failed=not text or is_garbled(text), engine=engine)
 
 
 def look_at_pages(reader: Any) -> list[PdfPage]:
@@ -102,21 +115,45 @@ def look_at_pages(reader: Any) -> list[PdfPage]:
             logger.info("The text layer of PDF page %d could not be read", number, exc_info=True)
             page.failed = True
         if readable_characters(page.text) < FULL_PAGE_CHARACTERS:
-            page.picture_pixels, page.drawn = _what_is_drawn(source)
+            page.picture_pixels, page.drawn, page.painted = _what_is_drawn(source)
         pages.append(page)
     return pages
 
 
-def _what_is_drawn(source: Any) -> tuple[int, bool]:
+def _page_resources(source: Any) -> Any:
+    """A page may take its resources from the page tree above it."""
+    node = source
+    for _ in range(MAX_FORM_VISITS):  # a damaged tree can point back at itself
+        if node.get("/Resources") is not None or node.get("/Parent") is None:
+            return node.get("/Resources")
+        node = node["/Parent"].get_object()
+    raise ValueError("the page tree does not end")
+
+
+def _what_is_drawn(source: Any) -> tuple[int, bool, bool]:
     try:
         contents = source.get_contents()
         program = contents.get_data() if contents is not None else b""
-        pixels, size = _picture_pixels(program, source.get("/Resources"))
-        return pixels, size >= DRAWN_PAGE_BYTES
+        pixels, size, strokes = _picture_pixels(program, _page_resources(source))
+        return pixels, size >= DRAWN_PAGE_BYTES, strokes > DECORATIVE_STROKES
     except Exception:
         # Not knowing is a reason to look at the page, not to call it blank.
         logger.info("The drawing commands of a PDF page could not be read", exc_info=True)
-        return LARGE_PICTURE_PIXELS, True
+        return LARGE_PICTURE_PIXELS, True, True
+
+
+def _painted_strokes(program: bytes) -> int:
+    """How many path segments a page paints. A path that only clips paints nothing."""
+    painted = waiting = 0
+    for match in _PATH_RE.finditer(program):
+        operator = match[1]
+        if operator in (b"re", b"l", b"c", b"v", b"y"):
+            waiting += 1
+            continue
+        if operator != b"n":
+            painted += waiting
+        waiting = 0
+    return painted
 
 
 def _form_key(raw_item: Any, item: Any) -> tuple[Any, ...]:
@@ -189,8 +226,8 @@ def _picture_pixels(
     *,
     seen: set[tuple[Any, ...]] | None = None,
     visits: list[int] | None = None,
-) -> tuple[int, int]:
-    """Pixels of the pictures a page draws, and the length of its drawing commands.
+) -> tuple[int, int, int]:
+    """Pixels of the pictures a page draws, the length of its drawing commands, and its painted strokes.
 
     Only pictures the page draws count: many files list every picture of the
     document in the resources of each page.
@@ -201,13 +238,18 @@ def _picture_pixels(
         visits = [0]
     inline_pixels, inline_payload = _inline_pictures(program)
     pixels, size = inline_pixels, max(0, len(program) - inline_payload)
+    # A long program counts as drawn by its length alone.
+    strokes = _painted_strokes(program) if size < DRAWN_PAGE_BYTES else 0
     objects = resources.get_object().get("/XObject") if resources is not None else None
-    if objects is None or depth > 3:
-        return pixels, size
+    names = sorted(set(re.findall(rb"/([^\s/<>\[\]()]+)\s+Do\b", program)))
+    if objects is None or not names:
+        return pixels, size, strokes
+    if depth > 3:
+        return max(pixels, LARGE_PICTURE_PIXELS), size, strokes  # too deep to follow, so not known to be blank
     objects = objects.get_object()
-    for name in sorted(set(re.findall(rb"/([^\s/<>\[\]()]+)\s+Do\b", program))):
+    for name in names:
         if visits[0] > MAX_FORM_VISITS:
-            return max(pixels, LARGE_PICTURE_PIXELS), size
+            return max(pixels, LARGE_PICTURE_PIXELS), size, strokes
         raw_item = objects.get("/" + name.decode("latin-1"))
         if raw_item is None:
             continue
@@ -220,7 +262,7 @@ def _picture_pixels(
                 continue
             if visits[0] >= MAX_FORM_VISITS:
                 visits[0] = MAX_FORM_VISITS + 1
-                return max(pixels, LARGE_PICTURE_PIXELS), size
+                return max(pixels, LARGE_PICTURE_PIXELS), size, strokes
             seen.add(key)
             visits[0] += 1
             inner = _picture_pixels(
@@ -230,10 +272,10 @@ def _picture_pixels(
                 seen=seen,
                 visits=visits,
             )
-            pixels, size = pixels + inner[0], size + inner[1]
+            pixels, size, strokes = pixels + inner[0], size + inner[1], strokes + inner[2]
             if visits[0] > MAX_FORM_VISITS:
-                return max(pixels, LARGE_PICTURE_PIXELS), size
-    return pixels, size
+                return max(pixels, LARGE_PICTURE_PIXELS), size, strokes
+    return pixels, size, strokes
 
 
 def read_pdf_pages(reader_cls: Any, content: bytes) -> list[PdfPage]:

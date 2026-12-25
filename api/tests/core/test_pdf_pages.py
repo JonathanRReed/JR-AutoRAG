@@ -4,7 +4,9 @@ import io
 import os
 import shutil
 import stat
+import sys
 import time
+import types
 from unittest.mock import Mock
 
 import pytest
@@ -597,6 +599,7 @@ def model_calls(monkeypatch):
     class Client:
         def __init__(self, **options):
             self.trust_env = options["trust_env"]
+            assert options["follow_redirects"] is False
 
         def post(self, url, json):
             calls.append((url, self.trust_env))
@@ -622,7 +625,9 @@ def read_scans(url: str, *, count: int = 1, model: str = "llava", **settings) ->
     ("http://192.168.1.20:11434", "llava"),
     (HERE, "qwen3-vl:235b-cloud"),
     (HERE, "glm-5:cloud"),
-], ids=["cloud", "home-network", "ollama-cloud-tag", "ollama-cloud"])
+    (HERE, "glm-5:cloud-q4"),
+    (HERE, "qwen3-vl:235b-Cloud@sha256:0a1b"),
+], ids=["cloud", "home-network", "ollama-cloud-tag", "ollama-cloud", "cloud-suffix", "cloud-digest"])
 def test_no_page_leaves_this_computer_without_permission(model_calls, policy, url, model):
     pages = read_scans(url, count=3, model=model, policy=policy)
     assert model_calls == []
@@ -754,63 +759,223 @@ def test_pdftotext_matches_only_when_counts_agree_and_falls_back_to_single_page(
     assert pages2[1].text == ""
 
 
-def test_docling_does_not_hide_unread_pages(tmp_path):
-    from app.core.document_parser import ParsedPage, ParserResult, build_preview_from_document_metadata
+def docling_document(*pages: list[str]) -> dict:
+    """What Docling's export_to_dict() gives: every item says on which page it stands."""
+    return {
+        "pages": {str(number): {"page_no": number} for number in range(1, len(pages) + 1)},
+        "texts": [
+            {"text": text, "content_layer": "body", "prov": [{"page_no": number, "charspan": [0, len(text)]}]}
+            for number, texts in enumerate(pages, 1) for text in texts
+        ],
+        "tables": [],
+    }
+
+
+def with_docling(monkeypatch, markdown: str, document: dict) -> None:
+    """The app's own Docling parser, with only the package behind it replaced."""
+    result = Mock(status="success", errors=[])
+    result.document.export_to_markdown.return_value = markdown
+    result.document.export_to_dict.return_value = document
+    package, converter = types.ModuleType("docling"), types.ModuleType("docling.document_converter")
+    converter.DocumentConverter = lambda: Mock(convert=lambda path: result)
+    monkeypatch.setitem(sys.modules, "docling", package)
+    monkeypatch.setitem(sys.modules, "docling.document_converter", converter)
+
+
+FEE_PAGE = "The mooring fee is 340 euros for every boat longer than eight metres."
+MORE = "Additional text extracted from the document body."
+UNREAD_2 = "Page 2 of 2 holds text that was not read. Answers cannot use it."
+
+
+@pytest.mark.parametrize(("cover_read", "markdown", "document", "unread"), [
+    (False, f"{COVER}\n\n<!-- image -->", docling_document([COVER], []), "2"),
+    (True, f"{COVER}\n\n{MORE}", docling_document([COVER, MORE], []), "2"),
+    (True, f"{COVER}\n\n{FEE_PAGE}", docling_document([COVER], [FEE_PAGE]), None),
+    (True, f"{COVER}\n\nPage 2 of the report", docling_document([COVER], ["Page 2 of the report"]), "2"),
+    (True, f"{COVER}\n\n{FEE_PAGE}", {"pages": {"1": {}, "2": {}}, "texts": [{"text": FEE_PAGE}]}, "2"),
+    (True, f"{COVER}\n\n{FEE_PAGE}", {}, "2"),
+], ids=["cover-only", "more-on-the-cover", "both-pages", "a-page-number", "no-places", "no-details"])
+@pytest.mark.parametrize("scan_first", [False, True])
+def test_docling_takes_only_the_pages_it_read_off_the_unread_list(
+    monkeypatch, tmp_path, cover_read, markdown, document, unread, scan_first
+):
+    from app.core.document_parser import build_preview_from_document_metadata
     from app.core.documents import DocumentStore
 
-    content = pdf(("typed", COVER), ("scan", "The mooring fee is 340 euros"))
+    pages = [("typed", COVER), ("scan", FEE_PAGE)]
+    if scan_first:
+        # Docling's Markdown is one run of text: none of it says it is from page 1.
+        pages.reverse()
+        document = {**document, "texts": [
+            {**item, "prov": [{**place, "page_no": 3 - place["page_no"]} for place in item["prov"]]} if "prov" in item else item
+            for item in document.get("texts", [])
+        ]}
+        unread = "1" if unread else None
+    with_docling(monkeypatch, markdown, document)
+    store = DocumentStore(tmp_path / "documents.db")
+    try:
+        result = IngestPipeline(store, Mock()).ingest_file("report.pdf", pdf(*pages), {"ocr_policy": "off"}, sync=True)
+        doc = store.get(result.document_id)
+        preview = build_preview_from_document_metadata(doc.metadata, doc.text)
+    finally:
+        store.close()
+    assert (doc.metadata["parser_provider"] == "docling") is cover_read
+    assert doc.metadata.get("pages_unread") == unread
+    assert preview["warnings"] == ([UNREAD_2.replace("Page 2", f"Page {unread}")] if unread else [])
+    assert preview["page_count"] == 2
+    if cover_read and "prov" not in str(document):
+        assert {block["page"] for block in preview["blocks"]} == {None}
+
+
+def test_a_docling_text_over_a_page_break_counts_for_each_page_with_its_own_part():
+    from app.core.document_parser import _docling_page_texts
+
+    text = "The first half. The second half."
+    places = [{"page_no": 1, "charspan": [0, 15]}, {"page_no": 2, "charspan": [16, 32]}]
+    assert _docling_page_texts({"texts": [{"text": text, "prov": places}]}) == {1: ["The first half."], 2: ["The second half."]}
+    assert _docling_page_texts({"texts": [{"text": text, "prov": [{"page_no": 1}, {"page_no": 2}]}]}) == {}
+    table = {"data": {"table_cells": [{"text": "Fee"}, {"text": "340"}]}, "prov": [{"page_no": 4}]}
+    header = {"text": "Harbour office", "content_layer": "furniture", "prov": [{"page_no": 5}]}
+    assert _docling_page_texts({"texts": [header], "tables": [table]}) == {4: ["Fee 340"]}
+
+
+def test_the_preview_names_the_real_page_of_each_part(monkeypatch, tmp_path):
+    from app.core.document_parser import build_preview_from_document_metadata
+    from app.core.documents import DocumentStore
+
     store = DocumentStore(tmp_path / "documents.db")
     try:
         pipeline = IngestPipeline(store, Mock())
-
-        # Case 1: Docling returns only the cover plus <!-- image --> -> must NOT replace or hide unread page 2.
-        pipeline._parser_router.parse = lambda c, m: ParserResult(
-            provider="docling",
-            engine="docling.DocumentConverter",
-            text=f"{COVER}\n<!-- image -->",
-            pages=[ParsedPage(1, text=f"{COVER}\n<!-- image -->")],
-            confidence=0.95,
-        )
-        r1 = pipeline.ingest_file("doc1.pdf", content, {"ocr_policy": "off"}, sync=True)
-        d1 = store.get(r1.document_id)
-        assert d1.metadata["pages_unread"] == "2"
-        assert float(d1.metadata["parser_confidence"]) < 0.5
-        p1 = build_preview_from_document_metadata(d1.metadata, d1.text)
-        assert p1["warnings"] == ["Page 2 of 2 holds text that was not read. Answers cannot use it."]
-        assert p1["page_count"] == 2
-
-        # Case 2: Docling has more text, but does NOT report reading page 2 -> keep pages_unread & warning.
-        pipeline._parser_router.parse = lambda c, m: ParserResult(
-            provider="docling",
-            engine="docling.DocumentConverter",
-            text=f"{COVER}\nAdditional text extracted from the document body.",
-            pages=[ParsedPage(1, text=f"{COVER}\nAdditional text extracted from the document body.")],
-            confidence=0.95,
-        )
-        r2 = pipeline.ingest_file("doc2.pdf", content, {"ocr_policy": "off"}, sync=True)
-        d2 = store.get(r2.document_id)
-        assert "Additional text extracted" in d2.text
-        assert d2.metadata["pages_unread"] == "2"
-        p2 = build_preview_from_document_metadata(d2.metadata, d2.text)
-        assert "Page 2 of 2 holds text that was not read. Answers cannot use it." in p2["warnings"]
-        assert p2["page_count"] == 2
-
-        # Case 3: Docling reports reading page 2 -> clears pages_unread and warning.
-        pipeline._parser_router.parse = lambda c, m: ParserResult(
-            provider="docling",
-            engine="docling.DocumentConverter",
-            text=f"{COVER}\n\nThe mooring fee is 340 euros",
-            pages=[ParsedPage(1, text=COVER), ParsedPage(2, text="The mooring fee is 340 euros")],
-            confidence=0.95,
-        )
-        r3 = pipeline.ingest_file("doc3.pdf", content, {"ocr_policy": "off"}, sync=True)
-        d3 = store.get(r3.document_id)
-        assert "pages_unread" not in d3.metadata
-        p3 = build_preview_from_document_metadata(d3.metadata, d3.text)
-        assert p3["warnings"] == []
-        assert p3["page_count"] == 2
+        pipeline._parser_router._prefer_docling = False
+        content = pdf(("typed", COVER), ("blank", ""), ("typed", "Chapter 2"), ("typed", FEE_PAGE))
+        result = pipeline.ingest_file("report.pdf", content, {"ocr_policy": "off"}, sync=True)
+        doc = store.get(result.document_id)
+        preview = build_preview_from_document_metadata(doc.metadata, doc.text)
     finally:
         store.close()
+    assert [(block["page"], block["text"][:9]) for block in preview["blocks"]] == [(1, "Annual re"), (3, "Chapter 2"), (4, "The moori")]
+    assert [page["number"] for page in preview["pages"]] == [1, 3, 4]
+
+
+@pytest.mark.parametrize("count", [0, 3])
+@pytest.mark.parametrize("whole", [True, False], ids=["whole-file", "page-by-page"])
+def test_short_pages_of_a_file_pypdf_cannot_open_may_be_scans(monkeypatch, whole, count):
+    from app.core import ingest as ingest_mod
+
+    if not whole and not count:
+        pytest.skip("without a page count there is nothing to ask for page by page")
+    texts = [COVER, "Page 2", "   \n  "]
+    monkeypatch.setattr(ingest_mod, "read_pdf_pages", lambda reader_cls, content: [])
+    monkeypatch.setattr(ingest_mod, "_count_pages", lambda source, timeout=None: count)
+    pipeline = IngestPipeline(Mock(), Mock())
+    monkeypatch.setattr(pipeline, "_extract_pdf_text_pdftotext", lambda content: "\f".join(texts) + "\f" if whole else "")
+    monkeypatch.setattr(
+        pipeline, "_extract_pdf_page_pdftotext", lambda content, number, *, timeout=None: texts[number - 1] + "\f"
+    )
+    _, meta = pipeline._extract_text_with_metadata(b"%PDF-1.4 broken", {"filename": "file.pdf", "ocr_policy": "off"})
+    assert (meta["pages_unread"], meta.get("pages_blank")) == ("2-3", None)
+
+
+def one_page(program: bytes, resources: DictionaryObject | None = None, *, on_parent: bool = False):
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=612, height=792)
+    stream = DecodedStreamObject()
+    stream.set_data(program)
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    if resources is not None:
+        (page["/Parent"].get_object() if on_parent else page)[NameObject("/Resources")] = resources
+    if on_parent:
+        page.pop("/Resources", None)
+    return page
+
+
+def picture(width: int = 1240, height: int = 1754) -> DecodedStreamObject:
+    image = DecodedStreamObject()
+    image.update({
+        NameObject("/Subtype"): NameObject("/Image"),
+        NameObject("/Width"): NumberObject(width), NameObject("/Height"): NumberObject(height),
+    })
+    return image
+
+
+def goes_to_ocr(page) -> bool:
+    return needs_ocr(look_at_pages(Mock(pages=[page]))[0], threshold=0.65, min_characters=80)
+
+
+def test_a_scan_listed_in_the_page_tree_is_not_blank():
+    resources = DictionaryObject({NameObject("/XObject"): DictionaryObject({NameObject("/Im0"): picture()})})
+    assert goes_to_ocr(one_page(b"q /Im0 Do Q", resources, on_parent=True))
+    loop = one_page(b"q /Im0 Do Q")
+    loop.pop("/Resources", None)
+    loop["/Parent"].get_object()[NameObject("/Parent")] = loop["/Parent"]
+    assert goes_to_ocr(loop), "a page tree that goes in circles is not known to be blank"
+
+
+@pytest.mark.parametrize("levels", [1, 4, 5, 9])
+def test_a_scan_deep_inside_forms_is_not_blank(levels):
+    inner, name = picture(), "/Im0"
+    for _ in range(levels):
+        form = DecodedStreamObject()
+        form.set_data(f"{name} Do".encode())
+        form.update({
+            NameObject("/Subtype"): NameObject("/Form"),
+            NameObject("/Resources"): DictionaryObject({NameObject("/XObject"): DictionaryObject({NameObject(name): inner})}),
+        })
+        inner, name = form, "/Fm0"
+    assert goes_to_ocr(one_page(b"/Fm0 Do", DictionaryObject({NameObject("/XObject"): DictionaryObject({NameObject("/Fm0"): inner})})))
+
+
+@pytest.mark.parametrize(("program", "looked_at"), [
+    (b"", False),
+    (b"q 0 0 612 792 re W n Q", False),
+    (b"q " + b"0 0 612 792 re W n " * 30 + b"Q", False),
+    (b"1 1 1 rg 0 0 612 792 re f", False),
+    (b"72 60 m 540 60 l S", False),
+    (b"10 20 m 10 700 l 20 710 20 710 30 710 c 500 710 l 510 710 510 700 510 690 c h S", False),
+    # The outlines of three letters, far below 4,000 bytes.
+    (b"72 700 m 80 720 l 88 700 l 85 700 l 80 713 l 75 700 l h f " * 3, True),
+], ids=["empty", "clip", "many-clips", "background", "rule", "frame", "letters"])
+def test_only_a_page_with_nothing_but_lines_on_it_is_blank(program, looked_at):
+    assert goes_to_ocr(one_page(program)) is looked_at
+
+
+def test_inline_picture_data_may_end_in_a_bracket():
+    page = one_page(b"q BI /W 1240 /H 1754 /BPC 1 /F /A85 ID 5sdq,77Kd<8P2WL~>EI Q")
+    assert look_at_pages(Mock(pages=[page]))[0].picture_pixels == 1240 * 1754
+
+
+def test_a_thin_typed_header_does_not_win_from_a_whole_page_of_ocr():
+    router = ocr.OCRRouter(Mock(dual_merge_strategy="prefer_text_parser", min_characters=80))
+    header = "Scanned by the harbour office on the third of March, copy for the archive, not for sale, please return this sheet to the desk"
+    letter = ocr.OCRPage("The whole letter about the mooring fee. " * 30, 0.9, "dedicated_ocr", "tesseract")
+    thin, full = PdfPage(1, header), PdfPage(2, COVER)
+    router._settle(thin, [letter])
+    router._settle(full, [letter])
+    assert (thin.state, full.state) == ("ocr", "text")
+
+
+@pytest.mark.parametrize(("left", "asked"), [(4.0, True), (0.0, False)])
+def test_the_second_try_of_tesseract_gets_only_the_time_that_is_left(monkeypatch, left, asked):
+    now = [100.0]
+    given = []
+
+    def table(image, *, output_type, timeout):
+        now[0] += timeout - left
+        raise ValueError("broken table")
+
+    def plain(image, *, timeout):
+        given.append(timeout)
+        return "Words"
+
+    tess = Mock(image_to_data=table, image_to_string=plain)
+    monkeypatch.setattr(ocr, "_get_pytesseract", lambda: tess)
+    monkeypatch.setattr(ocr, "time", Mock(monotonic=lambda: now[0]))
+    if asked:
+        assert ocr.TesseractOCRProvider().read_page(Mock(), timeout=10.0).text == "Words"
+    else:
+        with pytest.raises(TimeoutError):
+            ocr.TesseractOCRProvider().read_page(Mock(), timeout=10.0)
+    assert given == ([pytest.approx(left)] if asked else [])
 
 
 def test_ingest_file_parser_exception_keeps_reading_warnings_and_page_count(tmp_path):

@@ -6,6 +6,7 @@ import base64
 import io
 import logging
 import math
+import re
 import shutil
 import subprocess
 import tempfile
@@ -20,15 +21,18 @@ from typing import Any
 import httpx
 
 from ..schemas.config import OCRPolicy, OCRSettings, ProviderConfig, is_local_provider_url
-from .pdf_pages import PdfPage, is_garbled, needs_ocr, readable_characters, text_score
+from .pdf_pages import USABLE_WITHOUT_A_SCORE, PdfPage, is_garbled, needs_ocr, readable_characters, text_score
 from .providers import resolve_provider_api_key
 
 logger = logging.getLogger(__name__)
 
 _UNLOADED: Any = object()
+# Ollama passes requests for these models on to its own servers, whatever comes behind the word.
+_CLOUD_MODEL_RE = re.compile(r"[:-]cloud(?![a-z0-9])", re.IGNORECASE)
 SMALLEST_PAGE = 50  # pixels. At the usual 200 dots per inch this is a quarter of an inch.
 MAX_RENDER_PIXELS = 2200  # caps a giant page (e.g. 14,400 pt) while keeping ~200 DPI for Letter/A4
 PAGE_TIMEOUT_SECONDS = 30.0
+MODEL_TIMEOUT_SECONDS = 90.0  # a model on this computer needs longer for a page than Tesseract
 PDF_TIMEOUT_SECONDS = 15 * 60.0
 convert_from_bytes: Any = _UNLOADED
 pytesseract: Any = _UNLOADED
@@ -156,7 +160,7 @@ def is_usable_ocr(result: OCRPage) -> bool:
     found = readable_characters(result.text)
     if not found:
         return False
-    return not (result.confidence < 0.4 and found < 40)
+    return not (result.confidence < 0.4 and found < USABLE_WITHOUT_A_SCORE)
 
 
 def _is_timeout_error(exc: BaseException) -> bool:
@@ -206,6 +210,7 @@ class TesseractOCRProvider(BaseOCRProvider):
         effective_timeout = _effective_page_timeout(timeout)
         if effective_timeout <= 0:
             raise TimeoutError("Tesseract page timeout")
+        deadline = time.monotonic() + effective_timeout
 
         try:
             data = tess.image_to_data(image, output_type=tess.Output.DICT, timeout=effective_timeout)
@@ -252,9 +257,12 @@ class TesseractOCRProvider(BaseOCRProvider):
                 raise OCRUnavailable("tesseract is not installed") from exc
             if _is_timeout_error(exc):
                 raise
-            # Broken table output: fall back to plain image_to_string.
+            # Broken table output: fall back to plain image_to_string, in what is left of the page's time.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Tesseract page timeout") from exc
             try:
-                plain = tess.image_to_string(image, timeout=effective_timeout)
+                plain = tess.image_to_string(image, timeout=remaining)
             except Exception as fallback_exc:
                 if type(fallback_exc).__name__ == "TesseractNotFoundError":
                     raise OCRUnavailable("tesseract is not installed") from fallback_exc
@@ -298,7 +306,7 @@ class VisionModelOCRProvider(BaseOCRProvider):
         provider = self._provider_config
         if provider is None or not is_local_provider_url(str(provider.base_url)):
             return False
-        return not (self._resolved_model() or "").strip().lower().endswith((":cloud", "-cloud"))
+        return not _CLOUD_MODEL_RE.search(self._resolved_model() or "")
 
     def read_page(self, image: Any) -> OCRPage:
         provider = self._provider_config
@@ -306,7 +314,7 @@ class VisionModelOCRProvider(BaseOCRProvider):
         if provider is None or not model:
             raise OCRUnavailable("No model is set up")
         session = _ACTIVE_PDF_SESSION.get()
-        client_timeout = min(90.0, session.remaining()) if session is not None else 90.0
+        client_timeout = min(MODEL_TIMEOUT_SECONDS, session.remaining()) if session is not None else MODEL_TIMEOUT_SECONDS
         if client_timeout <= 0:
             raise TimeoutError("PDF overall timeout reached")
         headers = {"Content-Type": "application/json"}
@@ -318,7 +326,10 @@ class VisionModelOCRProvider(BaseOCRProvider):
             {"type": "image_url", "image_url": self._image_to_data_url(image)},
         ]
         # A system-wide proxy must not get a page meant for this computer.
-        client = httpx.Client(timeout=client_timeout, headers=headers, trust_env=not self.is_local())
+        # Nor may the server pass the page on to another address.
+        client = httpx.Client(
+            timeout=client_timeout, headers=headers, trust_env=not self.is_local(), follow_redirects=False
+        )
         try:
             response = client.post(
                 self._resolve_chat_endpoint(str(provider.base_url)),
@@ -592,7 +603,11 @@ class OCRRouter:
             key=lambda result: (is_usable_ocr(result), result.confidence, readable_characters(result.text)),
         )
         found = readable_characters(best.text) if is_usable_ocr(best) else 0
-        prefer_typed = self._settings.dual_merge_strategy == "prefer_text_parser" and typed >= self._settings.min_characters
+        prefer_typed = (
+            self._settings.dual_merge_strategy == "prefer_text_parser"
+            and typed >= self._settings.min_characters
+            and text_score(page.text) >= best.confidence
+        )
         # Typed characters are exact. Give them up only for clearly more text.
         if found and not prefer_typed and (not typed or (best.confidence >= 0.5 and found >= typed * 1.5)):
             page.text, page.state = best.text, "ocr"

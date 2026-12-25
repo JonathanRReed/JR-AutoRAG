@@ -55,6 +55,8 @@ class ParserResult:
     warnings: list[str] = field(default_factory=list)
     raw_metadata: dict[str, object] = field(default_factory=dict)
     page_count: int | None = None
+    # False when the parser gave one run of text and nobody knows which page each part came from.
+    pages_known: bool = False
 
     def preview_payload(self, max_blocks: int = 80) -> dict[str, object]:
         pages = [
@@ -104,15 +106,22 @@ def _infer_suffix(metadata: dict[str, str] | None) -> str:
     return ".bin"
 
 
-def _blocks_from_markdown(markdown: str, hash_headings: bool = True) -> list[ParsedBlock]:
+def _blocks_from_markdown(
+    markdown: str,
+    hash_headings: bool = True,
+    *,
+    page: int | None = None,
+    heading_path: list[str] | None = None,
+) -> list[ParsedBlock]:
+    """The blocks of a text. With `page`, all of it is on that page, under the headings before it."""
     blocks: list[ParsedBlock] = []
-    current_page = 1
-    heading_path: list[str] = []
+    current_page = page or 1
+    heading_path = heading_path or []
     for raw in re.split(r"\n{2,}", markdown.replace("\r", "")):
         text = raw.strip()
         if not text:
             continue
-        if "\f" in text or "[PAGE_BREAK]" in text:
+        if page is None and ("\f" in text or "[PAGE_BREAK]" in text):
             current_page += 1
         # The text of a Markdown upload has lost its heading markers, so a
         # "# " line left in it is a comment inside a code block.
@@ -158,6 +167,41 @@ def _pages_from_blocks(blocks: list[ParsedBlock], fallback_text: str) -> list[Pa
     return pages
 
 
+def _docling_page_texts(document: dict[str, object]) -> dict[int, list[str]]:
+    """The texts of each page, from the places ("prov") Docling gives for its items.
+
+    Empty when the shape is not the one we know: then nobody knows what was on which page.
+    Running headers and page numbers ("furniture") don't count as reading a page.
+    """
+    pages: dict[int, list[str]] = {}
+    for kind in ("texts", "tables"):
+        items = document.get(kind)
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict) or item.get("content_layer") == "furniture":
+                continue
+            data = item.get("data")
+            cells = data.get("table_cells") if isinstance(data, dict) else None
+            text = item.get("text")
+            if isinstance(cells, list):
+                text = " ".join(str(cell.get("text", "")) for cell in cells if isinstance(cell, dict))
+            places = item.get("prov")
+            if not isinstance(text, str) or not text.strip() or not isinstance(places, list) or not places:
+                continue
+            for place in places:
+                number = place.get("page_no") if isinstance(place, dict) else None
+                if not isinstance(number, int) or number < 1:
+                    continue
+                part = text
+                if len(places) > 1:  # goes on over a page break: each page gets only its own part
+                    span = place.get("charspan")
+                    if not (isinstance(span, (list, tuple)) and len(span) == 2 and all(isinstance(end, int) for end in span)):
+                        continue
+                    part = text[span[0]:span[1]]
+                if part.strip():
+                    pages.setdefault(number, []).append(part.strip())
+    return pages
+
+
 class DoclingDocumentParser:
     name = "docling"
 
@@ -191,7 +235,6 @@ class DoclingDocumentParser:
                 raw_metadata = {}
 
         blocks = _blocks_from_markdown(text)
-        pages = _pages_from_blocks(blocks, text)
         status = str(getattr(result, "status", "") or "")
         errors = getattr(result, "errors", []) or []
         warnings = [str(error) for error in errors][:8]
@@ -200,6 +243,22 @@ class DoclingDocumentParser:
             confidence = min(confidence, 0.5)
         docling_pages = raw_metadata.get("pages") if isinstance(raw_metadata, dict) else None
         page_count = len(docling_pages) if isinstance(docling_pages, (dict, list)) and docling_pages else None
+        page_texts = _docling_page_texts(raw_metadata) if isinstance(raw_metadata, dict) else {}
+        if page_texts:
+            places: dict[str, set[int]] = {}
+            for number, texts in page_texts.items():
+                for part in texts:
+                    places.setdefault(part, set()).add(number)
+            for block in blocks:
+                # The Markdown has no pages, so a block gets one only when its text is found on just one.
+                found = places.get(block.text, set())
+                block.page = next(iter(found)) if len(found) == 1 else None
+            pages = [ParsedPage(number=number, text="\n\n".join(page_texts[number])) for number in sorted(page_texts)]
+        else:
+            pages = _pages_from_blocks(blocks, text)
+            if page_count != 1 and suffix == ".pdf":
+                for block in blocks:
+                    block.page = None
         return ParserResult(
             provider=self.name,
             engine="docling.DocumentConverter",
@@ -211,6 +270,7 @@ class DoclingDocumentParser:
             warnings=warnings,
             raw_metadata={"status": status, "docling": raw_metadata},
             page_count=page_count,
+            pages_known=bool(page_texts) or page_count == 1,
         )
 
 
@@ -264,8 +324,18 @@ def parser_result_from_text(
     used_ocr: bool = False,
     raw_metadata: dict[str, object] | None = None,
     hash_headings: bool = True,
+    page_texts: list[tuple[int, str]] | None = None,
 ) -> ParserResult:
-    blocks = _blocks_from_markdown(text, hash_headings)
+    """With `page_texts`, the number and text of each page, the blocks keep their real page numbers."""
+    blocks: list[ParsedBlock] = []
+    heading_path: list[str] = []
+    for number, page_text in page_texts or []:
+        found = _blocks_from_markdown(page_text, hash_headings, page=number, heading_path=heading_path)
+        if found:
+            heading_path = found[-1].metadata["heading_path"]  # type: ignore[assignment]
+        blocks.extend(found)
+    if not blocks:
+        blocks = _blocks_from_markdown(text, hash_headings)
     pages = _pages_from_blocks(blocks, text)
     return ParserResult(
         provider=provider,

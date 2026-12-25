@@ -119,7 +119,8 @@ test("QualityCockpit preview shows preview.warnings and the PDF's real page_coun
         }
 
         expect(container.textContent).toContain(warning);
-        expect(container.textContent).toContain("5");
+        const pagesCard = [...container.querySelectorAll("div")].find(div => div.children.length === 2 && div.firstElementChild?.textContent === "Pages");
+        expect(pagesCard?.lastElementChild?.textContent).toBe("5");
     } finally {
         globalThis.fetch = originalFetch;
     }

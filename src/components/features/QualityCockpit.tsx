@@ -487,7 +487,7 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
                             <StatusBadge status={block.type === "heading" ? "info" : block.type === "table" ? "warning" : "neutral"}>
                               {block.type}
                             </StatusBadge>
-                            <span className="font-mono text-xs text-muted-foreground">Page {block.page ?? 1}</span>
+                            {block.page ? <span className="font-mono text-xs text-muted-foreground">Page {block.page}</span> : null}
                           </div>
                           <p className="font-editorial text-sm leading-relaxed text-foreground">{block.text || "No extracted text"}</p>
                         </div>

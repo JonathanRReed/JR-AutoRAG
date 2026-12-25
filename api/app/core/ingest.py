@@ -40,9 +40,11 @@ from .local_first import LocalFirstRegistry
 from .markdown_text import is_markdown_upload, strip_markdown, without_markup_characters
 from .ocr import OCRRouter, PAGE_TIMEOUT_SECONDS, _count_pages, active_pdf_session, pdf_read_session
 from .pdf_pages import (
+    USABLE_WITHOUT_A_SCORE,
     PdfPage,
     is_garbled,
     page_ranges,
+    page_without_a_look,
     parse_page_ranges,
     read_pdf_pages,
     readable_characters,
@@ -313,7 +315,9 @@ class IngestPipeline:
         meta.setdefault("original_filename", meta["filename"])
         meta.setdefault("content_type", mimetypes.guess_type(meta["filename"])[0] or "text/plain")
         meta["filesize"] = str(len(content))
-        text, extraction_metadata = self._extract_text_with_metadata(content, meta)
+        pdf_pages: list[PdfPage] = []
+        text, extraction_metadata = self._extract_text_with_metadata(content, meta, pdf_pages)
+        page_texts = [(page.number, page.text) for page in pdf_pages if page.text.strip()]
         meta.update(extraction_metadata)
         if "parser_preview_json" not in meta:
             extraction_confidence = self._metadata_float(extraction_metadata, "extraction_confidence")
@@ -339,11 +343,14 @@ class IngestPipeline:
                     text = parser_result.text
                     preview_result = parser_result
                     unread_numbers = parse_page_ranges(extraction_metadata.get("pages_unread", ""))
+                    # Only a page Docling itself puts enough words on is taken off the list.
                     docling_read_pages = {
                         page.number
                         for page in parser_result.pages
-                        if not is_garbled(page.text)
-                        and readable_characters(re.sub(r"<!--.*?-->", "", page.text, flags=re.DOTALL)) > 0
+                        if parser_result.pages_known
+                        and not is_garbled(page.text)
+                        and readable_characters(re.sub(r"<!--.*?-->", "", page.text, flags=re.DOTALL))
+                        >= USABLE_WITHOUT_A_SCORE
                     }
                     still_unread = sorted(unread_numbers - docling_read_pages)
                     for key in ("pages_ocr", "pages_unread", "pages_without_words", "pages_blank"):
@@ -379,6 +386,7 @@ class IngestPipeline:
                         confidence=extraction_confidence,
                         used_ocr=str(extraction_metadata.get("ocr_used", "")).lower() == "true",
                         raw_metadata={"parser_warning": ",".join(parser_result.warnings)},
+                        page_texts=page_texts,
                     )
                     preview_result.warnings = reading_warnings(extraction_metadata)
                 pages_total = meta.get("pages_total", "")
@@ -398,6 +406,7 @@ class IngestPipeline:
                     confidence=max(extraction_confidence, 0.0),
                     used_ocr=str(extraction_metadata.get("ocr_used", "")).lower() == "true",
                     raw_metadata={"parser_warning": str(exc)},
+                    page_texts=page_texts,
                 )
                 preview_result.warnings = reading_warnings(extraction_metadata)
                 pages_total = meta.get("pages_total", "")
@@ -762,7 +771,9 @@ class IngestPipeline:
         self,
         content: bytes,
         metadata: dict[str, str] | None = None,
+        pdf_pages: list[PdfPage] | None = None,
     ) -> tuple[str, dict[str, str]]:
+        """The text and how it was read. For a PDF, its pages are added to `pdf_pages`."""
         if self._policy_registry is not None:
             self._policy_registry.ensure_runtime_allowed("document_parser")
         ext = self._infer_extension(metadata)
@@ -779,7 +790,7 @@ class IngestPipeline:
                 ocr_policy=self._resolve_ocr_policy(metadata).value,
             )
         if ext == ".pdf":
-            return self._extract_pdf_with_routing(content, metadata)
+            return self._extract_pdf_with_routing(content, metadata, pdf_pages)
         if ext in {".doc", ".docx"}:
             text = ""
             method = "docx_native" if ext == ".docx" else "doc_legacy"
@@ -816,6 +827,7 @@ class IngestPipeline:
         self,
         content: bytes,
         metadata: dict[str, str] | None = None,
+        pdf_pages: list[PdfPage] | None = None,
     ) -> tuple[str, dict[str, str]]:
         ocr_policy = self._resolve_ocr_policy(metadata)
         if ocr_policy != OCRPolicy.OFF and self._policy_registry is not None:
@@ -829,6 +841,8 @@ class IngestPipeline:
         with pdf_read_session(content):
             pages = self._extract_pdf_pages(content)
             pages = router.read(content, pages)
+        if pdf_pages is not None:
+            pdf_pages.extend(pages)
 
         text = "\n".join(page.text for page in pages)
         engines = list(dict.fromkeys(page.engine for page in pages if page.text.strip()))
@@ -866,16 +880,12 @@ class IngestPipeline:
                 others = _split_pdftotext_pages(self._extract_pdf_text_pdftotext(content))
                 count = _count_pages(session.temp_pdf.path, timeout=session.page_timeout_remaining())
                 if others and (count == 0 or len(others) == count):
-                    result: list[PdfPage] = []
-                    for number, raw_page in enumerate(others, 1):
-                        cleaned = raw_page.strip("\n")
-                        if cleaned and not is_garbled(cleaned):
-                            result.append(PdfPage(number, text=cleaned, engine="pdftotext", failed=False))
-                        else:
-                            result.append(PdfPage(number, text=cleaned, engine="pdftotext", failed=True))
-                    return result
+                    return [
+                        page_without_a_look(number, raw_page.strip("\n"), "pdftotext")
+                        for number, raw_page in enumerate(others, 1)
+                    ]
                 if count > 0:
-                    pages = [PdfPage(number, failed=True) for number in range(1, count + 1)]
+                    pages = [page_without_a_look(number) for number in range(1, count + 1)]
                     self._fill_weak_pages_with_pdftotext_single(content, pages, session)
                     return pages
                 return []
