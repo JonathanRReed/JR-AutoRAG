@@ -1,0 +1,24 @@
+{
+  "doc-ann": {
+    "document_id": "doc-ann",
+    "owner": "ann",
+    "readers": [],
+    "writers": [],
+    "created_at": "2026-12-25T00:58:05.310154+00:00",
+    "updated_at": "2026-12-25T00:58:05.310156+00:00",
+    "is_public": false,
+    "metadata": {}
+  },
+  "doc-open": {
+    "document_id": "doc-open",
+    "owner": "ann",
+    "readers": [
+      "*"
+    ],
+    "writers": [],
+    "created_at": "2026-12-25T00:58:05.310694+00:00",
+    "updated_at": "2026-12-25T00:58:05.310698+00:00",
+    "is_public": true,
+    "metadata": {}
+  }
+}
