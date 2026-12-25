@@ -1654,12 +1654,23 @@ describe("Operation identity across a connection switch", () => {
     expect(providerCredentialLog.filter(entry => entry.origin === ORIGIN_B)).toEqual([]);
   });
 
+  // The tab's code loads on first use, which can take longer than one settle() on a busy machine.
+  const readinessButton = async () => {
+    for (let i = 0; i < 100; i++) {
+      const found = [...container.querySelectorAll<HTMLButtonElement>("#tabpanel-quality button")]
+        .find(node => node.textContent?.trim() === "Run Client Readiness");
+      if (found) return found;
+      await settle();
+    }
+    throw new Error("Run Client Readiness never appeared");
+  };
+
   test("a same-connection retry allows the quality run to continue on A", async () => {
     await setup();
     await openTab("Optimize");
     const hold = deferred();
     serverA.gates["/evaluation/golden-sets/builtins"] = hold.promise;
-    const button = [...container.querySelectorAll("#tabpanel-quality button")].find(node => node.textContent?.trim() === "Run Client Readiness") as HTMLButtonElement;
+    const button = await readinessButton();
     await act(async () => { button.click(); });
     await settle();
     await clickConnect();
@@ -1673,7 +1684,7 @@ describe("Operation identity across a connection switch", () => {
     const hold = deferred();
     serverA.gates["/evaluation/golden-sets/builtins"] = hold.promise;
     serverA.ignoreGateAbort = { "/evaluation/golden-sets/builtins": true };
-    const button = [...container.querySelectorAll("#tabpanel-quality button")].find(node => node.textContent?.trim() === "Run Client Readiness") as HTMLButtonElement;
+    const button = await readinessButton();
     await act(async () => { button.click(); });
     await settle();
     await switchToB();
