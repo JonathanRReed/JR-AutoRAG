@@ -90,6 +90,29 @@ def test_original_page_png_has_highlight_and_page_number():
         render_pdf_evidence(pdf_bytes(("Repeated phrase.", "Repeated phrase.")), "Repeated phrase.", 0, 16)
 
 
+def two_lines(first, second):
+    """One page with a word split over two lines."""
+    return pdf_bytes((f"{first}) Tj 0 -16 Td ({second}",))
+
+
+@pytest.mark.skipif(not shutil.which("pdftotext") or not shutil.which("pdftoppm"), reason="Poppler unavailable")
+def test_a_word_put_back_together_is_still_found_on_its_page():
+    content = two_lines("In the old brick labo-", "ratory behind the mill they work twenty-four hours")
+    for quote in ("brick laboratory\nbehind the mill", "laboratory", "work twenty-four hours"):
+        assert render_pdf_evidence(content, quote, 0, len(quote))["page_number"] == 1
+    for quote in ("brick lab", "oratory behind", "ratory behind the hill", "-4 hours"):
+        with pytest.raises(PDFEvidenceUnavailable):
+            render_pdf_evidence(content, quote, 0, len(quote))
+
+
+@pytest.mark.skipif(not shutil.which("pdftotext") or not shutil.which("pdftoppm"), reason="Poppler unavailable")
+def test_page_search_finds_a_word_split_over_two_lines():
+    from app.core.page_search import search_pages
+
+    found = search_pages(two_lines("In the old brick labo-", "ratory behind the mill"), "laboratory", 1)
+    assert [page["page_number"] for page in found["pages"]] == [1]
+
+
 def test_missing_renderer_and_bad_range(monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda _: None)
     with pytest.raises(PDFEvidenceUnavailable, match="renderer"):

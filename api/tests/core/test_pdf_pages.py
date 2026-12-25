@@ -1263,12 +1263,40 @@ def test_docling_does_not_drop_a_typed_line_from_a_page_nobody_could_read(monkey
     ("Speci/f_ically, /T_he /f_low of a di/f_f_icult pro/f_ile", "Specifically, The flow of a difficult profile"),
     ("the \ufb01rst e\ufb00ect", "the first effect"),
     ("- one\n- two\nrange 3-\n5, COVID-\n19 and x -\ny", "- one\n- two\nrange 3-\n5, COVID-\n19 and x -\ny"),
-    ("see src/f_index.py and http://a.org/some-\npath", "see src/f_index.py and http://a.org/some-\npath"),
+    ("Use end-to-end tests. An end-to-\nend run", "Use end-to-end tests. An end-to-end\nrun"),
+    ("max-retry-\ncount of count 3", "max-retry-count\nof count 3"),
+    ("well-estab-\nlished work", "well-established\nwork"),
+    ("The data on this base is a data-\nbase error", "The data on this base is a database\nerror"),
+    ("Er sagte \u201eWissen-\nschaft\u201c", "Er sagte \u201eWissenschaft\u201c"),
+    ("l\u2019in-\nformation claire", "l\u2019information\nclaire"),
+    ("Prof. Mc-\nDonald spoke", "Prof. McDonald\nspoke"),
+    ("twenty-\nfour hours", "twenty-four\nhours"),
+    ("Wir machen es. Sie mach-\nen es", "Wir machen es. Sie machen\nes"),
+    ("the labo-\nratory\u2014a new one\u2014opened", "the laboratory\u2014a\nnew one\u2014opened"),
+    ("sti/f_f and Wi/f_i", "stiff and Wifi"),
 ])
 def test_words_that_typesetting_took_apart_are_put_together(before, after):
     pages = [PdfPage(1, before)]
     tidy_text_layers(pages)
     assert pages[0].text == after
+
+
+@pytest.mark.parametrize("text", [
+    "see src/f_index.py and http://a.org/some-\npath",
+    "https://example.com/my-long-\npath/page",
+    "Open src/my-config-\nfile.yaml now",
+    "Mail mary-jane-\nsmith@example.com or info@my-long-\ndomain.org",
+    "eta = 1 - T_c/T_h and y = a/f_i + b/f_j",
+    "GET https://api.example.com/f_i and /var/log/f_i",
+    "```python\nx = width-\nheight\n```",
+    "| Col A | pre-\nfix | 10 |",
+    "Alpha   pre-\nBeta    done",
+    "Ein-\nund Ausgang",
+])
+def test_addresses_code_formulas_and_tables_are_left_alone(text):
+    pages = [PdfPage(1, text)]
+    tidy_text_layers(pages)
+    assert pages[0].text == text
 
 
 def test_the_whole_document_says_whether_a_hyphen_belongs_to_a_word():
@@ -1277,7 +1305,8 @@ def test_the_whole_document_says_whether_a_hyphen_belongs_to_a_word():
     assert [page.text for page in pages] == ["A long-term\nplan.", "Every long-term plan."]
 
 
-@pytest.mark.parametrize("text", ["ab-\n" * 60_000, "a" * 300_000 + "-", "-" * 300_000, "ab-" * 100_000 + "\n", "ab-" + " " * 300_000, "/f_" * 100_000])
+@pytest.mark.parametrize("text", ["ab-\n" * 60_000, "a" * 300_000 + "-", "-" * 300_000, "ab-" * 100_000 + "\n", "ab-" + " " * 300_000, "/f_" * 100_000,
+                                  ("aa-\ny\n" * 100_000) + "aa-\nbb-\ncc", "\ufb01-\ny\n" * 100_000, "a/f_i" * 100_000, "a'" * 100_000 + "-\nb"])
 def test_putting_words_together_stays_quick(text):
     started = time.perf_counter()
     tidy_text_layers([PdfPage(1, text)])

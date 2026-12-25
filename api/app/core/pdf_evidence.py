@@ -8,15 +8,22 @@ import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+_HYPHEN_AFTER_LETTER = re.compile(r"(?<=[^\W\d_])[-\u2010\u00ad]")
 MAX_PDF_BYTES = 20 * 1024 * 1024
 MAX_PAGES = 100
 
 
 class PDFEvidenceUnavailable(ValueError):
     """The original page cannot be safely highlighted."""
+
+
+def _bare(word: str) -> str:
+    """A word without what the stored text may have changed: hyphens at line ends and letters drawn as one sign."""
+    return _HYPHEN_AFTER_LETTER.sub("", unicodedata.normalize("NFKC", word))
 
 
 def render_pdf_evidence(content: bytes, text: str, start: int, end: int) -> dict:
@@ -38,7 +45,8 @@ def render_pdf_evidence(content: bytes, text: str, start: int, end: int) -> dict
         # whole-word body can be localized, never the generated header.
         if selection.startswith("Document: ") and "\n---\n" in selection:
             selection = selection.split("\n---\n", 1)[1]
-        needle = " ".join(selection.split())
+        # Words are compared without the spaces between them, because a word split over two lines has one too many.
+        needle = "".join(map(_bare, selection.split()))
         if not needle:
             raise PDFEvidenceUnavailable("Citation contains no text")
         with tempfile.TemporaryDirectory(prefix="jr-pdf-evidence-") as directory:
@@ -52,14 +60,18 @@ def render_pdf_evidence(content: bytes, text: str, start: int, end: int) -> dict
             root = ET.parse(bbox).getroot()
             matches = []
             for page_number, page in enumerate(root.iter("{http://www.w3.org/1999/xhtml}page"), 1):
-                words = list(page.iter("{http://www.w3.org/1999/xhtml}word"))
-                values = ["".join(word.itertext()) for word in words]
-                joined = " ".join(values)
+                read = ((word, _bare("".join("".join(word.itertext()).split()))) for word in page.iter("{http://www.w3.org/1999/xhtml}word"))
+                words, values = [], []
+                for word, value in read:
+                    if value:
+                        words.append(word)
+                        values.append(value)
+                joined = "".join(values)
                 offsets = []
                 offset = 0
                 for value in values:
                     offsets.append((offset, offset + len(value)))
-                    offset += len(value) + 1
+                    offset += len(value)
                 starts = {a: i for i, (a, _) in enumerate(offsets)}
                 ends = {b: i for i, (_, b) in enumerate(offsets)}
                 for match in re.finditer("(?=" + re.escape(needle) + ")", joined):
