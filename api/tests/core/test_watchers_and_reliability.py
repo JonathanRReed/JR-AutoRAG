@@ -1053,6 +1053,45 @@ async def test_a_watched_file_does_not_replace_what_a_person_uploaded(isolated_e
     assert _texts(container) == {"a.txt": "Uploaded by a person.", "a.txt [watched:watched]": "New from the folder."}
 
 
+@pytest.mark.asyncio
+async def test_two_folders_of_one_disk_keep_their_own_names(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    """A container gets two folders of its host's disk: one device, two places. A name that was free may be used again in both."""
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    subs = ("", "a", "b")
+
+    def place(folder: Path) -> str:
+        return folder.relative_to(root).parts[0] if folder != root and folder.is_relative_to(root) else ""
+
+    monkeypatch.setattr(folder_watcher, "mount_of", lambda folder: (1, place(folder)))
+    monkeypatch.setattr(folder_watcher, "disk_of", lambda folder, _: f"share:disk /{place(folder)}")
+    for sub in subs:
+        (root / sub).mkdir(parents=True)
+        (root / sub / f"scan{sub}.txt").write_text(f"Contract {sub}.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    for sub in subs:
+        (root / sub / f"scan{sub}.txt").unlink()
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    now = time.time
+    monkeypatch.setattr(folder_watcher.time, "time", lambda: now() + 600)
+    for sub in subs:
+        (root / sub / f"scan{sub}.txt").write_text(f"Recipe {sub}.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert sorted(_texts(container).values()) == sorted(f"{kind} {sub}." for kind in ("Contract", "Recipe") for sub in subs)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs Linux")
+def test_a_mount_is_told_from_the_folder_around_it(tmp_path: Path) -> None:
+    from app.core import disks
+
+    (tmp_path / "sub").mkdir()
+    assert disks.mount_of(tmp_path) == disks.mount_of(tmp_path / "sub")
+    assert disks.mount_of(tmp_path)[1].startswith("mnt_id:")
+    assert disks.mount_of(Path("/proc"))[1] != disks.mount_of(Path("/"))[1]
+
+
 def test_the_disk_of_the_apps_data_is_known_as_long_as_it_stays(tmp_path: Path, monkeypatch) -> None:
     from app.core import disks
 
@@ -1215,7 +1254,8 @@ async def test_a_watched_folder_that_was_gone_when_the_app_started_may_hold_othe
     root.rename(tmp_path / "Scans 2025")
     manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
     files, = manifest["roots"].values()
-    files.update({f"{n}.txt": files["scan.txt"] for n in range(50)}, damaged=None)
+    files.update({f"{n}.txt": files["scan.txt"] for n in range(50)})
+    files.update({f"damaged {n}": bad for n, bad in enumerate((None, {"folders": 5}, {"folders": [5]}, {"folders": [[]]}, {"gone_since": "x"}))})
     (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     asked = []
     real = folder_watcher.disk_of

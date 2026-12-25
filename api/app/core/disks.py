@@ -34,6 +34,20 @@ def disk_of(path: Path, data_dir: Path) -> str | None:
     return disk and disk + part
 
 
+def mount_of(path: Path) -> tuple[int, str]:
+    """The same for all folders for which ``disk_of`` gives the same name, and quick to find out."""
+    device = path.stat().st_dev
+    if sys.platform != "linux":
+        return device, ""
+    # A container can get two folders of one disk. Only the mount tells them apart.
+    folder = os.open(path, os.O_PATH)
+    try:
+        lines = Path(f"/proc/self/fdinfo/{folder}").read_text(encoding="ascii").splitlines()
+    finally:
+        os.close(folder)
+    return device, next((line for line in lines if line.startswith("mnt_id:")), "")
+
+
 def _own_name(path: Path) -> tuple[str | None, str]:
     """The name of the disk, and which part of it can be reached here when that is not all of it."""
     if sys.platform == "darwin":

@@ -44,7 +44,7 @@ from starlette.concurrency import run_in_threadpool
 from .audit import AuditAction, AuditEntry, get_audit_log
 from .auth import get_auth
 from .cache import get_cache_manager
-from .disks import SHARE, disk_of
+from .disks import SHARE, disk_of, mount_of
 from .document_acl import get_acl_enforcer, resolve_acl_defaults
 from .monitoring_events import publish_monitoring_event
 from .paths import bind_to_data_dir, data_path, get_data_dir, is_stale
@@ -210,15 +210,16 @@ def _parse_watch_dirs(raw: str) -> list[Path]:
     return dirs
 
 
-def _folder_id(folder: Path, disks: dict[int, str | None]) -> list[Any]:
+def _folder_id(folder: Path, disks: dict[tuple[int, str], str | None]) -> list[Any]:
     """Which folder this is, and on which disk. An empty folder left where a disk was connected has another id."""
     found = folder.stat()
-    if found.st_dev not in disks:
-        disks[found.st_dev] = disk_of(folder, get_data_dir())
-    return [disks[found.st_dev], found.st_ino, int(getattr(found, "st_birthtime", 0))]
+    mount = mount_of(folder)
+    if mount not in disks:
+        disks[mount] = disk_of(folder, get_data_dir())
+    return [disks[mount], found.st_ino, int(getattr(found, "st_birthtime", 0))]
 
 
-def _mounted_on_its_own(file: Path, device: int, disks: dict[int, str | None]) -> list[list[Any]]:
+def _mounted_on_its_own(file: Path, device: int, disks: dict[tuple[int, str], str | None]) -> list[list[Any]]:
     """The disk of a file that is not on the disk of its folder. A container can get a single file from its host."""
     return [] if device == file.parent.stat().st_dev else [_folder_id(file, disks)]
 
@@ -261,7 +262,7 @@ def _may_be_there(path: Path) -> bool:
         return True
 
 
-def _nearest_folder(folder: Path, disks: dict[int, str | None]) -> tuple[Path | None, str | None]:
+def _nearest_folder(folder: Path, disks: dict[tuple[int, str], str | None]) -> tuple[Path | None, str | None]:
     """The folder itself, or the closest one above it that is there, and its disk."""
     try:
         for near in (folder, *folder.parents):
@@ -274,7 +275,7 @@ def _nearest_folder(folder: Path, disks: dict[int, str | None]) -> tuple[Path | 
 
 def _gone_from_disk(root: Path, entries: dict[str, dict[str, Any]], rels: Iterable[str]) -> set[str]:
     """Those of these missing files that are gone from their disk. For the others the disk itself may be away."""
-    disks: dict[int, str | None] = {}
+    disks: dict[tuple[int, str], str | None] = {}
     near: dict[Path, tuple[Path | None, str | None]] = {}  # There may be thousands of files in one folder.
     gone = set()
     for rel in rels:
@@ -290,6 +291,14 @@ def _gone_from_disk(root: Path, entries: dict[str, dict[str, Any]], rels: Iterab
         if all(known == disk for known, *_ in read_from[above:]) and not _may_be_there(root / rel):
             gone.add(rel)
     return gone
+
+
+def _can_be_used(entry: Any) -> bool:
+    """Whether a record about a file is whole. One damaged record must not stop the others."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("gone_since", 0), int | float):
+        return False
+    folders = entry.get("folders", [])
+    return isinstance(folders, list) and all(isinstance(folder, list) and folder for folder in folders)
 
 
 def _was_long_gone(entry: dict[str, Any], folders: list[list[Any]]) -> bool:
@@ -795,7 +804,7 @@ class FolderWatcher:
             roots = raw.get("roots", {}) if isinstance(raw, dict) else {}
             if isinstance(roots, dict):
                 self._manifest_roots = {
-                    str(root_key): {rel: entry for rel, entry in entries.items() if isinstance(entry, dict)}
+                    str(root_key): {rel: entry for rel, entry in entries.items() if _can_be_used(entry)}
                     for root_key, entries in roots.items()
                     if isinstance(entries, dict)
                 }
@@ -1054,7 +1063,7 @@ class FolderWatcher:
                     warning=f"Watched path is not a directory: {configured_root}",
                 )
             resolved_root = configured_root.resolve(strict=True)
-            disks: dict[int, str | None] = {}
+            disks: dict[tuple[int, str], str | None] = {}
             folder_ids = {resolved_root: _folder_id(resolved_root, disks)}
             # Probe readability right away so unmounted/unreadable roots fail cleanly.
             with os.scandir(resolved_root) as probe:
@@ -1324,7 +1333,7 @@ class FolderWatcher:
                 if st.st_size > self._config.max_file_bytes:
                     return {"status": "skipped_oversized"}
                 # While the file is open its disk stays connected, so this is where the bytes come from.
-                disks: dict[int, str | None] = {}
+                disks: dict[tuple[int, str], str | None] = {}
                 folders = [_folder_id(root_path / folder, disks) for folder in _folders_above(candidate.rel_posix)]
                 folders += _mounted_on_its_own(verified_path, st.st_dev, disks)
                 if folders != candidate.folders:
