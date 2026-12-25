@@ -421,6 +421,8 @@ class Orchestrator:
         if hasattr(retrieval, "set_source_screener"):
             # Index-time graph builds screen with the same rules.
             retrieval.set_source_screener(self._source_screener)
+        if hasattr(retrieval, "set_pii_redaction_getter"):
+            retrieval.set_pii_redaction_getter(lambda: self.pii_redaction_state().active)
         if hasattr(self._artifact_builder, "set_source_screener"):
             self._artifact_builder.set_source_screener(self._source_screener)
         # Content digest of each source document when the chunk records,
@@ -1049,6 +1051,16 @@ class Orchestrator:
                 ]
             # Tighten limit to 100 for faster builds as requested by user
             max_chunks = min(len(scoped_records), 100)
+            graph_redactor = _RequestRedactor(self.pii_redaction_state().active)
+            if graph_redactor.active:
+                seen_docs: set[str] = set()
+                for doc_id, _ in scoped_records[:max_chunks]:
+                    if doc_id in seen_docs:
+                        continue
+                    seen_docs.add(doc_id)
+                    stored = self._source_screener.stored_document(doc_id)
+                    if stored is not None:
+                        graph_redactor.register(getattr(stored, "title", None), getattr(stored, "text", None))
             for doc_id, chunk in scoped_records[:max_chunks]:
                 tree = self._document_trees.get(doc_id)
                 title = ""
@@ -1059,8 +1071,8 @@ class Orchestrator:
                     title = f"Document {doc_id}"
                 evidence_chunks.append(EvidenceChunk(
                     id=f"{doc_id}-{chunk.index}",
-                    title=title,
-                    snippet=chunk.text,
+                    title=graph_redactor.text(title),
+                    snippet=graph_redactor.text(chunk.text),
                     score=0.8,
                     doc_id=doc_id,
                 ))
@@ -2314,6 +2326,22 @@ class Orchestrator:
         with req.step("evidence") as step:
             # Last guard before any model sees document text, then verified first.
             chunks = order_by_trust(self._source_screener.screen_chunks(chunks))
+            if req.redactor.active:
+                # Redact every passage body and title before packing, prompting and
+                # post-answer verification so the model and the check read the same text.
+                chunks = [
+                    dataclasses.replace(
+                        chunk,
+                        title=req.redactor.text(chunk.title),
+                        snippet=req.redactor.text(chunk.snippet),
+                        novelty_text=(
+                            req.redactor.text(chunk.novelty_text)
+                            if chunk.novelty_text is not None
+                            else None
+                        ),
+                    )
+                    for chunk in chunks
+                ]
             repeated: list[EvidenceChunk] = []
             if cfg.compression and chunks:
                 compressed = self._compressor.compress(
@@ -2697,12 +2725,23 @@ class Orchestrator:
                 corpus_version = self._retrieval.get_corpus_version()
             evidence_chunks = []
             # Records from text replaced since the snapshot are left out.
-            for doc_id, chunk in self._current_chunk_records():
+            build_redactor = _RequestRedactor(self.pii_redaction_state().active)
+            current_records = self._current_chunk_records()
+            if build_redactor.active:
+                seen_docs: set[str] = set()
+                for doc_id, _ in current_records:
+                    if doc_id in seen_docs:
+                        continue
+                    seen_docs.add(doc_id)
+                    stored = self._source_screener.stored_document(doc_id)
+                    if stored is not None:
+                        build_redactor.register(getattr(stored, "title", None), getattr(stored, "text", None))
+            for doc_id, chunk in current_records:
                 # Basic reconstruction - title lookup would be better but this is sufficient for v1
                 evidence_chunks.append(EvidenceChunk(
                     id=f"{doc_id}-{chunk.index}",
-                    title=f"Document {doc_id}",
-                    snippet=chunk.text,
+                    title=build_redactor.text(f"Document {doc_id}"),
+                    snippet=build_redactor.text(chunk.text),
                     score=1.0,
                     doc_id=doc_id,
                 ))

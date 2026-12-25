@@ -79,10 +79,10 @@ class ContextCompressor:
     2. Truncation: Simply cut at token limit
     3. Summarization: Use LLM to summarize (when available)
 
-    ``redact`` (optional on each method) is applied to any text before it is
-    shortened: previews, key quotes and truncated bodies. A cut made first
-    can split an email address or phone number so that redaction no longer
-    recognises it. Text passed through whole is left as it is.
+    ``redact`` (optional on each method) is applied to every passage body and
+    title, long or short, as well as previews and key quotes, before any text
+    is cut. Cutting first can split an email address or phone number so that
+    redaction no longer recognises it.
     """
 
     # Rough estimate: 1 token ≈ 4 characters for English
@@ -140,28 +140,30 @@ class ContextCompressor:
         current_chars = 0
 
         for i, chunk in enumerate(chunks):
-            chunk_chars = len(chunk.snippet)
+            safe_snippet = redact(chunk.snippet)
+            safe_title = redact(chunk.title)
+            chunk_chars = len(safe_snippet)
 
             if current_chars + chunk_chars > max_chars:
                 remaining = max_chars - current_chars
                 if remaining > 100:  # Only add if meaningful
-                    truncated = redact(chunk.snippet)[:remaining] + "..."
+                    truncated = safe_snippet[:remaining] + "..."
                     texts.append(f"[{i+1}] {truncated}")
-                    passages.append(_passage(i + 1, chunk, chunk.id, chunk.title, truncated))
+                    passages.append(_passage(i + 1, chunk, chunk.id, safe_title, truncated))
                     citations.append({
                         "id": chunk.id,
-                        "title": chunk.title,
-                        "snippet_preview": redact(chunk.snippet)[:100],
+                        "title": safe_title,
+                        "snippet_preview": safe_snippet[:100],
                         "citation_number": i + 1,
                     })
                 break
 
-            texts.append(f"[{i+1}] {chunk.snippet}")
-            passages.append(_passage(i + 1, chunk, chunk.id, chunk.title, chunk.snippet))
+            texts.append(f"[{i+1}] {safe_snippet}")
+            passages.append(_passage(i + 1, chunk, chunk.id, safe_title, safe_snippet))
             citations.append({
                 "id": chunk.id,
-                "title": chunk.title,
-                "snippet_preview": redact(chunk.snippet)[:100],
+                "title": safe_title,
+                "snippet_preview": safe_snippet[:100],
                 "citation_number": i + 1,
             })
             current_chars += chunk_chars
@@ -246,15 +248,15 @@ class ContextCompressor:
                 text for _, text in sorted(by_source[chunk_id], key=lambda item: item[0])
             ]
             chunk_obj = chunk_by_id.get(chunk_id)
-            chunk_title = chunk_obj.title if chunk_obj is not None else "Unknown"
+            chunk_title = redact(chunk_obj.title) if chunk_obj is not None else "Unknown"
 
-            combined = " ".join(ordered_sentences)
+            combined = redact(" ".join(ordered_sentences))
             texts.append(f"[{i}] {combined}")
             passages.append(_passage(i, chunk_obj, chunk_id, chunk_title, combined))
             citations.append({
                 "id": chunk_id,
                 "title": chunk_title,
-                "snippet_preview": redact(combined)[:100],
+                "snippet_preview": combined[:100],
                 "citation_number": i,
             })
 
@@ -320,12 +322,12 @@ class ContextCompressor:
             i = passage["number"]
             if rich_format:
                 # Rich format with document title and chunk ID for precise locators
-                header = f"[{i}] Source: {chunk.title} | ChunkID: {chunk.id}"
+                header = f"[{i}] Source: {passage['title']} | ChunkID: {chunk.id}"
                 texts.append(f'{header}\n"{passage["body"]}"')
             elif include_numbers:
-                texts.append(f"[{i}] {chunk.snippet}")
+                texts.append(f"[{i}] {passage['body']}")
             else:
-                texts.append(chunk.snippet)
+                texts.append(passage["body"])
         return "\n\n".join(texts), citations
 
     def format_passages(
@@ -339,20 +341,20 @@ class ContextCompressor:
         citations = []
 
         for i, chunk in enumerate(chunks, 1):
-            passages.append(_passage(i, chunk, chunk.id, chunk.title, chunk.snippet))
-            # Everything shortened below is cut from this redacted copy.
+            safe_title = redact(chunk.title)
             safe_snippet = redact(chunk.snippet)
+            passages.append(_passage(i, chunk, chunk.id, safe_title, safe_snippet))
 
             key_quote = safe_snippet.split('.')[0][:100] if '.' in safe_snippet else safe_snippet[:100]
 
             citations.append({
                 "id": chunk.id,
-                "title": chunk.title,
+                "title": safe_title,
                 "snippet_preview": safe_snippet[:150] + "..." if len(safe_snippet) > 150 else safe_snippet,
                 "key_quote": key_quote,
                 "citation_number": i,
                 "score": chunk.score,
-                "document_title": chunk.title,
+                "document_title": safe_title,
                 "chunk_id": chunk.id,
             })
 

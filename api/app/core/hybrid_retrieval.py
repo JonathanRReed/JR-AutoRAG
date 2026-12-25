@@ -1665,6 +1665,32 @@ class HybridRetrievalEngine:
 
                     with outside_request_report():
                         evidence = graph_screener.screen_chunks(evidence)[:max_graph_chunks]
+                    if self._should_redact_for_model():
+                        from .pii_detector import PIIValueMemory, redact_text
+
+                        memory = PIIValueMemory()
+                        seen_docs: set[str] = set()
+                        for item in evidence:
+                            if item.doc_id and item.doc_id not in seen_docs:
+                                seen_docs.add(item.doc_id)
+                                stored = self._docs.get(item.doc_id)
+                                if stored is not None:
+                                    memory.register(stored.title, stored.text)
+                        evidence = [
+                            EvidenceChunk(
+                                id=item.id,
+                                title=redact_text(item.title, memory=memory)[0],
+                                snippet=redact_text(item.snippet, memory=memory)[0],
+                                score=item.score,
+                                doc_id=item.doc_id,
+                                trust_level=item.trust_level,
+                                source_document_ids=item.source_document_ids,
+                                start_char=item.start_char,
+                                end_char=item.end_char,
+                                chunk_id=item.chunk_id,
+                            )
+                            for item in evidence
+                        ]
 
                     async def build_g():
                         # Checked before every model call: a document deleted
@@ -2858,6 +2884,18 @@ class HybridRetrievalEngine:
     def set_source_screener(self, source_screener: Any) -> None:
         """Screener used before index-time graph extraction sends chunks to a model."""
         self._source_screener = source_screener
+
+    def set_pii_redaction_getter(self, getter: Callable[[], bool] | None) -> None:
+        """Decide whether index-time graph extraction redacts document text before calling a model."""
+        self._pii_redaction_getter = getter
+
+    def _should_redact_for_model(self) -> bool:
+        getter = getattr(self, "_pii_redaction_getter", None)
+        if callable(getter):
+            return bool(getter())
+        from .pii_detector import pii_redaction_state
+
+        return pii_redaction_state(True).active
 
     def _graph_source_screener(self) -> Any:
         screener = getattr(self, "_source_screener", None)
