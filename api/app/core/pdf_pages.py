@@ -352,16 +352,75 @@ def _without_data(program: bytes) -> tuple[bytes, int, int, bool]:
 
 
 # Letters drawn as one sign. pypdf gives the sign's name when the font has no character map for it.
-_JOINED_LETTERS_RE = re.compile(r"/(f_f_i|f_f_l|f_[fijlbhk]|T_h)(?=[a-z]|\b)(?![a-z]*[_/.]\w)")
-_JOINED_SIGN_RE = re.compile("[\ufb00-\ufb06]")
+_LETTERS_NAME_RE = re.compile(r"/(?:f_f_i|f_f_l|f_[fijlbhk]|T_h)(?=[a-z])|(?<=[^\W\d_]{2})/f_[fijlbhk](?![\w/])|(?<=[^\W\d_])/f_f(?![\w/])")
+_NAMED_TOKEN_RE = re.compile(r"(?<!\S)[^\s/]{0,60}/[fT]_[^\s]{1,120}")
+_JOINED_SIGNS = {code: unicodedata.normalize("NFKC", chr(code)) for code in range(0xFB00, 0xFB07)}
+_HYPHENS = "-\u2010\u00ad"
 _WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
-_SPLIT_WORD_RE = re.compile(
-    r"(?<![^\s(\[{\"'\u201c\u2018\u00ab-])([^\W\d_]{2,})([-\u2010\u00ad])[ \t]*\r?\n[ \t]*([^\W\d_]+)(\S*)[ \t]*(?=(\r?\n|\Z)?)"
-)
+# The end of one line and the start of the next. Nothing that looks like an address, a path or code fits.
+_SPLIT_LEFT_RE = re.compile(r"(?P<before>[(\[{\"'\u201c\u2018\u201e\u00ab\u00bf\u00a1]*(?:[^\W\d_]+['\u2019])?)(?P<parts>(?:[^\W\d_]+-)*)(?P<word>[^\W\d_]{2,})[-\u2010\u00ad]")
+_SPLIT_RIGHT_RE = re.compile(r"(?P<word>[^\W\d_]+)(?P<rest>(?:['\u2019-][^\W\d_]+)*[-\u2010\u00ad]?(?:[^\w\s/@\\-]+\d*)?(?:(?<=[\u2014\u2013]).*)?)")
+_SPLIT_PLACE_RE = re.compile(r"(?<!\S)\S{1,60}[-\u2010\u00ad][ \t]*\r?\n[ \t]*\S+")
 # "short- and long-term": the hyphen stands for the rest of the word.
 _CONJUNCTIONS = frozenset({"and", "or", "to", "und", "oder", "bis", "et", "ou", "y", "o", "e", "en", "of"})
-_KEEP_HYPHEN_AFTER = frozenset({"self", "well", "non"})
+_KEEP_HYPHEN_AFTER = frozenset({"self", "well", "non", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"})
 _KEEP_HYPHEN_BEFORE = frozenset({"associated", "based", "dependent", "driven", "free", "induced", "limited", "related", "reviewed", "specific", "tailed"})
+
+
+def _joined_word(left: re.Match[str], right: re.Match[str], hyphen: str, words: set[str]) -> str | None:
+    """The word that was split, with or without its hyphen, or None when this is not a split word."""
+    parts, first, second, rest = left["parts"], left["word"], right["word"], right["rest"]
+    tail = second.lower()
+    whole, hyphenated = f"{parts}{first}{second}", f"{parts}{first}-{second}"
+    # "state-of-the-" and "art": the rest of a compound may stand on either line.
+    more = re.match(r"(?:-[^\W\d_]+)*", rest)[0]
+    if hyphen == "\u00ad" or {whole.lower(), (whole + more).lower()} & words:
+        return whole
+    if {hyphenated.lower(), (hyphenated + more).lower()} & words:
+        return hyphenated
+    if tail in _CONJUNCTIONS and not more and not parts:
+        return None
+    if not second[0].islower():
+        return whole if first in ("Mc", "Mac") else hyphenated if first[0].isupper() else None
+    if (
+        first.lower() in _KEEP_HYPHEN_AFTER
+        or tail in _KEEP_HYPHEN_BEFORE
+        or (len(tail) <= 3 and more)
+        or (parts and (len(first) <= 3 or {first.lower(), tail} & words))
+    ):
+        return hyphenated
+    return whole
+
+
+def _join_split_words(text: str, words: set[str]) -> str:
+    lines = text.split("\n")
+    out: list[str] = []
+    fenced = False
+    n = 0
+    while n < len(lines):
+        line = lines[n]
+        n += 1
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        for _ in range(3):  # A long word can be split more than once.
+            cut = line.rstrip()
+            if fenced or n >= len(lines) or not cut or cut[-1] not in _HYPHENS or line.lstrip().startswith("|"):
+                break
+            start = max(cut.rfind(" "), cut.rfind("\t")) + 1
+            following = lines[n].strip()
+            token = following.split(None, 1)[0] if following else ""
+            if max(len(cut) - start, len(token)) > 60:
+                break
+            left, right = _SPLIT_LEFT_RE.fullmatch(cut, start), _SPLIT_RIGHT_RE.fullmatch(token)
+            if not left or not right or (word := _joined_word(left, right, cut[-1], words)) is None:
+                break
+            # The rest of the next line stays a line of its own.
+            line, lines[n] = f"{cut[:start]}{left['before']}{word}{right['rest']}", following[len(token):].lstrip()
+            if lines[n]:
+                break
+            n += 1
+        out.append(line)
+    return "\n".join(out)
 
 
 def tidy_text_layers(pages: list[PdfPage]) -> None:
@@ -372,38 +431,18 @@ def tidy_text_layers(pages: list[PdfPage]) -> None:
     """
     for page in pages:
         if page.engine == "pypdf":
-            page.text = _JOINED_LETTERS_RE.sub(lambda match: match[1].replace("_", ""), page.text)
-        page.text = _JOINED_SIGN_RE.sub(lambda match: unicodedata.normalize("NFKC", match[0]), page.text)
+            page.text = _NAMED_TOKEN_RE.sub(_letters_for_names, page.text)
+        page.text = page.text.translate(_JOINED_SIGNS)
     # Words seen whole somewhere in the document. The two halves of a split word are not words.
-    words = {word.lower() for page in pages for word in _WORD_RE.findall(_SPLIT_WORD_RE.sub(" ", page.text))}
-
-    def join(match: re.Match[str]) -> str:
-        first, hyphen, second, rest, line_ends = match.groups()
-        whole, hyphenated = f"{first}{second}", f"{first}-{second}"
-        left, right = first.lower(), second.lower()
-        if hyphen == "\u00ad" or whole.lower() in words:
-            word = whole
-        elif right in _CONJUNCTIONS and not rest.startswith("-"):
-            return match[0]
-        elif (
-            hyphenated.lower() in words
-            or not second[0].islower()
-            or left in _KEEP_HYPHEN_AFTER
-            or right in _KEEP_HYPHEN_BEFORE
-            or (len(right) <= 3 and len(rest) > 1 and rest.startswith("-"))  # state-of-the-art
-            or (min(len(left), len(right)) >= 4 and left in words and right in words)  # peer-reviewed
-        ):
-            word = hyphenated
-        else:
-            word = whole
-        return f"{word}{rest}" if line_ends is not None else f"{word}{rest}\n"
-
+    words = {word.lower() for page in pages for word in _WORD_RE.findall(_SPLIT_PLACE_RE.sub(" ", page.text))}
     for page in pages:
-        for _ in range(3):  # a long word can be split more than once
-            text = _SPLIT_WORD_RE.sub(join, page.text)
-            if text == page.text:
-                break
-            page.text = text
+        page.text = _join_split_words(page.text, words)
+
+
+def _letters_for_names(token: re.Match[str]) -> str:
+    text = _LETTERS_NAME_RE.sub(lambda name: name[0][1:].replace("_", ""), token[0])
+    # A path, an address or a formula has more of these signs than the names of the letters.
+    return token[0] if re.search(r"[/_@\\=]|\w\.\w", text) else text
 
 
 def read_pdf_pages(reader_cls: Any, content: bytes) -> list[PdfPage]:
