@@ -48,6 +48,7 @@ class Trace:
 
 
 PUBLIC_PROVIDER_ERROR_MESSAGE = "Provider request failed; check server logs for details."
+NO_PROVIDER_MESSAGE = "No provider configured. Please select an LLM provider."
 
 
 def is_provider_error_answer(answer: Any) -> bool:

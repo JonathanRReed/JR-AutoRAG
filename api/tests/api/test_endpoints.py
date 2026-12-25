@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import re
 import tempfile
 from pathlib import Path
 
@@ -518,7 +519,53 @@ def test_onboarding_demo_clear_respects_document_write_acl(
     assert container.document_store.get(protected_doc.id) is None
 
 
+class QuotingProvider:
+    """Stands in for a model that follows the prompt: quotes each whole sentence of the passages with its source number."""
+
+    async def chat(self, messages, **kwargs):
+        prompt = messages[-1]["content"]
+        if "### KNOWLEDGE BASE" not in prompt:
+            return ""
+        passages = prompt.split(":\n", 1)[1].split("\n\n### USER QUESTION:")[0]
+        number, lines = "", []
+        for line in passages.split("\n"):
+            if line.startswith("<<<"):
+                found = re.search(r"SOURCE \[(\d+)\]", line)
+                number = found.group(1) if found else number
+            elif line.strip():
+                lines += [
+                    f"{sentence[:-1]} [{number}]."
+                    for sentence in re.split(r"(?<=[.!?])\s+", line.strip())
+                    if sentence.endswith((".", "!", "?")) and len(sentence.split()) > 3
+                ]
+        return "\n".join(lines)
+
+    async def complete(self, prompt, **kwargs):
+        return await self.chat([{"role": "user", "content": prompt}])
+
+
+def _run_client_readiness(client: TestClient) -> tuple[dict, dict]:
+    assert client.post("/onboarding/demo/seed").status_code == 200
+    assert client.post("/evaluation/golden-sets/builtins").status_code == 200
+    run = client.post("/evaluation/batch/client_readiness")
+    assert run.status_code == 200
+    report = client.get("/install/report")
+    assert report.status_code == 200
+    evidence = {item["id"]: item for item in report.json()["evidence"]}
+    return run.json(), evidence["client_readiness_benchmark"]
+
+
+def test_client_readiness_is_not_met_without_a_model(client: TestClient) -> None:
+    run, evidence = _run_client_readiness(client)
+
+    assert run["audit"]["golden_set"]["answered_count"] == 0
+    assert run["retrieval_metrics"]["recall_at_k"] >= 0.70, "the search still ran"
+    assert evidence["status"] != "present"
+
+
 def test_demo_seed_supports_client_readiness_benchmark(client: TestClient) -> None:
+    container = app.dependency_overrides[get_container]()
+    container.orchestrator._provider = QuotingProvider()
     seed = client.post("/onboarding/demo/seed")
     assert seed.status_code == 200
 
@@ -529,6 +576,7 @@ def test_demo_seed_supports_client_readiness_benchmark(client: TestClient) -> No
     assert run.status_code == 200
     run_body = run.json()
     assert run_body["audit"]["golden_set"]["source_label_count"] == 9
+    assert run_body["audit"]["golden_set"]["answered_count"] == run_body["audit"]["golden_set"]["case_count"]
     # A later real corpus must not inherit this run's demo labels.
     stored = client.get("/evaluation/golden-sets/client_readiness").json()
     assert not any(case["expected_source_ids"] for case in stored)
