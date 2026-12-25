@@ -74,20 +74,21 @@ def _parts(text: str, start: int, end: int) -> list[str]:
 def _find_words(quote: _Line, page: _Line, tries: Iterator[int]) -> list[tuple[int, int]]:
     """Every place on a page with the same words as the quote. Two are enough to know it is not the only one.
 
-    A word that the page splits with a hyphen at the end of a line may be whole in the quote.
+    A word that the page splits with a hyphen at the end of a line may be whole in the quote. Some pages also
+    print gaps inside words ("walkin g"). In a long quote a few of these cannot point to another place.
     """
     found: list[tuple[int, int]] = []
     size = len(quote.letters)
+    allowed = size // 20 if size >= 40 else 0
     at = page.letters.find(quote.letters)
     while at >= 0 and len(found) < 2:
         if next(tries, None) is None:
             raise PDFEvidenceUnavailable("Citation is too much like the rest of the PDF")
         end = at + size
-        if (at == 0 or at in page.borders) and end in page.borders and all(
-            place + at in page.open_ends
+        if (at == 0 or at in page.borders) and end in page.borders and allowed >= sum(
+            (place in ours) != (place + at in theirs) and place + at not in page.open_ends
             for ours, theirs in ((quote.borders, page.borders), (quote.hyphens, page.hyphens))
             for place in range(1, size)
-            if (place in ours) != (place + at in theirs)
         ):
             found.append((at, end))
         at = page.letters.find(quote.letters, at + 1)
