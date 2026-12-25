@@ -1,7 +1,8 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { CONTENT_POLICY } from "./bundle";
-import { buildAssets, handler, type Asset } from "./serve";
+import { buildAssets, handler, start, type Asset } from "./serve";
+import { printedAddress } from "./web-host";
 
 let assets: Map<string, Asset>;
 let get: (path: string, encoding?: string) => Response;
@@ -76,5 +77,44 @@ describe("the production web server", () => {
   test("a missing file is a 404, not the page", () => {
     for (const path of ["/chunk-gone.js", "/HWC-Icon.png", "/__api/traces"]) expect(get(path).status).toBe(404);
     expect(get("/library").status).toBe(200);
+  });
+
+  test("the running server passes nothing on to the API", async () => {
+    let reached = 0;
+    const api = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { reached += 1; return new Response("{}"); } });
+    const saved = process.env.BUN_PUBLIC_API_BASE_URL;
+    process.env.BUN_PUBLIC_API_BASE_URL = `http://127.0.0.1:${api.port}`;
+    const web = start(assets, 0);
+    try {
+      for (const method of ["GET", "POST", "DELETE"]) {
+        const response = await fetch(`http://127.0.0.1:${web.port}/api/artifacts/status`, { method });
+        expect(response.status).toBe(404);
+      }
+      expect(reached).toBe(0);
+    } finally {
+      await Promise.all([web.stop(true), api.stop(true)]);
+      if (saved === undefined) delete process.env.BUN_PUBLIC_API_BASE_URL;
+      else process.env.BUN_PUBLIC_API_BASE_URL = saved;
+    }
+  });
+
+  test("it answers only this computer unless WEB_HOST names another address", async () => {
+    const saved = process.env.WEB_HOST;
+    const hostFor = async (value?: string) => {
+      if (value === undefined) delete process.env.WEB_HOST;
+      else process.env.WEB_HOST = value;
+      const web = start(assets, 0);
+      const result = [web.hostname, printedAddress(web).replace(String(web.port), "PORT")];
+      await web.stop(true);
+      return result;
+    };
+    try {
+      expect(await hostFor()).toEqual(["127.0.0.1", "http://localhost:PORT/"]);
+      expect(await hostFor(" ")).toEqual(["127.0.0.1", "http://localhost:PORT/"]);
+      expect(await hostFor("0.0.0.0")).toEqual(["0.0.0.0", "http://0.0.0.0:PORT/"]);
+    } finally {
+      if (saved === undefined) delete process.env.WEB_HOST;
+      else process.env.WEB_HOST = saved;
+    }
   });
 });
