@@ -137,7 +137,7 @@ done
 port="$(cat "${TMP_DIR}/port")"
 output_dir="${TMP_DIR}/evidence"
 doctor_json='{"product":"JR AutoRAG","summary":{"status":"warn","failed":0},"checks":[]}'
-install_smoke_output='install_smoke=pass api=200 web=200 proxy={"ok": true} same_origin={"profile": "Default"}'
+install_smoke_output='install_smoke=pass api=200 web=200 api_through_web=404 other_computers=closed'
 container_manifest_output='container_manifest=pass'
 research_check_output='research_architecture=pass checked_paths=32'
 secret_scan_output='secret_scan=pass'
