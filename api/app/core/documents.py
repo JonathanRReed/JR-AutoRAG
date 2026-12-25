@@ -216,18 +216,22 @@ class DocumentStore:
         return float(row["value"])
 
     def _touch_mutation(self) -> None:
-        conn = self._ensure_conn()
+        with self._ensure_conn():
+            changed_at = self._mark_changed()
+        self._last_refresh = changed_at
+
+    def _mark_changed(self) -> float:
+        """Tell other readers of the database that it changed. Runs inside the caller's transaction."""
         value = time.time()
-        with conn:
-            conn.execute(
-                """
-                INSERT INTO meta (key, value)
-                VALUES ('last_mutation', ?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value
-                """,
-                (value,),
-            )
-        self._last_refresh = value
+        self._ensure_conn().execute(
+            """
+            INSERT INTO meta (key, value)
+            VALUES ('last_mutation', ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """,
+            (value,),
+        )
+        return value
 
     def _refresh_if_needed(self) -> None:
         with self._lock:
@@ -334,7 +338,8 @@ class DocumentStore:
         updated_at = time.time()
         with self._conn:  # All of it or nothing: an open transaction would lock everyone else out.
             self._write_rows(doc, normalized, metadata_json, updated_at, replace_pdf, original_pdf)
-        self._touch_mutation()
+            changed_at = self._mark_changed()
+        self._last_refresh = changed_at
 
     def _write_rows(
         self, doc: Document, normalized: str, metadata_json: str, updated_at: float,

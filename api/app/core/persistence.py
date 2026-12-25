@@ -70,11 +70,17 @@ def read_saved_json(path: Path, check: Callable[[Any], dict[str, Any]]) -> dict[
     A file that is damaged, or that ``check`` refuses, is moved aside, so the
     next save does not write over what someone may still want to rescue.
     """
-    if not path.exists():
+    try:
+        saved = path.read_bytes()
+    except FileNotFoundError:
+        if path.is_symlink():  # The file is on a disk that is not connected.
+            raise
         return None
     try:
-        return check(json.loads(path.read_text(encoding="utf-8")))
+        return check(json.loads(saved.decode("utf-8")))
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        if path.exists() and path.read_bytes() != saved:  # Someone else has just moved it aside and saved a new one.
+            return read_saved_json(path, check)
         aside = path.with_name(f"{path.stem}.corrupt.{time.time_ns()}{path.suffix}")
         os.replace(path, aside)
         logger.warning("%s could not be read (%s). It was moved to %s, and a new one is started.", path, exc, aside)

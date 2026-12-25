@@ -50,6 +50,41 @@ def test_a_save_that_is_cut_off_leaves_the_old_file(tmp_path, monkeypatch, kind,
     assert [file.name for file in tmp_path.iterdir() if file.is_file()] == ["saved.json"]
 
 
+@stores
+def test_a_file_that_cannot_be_reached_is_not_taken_for_a_missing_one(tmp_path, kind, save, held):
+    folder = tmp_path / "data"
+    path = folder / "saved.json"
+    save(kind(path))
+    before = path.read_text()
+    folder.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            kind(path)
+    finally:
+        folder.chmod(0o755)
+    assert path.read_text() == before
+    link = tmp_path / "link.json"
+    link.symlink_to(tmp_path / "unplugged" / "saved.json")
+    with pytest.raises(FileNotFoundError):
+        kind(link)
+
+
+def test_a_file_saved_by_someone_else_meanwhile_is_not_moved_aside(tmp_path, monkeypatch):
+    path = tmp_path / "saved.json"
+    path.write_text("{bad")
+    real, done = json.loads, []
+
+    def loads(text):
+        if not done:
+            done.append(1)
+            GoldenSetStore(path).create_set("fresh", [GoldenTestCase("When is payday?")])
+        return real(text)
+
+    monkeypatch.setattr(json, "loads", loads)
+    assert set(GoldenSetStore(path)._sets) == {"fresh"}
+    assert len(list(tmp_path.glob("saved.corrupt.*"))) == 1
+
+
 @pytest.fixture
 def store(tmp_path):
     store = DocumentStore(tmp_path / "documents.db")
@@ -58,8 +93,9 @@ def store(tmp_path):
 
 
 def fail_on(store: DocumentStore, table: str) -> None:
+    event = "UPDATE" if table == "meta" else "DELETE"
     store._conn.execute(
-        f"CREATE TEMP TRIGGER fails BEFORE DELETE ON {table} BEGIN SELECT RAISE(ABORT, 'the disk says no'); END"
+        f"CREATE TEMP TRIGGER fails BEFORE {event} ON {table} BEGIN SELECT RAISE(ABORT, 'the disk says no'); END"
     )
     store._conn.commit()
 
@@ -68,7 +104,9 @@ def fail_on(store: DocumentStore, table: str) -> None:
     (lambda store, doc: store.delete(doc.id), "document_pdfs"),
     (lambda store, doc: store.clear(), "document_pdfs"),
     (lambda store, doc: store.add("Rules", "New text.", on_duplicate="replace"), "document_pdfs"),
-], ids=["delete", "clear", "replace"])
+    (lambda store, doc: store.add("Rules", "New text.", on_duplicate="replace"), "meta"),
+    (lambda store, doc: store.add("Third", "New text."), "meta"),
+], ids=["delete", "clear", "replace", "replace, the note for other readers", "add, the note for other readers"])
 def test_a_write_that_fails_half_way_changes_nothing_and_locks_nobody_out(tmp_path: Path, store, action, table):
     doc = store.add("Rules", "Old text.", original_pdf=b"%PDF-1.4 old")
     fail_on(store, table)

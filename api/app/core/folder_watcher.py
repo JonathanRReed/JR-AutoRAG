@@ -207,21 +207,51 @@ def _parse_watch_dirs(raw: str) -> list[Path]:
     return dirs
 
 
-def _gone_from_disk(root: Path, rel_paths: list[str], seen: set[str]) -> list[str]:
-    """The files that no longer exist. One that cannot be looked at may exist."""
-    renamed = {_same_name(rel) for rel in seen}
+def _folder_id(folder: Path) -> list[int]:
+    """Which folder this is. An empty folder left where a disk was mounted has another id."""
+    found = folder.stat()
+    return [found.st_dev, found.st_ino]
+
+
+def _gone_from_disk(root: Path, root_id: list[int], rel_paths: list[str]) -> list[str] | None:
+    """The files that no longer exist, or None if the folder went away meanwhile. One that cannot be looked at may exist."""
     gone = []
     for rel in rel_paths:
         try:
-            # On a disk that ignores case, the old name of a renamed file still finds it.
-            exists = not stat.S_ISDIR((root / rel).lstat().st_mode) and _same_name(rel) not in renamed
+            exists = not stat.S_ISDIR((root / rel).lstat().st_mode)
         except (FileNotFoundError, NotADirectoryError):
             exists = False
         except OSError:
             exists = True
         if not exists:
             gone.append(rel)
-    return gone
+    try:
+        # A disk that is unplugged takes all its files along, and none of them was deleted.
+        return gone if _folder_id(root) == root_id else None
+    except OSError:
+        return None
+
+
+def _respelled(root: Path, missing: list[str], new: list[str]) -> dict[str, str]:
+    """Files whose name changed only in capitals or in how accents are written: old path to new path."""
+    by_name: dict[str, list[str]] = {}
+    for rel in new:
+        by_name.setdefault(_same_name(rel), []).append(rel)
+    moved: dict[str, str] = {}
+    for old in missing:
+        found = by_name.get(_same_name(old), [])
+        if len(found) != 1:
+            continue
+        try:
+            # A disk that ignores case still finds the file under its old name.
+            same = os.path.samefile(root / old, root / found[0])
+        except FileNotFoundError:
+            same = True
+        except OSError:
+            same = False
+        if same:
+            moved[old] = found.pop()
+    return moved
 
 
 def _same_name(rel: str) -> str:
@@ -629,6 +659,7 @@ class _RootScanResult:
     ok: bool
     root_key: str
     root_name: str
+    root_id: list[int] = field(default_factory=list)
     files: dict[str, _DiscoveredFile] = field(default_factory=dict)
     skipped_unsafe: int = 0
     skipped_oversized: int = 0
@@ -656,6 +687,7 @@ class FolderWatcher:
         )
         self._manifest_path = manifest_path or data_path("watcher_manifest.json")
         self._manifest_roots: dict[str, dict[str, dict[str, Any]]] = {}
+        self._root_ids: dict[str, list[int]] = {}
         self._pending: dict[tuple[str, str], _PendingObservation] = {}
         self._failures: dict[tuple[str, str], _FailureRecord] = {}
         self._root_states: dict[str, _RootState] = {
@@ -701,6 +733,8 @@ class FolderWatcher:
                 }
             else:
                 self._manifest_roots = {}
+            ids = raw.get("root_ids") if isinstance(raw, dict) else None
+            self._root_ids = dict(ids) if isinstance(ids, dict) else {}
         except Exception as exc:
             logger.warning("Failed to load watcher manifest %s; starting fresh: %s", self._manifest_path, exc)
             self._manifest_roots = {}
@@ -710,6 +744,7 @@ class FolderWatcher:
             "version": self.MANIFEST_VERSION,
             "updated_at": datetime.now(UTC).isoformat(),
             "roots": self._manifest_roots,
+            "root_ids": self._root_ids,
         }
         _atomic_write_json(self._manifest_path, payload)
 
@@ -853,6 +888,7 @@ class FolderWatcher:
             for root_key in list(prune_keys):
                 if root_key in self._manifest_roots:
                     self._manifest_roots.pop(root_key, None)
+                    self._root_ids.pop(root_key, None)
                     manifest_changed = True
             if manifest_changed:
                 await run_in_threadpool(self._save_manifest)
@@ -948,6 +984,7 @@ class FolderWatcher:
                     warning=f"Watched path is not a directory: {configured_root}",
                 )
             resolved_root = configured_root.resolve(strict=True)
+            root_id = _folder_id(resolved_root)
             # Probe readability right away so unmounted/unreadable roots fail cleanly.
             with os.scandir(resolved_root) as probe:
                 list(probe)
@@ -1044,6 +1081,7 @@ class FolderWatcher:
             ok=True,
             root_key=root_key,
             root_name=root_name,
+            root_id=root_id,
             files=files,
             skipped_unsafe=skipped_unsafe,
             skipped_oversized=skipped_oversized,
@@ -1356,19 +1394,49 @@ class FolderWatcher:
                     if pending_key[0] == scan_result.root_key and pending_key[1] not in seen_rel_paths:
                         self._pending.pop(pending_key, None)
 
+                root_path = Path(scan_result.root_key)
+                not_seen = [rel for rel in root_manifest if rel not in seen_rel_paths]
+                respelled = await run_in_threadpool(
+                    _respelled, root_path, not_seen, [rel for rel in seen_rel_paths if rel not in root_manifest],
+                ) if not_seen else {}
+                for old_rel, new_rel in respelled.items():
+                    # Still the same document, with its access rule and its trust.
+                    root_manifest[new_rel] = root_manifest.pop(old_rel)
+                    not_seen.remove(old_rel)
+                    manifest_dirty = True
+
                 # Optionally delete documents whose files disappeared from a healthy root (batched).
                 # A file the scan passed over, such as one that grew too large, is still there and stays.
-                missing_paths = await run_in_threadpool(
-                    _gone_from_disk, Path(scan_result.root_key), [rel for rel in root_manifest if rel not in seen_rel_paths],
-                    seen_rel_paths,
-                ) if self._config.delete_missing else []
+                # A folder that shows none of its known files must be the very folder they were read from.
+                same_folder = (
+                    len(not_seen) < len(root_manifest) or not root_manifest
+                    or self._root_ids.get(scan_result.root_key) == scan_result.root_id
+                )
+                if same_folder and self._root_ids.get(scan_result.root_key) != scan_result.root_id:
+                    self._root_ids[scan_result.root_key] = scan_result.root_id
+                    manifest_dirty = True
+                missing_paths: list[str] | None = []
+                if self._config.delete_missing and not_seen:
+                    missing_paths = await run_in_threadpool(
+                        _gone_from_disk, root_path, scan_result.root_id, not_seen,
+                    ) if same_folder else None
+                if missing_paths is None:
+                    root_state.last_warning = (
+                        f"{configured_root} is empty or was replaced, so the documents read from it are kept. "
+                        "Its disk may not be connected. Delete them in the Library if you no longer need them."
+                    )
+                    warnings.append(root_state.last_warning)
+                    logger.warning(root_state.last_warning)
                 if missing_paths:
+                    still_used = {
+                        entry.get("document_id") for rel, entry in root_manifest.items() if rel not in missing_paths
+                    }
                     delete_batch: list[tuple[str, str]] = []
                     no_doc_id_paths: list[str] = []
                     for rel_posix in missing_paths:
                         entry = root_manifest.get(rel_posix)
                         doc_id = entry.get("document_id") if isinstance(entry, dict) else None
-                        if doc_id:
+                        if doc_id and doc_id not in still_used:
                             delete_batch.append((str(doc_id), rel_posix))
                         else:
                             no_doc_id_paths.append(rel_posix)

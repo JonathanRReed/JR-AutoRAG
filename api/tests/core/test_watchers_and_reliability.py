@@ -691,10 +691,107 @@ async def test_delete_missing_deletes_only_files_that_are_gone(isolated_env, tmp
     assert summary["deleted"] == 3
     assert titles() == {"grows.txt", "locked.txt", "sub/inner.txt"}
 
-    # A new name for the same file is one document, also on a disk that ignores case.
-    (root / "locked.txt").rename(root / "Locked.txt")
-    await watcher().scan_once(force=True)
-    assert titles() == {"grows.txt", "Locked.txt", "sub/inner.txt"}
+
+def _watcher(container: Any, root: Path, tmp_path: Path) -> FolderWatcher:
+    config = FolderWatcherConfig(watch_dirs=(root,), stability_seconds=0.0, delete_missing=True)
+    return FolderWatcher(container, config, manifest_path=tmp_path / "m.json", config_path=tmp_path / "c.json")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before the scan", "during the scan", "before the scan, by an older version"])
+@pytest.mark.parametrize("mount_point_left", [False, True])
+async def test_a_disk_that_is_unplugged_deletes_nothing(isolated_env, tmp_path: Path, monkeypatch, when, mount_point_left) -> None:
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "disk"
+    root.mkdir()
+    for name in ("a.txt", "b.txt"):
+        (root / name).write_text(f"Policy text in {name}.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    manifest = tmp_path / "m.json"
+    if "older" in when:
+        saved = json.loads(manifest.read_text())
+        del saved["root_ids"]
+        manifest.write_text(json.dumps(saved))
+
+    def unplug() -> None:
+        root.rename(tmp_path / "unplugged")
+        if mount_point_left:
+            root.mkdir()
+
+    real = folder_watcher._is_ignored_name
+
+    def unplug_first(name: str) -> bool:
+        if root.exists() and any(root.iterdir()):
+            unplug()
+        return real(name)
+
+    with monkeypatch.context() as patch:
+        if when == "during the scan":
+            patch.setattr(folder_watcher, "_is_ignored_name", unplug_first)
+        else:
+            unplug()
+        # Started again meanwhile: what it knows comes from the saved file.
+        summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert summary["deleted"] == 0
+    assert "disk" in " ".join(summary["warnings"])
+    assert len(container.document_store.list()) == 2
+
+    if mount_point_left:
+        root.rmdir()
+    (tmp_path / "unplugged").rename(root)
+    (root / "a.txt").unlink()
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert (summary["deleted"], [doc.title for doc in container.document_store.list()]) == (1, ["b.txt"])
+    # The last file of a folder that is still the same one can go as well.
+    (root / "b.txt").unlink()
+    assert (await _watcher(container, root, tmp_path).scan_once(force=True))["deleted"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_file_renamed_only_in_capitals_stays_the_same_document(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    from app.core.document_acl import get_acl_store
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "report.txt").write_text("The plan for spring.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    doc, = container.document_store.list()
+    rule = get_acl_store().get(doc.id)
+    rule.make_private()
+    rule.owner = "alice"
+    get_acl_store().set(rule)
+
+    (root / "report.txt").rename(root / "Report.txt")
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert (summary["deleted"], summary["failed"], summary["skipped_unchanged"]) == (0, 0, 1)
+    (root / "Report.txt").write_text("The new plan for summer.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    after, = container.document_store.list()
+    assert after.id == doc.id
+    assert "summer" in after.text
+    assert (get_acl_store().get(doc.id).owner, get_acl_store().get(doc.id).is_public) == ("alice", False)
+
+
+@pytest.mark.asyncio
+async def test_a_document_two_paths_point_to_goes_only_with_the_last_one(isolated_env, tmp_path: Path) -> None:
+    """An older version kept the old spelling of a renamed file beside the new one."""
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "report.txt").write_text("The plan for spring.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    doc, = container.document_store.list()
+    manifest = json.loads((tmp_path / "m.json").read_text())
+    entries, = manifest["roots"].values()
+    entries["old name.txt"] = dict(entries["report.txt"])
+    (tmp_path / "m.json").write_text(json.dumps(manifest))
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert [found.id for found in container.document_store.list()] == [doc.id]
+    entries, = json.loads((tmp_path / "m.json").read_text())["roots"].values()
+    assert list(entries) == ["report.txt"]
 
 
 @pytest.mark.asyncio
