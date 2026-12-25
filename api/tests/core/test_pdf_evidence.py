@@ -156,6 +156,8 @@ def test_only_the_same_words_are_marked():
                        ("They resign today.", "re-sign"), ("They re-sign today.", "resign")):
         with pytest.raises(PDFEvidenceUnavailable):
             on_page(pdf_bytes((page,)), text)
+    assert on_page(pdf_bytes(("The child began walkin g at the age of twelve months or so.",)),
+                   "The child began walking at the age of twelve months or so.") == 1
     assert on_page(pdf_bytes(("Step in to check.", "Walk into the room.")), "into") == 2
     assert on_page(pdf_bytes(("They re-sign today.", "They resign today.")), "resign") == 2
 
