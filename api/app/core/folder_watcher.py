@@ -85,6 +85,7 @@ DEFAULT_MAX_CONCURRENT = 2
 DEFAULT_MAX_FAILURES = 3
 DEFAULT_BASE_BACKOFF_SECONDS = 30.0
 MAX_BACKOFF_SECONDS = 3600.0
+REPLACED_WITHIN_SECONDS = 60.0
 
 MAX_WATCH_DIRS = 32
 MIN_INTERVAL_SECONDS = 0.1
@@ -256,6 +257,14 @@ def _may_be_there(path: Path) -> bool:
         return _is_there(path)
     except OSError:
         return True
+
+
+def _folder_is_there(root: Path, rel: str, read_from: Any) -> bool:
+    """Whether the folder that a missing file was in is still the same one, so that only the file went."""
+    try:
+        return _folder_id((root / rel).parent, {}) == read_from[len(_folders_above(rel)) - 1]
+    except (OSError, TypeError, IndexError):
+        return False
 
 
 def _respelled(root: Path, missing: list[str], new: list[str]) -> dict[str, str]:
@@ -1152,6 +1161,14 @@ class FolderWatcher:
         document from other bytes that this file must not write over. The title stays taken until it is given back.
         """
         store = self._container.document_store
+        # A folder that was moved and added again. Its titles change when the number of watched folders does.
+        for known in store.list():
+            if (
+                (known.metadata.get("file_bytes_sha256"), known.metadata.get("watch_relative_path")) == (file_sha256, candidate.rel_posix)
+                and known.metadata.get("watch_source") == "folder_watcher"
+                and not self._paths_of({known.id})
+            ):
+                return known.title, known.id, None
         plain = self._compute_title(candidate)
         taken = store.get_by_title(plain)
         if taken is not None and taken.metadata.get("watch_source") != "folder_watcher":
@@ -1272,6 +1289,8 @@ class FolderWatcher:
             and _same_place(existing_entry.get("folders"), candidate.folders)
             # An edit is newer. An older file may be from another disk with the same ID.
             and candidate.mtime_ns >= existing_entry.get("mtime_ns", 0)
+            # A name that was free for a while may be used for something else, such as the next scan.pdf.
+            and time.time() - existing_entry.get("gone_since", time.time()) < REPLACED_WITHIN_SECONDS
             and not self._is_of_another_file(known.id, verified_path)
         )
         title, same_bytes, beside = self._find_title(candidate, file_sha256)
@@ -1440,6 +1459,7 @@ class FolderWatcher:
                     if entry is None or (entry.get("size"), entry.get("mtime_ns")) != (candidate.size, candidate.mtime_ns):
                         continue
                     if entry.pop("missing", False):
+                        entry.pop("gone_since", None)
                         found.add(entry["document_id"])
                         manifest_dirty = True
                     if entry.get("folders") == candidate.folders:
@@ -1463,15 +1483,24 @@ class FolderWatcher:
                     gone = await run_in_threadpool(
                         lambda paths=not_seen, root=root_path: {rel for rel in paths if not _may_be_there(root / rel)}
                     )
+                    alone = await run_in_threadpool(
+                        lambda paths=gone, root=root_path, entries=root_manifest: {
+                            rel for rel in paths
+                            if not entries[rel].get("missing") and _folder_is_there(root, rel, entries[rel].get("folders"))
+                        }
+                    )
                     seen_names = {_same_name(rel).casefold() for rel in seen_rel_paths}
                     gone |= {rel for rel in not_seen if _same_name(rel).casefold() in seen_names}  # Another file has the name now.
                     for rel in not_seen:
                         entry = root_manifest[rel]
                         if rel not in gone and entry.pop("missing", False):
+                            entry.pop("gone_since", None)
                             found.add(entry["document_id"])
                             manifest_dirty = True
                         elif rel in gone and not entry.get("missing"):
                             entry["missing"] = manifest_dirty = True
+                            if rel in alone:
+                                entry["gone_since"] = time.time()
                     no_file = {str(root_manifest[rel].get("document_id") or "") for rel in gone}
                     left = await run_in_threadpool(self._existing_doc_ids_sync, no_file)
                     left -= await run_in_threadpool(self._with_a_file, left)
@@ -1675,7 +1704,16 @@ class FolderWatcher:
                     logger.warning(" ".join(notes))
                     warnings.extend(notes)
                     root_state.last_warning = " ".join(filter(None, [root_state.last_warning, *notes]))
-            marked = await run_in_threadpool(self._mark_missing_sync, found, missing - found)
+            try:
+                marked = await run_in_threadpool(self._mark_missing_sync, found, missing - found)
+            except Exception as exc:
+                marked = 0
+                for entries in self._manifest_roots.values():
+                    for entry in entries.values():
+                        if entry.get("document_id") in found:
+                            entry["missing"] = True  # so that the next scan tries again
+                warnings.append(f'Could not update the "File not found" marks: {exc}')
+                logger.warning(warnings[-1])
 
             if manifest_dirty:
                 await run_in_threadpool(self._save_manifest)

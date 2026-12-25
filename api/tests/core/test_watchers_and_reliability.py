@@ -8,6 +8,7 @@ import dataclasses
 import io
 import json
 import shutil
+import time
 import sys
 import os
 import threading
@@ -1139,6 +1140,92 @@ async def test_a_scan_that_meets_a_folder_while_its_files_are_replaced(isolated_
     after, = container.document_store.list()
     rule = get_acl_store().get(before.id)
     assert (after.id, rule.owner, rule.is_public) == (before.id, "alice", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("away_for", "both_kept"), [(20, False), (600, True)])
+async def test_a_name_that_was_free_for_a_while_may_belong_to_another_file(
+    isolated_env, tmp_path: Path, monkeypatch, away_for, both_kept
+) -> None:
+    """A scanner calls every page scan.txt. The first one's document may be all that is left of it."""
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "scan.txt").write_text("The rent contract.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (root / "scan.txt").unlink()
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    now = time.time
+    monkeypatch.setattr(folder_watcher.time, "time", lambda: now() + away_for)
+    (root / "scan.txt").write_text("A recipe for soup.", encoding="utf-8")
+    for _ in range(2):
+        await _watcher(container, root, tmp_path).scan_once(force=True)
+        if both_kept:
+            assert _texts(container) == {"scan.txt": "The rent contract.", "scan.txt (2)": "A recipe for soup."}
+            assert _not_found(container) == ["scan.txt"]
+        else:
+            assert (_texts(container), _not_found(container)) == ({"scan.txt": "A recipe for soup."}, [])
+
+
+@pytest.mark.asyncio
+async def test_a_folder_that_is_added_again_from_a_new_disk_keeps_its_documents(isolated_env, tmp_path: Path) -> None:
+    """Also when another folder was added meanwhile, which changes the titles that new files get."""
+    from app.core.document_acl import get_acl_store
+
+    _, container, _, _ = isolated_env
+    first, second = tmp_path / "A", tmp_path / "B"
+    for folder in (first, second):
+        folder.mkdir()
+        (folder / "0.txt").write_text(f"Text in {folder.name}.", encoding="utf-8")
+    await _watcher(container, first, tmp_path).scan_once(force=True)
+    document, = container.document_store.list()
+    rule = get_acl_store().get(document.id)
+    rule.make_private()
+    rule.owner = "alice"
+    get_acl_store().set(rule)
+
+    watcher = _watcher(container, first, tmp_path)
+    watcher._config = replace(watcher._config, watch_dirs=(first, second))
+    await watcher.scan_once(force=True)
+    expected = {"0.txt": "Text in A.", "B/0.txt": "Text in B."}
+    assert _texts(container) == expected
+    await watcher.remove_watch_dir(str(first))
+    shutil.copytree(first, tmp_path / "new disk")
+    shutil.rmtree(first)
+    (tmp_path / "new disk").rename(first)
+    watcher._config = replace(watcher._config, watch_dirs=(first, second))
+    await watcher.scan_once(force=True)
+    assert (_texts(container), _not_found(container)) == (expected, [])
+    (first / "0.txt").write_text("New text in A.", encoding="utf-8")
+    await watcher.scan_once(force=True)
+    assert _texts(container) == {**expected, "0.txt": "New text in A."}
+    rule = get_acl_store().get(document.id)
+    assert (rule.owner, rule.is_public) == ("alice", False)
+
+
+@pytest.mark.asyncio
+async def test_a_mark_that_could_not_be_cleared_is_cleared_by_the_next_scan(isolated_env, tmp_path: Path, monkeypatch) -> None:
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "a.txt").write_text("Text.", encoding="utf-8")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (root / "a.txt").rename(tmp_path / "a.txt")
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (tmp_path / "a.txt").rename(root / "a.txt")
+
+    def locked(*args):
+        raise RuntimeError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(container.document_store, "update_metadata_fields", locked)
+        summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert "database is locked" in " ".join(summary["warnings"])
+    assert _not_found(container) == ["a.txt"]
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert _not_found(container) == []
 
 
 @pytest.mark.asyncio
