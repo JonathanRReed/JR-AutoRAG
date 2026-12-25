@@ -6,19 +6,21 @@ import { useRequestOwner } from "@/lib/use-request-owner";
 type SavedKey = { name: string; used_by: string[]; saved: boolean; from_environment: boolean };
 
 /** The provider keys this server holds, by name, and the one way to remove them. */
-export function SavedProviderKeys({ apiBaseUrl, apiKey, isConnected, saving }: {
+export function SavedProviderKeys({ apiBaseUrl, apiKey, isConnected, saving, onRemoved }: {
   apiBaseUrl: string;
   apiKey: string;
   isConnected: boolean;
   /** A save may add a key, so the list is read again when it ends. */
   saving: boolean;
+  /** The page may still hold a copy that came from an older config.json. */
+  onRemoved?: (providers: string[]) => void;
 }) {
   const requests = useRequestOwner(apiBaseUrl, apiKey);
   const [keys, setKeys] = useState<SavedKey[]>([]);
   const [removing, setRemoving] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const send = async (path: string, method: "GET" | "DELETE") => {
+  const send = async (path: string, method: "GET" | "DELETE", removed?: SavedKey) => {
     const operation = requests.start("provider-keys");
     try {
       const response = await operation.fetch(buildApiUrl(apiBaseUrl, path), {
@@ -26,8 +28,10 @@ export function SavedProviderKeys({ apiBaseUrl, apiKey, isConnected, saving }: {
         headers: apiKey.trim() ? { "X-API-Key": apiKey.trim() } : undefined,
       });
       const body = await operation.json<SavedKey[] | { detail?: string }>(response);
-      if (Array.isArray(body)) setKeys(body);
-      else if (method === "DELETE") setError(body.detail ?? "The key could not be removed.");
+      if (Array.isArray(body)) {
+        setKeys(body);
+        if (removed) onRemoved?.(removed.used_by);
+      } else if (method === "DELETE") setError(body.detail ?? "The key could not be removed.");
     } catch {
       if (operation.current() && method === "DELETE") setError("The API did not answer, so the key may still be saved.");
     } finally {
@@ -44,7 +48,7 @@ export function SavedProviderKeys({ apiBaseUrl, apiKey, isConnected, saving }: {
     if (!window.confirm(`Remove the saved key ${key.name}?${users}`)) return;
     setError(null);
     setRemoving(key.name);
-    await send(`/config/provider-keys/${encodeURIComponent(key.name)}`, "DELETE");
+    await send(`/config/provider-keys/${encodeURIComponent(key.name)}`, "DELETE", key);
     setRemoving(null);
   };
 

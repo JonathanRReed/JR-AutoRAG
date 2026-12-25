@@ -76,6 +76,15 @@ class ProviderKeyNotSavedError(RuntimeError):
         )
 
 
+class OldKeyWouldBeLostError(RuntimeError):
+    def __init__(self, key_name: str) -> None:
+        super().__init__(
+            f"Nothing was saved. {key_name} is still in config.json, because secure storage does not work on this "
+            "computer, and this change would delete it. If you no longer need it, remove it under Saved keys first. "
+            f"To keep it, set {key_name} as an environment variable before you remove it."
+        )
+
+
 def _providers(cfg: AppConfig) -> Iterator[ProviderConfig]:
     """The active provider and the one in every saved profile."""
     for provider in (cfg.provider, *(profile.provider for profile in cfg.provider_profiles)):
@@ -168,6 +177,9 @@ class ServiceContainer:
         from .state import set_orchestrator
         set_orchestrator(self.orchestrator)
 
+    # Keys that are deleted but that the running provider may still hold.
+    _keys_half_removed: frozenset[str] = frozenset()
+
     def _sanitize_config(
         self,
         cfg: AppConfig,
@@ -189,6 +201,15 @@ class ServiceContainer:
         for name, _, key in keys_in(existing or cfg):
             if key not in left_over.setdefault(name, []):
                 left_over[name].append(key)
+
+        # An old key typed again is the one to keep.
+        chosen: set[str] = set()
+        for provider in _providers(cfg):
+            name = _infer_secret_key_name(provider.name, str(provider.base_url))
+            old = left_over.get(name, [])
+            if name not in chosen and (key := (provider.api_key or "").strip()) in old:
+                old.insert(0, old.pop(old.index(key)))
+            chosen.add(name)
 
         typed: set[str] = set()
         for name, provider, key in keys_in(cfg):
@@ -215,6 +236,10 @@ class ServiceContainer:
             else:
                 if len(keys) > 1:
                     logger.warning("config.json held %d different keys for %s. Only the first was kept.", len(keys), name)
+
+        # Only the provider that uses a key can carry it in the file.
+        if lost := sorted(kept_in_file - chosen):
+            raise OldKeyWouldBeLostError(lost[0])
 
         def without_stored_key(provider: ProviderConfig | None) -> ProviderConfig | None:
             if provider is None:
@@ -250,6 +275,8 @@ class ServiceContainer:
         from .core.secrets_vault import get_secrets_vault
 
         vault = get_secrets_vault()
+        # The running provider still holds a key whose removal failed half-way.
+        still_held = self._keys_half_removed
         used_by: dict[str, set[str]] = {}
         in_config: set[str] = set()
         cfg = self.config_store.read()
@@ -264,10 +291,10 @@ class ServiceContainer:
             {
                 "name": name,
                 "used_by": sorted(used_by.get(name, ())),
-                "saved": name in in_config or vault.is_saved(name),
+                "saved": name in in_config or name in still_held or vault.is_saved(name),
                 "from_environment": bool(os.environ.get(name)),
             }
-            for name in sorted({*vault.list_keys(), *vault.KNOWN_SECRETS, *used_by})
+            for name in sorted({*vault.list_keys(), *vault.KNOWN_SECRETS, *used_by, *still_held})
         ]
         return [row for row in rows if row["saved"] or (row["from_environment"] and row["used_by"])]
 
@@ -299,6 +326,8 @@ class ServiceContainer:
                 for profile in cfg.provider_profiles
             ],
         })
+        # Listed until this has worked, so a removal that fails here can be tried again.
+        self._keys_half_removed |= {name}
         # Builds the provider again, so the running one lets go of the key too.
         self.apply_config(cleaned, persist=lambda: self.config_store.write(cleaned))
         return True
@@ -416,6 +445,7 @@ class ServiceContainer:
         # cannot be undone, so they wait until every step has succeeded.
         self.orchestrator.apply_screening_inputs(previous_screening_policy)
         self.local_first.refresh(cfg)
+        self._keys_half_removed = frozenset()
         return stored
 
     def _config_snapshot(self) -> dict:

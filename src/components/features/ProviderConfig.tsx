@@ -243,6 +243,17 @@ export function ProviderConfig({
     );
   };
 
+  // Otherwise the next save would send a key that was just removed.
+  const forgetKeys = (providers: string[]) => {
+    const withoutKey = <P extends ProviderConfigType | null | undefined>(provider: P): P =>
+      provider && providers.includes(provider.name) ? { ...provider, api_key: null } : provider;
+    setConfig(cfg => cfg && {
+      ...cfg,
+      provider: withoutKey(cfg.provider),
+      provider_profiles: cfg.provider_profiles?.map(profile => ({ ...profile, provider: withoutKey(profile.provider) })),
+    });
+  };
+
   return (
     <Card className="overflow-hidden border-border/70">
       <CardHeader>
@@ -406,7 +417,7 @@ export function ProviderConfig({
               />
             </form>
 
-            <SavedProviderKeys apiBaseUrl={apiBaseUrl} apiKey={apiKey} isConnected={isConnected} saving={isSavingConfig} />
+            <SavedProviderKeys apiBaseUrl={apiBaseUrl} apiKey={apiKey} isConnected={isConnected} saving={isSavingConfig} onRemoved={forgetKeys} />
 
             {config?.data_policy && (
               <>

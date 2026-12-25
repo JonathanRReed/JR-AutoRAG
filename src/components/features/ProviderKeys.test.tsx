@@ -20,6 +20,7 @@ const { createRoot } = await (async () => {
 })();
 const { ProviderCarousel } = await import("./ProviderCarousel");
 const { SavedProviderKeys } = await import("./SavedProviderKeys");
+const { ProviderConfig } = await import("./ProviderConfig");
 type AppConfig = import("@/types").AppConfig;
 
 const API = "http://api.test";
@@ -150,6 +151,45 @@ describe("saved keys", () => {
     await click("Remove saved key OPENAI_API_KEY");
     expect(requests.at(-1)).toEqual({ method: "DELETE", path: "/config/provider-keys/OPENAI_API_KEY", key: "admin-key" });
     expect(container.textContent).not.toContain("OPENAI_API_KEY");
+  });
+
+  test("the settings page forgets its own copy, so the next save cannot bring the key back", async () => {
+    const old = { name: "OpenAI", base_url: "https://api.openai.com/v1", api_key: "sk-from-an-old-file" };
+    let page = {
+      provider: old,
+      provider_profiles: [
+        { name: "work", provider: old },
+        { name: "home", provider: { name: "House", base_url: "https://models.example.org/v1", api_key: "sk-house" } },
+      ],
+    } as unknown as AppConfig;
+    let failed = false;
+    respond = (method, path) => {
+      if (!path.endsWith("/provider-keys") && method !== "DELETE") return Response.json([]);
+      if (method === "DELETE" && failed) return Response.json({ detail: "locked" }, { status: 500 });
+      return Response.json(method === "DELETE" ? [] : [openai]);
+    };
+    window.confirm = () => true;
+    const settings = () => createElement(ProviderConfig, {
+      config: page,
+      setConfig: (update: unknown) => { page = (typeof update === "function" ? update(page) : update) as AppConfig; },
+      apiBaseUrl: API,
+      apiKey: "admin-key",
+      isConnected: true,
+      isSavingConfig: false,
+      modelOptions: [],
+      selectedProfile: "work",
+      newProfileName: "",
+    } as unknown as Parameters<typeof ProviderConfig>[0]);
+    await render(settings());
+
+    failed = true;
+    await click("Remove saved key OPENAI_API_KEY");
+    expect(page.provider?.api_key).toBe("sk-from-an-old-file");
+
+    failed = false;
+    await click("Remove saved key OPENAI_API_KEY");
+    expect(JSON.stringify(page)).not.toContain("sk-from-an-old-file");
+    expect(page.provider_profiles[1]!.provider.api_key).toBe("sk-house");
   });
 
   test("keeps the key in the list and says so when removing failed", async () => {

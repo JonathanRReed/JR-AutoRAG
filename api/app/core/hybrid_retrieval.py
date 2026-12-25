@@ -855,6 +855,12 @@ class HybridRetrievalEngine:
             self.build()
             return True
 
+        # A document added while the model was missing drops every vector.
+        model_is_back = previous_models["_embedder"] is None and self._embedder is not None
+        if model_is_back and rebuild is not False and self._chunks and self._embeddings is None:
+            self.build()
+            return True
+
         if raptor_enabled and self._chunks:
             self._rebuild_trees_parallel()
 

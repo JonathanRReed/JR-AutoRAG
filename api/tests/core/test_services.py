@@ -215,4 +215,5 @@ def test_prepare_config_for_storage_does_not_move_plaintext_fallback_to_changed_
 
         assert result.provider is not None
         assert result.provider.api_key is None
-        mock_vault.set.assert_not_called()
+        # Kept under its own name, for the address it belongs to. The new address does not get it.
+        mock_vault.set.assert_called_once_with("OPENAI_API_KEY", "old-key-fallback")

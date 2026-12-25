@@ -3,6 +3,7 @@
 import asyncio
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -42,9 +43,13 @@ def keys(tmp_path, monkeypatch):
     container.running = None
 
     def apply_config(cfg, persist=None):
-        # What the real one does with a key: build the provider from the config, then save.
-        container.running = ProviderFactory().build(cfg.provider)
-        return persist() if persist else cfg
+        # What the real one does with a key: build the provider from the config, save, and
+        # keep the old provider when the save fails.
+        provider = ProviderFactory().build(cfg.provider)
+        stored = persist() if persist else cfg
+        container.running = provider
+        container._keys_half_removed = frozenset()
+        return stored
 
     container.apply_config = apply_config
     app = FastAPI()
@@ -227,6 +232,73 @@ def test_an_old_key_is_kept_when_another_provider_is_chosen(keys):
     assert keys.save({**HOUSE, "api_key": "house-secret"}).status_code == 200
     assert keys.vault.get("OPENAI_API_KEY") == "sk-old"
     assert "sk-old" not in keys.file()
+
+
+def test_a_change_that_would_lose_an_old_key_is_refused_while_storage_is_broken(keys, monkeypatch):
+    keys.container.config_store.write(with_profile("sk-old", "sk-old"))
+    before = keys.file()
+    ollama = {"name": "Ollama", "base_url": "http://127.0.0.1:9"}
+    with monkeypatch.context() as broken:
+        break_storage(broken)
+        # Writing config.json still works; only secure storage is broken.
+        broken.setattr(keys.container.config_store, "write", lambda cfg: pytest.fail("the key would be gone"))
+        refused = keys.save(ollama)
+    assert refused.status_code == 400
+    assert "OPENAI_API_KEY is still in config.json" in refused.json()["detail"]
+    assert "sk-old" not in refused.text
+    assert keys.file() == before
+
+    with monkeypatch.context() as broken:
+        broken.setattr(keys.vault, "_vault", None)
+        assert keys.client.delete("/config/provider-keys/OPENAI_API_KEY").json() == []
+        assert keys.save(ollama).status_code == 200, "the way out that the message names works"
+
+
+def test_a_removal_that_failed_half_way_can_be_tried_again(keys, monkeypatch):
+    assert keys.save({**OPENAI, "api_key": "sk-secret"}).status_code == 200
+    with monkeypatch.context() as full_disk:
+        full_disk.setattr(
+            keys.container.config_store, "write", lambda cfg: (_ for _ in ()).throw(OSError("No space left on device"))
+        )
+        assert keys.client.delete("/config/provider-keys/OPENAI_API_KEY").status_code == 500
+    assert keys.container.running.api_key == "sk-secret"
+    assert [row["name"] for row in keys.client.get("/config/provider-keys").json()] == ["OPENAI_API_KEY"]
+
+    again = keys.client.delete("/config/provider-keys/OPENAI_API_KEY")
+    assert (again.status_code, again.json()) == (200, [])
+    assert keys.container.running.api_key is None
+
+
+def test_typing_the_second_of_two_old_keys_keeps_that_one(keys):
+    keys.container.config_store.write(with_profile("sk-active", "sk-profile"))
+    profiles = [{"name": "work", "provider": {**OPENAI, "api_key": "sk-profile"}}]
+    assert keys.save({**OPENAI, "api_key": "sk-profile"}, provider_profiles=profiles).status_code == 200
+    assert keys.vault.get("OPENAI_API_KEY") == "sk-profile"
+
+
+def test_search_by_meaning_comes_back_with_the_key(tmp_path, monkeypatch):
+    class Embedder:
+        def encode(self, texts, **kwargs):
+            return np.ones((len(texts), 4), dtype=np.float32)
+
+    available = True
+    monkeypatch.setattr(HybridRetrievalEngine, "_init_models", lambda self: setattr(
+        self, "_embedder", Embedder() if available else None))
+    store = DocumentStore(tmp_path / "documents.db")
+    config = HybridConfig(embedding_model="text-embedding-3-large", use_reranking=False)
+    engine = HybridRetrievalEngine(store, config, persist_path=None)
+    store.add(title="One", text="Payroll questions go to the service desk.")
+    engine.build()
+    assert engine._embeddings is not None
+
+    available = False
+    engine.reconfigure(config)
+    engine.index_documents([store.add(title="Two", text="Trains are booked at the travel desk.")])
+    assert engine._embeddings is None
+
+    available = True
+    engine.reconfigure(config)
+    assert len(engine._embeddings) == len(engine._chunks) == 2
 
 
 def test_search_lets_go_of_a_removed_openai_key(keys, monkeypatch, tmp_path):
