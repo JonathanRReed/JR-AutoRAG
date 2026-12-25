@@ -32,6 +32,10 @@ _CLOUD_MODEL_RE = re.compile(r"[:-]cloud(?![a-z0-9])", re.IGNORECASE)
 SMALLEST_PAGE = 50  # pixels. At the usual 200 dots per inch this is a quarter of an inch.
 MAX_RENDER_PIXELS = 2200  # caps a giant page (e.g. 14,400 pt) while keeping ~200 DPI for Letter/A4
 PAGE_TIMEOUT_SECONDS = 30.0
+# A dense page on a slow computer takes longer. It gets a second try once the other pages are read, as long as the
+# file has time left. No second try starts unless more than this much stays over for the rest of the reading.
+SLOW_PAGE_SECONDS = 150.0
+KEPT_FOR_THE_REST_SECONDS = 60.0
 MODEL_TIMEOUT_SECONDS = 90.0  # a model on this computer needs longer for a page than Tesseract
 PDF_TIMEOUT_SECONDS = 15 * 60.0
 convert_from_bytes: Any = _UNLOADED
@@ -505,6 +509,7 @@ class OCRRouter:
             if not pages:
                 count = _count_pages(session.temp_pdf.path, timeout=session.page_timeout_remaining())
                 pages = [PdfPage(number, failed=True) for number in range(1, count + 1)]
+            slow: list[tuple[PdfPage, list[OCRPage]]] = []
             for page in pages:
                 if needs_ocr(
                     page,
@@ -514,9 +519,20 @@ class OCRRouter:
                     if session.remaining() <= 0 or self._render_unavailable:
                         self._mark_unread(page)
                     else:
-                        self._read_page(page, session)
+                        results, in_time = self._read_picture(page, session, self._backends())
+                        if in_time or any(map(is_usable_ocr, results)):
+                            self._settle(page, results)
+                        else:
+                            slow.append((page, results))
                 elif not page.text.strip():
                     page.state = "blank"
+            for page, results in slow:
+                usual, left = session.page_timeout, session.remaining() - KEPT_FOR_THE_REST_SECONDS
+                if left > usual:
+                    session.page_timeout = min(SLOW_PAGE_SECONDS, left)
+                    results = results + self._read_picture(page, session, ["ocr.local.tesseract"])[0]
+                    session.page_timeout = usual
+                self._settle(page, results)
             return pages
 
     def _backends(self) -> list[str]:
@@ -536,11 +552,13 @@ class OCRRouter:
         if is_garbled(page.text):
             page.text = ""
 
-    def _read_page(self, page: PdfPage, session: PdfReadSession) -> None:
+    def _read_picture(self, page: PdfPage, session: PdfReadSession, backends: list[str]) -> tuple[list[OCRPage], bool]:
+        """What the readers saw on the page, and whether Tesseract finished in time."""
         results: list[OCRPage] = []
+        in_time = True
         image: Any = None
         try:
-            for backend_id in self._backends():
+            for backend_id in backends:
                 if session.remaining() <= 0 or self._render_unavailable:
                     break
                 provider = self._providers.get(backend_id)
@@ -572,14 +590,15 @@ class OCRRouter:
                 except OCRUnavailable as exc:
                     logger.warning("%s stopped: %s", backend_id, exc)
                     provider.max_pages = 0
-                except Exception:
+                except Exception as exc:
+                    in_time = in_time and not (backend_id == "ocr.local.tesseract" and _is_timeout_error(exc))
                     logger.info("%s could not read page %d", backend_id, page.number, exc_info=True)
                 if self._settings.policy != OCRPolicy.HYBRID and results and is_usable_ocr(results[-1]):
                     break
         finally:
             if image is not None:
                 image.close()
-        self._settle(page, results)
+        return results, in_time
 
     def _settle(self, page: PdfPage, results: list[OCRPage]) -> None:
         """Keep the better of the text layer and what was read from the picture."""
