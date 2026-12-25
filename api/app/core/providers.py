@@ -555,13 +555,18 @@ class OllamaProvider(_HTTPProvider):
     def _controls(self, kwargs: dict[str, Any], text: Iterable[Any]) -> dict[str, Any]:
         """Generation controls, with a window that holds the prompt and room for the answer.
 
-        Sizes go up in steps, because Ollama reloads the model when the size changes.
+        Sends the chosen window whenever the prompt and answer fit in it; only
+        steps up when they do not, because Ollama cuts off a longer prompt silently.
         """
         if self.context_window and kwargs.get("num_ctx") is None:
             # Bytes, not letters: one Chinese letter is about a token, three English ones are.
             needed = sum(len(str(part).encode()) for part in text) // 3 + 1024
-            steps = -(-max(self.context_window, needed) // CONTEXT_STEP)
-            kwargs = {**kwargs, "num_ctx": steps * CONTEXT_STEP}
+            if needed <= self.context_window:
+                num_ctx = self.context_window
+            else:
+                steps = -(-needed // CONTEXT_STEP)
+                num_ctx = steps * CONTEXT_STEP
+            kwargs = {**kwargs, "num_ctx": num_ctx}
         return _ollama_generation_controls(kwargs)
 
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:

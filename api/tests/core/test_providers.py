@@ -131,6 +131,11 @@ async def test_ollama_is_told_a_window_that_holds_the_prompt():
         return json.loads(chat.calls.last.request.content).get("options", {}).get("num_ctx")
 
     assert await window("hello") is None, "left to the server when no size is set"
+    provider.context_window = 2048
+    assert await window("hello") == 2048
+    assert await window("word " * 1500) == 4096
+    provider.context_window = 6000
+    assert await window("hello") == 6000
     provider.context_window = 4096
     assert await window("hello") == 4096
     assert await window("word " * 4000) == 8192

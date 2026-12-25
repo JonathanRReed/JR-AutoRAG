@@ -2382,6 +2382,40 @@ class Orchestrator:
             }
         return shown, passages, citations
 
+    def _fit_earlier_turns(
+        self,
+        req: AnswerRequest,
+        required_bytes: int,
+    ) -> tuple[str | None, list[dict[str, str]], int]:
+        """Keep the newest whole history turns and memory within a quarter of the context budget."""
+        max_tokens = getattr(getattr(self._config, "retrieval", None), "max_context_tokens", 4096)
+        budget_bytes = max(0, int(max_tokens)) * CHARS_PER_TOKEN
+        remaining = max(0, budget_bytes - required_bytes)
+        history_room = min(budget_bytes // 4, remaining)
+
+        eligible = [
+            {"role": turn["role"], "content": turn["content"]}
+            for turn in req.history or []
+            if turn.get("role") in ("user", "assistant") and turn.get("content")
+        ]
+        kept_reversed: list[dict[str, str]] = []
+        used = 0
+        for turn in reversed(eligible):
+            size = len(turn["content"].encode())
+            if used + size > history_room:
+                break
+            kept_reversed.append(turn)
+            used += size
+        kept_turns = list(reversed(kept_reversed))
+        omitted = len(eligible) - len(kept_turns)
+
+        memory_text: str | None = None
+        if req.memory_context:
+            mem_size = len(req.memory_context.encode())
+            if used + mem_size <= history_room:
+                memory_text = req.memory_context
+        return memory_text, kept_turns, omitted
+
     async def _answer_from_evidence(
         self, req: AnswerRequest, passages: list[dict], sources_disagree: bool
     ) -> tuple[str, dict[str, Any]]:
@@ -2401,10 +2435,9 @@ class Orchestrator:
                 req.redactor.register(answer)
             return answer, details
 
-        messages = [{
-            "role": "system",
-            "content": system_prompt(boundary, datamark_unverified=datamark, sources_disagree=sources_disagree),
-        }]
+        sys_text = system_prompt(boundary, datamark_unverified=datamark, sources_disagree=sources_disagree)
+        usr_text = user_prompt(req.query, evidence)
+        messages = [{"role": "system", "content": sys_text}]
         # History and memory were accepted under the screening the request
         # started with. If it moved since, neither is sent, and the response
         # and the trace say so.
@@ -2416,15 +2449,19 @@ class Orchestrator:
                 report.history_turns_withheld += sum(turn.get("role") == "assistant" for turn in req.history)
             else:
                 report.history_sent = True
+        turns_omitted = 0
         if not screening_moved:
-            if req.memory_context:
-                messages.append({"role": "system", "content": req.memory_context})
-            messages.extend(
-                {"role": turn["role"], "content": turn["content"]} for turn in req.history or []
-                if turn.get("role") in ("user", "assistant") and turn.get("content")
-            )
-        messages.append({"role": "user", "content": user_prompt(req.query, evidence)})
-        return await self._write(req, messages, {"num_citations": len(passages), "mode": "standard"})
+            required_bytes = len(sys_text.encode()) + len(usr_text.encode())
+            memory_text, kept_turns, turns_omitted = self._fit_earlier_turns(req, required_bytes)
+            if memory_text:
+                messages.append({"role": "system", "content": memory_text})
+            messages.extend(kept_turns)
+        messages.append({"role": "user", "content": usr_text})
+        return await self._write(
+            req,
+            messages,
+            {"num_citations": len(passages), "mode": "standard", "history_turns_omitted": turns_omitted},
+        )
 
     async def _write(
         self, req: AnswerRequest, messages: list[dict[str, str]], details: dict[str, Any]

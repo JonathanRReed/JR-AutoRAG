@@ -284,3 +284,29 @@ def test_the_same_question_again_is_free(start):
     app.ask(LEAVE)
     app.ask(LEAVE)
     check("same question again", app.measured())
+
+
+def test_long_history_is_trimmed_to_a_quarter_of_the_budget(start):
+    app = start()
+    orchestrator = app.container.orchestrator
+    orchestrator._config.retrieval.max_context_tokens = 2048
+    orchestrator._config.retrieval.target_tokens = 800
+
+    # Ten long user turns (~1,600 chars each) would otherwise exceed 20,000 chars.
+    history = [
+        {"role": "user", "content": f"TURN-{i:02d} " + ("x" * 1500)}
+        for i in range(10)
+    ]
+    result = app.ask(LEAVE, history=history)
+
+    prompt = app.prompt()
+    assert len(prompt.encode()) <= 2048 * 4
+    # Rules, passages and current question are all kept.
+    assert "### Knowledge base" in prompt
+    assert LEAVE in prompt
+    # Newest turn fits within a quarter of the budget (2,048 bytes); older 9 are omitted.
+    assert "TURN-09" in prompt
+    assert "TURN-08" not in prompt
+    assert "TURN-00" not in prompt
+    generation = next(step for step in result["steps"] if step["name"] == "generation")
+    assert generation["details"]["history_turns_omitted"] == 9
