@@ -76,6 +76,7 @@ READ_ONLY_KEY_REACHES = {
     "GET /documents/{document_id}/page",
     "GET /documents/{document_id}/preview",
     "GET /documents/{document_id}/span",
+    "GET /documents/reading/{upload_id}",  # only to the key that sent the file
     "POST /documents/{document_id}/page-search",
     "GET /evaluation/golden-sets",
     "GET /evaluation/runs",
