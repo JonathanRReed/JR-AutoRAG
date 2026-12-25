@@ -169,10 +169,15 @@ class SemanticChunker:
         ):
             return []
 
-        embeddings = np.asarray(
-            self._embedder.encode(sentences, convert_to_numpy=True),
-            dtype=np.float32,
-        )
+        try:
+            embeddings = np.asarray(
+                self._embedder.encode(sentences, convert_to_numpy=True),
+                dtype=np.float32,
+            )
+        except Exception as error:  # noqa: BLE001 - too little memory, for example
+            print(f"Warning: The search model failed, so passages are cut by length only: {error}")
+            self._embedder = None
+            return []
         norms = np.linalg.norm(embeddings, axis=1)
 
         boundaries: list[int] = []

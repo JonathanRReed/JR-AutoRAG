@@ -49,11 +49,13 @@ def cut_passages(doc: Document, chunker: Any, target: int, fits: Callable[[str],
 
 
 def _smaller(passage: Chunk, fits: Callable[[str], bool]) -> list[Chunk]:
-    """The passage in halves, quarters and so on, until the search model can read each. A lead longer than its text goes."""
+    """The passage in halves, quarters and so on, until the search model can read each. First a lead longer than its text goes."""
+    if fits(searched_text(passage)):
+        return [passage]
     if len((passage.metadata or {}).get("lead", "")) > len(passage.text):
-        passage = Chunk(passage.text, 0, passage.start_char, passage.end_char,
-                        {key: value for key, value in passage.metadata.items() if key != "lead"})
-    if len(passage.text) < 2 or fits(searched_text(passage)):
+        return _smaller(Chunk(passage.text, 0, passage.start_char, passage.end_char,
+                              {key: value for key, value in passage.metadata.items() if key != "lead"}), fits)
+    if len(passage.text) < 2:
         return [passage]
     halves = RecursiveChunker((len(passage.text) + 1) // 2, 0).chunk(passage.text)
     return [part for half in halves for part in _smaller(
