@@ -3016,8 +3016,51 @@ class HybridRetrievalEngine:
             k1_plus_1 = k1 + 1.0
             k1_one_minus_b = k1 * (1.0 - b)
             k1_b_over_avgdl = k1 * b / avgdl
+            chunks_len = len(chunks)
 
-            scores = np.zeros(len(chunks), dtype=np.float64)
+            if allowed_indices is not None and len(allowed_indices) * 4 < chunks_len:
+                doc_freqs = bm25.doc_freqs
+                num_docs = len(doc_freqs)
+                q_items = [
+                    (term, float(idf) * repeats)
+                    for term, repeats in Counter(query_tokens).items()
+                    if (idf := idf_map.get(term) or 0.0) != 0.0 and postings.get(term) is not None
+                ]
+                adjusted: list[tuple[int, float]] = []
+                for idx in allowed_indices:
+                    if not (0 <= idx < chunks_len):
+                        continue
+                    base_score = 0.0
+                    if idx < num_docs:
+                        freqs = doc_freqs[idx]
+                        dl = doc_lens[idx]
+                        for term, weight in q_items:
+                            tf = freqs.get(term)
+                            if tf:
+                                base_score += weight * (
+                                    tf * k1_plus_1 / (tf + k1_one_minus_b + k1_b_over_avgdl * dl)
+                                )
+                    base_score += self._field_boost(
+                        idx,
+                        query_terms,
+                        title_boost=title_boost,
+                        heading_boost=heading_boost,
+                        chunks=chunks,
+                        doc_title_tokens=doc_title_tokens,
+                        chunk_heading_tokens=chunk_heading_tokens,
+                    )
+                    if proximity_weight > 0 and len(query_terms) > 1 and idx < num_docs:
+                        freqs = doc_freqs[idx]
+                        if all(freqs.get(term) for term in query_terms):
+                            base_score += proximity_weight * self._term_proximity(
+                                query_terms, tokenized_corpus[idx]
+                            )
+                    if base_score > 0:
+                        adjusted.append((idx, base_score))
+                adjusted.sort(key=lambda item: (-item[1], item[0]))
+                return adjusted[:top_k]
+
+            scores = np.zeros(chunks_len, dtype=np.float64)
             for term, repeats in Counter(query_tokens).items():
                 idf = idf_map.get(term) or 0.0
                 found = postings.get(term)
@@ -3026,23 +3069,31 @@ class HybridRetrievalEngine:
                 rows, tf = found
                 weight = float(idf) * repeats
                 scores[rows] += weight * (tf * k1_plus_1 / (tf + k1_one_minus_b + k1_b_over_avgdl * doc_lens[rows]))
-            np.maximum(scores, 0.0, out=scores)
 
-            title_hits = np.zeros(len(chunks), dtype=np.int32)
-            heading_hits = np.zeros(len(chunks), dtype=np.int32)
-            for term in query_terms:
-                for doc_id in title_term_doc_ids.get(term, ()):
-                    title_hits[doc_chunk_indices.get(doc_id, [])] += 1
-                heading_hits[heading_term_chunk_indices.get(term, [])] += 1
-            scores += title_hits * title_boost + heading_hits * heading_boost
+            if title_boost > 0 and query_terms and title_term_doc_ids and doc_chunk_indices:
+                title_hits = np.zeros(chunks_len, dtype=np.int32)
+                for term in query_terms:
+                    for doc_id in title_term_doc_ids.get(term, ()):
+                        cidxs = doc_chunk_indices.get(doc_id)
+                        if cidxs:
+                            title_hits[cidxs] += 1
+                scores += title_hits * title_boost
+            if heading_boost > 0 and query_terms and heading_term_chunk_indices:
+                heading_hits = np.zeros(chunks_len, dtype=np.int32)
+                for term in query_terms:
+                    cidxs = heading_term_chunk_indices.get(term)
+                    if cidxs:
+                        heading_hits[cidxs] += 1
+                scores += heading_hits * heading_boost
             if proximity_weight > 0 and len(query_terms) > 1:
                 # Only a passage with every query term has a term window.
                 for idx in postings.with_all(list(query_terms)):
                     if allowed_indices is None or int(idx) in allowed_indices:
                         scores[idx] += proximity_weight * self._term_proximity(query_terms, tokenized_corpus[idx])
+            np.maximum(scores, 0.0, out=scores)
             if allowed_indices is not None:
-                inside = np.zeros(len(chunks), dtype=bool)
-                inside[[i for i in allowed_indices if 0 <= i < len(chunks)]] = True
+                inside = np.zeros(chunks_len, dtype=bool)
+                inside[[i for i in allowed_indices if 0 <= i < chunks_len]] = True
                 scores[~inside] = 0.0
             return best(scores, top_k)
 
@@ -3230,6 +3281,29 @@ class HybridRetrievalEngine:
         exact_phrase_indices: set[int] = set()
 
         if postings is not None and tokens:
+            if allowed_indices is not None and len(allowed_indices) * 4 < chunks_len:
+                doc_freqs = getattr(bm25, "doc_freqs", None)
+                num_freqs = len(doc_freqs) if doc_freqs is not None else 0
+                for idx in sorted(i for i in allowed_indices if 0 <= i < chunks_len):
+                    if idx < num_freqs:
+                        freqs = doc_freqs[idx]
+                        hit_count = sum(1 for token in tokens if freqs.get(token))
+                    else:
+                        tok_set = set(tokenized_corpus[idx])
+                        hit_count = sum(1 for token in tokens if token in tok_set)
+                    if not hit_count:
+                        continue
+                    score = float(hit_count)
+                    if hit_count == len(tokens):
+                        text = chunks[idx][1].text.lower()
+                        phrase_hits = len(phrase_pattern.findall(text)) if cleaned in text else 0
+                        if phrase_hits:
+                            exact_phrase_indices.add(idx)
+                            score += 5.0 + phrase_hits
+                    scores.append((idx, score))
+                self._last_literal_phrase_indices = exact_phrase_indices
+                scores.sort(key=lambda item: (-item[1], item[0]))
+                return scores[:top_k], len(scores)
             # Postings-prefiltered path: any chunk with a phrase match or token
             # match must appear in the union of postings for `tokens`.
             hits = np.zeros(chunks_len, dtype=np.float64)

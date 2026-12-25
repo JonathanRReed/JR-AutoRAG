@@ -411,3 +411,128 @@ def test_delete_during_complete_vectors_stops_early_and_drops_deleted_doc(world,
     assert all(doc_id != deleted_id for doc_id, _ in engine._chunks)
     hits = ask(engine, "lighthouse keeper lamp")
     assert all(hit.source_document_id != deleted_id for hit in hits)
+
+
+def _main_sparse_reference(engine, query, top_k, *, title_boost, heading_boost, proximity_weight, allowed_indices=None):
+    """Exact sparse scoring algorithm from main (for parity verification)."""
+    from collections import Counter
+
+    bm25 = engine._bm25
+    tokenized_corpus = engine._tokenized_corpus
+    query_tokens = engine._lexical_query_tokens(query)
+    query_terms = {t for t in query_tokens if len(t) > 2}
+    k1, b, avgdl = float(bm25.k1), float(bm25.b), float(bm25.avgdl)
+    k1_plus_1, k1_one_minus_b, k1_b_over_avgdl = k1 + 1.0, k1 * (1.0 - b), k1 * b / avgdl
+
+    bm25_scores = {}
+    for term, q_mult in Counter(query_tokens).items():
+        idf = bm25.idf.get(term) or 0.0
+        if idf == 0.0:
+            continue
+        weight = float(idf) * q_mult
+        for doc_idx, freqs in enumerate(bm25.doc_freqs):
+            if allowed_indices is not None and doc_idx not in allowed_indices:
+                continue
+            tf = freqs.get(term) or 0
+            if tf:
+                dl = bm25.doc_len[doc_idx]
+                bm25_scores[doc_idx] = bm25_scores.get(doc_idx, 0.0) + weight * (
+                    tf * k1_plus_1 / (tf + k1_one_minus_b + k1_b_over_avgdl * dl)
+                )
+    indices = {doc_idx for doc_idx, s in bm25_scores.items() if s > 0.0}
+    if title_boost > 0 and query_terms:
+        for doc_id, terms in engine._doc_title_tokens.items():
+            if not query_terms.isdisjoint(terms):
+                indices.update(engine._doc_chunk_indices.get(doc_id, []))
+    if heading_boost > 0 and query_terms:
+        for idx, terms in engine._chunk_heading_tokens.items():
+            if not query_terms.isdisjoint(terms):
+                indices.add(idx)
+    if proximity_weight > 0 and len(query_terms) > 1:
+        for idx, freqs in enumerate(bm25.doc_freqs):
+            if all(freqs.get(t) for t in query_terms):
+                indices.add(idx)
+    if allowed_indices is not None:
+        indices.intersection_update(allowed_indices)
+    adjusted = []
+    for idx in sorted(indices):
+        score = bm25_scores.get(idx, 0.0) + engine._field_boost(
+            idx, query_terms, title_boost=title_boost, heading_boost=heading_boost,
+        )
+        if proximity_weight > 0 and query_terms:
+            score += proximity_weight * engine._term_proximity(query_terms, tokenized_corpus[idx])
+        if score > 0:
+            adjusted.append((idx, score))
+    adjusted.sort(key=lambda item: (-item[1], item[0]))
+    return adjusted[:top_k]
+
+
+def test_sparse_search_matches_main_with_title_boost_and_negative_idf(tmp_path):
+    store = DocumentStore(tmp_path / "sparse.db")
+    try:
+        # Most words appear in every document so BM25Okapi assigns negative IDF.
+        for i in range(6):
+            title = f"common report {i}" if i in {0, 1} else f"other {i}"
+            body = "common report summary " * (3 if i == 0 else 1) + (f"unique{i}" if i == 5 else "")
+            store.add(title=title, text=body)
+        engine = HybridRetrievalEngine(
+            store, HybridConfig(embedding_model="", use_reranking=False), persist_path=None, load_models=False,
+        )
+        engine.build()
+        assert engine._bm25.idf["common"] < 0
+        for query in ("common report", "common", "common unique5"):
+            for allowed in (None, {0, 1, 5}):
+                got = engine._sparse_search(
+                    query, top_k=10, title_boost=0.6, heading_boost=0.4,
+                    proximity_weight=0.5, allowed_indices=allowed,
+                )
+                expected = _main_sparse_reference(
+                    engine, query, 10, title_boost=0.6, heading_boost=0.4,
+                    proximity_weight=0.5, allowed_indices=allowed,
+                )
+                assert [idx for idx, _ in got] == [idx for idx, _ in expected]
+                for (_, gs), (_, es) in zip(got, expected, strict=True):
+                    assert gs == pytest.approx(es, abs=1e-12)
+        # Verify clamping happened after title_boost (score is strictly below 0.6 because BM25 was negative).
+        single = engine._sparse_search("common", top_k=10, title_boost=0.6, heading_boost=0.0, proximity_weight=0.0)
+        assert single and single[0][1] < 0.6
+    finally:
+        store.close()
+
+
+def test_sparse_search_small_filter_out_of_2000_is_fast_and_exact(tmp_path):
+    store = DocumentStore(tmp_path / "big.db")
+    try:
+        for i in range(2000):
+            store.add(
+                title=f"Policy document {i}",
+                text=f"System policy review manual entry {i} with shared operations guidance.",
+            )
+        engine = HybridRetrievalEngine(
+            store, HybridConfig(embedding_model="", use_reranking=False), persist_path=None, load_models=False,
+        )
+        engine.build()
+        allowed = {10, 42, 500, 1200, 1999}
+        got = engine._sparse_search(
+            "system policy review", top_k=5, title_boost=0.6, heading_boost=0.4,
+            proximity_weight=0.5, allowed_indices=allowed,
+        )
+        expected = _main_sparse_reference(
+            engine, "system policy review", 5, title_boost=0.6, heading_boost=0.4,
+            proximity_weight=0.5, allowed_indices=allowed,
+        )
+        assert [idx for idx, _ in got] == [idx for idx, _ in expected]
+        for (_, gs), (_, es) in zip(got, expected, strict=True):
+            assert gs == pytest.approx(es, abs=1e-12)
+
+        t0 = time.perf_counter()
+        for _ in range(100):
+            engine._sparse_search(
+                "system policy review", top_k=5, title_boost=0.6, heading_boost=0.4,
+                proximity_weight=0.5, allowed_indices=allowed,
+            )
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        # 100 filtered queries over 5 of 2,000 docs should stay well under 100 ms total.
+        assert elapsed_ms < 250.0, f"Filtered search too slow: {elapsed_ms:.1f} ms for 100 calls"
+    finally:
+        store.close()

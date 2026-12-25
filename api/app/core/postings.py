@@ -44,6 +44,8 @@ class Postings:
 
 def best(scores: np.ndarray, top_k: int) -> list[tuple[int, float]]:
     """The highest positive scores, ties in passage order."""
+    if top_k <= 0:
+        return []
     rows = np.flatnonzero(scores > 0)
     if len(rows) > top_k:
         limit = np.partition(scores[rows], len(rows) - top_k)[len(rows) - top_k]
