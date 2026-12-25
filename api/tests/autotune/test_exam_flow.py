@@ -16,6 +16,7 @@ from app.core.autotune.store import Gold, Question
 from app.core.document_acl import DocumentACL, get_acl_store
 from app.core.documents import content_sha256
 from app.core.hybrid_retrieval import HybridRetrievalEngine
+from app.core.passages import STORED_AS_READ
 
 FILLER = " Local records describe the weather that winter, the price of timber and the long wait for permits."
 
@@ -112,9 +113,15 @@ def test_without_a_model_the_exam_says_so_in_one_sentence(container):
 
 
 def test_questions_survive_the_text_being_stored_another_way(container, model: FakeModel):
-    """Today ingestion joins pieces with added headers. A question must outlive the move to the original text."""
+    """Older versions stored pieces with added lines above them. A question must outlive the move to the original text."""
     originals = {add(container, f"Record {n}", made_up(n)): made_up(n) for n in range(8)}
-    assert any("Context: " in container.document_store.get(i).text for i in originals), "ingestion no longer adds headers"
+    for document_id in originals:
+        doc = container.document_store.get(document_id)
+        doc.metadata.pop(STORED_AS_READ)
+        doc.text = "\n\n".join(f"Document: {doc.title}\nSection: Notes\nContext: Key topics: records\n---\n{piece}"
+                               for piece in doc.text.split("\n\n"))
+        container.document_store.upsert(doc)
+    container.retrieval_engine.build()
     finish(container.exam.build(20))
     exam = container.exam
     before = exam.questions()

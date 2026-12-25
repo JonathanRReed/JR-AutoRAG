@@ -15,6 +15,7 @@ from .document_parser import _is_table_header_pair
 from .markdown_text import uses_hash_headings
 
 if TYPE_CHECKING:
+    from .binary_vector_store import MilvusSearchResult
     from .documents import Document
 
 # Set on every text stored since uploads are no longer cut before they are stored.
@@ -26,7 +27,7 @@ _ADDED_LINES = re.compile(
 _ROW_END = re.compile(r"[^\s|](?=[\s|])\|?")
 
 
-def searched_text(chunk: Chunk) -> str:
+def searched_text(chunk: Chunk | MilvusSearchResult) -> str:
     """What the search models and the keyword index read for a passage."""
     lead = (chunk.metadata or {}).get("lead")
     return f"{lead}\n{chunk.text}" if lead else chunk.text
