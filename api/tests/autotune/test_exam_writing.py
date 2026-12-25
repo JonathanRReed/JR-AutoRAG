@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from app.core.autotune import spans
 from app.core.autotune.job import Job
 from app.core.autotune.judge import model_decider, rule, rule_on
 from app.core.autotune.model import LocalModel, Passage
@@ -155,6 +156,18 @@ def test_headers_added_at_ingestion_are_blanked_and_nothing_else_moves():
     assert [own[a:b] for a, b in find_all(own, FACT)] == [FACT, FACT]
     assert not find_all(own, f"{FACT} {FACT}"), "a quote may not reach across an added header"
     assert own_words(Document("d", "Bridges", "[Document: Bridges] [Date: 2026-01-01]\n" + FACT, {})).strip() == FACT
+
+
+def test_an_old_text_is_looked_up_once_and_forgotten_when_asked(monkeypatch):
+    looked, forget = [], spans.forget_texts
+    monkeypatch.setattr(spans, "added_lines", lambda doc: looked.append(doc.text) or [])
+    forget()
+    for _ in range(3):
+        own_words(Document("d", "Bridges", FACT, {}))
+    assert looked == [FACT]
+    forget()  # A deleted text may not stay in memory.
+    own_words(Document("d", "Bridges", FACT, {}))
+    assert looked == [FACT, FACT]
 
 
 def test_answers_agree_on_words_and_never_across_numbers():
