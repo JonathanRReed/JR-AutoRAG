@@ -119,7 +119,7 @@ def test_pins_are_complete():
     for model in model_store.LIGHT_MODELS.values():
         assert len(model.revision) == 40
         assert model.licence in {"MIT", "Apache-2.0"}
-        for item in (model.onnx, *model.files):
+        for item in filter(None, (model.onnx, model.onnx_arm64, *model.files)):
             assert len(item.sha256) == 64 and item.size > 0
 
 

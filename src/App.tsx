@@ -1144,7 +1144,7 @@ export function App() {
     if (!model) {
       return;
     }
-    const confirmed = window.confirm(`Remove cached ${kind} model "${model}"?`);
+    const confirmed = window.confirm(`Remove cached ${kind} model "${model}"? If it is in the shared Hugging Face folder, other programs lose it too.`);
     if (!confirmed) {
       return;
     }
