@@ -31,10 +31,6 @@ def _model_revision(model_id: str) -> dict[str, str]:
     return {"revision": profile.revision} if profile else {}
 
 
-# One download at a time. Read by /config/models/download/progress.
-_progress: dict[str, object] = {}
-
-
 def _check_model_cached(model_id: str) -> tuple[str, str | None]:
     light = model_store.LIGHT_MODELS.get(model_id)
     if light is not None:
@@ -62,15 +58,10 @@ def _check_model_cached(model_id: str) -> tuple[str, str | None]:
 
 def _download_model(model_id: str) -> None:
     if model_id in model_store.LIGHT_MODELS:
-        def report(done: int, total: int) -> None:
-            _progress.update(model=model_id, done_bytes=done, total_bytes=total, finished=False)
-
         try:
-            model_store.fetch(model_id, report)
+            model_store.fetch(model_id)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
-        finally:
-            _progress["finished"] = True
         return
     try:
         from huggingface_hub import snapshot_download
@@ -340,12 +331,6 @@ def download_model(
     container.retrieval_engine.start_loading(
         retry=True, on_index_changed=container.orchestrator.sync_derived_from_retriever)
     return {"status": "ok", "model": model}
-
-
-@router.get("/models/download/progress")
-def download_progress() -> dict[str, object]:
-    """How far the current or last download of a light model is, in bytes."""
-    return dict(_progress)
 
 
 @router.post("/models/delete")

@@ -115,11 +115,6 @@ LIGHT_MODELS: dict[str, LightModel] = {model.model_id: model for model in (
 )}
 
 
-def model_bytes(model_id: str) -> int:
-    """Download size of a light model. KeyError for any other model."""
-    return LIGHT_MODELS[model_id].size
-
-
 def store_dir() -> Path:
     chosen = os.environ.get("JR_MODEL_DIR")
     if chosen:
@@ -304,11 +299,6 @@ def can_load_again(model: Any) -> bool:
     """True for a model that came from ``shared_model``, or a wrapper around one."""
     inner = getattr(model, "model", None)
     return any(known is model or known is inner for known in list(_loaded.values()))
-
-
-def models_in_use() -> list[tuple]:
-    """The keys of the models that are in memory now."""
-    return list(_loaded)
 
 
 def load_embedder(model_id: str):

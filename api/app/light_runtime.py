@@ -75,14 +75,8 @@ class OnnxEncoder:
             options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
         self.session = ort.InferenceSession(str(model_path), options, providers=["CPUExecutionProvider"])
         self.inputs = {item.name for item in self.session.get_inputs()}
-        # EmbeddingGemma 2 also takes images, video and sound. Text alone means zero rows of each.
-        self._absent = {item.name: np.zeros((0, item.shape[1]), dtype=np.float32)
-                        for item in self.session.get_inputs() if item.name.endswith("_features")}
         self.output = output or self.session.get_outputs()[0].name
         self._pool = ThreadPoolExecutor(self.threads, thread_name_prefix="autorag-onnx")
-
-    def close(self) -> None:
-        self._pool.shutdown(wait=False, cancel_futures=True)
 
     def _batches(self, lengths: Sequence[int]) -> list[list[int]]:
         """Group rows of similar length so little work goes into padding."""
@@ -109,7 +103,7 @@ class OnnxEncoder:
             for line, i in enumerate(batch):
                 ids[line, :len(rows[i])] = rows[i]
                 mask[line, :len(rows[i])] = 1
-            feed = {"input_ids": ids, "attention_mask": mask, **self._absent}
+            feed = {"input_ids": ids, "attention_mask": mask}
             if "token_type_ids" in self.inputs:
                 kinds = np.zeros_like(ids)
                 if types is not None:
@@ -131,18 +125,16 @@ class OnnxEmbedder(OnnxEncoder):
 
     def __init__(self, *args, pooling: str = "cls", dimensions: int = 0, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        if pooling not in {"cls", "mean", "none"}:
+        if pooling not in {"cls", "mean"}:
             raise ValueError(f"Unknown pooling: {pooling}")
         self.pooling, self.dimensions = pooling, dimensions
 
     def _finish(self, hidden: np.ndarray, mask: np.ndarray) -> np.ndarray:
         if self.pooling == "cls":
             vectors = hidden[:, 0]
-        elif self.pooling == "mean":
+        else:
             weight = mask[:, :, None].astype(np.float32)
             vectors = (hidden * weight).sum(axis=1) / weight.sum(axis=1)
-        else:
-            vectors = hidden
         if self.dimensions:
             vectors = vectors[:, :self.dimensions]
         return vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)

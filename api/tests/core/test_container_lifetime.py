@@ -77,8 +77,8 @@ def slow(monkeypatch):
     before = {t for t in threading.enumerate() if t.name == LOADER}
     models.loaders = lambda: [t for t in threading.enumerate() if t.name == LOADER and t not in before]
     gc.collect()
-    models.others = set(model_store.models_in_use())  # Left by tests that never close their engine.
-    models.in_use = lambda: [key for key in model_store.models_in_use() if key not in models.others]
+    models.others = set(model_store._loaded)  # Left by tests that never close their engine.
+    models.in_use = lambda: [key for key in list(model_store._loaded) if key not in models.others]
     return models
 
 
