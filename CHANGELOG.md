@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Words that a PDF splits at the end of a line are whole again
+
+Printed columns split many words, and the app stored the halves: "labo-" on one line and "ratory" on the next. A search for "laboratory" missed them, and a quote showed them broken. Now:
+
+- **A split word is put back together,** in typed pages and in scanned ones. Whether the hyphen belongs to the word, as in "well-known", is looked up in the rest of the document first. A compound that appears only once, split at its own hyphen, can lose it.
+- **Letters that a font joins into one sign are letters again.** "Specifically" could be stored as "Speci/f_ically" or with one sign for "fi".
+- **A PDF uploaded before this change keeps its old text.** Delete it and upload it again to repair its words. Text read by Docling is not changed by this.
+
 ### A long scan no longer looks like a failed upload
 
 A PDF with many scanned pages can take up to 15 minutes to read, but the upload request gave up after 10. The console showed an error while the app went on reading, so people uploaded the file again.

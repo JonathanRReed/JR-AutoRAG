@@ -36,6 +36,7 @@ from app.core.pdf_pages import (
     reading_confidence,
     reading_report,
     reading_warnings,
+    tidy_text_layers,
 )
 from app.schemas.config import AppConfig, OCRSettings, ProviderConfig
 
@@ -1244,3 +1245,49 @@ def test_docling_does_not_drop_a_typed_line_from_a_page_nobody_could_read(monkey
     doc = ingest_with_docling(monkeypatch, tmp_path, buffer.getvalue(), f"{COVER}\n\n{MORE * 3}\n\n<!-- image -->", document)
     assert "case 4471" in doc.text
     assert doc.metadata["pages_unread"] == "2"
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("a new labo-\nratory was built", "a new laboratory\nwas built"),
+    ("the end of the para-\ngraph.\nNext line", "the end of the paragraph.\nNext line"),
+    ("inter-\ndisci-\nplinary work", "interdisciplinary\nwork"),
+    ("a well-known fact, and a well-\nknown one", "a well-known fact, and a well-known\none"),
+    ("Dr. Oliveira-\nOgliari agreed", "Dr. Oliveira-Ogliari\nagreed"),
+    ("a state-of-\nthe-art tool", "a state-of-the-art\ntool"),
+    ("a state-\nof-the-art tool", "a state-of-the-art\ntool"),
+    ("A peer has reviewed it. It is peer-\nreviewed work", "A peer has reviewed it. It is peer-reviewed\nwork"),
+    ("a two-\ntailed test", "a two-tailed\ntest"),
+    ("short-\nand long-term plans", "short-\nand long-term plans"),
+    ("thou-\nsand or thousand", "thousand\nor thousand"),
+    ("hyphen\u00ad\nation (soft)", "hyphenation\n(soft)"),
+    ("Speci/f_ically, /T_he /f_low of a di/f_f_icult pro/f_ile", "Specifically, The flow of a difficult profile"),
+    ("the \ufb01rst e\ufb00ect", "the first effect"),
+    ("- one\n- two\nrange 3-\n5, COVID-\n19 and x -\ny", "- one\n- two\nrange 3-\n5, COVID-\n19 and x -\ny"),
+    ("see src/f_index.py and http://a.org/some-\npath", "see src/f_index.py and http://a.org/some-\npath"),
+])
+def test_words_that_typesetting_took_apart_are_put_together(before, after):
+    pages = [PdfPage(1, before)]
+    tidy_text_layers(pages)
+    assert pages[0].text == after
+
+
+def test_the_whole_document_says_whether_a_hyphen_belongs_to_a_word():
+    pages = [PdfPage(1, "A long-\nterm plan."), PdfPage(2, "Every long-term plan.")]
+    tidy_text_layers(pages)
+    assert [page.text for page in pages] == ["A long-term\nplan.", "Every long-term plan."]
+
+
+@pytest.mark.parametrize("text", ["ab-\n" * 60_000, "a" * 300_000 + "-", "-" * 300_000, "ab-" * 100_000 + "\n", "ab-" + " " * 300_000, "/f_" * 100_000])
+def test_putting_words_together_stays_quick(text):
+    started = time.perf_counter()
+    tidy_text_layers([PdfPage(1, text)])
+    assert time.perf_counter() - started < 2
+
+
+def test_a_pdf_has_whole_words_in_its_text_and_on_its_pages():
+    line = "The harbour office keeps its water samples for ten years in the old brick labo-"
+    pages: list[PdfPage] = []
+    content = pdf(("typed", line.replace("samples", "samples ") + "ratory behind the mill. " + COVER))
+    text, _ = IngestPipeline(Mock(), Mock())._extract_text_with_metadata(content, {"filename": "file.pdf", "ocr_policy": "off"}, pages)
+    assert "old brick laboratory\nbehind the mill" in text
+    assert text == pages[0].text

@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import logging
 import re
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -348,6 +349,61 @@ def _without_data(program: bytes) -> tuple[bytes, int, int, bool]:
         pos = end
     kept.append(program[pos:])
     return b"".join(kept), pixels, picture_bytes, complete
+
+
+# Letters drawn as one sign. pypdf gives the sign's name when the font has no character map for it.
+_JOINED_LETTERS_RE = re.compile(r"/(f_f_i|f_f_l|f_[fijlbhk]|T_h)(?=[a-z]|\b)(?![a-z]*[_/.]\w)")
+_JOINED_SIGN_RE = re.compile("[\ufb00-\ufb06]")
+_WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
+_SPLIT_WORD_RE = re.compile(
+    r"(?<![^\s(\[{\"'\u201c\u2018\u00ab-])([^\W\d_]{2,})([-\u2010\u00ad])[ \t]*\r?\n[ \t]*([^\W\d_]+)(\S*)[ \t]*(?=(\r?\n|\Z)?)"
+)
+# "short- and long-term": the hyphen stands for the rest of the word.
+_CONJUNCTIONS = frozenset({"and", "or", "to", "und", "oder", "bis", "et", "ou", "y", "o", "e", "en", "of"})
+_KEEP_HYPHEN_AFTER = frozenset({"self", "well", "non"})
+_KEEP_HYPHEN_BEFORE = frozenset({"associated", "based", "dependent", "driven", "free", "induced", "limited", "related", "reviewed", "specific", "tailed"})
+
+
+def tidy_text_layers(pages: list[PdfPage]) -> None:
+    """Put back together what typesetting took apart, so that a search for the word finds it.
+
+    A word split at the end of a line becomes one word again, and the line ends after it. Whether its
+    hyphen belongs to it ("well-known") is looked up in the rest of the document first.
+    """
+    for page in pages:
+        if page.engine == "pypdf":
+            page.text = _JOINED_LETTERS_RE.sub(lambda match: match[1].replace("_", ""), page.text)
+        page.text = _JOINED_SIGN_RE.sub(lambda match: unicodedata.normalize("NFKC", match[0]), page.text)
+    # Words seen whole somewhere in the document. The two halves of a split word are not words.
+    words = {word.lower() for page in pages for word in _WORD_RE.findall(_SPLIT_WORD_RE.sub(" ", page.text))}
+
+    def join(match: re.Match[str]) -> str:
+        first, hyphen, second, rest, line_ends = match.groups()
+        whole, hyphenated = f"{first}{second}", f"{first}-{second}"
+        left, right = first.lower(), second.lower()
+        if hyphen == "\u00ad" or whole.lower() in words:
+            word = whole
+        elif right in _CONJUNCTIONS and not rest.startswith("-"):
+            return match[0]
+        elif (
+            hyphenated.lower() in words
+            or not second[0].islower()
+            or left in _KEEP_HYPHEN_AFTER
+            or right in _KEEP_HYPHEN_BEFORE
+            or (len(right) <= 3 and len(rest) > 1 and rest.startswith("-"))  # state-of-the-art
+            or (min(len(left), len(right)) >= 4 and left in words and right in words)  # peer-reviewed
+        ):
+            word = hyphenated
+        else:
+            word = whole
+        return f"{word}{rest}" if line_ends is not None else f"{word}{rest}\n"
+
+    for page in pages:
+        for _ in range(3):  # a long word can be split more than once
+            text = _SPLIT_WORD_RE.sub(join, page.text)
+            if text == page.text:
+                break
+            page.text = text
 
 
 def read_pdf_pages(reader_cls: Any, content: bytes) -> list[PdfPage]:
