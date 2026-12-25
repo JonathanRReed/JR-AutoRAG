@@ -1,4 +1,4 @@
-"""A document whose ACL could not be saved is not left stored without one.
+"""A document is never stored without its ACL, also when the ACL can't be saved.
 
 With auth on and the default AUTORAG_ACL_DEFAULT_PUBLIC, a row with no ACL
 reads as public.
@@ -118,3 +118,69 @@ def test_a_replaced_document_whose_acl_failed_is_kept(env, monkeypatch) -> None:
 
     assert resp.status_code == 400
     assert container.document_store.get(doc_id) is not None
+
+
+def test_the_access_rule_is_there_before_the_document_is(env, monkeypatch) -> None:
+    client, container = env
+    ann, _ = _keys(monkeypatch)
+    rules = []
+    write = container.document_store._write_doc
+
+    def recording(doc, **kwargs):
+        rules.append((doc.title, document_acl.get_acl_store().get(doc.id)))
+        write(doc, **kwargs)
+
+    monkeypatch.setattr(container.document_store, "_write_doc", recording)
+    headers = {"X-API-Key": ann}
+    text = client.post("/documents/text", json={"title": "Typed", "text": "Salary notes.", "sync": True}, headers=headers)
+    upload = client.post(
+        "/documents/upload", data={"title": "Uploaded", "sync": "true"},
+        files={"file": ("notes.txt", b"Salary notes.", "text/plain")}, headers=headers,
+    )
+    assert (text.status_code, upload.status_code) == (200, 200)
+    assert {title for title, _ in rules} == {"Typed", "Uploaded"}
+    for title, rule in rules:
+        assert rule is not None and not rule.is_public, title
+
+
+def test_every_start_says_how_many_documents_any_key_can_read(env, monkeypatch, tmp_path, caplog) -> None:
+    client, container = env
+    add = {"title": "Memo", "text": "First text.", "sync": True}
+    client.post("/documents/text", json=add)
+    ann, _ = _keys(monkeypatch)
+    ServiceContainer(base_path=tmp_path / "data")
+    assert "every key can read them" not in caplog.text
+
+    document_acl.get_acl_store()._path.unlink()
+    monkeypatch.setattr(document_acl, "_acl_store", ACLStore(tmp_path / "document_acls.json"))
+    monkeypatch.setattr(document_acl, "_acl_enforcer", None)
+    # Adding a document makes a new access file. The first document is still open to all.
+    client.post("/documents/text", json={**add, "title": "Later"}, headers={"X-API-Key": ann})
+    assert document_acl.get_acl_store()._path.exists()
+    ServiceContainer(base_path=tmp_path / "data")
+    assert "1 stored documents have no access rule, so every key can read them" in caplog.text
+
+
+def test_a_document_added_during_delete_all_keeps_its_rule(env, monkeypatch) -> None:
+    client, container = env
+    client.post("/documents/text", json={"title": "Old", "text": "Old text.", "sync": True})
+    old_id = container.document_store.get_by_title("Old").id
+    ann, bob = _keys(monkeypatch)
+    admin, _ = auth_module._auth_instance.generate_key("owner", scopes=["read", "write", "admin"])
+    clear = container.document_store.clear
+
+    def clear_then_ann_uploads():
+        deleted = clear()
+        added = client.post(
+            "/documents/text", json={"title": "Ann's notes", "text": "Ann's private salary notes.", "sync": True},
+            headers={"X-API-Key": ann},
+        )
+        assert added.status_code == 200
+        return deleted
+
+    monkeypatch.setattr(container.document_store, "clear", clear_then_ann_uploads)
+    assert client.delete("/documents", headers={"X-API-Key": admin}).status_code == 204
+
+    titles = {key: [doc["title"] for doc in client.get("/documents", headers={"X-API-Key": key}).json()] for key in (ann, bob)}
+    assert titles == {ann: ["Ann's notes"], bob: []}
+    assert document_acl.get_acl_store().get(old_id) is None

@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from ..schemas.security import SecurityPostureCheck, SecurityPostureResponse, SecurityPostureSettings
+from .auth import APIKeyAuth, get_auth
 from .local_first import OriginalPagesState
 from .pii_detector import PII_REDACT_ENV, PIIRedactionState
 from .prompt_guard import INJECTION_PATTERNS
@@ -23,7 +24,7 @@ def _rate_limit_enabled() -> bool:
 
 
 def _api_keys_configured() -> bool:
-    return bool(os.environ.get("AUTORAG_API_KEYS", "").strip())
+    return any(os.environ.get(setting, "").strip() for setting in APIKeyAuth.ENV_KEY_SCOPES)
 
 
 def _is_local_origin(origin: str) -> bool:
@@ -136,11 +137,17 @@ def build_security_posture(
     checks: list[SecurityPostureCheck] = []
 
     if auth_enabled and api_keys_configured:
+        rights = [key["scopes"] for key in get_auth().list_keys() if key["enabled"]]
+        admin = sum("admin" in scopes for scopes in rights)
+        write = sum("admin" not in scopes and "write" in scopes for scopes in rights)
         checks.append(SecurityPostureCheck(
             id="auth",
             status="pass",
             message="API-key authentication is enabled",
-            detail="AUTORAG_AUTH_ENABLED is true and at least one key is configured.",
+            detail=(
+                f"Keys with all rights: {admin}. Keys that can also add documents: {write}. "
+                f"Read-only keys: {len(rights) - admin - write}."
+            ),
         ))
     elif auth_enabled:
         checks.append(SecurityPostureCheck(

@@ -437,12 +437,8 @@ def _resolve_query_access(
     if not allowed_ids:
         raise HTTPException(status_code=403, detail="No accessible documents")
 
-    if len(allowed_ids) == len(docs):
-        return (
-            None,
-            _make_cache_scope(user_id, None, payload.conversation_id),
-            _scoped_conversation_id(user_id, payload.conversation_id),
-        )
+    # Named one by one even when that is all of them: without a list, a private
+    # document added while this question is answered would be searched too.
     return (
         allowed_ids,
         _make_cache_scope(user_id, allowed_ids, payload.conversation_id),
