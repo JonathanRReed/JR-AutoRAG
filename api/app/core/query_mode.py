@@ -33,6 +33,9 @@ KEYWORDS_ONLY_MESSAGE = (
     "The answer may still be in your documents. Try words that the document is likely to use, "
     "or set up the embedding model in Settings."
 )
+INDEX_UPDATING_MESSAGE = (
+    "The search index is being updated, so this search could not run. Please ask again in a moment."
+)
 
 
 @dataclass
@@ -183,6 +186,7 @@ __all__ = [
     "QueryMode",
     "KEYWORDS_ONLY",
     "KEYWORDS_ONLY_MESSAGE",
+    "INDEX_UPDATING_MESSAGE",
     "SuggestedAction",
     "NoEvidenceResponse",
     "build_no_evidence_answer",

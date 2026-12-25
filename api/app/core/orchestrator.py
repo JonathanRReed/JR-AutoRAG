@@ -62,7 +62,7 @@ from .pii_detector import (
 )
 from .planner import Planner, PlanStep
 from .providers import LLMProvider, OllamaProvider, ProviderError, ProviderFactory
-from .query_mode import KEYWORDS_ONLY, KEYWORDS_ONLY_MESSAGE, QueryMode, build_no_evidence_answer
+from .query_mode import INDEX_UPDATING_MESSAGE, KEYWORDS_ONLY, KEYWORDS_ONLY_MESSAGE, QueryMode, build_no_evidence_answer
 from .ragas_eval import RAGASEvaluator
 from .research import follow_references, follow_up_query
 from .retrieval import HybridRetrievalEngine, RetrievalEngine
@@ -1741,6 +1741,8 @@ class Orchestrator:
 
         self._stop_if_cancelled(req)
         found, search_stats = await self._search(req, plan, comparison_ids, routing)
+        if not found and req.search_aborted:
+            return self._index_updating_response(req)
         chunks, retrieval = await self._read_results(req, plan, found, routing, search_stats)
         report = current_screening_report() or ScreeningReport()
         if not chunks and report.anything_withheld:
@@ -2091,8 +2093,14 @@ class Orchestrator:
 
             chunks: list[EvidenceChunk] = []
             sub_queries = []
+            aborted = False
             for plan_step, (evidence, duration_ms) in zip(plan.steps, results, strict=True):
                 chunks.extend(evidence.chunks)
+                step_aborted = (
+                    evidence.cache_info.get("index_changed") == "retrieval_aborted"
+                    or evidence.cache_info.get("source_changed") == "retrieval_aborted"
+                )
+                aborted = aborted or step_aborted
                 sub_queries.append({
                     "query": plan_step.query,
                     "top_k": plan_step.dense_k,
@@ -2100,6 +2108,7 @@ class Orchestrator:
                     "duration_ms": duration_ms,
                     "embedding_cache": evidence.cache_info.get("embedding_cache"),
                     "literal_hits": evidence.cache_info.get("literal_hits", 0),
+                    **({"search_aborted": True} if step_aborted else {}),
                 })
             represented = {chunk.doc_id for chunk in chunks if chunk.snippet.strip()}
             absent = [doc_id for doc_id in comparison_ids if doc_id not in represented]
@@ -2107,7 +2116,12 @@ class Orchestrator:
                 # Keep the original question and run normal source screening.
                 # Each result retains its rank within this document.
                 extra = await self._gatherer.gather(req.query, top_k=2, document_ids=[doc_id], routing_params=routing)
+                aborted = aborted or (
+                    extra.cache_info.get("index_changed") == "retrieval_aborted"
+                    or extra.cache_info.get("source_changed") == "retrieval_aborted"
+                )
                 chunks.extend(chunk for chunk in extra.chunks if chunk.doc_id == doc_id)
+            req.search_aborted = aborted
 
             overviews: list[EvidenceChunk] = []
             # An overview is only useful for a document the search found.
@@ -2543,6 +2557,30 @@ class Orchestrator:
             remember=None if failed else {"chunks_used": [], "sources_count": 0, "query_type": "direct"},
             answered=not failed and bool(answer.strip()),
         )
+
+    def _index_updating_response(self, req: AnswerRequest) -> dict:
+        """The search was stopped while the index is being updated: say so, keep nothing."""
+        confidence = build_confidence_block(
+            [], no_generator_reason="The search index is being updated, so no search ran."
+        )
+        req.note("retrieval", {"reason": "index_updating", "search_aborted": True}, "skipped")
+        if req.on_token is not None:
+            req.on_token(INDEX_UPDATING_MESSAGE)
+        result = self._finish(
+            req,
+            INDEX_UPDATING_MESSAGE,
+            metrics={
+                "mode": "index_updating",
+                "support": confidence["support"],
+                "answer_confidence": confidence["overall"],
+                "cache_write_skipped": "index_updating",
+            },
+            remember=None,
+            confidence=confidence,
+            answered=False,
+        )
+        result["metrics"]["total_duration_ms"] = result["metrics"]["duration_ms"]
+        return result
 
     def _no_evidence_response(self, req: AnswerRequest, plan: Any) -> dict:
         documents = getattr(self._retrieval, "_docs", None)

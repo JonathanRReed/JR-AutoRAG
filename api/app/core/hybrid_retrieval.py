@@ -3414,6 +3414,9 @@ class HybridRetrievalEngine:
 
         if top_k <= 0:
             return []
+        with self._index_lock:
+            if self._index_building:
+                raise _IndexChangedDuringQuery("Retrieval index is updating")
         if not self._chunks:
             emit("Building retrieval index...", 0.0)
             self.build()

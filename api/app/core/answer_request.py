@@ -76,6 +76,8 @@ class AnswerRequest:
     search_query: str = ""
     # The searches of this question had no embeddings to compare, so they only found shared words.
     keywords_only: bool = False
+    # A search was stopped because the index or stored documents were being updated.
+    search_aborted: bool = False
     steps: list[PipelineStep] = field(default_factory=list)
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     _started: float = field(default_factory=time.perf_counter)

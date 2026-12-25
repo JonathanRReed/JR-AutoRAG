@@ -672,6 +672,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             generation = self._index_generation
             source_revision = self._docs.get_revision()
             if self._index_building:
+                self._last_cache["index_changed"] = "retrieval_aborted"
                 return []
 
         def _run_binary_sync():

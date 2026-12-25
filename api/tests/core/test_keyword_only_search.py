@@ -121,3 +121,48 @@ def test_a_negated_answer_about_documents_is_not_replaced_as_a_refusal(tmp_path,
     assert result["answer"] == answer
     assert result["grounding"] == FOUND
     assert result["confidence"]["support"] == "supported"
+
+
+def test_rebuilding_index_reports_updating_instead_of_not_found(app):
+    add_embedder(app)
+    engine = app.container.retrieval_engine
+    engine._index_building = True
+    question = "How much paid time off do staff get?"
+
+    during = app.ask(question, conversation_id="conv-rebuild")
+
+    assert app.model.calls == []
+    assert "limited corpus" not in during["answer"].lower()
+    assert "index" in during["answer"].lower() and "updated" in during["answer"].lower()
+    assert "again in a moment" in during["answer"].lower()
+    assert during["confidence"]["support"] == "not_checked"
+    assert during["answered"] is False
+    assert "grounding" not in during
+    assert during["metrics"]["memory_written"] is False
+    assert app.container.orchestrator._memory.get_turns("conv-rebuild") == []
+    assert QueryResponse(**during).grounding is None
+
+    engine._index_building = False
+    app.model.answer = "Permanent employees receive 25 days of annual leave each year."
+    after = app.ask(question, conversation_id="conv-rebuild")
+
+    assert not after.get("from_cache")
+    assert after["answer"] == "Permanent employees receive 25 days of annual leave each year."
+    assert after["confidence"]["support"] == "supported"
+
+
+def test_source_changed_abort_reports_updating_instead_of_not_found(app):
+    from app.core.documents import Document
+
+    add_embedder(app)
+    store = app.container.document_store
+    doc = store.list()[0]
+    store.upsert(Document(doc.id, doc.title, doc.text + "\nUpdated.", dict(doc.metadata)))
+
+    result = app.ask(LEAVE)
+
+    assert app.model.calls == []
+    assert "limited corpus" not in result["answer"].lower()
+    assert "updated" in result["answer"].lower()
+    assert result["confidence"]["support"] == "not_checked"
+    assert "grounding" not in result
