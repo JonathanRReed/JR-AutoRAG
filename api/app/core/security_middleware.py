@@ -91,7 +91,7 @@ MAX_REQUEST_SIZE = int(os.environ.get("AUTORAG_MAX_REQUEST_SIZE", 50 * 1024 * 10
 ROUTE_TIMEOUTS = {
     "/query": 300,
     "/query/stream": 300,
-    "/documents/upload": 600,
+    "/documents/upload": 1200,  # longer than PDF_TIMEOUT_SECONDS plus storing and indexing
     "/evaluation/batch": 900,
     "/evaluation/gates": 900,
     "/experiments/pipeline": 300,
@@ -99,6 +99,13 @@ ROUTE_TIMEOUTS = {
     "/monitoring/watchers/scan": 300,
     "/monitoring/stream": 300,
     "default": 60,
+}
+
+
+# Work that goes on after its request has timed out.
+STILL_RUNNING = {
+    "/documents/upload": "The file is still being read and may yet appear in the Library, so look there before you upload it again.",
+    "/monitoring/watchers/scan": "The scan is still running. Its files appear in the Library as they are read.",
 }
 
 
@@ -489,10 +496,11 @@ class TimeoutMiddleware(BaseHTTPMiddleware):
         try:
             response = await asyncio.wait_for(call_next(request), timeout=timeout)
         except TimeoutError:
-            return Response(
-                content=f"Request timed out after {timeout} seconds.",
-                status_code=504,
-            )
+            content = f"Request timed out after {timeout} seconds."
+            for prefix, still_running in STILL_RUNNING.items():
+                if path.startswith(prefix):
+                    content = f"{content} {still_running}"
+            return Response(content=content, status_code=504)
 
         elapsed = time.time() - request.state.start_time
         response.headers["X-Response-Time"] = f"{elapsed:.3f}s"

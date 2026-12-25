@@ -38,6 +38,13 @@ With the shipped settings, a feature called FLARE sat between your question and 
 - **A year in brackets is not a source.** `[2024]` in an answer was read as a citation of source 2024 and reported as a broken one. A source number has at most three digits.
 - **Old settings still load.** A saved `flare_generation` is ignored. `metrics.flare_retrievals`, the FLARE trigger rate in the monitoring endpoints and the `flare_generation` value of `history_not_sent_reason` are gone.
 
+### A long scan no longer looks like a failed upload
+
+A PDF with many scanned pages can take up to 15 minutes to read, but the upload request gave up after 10. The console showed an error while the app went on reading, so people uploaded the file again.
+
+- **An upload may now take 20 minutes,** longer than the time limit for one PDF. If it still runs out, the console says that the file is being read and may yet appear in the Library.
+- **A script that starts a folder scan is told that it is still running** when it takes longer than five minutes. It always went on, but the message only said that the request had timed out. The console stops waiting sooner and has its own message.
+
 ### A golden-set run no longer counts an unanswered question as a wrong answer
 
 When the model was down, returned a blank reply, or was not configured during a run, each question without a real answer was scored like a bad answer. Now:
