@@ -163,6 +163,7 @@ async def list_ollama_cloud_models(
 
     try:
         provider = OllamaCloudProvider(api_key=provided_key)
+        provider.require_key()
     except ProviderError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
 
