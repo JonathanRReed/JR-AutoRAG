@@ -86,6 +86,21 @@ def encode_query(embedder, texts, **kwargs):
     return embedder.encode(texts, **kwargs)
 
 
+def fits(embedder, text: str) -> bool:
+    """False when this search model would refuse the text, or read only its beginning.
+
+    Counted in the model's own tokens. A light model reads a long text in windows, so everything fits it.
+    """
+    model = getattr(embedder, "model", embedder)
+    tokenizer, limit = getattr(model, "tokenizer", None), getattr(model, "max_seq_length", None)
+    if isinstance(embedder, ProfiledEmbedder):
+        limit = min(embedder.profile.max_tokens, limit or embedder.profile.max_tokens)
+    if not callable(tokenizer) or not limit or len(text) <= limit // 8:
+        return True  # A letter is at most four bytes, and a token at least one byte. Double that for the prompt.
+    prompt = embedder.profile.document_prompt if isinstance(embedder, ProfiledEmbedder) else ""
+    return len(tokenizer(prompt + text, truncation=False, add_special_tokens=True)["input_ids"]) <= limit
+
+
 class ProfiledEmbedder:
     """Document-default adapter shared by ingestion, chunking and RAPTOR.
 
