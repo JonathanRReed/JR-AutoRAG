@@ -69,7 +69,8 @@ def test_a_file_that_cannot_be_reached_is_not_taken_for_a_missing_one(tmp_path, 
         kind(link)
 
 
-def test_a_file_saved_by_someone_else_meanwhile_is_not_moved_aside(tmp_path, monkeypatch):
+@pytest.mark.parametrize("saves", [True, False])
+def test_a_file_that_someone_else_moves_aside_meanwhile(tmp_path, monkeypatch, saves):
     path = tmp_path / "saved.json"
     path.write_text("{bad")
     real, done = json.loads, []
@@ -77,11 +78,13 @@ def test_a_file_saved_by_someone_else_meanwhile_is_not_moved_aside(tmp_path, mon
     def loads(text):
         if not done:
             done.append(1)
-            GoldenSetStore(path).create_set("fresh", [GoldenTestCase("When is payday?")])
+            other = GoldenSetStore(path)
+            if saves:
+                other.create_set("fresh", [GoldenTestCase("When is payday?")])
         return real(text)
 
     monkeypatch.setattr(json, "loads", loads)
-    assert set(GoldenSetStore(path)._sets) == {"fresh"}
+    assert set(GoldenSetStore(path)._sets) == ({"fresh"} if saves else set())
     assert len(list(tmp_path.glob("saved.corrupt.*"))) == 1
 
 

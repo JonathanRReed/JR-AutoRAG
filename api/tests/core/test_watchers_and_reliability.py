@@ -693,7 +693,7 @@ async def test_delete_missing_deletes_only_files_that_are_gone(isolated_env, tmp
 
 
 def _watcher(container: Any, root: Path, tmp_path: Path) -> FolderWatcher:
-    config = FolderWatcherConfig(watch_dirs=(root,), stability_seconds=0.0, delete_missing=True)
+    config = FolderWatcherConfig(watch_dirs=(root,), stability_seconds=0.0, recursive=True, delete_missing=True)
     return FolderWatcher(container, config, manifest_path=tmp_path / "m.json", config_path=tmp_path / "c.json")
 
 
@@ -712,7 +712,9 @@ async def test_a_disk_that_is_unplugged_deletes_nothing(isolated_env, tmp_path: 
     manifest = tmp_path / "m.json"
     if "older" in when:
         saved = json.loads(manifest.read_text())
-        del saved["root_ids"]
+        entries, = saved["roots"].values()
+        for entry in entries.values():
+            del entry["folders"]
         manifest.write_text(json.dumps(saved))
 
     def unplug() -> None:
@@ -739,14 +741,57 @@ async def test_a_disk_that_is_unplugged_deletes_nothing(isolated_env, tmp_path: 
     assert len(container.document_store.list()) == 2
 
     if mount_point_left:
+        # A file written there meanwhile does not make it the old folder.
+        (root / "note.txt").write_text("Bring the disk back.", encoding="utf-8")
+        for _ in range(2):
+            summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+            assert (summary["deleted"], len(container.document_store.list())) == (0, 3)
+        note = container.document_store.get_by_title("note.txt")
+        container.document_store.delete(note.id)
+        (root / "note.txt").unlink()
         root.rmdir()
     (tmp_path / "unplugged").rename(root)
+    await _watcher(container, root, tmp_path).scan_once(force=True)
     (root / "a.txt").unlink()
     summary = await _watcher(container, root, tmp_path).scan_once(force=True)
     assert (summary["deleted"], [doc.title for doc in container.document_store.list()]) == (1, ["b.txt"])
     # The last file of a folder that is still the same one can go as well.
     (root / "b.txt").unlink()
     assert (await _watcher(container, root, tmp_path).scan_once(force=True))["deleted"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mount_point_left", [False, True])
+async def test_a_disk_inside_a_watched_folder_may_be_unplugged(isolated_env, tmp_path: Path, monkeypatch, mount_point_left) -> None:
+    from app.core import folder_watcher
+
+    _, container, _, _ = isolated_env
+    root = tmp_path / "watched"
+    for name in ("disk/deep", "plain"):
+        (root / name).mkdir(parents=True)
+        (root / name / "a.txt").write_text(f"Policy text in {name}.", encoding="utf-8")
+    (root / "top.txt").write_text("Policy text at the top.", encoding="utf-8")
+    real = folder_watcher._folder_id
+
+    def folder_id(folder: Path) -> list[int]:
+        device, *rest = real(folder)
+        return [device + ("disk" in folder.relative_to(root).parts), *rest]
+
+    monkeypatch.setattr(folder_watcher, "_folder_id", folder_id)
+    await _watcher(container, root, tmp_path).scan_once(force=True)
+    (root / "disk").rename(tmp_path / "unplugged")
+    if mount_point_left:
+        (root / "disk").mkdir()
+    (root / "plain" / "a.txt").unlink()
+    (root / "plain").rmdir()
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert (summary["deleted"], sorted(doc.title for doc in container.document_store.list())) == (1, ["disk/deep/a.txt", "top.txt"])
+    assert "1 file in" in " ".join(summary["warnings"])
+
+    # Once the person has deleted the document, there is nothing left to say.
+    container.document_store.delete(container.document_store.get_by_title("disk/deep/a.txt").id)
+    summary = await _watcher(container, root, tmp_path).scan_once(force=True)
+    assert (summary["deleted"], summary["warnings"]) == (0, [])
 
 
 @pytest.mark.asyncio
@@ -792,6 +837,24 @@ async def test_a_document_two_paths_point_to_goes_only_with_the_last_one(isolate
     assert [found.id for found in container.document_store.list()] == [doc.id]
     entries, = json.loads((tmp_path / "m.json").read_text())["roots"].values()
     assert list(entries) == ["report.txt"]
+
+    # The other path may also be in another watched folder.
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "report.txt").write_text("The plan for spring.", encoding="utf-8")
+    manifest = json.loads((tmp_path / "m.json").read_text())
+    file = (other / "report.txt").stat()
+    manifest["roots"][str(other.resolve())] = {
+        "report.txt": {**entries["report.txt"], "size": file.st_size, "mtime_ns": file.st_mtime_ns}
+    }
+    (tmp_path / "m.json").write_text(json.dumps(manifest))
+    (root / "report.txt").unlink()
+    both = FolderWatcherConfig(watch_dirs=(root, other), stability_seconds=0.0, delete_missing=True)
+    for _ in range(2):
+        await FolderWatcher(
+            container, both, manifest_path=tmp_path / "m.json", config_path=tmp_path / "c.json"
+        ).scan_once(force=True)
+        assert [found.id for found in container.document_store.list()] == [doc.id]
 
 
 @pytest.mark.asyncio

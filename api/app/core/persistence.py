@@ -79,10 +79,15 @@ def read_saved_json(path: Path, check: Callable[[Any], dict[str, Any]]) -> dict[
     try:
         return check(json.loads(saved.decode("utf-8")))
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
-        if path.exists() and path.read_bytes() != saved:  # Someone else has just moved it aside and saved a new one.
-            return read_saved_json(path, check)
         aside = path.with_name(f"{path.stem}.corrupt.{time.time_ns()}{path.suffix}")
-        os.replace(path, aside)
+        try:
+            changed = path.read_bytes() != saved
+            if not changed:
+                os.replace(path, aside)
+        except FileNotFoundError:
+            changed = True
+        if changed:  # Someone else has just moved it aside, and may have saved a new one.
+            return read_saved_json(path, check)
         logger.warning("%s could not be read (%s). It was moved to %s, and a new one is started.", path, exc, aside)
         return None
 
