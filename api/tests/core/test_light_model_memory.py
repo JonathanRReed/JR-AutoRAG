@@ -35,3 +35,44 @@ def test_every_model_uses_the_same_threads(monkeypatch):
     assert light_runtime._workers() is light_runtime._workers() and light_runtime.worker_count() == 2
     monkeypatch.setenv("AUTORAG_ONNX_THREADS", "5")
     assert light_runtime.worker_count() == 5
+
+
+def test_bekko_keeps_merge_ranks_and_word_boundaries_without_loading_the_full_vocab(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from tokenizers import Tokenizer, models, normalizers, pre_tokenizers, processors
+
+    tokens = ["<unk>", "<s>", "</s>", "a", "b", "c", "▁", "ab", "abc", "▁abc", "bc", "aa", "aaaa", "▁a"]
+    tokens += [f"<0x{i:02X}>" for i in range(256)]
+    pairs = [("a", "b"), ("b", "c"), ("ab", "c"), ("▁", "abc"), ("a", "a"), ("aa", "aa"), ("▁", "a")]
+    original = Tokenizer(models.BPE(vocab={s: i for i, s in enumerate(tokens)}, merges=pairs,
+                                    unk_token="<unk>", byte_fallback=True))
+    original.normalizer = normalizers.Replace(" ", "▁")
+    original.pre_tokenizer = pre_tokenizers.Metaspace()
+    original.post_processor = processors.TemplateProcessing(single="<s> $A </s>", special_tokens=[("<s>", 1), ("</s>", 2)])
+    original.add_special_tokens(["<s>", "</s>"])
+    path = tmp_path / "tokenizer.json"
+    original.save(str(path))
+    session = SimpleNamespace(get_inputs=lambda: [], get_outputs=lambda: [SimpleNamespace(name="output")])
+    runtime = SimpleNamespace(SessionOptions=SimpleNamespace, InferenceSession=lambda *a, **kw: session,
+                              GraphOptimizationLevel=SimpleNamespace(ORT_DISABLE_ALL=0))
+    monkeypatch.setitem(sys.modules, "onnxruntime", runtime)
+    model = OnnxEmbedder(tmp_path / "model.onnx", path, pad_id=0, max_tokens=8192,
+                         prepared=True, model_id="hotchpotch/bekko-embedding-v1-a25m")
+    small = model.tokenizer
+
+    assert hasattr(small, "base")
+    assert small.base.token_to_id("abc") is None
+    texts = ["", "abc ab a", "aaaaa", "a b", "<s>abc<s> a", "abc\nbc\t🍎", "a" * 1025, "bca" * 100]
+    assert list(small.rows(texts)) == [c.ids for c in original.encode_batch_fast(texts)]
+
+
+def test_bekko_reads_merges_in_blocks():
+    import json
+
+    from app.bekko import _rules
+
+    pairs = [["a", "b"], ["],\n", "\n"], ["c", '"']] * 4000
+    source = json.dumps(pairs, indent=4).encode()
+    assert list(_rules(source, 1, len(source) - 1)) == pairs
