@@ -12,6 +12,13 @@ A new document could be found only after the search model had read all of it. On
 - **For programs that use the API:** `processing_status` has a new value `searchable`, between `processing` and `ready`. `GET /documents/unread` lists those documents. An upload with `sync=true` still comes back when everything is done.
 - With binary search on, or with a model that also decides where topics change, a document is read first, as before.
 
+### A citation after the full stop is checked
+
+A sentence is checked against the source it names. When the citation stood after the full stop, as in "The fee is 130 euros. [1]", the check cut it off, and any other source could then confirm the sentence.
+
+- **The citation stays with its sentence,** in every language, with or without a space before it, and also when there are several. A sentence that names the wrong source is now marked as unsupported.
+- **A source named first still belongs to what follows it,** as in "[1] The fee is 130 euros. [2] The office is closed." A citation on a line of its own belongs to no sentence, as before.
+
 ### Answers are checked in every alphabet
 
 The checks of an answer knew only the letters a to z. A right answer in Arabic, Chinese or Russian was often called unsupported, and the app then showed low confidence and searched again for nothing.

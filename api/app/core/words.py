@@ -13,13 +13,41 @@ _LEFT_OUT = re.compile("[\u0300-\u036f\u0591-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c
 # These are written without spaces between words, or (Korean) with endings joined to them: every two letters are a "word".
 _JOINED = "\u0e00-\u0eff\u1000-\u109f\u1100-\u11ff\u1780-\u17ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\U00020000-\U0003ffff"
 _JOINED_LETTER = re.compile(f"[{_JOINED}]")
-# Between two sentences. Chinese and Japanese put no space after the full stop, only a closing quote or a citation.
-_AFTER_A_STOP = "\u300d\u300f\uff09\u3011\u201d\u2019"
-SENTENCE_BREAK = (
-    r"(?<=[.!?\u061f\u06d4\u0964\u0965])\s+"
-    rf"|(?:(?<=[\u3002\uff01\uff1f])|(?<=[\u3002\uff01\uff1f][{_AFTER_A_STOP}])|(?<=[\u3002\uff01\uff1f]\[\d\]))"
-    rf"(?![{_AFTER_A_STOP}\u3002\uff01\uff1f\[])\s*"
+# A mark that names a source, in every form the checks of an answer know.
+_CITATION = r"(?:\[(?:Source:\s?)?\d{1,9}\]|\((?:Doc|Source):[^)\n]{1,300}\)|\[ChunkID:[^\]\n]{1,300}\])"
+_CITATIONS = rf"(?:[^\S\n]*+{_CITATION}[,;]?)"
+# Chinese and Japanese put no space after the full stop, only a closing quote or a citation.
+_CLOSERS = "\u300d\u300f\uff09\u3011\u201d\u2019"
+_SENTENCE_END = (
+    rf"[.!?\u061f\u06d4\u0964\u0965](?P<cited>(?>(?:{_CITATIONS}+(?=\s|\Z))?))(?P<gap>\s+)"
+    rf"|[\u3002\uff01\uff1f](?![\u3002\uff01\uff1f])[{_CLOSERS}]*+(?P<cited_joined>(?>{_CITATIONS}*))(?!\[)(?P<gap_joined>\s*)"
 )
+_SENTENCE_ENDS = re.compile(_SENTENCE_END)
+_SENTENCE_OR_LINE_ENDS = re.compile(rf"{_SENTENCE_END}|(?P<line>\n+)")
+# "[1] The fee is 130 euros. [2] The office is closed." and "1. [1] The fee is 130 euros." name the source first.
+_SOURCE_FIRST = re.compile(rf"\s*{_CITATION}|[-*#>(\s]*(?:\d{{1,3}}|[^\W\d_])[.](?=\s+{_CITATION})")
+
+
+def sentence_parts(text: str, lines: bool = False) -> list[str]:
+    """The sentences, and between each two of them what stood there. With ``lines``, a new line ends a sentence too.
+
+    A citation after the full stop belongs to the sentence before it: "The fee is 130 euros. [1] The office is closed. [2]".
+    """
+    parts, start = [], 0
+    for end in (_SENTENCE_OR_LINE_ENDS if lines else _SENTENCE_ENDS).finditer(text):
+        kind = "line" if lines and end["line"] is not None else "gap" if end["gap"] is not None else "gap_joined"
+        stop, after = end.span(kind)
+        cited = "" if kind == "line" else end["cited" if kind == "gap" else "cited_joined"]
+        if cited[:1].isspace() and (_SOURCE_FIRST.match(text, start) or text[after:after + 1].islower()):
+            stop -= len(cited)
+            after = stop + len(cited) - len(cited.lstrip())
+        parts += [text[start:stop], text[stop:after]]
+        start = after
+    return [*parts, text[start:]]
+
+
+def split_sentences(text: str, lines: bool = False) -> list[str]:
+    return sentence_parts(text, lines)[::2]
 
 
 @lru_cache(maxsize=1)
