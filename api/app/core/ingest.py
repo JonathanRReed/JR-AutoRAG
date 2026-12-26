@@ -46,7 +46,6 @@ from .documents import Document, DocumentStore
 from .document_parser import (
     DOCLING_ONLY_SUFFIXES,
     DocumentParserRouter,
-    _is_table_header_pair,
     parser_result_from_text,
     parser_result_to_metadata,
 )
@@ -61,7 +60,8 @@ from .office_text import (
     extract_pptx_text,
     extract_xlsx_text,
 )
-from .passages import cut_passages, repeat_table_heads
+from .passages import cut_passages, repeat_table_heads, table_spans
+from .page_edges import set_edges_apart
 from .pdf_pages import (
     USABLE_WITHOUT_A_SCORE,
     PdfPage,
@@ -152,11 +152,6 @@ def _strip_one_form_feed(raw: str) -> str:
     return raw.strip("\n")
 
 
-def _is_markdown_table(block: str) -> bool:
-    lines = block.split("\n")
-    return len(lines) >= 2 and _is_table_header_pair(lines[0], lines[1])
-
-
 @dataclass
 class IngestResult:
     """Result of document ingestion."""
@@ -192,6 +187,7 @@ class IngestPipeline:
         self._policy_registry = policy_registry
         self._on_index_updated = on_index_updated
         self._parser_router = DocumentParserRouter()
+        self._reading_lock = Lock()
         self._reading: dict[str, Document] = {}  # Searchable by keywords. The search model has yet to read them.
 
     def read_soon(self, tries: int = 0) -> None:
@@ -200,22 +196,34 @@ class IngestPipeline:
 
     def unread(self) -> list[str]:
         """The documents that can be searched by keywords only, until the search model has read them."""
-        waiting = list(self._reading)
-        for doc_id in waiting:
-            if self._store.get(doc_id) is None:
-                self._reading.pop(doc_id, None)
-        return [doc_id for doc_id in waiting if doc_id in self._reading]
+        for doc in self._reading.copy().values():
+            if not self._current(doc):
+                self._forget(doc)
+        return list(self._reading)
+
+    def _current(self, doc: Document) -> bool:
+        stored = self._store.get(doc.id)
+        return stored is not None and stored.text == doc.text
+
+    def _forget(self, doc: Document) -> bool:
+        with self._reading_lock:
+            if self._reading.get(doc.id) is not doc:
+                return False
+            del self._reading[doc.id]
+            return True
 
     def resume(self) -> None:
         """Finish the documents that an earlier run of the app left halfway. The start has put them into the index."""
         halfway = {doc.id: doc for doc in self._store.list()
                    if doc.metadata.get("processing_status") in {"processing", SEARCHABLE}}
         if halfway:
-            self._reading |= halfway
+            with self._reading_lock:
+                for key, doc in halfway.items():
+                    self._reading.setdefault(key, doc)
             _READING_EXECUTOR.submit(lambda: (self._retrieval.wait_for_models(), self._read()))
 
     def _read(self, tries: int = 0) -> None:
-        waiting = list(self._reading)
+        waiting = self._reading.copy()
         try:
             if self._retrieval.finish_vectors(self._settle) and self._on_index_updated is not None:
                 self._on_index_updated()
@@ -228,24 +236,22 @@ class IngestPipeline:
             return  # The next start reads the rest.
         self._settle(waiting if keywords_only else None)
         # A document deleted during the reading ends it, and until the index is built again the others are not read.
-        if tries < 60 and any(doc_id in self._reading for doc_id in waiting):
+        if tries < 60 and any(self._reading.get(key) is doc for key, doc in waiting.items()):
             again = Timer(0.5, self.read_soon, (tries + 1,))
             again.daemon = True
             again.start()
 
-    def _settle(self, doc_ids: list[str] | None = None) -> None:
+    def _settle(self, waiting: dict[str, Document] | None = None) -> None:
         """With no model, the waiting documents still need a complete keyword index."""
-        ready = self._retrieval.has_vectors if doc_ids is None else self._retrieval.has_document
-        for doc_id in list(self._reading) if doc_ids is None else doc_ids:
-            if not ready(doc_id):
-                if not self._retrieval.has_document(doc_id) and self._store.get(doc_id) is None:
-                    self._reading.pop(doc_id, None)
-                continue
-            self._mark_ready(doc_id)
+        ready = self._retrieval.has_vectors if waiting is None else self._retrieval.has_document
+        for doc in (self._reading.copy() if waiting is None else waiting).values():
+            if ready(doc.id):
+                self._mark_ready(doc)
+            elif not self._current(doc):
+                self._forget(doc)
 
-    def _mark_ready(self, doc_id: str) -> None:
-        doc = self._reading.pop(doc_id, None)
-        if doc is not None:
+    def _mark_ready(self, doc: Document) -> None:
+        if self._forget(doc):
             self._update_stored_metadata(doc, {
                 "processing_status": "ready", "processed_at": datetime.now(UTC).isoformat()})
 
@@ -347,8 +353,7 @@ class IngestPipeline:
                 with _INDEX_LOCK:
                     # A retention purge deletes under this lock. A build queued
                     # before it must not put the deleted document back.
-                    stored = self._store.get(doc.id)
-                    if stored is None or stored.text != doc.text:
+                    if not self._current(doc):
                         return
                     self._retrieval.index_documents([doc], vectors=False)
                 if self._on_index_updated is not None:
@@ -356,11 +361,14 @@ class IngestPipeline:
                         self._on_index_updated()
                     except Exception:
                         logger.warning("on_index_updated callback failed", exc_info=True)
-                if not self._retrieval.has_vectors(doc.id):
+                if not self._retrieval.has_vectors(doc.id) and self._retrieval.has_document(doc.id):
                     self._update_stored_metadata(doc, {"processing_status": SEARCHABLE})
-                self._reading[doc.id] = doc
+                with self._reading_lock:
+                    if not self._current(doc):
+                        return
+                    self._reading[doc.id] = doc
                 if self._retrieval.has_vectors(doc.id):  # The reader may have finished during the status write.
-                    self._mark_ready(doc.id)
+                    self._mark_ready(doc)
                 elif not sync:
                     self.read_soon()
             except Exception as exc:
@@ -385,7 +393,7 @@ class IngestPipeline:
                 do_build()
             else:
                 _INDEX_EXECUTOR.submit(do_build)
-        if sync and doc.id in self._reading:
+        if sync and self._reading.get(doc.id) is doc:
             self._read()
 
         return IngestResult(
@@ -456,7 +464,7 @@ class IngestPipeline:
             read_meta = {**meta, "filename": "upload.txt"}
         pdf_pages: list[PdfPage] = []
         text, extraction_metadata = self._extract_text_with_metadata(content, read_meta, pdf_pages)
-        page_texts = [(page.number, page.text) for page in pdf_pages if page.text.strip()]
+        page_texts = [(page.number, page.as_read or page.text) for page in pdf_pages if (page.as_read or page.text).strip()]
         meta.update(extraction_metadata)
         server_read_notes = extraction_metadata.get("read_notes")
         is_office_web = extraction_metadata.get("extraction_method") in _OFFICE_WEB_EXTRACTION_METHODS
@@ -683,15 +691,17 @@ class IngestPipeline:
             self.unread()  # Drop deleted IDs, keeping uploads that arrived after the delete.
             self._langextract.delete_all_artifacts()
         else:
-            self._reading.pop(doc_id, None)
+            with self._reading_lock:
+                self._reading.pop(doc_id, None)
             self._langextract.delete_artifact(doc_id)
 
     def _update_stored_metadata(self, doc, fields: dict[str, str]) -> None:
         """Merge fields into the current stored row, not a stale snapshot of it."""
-        doc.metadata.update(fields)
         if hasattr(self._store, "update_metadata_fields"):
-            self._store.update_metadata_fields(doc.id, fields)
-        else:
+            if self._store.update_metadata_fields(doc.id, fields, expected_text=doc.text):
+                doc.metadata.update(fields)
+        elif self._current(doc):
+            doc.metadata.update(fields)
             self._store.upsert(doc)
 
     def _run_langextract(
@@ -1047,17 +1057,29 @@ class IngestPipeline:
             vision_max_pages=self._read_vision_max_pages(),
         )
         with pdf_read_session(content):
-            pages = self._extract_pdf_pages(content, ocr_settings=ocr_settings)
+            mixed_darkline: dict[int, tuple[str, str]] = {}
+            pages = self._extract_pdf_pages(content, ocr_settings=ocr_settings, mixed_darkline=mixed_darkline)
             pages = router.read(content, pages)
+            if mixed_darkline:
+                self._apply_mixed_darkline_pages(pages, mixed_darkline)
         tidy_text_layers(pages)
+        edge_list = set_edges_apart(pages)
         if pdf_pages is not None:
             pdf_pages.extend(pages)
 
-        if any(page.engine == "darkline" for page in pages):
+        if any("darkline" in page.engine.split(",") for page in pages):
             text = "\n\n".join(page.text for page in pages if page.text)
         else:
             text = "\n".join(page.text for page in pages)
-        engines = list(dict.fromkeys(page.engine for page in pages if page.text.strip()))
+        text = "\n\n".join(part for part in (text, edge_list) if part)
+        engines = list(
+            dict.fromkeys(
+                eng
+                for page in pages
+                if page.text.strip()
+                for eng in page.engine.split(",")
+            )
+        )
         used_ocr = any(page.state == "ocr" for page in pages)
         if not text.strip():
             text = (
@@ -1083,7 +1105,12 @@ class IngestPipeline:
         )
         return text, details | reading_report(pages)
 
-    def _extract_pdf_pages(self, content: bytes, ocr_settings: Any | None = None) -> list[PdfPage]:
+    def _extract_pdf_pages(
+        self,
+        content: bytes,
+        ocr_settings: Any | None = None,
+        mixed_darkline: dict[int, tuple[str, str]] | None = None,
+    ) -> list[PdfPage]:
         """Each page's text layer, from whichever reader gets more of it."""
         with pdf_read_session(content) as session:
             pages = read_pdf_pages(_get_pdf_reader(), content)
@@ -1115,22 +1142,28 @@ class IngestPipeline:
                     self._fill_weak_pages_with_pdftotext_single(content, weak, session)
 
             settings = ocr_settings if ocr_settings is not None else self._read_ocr_settings()
-            typed_pages = [
-                page
-                for page in pages
-                if not page.failed
-                and page.text.strip()
-                and not is_garbled(page.text)
-                and not needs_ocr(
+            typed_pages: list[PdfPage] = []
+            mixed_pages: list[PdfPage] = []
+            for page in pages:
+                if page.failed or not page.text.strip() or is_garbled(page.text):
+                    continue
+                if not needs_ocr(
                     page,
                     threshold=settings.extractable_text_threshold,
                     min_characters=settings.min_characters,
-                )
-            ]
-            if typed_pages and resolve_darkline_binary() is not None:
+                ):
+                    typed_pages.append(page)
+                elif (
+                    mixed_darkline is not None
+                    and readable_characters(page.text) >= settings.min_characters
+                ):
+                    mixed_pages.append(page)
+            if (typed_pages or mixed_pages) and resolve_darkline_binary() is not None:
+                unmapped_pages: set[int] = set()
                 darkline_pages = read_pdf_with_darkline(
                     session.temp_pdf.path,
                     expected_page_count=len(pages),
+                    unmapped_out=unmapped_pages,
                 )
                 ours: dict[int, str] = {}
                 for page in typed_pages:
@@ -1138,17 +1171,72 @@ class IngestPipeline:
                     if (
                         candidate
                         and not is_garbled(candidate)
-                        and darkline_keeps_enough_letters(candidate, page.text, our_engine=page.engine)
+                        and darkline_keeps_enough_letters(
+                            candidate,
+                            page.text,
+                            our_engine=page.engine,
+                            unmapped=page.number in unmapped_pages,
+                        )
                     ):
                         ours[page.number] = page.text
                         page.text = candidate
                         page.engine = "darkline"
+                for page in mixed_pages:
+                    candidate = darkline_pages.get(page.number)
+                    if (
+                        candidate
+                        and not is_garbled(candidate)
+                        and darkline_keeps_enough_letters(
+                            candidate,
+                            page.text,
+                            our_engine=page.engine,
+                            unmapped=page.number in unmapped_pages,
+                        )
+                    ):
+                        assert mixed_darkline is not None
+                        mixed_darkline[page.number] = (candidate, page.text)
                 # Darkline leaves out running heads and puts a paragraph that crosses pages on the first one.
                 left_out = lines_left_out(ours, {page.number: page.text for page in pages})
                 for page in pages:
                     if page.number in left_out:
                         page.text += "\n\n" + "\n".join(left_out[page.number])
             return pages
+
+    def _apply_mixed_darkline_pages(
+        self,
+        pages: list[PdfPage],
+        mixed_darkline: dict[int, tuple[str, str]],
+    ) -> None:
+        """Keep darkline's typed tables on mixed typed+image pages without losing OCR text from images."""
+        ours: dict[int, str] = {}
+        ocr_sources: dict[int, str] = {}
+        for page in pages:
+            entry = mixed_darkline.get(page.number)
+            if entry is None:
+                continue
+            candidate, original_typed = entry
+            if page.state == "text":
+                ours[page.number] = original_typed
+                page.text = candidate
+                page.engine = "darkline"
+            elif page.state == "ocr" and table_spans(candidate, 0, len(candidate)):
+                ours[page.number] = original_typed
+                ocr_sources[page.number] = page.text
+                page.text = candidate
+                page.engine = f"darkline,{page.engine}" if page.engine else "darkline"
+        if not ours:
+            return
+        given = {page.number: page.text for page in pages}
+        extra_typed = lines_left_out(ours, given)
+        for page in pages:
+            if page.number in extra_typed:
+                page.text += "\n\n" + "\n".join(extra_typed[page.number])
+        if ocr_sources:
+            given = {page.number: page.text for page in pages}
+            extra_ocr = lines_left_out(ocr_sources, given)
+            for page in pages:
+                if page.number in extra_ocr:
+                    page.text += "\n\n" + "\n".join(extra_ocr[page.number])
 
     def _fill_weak_pages_with_pdftotext_single(
         self,

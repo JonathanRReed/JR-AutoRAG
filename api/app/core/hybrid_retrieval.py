@@ -1049,6 +1049,9 @@ class HybridRetrievalEngine:
         with self._index_lock:
             if self._index_building or doc_id not in self._indexed_source_hashes:
                 return False
+            stored = self._docs.get(doc_id)
+            if stored is None or self._indexed_source_hashes[doc_id] != self._source_hashes([stored])[doc_id]:
+                return False
             mapped = len(self._doc_slots) + len(self._documents_without_passages)
             return mapped == len(self._indexed_source_hashes) and (
                 bool(self._doc_slots.get(doc_id)) or doc_id in self._documents_without_passages)

@@ -275,7 +275,7 @@ def test_processing_status_write_keeps_concurrent_text_and_trust(tmp_path):
 
     stored = store.get(result.document_id)
     assert stored.text == replacement  # the worker did not write back its snapshot
-    assert stored.metadata["processing_status"] == "ready"
+    assert stored.metadata["processing_status"] == "processing"
     assert trust_of(store, result.document_id) == "verified"
 
 

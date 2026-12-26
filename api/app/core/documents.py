@@ -880,12 +880,14 @@ class DocumentStore:
                 raise
         return True
 
-    def update_metadata_fields(self, doc_id: str, updates: dict[str, str]) -> bool:
+    def update_metadata_fields(
+        self, doc_id: str, updates: dict[str, str], *, expected_text: str | None = None,
+    ) -> bool:
         """Merge ``updates`` into the current stored row's metadata.
 
         Reads and writes inside one transaction, so text and other metadata
         written since the caller's snapshot are kept. Returns False if the
-        document no longer exists.
+        document no longer exists or the stored text has since changed.
         """
         with self._lock:
             # Pick up rows other workers wrote before this write marks the
@@ -898,7 +900,7 @@ class DocumentStore:
                 row = self._conn.execute(
                     "SELECT title, text, metadata_json FROM documents WHERE id = ?", (doc_id,)
                 ).fetchone()
-                if row is None:
+                if row is None or (expected_text is not None and row["text"] != expected_text):
                     self._conn.rollback()
                     return False
                 try:

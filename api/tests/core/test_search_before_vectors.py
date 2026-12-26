@@ -245,6 +245,17 @@ def test_a_trial_waits_until_every_document_is_read(store):
     assert (rows == before).all() and len(view._embeddings) == 2
 
 
+def test_a_trial_waits_for_a_library_nobody_has_read(store):
+    store.add(title="Quay", text="The crane stands on the quay.")
+    engine = engine_for(store)
+    engine.build(vectors=False)
+    assert engine._embeddings is None and not engine._no_vector
+    with pytest.raises(ExamError):
+        live_view(engine, engine._config, None)
+    engine._embedder = None  # An install that searches by words only has nothing to wait for.
+    assert live_view(engine, engine._config, None)._chunks
+
+
 def test_binary_search_keeps_its_own_way(store):
     from app.core.bq_hybrid_retrieval import BQHybridRetrievalEngine
 
@@ -506,7 +517,7 @@ def test_no_settlement_during_a_rebuild_or_with_a_missing_passage_map(store, upl
     pipeline._reading[doc.id] = doc
 
     def check():
-        pipeline._settle([doc.id] if force else None)
+        pipeline._settle({doc.id: doc} if force else None)
         assert pipeline.unread() == [doc.id]
         assert store.get(doc.id).metadata["processing_status"] == "searchable"
         assert not engine.has_vectors(doc.id)
@@ -768,3 +779,111 @@ def test_only_the_interactive_question_can_fall_back_during_a_parallel_search(st
         await asyncio.gather(interactive(), compare())
 
     asyncio.run(together())
+
+
+@pytest.mark.parametrize("next_change", ["replace", "delete", "file"])
+def test_an_earlier_upload_finishes_after_the_next_change(store, tmp_path, monkeypatch, next_change):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.core.bq_hybrid_retrieval import BQHybridRetrievalEngine
+
+    engine = engine_for(store, cls=BQHybridRetrievalEngine)
+    engine._bq_enabled = True
+    docs = [store.add(title=f"Quay {i}", text=f"Crane {i} stands here.") for i in range(4)]
+    engine.build()
+    first, second = threading.Event(), threading.Event()
+    resume_first, resume_second = threading.Event(), threading.Event()
+    encode = engine._embedder.encode
+
+    def read(texts, **options):
+        if "again" in texts[0]:
+            second.set()
+            assert resume_second.wait(10)
+        return encode(texts, **options)
+
+    def callback():
+        if not first.is_set():
+            first.set()
+            assert resume_first.wait(10)
+
+    monkeypatch.setattr(engine._embedder, "encode", read)
+    pipeline = IngestPipeline(store, engine, data_dir=tmp_path, on_index_updated=callback)
+    old, keep = docs[:2]
+
+    def check_queries(expected):
+        for mode in ("binary", "float32"):
+            def search(doc):
+                return [hit.chunk_text for hit in asyncio.run(engine.query(
+                    "crane", top_k=1, document_ids=[doc.id], routing_params={"retrieval_mode": mode}))]
+
+            assert search(keep) == [keep.text]
+            assert search(old) == expected
+
+    with ThreadPoolExecutor(max_workers=1) as files:
+        try:
+            pipeline.ingest_text(old.title, "Crane moved.", on_duplicate="replace")
+            assert first.wait(5)
+            if next_change == "delete":
+                monkeypatch.setattr(pipeline, "read_soon", lambda: None)
+                store.delete(old.id)
+                engine.build(vectors=False)
+                pipeline.remove_document_artifacts(old.id)
+                resume_first.set()
+                ingest._INDEX_EXECUTOR.submit(int).result(5)
+                assert old.id not in pipeline._reading
+            else:
+                if next_change == "file":  # Folder watcher uploads files synchronously.
+                    upload = files.submit(pipeline.ingest_file, old.title, b"Crane moved again.",
+                                          metadata={"filename": "quay.txt"}, sync=True, on_duplicate="replace")
+                    assert second.wait(5)
+                else:
+                    pipeline.ingest_text(old.title, "Crane moved again.", on_duplicate="replace")
+                resume_first.set()
+                assert second.wait(5)
+                if next_change == "file":
+                    ingest._INDEX_EXECUTOR.submit(int).result(5)
+                assert store.get(old.id).metadata["processing_status"] == "processing"
+            assert not engine.has_vectors(old.id)
+            assert old.id not in pipeline.unread()
+            check_queries([])
+        finally:
+            resume_first.set()
+            resume_second.set()
+            ingest._INDEX_EXECUTOR.submit(int).result(5)
+        if next_change != "delete":
+            if next_change == "file":
+                upload.result(5)
+            assert store.get(old.id).metadata["processing_status"] == "ready"
+            check_queries(["Crane moved again."])
+
+
+def test_an_earlier_reader_cannot_settle_the_next_upload(store, upload, monkeypatch):
+    old = store.add(title="Boat", text="Boat on the river.")
+    upload.engine.index_documents([old], vectors=False)
+    upload.pipeline._reading[old.id] = old
+
+    def interrupted(on_read):
+        new = store.add(title="Boat", text="Boat at sea.", on_duplicate="replace",
+                        metadata={"processing_status": "searchable"})
+        upload.engine.index_documents([new], vectors=False)
+        upload.pipeline._reading[new.id] = new
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(upload.engine, "finish_vectors", interrupted)
+    upload.pipeline._read(tries=60)
+    assert upload.pipeline.unread() == [old.id]
+    assert store.get(old.id).metadata["processing_status"] == "searchable"
+
+
+def test_status_checks_the_text_inside_the_store_write(store, upload, monkeypatch):
+    old = store.add(title="Boat", text="Boat on the river.")
+    write_fields = store.update_metadata_fields
+
+    def replace_before_write(*args, **kwargs):
+        store.add(title=old.title, text="Boat at sea.", on_duplicate="replace",
+                  metadata={"processing_status": "processing"})
+        return write_fields(*args, **kwargs)
+
+    monkeypatch.setattr(store, "update_metadata_fields", replace_before_write)
+    upload.pipeline._update_stored_metadata(old, {"processing_status": "ready"})
+    assert store.get(old.id).metadata["processing_status"] == "processing"

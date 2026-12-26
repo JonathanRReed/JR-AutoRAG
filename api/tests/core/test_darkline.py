@@ -339,7 +339,7 @@ def test_page_flagged_by_darkline_keeps_builtin_text_while_other_pages_use_darkl
     elif flag_field == "failed_pages":
         marker2, body2 = "<!-- page 2: failed -->", f"\n\nPartial failed output. {COVER}"
     else:
-        marker2, body2 = "<!-- page 2 -->", f"\n\nUnmapped replacement text. {COVER}"
+        marker2, body2 = "<!-- page 2 -->", "\n\nUnmapped garbled glyphs xyzzy plugh quux corge."
     payload = {
         "pages": [1, 2],
         "failed_pages": [2] if flag_field == "failed_pages" else [],
@@ -405,10 +405,10 @@ def test_mixed_typed_and_scanned_pdf_runs_darkline_once_and_preserves_ocr_and_st
     fake = make_fake_darkline(
         tmp_path,
         f"""
-        import json
+        import json, sys
         from pathlib import Path
         with Path({str(calls_file)!r}).open("a") as f:
-            f.write("call\\n")
+            f.write(" ".join(sys.argv[1:4]) + "\\n")
         print(json.dumps({payload!r}))
         """,
     )
@@ -424,7 +424,8 @@ def test_mixed_typed_and_scanned_pdf_runs_darkline_once_and_preserves_ocr_and_st
     content = make_pdf(("typed", COVER), ("scan", "Mooring receipt"), ("blank", ""))
     text, meta, pages = extract_pdf(content, policy="auto")
 
-    assert len(calls_file.read_text().splitlines()) == 1
+    # The text is read once. The other two calls ask where the words and the tables stand.
+    assert calls_file.read_text().splitlines() == ["export --to md", "words --ocr off", "export --to json"]
     assert [(p.number, p.state, p.engine) for p in pages] == [
         (1, "text", "darkline"),
         (2, "ocr", "tesseract"),
@@ -448,7 +449,8 @@ def test_darkline_child_sees_clean_env_empty_cwd_and_absolute_path(
         f"""
         import json, os, sys
         from pathlib import Path
-        Path({str(report_file)!r}).write_text(json.dumps({{
+        report = Path({str(report_file)!r})
+        report.exists() or report.write_text(json.dumps({{
             "env": dict(os.environ),
             "cwd": os.getcwd(),
             "cwd_entries": os.listdir(os.getcwd()),
@@ -595,9 +597,18 @@ def test_a_running_head_with_the_page_number_in_it_is_kept_once():
     assert left_out == {1: ["Page 1 of 9 Fileid: rates.pdf 4 Feb", "Rates (2025) 15"]}
 
 
-@pytest.mark.parametrize("line", ["715", "- 715 -", "Page 66 of 120", "66 of 120"])
+@pytest.mark.parametrize("line", ["1", "- 715 -", "Page 66 of 120", "66 of 120"])
 def test_the_page_number_of_an_excerpt_is_not_text(line: str):
     assert darkline.lines_left_out({1: f"Rates are due in May\n{line}"}, {1: "Rates are due in May"}) == {}
+
+
+def test_a_number_that_may_be_a_value_is_kept():
+    assert darkline.lines_left_out({1: "Rates are due in May\nTotal due\n1250"}, {1: "Rates are due in May\nTotal due"}) == {1: ["1250"]}
+    for line in ("{}", "Invoice {}", "Tax invoice number {}"):
+        start = 1000 if line == "{}" else 100
+        ours = {n: f"{line.format(start + n)}\nBody text {n}." for n in range(1, 6)}
+        given = {n: f"Body text {n}." for n in ours}
+        assert darkline.lines_left_out(ours, given) == {n: [line.format(start + n)] for n in ours}
 
 
 @pytest.mark.parametrize(("first", "second"), [("2024", "2025"), ("$1", "$2"), ("$ 5", "$ 6"), ("10 \u20ac", "11 \u20ac"), ("\u20b91", "\u20b92"), ("5\u00a2", "6\u00a2"), ("Report 2024", "Report 2025"), ("5%", "6%"), ("Section 3", "Section 4")])
@@ -747,6 +758,114 @@ def test_blocks_from_markdown_takes_tables_out_of_the_lines_around_them():
     ]
 
 
+def test_unmapped_page_that_keeps_body_words_uses_darkline_while_corrupted_keeps_pypdf(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    body = "Harbour berths and mooring schedules for commercial vessels in winter. " * 6
+    page1_pypdf = "x=1 " + body
+    page2_pypdf = "Second page with real harbour tariff numbers. " + body
+    # Page 1 is flagged unmapped only for a stray symbol; all body words match -> accept darkline.
+    page1_dl = "| Berth | Season |\n| --- | --- |\n| North | Winter |\n\n" + body
+    # Page 2 is flagged unmapped and its body font decoded into wrong letters -> keep pypdf.
+    page2_dl = "Qzxwvu pqrts mnkjh fdcba ytrwq lkjhg. " * 12
+    payload = {
+        "pages": [1, 2],
+        "failed_pages": [],
+        "pages_without_text": [],
+        "unmapped_pages": [1, 2],
+        "content": f"<!-- page 1 -->\n\n{page1_dl}\n\n<!-- page 2 -->\n\n{page2_dl}",
+    }
+    fake = make_fake_darkline(tmp_path, f"import json\nprint(json.dumps({payload!r}))\n")
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+
+    _, meta, pages = extract_pdf(make_pdf(("typed", page1_pypdf), ("typed", page2_pypdf)))
+    assert pages[0].engine == "darkline"
+    assert "| North | Winter |" in pages[0].text
+    assert pages[1].engine == "pypdf"
+    assert "Second page with real harbour tariff numbers." in pages[1].text
+    assert meta["extraction_engine"] == "darkline,pypdf"
+
+
+def test_pypdf_chained_glyph_names_do_not_inflate_letter_count_or_leak_left_out_lines():
+    pypdf_text = "/BY/CX/CV/D9/D6/CT /BD/BM /BT/D2 /CP/D6/CR\nTemp /C040 /C176C\nNormal harbour line"
+    dl_text = "Empirical methods in harbour logistics\nTemp -40 C\nNormal harbour line"
+    assert darkline.comparable_letter_count(pypdf_text, engine="pypdf") < sum(c.isalnum() for c in pypdf_text)
+    assert darkline.darkline_keeps_enough_letters(dl_text, pypdf_text, our_engine="pypdf")
+    assert darkline.lines_left_out({1: pypdf_text}, {1: dl_text}) == {}
+
+
+def test_mixed_typed_table_and_banner_image_keeps_table_and_image_ocr_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    typed_table_plain = (
+        "Harbour Specification Sheet "
+        "Berth North Fee 340 euros Status Active "
+        "Berth South Fee 280 euros Status Active"
+    )
+    dl_table = (
+        "# Harbour Specification Sheet\n\n"
+        "| Berth | Fee | Status |\n"
+        "| --- | --- | --- |\n"
+        "| North | 340 euros | Active |\n"
+        "| South | 280 euros | Active |"
+    )
+    payload = {
+        "pages": [1],
+        "failed_pages": [],
+        "pages_without_text": [],
+        "unmapped_pages": [],
+        "content": f"<!-- page 1 -->\n\n{dl_table}",
+    }
+    fake = make_fake_darkline(tmp_path, f"import json\nprint(json.dumps({payload!r}))\n")
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+
+    # Build a 1-page PDF with typed text (<400 chars) AND a large letterhead image (>=400k px).
+    writer = PdfWriter()
+    typed_page(writer, typed_table_plain)
+    from pypdf.generic import NumberObject
+
+    banner = DecodedStreamObject()
+    banner[NameObject("/Type")] = NameObject("/XObject")
+    banner[NameObject("/Subtype")] = NameObject("/Image")
+    banner[NameObject("/Width")] = NumberObject(1000)
+    banner[NameObject("/Height")] = NumberObject(600)
+    banner.set_data(b"\x00" * 10)
+    banner_ref = writer._add_object(banner)
+    writer.pages[0][NameObject("/Resources")][NameObject("/XObject")] = DictionaryObject(
+        {NameObject("/Banner"): banner_ref}
+    )
+    contents = writer.pages[0].get_contents()
+    stream = DecodedStreamObject()
+    stream.set_data(contents.get_data() + b" /Banner Do")
+    writer.pages[0][NameObject("/Contents")] = writer._add_object(stream)
+    buf = io.BytesIO()
+    writer.write(buf)
+
+    ocr_text = (
+        "PORT AUTHORITY LETTERHEAD\n"
+        "Harbour Specification Sheet\n"
+        "Berth North Fee 34O euros Status Active\n"
+        "Berth South Fee 280 euros Status Active\n"
+        "Head Office Dockside Road 42"
+    )
+    monkeypatch.setattr(ocr, "_render_page", lambda *args, **kwargs: Image.new("L", (100, 100)))
+    monkeypatch.setattr(ocr.TesseractOCRProvider, "available", lambda self: True)
+    monkeypatch.setattr(
+        ocr.TesseractOCRProvider,
+        "read_page",
+        lambda self, image: ocr.OCRPage(ocr_text, 0.88, "dedicated_ocr", "tesseract"),
+    )
+
+    text, meta, pages = extract_pdf(buf.getvalue(), policy="auto")
+    assert pages[0].state == "ocr"
+    assert "darkline" in meta["extraction_engine"]
+    assert "| North | 340 euros | Active |" in text
+    assert "PORT AUTHORITY LETTERHEAD" in text
+    assert "Head Office Dockside Road 42" in text
+
+
 def test_typed_darkline_table_page_does_not_flip_into_needs_ocr():
     # A page with a drawn table whose Markdown border characters lower readable/visible ratio.
     table = "| A | B | C |\n| --- | --- | --- |\n" + "| 1 | 2 | 3 |\n" * 12
@@ -794,3 +913,55 @@ def test_real_darkline_reads_sample_pdf(monkeypatch: pytest.MonkeyPatch, tmp_pat
         assert "table" in [b["type"] for b in preview["blocks"]]
     finally:
         store.close()
+
+
+SCORES = "The committee looked at twelve schools between 2019 and 2023. " * 4
+
+
+def test_an_unmapped_page_with_other_numbers_keeps_our_text():
+    """Its words agree. The numbers are what a font without a map gets wrong."""
+    def page(*scores: int) -> str:
+        return SCORES + "\n" + "\n".join(f"{name} score {n} of 9" for name, n in zip(("Reading", "Writing", "History"), scores))
+
+    ours = page(7, 2, 5) + "\nPage 38"
+    assert darkline.darkline_keeps_enough_letters(page(7, 2, 5), ours, unmapped=True)
+    assert not darkline.darkline_keeps_enough_letters(page(2, 7, 5), ours, unmapped=True)
+    # Digits of two scripts on one page: our text has the wrong ones.
+    assert darkline.darkline_keeps_enough_letters(page(7, 2, 5), page(7, 2, 5).replace("7", "\u0d6d"), unmapped=True)
+
+
+def test_tables_on_pages_that_do_not_follow_each_other_are_repaired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """darkline names the places of tables for an unbroken run of pages only."""
+    table = "| Item | A B |\n| --- | --- |\n| Rope | 11 12 |\n| Sail | 21 22 |\n| Oars | 31 32 |"
+    rows = [("Item", "A", "B"), ("Rope", "11", "12"), ("Sail", "21", "22"), ("Oars", "31", "32")]
+    words = [
+        {"text": cell, "bbox": [left, 12 * k, left + 5 * len(cell), 12 * k + 10]}
+        for k, row in enumerate(rows) for left, cell in zip((0, 60, 84), row, strict=True)
+    ]
+    fake = make_fake_darkline(
+        tmp_path,
+        f"""
+        import json, sys
+        what, pages = sys.argv[1:4], sys.argv[-2]
+        table, words = {table!r}, {words!r}
+        if what == ["export", "--to", "md"]:
+            texts = [table, {COVER!r}, table]
+            content = "\\n\\n".join(f"<!-- page {{n}} -->\\n\\n{{text}}" for n, text in enumerate(texts, 1))
+            print(json.dumps({{"pages": [1, 2, 3], "failed_pages": [], "pages_without_text": [], "unmapped_pages": [], "content": content}}))
+        elif "," in pages:
+            sys.exit(2)
+        elif what[0] == "words":
+            for page in (1, 3):
+                print(json.dumps({{"page": page, "words": words}}))
+        else:
+            region = {{"rect": [0, 0, 94, 46]}}
+            print(json.dumps({{"blocks": [{{"kind": "table", "method": "stream", "region": {{**region, "page": n}}}} for n in (1, 3)]}}))
+        """,
+    )
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+    pdf = tmp_path / "three.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    pages = darkline.read_pdf_with_darkline(pdf, timeout=20)
+    for number in (1, 3):
+        assert pages[number].splitlines()[2:] == ["| Rope | 11 | 12 |", "| Sail | 21 | 22 |", "| Oars | 31 | 32 |"]
+    assert pages[2] == COVER.strip()
