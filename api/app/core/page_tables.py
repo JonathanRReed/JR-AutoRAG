@@ -9,13 +9,15 @@ go stays as it was.
 from __future__ import annotations
 
 import json
+import math
 import re
 import statistics
 import time
 import unicodedata
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, NamedTuple
 
 # Sizes are shares of the letter height, so that small print and large print follow the same rules.
@@ -397,10 +399,24 @@ def _column_goes_on(
     )
 
 
+def _is_sentence(pieces: Sequence[tuple[float, float]], strips: Sequence[tuple[float, float]]) -> bool:
+    """Whether a row writes across half of the spaces between the columns, and across more than one."""
+    across = sum(any(a < left and b > right for a, b in pieces) for left, right in strips)
+    return across > 1 and 2 * across >= len(strips)
+
+
 def _table_in(band: list[_Row], around: list[_Row], size: float, depth: int) -> list[tuple[list[Cells], list[Word]]]:
-    words = [word for row in band for word in row.words]
+    long_pieces = [row.pieces for row in band]
     _set_pieces(band, size, _WORD_SPACE)
     strips = _strips(band, size)
+    if len(band) > 3 and _is_sentence(long_pieces[-1], strips):
+        # A note under the table, with a wide space somewhere in it. The table ends above it.
+        for row, pieces in zip(band, long_pieces, strict=True):
+            row.pieces = pieces
+        while len(band) > 3 and (len(band[-1].pieces) < 2 or _is_sentence(band[-1].pieces, strips)):
+            around, band = [*around, band[-1]], band[:-1]
+        return _table_in(band, around, size, depth)
+    words = [word for row in band for word in row.words]
     if sum(bool(_LEADER_RE.search(" ".join(w.text for w in row.words))) for row in band) >= 3:
         return []  # A table of contents. Its lines are read well as lines.
     if not any(b - a >= _COLUMN_SPACE * size for a, b in strips) or _crossing(band, strips, size) > 0.35:
@@ -475,15 +491,28 @@ class _Places:
         return found
 
 
-def _words_of(area: TableArea, letters: Counter[str], words: Sequence[Word], size: float) -> set[int] | None:
-    """The words that spell the table. The area darkline names may leave out its first or last rows."""
-    for above, below in ((0, 0), (1, 0), (0, 1), (2, 0), (0, 2), (3, 0), (4, 0)):
+_Within = Callable[[TableArea, int, int], tuple[set[int], Counter[str]]]
+
+
+def _finder(words: Sequence[Word], size: float) -> _Within:
+    """The words in an area made larger by so many lines above and below, and their letters. Worked out once for each."""
+
+    @lru_cache(maxsize=None)
+    def within(area: TableArea, above: int, below: int) -> tuple[set[int], Counter[str]]:
         top, bottom = area.top - 1 - above * size, area.bottom + 1 + below * size
         inside = {
             i for i, w in enumerate(words)
             if area.left - 1 <= (w.left + w.right) / 2 <= area.right + 1 and top <= (w.top + w.bottom) / 2 <= bottom
         }
-        found = Counter(_bare("".join(words[i].text for i in inside)))
+        return inside, Counter(_bare("".join(words[i].text for i in inside)))
+
+    return within
+
+
+def _words_of(area: TableArea, letters: Counter[str], within: _Within) -> set[int] | None:
+    """The words that spell the table. The area darkline names may leave out its first or last rows."""
+    for above, below in ((0, 0), (1, 0), (0, 1), (2, 0), (0, 2), (3, 0), (4, 0)):
+        inside, found = within(area, above, below)
         if found == letters:
             return inside
         if not found <= letters:
@@ -491,8 +520,13 @@ def _words_of(area: TableArea, letters: Counter[str], words: Sequence[Word], siz
     return None
 
 
-def repair_tables(markdown: str, words: Sequence[Word], areas: Sequence[TableArea]) -> str:
-    """The page with its tables read again from the places of the words, or as it was when anything does not add up."""
+def repair_tables(
+    markdown: str, words: Sequence[Word], areas: Sequence[TableArea], *, until: float = math.inf
+) -> str:
+    """The page with its tables read again from the places of the words, or as it was when anything does not add up.
+
+    A page that is not done when the time is up stays as it was, too.
+    """
     if not markdown or not 6 <= len(words) <= _MOST_WORDS:
         return markdown
     words = [word for word in words if word.right > word.left and word.bottom > word.top]
@@ -505,11 +539,14 @@ def repair_tables(markdown: str, words: Sequence[Word], areas: Sequence[TableAre
     ruled: set[int] = set()
     waiting = list(areas)
     size = _letter_height(words)
+    within = _finder(words, size)
     for k, block in enumerate(blocks):
+        if time.monotonic() > until:
+            return markdown
         there: set[int] | None = None
         if _is_table(block):
             for area in waiting:
-                there = _words_of(area, letters[k], words, size)
+                there = _words_of(area, letters[k], within)
                 if there:
                     waiting.remove(area)
                     if area.ruled:
@@ -525,6 +562,8 @@ def repair_tables(markdown: str, words: Sequence[Word], areas: Sequence[TableAre
     done: set[int] = set()
     index = {id(word): i for i, word in enumerate(words)}
     for table, table_words in find_tables(words, size):
+        if time.monotonic() > until:
+            return markdown
         inside = {index[id(word)] for word in table_words}
         touched = [k for k, there in enumerate(known) if there and there & inside]
         if any(k in ruled or k in done for k in touched):
@@ -544,6 +583,10 @@ def repair_tables(markdown: str, words: Sequence[Word], areas: Sequence[TableAre
             continue  # The words on the page do not say where a link leads.
         if any(_is_table(blocks[k]) and _columns(blocks[k]) > len(table[0]) for k in touched):
             continue
+        if len(touched) == 1 and _is_table(blocks[touched[0]]) and (
+            _columns(blocks[touched[0]]) == len(table[0]) and len(blocks[touched[0]]) - 1 <= len(table)
+        ):
+            continue  # The same table with the same columns, and its cells over several lines are whole already.
         touched.sort()
         beside = [words[i] for i in sorted(here - inside)]
         if len(beside) > len(inside) + 8:
@@ -555,9 +598,10 @@ def repair_tables(markdown: str, words: Sequence[Word], areas: Sequence[TableAre
             lines = [*_lines_of(above, size), "", *lines]
         if below:
             lines += ["", *_lines_of(below, size)]
-        blocks[touched[0]] = lines
-        for k in touched[1:]:
-            blocks[k] = []
+        # It goes where most of it stood. A lone number far above it may be one of its cells.
+        place = max(touched, key=lambda k: letters[k].total())
+        for k in touched:
+            blocks[k] = lines if k == place else []
         done.update(touched)
     for k, there in enumerate(known):
         if there and k not in done and k not in ruled and _is_table(blocks[k]):
@@ -576,9 +620,9 @@ def repair_tables(markdown: str, words: Sequence[Word], areas: Sequence[TableAre
 def repair_page_tables(
     pages: dict[int, str], words: dict[int, list[Word]], areas: dict[int, list[TableArea]], *, until: float
 ) -> dict[int, str]:
-    """Repair page by page until the time is up. The pages after that stay as darkline gave them."""
+    """Repair page by page until the time is up. The page at work then and those after it stay as darkline gave them."""
     return {
-        number: repair_tables(text, words.get(number, []), areas.get(number, [])) if time.monotonic() < until else text
+        number: repair_tables(text, words.get(number, []), areas.get(number, []), until=until)
         for number, text in pages.items()
     }
 

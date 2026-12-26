@@ -2,8 +2,8 @@
 
 A running head, a page number or a licence line in the middle of the text cuts sentences in two and fills passages
 with words that say nothing about them. Such a line may also hold the date of a report or an order to the assistant.
-So each goes into a list after the text, with its page and beside the lines it stood with. Only the number of the
-page itself is left out.
+So each goes into a list after the text, with its page and beside the lines it stood with. Only a line that is
+nothing but the number of the page itself, such as "7" or "7 of 12" in a file of 12 pages, is left out.
 """
 
 from __future__ import annotations
@@ -65,6 +65,8 @@ _HEAD_AND_NUMBER_RE = re.compile(r"\D+[^|]*\|\s*(\d{1,3})")
 _FULL_PAGE = 1000
 _TITLE_LETTERS = 12
 _LINK_TARGET_RE = re.compile(r"\]\([^)\s]*\)")
+_GROUP_RE = re.compile(r"Page(s?) \d[\d, -]*:")
+_FEWEST_HEAD_LETTERS = 4
 
 
 def _bare(text: str) -> str:
@@ -187,7 +189,8 @@ class EdgeFinder:
                     block, here = block + 1, following
                 if block <= _MOST_LINES:
                     text = " ".join(text.strip() for _, text in sorted(row[4]))
-                    found.append(EdgeLine(text, row[0] / self.height, row[1] <= _SMALL * body))
+                    if len(text) <= _LONGEST_LINE:
+                        found.append(EdgeLine(text, row[0] / self.height, row[1] <= _SMALL * body))
         return found
 
     @staticmethod
@@ -246,7 +249,7 @@ def set_edges_apart(pages: list[PdfPage]) -> str:
     moved: list[tuple[int, list[str]]] = []
     for page in pages:
         edges = [line.text for line in page.edge_lines
-                 if _bare(line.text) and len(line.text) <= _LONGEST_LINE and is_head_or_foot(page, line)]
+                 if _bare(line.text) and is_head_or_foot(page, line)]
         if not edges:
             continue
         lines = page.text.split("\n")
@@ -260,7 +263,7 @@ def set_edges_apart(pages: list[PdfPage]) -> str:
             page.as_read = page.text
             rest = "\n".join(line for place, line in enumerate(lines) if place not in taken)
             page.text = re.sub(r"\n{3,}", "\n\n", rest).strip("\n")
-    return _listed(moved)
+    return _listed(moved, len(pages))
 
 
 def _from_a_longer_document(page: PdfPage, count: int) -> bool:
@@ -289,10 +292,10 @@ def _kind(line: str, number: int) -> str:
     return f"#{int(found[0]) - number}" if len(found) == 1 else line.strip()
 
 
-def _is_page_mark(line: str, number: int) -> bool:
-    """"7", "- 7 -", "Page 7" or "7 of 12" on page 7."""
+def _is_page_mark(line: str, number: int, count: int | None = None) -> bool:
+    """"7", "- 7 -", "Page 7" or "7 of 12" on page 7. With a count, "7 of 12" only in a file of 12 pages."""
     found = _PAGE_MARK_RE.fullmatch(line.replace("*", ""))
-    return bool(found) and int(found[1]) == number
+    return bool(found) and int(found[1]) == number and (count is None or not found[2] or int(found[2]) == count)
 
 
 def _edges_among(lines: list[tuple[int, str]], edges: list[str], at_bottom: bool = False) -> list[int]:
@@ -350,11 +353,11 @@ def _edges_among(lines: list[tuple[int, str]], edges: list[str], at_bottom: bool
     return sorted(taken)
 
 
-def _listed(moved: list[tuple[int, list[str]]]) -> str:
+def _listed(moved: list[tuple[int, list[str]]], count: int) -> str:
     """The moved lines, those of one end of a page together, and each group once with all of its pages."""
     from .pdf_pages import page_ranges
 
-    kept = [(number, [line for line in lines if not _is_page_mark(line, number)]) for number, lines in moved]
+    kept = [(number, [line for line in lines if not _is_page_mark(line, number, count)]) for number, lines in moved]
     runs: dict[tuple[str, int], list[tuple[int, str]]] = defaultdict(list)
     for number, lines in kept:
         for line in lines:
@@ -373,6 +376,30 @@ def _listed(moved: list[tuple[int, list[str]]]) -> str:
         on, (first, last) = [number for number, _ in run], (min(run)[1], max(run)[1])
         listed.append(f"{_pages(page_ranges(on), on)}\nThe number goes up by one with each page, from the first to the last of these lines:\n{first}\n{last}")
     return "\n\n".join([EDGE_LIST_TITLE, *listed]) if listed else ""
+
+
+def list_of_edges(text: str) -> tuple[int, str, bool]:
+    """Where the list starts in a stored text, a running head from it, and whether that stands on several pages.
+
+    The first head that comes back is the one, before that of a single page.
+    """
+    at = text.rfind(EDGE_LIST_TITLE)
+    title, *groups = text[at:].split("\n\n") if at >= 0 else [""]
+    if title != EDGE_LIST_TITLE or not groups or not _GROUP_RE.match(groups[0].split("\n", 1)[0]):
+        return len(text), "", False
+    heads: list[str] = []
+    on: Counter[str] = Counter()
+    for group in groups:
+        pages, *lines = group.split("\n")
+        if found := _GROUP_RE.fullmatch(pages):
+            for line in lines:
+                kind = _letters(line) if len(line) <= _LONGEST_LINE and not _HEAD_OR_FOOT_RE.search(line) else ""
+                if len(kind) >= _FEWEST_HEAD_LETTERS:
+                    heads.append(line)
+                    on[kind] += 2 if found[1] else 1
+    head = next((line for line in heads if on[_letters(line)] > 1), heads[0] if heads else "")
+    # Without the number of the page beside it. "Report 2024" keeps its year.
+    return at, re.sub(r"[\s|]+\d{1,3}$", "", head.strip(" |*")), on[_letters(head)] > 1
 
 
 def _pages(ranges: str, on: list[int]) -> str:

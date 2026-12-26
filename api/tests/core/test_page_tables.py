@@ -265,3 +265,54 @@ def test_scraps_of_a_formula_are_no_table():
     words = [*line(0, (60, "P"), (90, "P"), (150, "(6)"), (260, "Fig 4")), *line(12, (0, "z"), (60, "F"), (90, "H")), *line(24, (60, "ij")),
              *line(36, (60, "Pk"), (260, "in Table 2"))]
     assert find_tables(words) == []
+
+
+HARBOURS = [("Harbour", "Boats", "Crew", "Days", "Share"), *((name, f"{n}10", f"{n}2", f"{n}5", f"0.{n}4") for n, name in enumerate(
+    ("Northport", "Eastwick", "Southbay", "Westerly", "Midhaven"), 1))]
+
+
+def test_a_note_under_a_table_stays_a_sentence():
+    words = rows_of(HARBOURS, (0, 90, 140, 190, 240), (12,) * 6)
+    note = "Boats: counted in May; crew: counted in the same week; days: from the log. Share, part of the whole."
+    low = max(word.bottom for word in words)
+    # The signs that stood in the wide spaces have no letters in the file.
+    words += line(low + 6, (0, "Boats: counted in May;"), (124, "crew: counted in the"), (228, "same week; days: from the log."))
+    words += line(low + 18, (0, "Share, part of the whole."))
+    read = markdown_of(HARBOURS)
+    assert repair_tables(f"{read}\n\n{note}", words, [area(words[:-5])]).endswith(f"\n\n{note}")
+    tables = find_tables(words)
+    assert [table for table, _ in tables] == [[list(row) for row in HARBOURS]]
+
+
+def test_a_table_read_with_all_its_columns_and_whole_cells_stays():
+    """The names of the columns stand on three heights here. darkline has them in one row already."""
+    words = [*line(0, (90, "Boats"), (140, "Crew")), *line(5, (0, "Harbour"), (190, "Days")), *line(10, (90, "(n)"), (140, "(n)"))]
+    rows = [("Northport", "110", "12", "15"), ("Eastwick", "210", "22", "25"), ("Southbay", "310", "32", "35"), ("Westerly", "410", "42", "45")]
+    words += [word for n, row in enumerate(rows) for word in line(24 + 12 * n, *zip((0, 90, 140, 190), row, strict=True))]
+    read = markdown_of([("Harbour", "Boats (n)", "Crew (n)", "Days"), *rows])
+    assert repair_tables(read, words, [area(words)]) == read
+
+
+def test_a_repaired_table_stays_under_its_headings():
+    """darkline gave the names of the columns as pieces of text, one of them before the heading."""
+    words = [*line(-60, (0, "Yearly report of the harbour office")), *CLOSE]
+    rows = "\n".join(JOINED.split("\n")[2:]).replace("| Cancer | 3.9k 217 | 1.14 |", "| Cancer | 3.9k 217 | 1.14 |\n| --- | --- | --- |")
+    heading = "# Yearly report of the harbour office"
+    fixed = repair_tables(f"Ratio\n\n{heading}\n\nData set n m\n\n{rows}", words, [area(CLOSE[5:])])
+    assert fixed.startswith(f"{heading}\n\n| Data set | n | m | Ratio |\n| --- | --- | --- | --- |\n| Cancer | 3.9k | 217 | 1.14 |")
+
+
+def test_a_page_is_left_alone_when_its_time_is_up():
+    assert repair_tables(JOINED, CLOSE, [area(CLOSE)]) != JOINED
+    assert repair_tables(JOINED, CLOSE, [area(CLOSE)], until=time.monotonic() - 1) == JOINED
+
+
+def test_a_page_full_of_tables_takes_little_time():
+    words, blocks, areas = [], [], []
+    for n in range(130):
+        table = [tuple(" ".join(f"{chr(97 + row)}{column}{n}{k}" for k in range(4)) for column in range(3)) for row in range(3)]
+        there = [w._replace(top=w.top + 60 * n, bottom=w.bottom + 60 * n) for w in rows_of(table, (0, 150, 300), (12,) * 3)]
+        words, blocks, areas = words + there, [*blocks, markdown_of(table)], [*areas, area(there)]
+    started = time.perf_counter()
+    repair_tables("\n\n".join(blocks), words, areas[::-1])
+    assert time.perf_counter() - started < 2
