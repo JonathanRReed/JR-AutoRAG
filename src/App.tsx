@@ -2379,7 +2379,7 @@ export function App() {
                   <div>
                     <h2 className="font-editorial text-2xl font-medium tracking-tight text-foreground">Models and retrieval</h2>
                   </div>
-                  <OlderIndexNote key={currentScope().generation} baseUrl={baseUrl} apiKey={apiKey} onRebuilt={() => void refreshAll(currentScope())} />
+                  <OlderIndexNote key={currentScope().generation} baseUrl={baseUrl} apiKey={apiKey} isConnected={isConnected} onRebuilt={() => void refreshAll(currentScope())} />
 
                   <div className="grid min-w-0 grid-cols-1 gap-6">
                     <Suspense fallback={<LoadingSpinner message="Loading providers..." />}>
