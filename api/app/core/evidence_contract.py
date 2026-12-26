@@ -114,7 +114,7 @@ class EvidenceContract:
         return numbers
 
     def _is_negated(self, text: str) -> bool:
-        return bool(self._NEGATION_RE.search(text)) or says_not(text)
+        return bool(self._NEGATION_RE.search(text.replace("\u2019", "'"))) or says_not(text)
 
     def _index_chunks(
         self,

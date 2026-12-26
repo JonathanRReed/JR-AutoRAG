@@ -27,7 +27,7 @@ _SENTENCE_OR_LINE_ENDS = re.compile(rf"{_SENTENCE_END}|(?P<line>\n+)")
 # "[1] The fee is 130 euros. [2] The office is closed." and "1. [1] The fee is 130 euros." name the source first.
 _SOURCE_FIRST = re.compile(rf"\s*{_CITATION}|[-*#>(\s]*(?:\d{{1,3}}|[^\W\d_])[.](?=\s+{_CITATION})")
 # In "Smith et al. [1] The fee is 130 euros." the full stop ends no sentence, so the citation is left where it stands.
-_SHORTENED = re.compile(r"\b(?:al|e\.g|i\.e|cf|vs|Dr|Mrs?|Ms|Prof|Fig|No)\.\Z")
+_SHORTENED = re.compile(r"\b(?:al|e\.g|i\.e|cf|vs|Dr|Mrs?|Ms|Prof|Fig)\.\Z")
 
 
 def sentence_parts(text: str, lines: bool = False) -> list[str]:
@@ -174,24 +174,28 @@ def is_other_alphabet(text: str) -> bool:
 # Words that turn a statement around, in the languages the checks are measured in. English has its own list in each check.
 # Chosen on public texts that stand in all these languages and in English (XQuAD, FLORES-200).
 _NOT = re.compile("|".join((
-    r"\b(?:nicht|nichts|kein(?:e[mnrs]?)?|nie|niemals|niemand|ohne|weder)\b",  # German
-    r"\b(?:nunca|jamás|ningun[ao]s?|ningún|nadie|nada|tampoco)\b",  # Spanish
-    r"\b(?:nici(?:un|o|odată)?|fără|nimeni|nimic|niciodată)\b",  # Romanian
-    r"\b(?:değil\w*|yok(?:tur|tu|sa)?(?! e[dt])|hiç(?:bir)?|asla)\b",  # Turkish
+    r"\b(?:nicht|nichts|kein(?:e[mnrs]?|erlei|eswegs)?|nie|niemals|niemand|ohne|weder)\b",  # German
+    r"\b(?:nunca|jamás|ningun[ao]s?|ningún|nadie|tampoco)\b",  # Spanish
+    r"\b(?:fără|nimeni|nimic|niciodată)\b",  # Romanian
+    r"\b(?:değil\w*|yok(?:tur|tu)?(?! e[dt])|hiç(?:bir)?|asla)\b",  # Turkish
     r"\b(?:не(?! менее| более)|нет|ни|никогда|нельзя|без|никто|ничего|невозможно)\b",  # Russian
     r"\b(?:δεν?|μην?|όχι|χωρίς|ούτε|κανένα[ςν]?|καμία|καμιά)\b",  # Greek
-    r"\b[وف]?(?:لا(?! [يت]زال)|لم|لن|ليس(?:ت|وا)?|بدون|دون)\b",  # Arabic
-    r"(?<!\S)(?:नहीं|न|ना|बिना|मत)(?=[\s।,.!?]|$)",  # Hindi
-    "(?<!หรือ)ไม่(?!นาน|กี่|ว่า|เพียงแต่)|มิได้|ไร้",  # Thai
-    r"\b(?:(?<!hay )(?<!hàng )không(?! (?:gian|khí|quân|chỉ|lâu sau))|chưa|chẳng(?! hạn))\b",  # Vietnamese
-    "(?<!不得)不(?![同仅僅但断斷少过過久管论論列错錯幸一至公平等]|服从|服從|得不)|(?<![淹沉埋出])[没沒](?![收落])|未(?![来來])|[无無](?![论論线線数數限辜]|人[机機驾駕潜潛])|[并並]非|绝非|絕非",  # Chinese
+    r"\b[وف]?(?:لا(?! (?:[يت]زال|سيما|بد))|لم|لن|ليس(?:ت|وا)?|بدون|دون|غير)\b",  # Arabic
+    r"(?<!\S)(?:नहीं|नही|न|ना|बिना)(?=[\s।,.!?]|$)",  # Hindi
+    "(?<!หรือ)ไม่(?!นาน|กี่|ว่า|เพียงแต่)|มิได้|ไร้(?!สาย)|ห้าม(?!ล้อ)",  # Thai
+    r"\b(?:(?<!hay )(?<!hàng )(?<!phòng )không(?! (?:gian|khí|quân|chỉ|lâu sau))|chưa|chẳng(?! hạn)|đừng)\b",  # Vietnamese
 )), re.IGNORECASE)
 # Short words and endings that mean something else in other languages count only beside a letter or word of their own.
 _NOT_BESIDE = (
-    (re.compile(r"\b(?:el|la|los|las|de|que|una?)\b", re.IGNORECASE), re.compile(r"\bsin\b(?! embargo)", re.IGNORECASE)),  # Spanish
-    (re.compile("[ăîșşțţ]"), re.compile(r"\b[Nn](?:u\b|-(?:a|o|au|ar|am|ai)\b)")),  # Romanian
+    (re.compile(r"\b(?:que|los|las|el|y)\b"), re.compile(r"\bsin\b(?! embargo)|\bnada\b")),  # Spanish
+    (re.compile("[ăîșşțţ]"), re.compile(r"\b(?:[Nn]u|NU|[Nn]ici(?:un|o|odată)?)\b|\b[Nn]-(?:a|o|au|ar|am|ai)\b")),  # Romanian
     (re.compile(r"[ğış]|\b(?:bir|ve|bu|için)\b"), re.compile(  # Turkish puts "not" inside the verb.
-        r"(?<!olup )\b\w{2,}m(?:[ae](?:d[ıi](?!yor)|m[ıi]ş|m[ae]k|m[ae]s|z(?:\b|l|s|d)|s[ae]\b|y[ae](?:c|n)|d[ae]n\b(?! önce))|[ıiuü]yor)")),
+        r"(?<!olup )\b(?!namaz|damad)(?:\w{2,}m(?:[ae](?:d[ıi](?!yor)|m[ıi]ş|m[ae]k|m[ae]s|z(?:\b|s|d|l[ae]r)|s[ae]\b|y[ae](?:c|n))|[ıiuü]yor)"
+        r"|(?:ol|yap|et|kal|gel|git|al|ver|gör|bil|ed[ie]l|yapıl)m[ae]d[ae]n\b(?! önce))")),
+    # Chinese. Japanese has kana, and its own words with these letters.
+    (re.compile("^[^\u3040-\u30ff]*$"), re.compile(
+        "(?<!不得)(?<![差对對必])不(?!同(?!意)|一(?!定)|公(?!开|開|布|佈)|[仅僅但断斷少过過久管论論列错錯幸至平等锈鏽丹]|服从|服從|得不|动产|動產)"
+        "|(?<![淹沉埋出])[没沒](?![收落])|未(?![来來])|[无無](?![论論线線数數限辜]|人[机機驾駕潜潛])|[并並]非|绝非|絕非")),
 )
 
 

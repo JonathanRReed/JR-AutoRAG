@@ -145,7 +145,7 @@ class HallucinationFirewall:
         return tokens
 
     def _is_negated(self, text: str) -> bool:
-        return bool(self._NEGATION_RE.search(text)) or says_not(text)
+        return bool(self._NEGATION_RE.search(text.replace("\u2019", "'"))) or says_not(text)
 
     def _extract_citations_typed(self, sentence: str) -> list[tuple[str, str, str]]:
         """Return list of (kind, citation_key, matched_text) tuples."""

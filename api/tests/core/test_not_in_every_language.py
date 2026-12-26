@@ -13,19 +13,20 @@ from test_judging_in_every_alphabet import chunk, supported
 TURNED = {
     "German": ("Der Hafen ist im Winter für Boote geöffnet.", "Der Hafen ist im Winter für Boote nicht geöffnet.", ["Die Note ist gut."]),
     "Spanish": ("El puerto cobra la tasa a los barcos de pesca.", "El puerto nunca cobra la tasa a los barcos de pesca.",
-                ["Sin embargo, el puerto abre a las seis.", "It is a sin to waste the bread."]),
+                ["Sin embargo, el puerto abre a las seis.", "Las Vegas, also called Sin City, has 650,000 residents in the city.", "Sin dal 1990 la città cresce.",
+                 "De tog sin båt till hamnen."]),
     "Romanian": ("Portul este deschis iarna pentru bărci și nave.", "Portul nu este deschis iarna pentru bărci și nave.", ["A nu metal band played."]),
     "Turkish": ("Liman kış aylarında tekneler için açıktır.", "Liman kış aylarında tekneler için açık değildir.",
-                ["Yemekten önce bir saat bekleyin.", "El promedio de la cuenta."]),
+                ["Yemekten önce bir saat bekleyin.", "El promedio de la cuenta.", "Bu firmadan bir tekne alındı.", "Sabah namaz için liman kapanır."]),
     "Turkish verb": ("Liman kış aylarında bütün teknelerden ücret alıyor.", "Liman kış aylarında bütün teknelerden ücret almıyor.", ["Bu adam için bir oda var."]),
     "Russian": ("Порт зимой открыт для лодок и судов.", "Порт зимой не открыт для лодок и судов.", ["Плата составляет не менее 130 евро."]),
     "Greek": ("Το λιμάνι είναι ανοιχτό τον χειμώνα.", "Το λιμάνι δεν είναι ανοιχτό τον χειμώνα.", ["Το δέντρο είναι ψηλό."]),
-    "Arabic": ("الميناء مفتوح للقوارب في فصل الشتاء.", "الميناء ليس مفتوحا للقوارب في فصل الشتاء.", ["لا يزال الميناء مفتوحا."]),
-    "Hindi": ("बंदरगाह सर्दियों में नावों के लिए खुला है।", "बंदरगाह सर्दियों में नावों के लिए खुला नहीं है।", ["नगर में एक बंदरगाह है।"]),
-    "Thai": ("ท่าเรือเปิดให้เรือเข้าในฤดูหนาว", "ท่าเรือไม่เปิดให้เรือเข้าในฤดูหนาว", ["ท่าเรือเปิดเมื่อไม่นานมานี้", "ถามว่าเปิดหรือไม่"]),
+    "Arabic": ("الميناء مفتوح للقوارب في فصل الشتاء.", "الميناء ليس مفتوحا للقوارب في فصل الشتاء.", ["لا يزال الميناء مفتوحا.", "الميناء كبير لا سيما في الصيف."]),
+    "Hindi": ("बंदरगाह सर्दियों में नावों के लिए खुला है।", "बंदरगाह सर्दियों में नावों के लिए खुला नहीं है।", ["नगर में एक बंदरगाह है।", "उन्हें सबसे अधिक मत मिले।"]),
+    "Thai": ("ท่าเรือเปิดให้เรือเข้าในฤดูหนาว", "ท่าเรือไม่เปิดให้เรือเข้าในฤดูหนาว", ["ท่าเรือเปิดเมื่อไม่นานมานี้", "ถามว่าเปิดหรือไม่", "ท่าเรือมีอินเทอร์เน็ตไร้สาย"]),
     "Vietnamese": ("Cảng mở cửa cho thuyền vào mùa đông.", "Cảng không mở cửa cho thuyền vào mùa đông.",
                    ["Hãng hàng không này rất lớn.", "Không gian ở cảng rất rộng."]),
-    "Chinese": ("港口冬季对船舶开放。", "港口冬季不对船舶开放。", ["不同的船舶停在港口。", "港口不仅很大。", "无论冬夏都开放。"]),
+    "Chinese": ("港口冬季对船舶开放。", "港口冬季不对船舶开放。", ["不同的船舶停在港口。", "港口不仅很大。", "无论冬夏都开放。", "两个港口差不多大。", "船用不锈钢制造。", "駐車場は無料です。"]),
 }
 
 
@@ -39,6 +40,13 @@ def test_a_not_that_the_source_does_not_have_is_seen(language):
         assert supported(answer, text, "") is right, (says, text)
         assert (contract.verify_answer(answer, [chunk(text)]).coverage_ratio == 1) is right, (says, text)
     assert not any(says_not(other) for other in others)
+
+
+def test_other_ways_to_say_not():
+    for text in ("Das ist keineswegs offen.", "港口不同意收费。", "港口不一定开放。", "名单不公开。", "الميناء غير مفتوح.", "Portul NU este închis iarna și vara."):
+        assert says_not(text), text
+    source = "The harbour is open in winter for boats."
+    assert not supported("The harbour isn\u2019t open in winter for boats [1].", source, "")
 
 
 @pytest.mark.parametrize("text", ["nu ă " * 60_000, "ma" * 150_000 + "ş", "olup " * 60_000 + "ğ", "sin el " * 40_000, "不得" * 150_000, "không " * 50_000, "หรือ" * 70_000])
