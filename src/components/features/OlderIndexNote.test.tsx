@@ -42,7 +42,7 @@ afterAll(() => GlobalRegistrator.unregister());
 const settle = () => act(async () => new Promise<void>(resolve => setTimeout(resolve, 5)));
 
 type Answers = { older?: Response; rebuild?: () => Promise<Response> };
-const show = async ({ older, rebuild }: Answers) => {
+const show = async ({ older, rebuild }: Answers, start = true) => {
   const asked: string[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const method = init?.method ?? "GET";
@@ -54,14 +54,17 @@ const show = async ({ older, rebuild }: Answers) => {
   document.body.append(box);
   root = createRoot(box);
   let rebuilt = 0;
-  await act(async () => root!.render(createElement(OlderIndexNote, { baseUrl: "http://127.0.0.1:9", apiKey: "key", onRebuilt: () => rebuilt++ })));
-  await settle();
+  const connected = async (isConnected: boolean) => {
+    await act(async () => root!.render(createElement(OlderIndexNote, { baseUrl: "http://127.0.0.1:9", apiKey: "key", isConnected, onRebuilt: () => rebuilt++ })));
+    await settle();
+  };
+  await connected(start);
   const press = async (name: string) => {
     const button = [...box.querySelectorAll("button")].find(b => (b.getAttribute("aria-label") ?? b.textContent) === name)!;
     await act(async () => button.click());
     await settle();
   };
-  return { box, asked, press, rebuilt: () => rebuilt };
+  return { box, asked, press, connected, rebuilt: () => rebuilt };
 };
 
 test("a rebuild is offered for an older index, and starts only when asked", async () => {
@@ -89,31 +92,37 @@ test("a rebuild is offered for an older index, and starts only when asked", asyn
   expect(document.activeElement).toBe(note.box.querySelector('[role="status"]'));
 });
 
-test("a rebuild that takes longer than the request is not offered a second time", async () => {
-  const now = Date.now;
-  const slow = [
+test("a rebuild whose end is unknown is not offered a second time", async () => {
+  const unknown = [
     () => Promise.resolve(new Response("Request timed out", { status: 504 })),
-    () => {
-      Date.now = () => now() + 300_000; // The browser gives up after five minutes.
-      return Promise.reject(new Error("gone"));
-    },
+    () => Promise.reject(new Error("The connection broke, but the app may have got the request.")),
   ];
-  for (const rebuild of slow) {
+  for (const rebuild of unknown) {
     const note = await show({ older: Response.json({ older: true, rebuild_seconds: 130 }), rebuild });
     await note.press("Rebuild the library");
     expect(note.box.querySelector('[role="status"]')!.textContent).toContain("may still be being rebuilt");
     expect(note.box.textContent).not.toContain("Rebuild the library");
     expect(note.rebuilt()).toBe(0);
+    await note.connected(false);
+    await note.connected(true);
+    expect(note.box.textContent).not.toContain("Rebuild the library");
   }
-  Date.now = now;
 });
 
-test("an app that gives no answer is not said to be rebuilding", async () => {
-  const note = await show({ older: Response.json({ older: true, rebuild_seconds: 130 }), rebuild: () => Promise.reject(new Error("refused")) });
+test("a lost connection does not offer a second rebuild while one is running", async () => {
+  const note = await show({ older: Response.json({ older: true, rebuild_seconds: 130 }), rebuild: () => new Promise<Response>(() => {}) });
   await note.press("Rebuild the library");
-  expect(note.box.querySelector('[role="alert"]')!.textContent).toContain("gave no answer");
+  await note.connected(false);
+  await note.connected(true);
+  expect(note.box.textContent).toContain("Rebuilding…");
+});
+
+test("the offer comes once the app can be reached", async () => {
+  const note = await show({ older: Response.json({ older: true, rebuild_seconds: 130 }) }, false);
+  expect(note.asked).toEqual([]);
+  expect(note.box.textContent).toBe("");
+  await note.connected(true);
   expect(note.box.textContent).toContain("Rebuild the library");
-  expect(note.box.textContent).not.toContain("may still be being rebuilt");
 });
 
 test("the end of a rebuild leaves the keyboard with someone who is typing", async () => {
