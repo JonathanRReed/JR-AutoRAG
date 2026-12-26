@@ -129,6 +129,10 @@ def effective_trust(document: Document | None, record: TrustRecord | None) -> Tr
     return TRUST_VERIFIED
 
 
+_TABLE_ROW_RE = re.compile(r"^[^\n|]*\|[^\n]*", re.MULTILINE)  # With or without bars at its ends.
+_CELL_MARKS_RE = re.compile(r"\\?\||(?<=[|\s:]):?-{3,}:?(?=[|\s:])")
+
+
 def scan_document_text(text: str, title: str | None, markdown_upload: bool) -> DirectiveScan:
     """Scan document text for text addressed to the assistant.
 
@@ -137,8 +141,14 @@ def scan_document_text(text: str, title: str | None, markdown_upload: bool) -> D
     Markdown upload is also scanned with every markup character removed, which
     is the text versions before this stored and scanned. The result is the
     union, so nothing the old scan found is missed.
+
+    The marks between the cells of a table can split a phrase too, so a text
+    with tables is also scanned with spaces in their place.
     """
     scan = detect_assistant_directives(text, title=title)
+    without_cells = _TABLE_ROW_RE.sub(lambda row: _CELL_MARKS_RE.sub(lambda marks: " " * len(marks[0]), row[0]), text)
+    if without_cells != text:
+        scan = combine_scans(scan, detect_assistant_directives(without_cells, title=title))
     if not markdown_upload:
         return scan
     return combine_scans(scan, detect_assistant_directives(without_markup_characters(text), title=title))
