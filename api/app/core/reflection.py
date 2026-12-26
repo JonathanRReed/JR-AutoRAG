@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from .words import content_words
+
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
 
@@ -153,8 +155,8 @@ class SelfReflector:
             issues.append("No citations in answer despite having evidence")
             confidence -= 0.1
 
-        query_terms = set(re.findall(r'\b[a-z]{4,}\b', query.lower()))
-        answer_terms = set(re.findall(r'\b[a-z]{4,}\b', answer.lower()))
+        query_terms = set(content_words(query, 4))
+        answer_terms = set(content_words(answer, 4))
         term_overlap = len(query_terms & answer_terms) / len(query_terms) if query_terms else 0
         if term_overlap < 0.3:
             issues.append("Low overlap between query and answer terms")

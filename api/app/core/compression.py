@@ -9,10 +9,11 @@ This module provides intelligent context trimming to:
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+
+from .words import split_sentences, words
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -104,23 +105,21 @@ class ContextCompressor:
 
     def _split_sentences(self, text: str) -> list[str]:
         """Split text into sentences."""
-        pattern = r'(?<=[.!?])\s+'
-        sentences = re.split(pattern, text)
-        return [s.strip() for s in sentences if s.strip()]
+        return [s.strip() for s in split_sentences(text) if s.strip()]
 
     def _extract_terms(self, text: str) -> set[str]:
         """Extract alphanumeric content terms (preserving versions, dates, IDs)."""
-        raw_terms = set(re.findall(r"\b[a-z0-9]{2,}\b", text.lower()))
+        raw_terms = {word for word in words(text) if len(word) > 1}
         filtered = raw_terms - _STOPWORDS
         return filtered if filtered else raw_terms
 
     def _score_sentence(self, sentence: str, query_terms: set[str]) -> float:
         """Score a sentence by relevance to query terms."""
-        words = self._extract_terms(sentence)
-        if not words:
+        terms = self._extract_terms(sentence)
+        if not terms:
             return 0.0
 
-        overlap = len(words & query_terms)
+        overlap = len(terms & query_terms)
         return overlap / len(query_terms) if query_terms else 0.0
 
     def compress_simple(

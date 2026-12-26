@@ -11,6 +11,22 @@ Tesseract stays the reader of scanned pages. If you use Darkline, **Settings > R
 - **It is slower.** On a computer with two processors a page took 12 to 54 seconds, against 5 to 22 with Tesseract, and it needs about 1.3 GB of memory while it reads. If a long file would not be finished in time, Tesseract reads the pages that are left.
 - **Tesseract stays behind it.** It takes a page that Darkline can't read, and every page while the models are missing or changed.
 
+### A citation after the full stop is checked
+
+A sentence is checked against the source it names. When the citation stood after the full stop, as in "The fee is 130 euros. [1]", the check cut it off, and any other source could then confirm the sentence.
+
+- **The citation stays with its sentence,** in every language, with or without a space before it, and also when there are several. A sentence that names the wrong source is now marked as unsupported.
+- **A source named first still belongs to what follows it,** as in "[1] The fee is 130 euros. [2] The office is closed." A citation on a line of its own belongs to no sentence, as before.
+
+### Answers are checked in every alphabet
+
+The checks of an answer knew only the letters a to z. A right answer in Arabic, Chinese or Russian was often called unsupported, and the app then showed low confidence and searched again for nothing.
+
+- **An answer is compared with its sources in every alphabet:** its words, its numbers, also in digits such as ١٣٠ and with signs such as those in ١٬٣٠٠ or １２．５％, and its sentences, also where no space follows the full stop.
+- **The first files of a new library are found in Chinese, Japanese, Korean and Thai.** With keyword search only, a question about a library of one or two files found nothing in these languages.
+- **Measured on 12 languages** (XQuAD, translated by people): the sentence that holds the answer, given as the answer with its source, passes the check in 99 to 100 of 100 cases. Before, it was 35 to 58 in Greek, Russian, Arabic, Hindi and Chinese. English is unchanged, except that a name such as data_policy now counts as two words.
+- **Known limits:** words such as "not" and "I don't know" are still known in English only, and so is the search for statements that contradict each other. So an answer that wrongly says "not" now passes in Russian, Greek, Arabic, Hindi, Korean and Vietnamese, where the check used to fail nearly every answer. A wrong number written as a word, such as 三十 for 四十, passes too, as it does in English. In Greek, Hindi, Thai and Vietnamese the check now also passes more sentences that belong to another passage of the same article, as it does in Spanish and German.
+
 ### The Library shows how many passages a document has
 
 It said "0 chunks" for every document once the page was loaded again, because the document list never sent the number. It does now. While a document is not in the index yet, it shows no number.
@@ -64,7 +80,7 @@ The app cut every uploaded text into passages, wrote a title, a section and key 
 The title of a report, a page number or a licence line at the top or bottom of each page used to stand in the middle of the text, often in the middle of a sentence.
 
 - **Such lines are set apart, not thrown away.** They may hold the date of a report. Each one stands in a list at the end of the document, with its pages and beside the lines it stood with, and search still finds it. Only a line that is nothing but the number of its own page is left out. "1 of 7" stays in the list when the file has another number of pages. A line whose number goes up by one through more than 20 pages is listed with its first and its last page.
-- **The line at the edge of most pages goes with every passage in the search.** It is often the only one that says what the document is. It stands beside the title, and takes its place only when the document has no heading and begins with a sentence. The heads of chapters, or of two documents in one file, are not used this way.
+- **The lines at the edge of most pages go with every passage in the search.** They are often the only ones that say what the document is. They stand beside the title, up to 200 characters in all. Left and right pages may each have their own. The heads of chapters, or of two documents in one file, are not used this way.
 - **Free space on the page decides.** A line must stand near the edge with space between it and the text, and be no larger than a title. In a PDF with three or more pages of text it must also come back at the same height on another page, and from ten pages on, on two others.
 - **In a file of one or two pages the app is careful,** because there is little to compare. A line leaves the text only when it is small, looks like a licence line, a web address or a page number, repeats the title, or stands on a page cut out of a longer document. So some running heads stay in the text there.
 - **Headings, table rows, amounts that differ and list items stay in place.** With the built-in reader a table row is known by its columns, so a row in one piece can still end up in the list. Sideways pages, scans and pages with a drawing inside a drawing are not changed.

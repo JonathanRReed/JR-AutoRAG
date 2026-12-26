@@ -10,6 +10,8 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from .words import count_words, plain_numbers, sentence_parts, split_sentences, words_and_values
+
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
 
@@ -52,7 +54,6 @@ class HallucinationFirewall:
         'of', 'in', 'on', 'at', 'by', 'with', 'from', 'as', 'into', 'through',
     }
 
-    _TOKEN_RE = re.compile(r"\b[a-z0-9]+(?:[./%-][a-z0-9]+)*%?")
     # Leading +/- is treated as a sign only after start-of-string or delimiter
     # whitespace/punctuation so hyphenated ranges like "5-10" or "5%-10%" parse
     # as {"5", "10"} rather than {"5", "-10"}.
@@ -73,8 +74,6 @@ class HallucinationFirewall:
         r"\b(?:not|no|never|without|cannot|can't|won't|isn't|aren't|doesn't|didn't|wasn't|weren't|neither|nor)\b",
         re.IGNORECASE,
     )
-    _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
-    _SENTENCE_PARTS_RE = re.compile(r"((?<=[.!?])\s+|\n+)")
     _CITATION_PATTERNS = (
         ("slot", re.compile(r"\[Source:\s*(\d+)\]")),
         ("slot", re.compile(r"\[(\d+)\]")),
@@ -102,14 +101,7 @@ class HallucinationFirewall:
 
     def _tokenize(self, text: str) -> set[str]:
         """Tokenize content words plus numeric/version/date/percentage tokens."""
-        tokens = self._TOKEN_RE.findall(text.lower())
-        result: set[str] = set()
-        for token in tokens:
-            if any(ch.isdigit() for ch in token):
-                result.add(token)
-            elif token not in self.STOPWORDS and len(token) > 2:
-                result.add(token)
-        return result
+        return words_and_values(text, "./%-", "%") - self.STOPWORDS
 
     @staticmethod
     def _normalize_numeric_part(raw_num: str) -> str:
@@ -127,7 +119,7 @@ class HallucinationFirewall:
     def _extract_numbers(self, text: str) -> set[str]:
         """Extract normalized bare numeric literals (commas and trailing % stripped)."""
         nums: set[str] = set()
-        for raw in self._NUMBER_RE.findall(text):
+        for raw in self._NUMBER_RE.findall(plain_numbers(text)):
             cleaned = raw.replace(",", "").rstrip("%")
             if cleaned:
                 nums.add(cleaned)
@@ -136,7 +128,7 @@ class HallucinationFirewall:
     def _extract_numeric_tokens(self, text: str) -> set[str]:
         """Extract normalized quantity/version tokens preserving %, currency, and sign."""
         tokens: set[str] = set()
-        for match in self._NUMERIC_TOKEN_RE.finditer(text):
+        for match in self._NUMERIC_TOKEN_RE.finditer(plain_numbers(text)):
             version = match.group("version")
             if version:
                 tokens.add(version.lower())
@@ -183,7 +175,7 @@ class HallucinationFirewall:
         return (
             lower.startswith(('##', '**', 'sources:', 'references:', 'note:'))
             or lower in ('', 'n/a', 'unknown')
-            or len(sentence.split()) < 4
+            or count_words(sentence) < 4
         )
 
     def _polarity_consistent(
@@ -245,7 +237,7 @@ class HallucinationFirewall:
             numbers = self._extract_numeric_tokens(snippet)
             sent_list = [
                 (self._tokenize(s), self._is_negated(s))
-                for s in self._SENTENCE_SPLIT_RE.split(snippet)
+                for s in split_sentences(snippet, lines=True)
                 if s.strip()
             ]
             chunk_features.append((chunk, terms, numbers, sent_list))
@@ -266,7 +258,7 @@ class HallucinationFirewall:
                 if title_key:
                     title_lookup.setdefault(title_key, []).append(idx)
 
-        parts = self._SENTENCE_PARTS_RE.split(answer)
+        parts = sentence_parts(answer, lines=True)
 
         flagged: list[str] = []
         verified_count = 0

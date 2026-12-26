@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 from .evidence_framing import evidence_rule, new_boundary, render_chunk_block
 from .pii_detector import clip_text
+from .words import content_words, split_sentences
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -106,8 +107,8 @@ INCORRECT means the context is irrelevant to the query."""
 
     def _compute_term_overlap(self, query: str, text: str) -> float:
         """Compute term overlap between query and text."""
-        query_terms = set(re.findall(r'\b[a-z]{3,}\b', query.lower()))
-        text_terms = set(re.findall(r'\b[a-z]{3,}\b', text.lower()))
+        query_terms = set(content_words(query))
+        text_terms = set(content_words(text))
         if not query_terms:
             return 0.0
         return len(query_terms & text_terms) / len(query_terms)
@@ -167,20 +168,20 @@ INCORRECT means the context is irrelevant to the query."""
         chunks: list[EvidenceChunk],
     ) -> list[str]:
         """Extract relevant sentences from chunks."""
-        query_terms = set(re.findall(r'\b[a-z]{3,}\b', query.lower()))
+        query_terms = set(content_words(query))
         strips = []
 
         for chunk in chunks:
             text = chunk.snippet if hasattr(chunk, 'snippet') else str(chunk)
 
-            sentences = re.split(r'[.!?]+', text)
+            sentences = [part for sentence in split_sentences(text) for part in re.split(r'[.!?]+', sentence)]
 
             for sentence in sentences:
                 sentence = sentence.strip()
                 if len(sentence) < 20:
                     continue
 
-                sent_terms = set(re.findall(r'\b[a-z]{3,}\b', sentence.lower()))
+                sent_terms = set(content_words(sentence))
                 overlap = len(query_terms & sent_terms)
 
                 if overlap >= 2:
@@ -197,13 +198,14 @@ INCORRECT means the context is irrelevant to the query."""
         if not chunks:
             return None
 
-        query_terms = set(re.findall(r'\b[a-z]{4,}\b', query.lower()))
+        query_terms = set(content_words(query, 4))
         chunk_terms: dict[str, int] = {}
 
         for chunk in chunks[:3]:
             text = chunk.snippet if hasattr(chunk, 'snippet') else str(chunk)
-            for term in re.findall(r'\b[a-z]{4,}\b', text.lower()):
-                if term not in query_terms:
+            for term in content_words(text, 4):
+                # Half a word, as from Chinese, would say nothing in a question.
+                if term not in query_terms and len(term) >= 4:
                     chunk_terms[term] = chunk_terms.get(term, 0) + 1
 
         new_terms = sorted(chunk_terms.items(), key=lambda x: x[1], reverse=True)[:2]
@@ -340,21 +342,21 @@ INCORRECT means the context is irrelevant to the query."""
         This is the "knowledge refinement" step from CRAG that filters
         out irrelevant parts of partially-relevant chunks.
         """
-        query_terms = set(re.findall(r'\b[a-z]{3,}\b', query.lower()))
+        query_terms = set(content_words(query))
         strips: list[KnowledgeStrip] = []
 
         for chunk in chunks:
             chunk_id = getattr(chunk, 'id', str(id(chunk)))
             text = chunk.snippet if hasattr(chunk, 'snippet') else str(chunk)
 
-            sentences = re.split(r'(?<=[.!?])\s+', text)
+            sentences = split_sentences(text)
 
             for sentence in sentences:
                 sentence = sentence.strip()
                 if len(sentence) < 30:
                     continue
 
-                sent_terms = set(re.findall(r'\b[a-z]{3,}\b', sentence.lower()))
+                sent_terms = set(content_words(sentence))
                 if not query_terms:
                     continue
 
@@ -502,7 +504,7 @@ INCORRECT means the context is irrelevant to the query."""
         max_sentences: int = 3,
     ) -> dict[str, int]:
         """Trim chunk snippets to the most relevant sentences for the query."""
-        query_terms = set(re.findall(r'\b[a-z]{3,}\b', query.lower()))
+        query_terms = set(content_words(query))
         trimmed_chunks = 0
         trimmed_sentences = 0
         total_sentences = 0
@@ -512,7 +514,7 @@ INCORRECT means the context is irrelevant to the query."""
                 continue
             sentences = [
                 s.strip()
-                for s in re.split(r'(?<=[.!?])\s+', snippet)
+                for s in split_sentences(snippet)
                 if s.strip()
             ]
             if not sentences:
@@ -520,7 +522,7 @@ INCORRECT means the context is irrelevant to the query."""
             total_sentences += len(sentences)
             scored: list[tuple[str, float]] = []
             for sentence in sentences:
-                sent_terms = set(re.findall(r'\b[a-z]{3,}\b', sentence.lower()))
+                sent_terms = set(content_words(sentence))
                 if not sent_terms:
                     continue
                 overlap = len(query_terms & sent_terms) / len(sent_terms)

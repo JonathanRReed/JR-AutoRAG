@@ -11,9 +11,11 @@ This module implements the "evidence-first contract" from SOTA RAG research:
 from __future__ import annotations
 
 import re
-from .citation_verifier import CitationVerifier
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+
+from .citation_verifier import CitationVerifier
+from .words import content_words, count_words, is_other_alphabet, plain_numbers, split_sentences
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -69,8 +71,6 @@ class EvidenceContract:
         'of', 'in', 'on', 'at', 'by', 'with', 'from', 'as', 'into', 'through',
     }
 
-    _SENTENCE_SPLIT_RE = re.compile(r'(?<=[.!?])\s+')
-    _WORD_RE = re.compile(r'\b[a-z]+\b')
     _NUMBER_RE = re.compile(r"(?<!\w)[+-]?\d+(?:[,.]\d+)*(?:%)?")
     _QUANTITY_RE = re.compile(
         r"(?<!\w)(?P<currency>[$€£¥])?\s*(?P<number>[+-]?\d+(?:[,.]\d+)*)"
@@ -97,10 +97,10 @@ class EvidenceContract:
 
     def _tokenize(self, text: str) -> set[str]:
         """Tokenize and filter stopwords."""
-        words = self._WORD_RE.findall(text.lower())
-        return {w for w in words if w not in self.STOPWORDS and len(w) > 2}
+        return set(content_words(text)) - self.STOPWORDS
 
     def _extract_numbers(self, text: str) -> set[str]:
+        text = plain_numbers(text)
         numbers = set(self._NUMBER_RE.findall(text))
         # Keep the number on its own for claims that omit units, and require
         # explicit units and currencies to accompany the same value.
@@ -124,7 +124,7 @@ class EvidenceContract:
         indexed: dict[str, list[tuple[str, set[str], set[str], bool]]] = {}
         for chunk in chunks:
             entries: list[tuple[str, set[str], set[str], bool]] = []
-            for sentence in self._SENTENCE_SPLIT_RE.split(chunk.snippet):
+            for sentence in split_sentences(chunk.snippet):
                 sent_terms = self._tokenize(sentence)
                 if not sent_terms:
                     continue
@@ -147,13 +147,14 @@ class EvidenceContract:
             List of extracted claim sentences
         """
         claims = []
-        sentences = self._SENTENCE_SPLIT_RE.split(text)
-
-        for sentence in sentences:
+        for sentence in split_sentences(text):
             sentence = sentence.strip()
-            if len(sentence.split()) < 3:
+            if count_words(sentence) < 3:
                 continue
             if sentence.lower().startswith(('sources:', 'references:', '##')):
+                continue
+            if is_other_alphabet(sentence):  # The patterns are English. There every sentence is looked at.
+                claims.append(sentence)
                 continue
             for pattern in self._patterns:
                 if pattern.search(sentence if sentence.endswith((".", "!", "?")) else sentence + "."):
