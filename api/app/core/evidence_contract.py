@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .citation_verifier import CitationVerifier
-from .words import SENTENCE_BREAK, content_words, count_words, is_other_alphabet, plain_numbers
+from .words import content_words, count_words, is_other_alphabet, plain_numbers, split_sentences
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -71,7 +71,6 @@ class EvidenceContract:
         'of', 'in', 'on', 'at', 'by', 'with', 'from', 'as', 'into', 'through',
     }
 
-    _SENTENCE_SPLIT_RE = re.compile(SENTENCE_BREAK)
     _NUMBER_RE = re.compile(r"(?<!\w)[+-]?\d+(?:[,.]\d+)*(?:%)?")
     _QUANTITY_RE = re.compile(
         r"(?<!\w)(?P<currency>[$€£¥])?\s*(?P<number>[+-]?\d+(?:[,.]\d+)*)"
@@ -125,7 +124,7 @@ class EvidenceContract:
         indexed: dict[str, list[tuple[str, set[str], set[str], bool]]] = {}
         for chunk in chunks:
             entries: list[tuple[str, set[str], set[str], bool]] = []
-            for sentence in self._SENTENCE_SPLIT_RE.split(chunk.snippet):
+            for sentence in split_sentences(chunk.snippet):
                 sent_terms = self._tokenize(sentence)
                 if not sent_terms:
                     continue
@@ -148,9 +147,7 @@ class EvidenceContract:
             List of extracted claim sentences
         """
         claims = []
-        sentences = self._SENTENCE_SPLIT_RE.split(text)
-
-        for sentence in sentences:
+        for sentence in split_sentences(text):
             sentence = sentence.strip()
             if count_words(sentence) < 3:
                 continue
