@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .citation_verifier import CitationVerifier
-from .words import content_words, count_words, is_other_alphabet, plain_numbers, split_sentences
+from .words import content_words, count_words, is_other_alphabet, plain_numbers, says_not, split_sentences
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -114,7 +114,7 @@ class EvidenceContract:
         return numbers
 
     def _is_negated(self, text: str) -> bool:
-        return bool(self._NEGATION_RE.search(text))
+        return bool(self._NEGATION_RE.search(text)) or says_not(text)
 
     def _index_chunks(
         self,

@@ -165,3 +165,34 @@ def is_other_alphabet(text: str) -> bool:
     """Whether most letters are none of the Latin alphabet."""
     letters = [ch for ch in text if ch.isalpha()]
     return 2 * sum(ord(ch) > 0x24f and not 0x1e00 <= ord(ch) < 0x1f00 for ch in letters) > len(letters)
+
+
+# Words that turn a statement around, in the languages the checks are measured in. English has its own list in each check.
+# Chosen on public texts that stand in all these languages and in English (XQuAD, FLORES-200).
+_NOT = re.compile("|".join((
+    r"\b(?:nicht|nichts|kein(?:e[mnrs]?)?|nie|niemals|niemand|ohne|weder)\b",  # German
+    r"\b(?:nunca|jamás|ningun[ao]s?|ningún|nadie|nada|tampoco)\b",  # Spanish
+    r"\b(?:nici(?:un|o|odată)?|fără|nimeni|nimic|niciodată)\b",  # Romanian
+    r"\b(?:değil\w*|yok(?:tur|tu|sa)?(?! e[dt])|hiç(?:bir)?|asla)\b",  # Turkish
+    r"\b(?:не(?! менее| более)|нет|ни|никогда|нельзя|без|никто|ничего|невозможно)\b",  # Russian
+    r"\b(?:δεν?|μην?|όχι|χωρίς|ούτε|κανένα[ςν]?|καμία|καμιά)\b",  # Greek
+    r"\b[وف]?(?:لا(?! [يت]زال)|لم|لن|ليس(?:ت|وا)?|بدون|دون)\b",  # Arabic
+    r"(?<!\S)(?:नहीं|न|ना|बिना|मत)(?=[\s।,.!?]|$)",  # Hindi
+    "(?<!หรือ)ไม่(?!นาน|กี่|ว่า|เพียงแต่)|มิได้|ไร้",  # Thai
+    r"\b(?:(?<!hay )(?<!hàng )không(?! (?:gian|khí|quân|chỉ|lâu sau))|chưa|chẳng(?! hạn))\b",  # Vietnamese
+    "(?<!不得)不(?![同仅僅但断斷少过過久管论論列错錯幸一至公平等]|服从|服從|得不)|(?<![淹沉埋出])[没沒](?![收落])|未(?![来來])|[无無](?![论論线線数數限辜]|人[机機驾駕潜潛])|[并並]非|绝非|絕非",  # Chinese
+)), re.IGNORECASE)
+# Short words and endings that mean something else in other languages count only beside a letter or word of their own.
+_NOT_BESIDE = (
+    (re.compile(r"\b(?:el|la|los|las|de|que|una?)\b", re.IGNORECASE), re.compile(r"\bsin\b(?! embargo)", re.IGNORECASE)),  # Spanish
+    (re.compile("[ăîșşțţ]"), re.compile(r"\b[Nn](?:u\b|-(?:a|o|au|ar|am|ai)\b)")),  # Romanian
+    (re.compile(r"[ğış]|\b(?:bir|ve|bu|için)\b"), re.compile(  # Turkish puts "not" inside the verb.
+        r"(?<!olup )\b\w{2,}m(?:[ae](?:d[ıi](?!yor)|m[ıi]ş|m[ae]k|m[ae]s|z(?:\b|l|s|d)|s[ae]\b|y[ae](?:c|n)|d[ae]n\b(?! önce))|[ıiuü]yor)")),
+)
+
+
+def says_not(text: str) -> bool:
+    """Whether a word such as "not" stands in a text in German, Spanish, Romanian, Turkish, Russian, Greek, Arabic, Hindi,
+    Thai, Vietnamese or Chinese."""
+    text = unicodedata.normalize("NFC", text)
+    return _NOT.search(text) is not None or any(beside.search(text) and word.search(text) for beside, word in _NOT_BESIDE)

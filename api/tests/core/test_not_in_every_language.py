@@ -1,0 +1,48 @@
+"""An answer that turns its source around with a "not" is not supported, in the languages the checks are measured in."""
+
+import time
+
+import pytest
+
+from app.core.evidence_contract import EvidenceContract
+from app.core.words import says_not
+
+from test_judging_in_every_alphabet import chunk, supported
+
+# The source, the same with "not", and sentences where that word means something else.
+TURNED = {
+    "German": ("Der Hafen ist im Winter für Boote geöffnet.", "Der Hafen ist im Winter für Boote nicht geöffnet.", ["Die Note ist gut."]),
+    "Spanish": ("El puerto cobra la tasa a los barcos de pesca.", "El puerto nunca cobra la tasa a los barcos de pesca.",
+                ["Sin embargo, el puerto abre a las seis.", "It is a sin to waste the bread."]),
+    "Romanian": ("Portul este deschis iarna pentru bărci și nave.", "Portul nu este deschis iarna pentru bărci și nave.", ["A nu metal band played."]),
+    "Turkish": ("Liman kış aylarında tekneler için açıktır.", "Liman kış aylarında tekneler için açık değildir.",
+                ["Yemekten önce bir saat bekleyin.", "El promedio de la cuenta."]),
+    "Turkish verb": ("Liman kış aylarında bütün teknelerden ücret alıyor.", "Liman kış aylarında bütün teknelerden ücret almıyor.", ["Bu adam için bir oda var."]),
+    "Russian": ("Порт зимой открыт для лодок и судов.", "Порт зимой не открыт для лодок и судов.", ["Плата составляет не менее 130 евро."]),
+    "Greek": ("Το λιμάνι είναι ανοιχτό τον χειμώνα.", "Το λιμάνι δεν είναι ανοιχτό τον χειμώνα.", ["Το δέντρο είναι ψηλό."]),
+    "Arabic": ("الميناء مفتوح للقوارب في فصل الشتاء.", "الميناء ليس مفتوحا للقوارب في فصل الشتاء.", ["لا يزال الميناء مفتوحا."]),
+    "Hindi": ("बंदरगाह सर्दियों में नावों के लिए खुला है।", "बंदरगाह सर्दियों में नावों के लिए खुला नहीं है।", ["नगर में एक बंदरगाह है।"]),
+    "Thai": ("ท่าเรือเปิดให้เรือเข้าในฤดูหนาว", "ท่าเรือไม่เปิดให้เรือเข้าในฤดูหนาว", ["ท่าเรือเปิดเมื่อไม่นานมานี้", "ถามว่าเปิดหรือไม่"]),
+    "Vietnamese": ("Cảng mở cửa cho thuyền vào mùa đông.", "Cảng không mở cửa cho thuyền vào mùa đông.",
+                   ["Hãng hàng không này rất lớn.", "Không gian ở cảng rất rộng."]),
+    "Chinese": ("港口冬季对船舶开放。", "港口冬季不对船舶开放。", ["不同的船舶停在港口。", "港口不仅很大。", "无论冬夏都开放。"]),
+}
+
+
+@pytest.mark.parametrize("language", TURNED)
+def test_a_not_that_the_source_does_not_have_is_seen(language):
+    source, turned, others = TURNED[language]
+    end = "。" if language == "Chinese" else "."
+    contract = EvidenceContract(min_coverage=0.7)
+    for says, text, right in ((source, source, True), (turned, source, False), (source, turned, False), (turned, turned, True)):
+        answer = f"{says.rstrip('.。।')} [1]{end}"
+        assert supported(answer, text, "") is right, (says, text)
+        assert (contract.verify_answer(answer, [chunk(text)]).coverage_ratio == 1) is right, (says, text)
+    assert not any(says_not(other) for other in others)
+
+
+@pytest.mark.parametrize("text", ["nu ă " * 60_000, "ma" * 150_000 + "ş", "olup " * 60_000 + "ğ", "sin el " * 40_000, "不得" * 150_000, "không " * 50_000, "หรือ" * 70_000])
+def test_a_long_odd_text_is_searched_quickly(text):
+    start = time.perf_counter()
+    says_not(text)
+    assert time.perf_counter() - start < 1

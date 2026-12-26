@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .words import count_words, plain_numbers, sentence_parts, split_sentences, words_and_values
+from .words import count_words, plain_numbers, says_not, sentence_parts, split_sentences, words_and_values
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -145,7 +145,7 @@ class HallucinationFirewall:
         return tokens
 
     def _is_negated(self, text: str) -> bool:
-        return bool(self._NEGATION_RE.search(text))
+        return bool(self._NEGATION_RE.search(text)) or says_not(text)
 
     def _extract_citations_typed(self, sentence: str) -> list[tuple[str, str, str]]:
         """Return list of (kind, citation_key, matched_text) tuples."""
