@@ -215,3 +215,24 @@ def test_adjacent_sentences_fit_without_a_gap_marker():
     chunk = EvidenceChunk("id", "Sky", text, 1)
     result = ContextCompressor().compress_extractive([chunk], "Orion", max_tokens=6)
     assert result.passages[0]["body"] == text
+
+
+def test_a_gap_marked_before_compression_is_counted_once():
+    """Counting it twice left out a whole source that fits."""
+    first = EvidenceChunk("a", "Flight", "Orion opens. Orion launch committee reviewed operations. Silence. Orion closes.", 1)
+    RetrievalEvaluator().filter_relevant_sentences("Orion opens closes", [first])
+    assert first.snippet.endswith("… Orion closes.")
+    result = ContextCompressor().compress_extractive([first, EvidenceChunk("b", "Sky", "Orion flies.", 1)], "Orion opens closes", max_tokens=10)
+    assert [p["body"] for p in result.passages] == ["Orion opens. … Orion closes.", "Orion flies."]
+
+
+@pytest.mark.parametrize("before", ["", "- ", "… ", "… - ", "* ", "**"])
+def test_a_contradiction_is_seen_whatever_stands_before_the_sentence(before):
+    from app.core.conflict_detector import ConflictDetector
+
+    result = ConflictDetector().detect([
+        EvidenceChunk("a", "Flight", f"Venus returns on Friday. {before}Orion launch is approved today.", 1),
+        EvidenceChunk("b", "Station", "Orion launch is not approved today.", 1),
+    ])
+    assert result.has_conflicts
+    assert result.conflicts[0][0] == "Orion launch is approved today."

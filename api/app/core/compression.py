@@ -213,17 +213,12 @@ class ContextCompressor:
         by_source: dict[str, dict[int, str]] = {}
         current_chars = 0
         for passage in scored_passages:
-            index = passage.sentence_index
             chosen = by_source.get(passage.chunk_id, {})
-            passage_chars = len(passage.text)
-            if chosen:
-                # A new gap costs " … ". Each adjacent sentence replaces one gap with a space.
-                neighbors = (index - 1 in chosen) + (index + 1 in chosen)
-                passage_chars += 3 - 2 * neighbors
+            more = {**chosen, passage.sentence_index: passage.text}
+            passage_chars = len(join_selected_sentences(more.items())) - len(join_selected_sentences(chosen.items()))
             if current_chars + passage_chars > max_chars:
                 continue
-            chosen[index] = passage.text
-            by_source[passage.chunk_id] = chosen
+            by_source[passage.chunk_id] = more
             current_chars += passage_chars
 
         texts = []

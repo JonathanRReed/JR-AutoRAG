@@ -125,6 +125,8 @@ class ConflictDetector:
 
     _WORD_RE = re.compile(r'\b[a-z]{3,}\b')
     _SENTENCE_SPLIT_RE = re.compile(r'(?<=[.!?])\s+')
+    # The mark of a gap, a bullet or bold type before a sentence does not change what it says.
+    _MARKS_BEFORE_RE = re.compile(r'^(?:…\s*|[-*•]\s+|\*\*)+')
     _ISO_DATE_RE = re.compile(r'\b((?:19|20)\d{2}-\d{2}-\d{2})\b')
     _CONTEXT_YEAR_RE = re.compile(
         r'(?:\b(?:in|since|by|from|until|before|after|during|as\s+of|for|of|the|fy|q[1-4])\s+((?:19|20)\d{2})\b'
@@ -332,8 +334,8 @@ class ConflictDetector:
         sentences = self._SENTENCE_SPLIT_RE.split(chunk.snippet)
         claims = []
         for s in sentences:
-            s = s.strip()
-            if len(s.split()) > 3 and not s.startswith(('#', '**', '-', '*')):
+            s = self._MARKS_BEFORE_RE.sub("", s.strip())
+            if len(s.split()) > 3 and not s.startswith('#'):
                 claims.append(s)
         return claims
 
