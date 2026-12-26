@@ -2,6 +2,8 @@
 
 import random
 
+import pytest
+
 from app import light_runtime
 from app.light_runtime import BATCH_BYTES, BATCH_TOKENS, OnnxEmbedder, OnnxReranker, batch_bytes
 
@@ -37,7 +39,8 @@ def test_every_model_uses_the_same_threads(monkeypatch):
     assert light_runtime.worker_count() == 5
 
 
-def test_bekko_keeps_merge_ranks_and_word_boundaries_without_loading_the_full_vocab(tmp_path, monkeypatch):
+@pytest.mark.parametrize("size", ["a8m", "a25m"])
+def test_bekko_keeps_merge_ranks_and_word_boundaries_without_loading_the_full_vocab(tmp_path, monkeypatch, size):
     import sys
     from types import SimpleNamespace
 
@@ -59,7 +62,7 @@ def test_bekko_keeps_merge_ranks_and_word_boundaries_without_loading_the_full_vo
                               GraphOptimizationLevel=SimpleNamespace(ORT_DISABLE_ALL=0))
     monkeypatch.setitem(sys.modules, "onnxruntime", runtime)
     model = OnnxEmbedder(tmp_path / "model.onnx", path, pad_id=0, max_tokens=8192,
-                         prepared=True, model_id="hotchpotch/bekko-embedding-v1-a25m")
+                         prepared=True, model_id=f"hotchpotch/bekko-embedding-v1-{size}")
     small = model.tokenizer
 
     assert hasattr(small, "base")

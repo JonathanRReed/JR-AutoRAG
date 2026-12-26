@@ -77,7 +77,8 @@ class OnnxEncoder:
         from tokenizers import Tokenizer
 
         self.model_id = model_id
-        if prepared and model_id == "hotchpotch/bekko-embedding-v1-a25m":
+        # Both pinned models use the same tokenizer.json.
+        if prepared and model_id in {"hotchpotch/bekko-embedding-v1-a8m", "hotchpotch/bekko-embedding-v1-a25m"}:
             self.tokenizer = BekkoTokenizer(tokenizer_path)
         else:
             self.tokenizer = Tokenizer.from_file(str(tokenizer_path))
