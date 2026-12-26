@@ -1215,18 +1215,24 @@ class IndexPersistence:
     def delete_index(self, index_name: str) -> None:
         """Delete all files for an index."""
         paths = [
+            self._metadata_path(index_name),
             self._embeddings_path(index_name),
             self._chunks_path(index_name),
             *self._legacy_sparse_paths(index_name),
-            self._metadata_path(index_name),
             self._base_path / f"{index_name}_graph.json",
             self._metadata_path(f"{index_name}_graph"),
             self._base_path / f"{index_name}_trees.json",
             self._metadata_path(f"{index_name}_trees"),
         ]
         # A save that was killed leaves its half-written file.
+        first = None
         for path in [*paths, *self._base_path.glob(f".{index_name}_*.tmp")]:
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                first = first or exc
+        if first is not None:
+            raise first
 
     def _save_structured_index(
         self,

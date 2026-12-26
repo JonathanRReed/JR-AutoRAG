@@ -743,13 +743,14 @@ class Orchestrator:
         elif getattr(self._retrieval, "_graph_failed", False):
             self._artifact_builder.set_status("graph_rag", ArtifactStatus.FAILED)
 
-    def _take_derived_from_retriever(self, *, replace_graph: bool) -> None:
+    def _take_derived_from_retriever(self, *, replace_graph: bool) -> bool:
         """Take the trees, chunk records, digests and graph the retriever holds now.
 
         With ``replace_graph`` the graph is whatever the retriever holds, or
         None; without it an existing graph is kept when the retriever has none,
         provided every document behind it still has the text it was built from.
         """
+        complete = True
         retriever_graph = getattr(self._retrieval, "_graph_rag", None)
         kept_graph = None if (retriever_graph or replace_graph) else getattr(self, "_graph_rag", None)
         # Checked now, against the digests the kept graph was built under. Once
@@ -762,12 +763,14 @@ class Orchestrator:
                 self._document_trees = self._retrieval.get_document_trees()
                 self._hierarchy_ready = bool(self._document_trees)
             except Exception:
+                complete = False
                 self._document_trees = {}
                 self._hierarchy_ready = False
         if hasattr(self._retrieval, "get_chunk_records"):
             try:
                 self._chunk_records = self._retrieval.get_chunk_records()
             except Exception:
+                complete = False
                 self._chunk_records = []
         self._artifact_source_digests = dict(getattr(self._retrieval, "_indexed_source_hashes", None) or {})
         if any(self._artifact_source_digests.get(doc_id) != digest for doc_id, digest in recorded.items()):
@@ -787,6 +790,7 @@ class Orchestrator:
             self._graph_rag = None
             self._graph_ready = False
             self._graph_scope_document_ids = None
+        return complete
 
     @property
     def derived_generation(self) -> int:
@@ -829,11 +833,11 @@ class Orchestrator:
             # brought back is ready again.
             self._sync_artifact_status()
 
-    def sync_derived_from_retriever(self) -> None:
-        """Refresh chunk records, trees, and digests after index updates (e.g. new uploads)."""
+    def sync_derived_from_retriever(self) -> bool:
+        """Return False if ingest should retry the refresh after the model finishes reading."""
         with self._derived_lock:
             recorded = dict(getattr(self, "_artifact_source_digests", None) or {})
-            self._take_derived_from_retriever(replace_graph=False)
+            complete = self._take_derived_from_retriever(replace_graph=False)
             if (
                 self._artifact_source_digests != recorded
                 and getattr(self._retrieval, "_graph_rag", None) is None
@@ -841,6 +845,7 @@ class Orchestrator:
                 self._graph_ready = False
                 self._graph_scope_document_ids = None
             self._sync_artifact_status()
+            return complete
 
     def release_artifact_builder(self) -> None:
         """Cut the link from the process-wide artifact builder back to this orchestrator.
@@ -952,8 +957,14 @@ class Orchestrator:
         # Summaries derive from one document and share its standing.
         if found := dict.fromkeys(chunk.doc_id for chunk in base_chunks):
             return self._screen_derived([part for doc_id in found if doc_id in allowed for part in self._overviews(doc_id, allowed[doc_id])])
+        if not allowed or self._document_store is None:
+            return []
         newest: list[list] = []
-        for doc_id in reversed(allowed):
+        # Replacing a file can reinsert its tree at the end of the map without moving the document.
+        for doc in reversed(self._document_store.list()):
+            doc_id = doc.id
+            if doc_id not in allowed:
+                continue
             if passed := self._screen_derived(self._overviews(doc_id, allowed[doc_id])):
                 newest.append(passed)
             if len(newest) == _OVERVIEWS_WHEN_NOTHING_FOUND:

@@ -530,9 +530,9 @@ def test_no_settlement_during_a_rebuild_or_with_a_missing_passage_map(store, upl
     engine.finish_vectors()
     with engine._mutating_index():
         check()
-    rows = engine._doc_chunk_indices.pop(doc.id)
+    rows = engine._doc_slots.pop(doc.id)
     check()
-    engine._doc_chunk_indices[doc.id] = rows
+    engine._doc_slots[doc.id] = rows
     pipeline._settle()
     assert not pipeline.unread()
 
@@ -545,7 +545,7 @@ def test_blank_documents_do_not_make_the_passage_map_incomplete(store):
     boat = store.add(title="Boat", text="The boat sails at noon.")
     engine.index_documents([boat])
     assert engine.has_vectors(boat.id) and engine.has_vectors(blank.id)
-    engine._doc_chunk_indices.clear()
+    engine._doc_slots.clear()
     assert not engine.has_vectors(blank.id)
 
 

@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -177,7 +178,7 @@ class IngestPipeline:
         config_getter: Callable[[], AppConfig] | None = None,
         data_dir: Path | None = None,
         policy_registry: LocalFirstRegistry | None = None,
-        on_index_updated: Callable[[], None] | None = None,
+        on_index_updated: Callable[[], bool | None] | None = None,
     ) -> None:
         self._store = store
         self._retrieval = retrieval
@@ -185,6 +186,7 @@ class IngestPipeline:
         self._langextract = LangExtractEnricher(data_dir=data_dir)
         self._policy_registry = policy_registry
         self._on_index_updated = on_index_updated
+        self._published_revision: int | None = None
         self._parser_router = DocumentParserRouter()
         self._reading_lock = Lock()
         self._reading: dict[str, Document] = {}  # Searchable by keywords. The search model has yet to read them.
@@ -224,8 +226,8 @@ class IngestPipeline:
     def _read(self, tries: int = 0) -> None:
         waiting = self._reading.copy()
         try:
-            if self._retrieval.finish_vectors(self._settle) and self._on_index_updated is not None:
-                self._on_index_updated()
+            if self._retrieval.finish_vectors(self._settle):
+                self._publish_passages()
         except Exception:
             logger.warning("The search model could not read every document", exc_info=True)
             keywords_only = True
@@ -254,9 +256,17 @@ class IngestPipeline:
             self._update_stored_metadata(doc, {
                 "processing_status": "ready", "processed_at": datetime.now(UTC).isoformat()})
 
-    def set_on_index_updated(self, callback: Callable[[], None] | None) -> None:
+    def set_on_index_updated(self, callback: Callable[[], bool | None] | None) -> None:
         """Register a callback invoked after newly ingested documents are indexed."""
         self._on_index_updated = callback
+        self._published_revision = None
+
+    def _publish_passages(self) -> None:
+        """Refresh derived data once, and again if the model had to recut the passages."""
+        revision = getattr(self._retrieval, "passage_revision", None)
+        if self._on_index_updated is not None and (revision is None or revision != self._published_revision):
+            if self._on_index_updated() is not False:
+                self._published_revision = revision
 
     def ingest_text(
         self,
@@ -345,14 +355,6 @@ class IngestPipeline:
         # Phrase filtering, LangExtract sections and repeated table heads can change what the first scan saw,
         # so the text as stored is scanned too. The stored result is the union.
         directive_scan = combine_scans(directive_scan, scan_document_text(stored_text, title, markdown_upload))
-        doc = self._store.add(
-            title=title, text=stored_text, metadata=meta, on_duplicate=on_duplicate,
-            original_pdf=original_pdf, before_store=before_store,
-        )
-        store_directive_scan(self._store, doc.id, directive_scan, stored_text)
-
-        self._persist_langextract_artifact(doc.id, title, langextract_result, doc)
-        self._log_langextract_audit(doc.id, title, langextract_result)
 
         # Run indexing in a shared background worker to keep API responsive
         def do_build() -> None:
@@ -363,11 +365,10 @@ class IngestPipeline:
                     if not self._current(doc):
                         return
                     self._retrieval.index_documents([doc], vectors=False)
-                if self._on_index_updated is not None:
-                    try:
-                        self._on_index_updated()
-                    except Exception:
-                        logger.warning("on_index_updated callback failed", exc_info=True)
+                try:
+                    self._publish_passages()
+                except Exception:
+                    logger.warning("on_index_updated callback failed", exc_info=True)
                 if not self._retrieval.has_vectors(doc.id) and self._retrieval.has_document(doc.id):
                     self._update_stored_metadata(doc, {"processing_status": SEARCHABLE})
                 with self._reading_lock:
@@ -384,12 +385,24 @@ class IngestPipeline:
                     "processing_error": str(exc),
                 })
 
-        if sync:
-            do_build()
-            if self._reading.get(doc.id) is doc:
-                self._read()
-        else:
-            _INDEX_EXECUTOR.submit(do_build)
+        # Keep the gap between storing a replacement and publishing its words out of search.
+        replacing = on_duplicate == "replace" and getattr(self._retrieval, "can_publish_words", False)
+        with getattr(self._retrieval, "replacing", nullcontext)() if replacing else nullcontext():
+            doc = self._store.add(
+                title=title, text=stored_text, metadata=meta, on_duplicate=on_duplicate,
+                original_pdf=original_pdf, before_store=before_store,
+            )
+            store_directive_scan(self._store, doc.id, directive_scan, stored_text)
+
+            self._persist_langextract_artifact(doc.id, title, langextract_result, doc)
+            self._log_langextract_audit(doc.id, title, langextract_result)
+
+            if sync or replacing:
+                do_build()
+            else:
+                _INDEX_EXECUTOR.submit(do_build)
+        if sync and self._reading.get(doc.id) is doc:
+            self._read()
 
         return IngestResult(
             document_id=doc.id,

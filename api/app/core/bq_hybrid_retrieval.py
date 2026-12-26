@@ -130,10 +130,10 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         previous = self._bq_config
         self._bq_config = config
         self._bq_enabled = bool(enabled) if enabled is not None else self._bq_enabled
-        if self._bq_config.default_mode == RetrievalModeV2.BINARY:
+        if enabled is None and self._bq_config.default_mode == RetrievalModeV2.BINARY:
             self._bq_enabled = True
         if not self._bq_enabled:
-            self._bq_ready = False
+            self._try_binary_update(self._clear_binary)
 
         index_fields = ("embedding_dim", "embedding_model", "bq_config", "milvus_config")
         if any(getattr(previous, f) != getattr(self._bq_config, f) for f in index_fields):
@@ -164,6 +164,13 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             self._bq_initialized = False
             self._bq_ready = False
             self._last_bq_error = f"Binary index update failed ({type(error).__name__})"
+
+    def _clear_binary(self) -> None:
+        self._bq_ready = False
+        self._bq_bits_key = None
+        self._bq_bits_matrix = None
+        if self._bq_store is not None:
+            self._bq_store.clear()
 
     def _words_first(self) -> bool:
         return not self._bq_enabled and super()._words_first()  # Binary rows are added file by file, from the vectors.
@@ -210,11 +217,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
     def _build_bq_index(self) -> None:
         """Build or rebuild the binary index from current chunks + embeddings."""
         self._last_bq_error = None
-        if not self._bq_enabled:
-            self._bq_ready = False
-            return
-        if self._missing() or not self._chunks:
-            self._bq_ready = False
+        if not self._bq_enabled or self._missing() or not self._chunks:
+            self._clear_binary()
             return
 
         embedding_dim = int(self._embeddings.shape[1])
@@ -264,10 +268,6 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         """Update binary index for a subset of documents."""
         if not self._bq_enabled or not doc_ids:
             return
-        if self._embeddings is None or not self._chunks:
-            self._bq_ready = False
-            return
-
         embedding_dim = int(self._embeddings.shape[1])
         if not validate_dimension(embedding_dim):
             self._bq_ready = False
@@ -278,7 +278,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             store.delete_by_doc_id(doc_id)
 
         docs = {doc.id: doc for doc in self._docs.list()}
-        indices = [i for i, (doc_id, _) in enumerate(self._chunks) if doc_id in doc_ids]
+        indices = sorted(i for doc_id in doc_ids for i in self._doc_rows(doc_id))
         if not indices:
             self._bq_ready = True
             return
@@ -304,7 +304,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             )
 
         if chunks:
-            store.bulk_insert(chunks)
+            order = {key: i for i, key in enumerate(docs)} if indices[0] < len(self._chunks) - len(indices) else None
+            store.bulk_insert(chunks, document_order=order)
             store.build_index()
             self._bq_ready = True
 
@@ -337,16 +338,6 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             bq_vector=bq_vector,
         )
 
-    def build(
-        self,
-        on_progress: Callable[[str, int, int, str | None], None] | None = None,
-        vectors: bool = True,
-    ) -> None:
-        with self._mutating_index():
-            super().build(on_progress=on_progress, vectors=vectors)
-            if self._bq_enabled:
-                self._try_binary_update(self._build_bq_index)
-
     def clear(self, include_disk: bool = True) -> bool:
         cleared = self.clear_cache(include_disk=include_disk)
         if self._bq_store:
@@ -367,7 +358,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             return loaded
 
     def _documents_changed(self, doc_ids: set[str]) -> None:
-        if not self._bq_enabled:
+        if not self._bq_enabled or self._missing() or not self._chunks:
+            self._try_binary_update(self._clear_binary)
             return
         # Subset updates require a complete existing binary store. Capture
         # readiness before the optional-stage wrapper resets it; a prior
@@ -384,14 +376,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
 
     def _reset_index_data(self) -> None:
         super()._reset_index_data()
-        self._bq_ready = False
-        self._bq_bits_key = None
-        self._bq_bits_matrix = None
-        # The binary store holds chunk text too. It is refilled only when the
-        # mode is on and there is something to index, so a rebuild after the
-        # last document is deleted, or with the mode off, must empty it here.
-        if self._bq_store is not None:
-            self._bq_store.clear()
+        self._clear_binary()
 
     def _get_or_build_bq_bits_matrix(
         self,
@@ -643,8 +628,9 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             await self._prepare(self._build_if_empty)
 
         with self._index_lock:
+            missing = bool(self._missing())
             binary_buildable = (
-                bool(self._chunks) and not self._missing()
+                bool(self._chunks) and not missing
                 and validate_dimension(int(self._embeddings.shape[1]))
             )
         # Missing or unaligned embeddings cannot become binary-ready until the
@@ -653,17 +639,11 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         if not self._bq_ready and binary_buildable:
             await self._prepare(self._make_binary_ready)
 
-        if not self._bq_ready:
-            fallback_debug = RetrievalDebug(
-                mode="binary->float32",
-                top_k=top_k,
-                candidates_searched=0,
-                results_returned=0,
-                timings=RetrievalTimings(),
-                fallback_triggered=True,
-                fallback_reason=self._last_bq_error or "Binary index unavailable",
-                embedding_version=embedding_fingerprint(self._bq_config.embedding_model),
-                quantization_version=self._bq_config.bq_config.version,
+        if not binary_buildable or not self._bq_ready:
+            # Ordinary search keeps the caller's weights and finds unread passages by their words.
+            fallback_debug = self._fallback_debug(
+                top_k, RetrievalTimings(),
+                "Some passages have no vector yet" if missing else self._last_bq_error or "Binary index unavailable",
             )
             token = _bq_hybrid_shortlist_active.set(False)
             try:
@@ -676,6 +656,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 )
             finally:
                 _bq_hybrid_shortlist_active.reset(token)
+            if self._last_cache.get("embedding_cache") in {"skipped", "failed"}:
+                fallback_debug.mode = "binary->keywords"
             fallback_debug.results_returned = len(fallback_results)
             _last_bq_debug.set(fallback_debug)
             return fallback_results
@@ -789,36 +771,12 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
 
         search_start = time.perf_counter()
         try:
-            results = self._search_binary(query_bq, search_k, document_ids)
+            results, sources = self._current_binary_hits(query_bq, search_k, document_ids)
         except Exception as exc:
             timings.t_milvus_search_ms = (time.perf_counter() - search_start) * 1000
-            debug = self._fallback_debug(
-                top_k,
-                timings,
-                f"Binary search failed: {exc}",
-            )
+            debug = self._fallback_debug(top_k, timings, f"Binary search failed: {exc}")
             return _FALLBACK_TO_FLOAT32, debug
         timings.t_milvus_search_ms = (time.perf_counter() - search_start) * 1000
-
-        allowed = set(document_ids) if document_ids else None
-        needed_doc_ids = {
-            r.doc_id for r in results if allowed is None or r.doc_id in allowed
-        }
-        sources = self._fetch_documents_by_id(needed_doc_ids)
-        valid_results = []
-        for result in results:
-            if allowed is not None and result.doc_id not in allowed:
-                continue
-            doc = sources.get(result.doc_id)
-            if doc is None:
-                continue
-            start = int(result.metadata.get("start_char", 0))
-            end = int(result.metadata.get("end_char", 0))
-            if self._indexed_source_hashes.get(doc.id) != self.compute_content_hash(doc.text) or not 0 <= start <= end <= len(doc.text) or doc.text[start:end] != result.text:
-                self._last_cache["source_changed"] = "retrieval_aborted"
-                return [], self._fallback_debug(top_k, timings, "Source changed before reindexing")
-            valid_results.append(result)
-        results = valid_results
 
         if self._bq_config.fallback_enabled:
             if len(results) < self._bq_config.fallback_min_results:
@@ -869,6 +827,33 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         )
 
         return retrieval_results, debug
+
+    def _current_binary_hits(
+        self, query_bq: bytes, top_k: int, document_ids: list[str] | None,
+    ) -> tuple[list[MilvusSearchResult], dict[str, Document]]:
+        """Widen the shortlist only when a source changed before its new passages were published."""
+        allowed = set(document_ids) if document_ids else None
+        limit = top_k
+        while True:
+            hits = self._search_binary(query_bq, limit, document_ids)
+            sources = self._fetch_documents_by_id({hit.doc_id for hit in hits if allowed is None or hit.doc_id in allowed})
+            valid = []
+            for hit in hits:
+                doc = sources.get(hit.doc_id)
+                if doc is None:
+                    continue
+                start = int(hit.metadata.get("start_char", 0))
+                end = int(hit.metadata.get("end_char", 0))
+                if (self._indexed_source_hashes.get(doc.id) != self.compute_content_hash(doc.text)
+                        or not 0 <= start <= end <= len(doc.text) or doc.text[start:end] != hit.text):
+                    self._last_cache["source_changed"] = "retrieval_aborted"
+                    continue
+                valid.append(hit)
+                if len(valid) == top_k:
+                    break
+            if len(valid) == top_k or len(hits) < limit or limit >= len(self._chunks):
+                return valid, sources
+            limit = min(2 * limit, len(self._chunks))
 
     def _search_binary(
         self,

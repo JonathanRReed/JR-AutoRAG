@@ -552,9 +552,11 @@ def test_a_copy_of_the_engine_keeps_its_index_while_files_are_added(tmp_path):
         store.add(title=f"File {number}", text=f"Quay {number} has a crane.")
     engine.build()
     engine.index_documents([store.add(title="File 10", text="Quay 10 has a crane.")])
+    engine._replacements = 1
     engine._preparing = 1  # A question is about to do some work first. The copy would never hear that it is done.
     view = live_view(engine, engine._config, None)
-    engine._preparing = 0
+    engine._preparing = engine._replacements = 0
+    assert view._replacements == 0
     rows = view._embeddings.copy()
     before = [hit[0] for hit in found(view, "quay crane")]
     for number in range(10):

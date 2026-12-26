@@ -673,3 +673,58 @@ async def test_graph_build_stops_when_screening_moves_in_artifact_build(tmp_path
     await _settle()
     assert provider.calls
     assert builder.progress.graph_rag.status == ArtifactStatus.READY
+
+
+@pytest.mark.parametrize("delete", [False, True])
+def test_overviews_follow_store_order_after_an_edit(tmp_path, monkeypatch, delete):
+    orchestrator = build_orchestrator(tmp_path, monkeypatch, raptor=True)
+    engine, store = orchestrator._retrieval, orchestrator._document_store
+    engine._config.raptor = True
+    engine.build()
+    docs = store.list()
+    new = store.add(title=docs[0].title, text="The harbour office moved to the quay.", on_duplicate="replace")
+    engine.index_documents([new], vectors=False)
+    orchestrator.sync_derived_from_retriever()
+    if delete:
+        store.delete(docs[-1].id)
+        orchestrator.forget_derived_artifacts()
+        engine.build(vectors=False)
+        orchestrator.take_derived_artifacts_after_rebuild()
+
+    def overview():
+        hits = asyncio.run(orchestrator._retrieve_with_raptor("overview", None, []))
+        return list(dict.fromkeys(hit.doc_id for hit in hits))
+
+    actual = overview()
+    engine.build()
+    orchestrator.sync_derived_from_retriever()
+    assert actual == overview() == [doc.id for doc in store.list()[-5:]]
+
+
+@pytest.mark.parametrize("getter", ["get_chunk_records", "get_document_trees"])
+def test_vector_completion_retries_an_incomplete_passage_refresh(tmp_path, monkeypatch, getter):
+    from test_adding_files import Vectors
+
+    from app.core.ingest import IngestPipeline
+
+    orchestrator = build_orchestrator(tmp_path, monkeypatch)
+    engine, store = orchestrator._retrieval, orchestrator._document_store
+    engine._embedder = Vectors()
+    engine._config.raptor = True
+    engine.build()
+    pipeline = IngestPipeline(store, engine, data_dir=tmp_path, on_index_updated=orchestrator.sync_derived_from_retriever)
+    original = getattr(engine, getter)
+    attempts = []
+
+    def get():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("refresh interrupted")
+        return original()
+
+    monkeypatch.setattr(engine, getter, get)
+    result = pipeline.ingest_text("Harbour", "The office opens at noon.", sync=True)
+    assert store.get(result.document_id).metadata["processing_status"] == "ready"
+    assert len(attempts) == 2
+    assert orchestrator._chunk_records == engine.get_chunk_records()
+    assert orchestrator._document_trees == engine.get_document_trees()
