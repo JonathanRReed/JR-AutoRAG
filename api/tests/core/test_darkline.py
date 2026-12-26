@@ -455,6 +455,7 @@ def test_darkline_child_sees_clean_env_empty_cwd_and_absolute_path(
             "cwd": os.getcwd(),
             "cwd_entries": os.listdir(os.getcwd()),
             "argv": sys.argv,
+            "jobs": [json.loads(line)["args"] for line in sys.stdin],
         }}))
         print(json.dumps({{
             "pages": [1],
@@ -481,8 +482,9 @@ def test_darkline_child_sees_clean_env_empty_cwd_and_absolute_path(
     assert "sk-secret" not in json.dumps(child_env)
     assert "admin-secret-key" not in json.dumps(child_env)
     assert report["cwd_entries"] == []
-    assert Path(report["argv"][-1]).is_absolute()
-    assert report["argv"][1:-1] == [
+    assert report["argv"][1] == "batch"
+    assert all(Path(job[-1]).is_absolute() for job in report["jobs"])
+    assert report["jobs"][0][:-1] == [
         "export",
         "--to",
         "md",
@@ -965,3 +967,49 @@ def test_tables_on_pages_that_do_not_follow_each_other_are_repaired(tmp_path: Pa
     for number in (1, 3):
         assert pages[number].splitlines()[2:] == ["| Rope | 11 | 12 |", "| Sail | 21 | 22 |", "| Oars | 31 | 32 |"]
     assert pages[2] == COVER.strip()
+
+
+def test_one_page_reads_the_words_and_table_in_the_same_process(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    table = "| Item | A B |\n| --- | --- |\n| Rope | 11 12 |\n| Sail | 21 22 |\n| Oars | 31 32 |"
+    words = [
+        {"text": cell, "bbox": [left, 12 * k, left + 5 * len(cell), 12 * k + 10]}
+        for k, row in enumerate(("Item A B", "Rope 11 12", "Sail 21 22", "Oars 31 32"))
+        for left, cell in zip((0, 60, 84), row.split(), strict=True)
+    ]
+    records = [
+        {"pages": [1], "content": "<!-- page 1 -->\n" + table},
+        {"page": 1, "words": words},
+        {"blocks": [{"kind": "table", "method": "stream", "region": {"page": 1, "rect": [0, 0, 94, 46]}}]},
+    ]
+    fake = make_fake_darkline(
+        tmp_path,
+        f"""
+        import json, sys
+        assert sys.argv[1] == "batch"
+        jobs = [json.loads(line)["args"] for line in sys.stdin]
+        assert [job[:3] for job in jobs] == [["export", "--to", "md"], ["words", "--ocr", "off"], ["export", "--to", "json"]]
+        for i, record in enumerate({records!r}, 1):
+            print(json.dumps({{"schema": "reader.batch/1", "id": i, "ok": True, "records": [record]}}))
+        """,
+    )
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+    pdf = tmp_path / "one.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    assert "| Rope | 11 | 12 |" in darkline.read_pdf_with_darkline(pdf, expected_page_count=1)[1]
+
+
+def test_word_limit_keeps_the_complete_markdown_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    fake = make_fake_darkline(
+        tmp_path,
+        """
+        import json
+        record = {"pages": [1], "content": "<!-- page 1 -->\\nHarbour fees"}
+        print(json.dumps({"schema": "reader.batch/1", "id": 1, "ok": True, "records": [record]}))
+        print("x" * 4096)
+        """,
+    )
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+    pdf = tmp_path / "one.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    assert darkline.read_pdf_with_darkline(pdf, expected_page_count=1, max_output_bytes=512) == {1: "Harbour fees"}
+    assert darkline.read_pdf_with_darkline(pdf, expected_page_count=1, max_output_bytes=32) == {}
