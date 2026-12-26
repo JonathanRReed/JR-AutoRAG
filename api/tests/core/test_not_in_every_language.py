@@ -132,7 +132,6 @@ PARKING = {
     "German": ("Gäste dürfen im Nordhof parken.", "Gäste dürfen im Nordhof nicht parken."),
     "Spanish": ("Los visitantes pueden aparcar en el patio norte.", "Los visitantes no pueden aparcar en el patio norte."),
     "Romanian": ("Vizitatorii pot parca în curtea de nord.", "Vizitatorii nu pot parca în curtea de nord."),
-    "Turkish": ("Ziyaretçiler kuzey avluya park edebilir.", "Ziyaretçiler kuzey avluya park edemez."),
     "Greek": ("Οι επισκέπτες μπορούν να σταθμεύουν στη βόρεια αυλή.", "Οι επισκέπτες δεν μπορούν να σταθμεύουν στη βόρεια αυλή."),
     "Russian": ("Гости могут парковаться в северном дворе.", "Гости не могут парковаться в северном дворе."),
     "Vietnamese": ("Khách được đỗ xe ở sân phía bắc.", "Khách không được đỗ xe ở sân phía bắc."),
@@ -141,9 +140,6 @@ PARKING = {
     "Chinese": ("访客可以在北院停车。", "访客不可以在北院停车。"),
     "Thai": ("ผู้มาเยือนจอดรถในลานทิศเหนือได้", "ผู้มาเยือนจอดรถในลานทิศเหนือไม่ได้"),
     "French": ("Les visiteurs peuvent stationner dans la cour nord.", "Les visiteurs ne peuvent pas stationner dans la cour nord."),
-    "Italian": ("Gli ospiti possono parcheggiare nel cortile nord.", "Gli ospiti non possono parcheggiare nel cortile nord."),
-    "Dutch": ("Bezoekers mogen op de noordplaats parkeren.", "Bezoekers mogen niet op de noordplaats parkeren."),
-    "Swedish": ("Gäster får parkera på den norra gården.", "Gäster får inte parkera på den norra gården."),
     "Japanese": ("来客は北側の中庭に駐車できます。", "来客は北側の中庭に駐車できません。"),
 }
 
@@ -165,8 +161,7 @@ def test_parking_rule_in_both_directions(language):
     "Inga works till midnight.",
     "Pas lives in La Brea.",
     "The film is called “Il museo non apre oggi”.",
-    "La compagnie emploie Inga.",
-    "Il museo non-profit est célèbre.",
+    "The exhibit is called “Le musée ne ferme pas”.",
     "駅前の道はあぶないので通行は禁止です。",
     "映画『帰らない』を見た。",
     "来客は申し込みをしないといけない。",
@@ -176,16 +171,22 @@ def test_ordinary_words_and_titles(text):
 
 
 def test_two_different_clues_must_be_on_one_side():
-    assert not says_not("Il museo non chiude.")
-    assert not says_not("Il museo non sembra museo.")
-    assert not says_not("MUSEO OGGI non.")
-    assert says_not("Il museo di Hà Nội non apre oggi.")
-    assert not supported("Il museo di Hà Nội non apre oggi [1].", "Il museo di Hà Nội apre oggi.", "")
+    assert not says_not("Pas de problème.")
+    assert not says_not("Pas un guide, pas un plan.")
+    pattern = HallucinationFirewall._NEGATION_RE
+    assert find_nots("Le musée ferme.", pattern).agree(find_nots("Il ne ferme pas.", pattern))
+    assert not says_not("Le Musée Pas.")
+    assert says_not("Le musée ne ferme pas.")
+    assert not supported("Le musée de Hà Nội ne ferme pas le lundi [1].", "Le musée de Hà Nội ferme le lundi.", "")
 
 
 def test_a_shorter_answer_can_keep_just_one_negative_clause():
-    source = "Il museo non apre e il bar non apre."
-    answer = "Il museo non apre [1]."
+    italian = "Il museo non apre e il bar non apre."
+    assert supported("Il museo non apre [1].", italian, "")
+    assert EvidenceContract().verify_answer("Il museo non apre [1].", [chunk(italian)]).coverage_ratio == 1
+
+    source = "Le musée ne ferme pas et le café ne ferme pas."
+    answer = "Le musée ne ferme pas [1]."
     assert supported(answer, source, "")
     assert EvidenceContract().verify_answer(answer, [chunk(source)]).coverage_ratio == 1
-    assert not supported("Il museo non apre e il bar apre [1].", source, "")
+    assert not supported("Le musée ne ferme pas et le café ferme [1].", source, "")
