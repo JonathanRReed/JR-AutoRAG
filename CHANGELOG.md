@@ -12,6 +12,10 @@ A new document could be found only after the search model had read all of it. On
 - The API field `processing_status` now includes `searchable` between `processing` and `ready`. `GET /documents/unread` lists those documents. An upload with `sync=true` normally waits for `ready`. After a deletion, it can return `searchable` before the index rebuild finishes.
 - With binary search on, or with a model that also decides where topics change, a document is read first, as before.
 
+### The light search model Bekko a25m needs less memory
+
+It now keeps the rules for cutting text into tokens as numbers instead of strings. The results stay the same. On an Apple silicon Mac with the Ettin 32M reranker, the most memory the app used fell from 817 to 537 MB while adding 200 SciFact abstracts, and from 785 to 503 MB while answering 40 questions (middle of three runs each). The search model was ready 0.3 seconds later in an empty library.
+
 ### A citation after the full stop is checked
 
 A sentence is checked against the source it names. When the citation stood after the full stop, as in "The fee is 130 euros. [1]", the check cut it off, and any other source could then confirm the sentence.
