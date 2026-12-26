@@ -15,11 +15,13 @@ from .chunking import Chunk, RecursiveChunker, _trim_span
 from .contextual_enrichment import ContextualEnricher
 from .document_parser import _is_table_header_pair
 from .markdown_text import uses_hash_headings
+from .page_edges import list_of_edges
 
 if TYPE_CHECKING:
     from .binary_vector_store import MilvusSearchResult
     from .documents import Document
 
+_HASH_HEADING = re.compile(r"^#{1,6}[ \t]+\S", re.MULTILINE)
 _ROW_END = re.compile(r"[^\s|](?=[\s|])\|?")
 
 
@@ -44,7 +46,7 @@ def cut_passages(doc: Document, chunker: Any, target: int, fits: Callable[[str],
         for piece in _cut(doc.text, start, end, chunker, target):
             section = headings if isinstance(headings, str) else ContextualEnricher.extract_section_header(
                 piece.start_char, piece.end_char, headings)
-            lead = "\n".join(line for line in dict.fromkeys((title, section)) if line and not piece.text.startswith(line))
+            lead = "\n".join(line for line in dict.fromkeys((*title.split("\n"), section)) if line and not piece.text.startswith(line))
             passage = Chunk(piece.text, 0, piece.start_char, piece.end_char,
                             {**(piece.metadata or {}), "lead": lead} if lead else piece.metadata)
             passages += _smaller(passage, fits) if fits else [passage]
@@ -74,7 +76,17 @@ def _parts(doc: Document) -> list[tuple[int, int, str, Any]]:
         return [(lines.end, end, lines.title, lines.section) for lines, end in zip(added, ends, strict=True)]
     enricher, hash_headings = ContextualEnricher(), uses_hash_headings(doc.metadata)
     title = enricher.extract_document_title(doc.text, doc.metadata.get("filename") or doc.title, hash_headings=hash_headings)
-    return [(0, len(doc.text), title, enricher._index_headings(doc.text, hash_headings=hash_headings))]
+    edges, head, on_many = list_of_edges(doc.text)
+    about = title
+    if head:
+        # The first heading may be that of a section. The line at the top of the pages is often the only one that says
+        # what the document is. Without a heading the title is only the first line, which may be any sentence.
+        if not (hash_headings and _HASH_HEADING.search(doc.text, 0, edges)):
+            title, about = head, ""  # The list holds the head itself.
+        elif on_many:
+            title = "\n".join(dict.fromkeys((head, title)))
+    parts = [(0, edges, title, enricher._index_headings(doc.text[:edges], hash_headings=hash_headings))]
+    return [*parts, (edges, len(doc.text), about, "")] if edges < len(doc.text) else parts
 
 
 def _cut(text: str, start: int, end: int, chunker: Any, target: int) -> list[Chunk]:

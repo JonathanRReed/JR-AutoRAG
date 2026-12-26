@@ -3,7 +3,7 @@
 import time
 
 import pytest
-from app.core.page_edges import EDGE_LIST_TITLE, EdgeFinder, EdgeLine, set_edges_apart
+from app.core.page_edges import EDGE_LIST_TITLE, EdgeFinder, EdgeLine, list_of_edges, set_edges_apart
 from app.core.source_screening import scan_document_text
 from app.core.pdf_pages import PdfPage
 
@@ -215,3 +215,26 @@ def test_a_page_whose_places_cannot_be_read_keeps_its_text():
 
     finder = EdgeFinder(Odd())
     assert finder.read() == "The fee is due." and finder.lines() == []
+
+
+@pytest.mark.parametrize("top", ["ab " * 100_000, "a|" * 100_000, "7 " * 100_000])
+def test_a_line_of_many_letters_at_the_top_of_a_page_takes_no_time(top: str):
+    started = time.perf_counter()
+    set_edges_apart([page(1, (30, top), *body())])
+    assert time.perf_counter() - started < 1.0
+
+
+def test_the_count_of_a_longer_document_is_kept_and_that_of_this_file_is_not():
+    assert listed([page(1, (30, "Page 1 of 7", 60, 8), *body())]) == "Page 1:\nPage 1 of 7"
+    assert listed([page(n, *body(), (770, f"{n} of 3")) for n in range(1, 4)]) == ""
+
+
+def test_the_head_that_comes_back_is_found_in_the_list():
+    pages = [page(1, (40, "Harbour Office"), *body(), (760, "1")),
+             *(page(n, (40, f"Travel policy {n}"), *body(), (760, "www.harbour.example")) for n in range(2, 5))]
+    text = set_edges_apart(pages)
+    assert list_of_edges("Body.\n\n" + text) == (7, "Travel policy", True)
+    pages = [page(n, (40, "Travel policy"), *body(), (760, "www.harbour.example")) for n in range(1, 4)]
+    assert list_of_edges(set_edges_apart(pages)) == (0, "Travel policy", True)
+    for other in ("", "Body.", EDGE_LIST_TITLE, f"See {EDGE_LIST_TITLE}\n\nof this book."):
+        assert list_of_edges(other) == (len(other), "", False)

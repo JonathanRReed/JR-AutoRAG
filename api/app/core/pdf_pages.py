@@ -506,7 +506,7 @@ def parse_page_ranges(spec: str) -> set[int]:
 
 def is_unread(page: PdfPage) -> bool:
     """Nothing could be read, or only words nobody should rely on. Such words stay searchable."""
-    guessed = page.state == "ocr" and page.engine == "tesseract" and page.confidence < RELIABLE_OCR_CONFIDENCE
+    guessed = page.state == "ocr" and "tesseract" in page.engine.split(",") and page.confidence < RELIABLE_OCR_CONFIDENCE
     return page.state == "unread" or guessed
 
 

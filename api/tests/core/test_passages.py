@@ -218,3 +218,22 @@ def test_long_rows_and_odd_tables_end_and_keep_every_word():
         assert max(len(chunk.text) for chunk in chunks) <= table_length(200) == 400
         assert sum(chunk.text.count("word") for chunk in chunks) == 900
         assert {"Before", "After", "Plain", "x", "y"} <= set(WORDS.findall(" ".join(chunk.text for chunk in chunks)))
+
+
+def test_a_title_that_stands_only_at_the_top_of_the_pages_goes_with_every_passage():
+    listed = "Lines from the top and bottom of the pages\n\nPages 1-3:\nHarbour travel policy\n\nPage 2:\nDraft of May"
+    body = "Rooms may cost 120 a night.\n\n" + "\n\n".join(f"Rule {n}. A boat is booked {n} days ahead by the office." for n in range(30))
+    for text in (body, f"# Rooms\n\n{body}"):
+        *passages, last = _cut(f"{text}\n\n{listed}")
+        assert len(passages) > 2 and all("Harbour travel policy\n" in f"{searched_text(p)}\n" for p in passages)
+        assert not any("Rooms may cost" in (p.metadata or {}).get("lead", "") for p in passages)
+        assert last.text == listed and "Rule" not in last.text
+        assert (last.metadata or {}).get("lead", "") == ("Rooms" if text != body else "")
+    # Lines of one page only are no title for a text that has one.
+    *passages, _ = _cut(f"# Rooms\n\n{body}\n\n{listed}".replace("Pages 1-3", "Page 1"))
+    assert not any("travel policy" in searched_text(p) for p in passages)
+
+
+def test_a_row_of_a_table_is_no_title():
+    passages = _cut("| Boat | Crew |\n| --- | --- |\n| Anna | 4 |\n\nThe boats leave at noon.", {STORED_AS_READ: "true", "filename": "boat_list.pdf"})
+    assert passages[-1].metadata["lead"] == "boat list"
