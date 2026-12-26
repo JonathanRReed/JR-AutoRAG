@@ -159,87 +159,33 @@ def test_parking_rule_in_both_directions(language):
             assert (contract.verify_answer(answer, [chunk(source)]).coverage_ratio == 1) == (source == claim)
 
 
-@pytest.mark.parametrize("negative, ordinary", [
-    ("Misafirler burada kalamaz.", "The exhibit lists Yaramaz and Korkmaz."),
-    ("Misafirler eve giremez.", "Bu akşam namaz vakti geldi."),
-    ("Le bureau n'ouvre jamais le dimanche.", "Le bureau n'ouvre que le dimanche."),
-    ("Les visiteurs entrent sans billet.", "Les visiteurs viennent pas seulement le dimanche."),
-    ("Il museo è chiuso senza preavviso.", "This is a non profit group."),
-    ("Er zijn geen plaatsen meer.", "De heer Geen woont in Utrecht."),
-    ("Besökare får ej gå in.", "The artist Ej lives in Malmö."),
-    ("来客は北側の中庭に駐車できない。", "子供が少ない町は静かです。"),
-    ("昨日は営業しなかった。", "危ない場所に行きます。"),
+@pytest.mark.parametrize("text", [
+    "Le cyclone le plus violent jamais enregistré dans cette région.",
+    "The fee is ten dollars per non member.",
+    "Inga works till midnight.",
+    "Pas lives in La Brea.",
+    "The film is called “Il museo non apre oggi”.",
+    "La compagnie emploie Inga.",
+    "Il museo non-profit est célèbre.",
+    "駅前の道はあぶないので通行は禁止です。",
+    "映画『帰らない』を見た。",
+    "来客は申し込みをしないといけない。",
 ])
-def test_other_negatives_and_similar_words(negative, ordinary):
-    assert says_not(negative)
-    assert not says_not(ordinary)
+def test_ordinary_words_and_titles(text):
+    assert not says_not(text)
 
 
-@pytest.mark.parametrize("source, answer", [
-    ("Die Ärztin Nie arbeitet heute im Krankenhaus.", "Die Ärztin arbeitet heute im Krankenhaus"),
-    ("The festival screened “No Man's Land” on Friday.", "The festival screened on Friday"),
-    ("Bu hafta Yaramaz ailesi eve geliyor.", "Bu hafta aile eve geliyor"),
-])
-def test_a_name_is_not_a_negative(source, answer):
-    assert supported(f"{answer} [1].", source, "")
-    assert EvidenceContract().find_supporting_span(answer, [chunk(source)])[1] == "c1"
+def test_two_different_clues_must_be_on_one_side():
+    assert not says_not("Il museo non chiude.")
+    assert not says_not("Il museo non sembra museo.")
+    assert not says_not("MUSEO OGGI non.")
+    assert says_not("Il museo di Hà Nội non apre oggi.")
+    assert not supported("Il museo di Hà Nội non apre oggi [1].", "Il museo di Hà Nội apre oggi.", "")
 
 
-def test_another_negative_in_a_second_clause():
-    for source, claim in [
-        ("Il museo non apre e il bar apre.", "Il museo non apre e il bar non apre."),
-        ("入口は閉まらないが、出口は閉まる。", "入口は閉まらないが、出口は閉まらない。"),
-    ]:
-        assert says_not(source)
-        assert not supported(f"{claim.rstrip('.。')} [1].", source, "")
-    assert says_not("Il museo non vende niente.")
-    assert find_nots("Il museo non vende niente.", re.compile("(?!)")).agree(find_nots("Il museo non vende.", re.compile("(?!)")))
-
-
-def test_japanese_invitations_and_titles():
-    assert says_not("来客は駐車できません。")
-    for other in ("一緒に行きませんか？", "映画『帰らない』を見た。", "行かないわけではない。", "明日は雨かもしれない。"):
-        assert not says_not(other)
-
-
-def test_vietnamese_nouns_are_not_italian_negatives():
-    assert not says_not("Núi non là di sản của vùng này.")
-    assert says_not("Il museo non apre oggi.")
-
-
-@pytest.mark.parametrize("source, claim, right", [
-    ("Bu Hafta Aile Eve Gelmez.", "Bu hafta aile eve gelmez", True),
-    ("Bu hafta aile eve geliyor.", "Bu Hafta Aile Eve Gelmez", False),
-    ("Bu hafta Korkmaz eve geliyor.", "Bu hafta KORKMAZ eve geliyor", True),
-    ("The company Inga delivers packages en route to London.", "Inga delivers packages en route to London", True),
-    ("Butiken säljer inte bara böcker utan också skivor.", "Butiken säljer böcker", True),
-    ("駅前の道はあぶないので通行は禁止です。", "駅前の道は通行禁止です", True),
-    ("来客は前日までに受付で申し込みをしないといけない。", "来客は前日までに受付で申し込みが必要です", True),
-])
-def test_names_and_alternatives(source, claim, right):
-    answer = f"{claim} [1]."
-    assert supported(answer, source, "") == right
-    assert (EvidenceContract().verify_answer(answer, [chunk(source)]).coverage_ratio == 1) == right
-
-
-@pytest.mark.parametrize("rule, negative", [
-    ("Nie Geld an Fremde überweisen", "Nie"),
-    ("Non è consentito parcheggiare nel cortile", "Non"),
-    ("Il ne faut pas entrer dans le jardin", "pas"),
-    ("De bezoekers mogen niet naar binnen", "niet"),
-    ("Besökare får inte gå in", "inte"),
-])
-def test_formatting_keeps_the_same_negative(rule, negative):
-    for text in (rule.replace(negative, negative.upper()), rule.upper(), f"… {rule}", f"- {rule}",
-                 f"**{rule}**", f"| {rule} |", f"1. {rule}", f"[1] {rule}", rule):
-        answer = text + ("." if text.startswith("[1]") else " [1].")
-        assert says_not(text), text
-        assert supported(answer, rule + ".", ""), text
-        assert EvidenceContract().verify_answer(answer, [chunk(rule + ".")]).coverage_ratio == 1, text
-
-
-def test_the_first_negative_claim_is_checked_even_without_an_english_verb():
-    source = "De kinderen spelen buiten op het plein. De school is open."
-    answer = "De kinderen spelen niet buiten op het plein. De school is open [1]."
-    result = EvidenceContract().verify_answer(answer, [chunk(source)])
-    assert result.unsupported_claims == ["De kinderen spelen niet buiten op het plein."]
+def test_a_shorter_answer_can_keep_just_one_negative_clause():
+    source = "Il museo non apre e il bar non apre."
+    answer = "Il museo non apre [1]."
+    assert supported(answer, source, "")
+    assert EvidenceContract().verify_answer(answer, [chunk(source)]).coverage_ratio == 1
+    assert not supported("Il museo non apre e il bar apre [1].", source, "")

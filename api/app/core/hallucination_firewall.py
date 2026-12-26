@@ -171,8 +171,7 @@ class HallucinationFirewall:
         """Check if sentence is metadata/header, not a claim."""
         lower = sentence.lower().strip()
         return (
-            lower.startswith(('##', 'sources:', 'references:', 'note:'))
-            or (lower.startswith('**') and '**' not in lower[2:])
+            lower.startswith(('##', '**', 'sources:', 'references:', 'note:'))
             or lower in ('', 'n/a', 'unknown')
             or count_words(sentence) < 4
         )
