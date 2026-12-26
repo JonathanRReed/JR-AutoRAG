@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Replacing or deleting one file
+
+Search now updates the passages and word counts for the file you changed. Other files keep their vectors and their place in the results. The app removes the old saved index before it changes the stored text. If you quit before the next save, the app rebuilds the index when it starts again.
+
+Some changes still require a full build. These include deleting several files at once and deleting a file with the knowledge graph enabled.
+
 ### A new document can be searched at once
 
 A new document could be found only after the search model had read all of it. On a small computer that takes seconds for every file and minutes for many.

@@ -290,6 +290,8 @@ class MilvusVectorStore:
         self,
         chunks: list[MilvusChunk],
         batch_size: int = 1000,
+        *,
+        document_order: dict[str, int] | None = None,
     ) -> list[int]:
         """Bulk insert chunks.
 
@@ -308,6 +310,9 @@ class MilvusVectorStore:
             all_ids.extend(ids)
             print(f"Inserted batch {i // batch_size + 1}: {len(ids)} chunks")
 
+        if document_order is not None:
+            # Equal Hamming distances must rank as they do after a full build.
+            self._chunks.sort(key=lambda chunk: document_order[chunk.doc_id])
         self._rebuild_vectors()
 
         return all_ids

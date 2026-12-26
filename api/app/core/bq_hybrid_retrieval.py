@@ -265,6 +265,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         if not self._bq_enabled or not doc_ids:
             return
         if self._embeddings is None or not self._chunks:
+            if self._bq_store is not None:
+                self._bq_store.clear()
             self._bq_ready = False
             return
 
@@ -278,7 +280,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             store.delete_by_doc_id(doc_id)
 
         docs = {doc.id: doc for doc in self._docs.list()}
-        indices = [i for i, (doc_id, _) in enumerate(self._chunks) if doc_id in doc_ids]
+        indices = sorted(i for doc_id in doc_ids for i in self._doc_rows(doc_id))
         if not indices:
             self._bq_ready = True
             return
@@ -304,7 +306,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             )
 
         if chunks:
-            store.bulk_insert(chunks)
+            order = {key: i for i, key in enumerate(docs)} if indices[0] < len(self._chunks) - len(indices) else None
+            store.bulk_insert(chunks, document_order=order)
             store.build_index()
             self._bq_ready = True
 
@@ -336,16 +339,6 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             metadata=metadata,
             bq_vector=bq_vector,
         )
-
-    def build(
-        self,
-        on_progress: Callable[[str, int, int, str | None], None] | None = None,
-        vectors: bool = True,
-    ) -> None:
-        with self._mutating_index():
-            super().build(on_progress=on_progress, vectors=vectors)
-            if self._bq_enabled:
-                self._try_binary_update(self._build_bq_index)
 
     def clear(self, include_disk: bool = True) -> bool:
         cleared = self.clear_cache(include_disk=include_disk)
@@ -815,7 +808,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             end = int(result.metadata.get("end_char", 0))
             if self._indexed_source_hashes.get(doc.id) != self.compute_content_hash(doc.text) or not 0 <= start <= end <= len(doc.text) or doc.text[start:end] != result.text:
                 self._last_cache["source_changed"] = "retrieval_aborted"
-                return [], self._fallback_debug(top_k, timings, "Source changed before reindexing")
+                continue
             valid_results.append(result)
         results = valid_results
 

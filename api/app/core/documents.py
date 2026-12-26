@@ -85,6 +85,12 @@ class DocumentStore:
         self._path = Path(path or data_path("documents.db"))
         self._legacy_json_path = Path(legacy_json_path) if legacy_json_path else None
         self._lock = RLock()
+        # A save must finish before the old files are removed. Keep this
+        # separate from the read lock so questions can run during a save.
+        self.index_files = RLock()
+        self._saved_indexes: dict[str, Callable[[str], None]] = {}
+        self._text_change = 0
+        self._changed_id: str | None = None
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: sqlite3.Connection | None = None
         self._open_conn()
@@ -315,6 +321,7 @@ class DocumentStore:
                 self._touch_mutation()
 
     def _load_all(self) -> None:
+        self._changed(None)
         self._docs = {}
         self._title_index = {}
         cursor = self._conn.execute(
@@ -336,14 +343,46 @@ class DocumentStore:
             if row["title_normalized"]:
                 self._title_index[row["title_normalized"]] = doc.id
 
+    def _changed(self, doc_id: str | None) -> None:
+        self._text_change += 1
+        self._changed_id = doc_id
+
+    def last_text_change(self) -> tuple[int, str | None]:
+        """A local sequence number and the one document changed, or None after a reload or clear.
+
+        Processing status updates don't move passages. A write by another process forces a reload.
+        """
+        with self._lock:
+            self._refresh_if_needed()
+            return self._text_change, self._changed_id
+
+    def register_index(self, path: str, remove: Callable[[str], None]) -> None:
+        with self.index_files:
+            self._saved_indexes[path] = remove
+
+    def _discard_indexes(self) -> None:
+        """Remove old snapshots before committing a change, even if indexing never starts."""
+        for remove in self._saved_indexes.values():
+            remove("default")
+
+    def _checkpoint(self) -> None:
+        """Apply secure_delete to the database file and release older pages in the journal."""
+        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+
     def _write_doc(self, doc: Document, *, replace_pdf: bool = False, original_pdf: bytes | None = None) -> None:
         normalized = self._normalize_title(doc.title)
         metadata_json = json.dumps(doc.metadata)
         updated_at = time.time()
+        replacing = doc.id in self._docs
+        if replacing:
+            self._discard_indexes()
         with self._conn:  # All of it or nothing: an open transaction would lock everyone else out.
             self._write_rows(doc, normalized, metadata_json, updated_at, replace_pdf, original_pdf)
             changed_at = self._mark_changed()
         self._last_refresh = changed_at
+        self._changed(doc.id)
+        if replacing:
+            self._checkpoint()
 
     def _write_rows(
         self, doc: Document, normalized: str, metadata_json: str, updated_at: float,
@@ -401,7 +440,7 @@ class DocumentStore:
         normalized = self._normalize_title(title)
         if not normalized:
             raise ValueError("Document title cannot be empty")
-        with self._lock:
+        with self.index_files if on_duplicate != "reject" else contextlib.nullcontext(), self._lock:
             self._refresh_if_needed()
             existing_id = self._title_index.get(normalized)
             if existing_id:
@@ -464,7 +503,7 @@ class DocumentStore:
         normalized = self._normalize_title(doc.title)
         if not normalized:
             raise ValueError("Document title cannot be empty")
-        with self._lock:
+        with self.index_files, self._lock:
             self._refresh_if_needed()
             existing_id = self._title_index.get(normalized)
             if existing_id and existing_id != doc.id:
@@ -482,12 +521,13 @@ class DocumentStore:
             self._title_index[normalized] = doc.id
 
     def delete(self, doc_id: str) -> None:
-        with self._lock:
+        with self.index_files, self._lock:
             self._refresh_if_needed()
             doc = self._docs.get(doc_id)
             if not doc:
                 return
             normalized = self._normalize_title(doc.title)
+            self._discard_indexes()
             with self._conn:
                 self._conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
                 self._conn.execute("DELETE FROM document_trust WHERE doc_id = ?", (doc_id,))
@@ -500,8 +540,10 @@ class DocumentStore:
             except Exception:
                 logger.exception("Document %s deleted; the mutation marker was not updated", doc_id)
             del self._docs[doc_id]
+            self._changed(doc_id)
             if normalized in self._title_index:
                 del self._title_index[normalized]
+            self._checkpoint()
 
     def get_original_pdf(self, doc_id: str, expected_text: str) -> bytes | None:
         """Read only bytes bound to the current stored text and their original digest."""
@@ -539,7 +581,7 @@ class DocumentStore:
         transaction commits. If it raises, the deletion is rolled back, so a
         caller that writes its audit entry there never deletes without one.
         """
-        with self._lock:
+        with self.index_files, self._lock:
             # As delete() does: pick up another process's changes before this
             # one moves the mutation marker past them.
             self._refresh_if_needed()
@@ -549,6 +591,7 @@ class DocumentStore:
                     "DELETE FROM documents WHERE id = ? AND text_stored_at < ?", (doc_id, cutoff)
                 ).rowcount
                 if deleted:
+                    self._discard_indexes()
                     self._conn.execute("DELETE FROM document_trust WHERE doc_id = ?", (doc_id,))
                     self._conn.execute("DELETE FROM document_scans WHERE doc_id = ?", (doc_id,))
                     self._conn.execute("DELETE FROM document_pdfs WHERE doc_id = ?", (doc_id,))
@@ -567,14 +610,17 @@ class DocumentStore:
             except Exception:
                 logger.exception("Document %s deleted; the mutation marker was not updated", doc_id)
             doc = self._docs.pop(doc_id, None)
+            self._changed(doc_id)
             if doc is not None and self._title_index.get(self._normalize_title(doc.title)) == doc_id:
                 del self._title_index[self._normalize_title(doc.title)]
+            self._checkpoint()
             return True
 
     def clear(self) -> list[str]:
         """Delete every document and return the ids that were deleted."""
-        with self._lock:
+        with self.index_files, self._lock:
             deleted = [str(row["id"]) for row in self._conn.execute("SELECT id FROM documents")]
+            self._discard_indexes()
             with self._conn:
                 self._conn.execute("DELETE FROM documents")
                 self._conn.execute("DELETE FROM document_trust")
@@ -587,10 +633,12 @@ class DocumentStore:
             except Exception:
                 logger.exception("All documents deleted; the mutation marker was not updated")
             self._docs = {}
+            self._changed(None)
             self._title_index = {}
             if self._legacy_json_path and self._legacy_json_path.exists():
                 with contextlib.suppress(Exception):
                     self._legacy_json_path.unlink()
+            self._checkpoint()
             return deleted
 
     def _current_text(self, doc_id: str) -> str | None:

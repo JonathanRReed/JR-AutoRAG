@@ -24,7 +24,7 @@ import weakref
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -303,6 +303,8 @@ def _load_in_background(engine_ref: weakref.ref, build: bool) -> None:
 
 # Added files are saved together: this many seconds after the last one, and at the latest this many after the first.
 SAVE_WHEN_QUIET_FOR, SAVE_AT_LATEST_AFTER = 2.0, 30.0
+# Direct callers that supply vectors can reopen a small snapshot immediately.
+SAVE_AT_ONCE_BYTES = 1024 * 1024
 # The search model reads this many passages at a time. More when that was quick, fewer when it was slow.
 FEWEST_PASSAGES, MOST_PASSAGES, QUICK, SLOW = 16, 2048, 2.0, 8.0
 # A file waits this long for running questions before it goes into the index, and a question this long for a file.
@@ -601,7 +603,7 @@ class HybridRetrievalEngine:
             f"hybrid_retrieval_last_literal_phrases_{id(self)}", default=None
         )
         self._doc_title_tokens: dict[str, set[str]] = {}
-        self._doc_chunk_indices: dict[str, list[int]] = {}
+        self._doc_slots: dict[str, list[int]] = {}
         self._chunk_heading_tokens: dict[int, set[str]] = {}
         self._doc_timestamps: dict[str, datetime] = {}
 
@@ -625,6 +627,7 @@ class HybridRetrievalEngine:
         self._index_building = False
         self._index_mutation_depth = 0
         self._checked_revision: str | None = None  # Of the store, when all that is indexed was seen to be current.
+        self._text_change = -1
         self._index_shared = False  # True when a copy of this engine reads the same word index.
         self._questions = self._second_tries = self._hurried = self._preparing = 0
         self._questions_done = threading.Condition(self._index_lock)
@@ -995,6 +998,10 @@ class HybridRetrievalEngine:
         """True when any document in ``indexed_sources`` was deleted or replaced."""
         if not indexed_sources:
             return False
+        if len(indexed_sources) == 1:
+            doc_id, digest = next(iter(indexed_sources.items()))
+            doc = self._docs.get(doc_id)
+            return doc is None or self.compute_content_hash(doc.text) != digest
         current = self._source_hashes(self._docs.list())
         return any(current.get(doc_id) != digest for doc_id, digest in indexed_sources.items())
 
@@ -1022,7 +1029,7 @@ class HybridRetrievalEngine:
             missing = self._missing()  # In rising order.
             return doc_id in self._indexed_source_hashes and not any(
                 (at := bisect_left(missing, row)) < len(missing) and missing[at] == row
-                for row in self._doc_chunk_indices.get(doc_id, []))
+                for row in self._doc_rows(doc_id))
 
     def unread_documents(self) -> set[str]:
         """The documents that only keywords find for now, because the search model is still reading them."""
@@ -1066,7 +1073,7 @@ class HybridRetrievalEngine:
                 sources = {doc_id: self._indexed_source_hashes.get(doc_id) for doc_id, _ in passages}
                 cut_again = self._chunked_without_embedder and (
                     self._cuts_by_meaning(embedder) or not all(fits(embedder, searched_text(self._chunks[row][1])) for row in missing))
-                if self._drop_index_if_stale(dict(self._indexed_source_hashes)):
+                if self._check_sources():
                     return True
             if cut_again:
                 self.build()  # This model also decides where passages end, or can't read one of them whole.
@@ -1083,7 +1090,7 @@ class HybridRetrievalEngine:
                 continue
             if len(made) != len(passages):
                 raise ValueError("Embedding rows do not match indexed chunks")
-            with self._index_write_lock, self._no_questions(), self._mutating_index():
+            with self._index_write_lock, self._no_questions(wait=False), self._mutating_index():
                 with self._index_lock:
                     if self._embedder is not embedder:
                         continue
@@ -1094,12 +1101,25 @@ class HybridRetrievalEngine:
                 if done:
                     self._vectors_added()
             if done and self._persist_path:
-                self.save_index()
+                if self._unsaved_since is None:
+                    self.save_index()
+                else:
+                    self._save_soon()
             if on_read is not None:
                 on_read()
             size = min(size * 2, MOST_PASSAGES) if took < QUICK else max(size // 2, FEWEST_PASSAGES) if took > SLOW else size
         # Last, because a document can change at any moment up to here.
-        return self._drop_index_if_stale(dict(self._indexed_source_hashes)) or changed
+        with self._index_write_lock:
+            return self._check_sources() or changed
+
+    def _check_sources(self) -> bool:
+        """Check the whole snapshot only if a text could have changed since we last checked it."""
+        if self._checked_revision is not None and self._last_text_change()[0] == self._text_change >= 0:
+            return False
+        return self._drop_index_if_stale(self._indexed_source_hashes)
+
+    def _last_text_change(self) -> tuple[int, str | None]:
+        return self._docs.last_text_change() if isinstance(self._docs, DocumentStore) else (-1, None)
 
     def _put_vectors(self, rows: list[int], passages: list[tuple[str, Chunk]], made: np.ndarray, moved: bool) -> None:
         """Write the vectors of ``passages`` where these stand now: other documents may have come in between."""
@@ -1112,8 +1132,9 @@ class HybridRetrievalEngine:
             self._embeddings, self._vector_room = np.zeros((len(self._chunks), made.shape[1]), dtype=made.dtype), None
         elif made.dtype != self._embeddings.dtype or made.shape[1] != self._embeddings.shape[1]:
             raise ValueError("Embedding dimensions do not match existing index")
-        elif self._index_shared:
-            self._embeddings, self._vector_room = self._embeddings.copy(), None  # A copy of this engine reads it.
+        elif self._index_shared or self._questions:
+            # A trial or an in-flight question may still be scoring the old rows.
+            self._embeddings, self._vector_room = self._embeddings.copy(), None
         self._embeddings[rows] = made
         given = set(rows)
         self._no_vector = [row for row in missing if row not in given]
@@ -1461,13 +1482,22 @@ class HybridRetrievalEngine:
                 best = parsed
         return best
 
-    def _describe_documents(self, docs: Iterable[Document], start: int = 0) -> None:
+    def _doc_rows(self, doc_id: str) -> list[int]:
+        return self._bm25.rows(self._doc_slots.get(doc_id, ())) if self._bm25 else []
+
+    @property
+    def _doc_chunk_indices(self) -> dict[str, list[int]]:
+        """Current passage numbers by document, in the same order as get_chunk_records."""
+        return {doc_id: self._doc_rows(doc_id) for doc_id in self._doc_slots}
+
+    def _describe_documents(self, docs: Iterable[Document], start: int = 0, stop: int | None = None) -> None:
         """Keep the dates, title words and heading words of ``docs``, whose passages begin at ``start``."""
         places: dict[str, dict[int, int]] = {}
-        for idx in range(start, len(self._chunks)):
+        for idx in range(start, len(self._chunks) if stop is None else stop):
             doc_id, chunk = self._chunks[idx]
-            self._doc_chunk_indices.setdefault(doc_id, []).append(idx)
-            places.setdefault(doc_id, {})[chunk.index] = idx
+            slot = self._bm25.slot(idx)
+            self._doc_slots.setdefault(doc_id, []).append(slot)
+            places.setdefault(doc_id, {})[chunk.index] = slot
         for doc in docs:
             timestamp = self._extract_doc_timestamp(doc.metadata or {})
             if timestamp:
@@ -1493,7 +1523,7 @@ class HybridRetrievalEngine:
 
     def _forget_descriptions(self) -> None:
         self._doc_title_tokens, self._title_term_doc_ids, self._doc_timestamps = {}, {}, {}
-        self._doc_chunk_indices, self._chunk_heading_tokens, self._heading_term_chunk_indices = {}, {}, {}
+        self._doc_slots, self._chunk_heading_tokens, self._heading_term_chunk_indices = {}, {}, {}
 
     def _normalize_routing_params(
         self, routing_params: dict[str, Any] | None
@@ -1573,7 +1603,7 @@ class HybridRetrievalEngine:
         )
         doc_id = chunk_list[idx][0] if idx < len(chunk_list) else ""
         title_terms = title_map.get(doc_id)
-        heading_terms = heading_map.get(idx)
+        heading_terms = heading_map.get(self._bm25.slot(idx) if chunk_heading_tokens is None and self._bm25 else idx)
         title_hits = len(query_terms & title_terms) if title_terms else 0
         heading_hits = len(query_terms & heading_terms) if heading_terms else 0
         return (title_hits * title_boost) + (heading_hits * heading_boost)
@@ -1928,10 +1958,35 @@ class HybridRetrievalEngine:
         # Serialize mutations and mark both boundaries. Queries may run while
         # an index is being built, but must never reuse its old ordinal scores.
         with self._index_write_lock:
-            with self._mutating_index():
-                self._build_index(on_progress, vectors or not self._words_first())
+            if on_progress is not None or not self._apply_deletion(vectors):
+                with self._no_questions() if not vectors else nullcontext(), self._mutating_index():
+                    self._build_index(on_progress, vectors or not self._words_first())
+                    self._vectors_added()
             while self._indexed_source_hashes and (added := self._waiting()):
                 self._take_in(added, vectors or not self._words_first())
+
+    def _apply_deletion(self, vectors: bool) -> bool:
+        """Keep the index when the only change since the last build is one missing document."""
+        if (not self._bm25 or self._index_shared or self._index_mutation_depth or self._config.graph
+                or (vectors and self._embedder is not None and self._missing())):
+            return False
+        revision = self._docs.get_revision()
+        change, doc_id = self._last_text_change()
+        if (self._checked_revision is None or change != self._text_change + 1 or not doc_id
+                or len(self._indexed_source_hashes) <= 1 or doc_id not in self._indexed_source_hashes
+                or self._docs.get(doc_id) is not None):
+            return False
+        with self._no_questions(wait=not self._words_first()) if not vectors else nullcontext(), self._mutating_index():
+            with self._index_lock:
+                self._checked_revision = revision
+                self._text_change = change
+                del self._indexed_source_hashes[doc_id]
+                self._digests.pop(doc_id, None)
+                self._splice(doc_id, [], [], None)
+            self._documents_changed({doc_id})
+        if self._persist_path:
+            self._save_soon()
+        return True
 
     def _build_index(
         self,
@@ -2204,7 +2259,11 @@ class HybridRetrievalEngine:
                 return  # The build that is about to start reads the store, with these documents.
             waiting = self._waiting(docs)
             while waiting:
-                self._take_in(waiting, vectors)
+                try:
+                    self._take_in(waiting, vectors)
+                except BaseException:
+                    self._drop_index_if_stale(self._indexed_source_hashes)
+                    raise
                 # Nothing is left after a delete or a replacement came in between: the next build starts over.
                 waiting = self._waiting() if self._indexed_source_hashes else []
 
@@ -2214,7 +2273,13 @@ class HybridRetrievalEngine:
         if not docs and revision == self._checked_revision:
             return []
         given = {doc.id: doc.text for doc in docs}
-        stored, digests, indexed = self._docs.list(), self._digests, self._indexed_source_hashes
+        change, changed_id = self._last_text_change()
+        indexed = self._indexed_source_hashes
+        if (self._checked_revision is not None and change == self._text_change + 1 and changed_id in indexed
+                and given.keys() == {changed_id} and (doc := self._docs.get(changed_id)) is not None):
+            self._text_change, self._checked_revision = change, revision
+            return [Document(doc.id, doc.title, doc.text, dict(doc.metadata))]
+        stored, digests = self._docs.list(), self._digests
         # Most texts are the ones seen last time. Only the others are hashed.
         odd = [doc for doc in stored if doc.id in given or (seen := digests.get(doc.id)) is None
                or seen[0] is not doc.text or indexed.get(doc.id) != seen[1]]
@@ -2222,6 +2287,7 @@ class HybridRetrievalEngine:
         new = sum(doc.id not in indexed for doc in odd)
         replaced = any(indexed.get(doc.id, hashes[doc.id]) != hashes[doc.id] for doc in odd)
         self._checked_revision = None if replaced or len(indexed) != len(stored) - new else revision
+        self._text_change = change
         return [Document(doc.id, doc.title, doc.text, dict(doc.metadata)) for doc in odd
                 if indexed.get(doc.id) != hashes[doc.id] or given.get(doc.id) == doc.text]
 
@@ -2253,8 +2319,14 @@ class HybridRetrievalEngine:
         replaced = ids & self._indexed_source_hashes.keys()
         passages = [passage for doc in docs for passage in cut[doc.id]]
         words = [self._tokenize(searched_text(chunk)) for _, chunk in passages]
-        kept = [row for row, (doc_id, _) in enumerate(self._chunks) if doc_id not in ids] if replaced else None
-        vectors, no_vector = (self._vectors_with(passages, docs, kept), []) if with_vectors else self._room_for(passages, kept)
+        splice = (len(ids) == 1 and bool(replaced) and not self._index_shared and self._bm25 is not None
+                  and (self._embeddings is None or len(self._embeddings) == len(self._chunks))
+                  and (not with_vectors or self._embedder is None or self._embeddings is not None))
+        if splice:
+            vectors = self._vectors_with(passages, docs, []) if with_vectors else None
+        else:
+            kept = [row for row, (doc_id, _) in enumerate(self._chunks) if doc_id not in ids] if replaced else None
+            vectors, no_vector = (self._vectors_with(passages, docs, kept), []) if with_vectors else self._room_for(passages, kept)
         if self._docs.get_revision() != self._checked_revision and len(self._still_stored(docs)) != len(docs):
             # Deleted or replaced while it was read. It has to go from the index too, if that holds an earlier text.
             self._drop_index_if_stale(self._indexed_source_hashes)
@@ -2274,14 +2346,19 @@ class HybridRetrievalEngine:
             with self._index_lock:
                 self._chunked_without_embedder |= self._embedder is None
                 self._indexed_source_hashes.update(self._source_hashes(docs))
-                self._embeddings, self._no_vector = vectors, no_vector
-                if vectors is None:
-                    self._vector_room = None
-                if with_vectors or vectors is None:
-                    self._embeddings_model_name = self._embedder_model_id(self._embedder) if vectors is not None else ""
-                if replaced or self._index_shared or not self._follows_the_rest(ids):
-                    self._put_in_order(passages, words, ids, trees)
+                if splice:
+                    start = self._splice(docs[0].id, passages, words, vectors)
+                    self._trees.update(trees)
+                    self._describe_documents(docs, start, start + len(passages))
                 else:
+                    self._embeddings, self._no_vector = vectors, no_vector
+                if self._embeddings is None:
+                    self._vector_room = None
+                if (vectors is not None and with_vectors) or self._embeddings is None:
+                    self._embeddings_model_name = self._embedder_model_id(self._embedder) if self._embeddings is not None else ""
+                if not splice and (replaced or self._index_shared or not self._follows_the_rest(ids)):
+                    self._put_in_order(passages, words, ids, trees)
+                elif not splice:
                     start = len(self._chunks)
                     # In place: a question that is reading them finds the earlier passages where they were.
                     self._chunks.extend(passages)
@@ -2302,15 +2379,70 @@ class HybridRetrievalEngine:
             if replaced or first:
                 # The saved files hold titles and headings of the text that was replaced, maybe before this start.
                 self._get_persistence().delete_index("default")
-                self.save_index()
-            else:
-                self._save_soon()
+                if first or (with_vectors and self._embeddings is not None and self._embeddings.nbytes <= SAVE_AT_ONCE_BYTES):
+                    self.save_index()
+                    return
+            self._save_soon()
+
+    def _doc_start(self, doc_id: str) -> int:
+        """An empty document has no rows. Its place is just after the previous nonempty document."""
+        if rows := self._doc_rows(doc_id):
+            return rows[0]
+        start = 0
+        for doc in self._docs.list():
+            if doc.id == doc_id:
+                break
+            if rows := self._doc_rows(doc.id):
+                start = rows[-1] + 1
+        return start
+
+    def _splice(self, doc_id: str, passages: list[tuple[str, Chunk]], words: list[list[str]],
+                vectors: np.ndarray | None) -> int:
+        """Exchange one file's contiguous rows. Queries already scoring a snapshot keep the old lists."""
+        start = self._doc_start(doc_id)
+        old_slots = self._doc_slots.pop(doc_id, [])
+        end = start + len(old_slots)
+        delta = len(passages) - len(old_slots)
+        self._doc_timestamps.pop(doc_id, None)
+        self._doc_content_hashes.pop(doc_id, None)
+        self._trees.pop(doc_id, None)
+        for term in self._doc_title_tokens.pop(doc_id, ()):
+            docs = self._title_term_doc_ids[term]
+            docs.remove(doc_id)
+            if not docs:
+                del self._title_term_doc_ids[term]
+        for slot in old_slots:
+            for term in self._chunk_heading_tokens.pop(slot, ()):
+                slots = self._heading_term_chunk_indices[term]
+                slots.remove(slot)
+                if not slots:
+                    del self._heading_term_chunk_indices[term]
+        self._bm25.replace(start, self._tokenized_corpus[start:end], words)
+        self._chunks = self._chunks.copy()
+        self._chunks[start:end] = passages
+        self._tokenized_corpus = self._tokenized_corpus.copy()
+        self._tokenized_corpus[start:end] = words
+        if self._embeddings is not None:
+            old = self._embeddings
+            missing = [i for i in self._no_vector if i < start]
+            if vectors is None:
+                vectors = np.zeros((len(passages), old.shape[1]), dtype=old.dtype)
+                missing.extend(range(start, start + len(passages)))
+            self._no_vector = missing + [i + delta for i in self._no_vector if i >= end]
+            self._embeddings = np.concatenate((old[:start], vectors, old[end:]))
+        else:
+            self._embeddings, self._no_vector = vectors, []
+        self._vector_room = self._mrl_embeddings = self._embedding_norms = None
+        self._graph_ready = self._graph_failed = False
+        self._graph_rag = None
+        return start
 
     @contextmanager
-    def _no_questions(self) -> Iterator[None]:
+    def _no_questions(self, wait: bool = True) -> Iterator[None]:
         """Wait a moment for the running questions, and let the next ones wait for this change."""
         with self._questions_done:
-            self._questions_done.wait_for(lambda: not self._questions, WAIT_FOR_QUESTIONS)
+            if wait:
+                self._questions_done.wait_for(lambda: not self._questions, WAIT_FOR_QUESTIONS)
             self._questions_done.wait_for(lambda: not self._second_tries or self._hurried, WAIT_FOR_SECOND_TRY)
             self._taking_in = True
         try:
@@ -2325,7 +2457,7 @@ class HybridRetrievalEngine:
             if self._indexed_source_hashes.get(doc.id) != self.compute_content_hash(doc.text) or (
                     with_vectors and self._embedder is not None and self._missing()):
                 return False
-            rows = self._doc_chunk_indices.get(doc.id, [])
+            rows = self._doc_rows(doc.id)
             tree = self._trees.get(doc.id)
             same = ([self._chunks[row] for row in rows] == passages
                     and (tree is None or tree.nodes[tree.root_id].title == doc.title)  # a tree keeps the title as it was typed
@@ -2376,7 +2508,7 @@ class HybridRetrievalEngine:
         with self._index_lock:
             embedder, rows = self._embedder, self._embeddings
             chunks = self._chunks if kept is None else [self._chunks[row] for row in kept]
-            complete = not self._missing()
+            complete = kept == [] or not self._missing()
         if embedder is None:
             return None
         if complete and rows is not None and kept is not None:
@@ -2445,11 +2577,13 @@ class HybridRetrievalEngine:
         Stopped before that, the next start builds it again: the documents are stored, and their vectors cached.
         """
         with self._index_lock:
-            if self._missing():
-                return  # finish_vectors saves it.
+            if self._embeddings is None:
+                return
             now = time.monotonic()
             if self._unsaved_since is None:
                 self._unsaved_since = now
+            if self._missing():
+                return  # finish_vectors schedules the save.
             if self._save_timer is not None:
                 self._save_timer.cancel()
             wait = min(SAVE_WHEN_QUIET_FOR, max(0.0, self._unsaved_since + SAVE_AT_LATEST_AFTER - now))
@@ -2465,6 +2599,8 @@ class HybridRetrievalEngine:
             with self._index_lock:
                 if self._index_persistence is None:
                     self._index_persistence = IndexPersistence(self._persist_path)
+                    if isinstance(self._docs, DocumentStore):
+                        self._docs.register_index(self._persist_path, self._index_persistence.delete_index)
         return self._index_persistence
 
     def _still_stored(self, docs: list[Document]) -> list[Document]:
@@ -2507,7 +2643,7 @@ class HybridRetrievalEngine:
         return corpus_version, config_hash
 
     def save_index(self, index_name: str = "default") -> bool:
-        with self._index_write_lock:
+        with self._index_write_lock, getattr(self._docs, "index_files", nullcontext()):
             return self._save_index(index_name)
 
     def _save_index(self, index_name: str = "default") -> bool:
@@ -2611,6 +2747,8 @@ class HybridRetrievalEngine:
         if not persistence:
             return False
 
+        revision = self._docs.get_revision()
+        change, _ = self._last_text_change()
         docs = [Document(doc.id, doc.title, doc.text, dict(doc.metadata)) for doc in self._docs.list()]
         source_hashes = self._source_hashes(docs)
         corpus_version, config_hash = self._compute_versions(source_hashes)
@@ -2643,7 +2781,9 @@ class HybridRetrievalEngine:
                 self._corpus_version = corpus_version
                 self._config_hash = config_hash
                 self._indexed_source_hashes = source_hashes
-                self._checked_revision = None
+                self._checked_revision = revision
+                self._text_change = change
+                self._no_vector = []
                 self._chunked_without_embedder = False
             print(f"HybridRetrievalEngine: Loaded dense index ({len(chunks)} chunks)")
         except Exception as e:
@@ -2987,12 +3127,12 @@ class HybridRetrievalEngine:
                 hits = np.zeros(passages, dtype=np.int32)
                 for term in query_terms:
                     for doc_id in self._title_term_doc_ids.get(term, ()):
-                        hits[self._doc_chunk_indices.get(doc_id, [])] += 1
+                        hits[self._doc_rows(doc_id)] += 1
                 boosts += hits * title_boost
             if heading_boost > 0:
                 hits = np.zeros(passages, dtype=np.int32)
                 for term in query_terms:
-                    hits[self._heading_term_chunk_indices.get(term, [])] += 1
+                    hits[words.rows(self._heading_term_chunk_indices.get(term, ()))] += 1
                 boosts += hits * heading_boost
 
         k1, b = words.k1, words.b
@@ -3544,6 +3684,17 @@ class HybridRetrievalEngine:
         return []
 
     @contextmanager
+    def replacing(self) -> Iterator[None]:
+        """A question that needs the new text waits until its words are searchable."""
+        with self._index_lock:
+            self._preparing += 1
+        try:
+            yield
+        finally:
+            with self._index_lock:
+                self._preparing -= 1
+
+    @contextmanager
     def hurry(self) -> Iterator[None]:
         """For a delete or a cleared cache: files that go in before it don't wait for slow questions."""
         with self._questions_done:
@@ -3849,7 +4000,7 @@ class HybridRetrievalEngine:
                         continue
                     if self._indexed_source_hashes.get(doc_id) != self.compute_content_hash(doc.text) or not 0 <= chunk.start_char <= chunk.end_char <= len(doc.text) or doc.text[chunk.start_char:chunk.end_char] != chunk.text:
                         self._last_cache["source_changed"] = "retrieval_aborted"
-                        return []
+                        continue
 
                     extra_context = []
                     if self._config.raptor and doc_id in self._trees:
@@ -3883,7 +4034,7 @@ class HybridRetrievalEngine:
                         )
                     )
 
-        if self._sources_changed(results, source_revision):
+        if (not results and self._preparing and self._last_cache.get("source_changed")) or self._sources_changed(results, source_revision):
             raise _IndexChangedDuringQuery("Source documents changed during retrieval")
         return results
 

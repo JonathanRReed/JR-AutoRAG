@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -316,14 +317,6 @@ class IngestPipeline:
         # Phrase filtering, LangExtract sections and repeated table heads can change what the first scan saw,
         # so the text as stored is scanned too. The stored result is the union.
         directive_scan = combine_scans(directive_scan, scan_document_text(stored_text, title, markdown_upload))
-        doc = self._store.add(
-            title=title, text=stored_text, metadata=meta, on_duplicate=on_duplicate,
-            original_pdf=original_pdf, before_store=before_store,
-        )
-        store_directive_scan(self._store, doc.id, directive_scan, stored_text)
-
-        self._persist_langextract_artifact(doc.id, title, langextract_result, doc)
-        self._log_langextract_audit(doc.id, title, langextract_result)
 
         # Run indexing in a shared background worker to keep API responsive
         def do_build() -> None:
@@ -331,15 +324,16 @@ class IngestPipeline:
                 with _INDEX_LOCK:
                     # A retention purge deletes under this lock. A build queued
                     # before it must not put the deleted document back.
-                    if self._store.get(doc.id) is None:
+                    stored = self._store.get(doc.id)
+                    if stored is None or stored.text != doc.text:
                         return
                     self._retrieval.index_documents([doc], vectors=False)
+                    self._reading[doc.id] = doc
                 if self._on_index_updated is not None:
                     try:
                         self._on_index_updated()
                     except Exception:
                         logger.warning("on_index_updated callback failed", exc_info=True)
-                self._reading[doc.id] = doc
                 if self._retrieval.has_vectors(doc.id):
                     self._settle([doc.id])
                     return
@@ -352,12 +346,24 @@ class IngestPipeline:
                     "processing_error": str(exc),
                 })
 
-        if sync:
-            do_build()
-            if doc.id in self._reading:
-                self._read()
-        else:
-            _INDEX_EXECUTOR.submit(do_build)
+        # Keep the gap between storing a replacement and publishing its words out of search.
+        replacing = on_duplicate == "replace"
+        with getattr(self._retrieval, "replacing", nullcontext)() if replacing else nullcontext():
+            doc = self._store.add(
+                title=title, text=stored_text, metadata=meta, on_duplicate=on_duplicate,
+                original_pdf=original_pdf, before_store=before_store,
+            )
+            store_directive_scan(self._store, doc.id, directive_scan, stored_text)
+
+            self._persist_langextract_artifact(doc.id, title, langextract_result, doc)
+            self._log_langextract_audit(doc.id, title, langextract_result)
+
+            if sync or replacing:
+                do_build()
+            else:
+                _INDEX_EXECUTOR.submit(do_build)
+        if sync and doc.id in self._reading:
+            self._read()
 
         return IngestResult(
             document_id=doc.id,
@@ -651,8 +657,10 @@ class IngestPipeline:
     def remove_document_artifacts(self, doc_id: str | None = None) -> None:
         """Remove what ingest stored beside a deleted document, or beside every document."""
         if doc_id is None:
+            self._reading.clear()
             self._langextract.delete_all_artifacts()
         else:
+            self._reading.pop(doc_id, None)
             self._langextract.delete_artifact(doc_id)
 
     def _update_stored_metadata(self, doc, fields: dict[str, str]) -> None:
