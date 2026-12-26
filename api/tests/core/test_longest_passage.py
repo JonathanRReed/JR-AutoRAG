@@ -48,7 +48,7 @@ def test_one_long_text_does_not_cost_the_library_its_search_by_meaning(tmp_path,
     engine.build()
 
     added = store.add(title="Long", text=TEXTS[name])
-    engine._index_documents([added])
+    engine.index_documents([added])
 
     assert engine._embeddings is not None and len(engine._embeddings) == len(engine._chunks)
     assert engine._model_state("embedding_model") == "ready"
