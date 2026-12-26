@@ -8,7 +8,9 @@ Search updates the passages and word counts for the file you changed. Other file
 
 With binary search or a model that chooses where passages end, the replacement can stay marked "processing" until the model finishes. Otherwise you can search the new text by its words as soon as the passages are indexed.
 
-Some changes still require a full build. These include deleting several files at once and deleting a file with the knowledge graph enabled.
+Replacing or deleting a file no longer shifts passage numbers in a running search trial. When no passage matches, the overview uses document order, even after a replacement.
+
+Deleting several files at once or deleting a file with the knowledge graph enabled can still require a full build.
 
 ### A new document can be searched at once
 

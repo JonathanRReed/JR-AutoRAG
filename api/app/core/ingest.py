@@ -178,7 +178,7 @@ class IngestPipeline:
         config_getter: Callable[[], AppConfig] | None = None,
         data_dir: Path | None = None,
         policy_registry: LocalFirstRegistry | None = None,
-        on_index_updated: Callable[[], None] | None = None,
+        on_index_updated: Callable[[], bool | None] | None = None,
     ) -> None:
         self._store = store
         self._retrieval = retrieval
@@ -256,7 +256,7 @@ class IngestPipeline:
             self._update_stored_metadata(doc, {
                 "processing_status": "ready", "processed_at": datetime.now(UTC).isoformat()})
 
-    def set_on_index_updated(self, callback: Callable[[], None] | None) -> None:
+    def set_on_index_updated(self, callback: Callable[[], bool | None] | None) -> None:
         """Register a callback invoked after newly ingested documents are indexed."""
         self._on_index_updated = callback
         self._published_revision = None
@@ -265,8 +265,8 @@ class IngestPipeline:
         """Refresh derived data once, and again if the model had to recut the passages."""
         revision = getattr(self._retrieval, "passage_revision", None)
         if self._on_index_updated is not None and (revision is None or revision != self._published_revision):
-            self._on_index_updated()
-            self._published_revision = revision
+            if self._on_index_updated() is not False:
+                self._published_revision = revision
 
     def ingest_text(
         self,
