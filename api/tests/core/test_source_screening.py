@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -379,7 +380,8 @@ async def test_derived_graph_and_raptor_context_of_a_withheld_document_is_droppe
     report, token = begin_screening_report("withhold")
     try:
         graph_chunks = await orchestrator._retrieve_with_graph("leave calendar", None)
-        raptor_chunks = await orchestrator._retrieve_with_raptor("leave calendar", None, [])
+        raptor_chunks = await orchestrator._retrieve_with_raptor(
+            "leave calendar", None, [SimpleNamespace(doc_id=doc.id) for doc in (ordinary, directed)])
     finally:
         end_screening_report(token)
 
