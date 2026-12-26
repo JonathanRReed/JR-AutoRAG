@@ -158,10 +158,12 @@ def client(container: ServiceContainer) -> Iterator[TestClient]:
 
 
 def add(container: ServiceContainer, title: str, text: str) -> str:
-    from app.core import ingest
-
     document_id = container.ingest.ingest_text(title, text).document_id
-    ingest._INDEX_EXECUTOR.submit(lambda: None).result(30)  # Indexing runs in the background. Let it finish.
+    until = time.monotonic() + 30
+    # Indexing and reading run in the background, one after the other. The exam uses a document once both are done.
+    while (status := container.document_store.get(document_id).metadata["processing_status"]) != "ready":
+        assert status != "error" and time.monotonic() < until, f"{title} is still {status}"
+        time.sleep(0.005)
     return document_id
 
 
