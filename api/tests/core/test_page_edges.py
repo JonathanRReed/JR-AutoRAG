@@ -259,6 +259,20 @@ def test_left_and_right_pages_may_have_their_own_head():
     assert head("Rooms", "Acme policy", "Rooms", "Acme policy", "Meals", "Acme policy", "Meals", "Acme policy") == "Acme policy"
 
 
+def test_heads_that_take_turns_stay_beside_a_foot_and_over_two_lines():
+    def head(left: list[str], right: list[str], foot: str = "", count: int = 6) -> list[str]:
+        pages = [page(n, *((30 + 12 * at, line) for at, line in enumerate(left if n % 2 else right)), *body(), *([(770, foot)] if foot else []))
+                 for n in range(1, count + 1)]
+        return list_of_edges(set_edges_apart(pages), count)[1].split("\n")
+
+    assert set(head(["Acme travel policy"], ["Rules for staff"], "Internal use only")) == {"Acme travel policy", "Rules for staff", "Internal use only"}
+    assert head(["Harbour Office", "Travel policy"], ["Harbour Office", "Travel policy"]) == ["Harbour Office", "Travel policy"]
+    assert head(["Harbour Office", "Travel policy"], ["Rules for staff", "Edition of May"]) == [
+        "Harbour Office", "Travel policy", "Rules for staff", "Edition of May"]
+    # Every passage carries them, so a long licence line does not come along.
+    assert head(["Travel policy"], ["Travel policy"], "This text may be copied " * 9) == ["Travel policy"]
+
+
 def test_page_ranges_in_a_text_take_no_memory():
     def head(pages: str, count: int = 2) -> str:
         return list_of_edges(f"Body.\n\n{EDGE_LIST_TITLE}\n\n{pages}:\nAcme travel policy", count)[1]
@@ -275,6 +289,11 @@ def test_page_ranges_in_a_text_take_no_memory():
 def test_page_numbers_of_other_languages_are_no_part_of_the_head(line: str):
     pages = [page(n, (40, f"Acme 7 seas   {line.format(n=n, c=4)}"), *body()) for n in range(1, 5)]
     assert list_of_edges(set_edges_apart(pages), 4)[1] == "Acme 7 seas"
+
+
+def test_a_name_that_ends_in_side_and_a_number_stays_whole():
+    pages = [page(n, (40, "Rooms on the East Side 2"), *body()) for n in range(1, 5)]
+    assert list_of_edges(set_edges_apart(pages), 4)[1] == "Rooms on the East Side 2"
 
 
 def test_a_head_that_the_reader_gives_on_the_first_page_only_is_listed_with_all_its_pages():
