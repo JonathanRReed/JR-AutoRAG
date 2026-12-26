@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Bekko a8m uses less memory
+
+Bekko a8m now stores token rules as numbers, just like a25m. Both models reuse repeated words within a batch.
+
+On an Apple silicon Mac, peak memory for the a8m encoder fell from 522 to 197 MB for one synthetic question and from 748 to 402 MB for 300 short synthetic reports. These are the medians of three runs without a reranker. The vectors matched byte for byte.
+
+Loading a8m took 111 ms longer. The first question and the reports took less time. Across 40 follow-up questions per run, the median time per question rose from 1.14 to 1.22 ms.
+
 ### Darkline reads single-page PDFs faster
 
 Darkline now reads a single page in one process. On 422 one-page PDFs from the olmOCR practice set, the median time over three runs fell from 40.5 to 24.8 seconds. Long files gained less. One 600-page PDF took 15.3 seconds instead of 18.1. The text stayed the same.

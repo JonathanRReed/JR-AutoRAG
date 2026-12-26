@@ -77,7 +77,8 @@ class OnnxEncoder:
         from tokenizers import Tokenizer
 
         self.model_id = model_id
-        if prepared and model_id == "hotchpotch/bekko-embedding-v1-a25m":
+        # Both pinned models use the same tokenizer.json.
+        if prepared and model_id in {"hotchpotch/bekko-embedding-v1-a8m", "hotchpotch/bekko-embedding-v1-a25m"}:
             self.tokenizer = BekkoTokenizer(tokenizer_path)
         else:
             self.tokenizer = Tokenizer.from_file(str(tokenizer_path))
@@ -135,6 +136,9 @@ class OnnxEncoder:
         batches = self._batches([len(row) for row in rows])
         # Never more batches in the pool than it has threads, so a question gets its turn while files are indexed.
         pool, waiting, parts = _workers(), iter(batches), []
+        if len(rows) == 1:
+            # A single result is already in order. Skip the wait set and reassembly.
+            return pool.submit(one, batches[0]).result()[1].astype(np.float32, copy=False)
         running = {pool.submit(one, batch) for batch in islice(waiting, worker_count())}
         while running:
             done, running = wait(running, return_when=FIRST_COMPLETED)

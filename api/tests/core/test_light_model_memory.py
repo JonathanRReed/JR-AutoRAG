@@ -2,6 +2,8 @@
 
 import random
 
+import pytest
+
 from app import light_runtime
 from app.light_runtime import BATCH_BYTES, BATCH_TOKENS, OnnxEmbedder, OnnxReranker, batch_bytes
 
@@ -37,9 +39,23 @@ def test_every_model_uses_the_same_threads(monkeypatch):
     assert light_runtime.worker_count() == 5
 
 
-def test_bekko_keeps_merge_ranks_and_word_boundaries_without_loading_the_full_vocab(tmp_path, monkeypatch):
+def test_one_question_keeps_its_result_without_another_copy():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    net = OnnxEmbedder.__new__(OnnxEmbedder)
+    net.inputs, net.output, net.pad_id = set(), "out", 0
+    vector = np.array([[1, 2, 3]], dtype=np.float32)
+    net.session = SimpleNamespace(run=lambda *args: [vector])
+    assert net._run([[1, 2]], None, lambda hidden, mask: hidden) is vector
+
+
+@pytest.mark.parametrize("size", ["a8m", "a25m"])
+def test_bekko_keeps_merge_ranks_and_word_boundaries_without_loading_the_full_vocab(tmp_path, monkeypatch, size):
     import sys
     from types import SimpleNamespace
+    from unittest.mock import patch
 
     from tokenizers import Tokenizer, models, normalizers, pre_tokenizers, processors
 
@@ -59,13 +75,21 @@ def test_bekko_keeps_merge_ranks_and_word_boundaries_without_loading_the_full_vo
                               GraphOptimizationLevel=SimpleNamespace(ORT_DISABLE_ALL=0))
     monkeypatch.setitem(sys.modules, "onnxruntime", runtime)
     model = OnnxEmbedder(tmp_path / "model.onnx", path, pad_id=0, max_tokens=8192,
-                         prepared=True, model_id="hotchpotch/bekko-embedding-v1-a25m")
+                         prepared=True, model_id=f"hotchpotch/bekko-embedding-v1-{size}")
     small = model.tokenizer
 
     assert hasattr(small, "base")
     assert small.base.token_to_id("abc") is None
-    texts = ["", "abc ab a", "aaaaa", "a b", "<s>abc<s> a", "abc\nbc\t🍎", "a" * 1025, "bca" * 100]
+    texts = ["", "abc ab a", "abc ", "  a  b", "aaaaa", "a b", "<s>abc<s> a", "abc\nbc\t🍎", "a" * 1025, "bca" * 100]
     assert list(small.rows(texts)) == [c.ids for c in original.encode_batch_fast(texts)]
+
+    # Repeated words in a batch need only one pass through the merge rules.
+    texts = ["abc abc", "abc"]
+    with patch.object(small, "_merge", wraps=small._merge) as merge:
+        assert list(small.rows(texts)) == [c.ids for c in original.encode_batch_fast(texts)]
+        merge.assert_called_once()
+        list(small.rows(texts))
+        assert merge.call_count == 2
 
 
 def test_bekko_reads_merges_in_blocks():
