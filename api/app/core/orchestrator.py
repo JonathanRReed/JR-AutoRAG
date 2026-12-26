@@ -77,6 +77,7 @@ from .pii_detector import (
     PIIRedactionState,
     PIIValueMemory,
     StreamingRedactor,
+    clip_text,
     pii_redaction_state,
     redact_payload,
     redact_text,
@@ -956,10 +957,11 @@ class Orchestrator:
         root = tree.get_node(tree.root_id)
         if root is None:
             return []
+        # clip_text, because a cut inside an e-mail address would hide the rest of it from redaction.
         nodes = [(root, "overview", "Overview", 0.85)]
         nodes += [(tree.get_node(child_id), f"{child_id}_summary", "Summary", 0.75) for child_id in root.children[:2]]
         return [
-            EvidenceChunk(id=f"{doc_id}_{part}", title=f"{node.title[:200]} ({kind})", snippet=node.summary, score=score, doc_id=doc_id)
+            EvidenceChunk(id=f"{doc_id}_{part}", title=f"{clip_text(node.title, 200)} ({kind})", snippet=node.summary, score=score, doc_id=doc_id)
             for node, part, kind, score in nodes if node and node.summary
         ]
 
