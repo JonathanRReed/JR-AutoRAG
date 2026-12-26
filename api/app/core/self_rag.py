@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from .evidence_framing import evidence_rule, new_boundary, render_chunk_block
+from .evidence_framing import SHOWN_LETTERS, evidence_rule, new_boundary, render_chunk_block
 from .words import says_something, words
 
 if TYPE_CHECKING:
@@ -202,7 +202,7 @@ SUGGESTIONS: [comma-separated improvements]"""
         """Use LLM for Self-RAG critique."""
         # Format evidence in the same delimited block as the generator's.
         boundary = new_boundary()
-        evidence_text = render_chunk_block(chunks[:8], boundary, max_chars=500)
+        evidence_text = render_chunk_block(chunks[:8], boundary, max_chars=SHOWN_LETTERS)
 
         prompt = self.CRITIQUE_PROMPT.format(
             query=query,

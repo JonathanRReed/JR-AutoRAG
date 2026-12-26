@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING
 
-from .evidence_framing import evidence_rule, new_boundary, render_chunk_block
+from .evidence_framing import SHOWN_LETTERS, evidence_rule, new_boundary, render_chunk_block
 from .pii_detector import clip_text
 from .words import content_words, split_sentences
 
@@ -265,7 +265,7 @@ INCORRECT means the context is irrelevant to the query."""
 
         # Build context in the same delimited block as the generator's (top 5)
         boundary = new_boundary()
-        context = render_chunk_block(chunks[:5], boundary, max_chars=500)
+        context = render_chunk_block(chunks[:5], boundary, max_chars=SHOWN_LETTERS)
 
         prompt = self.LLM_EVALUATION_PROMPT.format(query=query, context=context)
 

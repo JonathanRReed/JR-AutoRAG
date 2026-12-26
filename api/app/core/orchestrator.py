@@ -47,6 +47,7 @@ from .conflict_detector import ConflictDetector
 from .decision_logger import get_decision_logger
 from .evidence_contract import EvidenceContract
 from .evidence_framing import (
+    SHOWN_LETTERS,
     evidence_rule,
     new_boundary,
     order_by_trust,
@@ -72,6 +73,7 @@ from .hyde import get_hyde_generator
 from .learned_router import LearnedRouter, RouteDecision, RoutingOutcome
 from .local_first import LocalFirstRegistry
 from .memory import ConversationMemory
+from .passages import table_length
 from .persistence import get_disk_query_cache
 from .pii_detector import (
     PIIRedactionState,
@@ -3396,6 +3398,8 @@ class Orchestrator:
 
         def frame_flare_results(results: list) -> str:
             """Frame FLARE's added passages with the same boundary and numbering as the main context."""
+            # A part of a table is the longest passage. Shown in half, it could lack the very row that was looked for.
+            shown = max(SHOWN_LETTERS, table_length(self._config.retrieval.chunk_size))
             passages = []
             added = self._source_screener.screen_chunks(Gatherer._to_chunks(list(results)))
             for chunk in added:
@@ -3409,7 +3413,7 @@ class Orchestrator:
                     "chunk_id": chunk.id,
                     "title": chunk.title,
                     "trust_level": chunk.trust_level,
-                    "body": chunk.snippet[:500],
+                    "body": chunk.snippet[:shown],
                 })
             return render_evidence_block(
                 passages,

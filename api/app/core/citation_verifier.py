@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .evidence_framing import evidence_rule, new_boundary, render_chunk_block
+from .evidence_framing import SHOWN_LETTERS, evidence_rule, new_boundary, render_chunk_block
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -220,7 +220,7 @@ Output ONLY the corrected answer text, nothing else."""
             chunk_list = render_chunk_block(
                 chunks,
                 boundary,
-                max_chars=400,
+                max_chars=SHOWN_LETTERS,
                 datamark_unverified=datamark_unverified,
             )
 
