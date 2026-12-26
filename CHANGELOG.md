@@ -4,11 +4,11 @@
 
 ### The answer checks recognize "not" in six more languages
 
-Both checks now catch a parking rule reversed in French, Italian, Portuguese, Dutch, Swedish and Japanese. They also distinguish Turkish "park edebilir" from "park edemez".
+Both checks now catch a parking rule reversed in French, Italian, Portuguese, Dutch, Swedish and Japanese. They also distinguish Turkish "park edebilir" from "park edemez". A bullet or bold text no longer hides a prohibition.
 
-On FLORES-200 devtest, a script added a negative to 871 lines per new language. The firewall accepted 42 of 5,226 edits, down from 5,220. The evidence contract accepted 182, down from 5,212. It still accepted 45 of 871 in Dutch and 75 of 871 in Turkish with "değil". Both checks kept the same scores on the 6,072 unchanged lines in the six new languages.
+On FLORES-200 devtest, a script added a negative to 871 lines per new language. On the second count, each check accepted 88 of 5,226 edits. Before this change the firewall accepted 5,220 and the evidence contract accepted 5,212. Neither check lost a pass on the 6,072 repeats with normalized endings.
 
-Both checks still miss Turkish "giremem" and French "ne ... plus". Each accepted three more of the 871 Vietnamese edits than before. We then fixed a mix-up between Vietnamese "não" and Portuguese "não". We did not rerun devtest.
+Portuguese missed the 5% target. Both checks accepted 52 of 871 edits. They still miss Turkish "giremem" and French "ne ... plus". A correct answer can also fail when it leaves out a separate exception in the source.
 
 ### More consistent passages and clearer quotes
 
