@@ -29,6 +29,7 @@ from app.core.pdf_pages import (
     LARGE_PICTURE_PIXELS,
     PdfPage,
     is_garbled,
+    is_unread,
     look_at_pages,
     needs_ocr,
     page_ranges,
@@ -750,6 +751,12 @@ def test_garbled_or_failed_page_with_no_usable_ocr_is_unread_not_picture():
 
     failed_noise = settle(PdfPage(1, "", failed=True), "i | ~ rn", 0.2)
     assert failed_noise.state == "unread"
+
+
+@pytest.mark.parametrize("engine", ["tesseract", "darkline,tesseract"])
+def test_a_scan_read_with_little_certainty_is_named_unread_also_beside_typed_text(engine):
+    assert is_unread(PdfPage(1, COVER, state="ocr", confidence=0.3, engine=engine))
+    assert not is_unread(PdfPage(1, COVER, state="ocr", confidence=0.6, engine=engine))
 
 
 def test_pdftotext_is_tried_when_pypdf_cannot_open_file(monkeypatch):
