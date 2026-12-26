@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .words import count_words, not_clues, plain_numbers, says_not, sentence_parts, split_sentences, words_and_values
+from .words import Nots, count_words, find_nots, not_clues, plain_numbers, sentence_parts, split_sentences, words_and_values
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -144,8 +144,6 @@ class HallucinationFirewall:
             tokens.add(f"{prefix_sign}{currency}{normalized}{pct}")
         return tokens
 
-    def _is_negated(self, text: str, clues: frozenset[int]) -> bool:
-        return bool(self._NEGATION_RE.search(text.replace("\u2019", "'"))) or says_not(text, clues)
 
     def _extract_citations_typed(self, sentence: str) -> list[tuple[str, str, str]]:
         """Return list of (kind, citation_key, matched_text) tuples."""
@@ -181,15 +179,15 @@ class HallucinationFirewall:
     def _polarity_consistent(
         self,
         claim_terms: set[str],
-        claim_negated: bool,
-        candidate_sentences: list[tuple[set[str], bool]],
+        claim_nots: Nots,
+        candidate_sentences: list[tuple[set[str], Nots]],
     ) -> bool:
         """Check whether the best-matching evidence sentence(s) agree on negation polarity."""
         if not candidate_sentences:
             return False
         best_overlap = 0.0
-        best_polarities: list[bool] = []
-        for sent_terms, sent_negated in candidate_sentences:
+        best_nots: list[Nots] = []
+        for sent_terms, sent_nots in candidate_sentences:
             if not sent_terms:
                 continue
             ov = len(claim_terms & sent_terms) / len(claim_terms) if claim_terms else 0.0
@@ -197,12 +195,10 @@ class HallucinationFirewall:
                 continue
             if ov > best_overlap + 1e-9:
                 best_overlap = ov
-                best_polarities = [sent_negated]
+                best_nots = [sent_nots]
             elif abs(ov - best_overlap) <= 1e-9:
-                best_polarities.append(sent_negated)
-        if not best_polarities:
-            return False
-        return claim_negated in best_polarities
+                best_nots.append(sent_nots)
+        return any(map(claim_nots.agree, best_nots))
 
     def verify(
         self,
@@ -220,11 +216,10 @@ class HallucinationFirewall:
         claim.
         """
         # Precompute per-chunk terms, numeric tokens, and sentence-level polarity
-        clues = not_clues(answer, *(chunk.snippet or "" for chunk in chunks))
-        chunk_features: list[tuple[EvidenceChunk, set[str], set[str], list[tuple[set[str], bool]]]] = []
+        chunk_features: list[tuple[EvidenceChunk, set[str], set[str], list[tuple[set[str], Nots]]]] = []
         all_source_terms: set[str] = set()
         all_source_numbers: set[str] = set()
-        all_source_sentences: list[tuple[set[str], bool]] = []
+        all_source_sentences: list[tuple[set[str], Nots]] = []
         # Store 1-based numeric citation slots first and keep chunk IDs and titles
         # separate so a document titled "1" can never overwrite citation slot [1],
         # and multiple chunks sharing a title all resolve together.
@@ -236,8 +231,9 @@ class HallucinationFirewall:
             snippet = chunk.snippet or ""
             terms = self._tokenize(snippet)
             numbers = self._extract_numeric_tokens(snippet)
+            clues = not_clues(snippet)
             sent_list = [
-                (self._tokenize(s), self._is_negated(s, clues))
+                (self._tokenize(s), find_nots(s, clues, self._NEGATION_RE))
                 for s in split_sentences(snippet, lines=True)
                 if s.strip()
             ]
@@ -283,7 +279,7 @@ class HallucinationFirewall:
             clean_sentence = self._strip_citations(sentence, citations) if has_citation else sentence
             sentence_terms = self._tokenize(clean_sentence)
             claim_numbers = self._extract_numeric_tokens(clean_sentence)
-            claim_negated = self._is_negated(clean_sentence, clues)
+            claim_nots = find_nots(clean_sentence, not_clues(clean_sentence), self._NEGATION_RE)
 
             cited_indices: list[int] = []
             all_citations_valid = True
@@ -336,7 +332,7 @@ class HallucinationFirewall:
                 else:
                     cited_terms: set[str] = set()
                     cited_numbers: set[str] = set()
-                    cited_sentences: list[tuple[set[str], bool]] = []
+                    cited_sentences: list[tuple[set[str], Nots]] = []
                     for c_idx in cited_indices:
                         _, c_terms, c_nums, c_sents = chunk_features[c_idx]
                         cited_terms.update(c_terms)
@@ -346,7 +342,7 @@ class HallucinationFirewall:
                     overlap = len(sentence_terms & cited_terms) / len(sentence_terms)
                     numeric_consistent = claim_numbers.issubset(cited_numbers)
                     polarity_consistent = self._polarity_consistent(
-                        sentence_terms, claim_negated, cited_sentences
+                        sentence_terms, claim_nots, cited_sentences
                     )
                     is_supported = (
                         overlap >= self.min_overlap
@@ -363,7 +359,7 @@ class HallucinationFirewall:
                     overlap = len(sentence_terms & all_source_terms) / len(sentence_terms)
                     numeric_consistent = claim_numbers.issubset(all_source_numbers)
                     polarity_consistent = self._polarity_consistent(
-                        sentence_terms, claim_negated, all_source_sentences
+                        sentence_terms, claim_nots, all_source_sentences
                     )
                     is_supported = (
                         overlap >= self.min_overlap

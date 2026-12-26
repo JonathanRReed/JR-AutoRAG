@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from functools import lru_cache
+from typing import NamedTuple
 
 _ASCII_WORDS = re.compile(r"[a-z0-9]+")
 # Accents of Latin, Greek and Cyrillic letters, the short vowels of Arabic and Hebrew, and the Arabic stretch sign.
@@ -176,34 +177,57 @@ _NOT = re.compile("|".join((
     r"\b(?:fără|nimeni|nimic|niciodată)\b",  # Romanian
     r"\b(?:değil\w*|yok(?:tur|tu)?(?! e[dt])|hiç(?:bir)?|asla)\b",  # Turkish
     r"\b(?:не(?! менее| более)|нет|ни|никогда|нельзя|без|никто|ничего|невозможно)\b",  # Russian
-    r"\b(?:δεν|(?<!\b[οη] )(?<!\b(?:οι|το|τα|αν) )δε|μην?|όχι|χωρίς|ούτε|κανένα[ςν]?|καμία|καμιά)\b",  # Greek
+    r"\b(?:δεν|(?<!\b[οη] )(?<!\b(?:οι|το|τα) )δε|μην?|όχι|χωρίς|ούτε|κανένα[ςν]?|καμία|καμιά)\b",  # Greek
     r"\b[وف]?(?:لا(?! (?:[يت]زال|سيما|بد))|لم|لن|ليس(?:ت|وا)?|بدون|دون)\b",  # Arabic
     r"(?<!\S)(?:नहीं|नही|न|ना|बिना)(?=[\s।,.!?]|$)",  # Hindi
     "(?<!หรือ)ไม่(?!นาน|กี่|ว่า|เพียงแต่)|มิได้|ไร้(?!สาย)",  # Thai
     r"\b(?:(?<!hay )(?:(?<!hàng )|(?<=cửa hàng )|(?<=khách hàng )|(?<=ngân hàng ))(?<!phòng )không(?! (?:gian|khí|quân|chỉ|lâu sau))|chưa|chẳng(?! hạn)|đừng)\b",  # Vietnamese
 )), re.IGNORECASE)
-_JAPANESE = re.compile("[\u3040-\u30ff]")  # It has its own words with these letters.
+_KANA = re.compile("[\u3040-\u30ff]")  # Japanese has its own words with the letters below.
 _NOT_CHINESE = re.compile(
     "(?<!不得)(?<![差对對必])不(?!同(?!意)|一(?!定)|公(?!开|開|布|佈)|[仅僅但断斷少过過久管论論列错錯幸至平等锈鏽丹]|服从|服從|得不|动产|動產)"
     "|(?<![淹沉埋出])[没沒](?![收落])|未(?![来來])|[无無](?![论論线線数數限辜]|人[机機驾駕潜潛])|[并並]非|绝非|絕非")
 # Short words and endings that mean something else in other languages count only beside a clue to their own.
 _NOT_BESIDE = (
-    (re.compile(r"\b(?:que|los|las|el|El|Los|del|una|por)\b"), re.compile(r"\bsin\b(?! (?:embargo|d(?:a|al|all\w*|ai|agli)|[a-z])\b)|\bnada\b")),  # Spanish
+    (re.compile(r"\b(?:que|[Ll]os|[Ll]as|[Ee]l|del|una|por)(?= [a-záéíóúñ])"), re.compile(r"\bsin\b(?! (?:embargo|d(?:a|al|all\w*|ai|agli)|[a-z])\b)|\bnada\b", re.IGNORECASE)),  # Spanish
     (re.compile(r"[ăîșşțţ]|\b(?:este|sunt|pentru)\b"), re.compile(r"\b(?:[Nn]u|NU|[Nn]ici(?:un|o|odată)?)\b|\b[Nn]-(?:a|o|au|ar|am|ai)\b")),  # Romanian
     (re.compile(r"[ğış]|\b(?:bir|ve|[Bb]u|için)\b"), re.compile(  # Turkish puts "not" inside the verb.
-        r"(?<!olup )\b(?!namaz|damad|\w*(?:komedi|sermaye|hükmed)|temas|paslanmaz|inanılmaz)(?:\w{2,}m(?:[ae](?:d[ıi](?!yor|r\b)|m[ıi]ş|m[ae]k|m[ae]s|z(?:\b|s|d|l[ae]r)|s[ae]\b|y[ae](?:c|n))|[ıiuü]yor)"
+        r"(?<!olup )\b(?!(?i:namaz|damad|\w*(?:komedi|sermaye|hükmed)|temas|paslanmaz|[iİ]nanılmaz))(?:\w{2,}m(?:[ae](?:d[ıi](?!yor|r\b)|m[ıi]ş|m[ae]k|m[ae]s|z(?:\b|s|d|l[ae]r)|s[ae]\b|y[ae](?:c|n))|[ıiuü]yor)"
         r"|(?:ol|yap|et|kal|gel|git|al|ver|gör|bil|ed[ie]l|yapıl)m[ae]d[ae]n\b(?! önce))")),
 )
 
 
-def not_clues(*texts: str) -> frozenset[int]:
-    """Whose short words for "not" may be meant in these texts. A short answer alone may not show its language."""
-    return frozenset(number for number, (clue, _) in enumerate(_NOT_BESIDE) if any(map(clue.search, texts)))
+_ALWAYS, _CHINESE, _JAPANESE = -1, -2, -3  # "Not" whatever stands around it; unless Japanese does; Japanese does.
 
 
-def says_not(text: str, clues: frozenset[int] = frozenset()) -> bool:
-    """Whether a word such as "not" stands in a text in German, Spanish, Romanian, Turkish, Russian, Greek, Arabic, Hindi,
-    Thai, Vietnamese or Chinese. ``clues`` come from the texts around it."""
-    text = _LEFT_OUT.sub("", unicodedata.normalize("NFC", text))
-    return (_NOT.search(text) is not None or _JAPANESE.search(text) is None and _NOT_CHINESE.search(text) is not None
-            or any((number in clues or clue.search(text)) and word.search(text) for number, (clue, word) in enumerate(_NOT_BESIDE)))
+class Nots(NamedTuple):
+    """Which words for "not" a text may hold, and whose short ones the text around it speaks for."""
+    found: frozenset[int]
+    clues: frozenset[int]
+
+    def agree(self, other: "Nots") -> bool:
+        """Whether both say "not" or neither does. Only these two texts decide what their short words mean."""
+        clues = self.clues | other.clues
+        if _JAPANESE in clues:
+            clues -= {_CHINESE}
+        return self.found.isdisjoint(clues) == other.found.isdisjoint(clues)
+
+
+def not_clues(text: str) -> frozenset[int]:
+    """Whose short words for "not" may be meant in a text and in the sentences it is compared with."""
+    text = unicodedata.normalize("NFC", text)
+    clues = {number for number, (clue, _) in enumerate(_NOT_BESIDE) if clue.search(text)}
+    return frozenset(clues | {_ALWAYS, _JAPANESE if _KANA.search(text) else _CHINESE})
+
+
+def find_nots(text: str, clues: frozenset[int], english: re.Pattern[str]) -> Nots:
+    """The words for "not" in a text: English ones from the check's own list, and those in German, Spanish, Romanian,
+    Turkish, Russian, Greek, Arabic, Hindi, Thai, Vietnamese and Chinese. ``clues`` come from the text it stands in."""
+    text = " ".join(unicodedata.normalize("NFC", text).split())
+    found = {number for number, (_, word) in enumerate(_NOT_BESIDE) if word.search(text)}
+    plain = _LEFT_OUT.sub("", text)
+    if english.search(text.replace("\u2019", "'")) or _NOT.search(plain):
+        found.add(_ALWAYS)
+    if _NOT_CHINESE.search(plain):
+        found.add(_CHINESE)
+    return Nots(frozenset(found), clues)

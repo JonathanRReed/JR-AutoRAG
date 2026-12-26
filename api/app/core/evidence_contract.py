@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .citation_verifier import CitationVerifier
-from .words import content_words, count_words, is_other_alphabet, not_clues, plain_numbers, says_not, split_sentences
+from .words import Nots, content_words, count_words, find_nots, is_other_alphabet, not_clues, plain_numbers, split_sentences
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -113,18 +113,15 @@ class EvidenceContract:
                 numbers.add(number + ":" + unit)
         return numbers
 
-    def _is_negated(self, text: str, clues: frozenset[int]) -> bool:
-        return bool(self._NEGATION_RE.search(text.replace("\u2019", "'"))) or says_not(text, clues)
-
     def _index_chunks(
         self,
         chunks: list[EvidenceChunk],
-        clues: frozenset[int],
-    ) -> dict[str, list[tuple[str, set[str], set[str], bool]]]:
+    ) -> dict[str, list[tuple[str, set[str], set[str], Nots]]]:
         """Pre-tokenize chunk sentences once per verify_answer call."""
-        indexed: dict[str, list[tuple[str, set[str], set[str], bool]]] = {}
+        indexed: dict[str, list[tuple[str, set[str], set[str], Nots]]] = {}
         for chunk in chunks:
-            entries: list[tuple[str, set[str], set[str], bool]] = []
+            clues = not_clues(chunk.snippet)
+            entries: list[tuple[str, set[str], set[str], Nots]] = []
             for sentence in split_sentences(chunk.snippet):
                 sent_terms = self._tokenize(sentence)
                 if not sent_terms:
@@ -133,7 +130,7 @@ class EvidenceContract:
                     sentence.strip(),
                     sent_terms,
                     self._extract_numbers(sentence),
-                    self._is_negated(sentence, clues),
+                    find_nots(sentence, clues, self._NEGATION_RE),
                 ))
             indexed[chunk.id] = entries
         return indexed
@@ -168,8 +165,7 @@ class EvidenceContract:
         self,
         claim: str,
         chunks: list[EvidenceChunk],
-        chunk_index: dict[str, list[tuple[str, set[str], set[str], bool]]],
-        clues: frozenset[int],
+        chunk_index: dict[str, list[tuple[str, set[str], set[str], Nots]]],
         citations: list[tuple[str, str]] | None = None,
     ) -> tuple[str | None, str | None, float]:
         clean_claim = claim
@@ -181,16 +177,16 @@ class EvidenceContract:
             return (None, None, 0.0)
 
         claim_numbers = self._extract_numbers(clean_claim)
-        claim_negated = self._is_negated(clean_claim, clues)
+        claim_nots = find_nots(clean_claim, not_clues(clean_claim), self._NEGATION_RE)
         best_match: tuple[str | None, str | None, float] = (None, None, 0.0)
 
         for chunk in chunks:
-            for sentence_text, sent_terms, sent_numbers, sent_negated in chunk_index.get(chunk.id, ()):
+            for sentence_text, sent_terms, sent_numbers, sent_nots in chunk_index.get(chunk.id, ()):
                 # Lexical overlap alone cannot establish entailment. Reject
                 # obvious numerical and polarity mismatches conservatively.
                 if not claim_numbers.issubset(sent_numbers):
                     continue
-                if claim_negated != sent_negated:
+                if not claim_nots.agree(sent_nots):
                     continue
                 # This score is a lexical heuristic, not a probability of truth.
                 overlap = len(claim_terms & sent_terms) / len(claim_terms | sent_terms)
@@ -214,8 +210,7 @@ class EvidenceContract:
         Returns:
             Tuple of (supporting_span, chunk_id, confidence)
         """
-        clues = not_clues(claim, *(chunk.snippet for chunk in chunks))
-        return self._find_supporting_span_indexed(claim, chunks, self._index_chunks(chunks, clues), clues)
+        return self._find_supporting_span_indexed(claim, chunks, self._index_chunks(chunks))
 
     def verify_answer(
         self,
@@ -236,8 +231,7 @@ class EvidenceContract:
         unsupported: list[str] = []
 
         valid_ids = self._citation_verifier.get_valid_chunk_ids(chunks)
-        clues = not_clues(answer, *(chunk.snippet for chunk in chunks))
-        chunk_index = self._index_chunks(chunks, clues)
+        chunk_index = self._index_chunks(chunks)
 
         for claim in claims:
             citations = self._citation_verifier.extract_citations(claim)
@@ -246,7 +240,7 @@ class EvidenceContract:
             candidate_chunks = ([chunk for chunk in chunks if chunk.id in cited_ids]
                                 if citations else chunks)
             span, chunk_id, confidence = self._find_supporting_span_indexed(
-                claim, candidate_chunks, chunk_index, clues, citations=citations
+                claim, candidate_chunks, chunk_index, citations=citations
             )
             is_supported = valid_citations and span is not None and confidence > 0.35
 
