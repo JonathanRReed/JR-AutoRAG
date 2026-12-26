@@ -543,7 +543,7 @@ class OCRRouter:
             self._scans_left = len(scans)
             for page in pages:
                 if page.number in scans:
-                    if session.remaining() <= 0 or self._render_unavailable:
+                    if session.remaining() <= 0:
                         self._mark_unread(page)
                     else:
                         results, in_time = self._read_picture(page, session, self._backends())
@@ -615,7 +615,7 @@ class OCRRouter:
         image: Any = None
         try:
             for backend_id in backends:
-                if session.remaining() <= 0 or self._render_unavailable:
+                if session.remaining() <= 0:
                     break
                 provider = self._providers.get(backend_id)
                 if provider is None or provider.max_pages == 0 or not provider.available():
@@ -637,6 +637,8 @@ class OCRRouter:
                         if self._settings.policy != OCRPolicy.HYBRID and is_usable_ocr(result):
                             break
                     continue
+                if self._render_unavailable:  # darkline needs no picture, so it still gets its turn on every page.
+                    break
                 if image is None:
                     try:
                         image = _render_page(session.temp_pdf.path, page.number, timeout=session.page_timeout_remaining())

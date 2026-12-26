@@ -120,6 +120,23 @@ def test_tesseract_takes_the_page_when_darkline_cannot(monkeypatch, tmp_path, te
     assert len(tesseract) == 1
 
 
+def test_it_reads_on_when_pages_cannot_be_turned_into_pictures(monkeypatch, tmp_path, tesseract):
+    install(monkeypatch, tmp_path)
+    tried, real = Mock(side_effect=ocr.OCRUnavailable("poppler is missing")), ocr.read_scan_with_darkline
+
+    def fails_once(path, page, **limits):
+        if page == 1:
+            raise RuntimeError("darkline failed")
+        return real(path, page, **limits)
+
+    monkeypatch.setattr(ocr, "_render_page", tried)
+    monkeypatch.setattr(ocr, "read_scan_with_darkline", fails_once)
+    assert [page.state for page in read(scans(3), scan_reader="darkline")] == ["unread", "ocr", "ocr"]
+    tried.reset_mock()
+    assert [page.state for page in read(scans(3))] == ["unread"] * 3  # Tesseract alone. It is not tried again for each page.
+    assert tried.call_count == 1
+
+
 def test_a_page_it_only_guessed_at_is_named_unread(monkeypatch, tmp_path, tesseract):
     install(monkeypatch, tmp_path, certainty=0.7)
     page, = read(scans(1), scan_reader="darkline")
