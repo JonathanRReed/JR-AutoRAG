@@ -125,6 +125,19 @@ def test_a_citation_after_the_full_stop_stays_with_its_sentence(text, cut):
     assert "".join(sentence_parts(text)) == "".join(sentence_parts(text, lines=True)) == text
 
 
+def test_a_source_named_first_on_a_later_line_stays_with_what_follows():
+    assert split_sentences("Here are the rules:\n\n1. [1] The fee is 130 euros. [2] The office is closed.") == [
+        "Here are the rules:\n\n1.", "[1] The fee is 130 euros.", "[2] The office is closed."]
+    assert split_sentences("Rules:\n[1] The fee is 130 euros. [2] The office is closed.") == [
+        "Rules:\n[1] The fee is 130 euros.", "[2] The office is closed."]
+    assert split_sentences("[1] The fee is\n130 euros. [2] The office is closed.") == ["[1] The fee is\n130 euros.", "[2] The office is closed."]
+    assert split_sentences("Is it open? No. [1] The office opens at nine. [2]") == ["Is it open?", "No. [1]", "The office opens at nine. [2]"]
+    # A sentence can end in a short form. Its source must not go to the next one.
+    assert split_sentences("The study is by Smith et al. [1] The museum is on Elm Street. [2]") == [
+        "The study is by Smith et al. [1]", "The museum is on Elm Street. [2]"]
+    assert split_sentences("It is due before noon. [1] The office is closed. [2]") == ["It is due before noon. [1]", "The office is closed. [2]"]
+
+
 def test_a_text_without_citations_is_cut_as_before():
     old = re.compile(r"((?<=[.!?])\s+|\n+)")
     pick = random.Random(4)
