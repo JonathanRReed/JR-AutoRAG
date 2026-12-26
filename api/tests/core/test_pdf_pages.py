@@ -1377,3 +1377,67 @@ def test_a_pdf_has_whole_words_in_its_text_and_on_its_pages():
     text, _ = IngestPipeline(Mock(), Mock())._extract_text_with_metadata(content, {"filename": "file.pdf", "ocr_policy": "off"}, pages)
     assert "old brick laboratory\nbehind the mill" in text
     assert text == pages[0].text
+
+
+def test_only_the_selected_scan_supplies_its_margin_lines(monkeypatch):
+    from app.core.page_edges import set_edges_apart
+
+    body = [f"The harbour has {n} boats." for n in range(20)]
+    lines = ["© Harbour Press", *body]
+    data = {
+        "text": [word for line in lines for word in ("", line)],
+        "block_num": [1] * 42,
+        "par_num": [1] * 42,
+        "line_num": [i for i in range(1, 22) for _ in range(2)],
+        "conf": [-1, 92] * 21,
+        "level": [4, 5] * 21,
+        "top": [y for y in [30, *range(150, 550, 20)] for _ in range(2)],
+        "left": [50] * 42,
+        "height": [15] * 42,
+    }
+    tess = Mock()
+    tess.image_to_data.return_value = data
+    monkeypatch.setattr(ocr, "pytesseract", tess)
+    provider = ocr.TesseractOCRProvider()
+    scan = provider.read_page(Mock(height=800))
+    router = ocr.OCRRouter(OCRSettings())
+    page = PdfPage(1)
+    router._settle(page, [scan])
+    assert "© Harbour Press" in set_edges_apart([page])
+    assert page.text == "\n".join(body)
+    assert page.as_read == scan.text
+    typed = PdfPage(1, COVER)
+    router._settle(typed, [scan])
+    assert typed.text == COVER and not typed.edge_lines
+
+    data["top"][:2] = [80, 80]  # Inside the scan, such a line can be the start of the body.
+    assert not provider.read_page(Mock(height=800)).edge_lines
+    data["top"][:2] = [30, 30]
+    data["conf"] = [-1, 30] * 21
+    assert not provider.read_page(Mock(height=800)).edge_lines
+    data["conf"] = [-1, 92] * 21
+    data["top"] = []
+    assert provider.read_page(Mock(height=800)).text == scan.text
+    tess.image_to_string.assert_not_called()
+
+
+def test_scan_boxes_that_run_across_lines_leave_the_text_in_place():
+    body = {(1, 1, n): f"Line {n} of the main text" for n in range(1, 21)}
+    lines = {**body, (1, 1, 21): "A note about the", (1, 1, 22): "harbour"}
+    data = {
+        "block_num": [1] * 22, "par_num": [1] * 22, "line_num": list(range(1, 23)),
+        "level": [4] * 22, "left": [40] * 21 + [120], "height": [15] * 20 + [10, 10],
+        "top": [*range(150, 550, 20), 740, 740],
+    }
+    assert not ocr._scan_edges(data, Mock(height=800), lines)
+
+
+def test_a_note_split_across_scan_lines_stays_together_after_joining_a_word():
+    from app.core.page_edges import EdgeLine, set_edges_apart
+
+    note = "The plan for the har-\nbour is in the archive."
+    page = PdfPage(1, COVER + "\n" + note, engine="tesseract", state="ocr",
+                   edge_lines=[EdgeLine(line, 0.92, small=True) for line in note.splitlines()])
+    tidy_text_layers([page])
+    assert not set_edges_apart([page])
+    assert page.text.endswith("The plan for the harbour\nis in the archive.")

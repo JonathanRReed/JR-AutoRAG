@@ -14,14 +14,23 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from ..schemas.config import OCRPolicy, OCRSettings, ProviderConfig, is_local_provider_url
-from .pdf_pages import USABLE_WITHOUT_A_SCORE, PdfPage, is_garbled, needs_ocr, readable_characters, text_score
+from .page_edges import EdgeFinder, EdgeLine
+from .pdf_pages import (
+    RELIABLE_OCR_CONFIDENCE,
+    USABLE_WITHOUT_A_SCORE,
+    PdfPage,
+    is_garbled,
+    needs_ocr,
+    readable_characters,
+    text_score,
+)
 from .providers import bearer, resolve_provider_api_key
 
 logger = logging.getLogger(__name__)
@@ -155,6 +164,7 @@ class OCRPage:
     confidence: float
     method: str
     engine: str
+    edge_lines: list[EdgeLine] = field(default_factory=list)
 
 
 def is_usable_ocr(result: OCRPage) -> bool:
@@ -196,6 +206,31 @@ class BaseOCRProvider:
         raise NotImplementedError
 
 
+def _scan_edges(data: dict[str, Any], image: Any, lines: dict[tuple[int, ...], str]) -> list[EdgeLine]:
+    """Tesseract supplies a box for each line, measured down from the top of the image."""
+    try:
+        pieces = []
+        remaining = set(lines)
+        for i, level in enumerate(data["level"]):
+            if level != 4:  # Line, not block, paragraph or word.
+                continue
+            key = tuple(int(data[k][i]) for k in ("block_num", "par_num", "line_num"))
+            if key in remaining:
+                top, left, size = (int(data[k][i]) for k in ("top", "left", "height"))
+                if size <= 0 or top < 0 or top + size > image.height:
+                    return []
+                pieces.append((image.height - top - size, left, size, lines[key]))
+                remaining.remove(key)
+        if not remaining:
+            # Overlapping boxes may join parts of different lines. Only move whole lines near the margin.
+            whole = set(lines.values())
+            return [line for line in EdgeFinder.from_pieces(pieces, image.height)
+                    if min(line.height, 1 - line.height) <= 0.10 and line.text in whole]
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+        pass  # Positions are optional. The words are still readable.
+    return []
+
+
 class TesseractOCRProvider(BaseOCRProvider):
     backend_id = "ocr.local.tesseract"
     method = "dedicated_ocr"
@@ -221,7 +256,7 @@ class TesseractOCRProvider(BaseOCRProvider):
             if not isinstance(data, dict):
                 raise ValueError("Tesseract table output is not a dictionary")
             lines: list[list[str]] = []
-            current: tuple[int, ...] | None = None
+            keys: list[tuple[int, ...]] = []
             for word, *place in zip(
                 data["text"],
                 data["block_num"],
@@ -233,9 +268,9 @@ class TesseractOCRProvider(BaseOCRProvider):
                 if not cleaned:
                     continue
                 key = tuple(int(part) for part in place)
-                if key != current:
+                if not keys or key != keys[-1]:
                     lines.append([])
-                    current = key
+                    keys.append(key)
                 lines[-1].append(cleaned)
             # Tesseract gives -1 to boxes that are not words, and some builds emit empty or non-numeric cells.
             scores: list[float] = []
@@ -248,13 +283,16 @@ class TesseractOCRProvider(BaseOCRProvider):
                     continue
                 if math.isfinite(val) and val >= 0.0:
                     scores.append(val)
-            text = "\n".join(" ".join(line) for line in lines)
+            joined = [" ".join(line) for line in lines]
+            text = "\n".join(joined)
             confidence = min(sum(scores) / len(scores), 100.0) / 100.0 if scores else text_score(text)
             return OCRPage(
                 text=text,
                 confidence=confidence,
                 method=self.method,
                 engine=self.engine,
+                edge_lines=_scan_edges(data, image, dict(zip(keys, joined, strict=True)))
+                if confidence >= RELIABLE_OCR_CONFIDENCE else [],
             )
         except Exception as exc:
             if type(exc).__name__ == "TesseractNotFoundError":
@@ -621,6 +659,8 @@ class OCRRouter:
         if found and not prefer_typed and (not typed or (best.confidence >= 0.5 and found >= typed * 1.5)):
             page.text, page.state = best.text, "ocr"
             page.confidence, page.engine = best.confidence, best.engine
+            if best.edge_lines:
+                page.edge_lines = best.edge_lines
         elif not typed:
             page.text = ""
             page.state = "unread" if (page.failed or garbled) else "picture"

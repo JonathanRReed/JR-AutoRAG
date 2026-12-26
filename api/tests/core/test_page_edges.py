@@ -312,3 +312,61 @@ def test_the_head_that_comes_back_is_found_in_the_list():
     assert list_of_edges(set_edges_apart(pages), 3) == (0, "Travel policy")
     for other in ("", "Body.", EDGE_LIST_TITLE, f"See {EDGE_LIST_TITLE}\n\nof this book."):
         assert list_of_edges(other, 3) == (len(other), "")
+
+
+@pytest.mark.parametrize("top", [True, False])
+def test_a_block_of_small_print_with_a_publishers_mark_is_listed_together(top):
+    notice = ["Coastal studies", "Volume 12, Number 3", "Printed in Antwerp", "© Harbour Press", "All rights reserved"]
+    start = 24 if top else 740
+    block = [(start + 8 * i, words, 60, 7) for i, words in enumerate(notice)]
+    lines = [*block, *body()] if top else [*body(), *block]
+    one = page(1, *lines)
+    original = one.text
+    assert listed([one]) == "Page 1:\n" + "\n".join(notice)
+    assert one.as_read == original
+    assert one.text == "\n".join(line[1] for line in body())
+
+
+def test_a_small_paragraph_or_a_table_at_the_edge_stays_in_the_text():
+    lines = [(740 + 8 * i, f"See the notes in part {i}", 60, 7) for i in range(5)]
+    table = [cell for i in range(5) for cell in ((740 + 8 * i, "Copyright fee", 60, 7), (740 + 8 * i, str(i), 400, 7))]
+    for block in (lines, table):
+        one = page(1, *body(), *block)
+        assert listed([one]) == ""
+
+
+def test_a_notice_joined_into_one_long_paragraph_must_match_in_full():
+    notice = ["© Harbour Press " + "A line of the notice. " * 4 + str(i) for i in range(5)]
+    block = [(740 + 8 * i, words, 60, 7) for i, words in enumerate(notice)]
+    paragraph = " ".join(notice)
+    text = "\n".join(line[1] for line in body()) + "\n" + paragraph
+    one = page(1, *body(), *block, text=text)
+    assert listed([one]) == "Page 1:\n" + paragraph
+    mixed = page(1, *body(), *block, text=text + " Extra words.")
+    assert listed([mixed]) == ""
+
+
+def test_a_publishers_columns_may_be_read_down_or_across():
+    block = [(32, "Port Review    Volume 17", 60, 7), (40, "© Harbour Press    No. 3", 60, 7),
+             (48, "Printed in Belgium", 60, 7), (56, "All rights reserved", 60, 7)]
+    notice = "Port Review\n© Harbour Press\nVolume 17 No. 3\nPrinted in Belgium\nAll rights reserved"
+    body_text = "\n".join(line[1] for line in body())
+    one = page(1, *block, *body(), text=notice + "\n" + body_text)
+    assert listed([one]) == "Page 1:\n" + notice
+    assert one.text == body_text
+
+
+def test_a_running_head_joined_to_a_sentence_leaves_the_sentence_intact():
+    lines = [(40, "The winter report", 60, 8), *body()]
+    for head in ("The winter report", "*The winter report*"):
+        original = head + " starts here.\nMore words."
+        one = page(1, *lines, text=original)
+        assert listed([one]) == "Page 1:\n" + head
+        assert one.text == "starts here.\nMore words."
+        assert one.as_read == original
+    numbered = page(1, *lines, text="The winter report 14\nMore words.")
+    assert listed([numbered]) == "Page 1:\nThe winter report 14"
+    for first in ("The winter reporter", "# The winter report", "*The winter report starts here.*",
+                  "**The winter report starts here.**"):
+        one = page(1, *lines, text=first + "\nMore words.")
+        assert listed([one]) == ""
