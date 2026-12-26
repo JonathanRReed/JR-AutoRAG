@@ -10,7 +10,7 @@ const about = (seconds: number | null) => {
   return `It takes about ${minutes} ${minutes === 1 ? "minute" : "minutes"}.`;
 };
 
-/** A request that fails sooner never reached the app, so no rebuild is running. */
+/** A request that fails sooner was refused or ended in an error the browser hides. No rebuild is running then. */
 const REFUSED_WITHIN_MS = 3_000;
 
 /** Offers one rebuild when an older version made the search index. Nothing starts by itself. */
@@ -59,7 +59,7 @@ export function OlderIndexNote({ baseUrl, apiKey, onRebuilt }: { baseUrl: string
       return;
     }
     if (!answer && Date.now() - started < REFUSED_WITHIN_MS) {
-      setProblem("The app can't be reached. Is it still running?");
+      setProblem("The app gave no answer. Check that it is still running, or look into its log.");
       setState("offered");
       return;
     }

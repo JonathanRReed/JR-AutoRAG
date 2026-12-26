@@ -108,10 +108,10 @@ test("a rebuild that takes longer than the request is not offered a second time"
   Date.now = now;
 });
 
-test("an app that can't be reached is not said to be rebuilding", async () => {
+test("an app that gives no answer is not said to be rebuilding", async () => {
   const note = await show({ older: Response.json({ older: true, rebuild_seconds: 130 }), rebuild: () => Promise.reject(new Error("refused")) });
   await note.press("Rebuild the library");
-  expect(note.box.querySelector('[role="alert"]')!.textContent).toContain("can't be reached");
+  expect(note.box.querySelector('[role="alert"]')!.textContent).toContain("gave no answer");
   expect(note.box.textContent).toContain("Rebuild the library");
   expect(note.box.textContent).not.toContain("may still be being rebuilt");
 });
