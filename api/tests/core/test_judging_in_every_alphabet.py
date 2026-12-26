@@ -110,6 +110,25 @@ def test_sentences_end_without_a_space_and_keep_their_citation():
 def test_numbers_are_the_same_in_every_script():
     assert plain_numbers("费用为١٣٠欧元和-5度") == "费用为 130 欧元和 -5 度"
     assert plain_numbers("It costs 130€.") == "It costs 130€."
+    # Signs in a number that are none of ours. A comma between two numbers, or at the end of a clause, stays one.
+    assert plain_numbers("١٬٣٠٠ ١٢٫٥ ٥٠٪") == "1,300 12.5 50%"
+    assert plain_numbers("１，３００円、１２．５％、－５度") == "1,300 円、12.5%、-5 度"
+    assert plain_numbers("有５，１０和2024，共３．") == "有 5，10 和 2024，共 3．"
+
+
+@pytest.mark.parametrize("source, right, wrong", [
+    ("رسوم رسو السفينة هي ١٬٣٠٠ يورو.", ["رسوم رسو السفينة هي 1,300 يورو.", "رسوم رسو السفينة هي ١٣٠٠ يورو."], "رسوم رسو السفينة هي 300 يورو."),
+    ("نسبة الخصم على السفينة هي ١٢٫٥٪.", ["نسبة الخصم على السفينة هي 12.5%."], "نسبة الخصم على السفينة هي 5%."),
+    ("هزینه پهلوگیری کشتی ۱٬۳۰۰ یورو است.", ["هزینه پهلوگیری کشتی ۱۳۰۰ یورو است."], "هزینه پهلوگیری کشتی ۳۰۰ یورو است."),
+    ("船の停泊料はすべて１，３００円です。", ["船の停泊料はすべて1,300円です。"], "船の停泊料はすべて300円です。"),
+])
+def test_a_number_keeps_its_value_with_the_signs_of_another_script(source, right, wrong):
+    for answer in [source, *right, wrong]:
+        assert supported(answer, source, source) == (answer != wrong), answer
+        if "1300" in plain_numbers(answer):
+            continue  # The contract wants the number as the source writes it, in English too.
+        result = EvidenceContract(min_coverage=0.7).verify_answer(answer, [chunk(source)])
+        assert result.verified_claims and result.coverage_ratio == (answer != wrong), answer
     assert words_and_values("费用v2.1版，2024-05-01起50%", "./%-", "%") >= {"费用", "v2.1", "2024-05-01", "50%"}
 
 

@@ -6,10 +6,10 @@
 
 The checks of an answer knew only the letters a to z. A right answer in Arabic, Chinese or Russian was often called unsupported, and the app then showed low confidence and searched again for nothing.
 
-- **An answer is compared with its sources in every alphabet:** its words, its numbers, also in digits such as ١٣٠, and its sentences, also where no space follows the full stop.
+- **An answer is compared with its sources in every alphabet:** its words, its numbers, also in digits such as ١٣٠ and with signs such as those in ١٬٣٠٠ or １２．５％, and its sentences, also where no space follows the full stop.
 - **The first files of a new library are found in Chinese, Japanese, Korean and Thai.** With keyword search only, a question about a library of one or two files found nothing in these languages.
-- **Measured on 12 languages** (XQuAD, translated by people): the sentence that holds the answer, given as the answer with its source, passes the check in 99 to 100 of 100 cases. Before, it was 35 to 58 in Greek, Russian, Arabic, Hindi and Chinese. English is unchanged.
-- **Known limits:** words such as "not" and "I don't know" are still known in English only, and so is the search for statements that contradict each other. In Greek, Hindi, Thai and Vietnamese the check now also passes more sentences that belong to another passage of the same article, as it does in Spanish and German.
+- **Measured on 12 languages** (XQuAD, translated by people): the sentence that holds the answer, given as the answer with its source, passes the check in 99 to 100 of 100 cases. Before, it was 35 to 58 in Greek, Russian, Arabic, Hindi and Chinese. English is unchanged, except that a name such as data_policy now counts as two words.
+- **Known limits:** words such as "not" and "I don't know" are still known in English only, and so is the search for statements that contradict each other. So an answer that wrongly says "not" now passes in Russian, Greek, Arabic, Hindi, Korean and Vietnamese, where the check used to fail nearly every answer. A wrong number written as a word, such as 三十 for 四十, passes too, as it does in English. In Greek, Hindi, Thai and Vietnamese the check now also passes more sentences that belong to another passage of the same article, as it does in Spanish and German.
 
 ### Adding a file no longer gets slower as the library grows
 

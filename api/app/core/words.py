@@ -113,11 +113,19 @@ def _apart(text: str) -> str:
     return text if text.isascii() else _BORDER.sub(" ", text)
 
 
+_NUMBER_SIGNS = re.compile(r"(?<=\d)(?:(?P<group>\u066c|\uff0c(?=\d{3}(?!\d)))|(?P<point>[\u066b\uff0e])(?=\d))"
+                           r"|(?<=\d)(?P<gap>\s?)[\u066a\uff05]|\uff0d(?=\d)")
+
+
+def _ascii_sign(sign: re.Match[str]) -> str:
+    return "," if sign["group"] else "." if sign["point"] else "-" if sign["gap"] is None else f"{sign['gap']}%"
+
+
 def plain_numbers(text: str) -> str:
-    """The text with the digits 0 to 9 only, and each number apart from letters that need no space."""
+    """The text with the digits 0 to 9 and the signs , . - % in its numbers, and each apart from letters that need no space."""
     if text.isascii():
         return text
-    return _apart("".join(str(unicodedata.decimal(ch)) if ch.isdecimal() else ch for ch in text))
+    return _apart(_NUMBER_SIGNS.sub(_ascii_sign, "".join(str(unicodedata.decimal(ch)) if ch.isdecimal() else ch for ch in text)))
 
 
 def count_words(text: str) -> int:
