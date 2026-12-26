@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 from array import array
 from collections import Counter
@@ -97,30 +96,13 @@ def with_all(found: Sequence[tuple[np.ndarray, np.ndarray] | None]) -> np.ndarra
     return common
 
 
-def passage_order(passages: Iterable[tuple[str, int, str]]) -> np.ndarray:
-    """Map index rows to file order without moving any vectors or postings."""
-    keys = [(title, start, hashlib.sha256(text.encode()).digest()) for title, start, text in passages]
-    order = np.empty(len(keys), dtype=np.intp)
-    order[sorted(range(len(keys)), key=keys.__getitem__)] = np.arange(len(keys))
-    return order
-
-
-def top_positions(scores: np.ndarray, rows: np.ndarray, top_k: int, order: np.ndarray | None) -> np.ndarray:
-    """Positions in a scored subset. Keep every tie at the cutoff until file order is known."""
-    if top_k <= 0:
-        return np.empty(0, dtype=np.intp)
-    if len(scores) > top_k:
-        limit = np.partition(scores, len(scores) - top_k)[len(scores) - top_k]
-        positions = np.flatnonzero(scores >= limit)
-    else:
-        positions = np.arange(len(scores))
-    tied = rows[positions]
-    keys = tied if order is None else order[tied]
-    return positions[np.lexsort((keys, -scores[positions]))[:top_k]]
-
-
-def best(scores: np.ndarray, top_k: int, order: np.ndarray | None = None) -> list[tuple[int, float]]:
+def best(scores: np.ndarray, top_k: int) -> list[tuple[int, float]]:
     """The highest positive scores, ties in passage order."""
+    if top_k <= 0:
+        return []
     rows = np.flatnonzero(scores > 0)
-    selected = top_positions(scores[rows], rows, top_k, order)
-    return [(int(row), float(scores[row])) for row in rows[selected]]
+    if len(rows) > top_k:
+        limit = np.partition(scores[rows], len(rows) - top_k)[len(rows) - top_k]
+        rows = rows[scores[rows] >= limit]
+    order = np.lexsort((rows, -scores[rows]))[:top_k]
+    return [(int(row), float(scores[row])) for row in rows[order]]

@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-### Uploading the same files again keeps tied passages in order
+### The same library gives the same extra passages
 
-The app used random file IDs to choose which files to check for missing details. It now uses search rank, then the file title, position and text to break ties. Selected sentences no longer include their internal IDs. With recency off, a question that finds nothing gets overviews in title order.
+If you built the same library twice, an answer could quote different passages. The app now uses search rank to break ties when it looks for missing details. Selected sentences no longer include internal IDs. Ordinary search keeps its existing order. Uploading one file again can move it to the end of that order and change a tie.
 
 ### Darkline can read scanned pages too, if you want
 

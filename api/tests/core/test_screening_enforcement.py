@@ -464,7 +464,7 @@ async def test_withheld_chunks_are_refilled_from_clean_candidates(tmp_path):
         "\n\nPassword reset requests at the kiosk: password reset requests password reset requests."
     )
     store = DocumentStore(tmp_path / "documents.db")
-    store.upsert(Document(id="kiosk-note", title="Desk kiosk note", text=directed, metadata={}))
+    store.upsert(Document(id="kiosk-note", title="Kiosk note", text=directed, metadata={}))
     for index in range(4):
         store.upsert(Document(
             id=f"guide-{index}", title=f"Guide {index}",

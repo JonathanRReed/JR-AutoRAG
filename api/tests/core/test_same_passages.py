@@ -1,6 +1,7 @@
 """Uploading the same files again must not change what the reader sees."""
 
-import numpy as np
+import asyncio
+
 import pytest
 
 from app.core.chunking import ChunkingStrategy
@@ -50,27 +51,6 @@ async def test_same_files_same_passages_and_context(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_ties_before_search_cutoffs(tmp_path):
-    files = [(f"Report {i:02}", f"Orion is in bay {i:02}.") for i in range(70)]
-    store, engine = library(tmp_path / "library.db", reversed(files))
-    try:
-        class Constant:
-            def encode(self, texts, **kwargs):
-                return np.ones((len(texts), 4), dtype=np.float32)
-
-        engine._embedder = Constant()
-        engine._embeddings = np.ones((len(files), 4), dtype=np.float32)
-        for dim in (0, 2):
-            engine._config.matryoshka_dim = dim
-            assert [idx for idx, _ in engine._dense_search("Orion", 2)] == [69, 68]
-        assert [idx for idx, _ in engine._literal_search("Orion", 2)[0]] == [69, 68]
-        assert [idx for idx, _ in engine._sparse_search("Orion", 2)] == [69, 68]
-        assert [r.document.title for r in await engine.query("Orion", 2)] == ["Report 00", "Report 01"]
-    finally:
-        store.close()
-
-
-@pytest.mark.asyncio
 async def test_bridge_uses_search_rank_before_both_cutoffs(tmp_path):
     files = [(f"Report {i}", f"The bypass valve is in bay {i}.") for i in range(7)]
     files += [("Zulu", "Orion bypass valve."), ("Launch", "Orion launch schedule.")]
@@ -85,23 +65,12 @@ async def test_bridge_uses_search_rank_before_both_cutoffs(tmp_path):
         store.close()
 
 
-def test_binary_distances_use_title_and_offset_at_cutoff():
-    from app.core.binary_vector_store import MilvusChunk, MilvusVectorStore
-
-    store = MilvusVectorStore(embedding_dim=8)
-    store.insert([
-        MilvusChunk(str(i), str(i), title, str(i), {"start_char": offset}, bq_vector=b"\xff")
-        for i, (title, offset) in enumerate([("Zulu", 0), ("Alpha", 8), ("Alpha", 0)])
-    ])
-    assert [x.text for x in store.search_binary(b"\xff", 2)] == ["2", "1"]
-
-
-def test_graph_ties_follow_file_order():
+def test_graph_ties_follow_index_order():
     from app.core.graph_rag import Entity, EntityType, GraphRAG
 
     graph = GraphRAG()
     graph.entities["orion"] = Entity("Orion", EntityType.PRODUCT, mentions=["a", "z"])
-    hits = graph.ppr_retrieve("Orion", top_k=1, passage_order={"z": 0, "a": 1})
+    hits = graph.ppr_retrieve("Orion", top_k=1, indexed_chunks=["z", "a"])
     assert hits[0][0] == "z"
 
 
@@ -121,3 +90,26 @@ def test_equal_ranks_across_queries_use_title_then_position():
     ]
     for order in [chunks, list(reversed(chunks))]:
         assert [c.snippet for c in aggregate_evidence(order)] == ["Start", "Earlier", "First", "Last"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [asyncio.CancelledError, RuntimeError])
+async def test_interrupted_search_leaves_no_candidate_ranks(tmp_path, monkeypatch, error):
+    store, engine = library(tmp_path / "interrupt.db", [("A", "Orion"), ("B", "Venus")])
+    gatherer = Gatherer(engine)
+    settings = {"recency_weight": 0}
+    try:
+        def interrupt(results, revision):
+            assert results
+            raise error()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_sources_changed", interrupt)
+            with pytest.raises(error):
+                await gatherer.gather("Orion", top_k=1, routing_params=settings)
+
+        bundle = await gatherer.gather("Venus", top_k=1, routing_params=settings)
+        assert bundle.candidate_ranks == {store.get_by_title("B").id: 1}
+        assert settings == {"recency_weight": 0}
+    finally:
+        store.close()

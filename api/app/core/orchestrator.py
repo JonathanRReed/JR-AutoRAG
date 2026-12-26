@@ -930,15 +930,6 @@ class Orchestrator:
                 kept.append((doc_id, chunk))
         return kept
 
-    def _graph_records(self) -> list[tuple[str, Any]]:
-        records = self._current_chunk_records()
-        titles = {}
-        for doc_id, _ in records:
-            if doc_id not in titles:
-                doc = self._source_screener.stored_document(doc_id)
-                titles[doc_id] = doc.title if doc else ""
-        return sorted(records, key=lambda row: (titles[row[0]], row[1].index))
-
     def _screen_derived(self, chunks: list) -> list:
         """Screen derived context and drop what was built from changed text."""
         current = [
@@ -955,31 +946,19 @@ class Orchestrator:
     ) -> list:
         """Overviews of the documents that ``base_chunks`` come from, never of the whole library.
 
-        With no hits, use the newest few documents, or title order when recency is off.
+        "What is this about?" shares no word with any document. When nothing was found, the newest few speak for the library.
         """
         allowed = {doc_id: tree for doc_id, tree in self._document_trees.items() if not document_ids or doc_id in document_ids}
         # Summaries derive from one document and share its standing.
         if found := dict.fromkeys(chunk.doc_id for chunk in base_chunks):
             return self._screen_derived([part for doc_id in found if doc_id in allowed for part in self._overviews(doc_id, allowed[doc_id])])
-        use_recency = self._config is None or self._config.retrieval.recency_weight > 0
-        if use_recency:
-            candidates = reversed(allowed)
-        else:
-            def title(doc_id: str) -> str:
-                tree = allowed[doc_id]
-                root = tree.get_node(tree.root_id)
-                return root.title if root else ""
-
-            candidates = sorted(allowed, key=title)
-        selected: list[list] = []
-        for doc_id in candidates:
+        newest: list[list] = []
+        for doc_id in reversed(allowed):
             if passed := self._screen_derived(self._overviews(doc_id, allowed[doc_id])):
-                selected.append(passed)
-            if len(selected) == _OVERVIEWS_WHEN_NOTHING_FOUND:
+                newest.append(passed)
+            if len(newest) == _OVERVIEWS_WHEN_NOTHING_FOUND:
                 break
-        if use_recency:
-            selected.reverse()
-        return [part for parts in selected for part in parts]
+        return [part for parts in reversed(newest) for part in parts]
 
     def _overviews(self, doc_id: str, tree: Any) -> list:
         from .gatherer import EvidenceChunk
@@ -1046,7 +1025,7 @@ class Orchestrator:
         allowed_document_ids = set(document_ids) if document_ids else None
 
         # 1. Screening-safe Personalized PageRank (HippoRAG 2-style multi-hop)
-        live_records = self._graph_records()
+        live_records = self._current_chunk_records()
         live_chunk_map: dict[str, tuple[str, Any]] = {}
         candidate_doc_ids: set[str] = set()
         for doc_id, chunk_obj in live_records:
@@ -1068,8 +1047,8 @@ class Orchestrator:
                 ppr_kwargs: dict[str, Any] = {"top_k": 5}
                 if _accepts_kwarg(graph.ppr_retrieve, "allowed_doc_ids"):
                     ppr_kwargs["allowed_doc_ids"] = usable_doc_ids
-                if _accepts_kwarg(graph.ppr_retrieve, "passage_order"):
-                    ppr_kwargs["passage_order"] = {cid: i for i, cid in enumerate(live_chunk_map)}
+                if _accepts_kwarg(graph.ppr_retrieve, "indexed_chunks"):
+                    ppr_kwargs["indexed_chunks"] = live_chunk_map.keys()
                 if _accepts_kwarg(graph.ppr_retrieve, "strict_provenance"):
                     ppr_kwargs["strict_provenance"] = True
                 try:
@@ -1088,7 +1067,7 @@ class Orchestrator:
                     if doc_id not in title_cache:
                         stored_doc = self._source_screener.stored_document(doc_id)
                         title_cache[doc_id] = (
-                            stored_doc.title if stored_doc is not None else "Document"
+                            stored_doc.title if stored_doc is not None else f"Document {doc_id}"
                         )
                     chunk_text = getattr(chunk_obj, "text", "") or ""
                     if not chunk_text.strip():
@@ -1218,7 +1197,7 @@ class Orchestrator:
             with outside_request_report():
                 scoped_records = [
                     (doc_id, chunk)
-                    for doc_id, chunk in self._graph_records()
+                    for doc_id, chunk in self._current_chunk_records()
                     if (scoped_document_ids is None or doc_id in scoped_document_ids)
                     and not self._source_screener.is_withheld(doc_id)
                 ]
@@ -1231,7 +1210,7 @@ class Orchestrator:
                     root = tree.get_node(tree.root_id)
                     title = root.title if root else ""
                 if not title:
-                    title = "Document"
+                    title = f"Document {doc_id}"
                 evidence_chunks.append(EvidenceChunk(
                     id=f"{doc_id}-{chunk.index}",
                     title=title,
@@ -1302,11 +1281,10 @@ class Orchestrator:
                 combined = "\n\n".join(parts)
                 if not combined.strip():
                     continue
-                source = self._source_screener.stored_document(doc_id)
                 tree = self._hierarchy_builder.build(
                     combined,
                     document_id=doc_id,
-                    title=source.title if source else "Document",
+                    title=f"Document {doc_id}",
                 )
                 trees[doc_id] = tree
                 if on_progress:
@@ -2921,7 +2899,7 @@ class Orchestrator:
                         for wr in web_results:
                             from .gatherer import EvidenceChunk
                             web_chunk = EvidenceChunk(
-                                id=f"web_{content_sha256(wr.url)}",
+                                id=f"web_{hash(wr.url) % 10000}",
                                 title=wr.title,
                                 snippet=wr.snippet,
                                 score=0.5,

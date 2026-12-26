@@ -39,10 +39,8 @@ from .hybrid_retrieval import (
     RetrievalResult,
     _IndexChangedDuringQuery,
     _ReconfigurationRejected,
-    record_candidate_ranks,
 )
 from .passages import searched_text
-from .postings import top_positions
 
 _last_bq_debug: contextvars.ContextVar[RetrievalDebug | None] = contextvars.ContextVar(
     "last_bq_debug", default=None
@@ -450,7 +448,6 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             self._check_index_generation(expected_generation)
             embedder = self._embedder
             embeddings = self._embeddings
-            order = self._file_order() if embeddings is not None and len(embeddings) == len(self._chunks) else None
             cache_key = self._embedding_cache_key(query)
             norms_key = (self._index_generation, id(embeddings))
             document_norms = (
@@ -526,7 +523,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             query_bits = np.frombuffer(query_bq, dtype=np.uint8)
             xor = np.bitwise_xor(bits_matrix[indices], query_bits)
             hamming_dists = _POPCOUNT_LUT[xor].sum(axis=1)
-            part = top_positions(-hamming_dists.astype(np.int64), indices, stage1_k, order)
+            part = np.argpartition(hamming_dists, stage1_k - 1)[:stage1_k]
             shortlist_indices = indices[part]
         else:
             shortlist_indices = indices
@@ -549,8 +546,14 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         valid_sims = cand_sims[finite_mask]
         if len(valid_indices) == 0:
             return []
-        selected = top_positions(valid_sims, valid_indices, top_k, order)
-        return [(int(valid_indices[i]), float(valid_sims[i])) for i in selected]
+        if len(valid_indices) > top_k * 2:
+            part = np.argpartition(-valid_sims, top_k - 1)[:top_k]
+            top_idx = valid_indices[part]
+            top_sim = valid_sims[part]
+            order = np.lexsort((top_idx, -top_sim))
+            return [(int(top_idx[i]), float(top_sim[i])) for i in order]
+        order = np.lexsort((valid_indices, -valid_sims))[:top_k]
+        return [(int(valid_indices[i]), float(valid_sims[i])) for i in order]
 
     def _should_use_bq_hybrid_shortlist(self, routing_params: dict[str, Any] | None) -> bool:
         raw_mode = (
@@ -671,6 +674,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             _last_bq_debug.set(fallback_debug)
             return fallback_results
 
+        loop = asyncio.get_event_loop()
+
         def _run_binary_sync():
             self._last_cache = {}
             res = self._query_binary_sync(text, top_k, document_ids, routing_params)
@@ -682,7 +687,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 source_revision = self._docs.get_revision()
                 if self._index_building:
                     return []
-            (results, debug), binary_cache = await asyncio.to_thread(_run_binary_sync)
+            (results, debug), binary_cache = await loop.run_in_executor(None, _run_binary_sync)
         if binary_cache:
             self._last_cache = binary_cache
         if results is _FALLBACK_TO_FLOAT32:
@@ -833,9 +838,9 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 zip(results, [reranked_scores.get(r.chunk_id, r.score) for r in results], strict=False),
                 key=lambda item: item[1],
                 reverse=True,
-            )]
-        record_candidate_ranks(result.doc_id for result in results)
-        results = results[:top_k]
+            )][:top_k]
+        else:
+            results = results[:top_k]
 
         context_start = time.perf_counter()
         retrieval_results = self._build_binary_results(

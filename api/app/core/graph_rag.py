@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
@@ -589,7 +589,7 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
         seed_entities: list[str] | None = None,
         allowed_doc_ids: set[str] | list[str] | None = None,
         strict_provenance: bool = True,
-        passage_order: dict[str, int] | None = None,
+        indexed_chunks: Iterable[str] | None = None,
     ) -> list[tuple[str, float]]:
         """Deterministic Personalized PageRank over the entity-chunk bipartite graph.
 
@@ -631,10 +631,8 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
         if not mentions:
             return []
 
-        chunk_ids = list(mentions)
-        if passage_order is not None:
-            chunk_ids = [cid for cid in chunk_ids if cid in passage_order]
-            chunk_ids.sort(key=passage_order.__getitem__)
+        # Use the live index order when available, otherwise first mention.
+        chunk_ids = list(mentions) if indexed_chunks is None else [cid for cid in indexed_chunks if cid in mentions]
         num_entities = len(entity_names)
         chunk_index = {cid: num_entities + i for i, cid in enumerate(chunk_ids)}
         num_nodes = num_entities + len(chunk_ids)

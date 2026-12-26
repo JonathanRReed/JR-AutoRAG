@@ -55,7 +55,7 @@ from .markdown_text import uses_hash_headings
 from .hierarchy import DocumentTree
 from .passages import cut_passages, searched_text
 from .paths import data_path
-from .postings import WordIndex, best, passage_order, top_positions, with_all
+from .postings import WordIndex, best, with_all
 from .secrets_vault import get_secrets_vault
 from .words import says_something, words
 
@@ -197,28 +197,6 @@ class RemoteEmbeddingClient:
         if convert_to_numpy:
             return np.array(embeddings, dtype=np.float32)
         return embeddings
-
-
-# The bridge can use candidates below top_k without another search. Keep this
-# private to the gathering task, out of returned results and cache diagnostics.
-_candidate_ranks: ContextVar[dict[str, int] | None] = ContextVar("candidate_ranks", default=None)
-
-
-@contextmanager
-def collect_candidate_ranks() -> Iterator[dict[str, int]]:
-    ranks: dict[str, int] = {}
-    token = _candidate_ranks.set(ranks)
-    try:
-        yield ranks
-    finally:
-        _candidate_ranks.reset(token)
-
-
-def record_candidate_ranks(doc_ids: Iterable[str]) -> None:
-    if (ranks := _candidate_ranks.get()) is not None:
-        ranks.clear()
-        for rank, doc_id in enumerate(doc_ids, 1):
-            ranks.setdefault(doc_id, rank)
 
 
 @dataclass
@@ -613,8 +591,6 @@ class HybridRetrievalEngine:
         self._last_literal_phrase_indices_var: ContextVar[set[int] | None] = ContextVar(
             f"hybrid_retrieval_last_literal_phrases_{id(self)}", default=None
         )
-        self._passage_order: np.ndarray | None = None
-        self._titles: dict[str, str] = {}
         self._doc_title_tokens: dict[str, set[str]] = {}
         self._doc_chunk_indices: dict[str, list[int]] = {}
         self._chunk_heading_tokens: dict[int, set[str]] = {}
@@ -1397,14 +1373,12 @@ class HybridRetrievalEngine:
 
     def _describe_documents(self, docs: Iterable[Document], start: int = 0) -> None:
         """Keep the dates, title words and heading words of ``docs``, whose passages begin at ``start``."""
-        self._passage_order = None
         places: dict[str, dict[int, int]] = {}
         for idx in range(start, len(self._chunks)):
             doc_id, chunk = self._chunks[idx]
             self._doc_chunk_indices.setdefault(doc_id, []).append(idx)
             places.setdefault(doc_id, {})[chunk.index] = idx
         for doc in docs:
-            self._titles[doc.id] = doc.title
             timestamp = self._extract_doc_timestamp(doc.metadata or {})
             if timestamp:
                 self._doc_timestamps[doc.id] = timestamp
@@ -1427,17 +1401,7 @@ class HybridRetrievalEngine:
                 for term in words:
                     self._heading_term_chunk_indices.setdefault(term, []).append(idx)
 
-    def _file_order(self) -> np.ndarray:
-        # Build once on the first question after an index change, not on each upload.
-        with self._index_lock:
-            if self._passage_order is None:
-                self._passage_order = passage_order(
-                    (self._titles.get(doc_id, ""), chunk.start_char, chunk.text) for doc_id, chunk in self._chunks
-                )
-            return self._passage_order
-
     def _forget_descriptions(self) -> None:
-        self._passage_order, self._titles = None, {}
         self._doc_title_tokens, self._title_term_doc_ids, self._doc_timestamps = {}, {}, {}
         self._doc_chunk_indices, self._chunk_heading_tokens, self._heading_term_chunk_indices = {}, {}, {}
 
@@ -2045,12 +2009,11 @@ class HybridRetrievalEngine:
                     # current when the build ends.
                     graph = GraphRAG()
                     max_graph_chunks = 100  # Safety limit for build phase
-                    titles = {doc.id: doc.title for doc in docs}
                     evidence = [
                         EvidenceChunk(
-                            id=f"{did}-{c.index}", title=titles[did], snippet=c.text, score=1.0, doc_id=did
+                            id=f"{did}-{c.index}", title=did, snippet=c.text, score=1.0, doc_id=did
                         )
-                        for did, c in sorted(self._chunks, key=lambda row: (titles[row[0]], row[1].index))
+                        for did, c in self._chunks
                     ]
                     # Withheld documents never reach graph extraction.
                     from .source_screening import outside_request_report
@@ -2249,7 +2212,7 @@ class HybridRetrievalEngine:
                 return False
             rows = self._doc_chunk_indices.get(doc.id, [])
             tree = self._trees.get(doc.id)
-            same = (self._titles.get(doc.id) == doc.title and [self._chunks[row] for row in rows] == passages
+            same = ([self._chunks[row] for row in rows] == passages
                     and (tree is None or tree.nodes[tree.root_id].title == doc.title)  # a tree keeps the title as it was typed
                     and self._doc_title_tokens.get(doc.id, set()) == set(self._tokenize_terms(doc.title)))
             timestamp = self._extract_doc_timestamp(doc.metadata or {})
@@ -2727,7 +2690,6 @@ class HybridRetrievalEngine:
             self._check_index_generation(expected_generation)
             embedder = self._embedder
             embeddings = self._embeddings
-            order = self._file_order() if embeddings is not None and len(embeddings) == len(self._chunks) else None
             cache_key = self._embedding_cache_key(query)
             norms_key = (self._index_generation, id(embeddings))
             document_norms = self._embedding_norms if self._embedding_norms_key == norms_key else None
@@ -2801,7 +2763,7 @@ class HybridRetrievalEngine:
                 if len(indices) > shortlist_k:
                     short_scores = mrl_embeddings[indices] @ q_short_unit
                     short_scores = np.where(np.isfinite(short_scores), short_scores, -np.inf)
-                    part = top_positions(short_scores, indices, shortlist_k, order)
+                    part = np.argpartition(-short_scores, shortlist_k - 1)[:shortlist_k]
                     shortlist_indices = indices[part]
                 else:
                     shortlist_indices = indices
@@ -2824,8 +2786,14 @@ class HybridRetrievalEngine:
                 valid_sims = cand_sims[finite_mask]
                 if len(valid_indices) == 0:
                     return []
-                selected = top_positions(valid_sims, valid_indices, top_k, order)
-                return [(int(valid_indices[i]), float(valid_sims[i])) for i in selected]
+                if len(valid_indices) > top_k * 2:
+                    part = np.argpartition(-valid_sims, top_k - 1)[:top_k]
+                    top_idx = valid_indices[part]
+                    top_sim = valid_sims[part]
+                    order = np.lexsort((top_idx, -top_sim))
+                    return [(int(top_idx[i]), float(top_sim[i])) for i in order]
+                order = np.lexsort((valid_indices, -valid_sims))[:top_k]
+                return [(int(valid_indices[i]), float(valid_sims[i])) for i in order]
 
         if document_norms is None:
             document_norms = _row_norms(embeddings)
@@ -2841,7 +2809,14 @@ class HybridRetrievalEngine:
         indices = indices[np.isfinite(similarities[indices])]
         if len(indices) == 0:
             return []
-        top_indices = indices[top_positions(similarities[indices], indices, top_k, order)]
+        if len(indices) > top_k * 2:
+            cand_scores = similarities[indices]
+            part = np.argpartition(-cand_scores, top_k - 1)[:top_k]
+            part_indices = indices[part]
+            order = np.lexsort((part_indices, -similarities[part_indices]))
+            top_indices = part_indices[order]
+        else:
+            top_indices = indices[np.argsort(-similarities[indices], kind="stable")[:top_k]]
         return [(int(idx), float(similarities[idx])) for idx in top_indices]
 
     def _embedding_cache_key(self, query: str) -> str:
@@ -2870,7 +2845,6 @@ class HybridRetrievalEngine:
             words, tokenized_corpus, passages = self._bm25, self._tokenized_corpus, len(self._chunks)
             if words is None or top_k <= 0:
                 return []
-            order = self._file_order()
             # Read under the lock: the next added file extends these numbers in place.
             found = {term: words.get(term) for term in query_tokens}
             weights = {term: words.weight(term) for term in found}
@@ -2907,7 +2881,7 @@ class HybridRetrievalEngine:
             inside = np.zeros(passages, dtype=bool)
             inside[[i for i in allowed_indices if 0 <= i < passages]] = True
             scores[~inside] = 0.0
-        return best(scores, top_k, order)
+        return best(scores, top_k)
 
     def set_source_screener(self, source_screener: Any) -> None:
         """Screener used before index-time graph extraction sends chunks to a model."""
@@ -2947,7 +2921,6 @@ class HybridRetrievalEngine:
             self._check_index_generation(expected_generation)
             chunks = self._chunks
             chunks_len = len(chunks)
-            order = self._file_order()
             cleaned = query.strip().lower()
             all_tokens = self._lexical_query_tokens(cleaned)
             found = {} if self._bm25 is None else {token: self._bm25.get(token) for token in all_tokens}
@@ -2983,7 +2956,7 @@ class HybridRetrievalEngine:
                     exact_phrase_indices.add(idx)
                     hits[idx] += 5.0 + phrase_hits
             self._last_literal_phrase_indices = exact_phrase_indices
-            return best(hits, top_k, order), int(np.count_nonzero(hits))
+            return best(hits, top_k), int(np.count_nonzero(hits))
         elif all_tokens:
             # Short-token / symbol query (e.g. "c++", "a.b"): only exact phrase
             # matches can score, and every such chunk must contain all ASCII tokens.
@@ -3016,7 +2989,7 @@ class HybridRetrievalEngine:
         self._last_literal_phrase_indices = exact_phrase_indices
         if not scores:
             return [], 0
-        scores.sort(key=lambda x: (-x[1], order[x[0]]))
+        scores.sort(key=lambda x: x[1], reverse=True)
         return scores[:top_k], len(scores)
 
     def _reciprocal_rank_fusion(
@@ -3038,7 +3011,8 @@ class HybridRetrievalEngine:
                     scores[idx] = 0.0
                 scores[idx] += weight / (k + rank + 1)
 
-        return self._rank_fused(scores, result_lists)
+        sorted_results = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+        return sorted_results
 
     def _dbsf_fusion(
         self,
@@ -3065,17 +3039,7 @@ class HybridRetrievalEngine:
             for (idx, _), norm_val in zip(results, normalized.tolist(), strict=False):
                 scores[idx] = scores.get(idx, 0.0) + float(weight) * float(norm_val)
 
-        return self._rank_fused(scores, result_lists)
-
-    def _rank_fused(
-        self, scores: dict[int, float], result_lists: list[list[tuple[int, float]]],
-    ) -> list[tuple[int, float]]:
-        ranks: dict[int, int] = {}
-        for results in result_lists:
-            for rank, (idx, _) in enumerate(results):
-                ranks[idx] = min(rank, ranks.get(idx, rank))
-        order = self._file_order()
-        return sorted(scores.items(), key=lambda x: (-x[1], ranks[x[0]], order[x[0]] if x[0] < len(order) else x[0]))
+        return sorted(scores.items(), key=lambda x: (-x[1], x[0]))
 
     def _apply_dominance_guard(
         self,
@@ -3115,7 +3079,7 @@ class HybridRetrievalEngine:
                 updated.append((idx, score))
         if not found:
             updated.append((exact_idx, boost_target))
-        updated.sort(key=lambda x: -x[1])
+        updated.sort(key=lambda x: (-x[1], x[0]))
         return updated
 
     def _fetch_documents_by_id(self, doc_ids: set[str]) -> dict[str, Document]:
@@ -3703,7 +3667,6 @@ class HybridRetrievalEngine:
 
         with self._index_lock:
             self._check_index_generation(generation)
-            record_candidate_ranks(self._chunks[idx][0] for idx, _ in candidates if 0 <= idx < len(self._chunks))
             needed_doc_ids = {
                 self._chunks[idx][0]
                 for idx, _ in final_results
@@ -3770,8 +3733,17 @@ class HybridRetrievalEngine:
                         )
                     )
 
+            # Only the gatherer asks for the shortlist below top_k. Report
+            # its ranks after the source check so failed attempts leave none.
+            ranks = params_with_query.get("_candidate_ranks")
+            if isinstance(ranks, dict):
+                candidate_ids = [self._chunks[i][0] for i, _ in candidates if 0 <= i < len(self._chunks)]
+
         if self._sources_changed(results, source_revision):
             raise _IndexChangedDuringQuery("Source documents changed during retrieval")
+        if isinstance(ranks, dict):
+            for rank, doc_id in enumerate(candidate_ids, 1):
+                ranks.setdefault(doc_id, rank)
         return results
 
     def _sources_changed(self, results: list[RetrievalResult], revision: str) -> bool:

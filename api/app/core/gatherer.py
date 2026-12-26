@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .documents import content_sha256
-from .hybrid_retrieval import collect_candidate_ranks
 from .retrieval import RetrievalEngine, RetrievalResult
 from .source_screening import result_source_document_id
 
@@ -264,7 +263,10 @@ class Gatherer:
         routing_params: dict | None = None,
         on_progress: Callable[[str, float], None] | None = None,
     ) -> EvidenceBundle:
-        results, cache_info, ranks = await self._retrieve(query, top_k, document_ids, routing_params, on_progress)
+        # Only this call owns the output, even when plan steps share routing settings.
+        ranks: dict[str, int] = {}
+        routing_params = {**(routing_params or {}), "_candidate_ranks": ranks}
+        results, cache_info = await self._retrieve(query, top_k, document_ids, routing_params, on_progress)
         chunks = self._to_chunks(results)
         if self._source_screener is not None:
             screened = self._source_screener.screen_chunks(chunks)
@@ -273,7 +275,8 @@ class Gatherer:
                 # Withheld text must not use up retrieval slots. One wider
                 # call, bounded, then keep the first top_k usable chunks.
                 refill_k = min(top_k * _MAX_REFILL_FACTOR, top_k + max(top_k, 2 * dropped))
-                results, cache_info, ranks = await self._retrieve(query, refill_k, document_ids, routing_params, on_progress)
+                ranks.clear()
+                results, cache_info = await self._retrieve(query, refill_k, document_ids, routing_params, on_progress)
                 screened = self._source_screener.screen_chunks(self._to_chunks(results))[:top_k]
             chunks = screened
         coverage = min(1.0, len(chunks) / top_k) if top_k else 0.0
@@ -290,19 +293,18 @@ class Gatherer:
         document_ids: list[str] | None,
         routing_params: dict | None,
         on_progress: Callable[[str, float], None] | None,
-    ) -> tuple[list[RetrievalResult], dict[str, str], dict[str, int]]:
-        with collect_candidate_ranks() as ranks:
-            results: list[RetrievalResult] = await self._retrieval.query(
-                query,
-                top_k=top_k,
-                document_ids=document_ids,
-                routing_params=routing_params,
-                on_progress=on_progress,
-            )
+    ) -> tuple[list[RetrievalResult], dict[str, str]]:
+        results: list[RetrievalResult] = await self._retrieval.query(
+            query,
+            top_k=top_k,
+            document_ids=document_ids,
+            routing_params=routing_params,
+            on_progress=on_progress,
+        )
         cache_info = {}
         if hasattr(self._retrieval, "get_last_cache_info"):
             cache_info = self._retrieval.get_last_cache_info()
-        return list(results or []), cache_info, ranks
+        return list(results or []), cache_info
 
     @staticmethod
     def _to_chunks(results: list[RetrievalResult]) -> list[EvidenceChunk]:
