@@ -40,6 +40,7 @@ from .hybrid_retrieval import (
     WAIT_FOR_FILE,
     _IndexChangedDuringQuery,
     _ReconfigurationRejected,
+    question_search,
 )
 from .passages import searched_text
 
@@ -580,10 +581,16 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         give_up = time.monotonic() + WAIT_FOR_FILE
         while True:
             await self._until_ready(built=True)  # For a build that is under way, also one that nobody asked for.
+            generation = self._index_generation
             results = await self._query_in_mode(text, top_k, document_ids, routing_params, on_progress)
             if self._last_cache.get("index_changed") != "retrieval_aborted":
-                return results
-            if time.monotonic() >= give_up:
+                if results or not self._replacement_pending(document_ids):
+                    return results
+                if not await self._wait_for_replacement(generation, document_ids, give_up):
+                    return self._give_up()
+                continue
+            search = question_search.get()
+            if time.monotonic() >= give_up or (search is not None and search.interrupted):
                 return self._give_up()
 
     async def _query_in_mode(

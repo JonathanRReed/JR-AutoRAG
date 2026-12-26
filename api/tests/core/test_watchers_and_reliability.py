@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from uploads_ready import wait_until_ready
 
 from app.core import auth as auth_module
 from app.core import document_acl, hybrid_retrieval, persistence, providers, retention, secrets_vault
@@ -724,6 +725,7 @@ async def test_a_disk_that_is_unplugged_loses_nothing(isolated_env, tmp_path: Pa
         (root / name).write_text(f"Policy text in {name}.", encoding="utf-8")
     await _watcher(container, root, tmp_path).scan_once(force=True)
     kept = container.document_store.get_by_title("b.txt")
+    wait_until_ready(container, kept.id)
     rule = get_acl_store().get(kept.id)
     rule.make_private()
     rule.owner = "alice"
@@ -2343,7 +2345,6 @@ def test_concurrent_upload_scan_delete_and_query(isolated_env, tmp_path, vectors
 
     from test_adding_files import Vectors
     from test_answer_confidence import FakeProvider
-    from uploads_ready import wait_until_ready
 
     from app.core.documents import DocumentStore
     client, container, _, _ = isolated_env

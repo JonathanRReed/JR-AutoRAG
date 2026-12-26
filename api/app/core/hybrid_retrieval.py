@@ -646,7 +646,8 @@ class HybridRetrievalEngine:
         self._checked_revision: str | None = None  # Of the store, when all that is indexed was seen to be current.
         self._text_change = -1
         self._index_shared = False  # True when a copy of this engine reads the same word index.
-        self._questions = self._second_tries = self._hurried = self._preparing = self._replacements = 0
+        self._questions = self._second_tries = self._hurried = self._preparing = 0
+        self._replacement_ids: dict[object, str | None] = {}
         self._questions_done = threading.Condition(self._index_lock)
         self._taking_in = False  # A file is going into the index right now.
         self._unsaved_since: float | None = None
@@ -981,6 +982,8 @@ class HybridRetrievalEngine:
         ``seconds``, its thread lets go of the model when it ends.
         """
         self._closed.set()
+        with self._index_lock:
+            self._replacement_ids.clear()
         self.wait_for_models(seconds)
         if self._save_timer is not None:
             self._save_timer.cancel()
@@ -2285,6 +2288,25 @@ class HybridRetrievalEngine:
         """Whether an upload can publish its passages before encoding them."""
         return self._words_first()
 
+    def publish_replacement(self, doc: Document, *, inline: bool) -> bool:
+        """Only the background worker can wait out a long build."""
+        if not self._index_write_lock.acquire(timeout=2 if inline else -1):
+            return False
+        try:
+            if self.closed:
+                return True  # The next start indexes anything stored while we waited.
+            if self._words_first():
+                self.index_documents([doc], vectors=False)
+                return True
+        finally:
+            self._index_write_lock.release()
+
+        # A model loaded while we waited. It decides where passages end, outside the request.
+        if inline:
+            return False
+        self.index_documents([doc], vectors=False)
+        return True
+
     def _words_first(self) -> bool:
         """True when a document can be searched by keywords before the search model has read it."""
         return self._embedder is None or not self._cuts_by_meaning(self._embedder)
@@ -2985,6 +3007,11 @@ class HybridRetrievalEngine:
                     self._index_building = self._index_mutation_depth > 0
                     if not self._index_building:
                         self.increment_corpus_version()
+                        # One writer may have published several waiting files, or rebuilt after a delete.
+                        if self._replacements:
+                            for token, key in list(self._replacement_ids.items()):
+                                if key is not None and (self._docs.get(key) is None or self.has_document(key)):
+                                    del self._replacement_ids[token]
 
     def _reset_index_data(self) -> None:
         """Reset every ordinal-dependent structure while holding _index_lock."""
@@ -3769,12 +3796,12 @@ class HybridRetrievalEngine:
                     results = await self._query_once(text, top_k, document_ids, routing_params, on_progress)
                     if not results and (self._index_building or self._index_generation != generation):
                         raise _IndexChangedDuringQuery  # It may have found an index that was just emptied.
-                # Only a question whose hits all changed needs the replacement. Leave
-                # the question guard before waiting so the writer can publish it.
-                if not attempt and not results and self._last_cache.get("source_changed") and self._replacements:
-                    deadline = time.monotonic() + WAIT_FOR_FILE
-                    while self._replacements and self._index_generation == generation and time.monotonic() < deadline:
-                        await asyncio.sleep(0.002)
+                # New words may have no hits at all in the old passages. Leave the question
+                # guard before waiting so the writer can publish the replacement.
+                if not results and top_k > 0 and text.strip() and self._replacement_pending(document_ids):
+                    give_up = min(give_up, time.monotonic() + WAIT_FOR_FILE)
+                    if not await self._wait_for_replacement(generation, document_ids, give_up):
+                        return self._give_up()
                     continue
                 if attempt:
                     self._last_cache["index_changed"] = "retrieval_retried"
@@ -3799,16 +3826,50 @@ class HybridRetrievalEngine:
             search.interrupted = True
         return []
 
+    @property
+    def _replacements(self) -> int:
+        return len(self._replacement_ids)
+
     @contextmanager
-    def replacing(self) -> Iterator[None]:
-        """A keyword replacement is being prepared for publication."""
+    def replacing(self) -> Iterator[Callable[[Document], None]]:
+        """Cover the store write, then only searches that include the changed file."""
+        token = object()
         with self._index_lock:
-            self._replacements += 1
+            if not self.closed:
+                self._replacement_ids[token] = None
+
+        def stored(doc: Document) -> None:
+            with self._index_lock:
+                if token not in self._replacement_ids:
+                    return
+                current = self._docs.get(doc.id)
+                if current is None or current.text != doc.text:
+                    del self._replacement_ids[token]
+                else:
+                    for earlier, key in list(self._replacement_ids.items()):
+                        if key == doc.id:
+                            del self._replacement_ids[earlier]
+                    self._replacement_ids[token] = doc.id
+
         try:
-            yield
+            yield stored
         finally:
             with self._index_lock:
-                self._replacements -= 1
+                self._replacement_ids.pop(token, None)
+
+    def _replacement_pending(self, document_ids: list[str] | None) -> bool:
+        if not self._replacements:
+            return False
+        with self._index_lock:
+            return any(key is None or not document_ids or key in document_ids for key in self._replacement_ids.values())
+
+    async def _wait_for_replacement(self, generation: int, document_ids: list[str] | None, deadline: float) -> bool:
+        search = question_search.get()
+        while time.monotonic() < deadline and not (search is not None and search.interrupted):
+            if self._index_generation != generation or not self._replacement_pending(document_ids):
+                return True
+            await asyncio.sleep(0.002)
+        return False
 
     @contextmanager
     def hurry(self) -> Iterator[None]:
