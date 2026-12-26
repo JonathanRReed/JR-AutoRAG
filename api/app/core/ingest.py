@@ -59,7 +59,7 @@ from .office_text import (
     extract_pptx_text,
     extract_xlsx_text,
 )
-from .passages import cut_passages, repeat_table_heads, table_spans
+from .passages import cut_passages, repeat_table_heads, table_length, table_spans
 from .page_edges import set_edges_apart
 from .pdf_pages import (
     USABLE_WITHOUT_A_SCORE,
@@ -262,7 +262,7 @@ class IngestPipeline:
         meta["content_hash"] = content_hash
 
         target, chunker = self._chunker()
-        stored_text = repeat_table_heads(augmented_text, max(target, 200))
+        stored_text = repeat_table_heads(augmented_text, table_length(target))
         meta[STORED_AS_READ] = "true"
         # As the index will cut it, unless the search model also has a say in where passages end.
         chunks = cut_passages(Document("", title, stored_text, meta), chunker, target)

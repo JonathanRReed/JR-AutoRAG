@@ -11,6 +11,10 @@ Tesseract stays the reader of scanned pages. If you use Darkline, **Settings > R
 - **It is slower.** On a computer with two processors a page took 12 to 54 seconds, against 5 to 22 with Tesseract, and it needs about 1.3 GB of memory while it reads. If a long file would not be finished in time, Tesseract reads the pages that are left.
 - **Tesseract stays behind it.** It takes a page that Darkline can't read, and every page while the models are missing or changed.
 
+### The light search model Bekko a25m needs less memory
+
+It now keeps the rules for cutting text into tokens as numbers instead of strings. The results stay the same. On an Apple silicon Mac with the Ettin 32M reranker, the most memory the app used fell from 817 to 537 MB while adding 200 SciFact abstracts, and from 785 to 503 MB while answering 40 questions (middle of three runs each). The search model was ready 0.3 seconds later in an empty library.
+
 ### A citation after the full stop is checked
 
 A sentence is checked against the source it names. When the citation stood after the full stop, as in "The fee is 130 euros. [1]", the check cut it off, and any other source could then confirm the sentence.
@@ -77,7 +81,7 @@ A long list, a form or a text without spaces became a single passage of any leng
 
 The app cut every uploaded text into passages, wrote a title, a section and key words above each one, joined them again, and then cut the result a second time for the search. The search model read 2.2 to 2.7 times as much as it does now, passages broke in odd places, and the added lines were stored as if they were part of the document.
 
-- **A text is stored as it was read and cut once.** Of the cutting, only long tables show in the stored text: they are stored in parts, each with the row of column names. Tables are cut between rows.
+- **A text is stored as it was read and cut once.** Of the cutting, only long tables show in the stored text: they are stored in parts, each with the row of column names. Tables are cut between rows, into parts of up to twice the passage length, because the rows explain each other.
 - **The title and the section stand beside a passage, not in it.** The search reads them with the passage. Answers, quotes and citations see only the document's own words.
 - **A library from before keeps working as it is.** Its index opens unchanged, nothing is computed again and no file has to be uploaded again. **Clear All Caches** rebuilds the index, and then the old texts are cut once too, without the lines that were added. A line is left out only when it fits how the app wrote it, so your own lines that look alike stay. Only a new upload also replaces the stored text.
 - **Settings say when a rebuild would help.** If an older version made the index, a note at the top offers one rebuild and, when the search model runs on this computer, says about how long it takes. Nothing starts by itself, and the note can be dismissed. While the library is rebuilt, questions can't be answered from it.

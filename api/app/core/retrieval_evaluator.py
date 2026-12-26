@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING
 
-from .evidence_framing import evidence_rule, new_boundary, render_chunk_block
+from .evidence_framing import SHOWN_LETTERS, evidence_rule, new_boundary, render_chunk_block
 from .pii_detector import clip_text
 from .words import content_words, split_sentences
 
@@ -253,6 +253,7 @@ INCORRECT means the context is irrelevant to the query."""
         query: str,
         chunks: list[EvidenceChunk],
         provider: LLMProvider,
+        shown_letters: int = SHOWN_LETTERS,
     ) -> EvaluationResult:
         """Evaluate context using LLM for higher accuracy."""
         if not chunks:
@@ -265,7 +266,7 @@ INCORRECT means the context is irrelevant to the query."""
 
         # Build context in the same delimited block as the generator's (top 5)
         boundary = new_boundary()
-        context = render_chunk_block(chunks[:5], boundary, max_chars=500)
+        context = render_chunk_block(chunks[:5], boundary, max_chars=shown_letters)
 
         prompt = self.LLM_EVALUATION_PROMPT.format(query=query, context=context)
 
@@ -326,10 +327,11 @@ INCORRECT means the context is irrelevant to the query."""
         query: str,
         chunks: list[EvidenceChunk],
         provider: LLMProvider | None = None,
+        shown_letters: int = SHOWN_LETTERS,
     ) -> EvaluationResult:
         """Evaluate retrieval quality using LLM if available, else heuristics."""
         if provider is not None:
-            return await self.evaluate_llm(query, chunks, provider)
+            return await self.evaluate_llm(query, chunks, provider, shown_letters)
         return self.evaluate_heuristic(query, chunks)
 
     def extract_knowledge_strips(

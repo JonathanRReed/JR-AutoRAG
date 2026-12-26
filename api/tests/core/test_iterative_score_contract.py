@@ -102,7 +102,7 @@ def pipeline(tmp_path, monkeypatch):
 
 
 class RefiningEvaluator(RetrievalEvaluator):
-    async def evaluate(self, query, chunks, provider=None):
+    async def evaluate(self, query, chunks, provider=None, **_):
         return EvaluationResult(RetrievalVerdict.LOW_COVERAGE, 0.6, "Synthetic refinement",
                                 suggested_query="launch Orion")
 
