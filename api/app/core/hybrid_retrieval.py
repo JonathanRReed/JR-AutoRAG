@@ -48,6 +48,7 @@ from ..model_store import (
     EXTRA_COMMAND, GET_COMMAND, LIGHT_MODELS, LOAD_LOCK, ModelMissing, can_load_again, load_reranker, shared_model,
 )
 from .cache import get_cache_manager
+from .added_lines import added_lines
 from .chunking import Chunk, ChunkingStrategy, get_chunker
 from .documents import Document, DocumentStore
 from .markdown_text import uses_hash_headings
@@ -1768,6 +1769,33 @@ class HybridRetrievalEngine:
     def register_doc_hash(self, doc_id: str, content_hash: str) -> None:
         """Register document content hash after successful indexing."""
         self._doc_content_hashes[doc_id] = content_hash
+
+    def indexed_by_older_version(self) -> bool:
+        """True when a rebuild would cut some of the texts better than the index has them."""
+        with self._index_lock:
+            # A passage from the very start of a text that begins with added lines has them in it.
+            starts = [doc_id for doc_id, chunk in self._chunks
+                      if chunk.start_char == 0 and chunk.text.startswith(("Document: ", "[Document: "))]
+        return any(doc is not None and added_lines(doc) for doc in map(self._docs.get, starts))
+
+    def rebuild_seconds(self) -> float | None:
+        """About how long a rebuild takes here, from the time the search model needs for a few passages. None when unknown.
+
+        A search model behind an API is not asked: that would send text out, and cost money, only for an estimate.
+        """
+        with self._index_lock:
+            embedder, texts = self._embedder, [chunk.text for _, chunk in self._chunks]
+        if embedder is None or isinstance(embedder, RemoteEmbeddingClient) or not texts:
+            return None
+        sample = texts[::max(1, len(texts) // 8)][:8]
+        try:
+            embedder.encode(sample[:1])  # The first call after a start is slower.
+            started = time.perf_counter()
+            embedder.encode(sample)
+        except Exception:
+            return None
+        letters = sum(len(doc.text) for doc in self._docs.list())
+        return (time.perf_counter() - started) * letters / max(1, sum(map(len, sample)))
 
     def clear_cache(self, include_disk: bool = True) -> bool:
         with self._mutating_index():
