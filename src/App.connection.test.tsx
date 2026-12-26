@@ -223,6 +223,7 @@ let serverB: Server;
 let log: Logged[];
 const realFetch = globalThis.fetch;
 const realSetInterval = globalThis.setInterval;
+const realSetTimeout = globalThis.setTimeout;
 const HEARTBEAT_MS = 20000;
 let heartbeat: (() => void) | undefined;
 
@@ -365,7 +366,11 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     server.docs = [...server.docs, { id, title: file.name, text: "", metadata: { processing_status } }];
     return json(200, { document_id: id, title: file.name, chunk_count: 1 });
   }
-  if (url.pathname === "/documents/unread") return json(200, server.unread ?? []);
+  if (url.pathname === "/documents/unread") {
+    const snapshot = json(200, server.unread ?? []);
+    await waitGate(server.gates[url.pathname]);
+    return snapshot;
+  }
   if (url.pathname.startsWith("/documents/reading/")) {
     const name = decodeURIComponent(url.pathname.split("/")[3] ?? "");
     const answers = server.uploadReading?.[name] ?? [];
@@ -562,6 +567,24 @@ const tickHeartbeat = async () => {
   await settle();
 };
 
+// Advance the document poll without waiting three seconds or changing other timers.
+const controlDocumentPoll = () => {
+  let pending: (() => void) | undefined;
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms !== 3000) return realSetTimeout(() => fn(...args), ms);
+    const timer = realSetTimeout(() => fn(...args), 60_000);
+    pending = () => { clearTimeout(timer); fn(...args); };
+    return timer;
+  }) as typeof setTimeout;
+  return async () => {
+    const tick = pending;
+    pending = undefined;
+    expect(tick).toBeDefined();
+    await act(async () => { tick!(); });
+    await settle();
+  };
+};
+
 const storeSessionKey = (key: string, origin = ORIGIN_A) => {
   sessionStorage.setItem("jr-autorag-api-key", key);
   sessionStorage.setItem("jr-autorag-api-key-origin", origin);
@@ -609,6 +632,7 @@ afterEach(async () => {
   window.confirm = realConfirm;
   globalThis.fetch = realFetch;
   globalThis.setInterval = realSetInterval;
+  globalThis.setTimeout = realSetTimeout;
   clearRenderTimings();
   // Release detached DOM graphs between the large ownership scenarios.
   Bun.gc(true);
@@ -2021,6 +2045,70 @@ describe("Operation identity across a connection switch", () => {
   };
   const uploadRequests = (mark = 0) => since(mark).filter(entry => entry.path === "/documents/upload");
 
+  test("a late unread reply cannot mark a later upload ready", async () => {
+    const poll = controlDocumentPoll();
+    await setup();
+    serverA.unread = ["up-first.txt"];
+    await uploadFiles(["first.txt"]);
+    const held = deferred();
+    serverA.gates["/documents/unread"] = held.promise;
+    await poll();
+    expect(log.at(-1)?.path).toBe("/documents/unread");
+    serverA.unread.push("up-second.txt");
+    await uploadFiles(["second.txt"]);
+    const unread = () => [...documentsPanel().querySelectorAll("span")].filter(node => node.textContent === "words only for now");
+    expect(unread()).toHaveLength(2);
+    const mark = log.length;
+    await release(held);
+    expect(unread()).toHaveLength(2);
+    await poll();
+    expect(unread()).toHaveLength(2);
+    expect(since(mark).map(entry => entry.path)).toEqual(["/documents/unread"]);
+  });
+
+  test("after reload the Library follows processing files until search or failure", async () => {
+    const poll = controlDocumentPoll();
+    const files = (statuses: string[]) => statuses.map((processing_status, i) => ({
+      id: String(i), title: `File ${i}`, text: "", metadata: { processing_status },
+    }));
+    storeSessionKey(GOOD_KEY);
+    serverA.docs = files(["processing", "processing", "processing"]);
+    await mount();
+    await openTab("Library");
+    serverA.docs = files(["processing", "searchable", "error"]);
+    serverA.unread = ["1"];
+    await poll();
+    expect(documentsPanel().textContent).toContain("words only for now");
+    expect(documentsPanel().textContent).toContain("error");
+    serverA.docs = files(["ready", "searchable", "error"]);
+    await poll();
+    expect(documentsPanel().textContent).not.toContain("processing");
+    const mark = log.length;
+    await poll();
+    expect(since(mark).map(entry => entry.path)).toEqual(["/documents/unread"]);
+    serverA.unread = [];
+    serverA.docs = files(["ready", "ready", "error"]);
+    await poll();
+    expect(since(mark).map(entry => entry.path)).toEqual(["/documents/unread", "/documents/unread", "/documents"]);
+    expect(documentsPanel().textContent).not.toContain("words only for now");
+    await openTab("Ask");
+    await openTab("All docs (2)");
+  });
+
+  test("a processing poll cannot replace the next connection's documents", async () => {
+    const poll = controlDocumentPoll();
+    await setup([{ id: "a", title: "A", text: "", metadata: { processing_status: "processing" } }]);
+    const held = deferred();
+    serverA.gates["/documents"] = held.promise;
+    serverA.ignoreGateAbort = { "/documents": true };
+    await poll();
+    expect(log.at(-1)?.path).toBe("/documents");
+    await switchToB();
+    const before = snapshot();
+    await release(held);
+    expectBUntouchedSince(before);
+  });
+
   test("the next upload starts when the first file is searchable and still unread", async () => {
     await setup();
     serverA.unread = ["up-one.txt"];
@@ -2659,6 +2747,7 @@ test("Ask reports when the search model could not read the question", async () =
 });
 
 test("a new document can be asked about while the search model reads it, and the page says so", async () => {
+  const poll = controlDocumentPoll();
   storeSessionKey(GOOD_KEY);
   serverA.docs = [
     { id: "old", title: "Old", text: "", metadata: { processing_status: "ready" } },
@@ -2678,7 +2767,8 @@ test("a new document can be asked about while the search model reads it, and the
   const states = () => [...container.querySelectorAll("span")].map(span => span.textContent).filter(text => text === "words only for now" || text === "ready");
   expect(states()).toEqual(["ready", "words only for now"]);
   serverA.unread = [];
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 3100)); });
+  serverA.docs[1] = { id: "new", title: "New", text: "", metadata: { processing_status: "ready" } };
+  await poll();
   expect(states()).toEqual(["ready", "ready"]);
 });
 
