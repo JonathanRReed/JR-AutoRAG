@@ -577,6 +577,13 @@ class Orchestrator:
         self._derived_lock = threading.Lock()
         self._derived_generation = 0
 
+    def _shown_letters(self) -> int:
+        """How much of a passage the steps after the first answer show the model.
+
+        A part of a table is the longest passage. Shown in half, it could lack the very row that was looked for.
+        """
+        return max(SHOWN_LETTERS, table_length(self._config.retrieval.chunk_size)) if self._config else SHOWN_LETTERS
+
     def _untrusted_directive_policy(self) -> str:
         retrieval_config = getattr(self._config, "retrieval", None)
         return getattr(retrieval_config, "untrusted_directive_policy", POLICY_WITHHOLD)
@@ -2802,7 +2809,7 @@ class Orchestrator:
             redactor.register_chunks(iteration_chunks)
 
             eval_result = await self._retrieval_evaluator.evaluate(
-                current_query, iteration_chunks, self._provider
+                current_query, iteration_chunks, self._provider, shown_letters=self._shown_letters()
             )
             retrieval_verdict = eval_result.verdict
             iteration_details["verdict"] = eval_result.verdict.value
@@ -3398,8 +3405,7 @@ class Orchestrator:
 
         def frame_flare_results(results: list) -> str:
             """Frame FLARE's added passages with the same boundary and numbering as the main context."""
-            # A part of a table is the longest passage. Shown in half, it could lack the very row that was looked for.
-            shown = max(SHOWN_LETTERS, table_length(self._config.retrieval.chunk_size))
+            shown = self._shown_letters()
             passages = []
             added = self._source_screener.screen_chunks(Gatherer._to_chunks(list(results)))
             for chunk in added:
@@ -4068,7 +4074,7 @@ For each question:
                     repair_kwargs["datamark_unverified"] = datamark_unverified
                 citation_result = await asyncio.wait_for(
                     self._citation_verifier.verify_and_repair(
-                        answer, context_chunks, self._provider, **repair_kwargs
+                        answer, context_chunks, self._provider, shown_letters=self._shown_letters(), **repair_kwargs
                     ),
                     timeout=45.0,  # Overall timeout for citation repair
                 )
@@ -4134,6 +4140,7 @@ For each question:
                     response=answer,
                     chunks=chunks,
                     provider=self._provider,
+                    shown_letters=self._shown_letters(),
                 )
                 reflection_details["self_rag"] = {
                     "relevance": critic_result.relevance.value,

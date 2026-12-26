@@ -10,6 +10,8 @@ from app.core.documents import Document
 from app.core.gatherer import EvidenceChunk
 from app.core.hybrid_retrieval import RetrievalResult
 from app.core.passages import cut_passages, repeat_table_heads, table_length
+from app.core.retrieval_evaluator import RetrievalEvaluator
+from app.core.self_rag import SelfRAGConfig, SelfRAGCritic
 
 from test_screening_enforcement import ORDINARY_TEXT, RecordingProvider, ask, build_pipeline
 
@@ -47,9 +49,18 @@ async def test_the_second_search_shows_every_row(tmp_path, monkeypatch, target):
 
 
 @pytest.mark.asyncio
-async def test_the_repair_of_a_citation_shows_every_row():
-    part, rows = a_table_part(400)
-    provider = RecordingProvider()
+@pytest.mark.parametrize("target", [400, 600])
+async def test_the_checks_after_an_answer_show_every_row(tmp_path, monkeypatch, target):
+    part, rows = a_table_part(target)
+    pipeline, *_ = build_pipeline(tmp_path, monkeypatch, [("fees", "Fees", FEES)], chunk_size=target)
+    pipeline._config.retrieval.chunk_size = target
+    shown = pipeline._shown_letters()
     chunk = EvidenceChunk(id="c1", title="Fees", snippet=part, score=1.0)
-    await CitationVerifier().verify_and_repair("The fee is 100 euros [7].", [chunk], provider)
-    assert provider.calls and all(row in str(provider.calls[0][-1]["content"]) for row in rows)
+    for step in (
+        lambda p: CitationVerifier().verify_and_repair("The fee is 100 euros [7].", [chunk], p, shown_letters=shown),
+        lambda p: RetrievalEvaluator().evaluate("What is the fee?", [chunk], p, shown_letters=shown),
+        lambda p: SelfRAGCritic(SelfRAGConfig(use_llm_critic=True)).critique("What is the fee?", "100 euros", [chunk], p, shown_letters=shown),
+    ):
+        provider = RecordingProvider()
+        await step(provider)
+        assert provider.calls and all(row in str(provider.calls[0][-1]["content"]) for row in rows)

@@ -191,6 +191,7 @@ Output ONLY the corrected answer text, nothing else."""
         provider: LLMProvider,
         *,
         datamark_unverified: bool = False,
+        shown_letters: int = SHOWN_LETTERS,
     ) -> VerificationResult:
         """Verify citations and attempt LLM-based repair if invalid.
 
@@ -199,6 +200,7 @@ Output ONLY the corrected answer text, nothing else."""
             chunks: Source evidence chunks
             provider: LLM provider for repair attempts
             datamark_unverified: Whether to Spotlighting-datamark unverified chunks
+            shown_letters: How much of each passage the model sees
 
         Returns:
             VerificationResult with repaired answer if needed
@@ -220,7 +222,7 @@ Output ONLY the corrected answer text, nothing else."""
             chunk_list = render_chunk_block(
                 chunks,
                 boundary,
-                max_chars=SHOWN_LETTERS,
+                max_chars=shown_letters,
                 datamark_unverified=datamark_unverified,
             )
 
