@@ -965,3 +965,49 @@ def test_tables_on_pages_that_do_not_follow_each_other_are_repaired(tmp_path: Pa
     for number in (1, 3):
         assert pages[number].splitlines()[2:] == ["| Rope | 11 | 12 |", "| Sail | 21 | 22 |", "| Oars | 31 | 32 |"]
     assert pages[2] == COVER.strip()
+
+
+def _read_field(monkeypatch, label, value, *, paint="", retained=False):
+    writer = PdfWriter()
+    typed_page(writer, "Supply request")
+    lines = ["Order 1 for the harbour office", "Delivery is scheduled for Friday.", label, *value.splitlines(), "Express shipping to Dover"]
+    stream = DecodedStreamObject()
+    stream.set_data("".join(
+        f"q BT /F1 11 Tf {88 if i == 3 else 54} {600 - 18 * i} Td {paint if i == 3 else ''} ({line}) Tj ET Q\n"
+        for i, line in enumerate(lines)
+    ).encode())
+    writer.pages[0][NameObject("/Contents")] = writer._add_object(stream)
+    buf = io.BytesIO()
+    writer.write(buf)
+    given = " ".join(lines if retained else lines[:3] + lines[4:])
+    monkeypatch.setattr("app.core.ingest.resolve_darkline_binary", lambda: "darkline")
+    monkeypatch.setattr("app.core.ingest.read_pdf_with_darkline", lambda *args, **kwargs: {1: given})
+    return extract_pdf(buf.getvalue())
+
+
+@pytest.mark.parametrize(("label", "value"), [
+    ("Number of boxes requested", "1"), ("Quantity:", "17"), ("Seats requested", "2"),
+    ("No. of guests", "3"), ("Units needed", "42"), ("Delivery code:", "007"),
+])
+def test_a_missing_answer_stays_beside_its_label(monkeypatch, label, value):
+    text, meta, pages = _read_field(monkeypatch, label, value)
+    assert meta["extraction_engine"] == "pypdf"
+    assert f"{label}\n{value}\nExpress shipping" in text == pages[0].text
+
+
+@pytest.mark.parametrize("paint", ["3 Tr", "1 g", "1 1 1 rg", "0 0 0 0 k"])
+def test_invisible_or_white_digits_do_not_switch_readers(monkeypatch, paint):
+    text, meta, _ = _read_field(monkeypatch, "Quantity:", "1", paint=paint)
+    assert meta["extraction_engine"] == "darkline"
+    assert "Quantity: Express shipping" in text
+
+
+def test_keep_darkline_when_the_answer_is_present_or_the_number_has_no_label(monkeypatch):
+    for label, retained in [("Quantity:", True), ("The harbour office", False)]:
+        _, meta, _ = _read_field(monkeypatch, label, "1", retained=retained)
+        assert meta["extraction_engine"] == "darkline"
+
+
+def test_keep_darkline_for_a_run_of_numbers_below_a_label(monkeypatch):
+    _, meta, _ = _read_field(monkeypatch, "For input:", "222\n22\n21\n11")
+    assert meta["extraction_engine"] == "darkline"

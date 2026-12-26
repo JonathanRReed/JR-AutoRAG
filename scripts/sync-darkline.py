@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download and verify darkline 1.5.14 into the app's data/tools folder."""
+"""Download and verify darkline 1.5.14 into the app's data/tools folder. With --scans also its models for scanned pages."""
 
 from __future__ import annotations
 
@@ -141,9 +141,36 @@ def sync_darkline(*, system: str | None = None, machine: str | None = None, data
     return 0
 
 
+def sync_scan_models(*, data_dir: Path | None = None) -> int:
+    """The models that read scanned pages, 46 MB, each checked against its pinned SHA-256."""
+    darkline = _load_darkline_module()
+    folder = darkline.scan_models_folder((data_dir or _target_data_dir()) / "tools")
+    for name, (model, settings) in darkline.SCAN_MODELS.items():
+        for ending, checksum in ((".onnx", model), (".yml", settings)):  # Python 3.9, which macOS brings, runs this.
+            target = folder / name / f"inference{ending}"
+            if target.is_file() and darkline.sha256_file(target) == checksum:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            staged = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+            try:
+                print(f"Downloading {name}{ending}...")
+                found = _download_with_sha256(f"{darkline.SCAN_MODELS_BASE}{name}{ending}", staged)
+                if found != checksum:
+                    print(f"Checksum mismatch for {name}{ending}: expected {checksum}, got {found}.", file=sys.stderr)
+                    return 1
+                os.replace(staged, target)
+            finally:
+                staged.unlink(missing_ok=True)
+    print(f"The models for scanned pages are in {folder}. Choose Darkline for scanned pages in Settings to use them.")
+    return 0
+
+
 def main() -> int:
     try:
-        return sync_darkline()
+        code = sync_darkline()
+        if code == 0 and "--scans" in sys.argv[1:] and platform.system().lower() != "windows":
+            code = sync_scan_models()
+        return code
     except Exception as exc:
         print(f"Failed to install darkline: {exc}", file=sys.stderr)
         return 1

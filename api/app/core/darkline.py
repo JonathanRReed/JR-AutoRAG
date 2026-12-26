@@ -20,6 +20,7 @@ import tempfile
 import time
 import unicodedata
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -127,6 +128,23 @@ DARKLINE_RELEASES: dict[tuple[str, str], DarklineRelease] = {
     ),
 }
 
+# PaddlePaddle's text recognition, Apache-2.0, as the makers of darkline publish it. 46 MB. Name: checksums of the model
+# and of its settings. darkline finds them as NAME/inference.onnx and NAME/inference.yml.
+SCAN_MODELS_VERSION = "ocr-models-source-1.0.0"
+SCAN_MODELS_BASE = f"https://github.com/anomalyco/darkline/releases/download/{SCAN_MODELS_VERSION}/"
+SCAN_MODELS = {
+    "PP-OCRv6_small_det": ("d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e", "193f435274bf9f0b5f71a929bbfbcf148282df7e633b34e7c373e8f44741b516"),
+    "PP-OCRv6_small_rec": ("5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634", "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1"),
+    "arabic_PP-OCRv5_mobile_rec": ("799113ebf267fbe742deb99eb36e8d42c9ddc5291ceacf92add41b4d52a59110", "21368419e6c016c31db55d316d59e11c128e1913e6e6fe10287084710043d3a6"),
+    "PP-LCNet_x1_0_doc_ori": ("af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92", "9e195eb729a8173588cd0e8a852c8b373aa606e79e77b4ac7d8346f5426caf26"),
+}
+# The first call recognises the words and says how sure it is of each. The second makes the text of the page from what the
+# first one left in the folder they share.
+_SCAN_WORDS_ARGUMENTS = ("ocr", "--json", "--force", "--engine", "paddle")
+_SCAN_TEXT_ARGUMENTS = (
+    "export", "--to", "md", "--ocr", "force", "--engine", "paddle", "--images", "none", "--page-markers", "--json",
+)
+
 _ARCH_ALIASES = {
     "arm64": "arm64",
     "aarch64": "aarch64",
@@ -187,12 +205,16 @@ def _log_once(key: str, message: str, *args: object) -> None:
 
 
 def _verify_managed_binary(path: Path, expected_sha256: str) -> bool:
+    return os.access(path, os.X_OK) and _has_checksum(path, expected_sha256, "the built-in PDF reader")
+
+
+def _has_checksum(path: Path, expected_sha256: str, instead: str) -> bool:
     try:
         resolved = path.resolve(strict=True)
         stat_result = resolved.stat()
     except OSError:
         return False
-    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+    if not resolved.is_file():
         return False
     cache_key = (
         str(resolved),
@@ -215,9 +237,10 @@ def _verify_managed_binary(path: Path, expected_sha256: str) -> bool:
     if not ok:
         _log_once(
             f"bad_checksum:{resolved}:{stat_result.st_mtime_ns}",
-            "Darkline at %s did not match the expected %s checksum; using the built-in PDF reader",
+            "Darkline at %s did not match the expected %s checksum; using %s",
             resolved,
             DARKLINE_VERSION,
+            instead,
         )
     return ok
 
@@ -258,6 +281,57 @@ def resolve_darkline_binary() -> Path | None:
     return managed.resolve()
 
 
+def scan_models_folder(tools: Path | None = None) -> Path:
+    return (tools or default_darkline_path().parent) / f"darkline-{SCAN_MODELS_VERSION}"
+
+
+def scan_reader_installed() -> bool:
+    """True when darkline and its models for scanned pages are here and are the ones we know."""
+    folder = scan_models_folder()
+    return resolve_darkline_binary() is not None and all(
+        _has_checksum(folder / name / file, checksum, "Tesseract for scanned pages")
+        for name, checksums in SCAN_MODELS.items()
+        for file, checksum in zip(("inference.onnx", "inference.yml"), checksums, strict=True)
+    )
+
+
+def read_scan_with_darkline(pdf_path: Path, page: int, *, timeout: float) -> tuple[str, float]:
+    """The text of one scanned page as Markdown, and how sure the reader is of it (0 to 1). Raises when it could not be read."""
+    binary = resolve_darkline_binary()
+    if binary is None:
+        raise RuntimeError("darkline is not installed")
+    until = time.monotonic() + timeout
+    models = ("--models", str(scan_models_folder().resolve()), "--pages", str(page))
+    with tempfile.TemporaryDirectory(prefix="jr-darkline-") as folder:
+
+        def run(arguments: tuple[str, ...]) -> bytes:
+            raw = _run_darkline_process(
+                binary,
+                pdf_path,
+                timeout=max(0.0, until - time.monotonic()),
+                max_output_bytes=DARKLINE_MAX_OUTPUT_BYTES,
+                arguments=(*arguments, *models),
+                instead="using Tesseract for this page",
+                folder=folder,
+            )
+            if raw is None:
+                raise TimeoutError("darkline page timeout") if time.monotonic() >= until else RuntimeError("darkline failed")
+            return raw
+
+        sure = _certainty(run(_SCAN_WORDS_ARGUMENTS))
+        pages = parse_darkline_json(run(_SCAN_TEXT_ARGUMENTS), unmapped_out=set())
+    if pages is None:
+        raise RuntimeError("darkline gave no usable output")
+    return pages.get(page, ""), sure
+
+
+def _certainty(raw: bytes) -> float:
+    """The mean certainty of the words, by their letters."""
+    words = [word for line in json.loads(raw)["lines"] for word in line["words"]]
+    letters = sum(len(word["text"]) for word in words)
+    return sum(len(word["text"]) * float(word["confidence"]) for word in words) / letters if letters else 0.0
+
+
 def _clean_env(work_dir: str) -> dict[str, str]:
     return {
         "PATH": "/usr/bin:/bin",
@@ -293,9 +367,10 @@ def _run_darkline_process(
     max_output_bytes: int,
     arguments: tuple[str, ...] = _READ_ARGUMENTS,
     instead: str = "using the built-in PDF reader",
+    folder: str | None = None,
 ) -> bytes | None:
     cmd = [str(binary.resolve()), *arguments, str(pdf_path.resolve())]
-    with tempfile.TemporaryDirectory(prefix="jr-darkline-") as work_dir:
+    with nullcontext(folder) if folder else tempfile.TemporaryDirectory(prefix="jr-darkline-") as work_dir:
         proc: subprocess.Popen[bytes] | None = None
         selector: selectors.BaseSelector | None = None
         try:
