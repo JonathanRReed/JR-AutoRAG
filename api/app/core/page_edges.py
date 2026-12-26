@@ -66,6 +66,8 @@ _HEAD_AND_NUMBER_RE = re.compile(r"\D+[^|]*\|\s*(\d{1,3})")
 # A page with fewer letters may be an invoice or a short letter, whatever number stands on it.
 _FULL_PAGE = 1000
 _TITLE_LETTERS = 12
+# Running heads stand beside every passage of the file in the search.
+_LONGEST_LEAD = 200
 _LINK_TARGET_RE = re.compile(r"\]\([^)\s]*\)")
 _GROUP_RE = re.compile(r"Page(s?) \d[\d, -]*:")
 _FEWEST_HEAD_LETTERS = 4
@@ -393,11 +395,10 @@ def _listed(moved: list[tuple[int, list[str]]], count: int) -> str:
 
 
 def list_of_edges(text: str, count: int) -> tuple[int, str]:
-    """Where the list starts in the stored text of a file with so many pages, and a running head from it.
+    """Where the list starts in the stored text of a file with so many pages, and the running heads of the whole file.
 
-    That is the first line on more than half of the pages: the heads of chapters, or of two documents in one file, say
-    nothing about the whole. Left and right pages may each have their own, and then both count. In a file of one page
-    it has to look like a name.
+    Those stand on more than half of all pages, or of the left or the right ones: the heads of chapters, or of two
+    documents in one file, say nothing about the whole. In a file of one page there is one, and it has to look like a name.
     """
     at = text.rfind(EDGE_LIST_TITLE) if count else -1
     title, *groups = text[at:].split("\n\n") if at >= 0 else [""]
@@ -424,16 +425,18 @@ def list_of_edges(text: str, count: int) -> tuple[int, str]:
         changes = len({tuple(_NUMBER_RE.findall(line)) for line in same}) > 1
         return re.sub(r"^\d{1,3}[\s|]+|[\s|]+\d{1,3}$", "", same[0]) if changes else same[0]
 
-    left_and_right = [sum(1 << page for page in range(first, count + 1, 2)) for first in (1, 2)]
-    on_one_side: dict[int, str] = {}
+    left_and_right = [sum(1 << page for page in range(first, count + 1, 2)) for first in (1, 2)] if count > 2 else []
+    of_the_file: list[str] = []
+    letters = 0
     for seen, same in heads.values():
-        side = next((side for side in left_and_right if count > 2 and seen & side == seen), None)
-        if side is not None:
-            if seen.bit_count() > 1 and 2 * seen.bit_count() > side.bit_count():
-                on_one_side.setdefault(side, name(same))
-        elif 2 * seen.bit_count() > count and (count > 1 or not re.search(r"\d|[.!?]$", same[0])):
-            return at, name(same)
-    return at, "\n".join(on_one_side.values())
+        side = next((side.bit_count() for side in left_and_right if seen.bit_count() > 1 and seen & side == seen), count)
+        if 2 * seen.bit_count() > side and (count > 1 or not (of_the_file or re.search(r"\d|[.!?]$", same[0]))):
+            line = name(same)
+            letters += len(line)
+            if of_the_file and letters > _LONGEST_LEAD:
+                break
+            of_the_file.append(line)
+    return at, "\n".join(of_the_file)
 
 
 def _page_bits(ranges: str, count: int) -> int:
