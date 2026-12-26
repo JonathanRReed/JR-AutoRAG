@@ -10,11 +10,8 @@ const about = (seconds: number | null) => {
   return `It takes about ${minutes} ${minutes === 1 ? "minute" : "minutes"}.`;
 };
 
-/** A request that fails sooner was refused or ended in an error the browser hides. No rebuild is running then. */
-const REFUSED_WITHIN_MS = 3_000;
-
 /** Offers one rebuild when an older version made the search index. Nothing starts by itself. */
-export function OlderIndexNote({ baseUrl, apiKey, onRebuilt }: { baseUrl: string; apiKey: string; onRebuilt?: () => void }) {
+export function OlderIndexNote({ baseUrl, apiKey, isConnected, onRebuilt }: { baseUrl: string; apiKey: string; isConnected: boolean; onRebuilt?: () => void }) {
   const [seconds, setSeconds] = useState<number | null>(null);
   const [state, setState] = useState<"hidden" | "offered" | "working" | "done" | "unsure">("hidden");
   const [problem, setProblem] = useState("");
@@ -22,18 +19,19 @@ export function OlderIndexNote({ baseUrl, apiKey, onRebuilt }: { baseUrl: string
   const dismissedKey = `jr-autorag:older-index-dismissed:${baseUrl}`;
 
   useEffect(() => {
-    if (localStorage.getItem(dismissedKey)) return;
+    if (!isConnected || localStorage.getItem(dismissedKey)) return;
     const ended = new AbortController();
     fetch(buildApiUrl(baseUrl, "/api/cache/older-index"), { headers, signal: ended.signal })
       .then(answer => (answer.ok ? answer.json() : null))
       .then((found: { older?: boolean; rebuild_seconds?: number | null } | null) => {
         if (ended.signal.aborted || found?.older !== true) return;
         setSeconds(found.rebuild_seconds ?? null);
-        setState("offered");
+        // After a reconnect a rebuild may be running, or its end unknown. Neither is offered again.
+        setState(now => (now === "hidden" ? "offered" : now));
       })
       .catch(() => {}); // An older API has no such route.
     return () => ended.abort();
-  }, [baseUrl, headers, dismissedKey]);
+  }, [baseUrl, headers, dismissedKey, isConnected]);
 
   const dismiss = () => {
     localStorage.setItem(dismissedKey, "1");
@@ -51,16 +49,10 @@ export function OlderIndexNote({ baseUrl, apiKey, onRebuilt }: { baseUrl: string
     if (state === "working") return;
     setState("working");
     setProblem("");
-    const started = Date.now();
     const answer = await fetch(buildApiUrl(baseUrl, "/api/cache/rebuild"), { method: "POST", headers }).catch(() => null);
     if (answer?.ok) {
       setState("done");
       onRebuilt?.();
-      return;
-    }
-    if (!answer && Date.now() - started < REFUSED_WITHIN_MS) {
-      setProblem("The app gave no answer. Check that it is still running, or look into its log.");
-      setState("offered");
       return;
     }
     // The request ended, the work may not have. A second press would do all of it again.
@@ -79,7 +71,7 @@ export function OlderIndexNote({ baseUrl, apiKey, onRebuilt }: { baseUrl: string
         <p role="status" ref={outcome} tabIndex={-1} className={over ? "outline-none" : "sr-only"}>
           {state === "working" && "Rebuilding your library."}
           {state === "done" && "Your library is rebuilt."}
-          {state === "unsure" && "The app did not answer in time. Your library may still be being rebuilt, and questions find it again when that is done. Reload this page later: if a rebuild is still needed, this note comes back."}
+          {state === "unsure" && "The app gave no answer. If it is still running, your library may still be being rebuilt, and questions find it again when that is done. Reload this page later: if a rebuild is still needed, this note comes back."}
         </p>
         {!over && (
           <>
