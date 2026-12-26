@@ -482,6 +482,7 @@ export function ProviderConfig({
             {config?.ingest?.ocr?.scan_reader && (
               <ScanReaderSetting
                 reader={config.ingest.ocr.scan_reader}
+                policy={config.ingest.ocr.policy}
                 apiBaseUrl={apiBaseUrl}
                 apiKey={apiKey}
                 onChange={value => {

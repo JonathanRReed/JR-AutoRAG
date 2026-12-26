@@ -985,7 +985,7 @@ class IngestPipeline:
         if pdf_pages is not None:
             pdf_pages.extend(pages)
 
-        if any("darkline" in page.engine.split(",") for page in pages):
+        if any({"darkline", "darkline-scan"}.intersection(page.engine.split(",")) for page in pages):
             text = "\n\n".join(page.text for page in pages if page.text)
         else:
             text = "\n".join(page.text for page in pages)

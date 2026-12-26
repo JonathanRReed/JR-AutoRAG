@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
 import { Label } from "@/components/ui/label";
 import { buildApiUrl } from "@/lib/api-url";
+import type { OCRPolicy } from "@/types";
 
 type Reader = "tesseract" | "darkline";
 
 /** Lets Darkline read scanned pages instead of Tesseract. Its models are fetched by a command, never by the app. */
-export function ScanReaderSetting({ reader, apiBaseUrl, apiKey, onChange }: {
+export function ScanReaderSetting({ reader, policy, apiBaseUrl, apiKey, onChange }: {
   reader: Reader;
+  policy: OCRPolicy;
   apiBaseUrl: string;
   apiKey: string;
   onChange: (value: Reader) => void;
@@ -28,6 +30,8 @@ export function ScanReaderSetting({ reader, apiBaseUrl, apiKey, onChange }: {
         <Label htmlFor="scanReader" className="text-sm font-medium text-foreground">Read scanned pages with Darkline</Label>
         <p id="scanReaderHelp" className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
           It reads clean scans and small print better than Tesseract, but not old or faded pages. It can take two to three times as long on a small computer, and about 1.3 GB of memory while it reads. Tesseract still takes the pages that Darkline can&apos;t read.
+          {policy === "off" && <> Reading of scanned pages is switched off now, so this has no effect.</>}
+          {policy === "vision_model" && <> A vision model reads scanned pages now, so this has no effect.</>}
           {installed === false && <> Its models are not on this computer yet, so Tesseract reads every page. To get them (46 MB), run <code className="font-mono">bun run pdf:sync --scans</code>.</>}
         </p>
       </div>

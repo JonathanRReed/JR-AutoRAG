@@ -22,7 +22,16 @@ import httpx
 
 from ..schemas.config import OCRPolicy, OCRSettings, ProviderConfig, is_local_provider_url
 from .darkline import read_scan_with_darkline, scan_reader_installed
-from .pdf_pages import USABLE_WITHOUT_A_SCORE, PdfPage, is_garbled, needs_ocr, readable_characters, text_score
+from .pdf_pages import (
+    RELIABLE_CONFIDENCE,
+    RELIABLE_OCR_CONFIDENCE,
+    USABLE_WITHOUT_A_SCORE,
+    PdfPage,
+    is_garbled,
+    needs_ocr,
+    readable_characters,
+    text_score,
+)
 from .providers import bearer, resolve_provider_api_key
 
 logger = logging.getLogger(__name__)
@@ -672,8 +681,9 @@ class OCRRouter:
             and typed >= self._settings.min_characters
             and text_score(page.text) >= best.confidence
         )
+        sure = best.confidence >= RELIABLE_CONFIDENCE.get(best.engine, RELIABLE_OCR_CONFIDENCE)
         # Typed characters are exact. Give them up only for clearly more text.
-        if found and not prefer_typed and (not typed or (best.confidence >= 0.5 and found >= typed * 1.5)):
+        if found and not prefer_typed and (not typed or (sure and found >= typed * 1.5)):
             page.text, page.state = best.text, "ocr"
             page.confidence, page.engine = best.confidence, best.engine
         elif not typed:

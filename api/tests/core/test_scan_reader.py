@@ -9,15 +9,18 @@ import json
 import sys
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
 from pypdf import PdfReader
 
 from app.core import darkline, ocr, paths
+from app.core.ingest import IngestPipeline
 from app.core.ocr import OCRPage, OCRRouter
-from app.core.pdf_pages import is_unread, look_at_pages
-from app.schemas.config import OCRPolicy, OCRSettings
+from app.core.passages import table_spans
+from app.core.pdf_pages import PdfPage, is_unread, look_at_pages
+from app.schemas.config import AppConfig, OCRPolicy, OCRSettings
 
 TEXT = "The harbour opens at six and the fee is 130 euros for each night. " * 3
 
@@ -121,6 +124,31 @@ def test_a_page_it_only_guessed_at_is_named_unread(monkeypatch, tmp_path, tesser
     install(monkeypatch, tmp_path, certainty=0.7)
     page, = read(scans(1), scan_reader="darkline")
     assert page.engine == "darkline-scan" and is_unread(page)
+
+
+@pytest.mark.parametrize(("certainty", "engine"), [(0.7, "pypdf"), (0.95, "darkline-scan")])
+def test_a_typed_line_gives_way_only_to_words_it_was_sure_of(monkeypatch, tmp_path, tesseract, certainty, engine):
+    install(monkeypatch, tmp_path, certainty=certainty)
+    typed = "Received by the harbour office on 4 May 2024 and filed there under number 118."
+    page = PdfPage(1, typed, picture_pixels=850 * 1100)
+    OCRRouter(OCRSettings(scan_reader="darkline")).read(scans(1), [page])
+    assert page.engine == engine and (page.text == typed) == (engine == "pypdf")
+    assert is_unread(page) == (engine == "pypdf")
+
+
+def test_a_guess_beside_a_typed_table_is_named_unread():
+    for engine, least in (("darkline,darkline-scan", 0.9), ("darkline,tesseract", 0.5)):
+        assert is_unread(PdfPage(1, TEXT, state="ocr", confidence=least - 0.01, engine=engine))
+        assert not is_unread(PdfPage(1, TEXT, state="ocr", confidence=least, engine=engine))
+
+
+def test_tables_on_two_scanned_pages_stay_two(monkeypatch, tmp_path, tesseract):
+    install(monkeypatch, tmp_path, words="| Boat | Crew |\n| --- | --- |\n| Anna | 4 |\n| Berta | 5 |")
+    settings = AppConfig()
+    settings.ingest.ocr.scan_reader = "darkline"
+    pipeline = IngestPipeline(Mock(), Mock(), config_getter=lambda: settings)
+    text, _ = pipeline._extract_pdf_with_routing(scans(2))
+    assert len(table_spans(text, 0, len(text))) == 2
 
 
 def test_a_file_too_long_for_its_pace_goes_on_with_tesseract(monkeypatch, tmp_path, tesseract):
