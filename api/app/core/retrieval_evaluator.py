@@ -537,6 +537,7 @@ INCORRECT means the context is irrelevant to the query."""
             trimmed_chunks += 1
             trimmed_sentences += len(selected)
             chunk.snippet = join_selected_sentences((index, sentences[index]) for index, _ in selected)
+            chunk.trimmed = True
         return {
             "trimmed_chunks": trimmed_chunks,
             "trimmed_sentences": trimmed_sentences,

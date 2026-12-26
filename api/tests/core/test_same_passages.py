@@ -226,13 +226,45 @@ def test_a_gap_marked_before_compression_is_counted_once():
     assert [p["body"] for p in result.passages] == ["Orion opens. … Orion closes.", "Orion flies."]
 
 
-@pytest.mark.parametrize("before", ["", "- ", "… ", "… - ", "* ", "**"])
-def test_a_contradiction_is_seen_whatever_stands_before_the_sentence(before):
+@pytest.mark.parametrize("before", ["", "- ", "* ", "**", "Weather was rainy. ", "Weather was rainy.\n- "])
+@pytest.mark.parametrize("claim, denial", [
+    ("Orion launch is approved today.", "Orion launch is not approved today."),
+    ("Orion is approved.", "Orion is not approved."),
+])
+def test_a_chosen_sentence_reaches_the_search_for_contradictions(before, claim, denial):
     from app.core.conflict_detector import ConflictDetector
 
-    result = ConflictDetector().detect([
-        EvidenceChunk("a", "Flight", f"Venus returns on Friday. {before}Orion launch is approved today.", 1),
-        EvidenceChunk("b", "Station", "Orion launch is not approved today.", 1),
-    ])
-    assert result.has_conflicts
-    assert result.conflicts[0][0] == "Orion launch is approved today."
+    chunks = [
+        EvidenceChunk("a", "Flight", f"Venus returns on Friday. {before}{claim}", 1),
+        EvidenceChunk("b", "Station", denial, 1),
+    ]
+    RetrievalEvaluator().filter_relevant_sentences("Is the Orion launch approved on Friday when Venus returns?", chunks)
+    result = ConflictDetector().detect(chunks)
+    assert result.has_conflicts and "\u2026" not in result.conflicts[0][0]
+
+
+def test_an_untrimmed_price_list_is_no_contradiction():
+    from app.core.conflict_detector import ConflictDetector
+
+    assert not ConflictDetector().detect([
+        EvidenceChunk("a", "Adults", "- Orion adult tickets cost $20 per person.", 1),
+        EvidenceChunk("b", "Children", "- Orion child tickets cost $10 per person.", 1),
+    ]).has_conflicts
+
+
+def test_packing_a_long_passage_stays_quick(monkeypatch):
+    from app.core import compression
+
+    joined = 0
+    join = compression.join_selected_sentences
+
+    def counting(selected):
+        nonlocal joined
+        selected = list(selected)
+        joined += len(selected)
+        return join(selected)
+
+    monkeypatch.setattr(compression, "join_selected_sentences", counting)
+    chunk = EvidenceChunk("id", "Log", " ".join(f"Orion {n} opens." for n in range(400)), 1)
+    result = ContextCompressor().compress_extractive([chunk], "Orion", max_tokens=5000)
+    assert result.passages[0]["body"] == chunk.snippet and joined < 400 * 6

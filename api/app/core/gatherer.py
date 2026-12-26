@@ -30,6 +30,8 @@ class EvidenceChunk:
     # Original retrieved body, before query-specific trimming.
     # Only novelty checks read this metadata; generated context uses snippet.
     novelty_text: str | None = None
+    # The snippet holds only sentences chosen for the question.
+    trimmed: bool = False
     # Trust level of the source document, set by source screening.
     trust_level: str = "unverified"
     # Text derived from several documents (a graph community summary) lists
