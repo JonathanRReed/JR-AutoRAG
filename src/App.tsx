@@ -1818,6 +1818,7 @@ export function App() {
                 role: "assistant",
                 content: event.data.answer,
                 screening_proof: event.data.screening_proof ?? null,
+                ...(event.data.metrics?.mode === "index_rebuilding" ? { not_searched: true } : {}),
                 ...(event.data.history_sent === false
                   ? { history_not_sent: event.data.history_not_sent_reason ?? "no_generation_call" }
                   : {}),

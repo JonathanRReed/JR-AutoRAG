@@ -2343,10 +2343,9 @@ def test_concurrent_upload_scan_delete_and_query(isolated_env, tmp_path, vectors
 
     from test_adding_files import Vectors
     from test_answer_confidence import FakeProvider
+    from uploads_ready import wait_until_ready
 
     from app.core.documents import DocumentStore
-    from app.core.ingest import _INDEX_EXECUTOR, _READING_EXECUTOR
-
     client, container, _, _ = isolated_env
     engine = container.retrieval_engine
     assert engine.wait_for_models(5)
@@ -2408,8 +2407,7 @@ def test_concurrent_upload_scan_delete_and_query(isolated_env, tmp_path, vectors
             expected[f"added{i}.txt"] = f"addedword{i} is filed."
             expected[f"watch{i}.txt"] = f"currentword{i} is now filed."
 
-    for executor in (_INDEX_EXECUTOR, _READING_EXECUTOR):
-        executor.submit(int).result(5)
+    wait_until_ready(container, *(doc.id for doc in container.document_store.list()))
     assert client.get("/documents/unread").json() == []
     listing = client.get("/documents").json()
     assert {doc["title"]: doc["chunk_count"] for doc in listing} == dict.fromkeys(expected, 1)

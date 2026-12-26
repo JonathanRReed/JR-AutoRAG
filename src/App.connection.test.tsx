@@ -2806,6 +2806,25 @@ test("Ask reports when the search model could not read the question", async () =
   expect(container.textContent).toContain("Search used keywords only");
 });
 
+test("an answer given during a rebuild of the index does not say that evidence is missing", async () => {
+  storeSessionKey(GOOD_KEY);
+  serverA.docs = [{ id: "old", title: "Old", text: "", metadata: { processing_status: "ready" } }];
+  const result = (metrics: object) => [{ type: "result", data: {
+    answer: "The search index is being rebuilt.", chunks: [], sources: [], trace_id: "t", metrics, steps: [],
+  } }];
+  serverA.streamEvents = result({ mode: "index_rebuilding" });
+  await mount();
+  await askQuestion("Where is the crane?");
+  expect(container.textContent).toContain("Not searched");
+  expect(container.textContent).not.toContain("No evidence");
+  expect(container.textContent).not.toContain("Evidence is not strong enough");
+  serverA.streamEvents = result({}).map(event => ({ ...event, data: { ...event.data, history_turns_withheld: [1] } }));
+  await askQuestion("Where is the lamp?");
+  expect(container.textContent).toContain("No evidence");
+  // The server left the notice out, for a reason of its own.
+  expect(container.querySelector('[data-testid="history-not-sent"]')).toBeNull();
+});
+
 test("a new document can be asked about while the search model reads it, and the page says so", async () => {
   const poll = controlDocumentPoll();
   storeSessionKey(GOOD_KEY);
