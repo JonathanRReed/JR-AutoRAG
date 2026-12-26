@@ -1377,3 +1377,15 @@ def test_a_pdf_has_whole_words_in_its_text_and_on_its_pages():
     text, _ = IngestPipeline(Mock(), Mock())._extract_text_with_metadata(content, {"filename": "file.pdf", "ocr_policy": "off"}, pages)
     assert "old brick laboratory\nbehind the mill" in text
     assert text == pages[0].text
+
+
+def test_readable_page_needs_no_character_count_to_check_the_font(monkeypatch):
+    from app.core import pdf_pages
+
+    def unexpected(text):
+        pytest.fail("One readable letter is enough")
+
+    monkeypatch.setattr(pdf_pages, "readable_characters", unexpected)
+    assert not is_garbled("a" + "\x85" + "bcd")
+    assert is_garbled("a" + "\x85" + "bc")
+    assert not is_garbled("The harbour office opens at nine.")

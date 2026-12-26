@@ -542,6 +542,22 @@ def test_one_known_passage_that_fails_now_does_not_put_the_blame_on_the_model(co
     assert not container.exam.unfinished()
 
 
+def test_an_exam_asked_for_right_after_an_upload_says_that_it_is_still_read(container, model):
+    from app.core.documents import Document
+
+    store = container.document_store
+    late = Document(id="late", title="Late", text=made_up(90), metadata={"processing_status": "searchable"})
+    store.upsert(late)
+    container.retrieval_engine.build()
+    assert "still being read" in wait(container.exam.build(5)).message
+    fill(container, 1, facts=1)
+    assert "still being read" in finish(container.exam.build(60)).message
+    store.delete("late")
+    assert "add documents" in finish(container.exam.build(60)).message
+    store.delete("doc000")
+    assert wait(container.exam.build(5)).message == "There are no documents the exam can use yet."
+
+
 def test_new_text_in_the_place_of_a_passage_without_reply_gets_its_turn(container, model, monkeypatch):
     old, new = (made_up(n, facts=1) for n in (0, 1))
     size = max(len(old), len(new))

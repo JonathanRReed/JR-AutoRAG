@@ -431,6 +431,21 @@ describe("T08-V1: EnterpriseStatusPanel scan timeout", () => {
   });
 });
 
+describe("DocumentReaderDrawer passages", () => {
+  test("a file that is still being read has no count yet", async () => {
+    const drawer = (doc: object) =>
+      createElement(DocumentReaderDrawer, {
+        document: { id: "doc-1", title: "Handbook", text: "Text.", metadata: {}, ...doc },
+        baseUrl: API, onClose: () => {}, onAskAboutDocument: () => {},
+      });
+    await mount(drawer({ metadata: { processing_status: "processing" }, chunk_count: null }));
+    expect(box.textContent).toContain("still being read");
+    expect(box.textContent).not.toContain("0 chunks");
+    await mount(drawer({ metadata: { processing_status: "ready" }, chunk_count: 1 }));
+    expect(box.textContent).toContain("1 chunk");
+  });
+});
+
 describe("T10-V1: DocumentReaderDrawer preview timeout", () => {
   test("preview timeout stops the loading spinner and says the server may still be working", async () => {
     const doc = { id: "doc-1", title: "Handbook", text: "Document body text.", metadata: {}, chunk_count: 1 };

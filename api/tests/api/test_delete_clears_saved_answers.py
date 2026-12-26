@@ -459,3 +459,26 @@ def test_deleting_a_document_leaves_evaluation_runs_and_reports_as_they_were(env
 
     assert store._path.read_bytes() == runs_before
     assert (_report_dir() / "run-1.json").read_bytes() == report_before
+
+
+def test_a_deferred_checkpoint_does_not_interrupt_delete_cleanup(env, monkeypatch):
+    import sqlite3
+
+    client, container = env
+    marker = _setup(client, container, "one")
+    traces = _save_answers(container, marker)
+    store = container.document_store
+    revision = store.get_revision()
+
+    def busy():
+        raise sqlite3.OperationalError("database table is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_checkpoint", busy)
+        _delete(client, container, "one")
+    assert store.get_revision() != revision
+    assert store.get_by_title("Gone memo") is None
+    assert all(marker not in chunk.text for _, chunk in container.retrieval_engine.get_chunk_records())
+    assert json.loads(traces.read_text()) == []
+    assert container.orchestrator.get_trace_bundle() is None
+    assert _own_log_files() == []

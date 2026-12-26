@@ -388,7 +388,7 @@ def find_tables(words: Sequence[Word], size: float | None = None, depth: int = 0
         while len(band[-1].pieces) < 2:
             band.pop()
         if sum(len(row.pieces) >= 2 for row in band) >= 3:
-            found += _table_in(band, rows[:i][-1:] + rows[j:][:1], size, depth)
+            found += _table_in(band, rows[max(0, i - 1):i] + rows[j:j + 1], size, depth)
         i = j
     return found
 
@@ -559,26 +559,30 @@ def repair_tables(
 
     A page that is not done when the time is up stays as it was, too.
     """
-    if not markdown or not 6 <= len(words) <= _MOST_WORDS:
+    if not markdown or not 6 <= len(words) <= _MOST_WORDS or time.monotonic() > until:
         return markdown
     words = [word for word in words if word.right > word.left and word.bottom > word.top]
     if len({round(word.top) for word in words}) > _MOST_ROWS or len(words) < 6:
         return markdown
+    size = _letter_height(words)
+    tables = find_tables(words, size)
+    if not tables and not areas:
+        return markdown
     blocks = _blocks(markdown)
-    letters = [Counter(_block_letters(block)) for block in blocks]
-    places = _Places(words)
+    letters = [_block_letters(block) for block in blocks]
+    places = _Places(words) if tables else None
     known: list[set[int] | None] = []
     ruled: set[int] = set()
     waiting = list(areas)
-    size = _letter_height(words)
     within = _finder(words, size)
     for k, block in enumerate(blocks):
         if time.monotonic() > until:
             return markdown
         there: set[int] | None = None
         if _is_table(block):
+            counts = Counter(letters[k])
             for area in waiting:
-                there = _words_of(area, letters[k], within)
+                there = _words_of(area, counts, within)
                 if there:
                     waiting.remove(area)
                     if area.ruled:
@@ -586,14 +590,14 @@ def repair_tables(
                     break
             else:
                 ruled.add(k)  # A table whose words we cannot place stays.
-        elif not block[0].lstrip().startswith("```"):
-            place = places.of(_block_letters(block))
+        elif places and not block[0].lstrip().startswith("```"):
+            place = places.of(letters[k])
             there = set(place) if place else None
         known.append(there)
 
     done: set[int] = set()
-    index = {id(word): i for i, word in enumerate(words)}
-    for table, table_words in find_tables(words, size):
+    index = {id(word): i for i, word in enumerate(words)} if tables else {}
+    for table, table_words in tables:
         if time.monotonic() > until:
             return markdown
         inside = {index[id(word)] for word in table_words}
@@ -629,7 +633,7 @@ def repair_tables(
         if below:
             lines += ["", *_lines_of(below, size)]
         # It goes where most of it stood. A lone number far above it may be one of its cells.
-        place = max(touched, key=lambda k: letters[k].total())
+        place = max(touched, key=lambda k: len(letters[k]))
         for k in touched:
             blocks[k] = lines if k == place else []
         done.update(touched)
@@ -666,25 +670,33 @@ def _numbers(value: Any) -> tuple[float, float, float, float] | None:
     return float(value[0]), float(value[1]), float(value[2]), float(value[3])
 
 
-def parse_words(raw: bytes) -> dict[int, list[Word]]:
+def parse_words(raw: bytes | dict[str, Any]) -> dict[int, list[Word]]:
     """The words of each page with their places, from one line of JSON a page. A page with anything odd is left out."""
     pages: dict[int, list[Word]] = {}
-    for line in raw.splitlines():
+    for line in raw.splitlines() if isinstance(raw, bytes) else [raw]:
         try:
-            page = json.loads(line)
-            words = [(_numbers(word["bbox"]), word["text"]) for word in page["words"]]
-            if all(box is not None and isinstance(text, str) for box, text in words):
-                pages[int(page["page"])] = [Word(*box, text) for box, text in words if box is not None]
+            page = json.loads(line) if isinstance(line, bytes) else line
+            words = []
+            for word in page["words"]:
+                box, text = _numbers(word["bbox"]), word["text"]
+                if box is None or not isinstance(text, str):
+                    break
+                words.append(Word(*box, text))
+            else:
+                pages[int(page["page"])] = words
         except (ValueError, KeyError, TypeError, RecursionError):
             continue
     return pages
 
 
-def parse_table_areas(raw: bytes) -> dict[int, list[TableArea]]:
+def parse_table_areas(raw: bytes | dict[str, Any]) -> dict[int, list[TableArea]]:
     """Where darkline found tables, and whether it read them from drawn lines."""
     areas: dict[int, list[TableArea]] = {}
     try:
-        for block in json.loads(raw)["blocks"] if raw else []:
+        if not raw:
+            return areas
+        data = json.loads(raw) if isinstance(raw, bytes) else raw
+        for block in data["blocks"]:
             if block.get("kind") != "table":
                 continue
             box = _numbers(block["region"]["rect"])

@@ -52,7 +52,10 @@ class _DummyRetrieval:
     def __init__(self) -> None:
         self.indexed_doc_ids: list[str] = []
 
-    def index_documents(self, docs) -> None:
+    def has_vectors(self, _doc_id) -> bool:
+        return True
+
+    def index_documents(self, docs, vectors=True) -> None:
         self.indexed_doc_ids.extend(doc.id for doc in docs)
 
     def build(self) -> None:

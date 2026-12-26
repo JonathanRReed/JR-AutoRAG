@@ -18,7 +18,10 @@ class DummyRetrievalEngine:
     def __init__(self) -> None:
         self.indexed_docs = []
 
-    def index_documents(self, docs) -> None:
+    def has_vectors(self, _doc_id) -> bool:
+        return True
+
+    def index_documents(self, docs, vectors=True) -> None:
         self.indexed_docs.extend(docs)
 
 

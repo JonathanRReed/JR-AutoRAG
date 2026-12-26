@@ -191,6 +191,7 @@ class ServiceContainer:
         self.ingest.set_on_index_updated(self.orchestrator.sync_derived_from_retriever)
         self.retrieval_engine.start_loading(
             build=not index_loaded, on_index_changed=self.orchestrator.sync_derived_from_retriever)
+        self.ingest.resume()
 
         # Register orchestrator in global state for traces.py access
         from .state import set_orchestrator

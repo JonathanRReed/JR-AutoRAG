@@ -16,6 +16,7 @@ from typing import Any, NoReturn
 
 from ...schemas.config import AppConfig
 from ..documents import content_sha256
+from ..ingest import SEARCHABLE
 from ..source_screening import SourceScreener
 from . import job as jobs
 from .job import ExamError, Job
@@ -76,6 +77,10 @@ def _digest(*parts: Any) -> str:
 
 def _is_ready(doc: Any) -> bool:
     return doc.metadata.get("processing_status", "ready") == "ready"
+
+
+def _still_read(docs: Iterable[Any]) -> bool:
+    return any(doc.metadata.get("processing_status") in {"processing", SEARCHABLE} for doc in docs)
 
 
 def _positions(hits: Iterable[Passage]) -> list[list[Any]]:
@@ -322,6 +327,8 @@ class Exam:
         job.step("Reading your documents")
         sources, _ = self._follow()
         if not sources:
+            if _still_read(self._container.document_store.list()):
+                raise ExamError("Your documents are still being read. Build the exam when they are ready.")
             raise ExamError("There are no documents the exam can use yet.")
         self._retire_used_up(config, sources)
         self.store.set("unfinished", target)  # Until it is done, whatever stops it.
@@ -340,7 +347,11 @@ class Exam:
         questions = self.store.questions()
         to_answer = sum(q.answerable for q in questions)
         said = f"Your exam has {to_answer} questions to answer and {len(questions) - to_answer} to refuse."
-        return said if enough else f"{said} Your documents hold no unused text for more, so add documents to go further."
+        if enough:
+            return said
+        if _still_read(self._container.document_store.list()):
+            return f"{said} Some documents are still being read. Build again when they are ready to go further."
+        return f"{said} Your documents hold no unused text for more, so add documents to go further."
 
     def _retire_used_up(self, config: AppConfig, sources: dict[str, Source]) -> bool:
         """Retire sealed questions that had their last use, unless that use is not over yet."""

@@ -138,7 +138,10 @@ class TestPromptGuardIngestion:
             def __init__(self):
                 self.indexed_docs = []
 
-            def index_documents(self, docs):
+            def has_vectors(self, _doc_id) -> bool:
+                return True
+
+            def index_documents(self, docs, vectors=True):
                 self.indexed_docs.extend(docs)
 
         store = DocumentStore(path=tmp_path / "documents.db")

@@ -862,9 +862,9 @@ class TestProvidersAndDocumentRouterHardening:
         monkeypatch.setattr(ingest_mod, "_INDEX_LOCK", SpyLock())
         orig_build = container.retrieval_engine.build
 
-        def spy_build():
+        def spy_build(**how):
             events.append("build")
-            return orig_build()
+            return orig_build(**how)
 
         monkeypatch.setattr(container.retrieval_engine, "build", spy_build)
         documents_router._rebuild_index_after_delete(container)

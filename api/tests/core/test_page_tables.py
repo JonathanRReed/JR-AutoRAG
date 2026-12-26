@@ -345,3 +345,14 @@ def test_a_page_full_of_tables_takes_little_time():
     started = time.perf_counter()
     repair_tables("\n\n".join(blocks), words, areas[::-1])
     assert time.perf_counter() - started < 2
+
+
+def test_prose_without_columns_needs_no_block_index(monkeypatch):
+    from app.core import page_tables
+
+    def unexpected(*args):
+        pytest.fail("A page without a table does not need word positions for each paragraph")
+
+    monkeypatch.setattr(page_tables, "_Places", unexpected)
+    text = "The harbour office opens at nine."
+    assert repair_tables(text, line(0, (0, text)), []) == text

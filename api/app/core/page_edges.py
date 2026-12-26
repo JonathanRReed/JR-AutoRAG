@@ -229,12 +229,17 @@ def set_edges_apart(pages: list[PdfPage]) -> str:
     Free space on the page decides, and with three pages or more the line must stand there on another page too.
     Headings, rows of tables and list items stay where they are.
     """
+    if not any(page.edge_lines for page in pages):
+        return ""
     with_text = sum(bool(page.text.strip()) for page in pages)
     many = with_text >= _MANY_PAGES
     seen_on: dict[tuple[str, int], set[int]] = defaultdict(set)
     for page in pages:
         for line in page.edge_lines:
-            seen_on[_kind(line.text, page.number), round(line.height / _SAME_HEIGHT)].add(page.number)
+            seen = seen_on[_kind(line.text, page.number), round(line.height / _SAME_HEIGHT)]
+            # We only ask whether the line occurs on up to two pages besides the current one.
+            if len(seen) < 3:
+                seen.add(page.number)
 
     cut_out = {page.number for page in pages if not many and _from_a_longer_document(page, len(pages))}
 

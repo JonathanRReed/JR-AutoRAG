@@ -483,6 +483,7 @@ async def ask(
     )
     result = await container.orchestrator.answer(
         payload.question,
+        allow_keyword_fallback=True,
         document_ids=document_ids,
         history=_history(payload),
         conversation_id=memory_conversation_id,
@@ -534,6 +535,7 @@ async def ask_stream(
         try:
             result = await container.orchestrator.answer(
                 payload.question,
+                allow_keyword_fallback=True,
                 document_ids=document_ids,
                 on_step=on_step,
                 on_token=on_token,

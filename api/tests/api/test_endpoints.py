@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from uploads_ready import wait_until_ready
 
 from app.core import auth as auth_module
 from app.core.auth import APIKeyAuth
@@ -396,7 +397,9 @@ def test_document_ingest_query_and_evaluation(client: TestClient) -> None:
 def test_the_document_list_counts_the_passages_in_the_index(client):
     ids = [client.post("/documents/text", json={"title": title, "text": text}).json()["document_id"]
            for title, text in (("Short", "The crane stands on the quay."), ("Long", "The lamp is lit at dusk by the keeper. " * 60))]
-    engine = app.dependency_overrides[get_container]().retrieval_engine
+    container = app.dependency_overrides[get_container]()
+    wait_until_ready(container, *ids)
+    engine = container.retrieval_engine
     listed = {doc["id"]: doc["chunk_count"] for doc in client.get("/documents").json()}
     assert listed[ids[0]] == 1 < listed[ids[1]]
     assert sum(listed.values()) == len(engine.get_chunk_records())

@@ -223,8 +223,9 @@ def _purge_documents(container: Any, planned: RetentionPlan, result: dict[str, A
                 # One step: after a failed rebuild there is nothing to take,
                 # and the forgotten graph and trees stay forgotten.
                 generation = container.orchestrator.derived_generation
-                container.retrieval_engine.build()
+                container.retrieval_engine.build(vectors=False)
                 container.orchestrator.take_derived_artifacts_after_rebuild(generation)
+                container.ingest.read_soon()
 
             cleared: dict[str, Any] = {}
             try:

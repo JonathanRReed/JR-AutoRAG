@@ -10,6 +10,42 @@ On FLORES-200 devtest, a script added a negative to 871 lines per new language. 
 
 Portuguese missed the 5% target. Both checks accepted 52 of 871 edits. They still miss Turkish "giremem" and French "ne ... plus". A correct answer can also fail when it leaves out a separate exception in the source.
 
+### Darkline reads single-page PDFs faster
+
+Darkline now reads a single page in one process. On 422 one-page PDFs from the olmOCR practice set, the median time over three runs fell from 40.5 to 24.8 seconds. Long files gained less. One 600-page PDF took 15.3 seconds instead of 18.1. The text stayed the same.
+
+Both missed the goal of coming within 5% of the time before #272. Reading word positions for tables still costs time. The one-page set took about 10% longer than before #272 and the long file took 27% longer.
+
+### A question asked while the index is being built
+
+Such a question could come back at once with nothing found, although the documents hold the answer. This happened most easily just after a delete. The question now waits for the build, for up to ten seconds. If a build takes longer than that, the answer says that the index is being rebuilt and that your documents were not searched.
+
+The reader panel says "still being read" for a new file, where it said "0 chunks".
+
+### An exam asked for right after an upload
+
+The exam now says that your documents are still being read. Before, it said that it had no documents to use, or asked you to add more.
+
+### Replacing or deleting one file
+
+Search updates the passages and word counts for the file you changed. Other files keep their vectors. You can search them while the model reads a replacement.
+
+With binary search or a model that chooses where passages end, the replacement can stay marked "processing" until the model finishes. Otherwise you can search the new text by its words as soon as the passages are indexed.
+
+Replacing or deleting a file no longer shifts passage numbers in a running search trial. When no passage matches, the overview uses document order, even after a replacement.
+
+Deleting several files at once or deleting a file with the knowledge graph enabled can still require a full build.
+
+### A new document can be searched at once
+
+A new document could be found only after the search model had read all of it. On a small computer that takes seconds for every file and minutes for many.
+
+- **Search finds a new document by its words as soon as it is cut into passages.** The search model reads it afterwards, while you go on. Until then the Library shows "words only for now", and an answer says when such documents were searched.
+- **A question does not wait for the reading,** and deleting a document no longer makes the others wait for the search model.
+- If the app stops midway, it resumes on restart. If you open that database in an older version, it leaves unfinished documents marked `searchable`.
+- The API field `processing_status` now includes `searchable` between `processing` and `ready`. `GET /documents/unread` lists those documents. An upload with `sync=true` normally waits for `ready`. After a deletion, it can return `searchable` before the index rebuild finishes.
+- With binary search on, or with a model that also decides where topics change, a document is read first, as before.
+
 ### More consistent passages and clearer quotes
 
 After a fresh upload, a citation could point to a different passage. The app now uses search rank to choose between equally good extra passages. It also keeps the same precision when it reuses a saved search vector.

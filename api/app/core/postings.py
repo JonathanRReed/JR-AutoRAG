@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from array import array
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterable, Sequence
 
@@ -24,6 +25,12 @@ class WordIndex:
         self._places: dict[str, array[int]] = {}  # term -> passage, count, passage, count...
         self._spread: Counter[int] = Counter()  # number of passages -> how many terms stand in that many
         self._lengths = array("i")
+        # Postings point to stable slots. Only these two short arrays change
+        # when the rows after a file move. Each is the inverse of the other.
+        self._slots = array("i")
+        self._rows = array("i")
+        self._free = array("i")
+        self._moved = False
         self._words = 0
         self._common_weight: float | None = None
         self.add(passages)
@@ -42,18 +49,62 @@ class WordIndex:
     def add(self, passages: Iterable[Sequence[str]]) -> None:
         """Add passages, as lists of words, after the ones already here."""
         for words in passages:
-            number = len(self._lengths)
+            if self._free:
+                number = self._free.pop()
+                self._rows[number] = len(self._slots)
+            else:
+                number = len(self._rows)
+                self._rows.append(len(self._slots))
+            self._slots.append(number)
             for term, count in Counter(words).items():
                 places = self._places.get(term)
                 if places is None:
                     places = self._places[term] = array("i")
                 else:
                     self._spread[len(places) // 2] -= 1
-                places.extend((number, count))
+                if places and places[-2] > number:
+                    at = 2 * bisect_left(memoryview(places)[::2], number)
+                    places[at:at] = array("i", (number, count))
+                else:
+                    places.extend((number, count))
                 self._spread[len(places) // 2] += 1
             self._lengths.append(len(words))
             self._words += len(words)
         self._common_weight = None
+
+    def slot(self, row: int) -> int:
+        return self._slots[row]
+
+    def rows(self, slots: Iterable[int]) -> list[int]:
+        return [self._rows[slot] for slot in slots]
+
+    def replace(self, start: int, old: Sequence[Sequence[str]], new: Sequence[Sequence[str]]) -> None:
+        """Replace contiguous passages, touching only the terms in the old and new text."""
+        end = start + len(old)
+        self._moved = True
+        for slot, words in zip(self._slots[start:end], old, strict=True):
+            for term in set(words):
+                places = self._places[term]
+                self._spread[len(places) // 2] -= 1
+                at = 2 * bisect_left(memoryview(places)[::2], slot)
+                del places[at:at + 2]
+                if places:
+                    self._spread[len(places) // 2] += 1
+                else:
+                    del self._places[term]
+            self._words -= len(words)
+            self._free.append(slot)
+        del self._slots[start:end]
+        del self._lengths[start:end]
+        self.add(new)
+        if new:
+            for values in (self._slots, self._lengths):
+                added = values[-len(new):]
+                del values[-len(new):]
+                values[start:start] = added
+        stop = start + len(new) if len(new) == len(old) else len(self)
+        slots = np.frombuffer(self._slots, dtype=np.int32)[start:stop]
+        np.frombuffer(self._rows, dtype=np.int32)[slots] = np.arange(start, stop, dtype=np.int32)
 
     def get(self, term: str) -> tuple[np.ndarray, np.ndarray] | None:
         """(ascending passage numbers, counts), or None for an unknown term."""
@@ -61,7 +112,11 @@ class WordIndex:
         if places is None:
             return None
         pairs = np.array(places, dtype=np.int32)
-        return pairs[::2], pairs[1::2]
+        if not self._moved:
+            return pairs[::2], pairs[1::2]
+        rows = np.frombuffer(self._rows, dtype=np.int32)[pairs[::2]]
+        order = np.argsort(rows, kind="stable")
+        return rows[order], pairs[1::2][order]
 
     def weight(self, term: str) -> float:
         """How much a term says: the fewer passages hold it, the more."""
@@ -82,7 +137,7 @@ class WordIndex:
 
     def terms(self) -> dict[str, set[int]]:
         """Every term with the passages that hold it."""
-        return {term: set(places[::2]) for term, places in self._places.items()}
+        return {term: set(self.rows(places[::2])) for term, places in self._places.items()}
 
 
 def with_all(found: Sequence[tuple[np.ndarray, np.ndarray] | None]) -> np.ndarray:

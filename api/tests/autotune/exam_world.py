@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from uploads_ready import wait_until_ready
 
 from app.core import audit as audit_module
 from app.core import document_acl, hybrid_retrieval, persistence, providers, secrets_vault
@@ -158,10 +159,8 @@ def client(container: ServiceContainer) -> Iterator[TestClient]:
 
 
 def add(container: ServiceContainer, title: str, text: str) -> str:
-    from app.core import ingest
-
     document_id = container.ingest.ingest_text(title, text).document_id
-    ingest._INDEX_EXECUTOR.submit(lambda: None).result(30)  # Indexing runs in the background. Let it finish.
+    wait_until_ready(container, document_id)
     return document_id
 
 

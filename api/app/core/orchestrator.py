@@ -91,7 +91,7 @@ from .providers import LLMProvider, ProviderError, ProviderFactory
 from .query_mode import QueryMode, build_no_evidence_answer
 from .ragas_eval import InvocationEvaluator, RAGASEvaluator
 from .reflection import SelfReflector
-from .hybrid_retrieval import MODEL_MESSAGES, EmbeddingModelPreset
+from .hybrid_retrieval import MODEL_MESSAGES, EmbeddingModelPreset, QuestionSearch, question_search
 from .retrieval import HybridRetrievalEngine, RetrievalEngine
 
 from .retrieval_evaluator import RetrievalEvaluator, RetrievalVerdict
@@ -480,6 +480,9 @@ class _UnlessDeletedWriter:
 
 
 _OVERVIEWS_WHEN_NOTHING_FOUND = 5
+INDEX_REBUILDING = (
+    "The search index is being rebuilt, so your documents could not be searched just now. Ask again in a moment."
+)
 
 
 class Orchestrator:
@@ -743,13 +746,14 @@ class Orchestrator:
         elif getattr(self._retrieval, "_graph_failed", False):
             self._artifact_builder.set_status("graph_rag", ArtifactStatus.FAILED)
 
-    def _take_derived_from_retriever(self, *, replace_graph: bool) -> None:
+    def _take_derived_from_retriever(self, *, replace_graph: bool) -> bool:
         """Take the trees, chunk records, digests and graph the retriever holds now.
 
         With ``replace_graph`` the graph is whatever the retriever holds, or
         None; without it an existing graph is kept when the retriever has none,
         provided every document behind it still has the text it was built from.
         """
+        complete = True
         retriever_graph = getattr(self._retrieval, "_graph_rag", None)
         kept_graph = None if (retriever_graph or replace_graph) else getattr(self, "_graph_rag", None)
         # Checked now, against the digests the kept graph was built under. Once
@@ -762,12 +766,14 @@ class Orchestrator:
                 self._document_trees = self._retrieval.get_document_trees()
                 self._hierarchy_ready = bool(self._document_trees)
             except Exception:
+                complete = False
                 self._document_trees = {}
                 self._hierarchy_ready = False
         if hasattr(self._retrieval, "get_chunk_records"):
             try:
                 self._chunk_records = self._retrieval.get_chunk_records()
             except Exception:
+                complete = False
                 self._chunk_records = []
         self._artifact_source_digests = dict(getattr(self._retrieval, "_indexed_source_hashes", None) or {})
         if any(self._artifact_source_digests.get(doc_id) != digest for doc_id, digest in recorded.items()):
@@ -787,6 +793,7 @@ class Orchestrator:
             self._graph_rag = None
             self._graph_ready = False
             self._graph_scope_document_ids = None
+        return complete
 
     @property
     def derived_generation(self) -> int:
@@ -829,11 +836,11 @@ class Orchestrator:
             # brought back is ready again.
             self._sync_artifact_status()
 
-    def sync_derived_from_retriever(self) -> None:
-        """Refresh chunk records, trees, and digests after index updates (e.g. new uploads)."""
+    def sync_derived_from_retriever(self) -> bool:
+        """Return False if ingest should retry the refresh after the model finishes reading."""
         with self._derived_lock:
             recorded = dict(getattr(self, "_artifact_source_digests", None) or {})
-            self._take_derived_from_retriever(replace_graph=False)
+            complete = self._take_derived_from_retriever(replace_graph=False)
             if (
                 self._artifact_source_digests != recorded
                 and getattr(self._retrieval, "_graph_rag", None) is None
@@ -841,6 +848,7 @@ class Orchestrator:
                 self._graph_ready = False
                 self._graph_scope_document_ids = None
             self._sync_artifact_status()
+            return complete
 
     def release_artifact_builder(self) -> None:
         """Cut the link from the process-wide artifact builder back to this orchestrator.
@@ -952,8 +960,14 @@ class Orchestrator:
         # Summaries derive from one document and share its standing.
         if found := dict.fromkeys(chunk.doc_id for chunk in base_chunks):
             return self._screen_derived([part for doc_id in found if doc_id in allowed for part in self._overviews(doc_id, allowed[doc_id])])
+        if not allowed or self._document_store is None:
+            return []
         newest: list[list] = []
-        for doc_id in reversed(allowed):
+        # Replacing a file can reinsert its tree at the end of the map without moving the document.
+        for doc in reversed(self._document_store.list()):
+            doc_id = doc.id
+            if doc_id not in allowed:
+                continue
             if passed := self._screen_derived(self._overviews(doc_id, allowed[doc_id])):
                 newest.append(passed)
             if len(newest) == _OVERVIEWS_WHEN_NOTHING_FOUND:
@@ -1708,6 +1722,8 @@ class Orchestrator:
         trace_id: str | None = None,
         query_mode: QueryMode | None = None,  # P0.1: Grounded vs Open Domain
         cache_scope: str | None = None,
+        *,
+        allow_keyword_fallback: bool = False,
     ) -> dict:
         """Answer a query, applying the PII redaction policy to every return path.
 
@@ -1743,6 +1759,8 @@ class Orchestrator:
         history, history_withheld = screen_history(history, history_key, proof_settings)
         history_note: dict[str, bool] = {}
         delete_generation = _REQUEST_DELETE_GENERATION.set(self._derived_generation)
+        search = QuestionSearch(allow_keyword_fallback)
+        search_token = question_search.set(search)
         try:
             result = await self._answer_screened(
                 query,
@@ -1769,6 +1787,7 @@ class Orchestrator:
             redactor.exception(exc)
             raise
         finally:
+            question_search.reset(search_token)
             _REQUEST_DELETE_GENERATION.reset(delete_generation)
         redactor.end_token_stream()
         result = redactor.result(result)
@@ -1812,7 +1831,7 @@ class Orchestrator:
         The proof covers the answer exactly as returned, after redaction. There
         is none when the screening revision or the policy moved during the
         request, or the state could not be read: that answer is not sent back
-        as history.
+        as history. Nor is the notice that the index is being rebuilt.
         """
         if not isinstance(result, dict):
             return result
@@ -1823,6 +1842,7 @@ class Orchestrator:
         proven = (
             history_key is not None
             and isinstance(answer_text, str)
+            and answer_text != INDEX_REBUILDING
             and not self._source_screener.revision_moved(screening_revision)
             and (screening_policy is None or self._source_screener.policy() == screening_policy)
         )
@@ -1966,7 +1986,6 @@ class Orchestrator:
         )
         if on_token is not None:
             on_token(answer)
-        total_duration_ms = sum(s.duration_ms for s in pipeline_steps)
         recorded_query = redactor.text(query)
         # Record only the redacted question and the public refusal. A trust
         # change can leave no admissible passages for a follow-up.
@@ -1980,13 +1999,29 @@ class Orchestrator:
             )
             if self._screening_changed_during_request():
                 self._forget_after_screening_change()
+        result = self._result_without_model(
+            recorded_query, answer, "sources_withheld", pipeline_start, pipeline_steps, conversation_id, redactor,
+        )
+        return self._attach_screening(result, report)
+
+    def _result_without_model(
+        self,
+        recorded_query: str,
+        answer: str,
+        mode: str,
+        pipeline_start: datetime,
+        pipeline_steps: list[PipelineStep],
+        conversation_id: str | None,
+        redactor: _RequestRedactor,
+    ) -> dict:
+        """A fixed reply, traced and shaped like an answer."""
         metrics = {
             "chunks": 0,
             "coverage": 0.0,
             "tokens": 0,
-            "duration_ms": total_duration_ms,
+            "duration_ms": sum(s.duration_ms for s in pipeline_steps),
             "cache_hit": False,
-            "mode": "sources_withheld",
+            "mode": mode,
             "pii_redacted": redactor.redacted,
             "conversation_id": conversation_id or "",
         }
@@ -1997,7 +2032,7 @@ class Orchestrator:
             steps=pipeline_steps,
             started_at=pipeline_start,
         )
-        result = {
+        return {
             "answer": answer,
             "chunks": [],
             "sources": [],
@@ -2007,7 +2042,6 @@ class Orchestrator:
             "metrics": metrics,
             "steps": [pipeline_step_to_public_dict(s) for s in pipeline_steps],
         }
-        return self._attach_screening(result, report)
 
     def _resolve_active_preset_id(self) -> str:
         """Resolve the active retrieval preset name from config or best preset match."""
@@ -2082,7 +2116,7 @@ class Orchestrator:
             if raw_embeddings is None or not raw_chunks:
                 return None
             try:
-                if len(raw_embeddings) != len(raw_chunks):
+                if len(raw_embeddings) != len(raw_chunks) or getattr(self._retrieval, "_no_vector", None):
                     return None
             except TypeError:
                 return None
@@ -2135,6 +2169,15 @@ class Orchestrator:
                 cache_scope=cache_scope,
                 redactor=redactor,
             )
+            search = question_search.get()
+            if search is not None and search.error is not None:
+                # Optional follow-up searches may catch errors. A comparison still needs to stop.
+                if not search.allow_keyword_fallback:
+                    raise search.error
+                if not search.used_model:
+                    result["metrics"].pop("new_documents_by_words", None)
+                    result["metrics"]["keywords_only"] = True
+                return result
             try:
                 from .preset_metrics import get_preset_metrics_tracker
 
@@ -2424,6 +2467,10 @@ class Orchestrator:
             query_type == QueryType.COMPARATIVE or learned_route.features.comparison_signal
         )):
             comparison_ids = []
+        # Asked now, because the search model may have read them by the time the answer is written.
+        unread_documents = getattr(self._retrieval, "unread_documents", set)()
+        by_words_only = {"new_documents_by_words": True} if (
+            unread_documents.intersection(document_ids) if document_ids else unread_documents) else {}
 
         planning_details: dict[str, Any] = {
             "num_steps": len(plan.steps),
@@ -3105,6 +3152,18 @@ class Orchestrator:
             chunks = aggregate_evidence(evidence.chunks)
             remember_candidates(evidence)
 
+        search = question_search.get()
+        if search is not None and search.interrupted and not search.found and not total_graph_chunks:
+            # Nobody has searched the documents, so nobody can say that the answer is not in them. The overviews that
+            # stand in when nothing is found belong to the newest documents, not to this question.
+            if on_token is not None:
+                on_token(INDEX_REBUILDING)
+            result = self._result_without_model(
+                redactor.text(query), INDEX_REBUILDING, "index_rebuilding", pipeline_start, pipeline_steps,
+                conversation_id, redactor,
+            )
+            return {**result, "answered": False}
+
         # Source screening guard: whatever path produced a chunk, a withheld
         # document's text stops here. Verified sources go first.
         chunks = order_by_trust(self._source_screener.screen_chunks(chunks))
@@ -3346,6 +3405,7 @@ class Orchestrator:
             no_evidence_response["metrics"]["duration_ms"] = no_evidence_response["metrics"]["total_duration_ms"]
             no_evidence_response["metrics"]["pii_redacted"] = redactor.redacted
             no_evidence_response["metrics"]["conversation_id"] = conversation_id or ""
+            no_evidence_response["metrics"].update(by_words_only)
             trace = self._record_trace(
                 prompt=recorded_query,
                 answer=no_evidence_response["answer"],
@@ -4498,6 +4558,7 @@ For each question:
             "trace_id": trace.id,
             "metrics": {
                 **comparison_metrics,
+                **by_words_only,
                 "follow_up": contextual_query != query,
                 "references_opened": len(references),
                 "table_spans": len(rows),
@@ -4585,6 +4646,13 @@ For each question:
             result["metrics"]["cache_write_skipped"] = "screening_changed"
             return result
 
+        search = question_search.get()
+        if search is not None and search.error is not None:
+            result["metrics"]["cache_write_skipped"] = "embedding_failed"
+            return result
+        if search is not None and search.interrupted:
+            result["metrics"]["cache_write_skipped"] = "index_rebuilding"
+            return result
         if generation_failed:
             result["metrics"]["cache_write_skipped"] = "generation_failed"
             return result
