@@ -1089,6 +1089,7 @@ class IngestPipeline:
                     if (
                         candidate
                         and not is_garbled(candidate)
+                        and page.keeps_answers(candidate)
                         and darkline_keeps_enough_letters(
                             candidate,
                             page.text,
@@ -1104,6 +1105,7 @@ class IngestPipeline:
                     if (
                         candidate
                         and not is_garbled(candidate)
+                        and page.keeps_answers(candidate)
                         and darkline_keeps_enough_letters(
                             candidate,
                             page.text,
