@@ -8,8 +8,8 @@ A new document could be found only after the search model had read all of it. On
 
 - **Search finds a new document by its words as soon as it is cut into passages.** The search model reads it afterwards, while you go on. Until then the Library shows "words only for now", and an answer says when such documents were searched.
 - **A question does not wait for the reading,** and deleting a document no longer makes the others wait for the search model.
-- **If the app is stopped in between,** the next start goes on where it was.
-- **For programs that use the API:** `processing_status` has a new value `searchable`, between `processing` and `ready`. `GET /documents/unread` lists those documents. An upload with `sync=true` still comes back when everything is done.
+- If the app stops midway, it resumes on restart. If you open that database in an older version, it leaves unfinished documents marked `searchable`.
+- The API field `processing_status` now includes `searchable` between `processing` and `ready`. `GET /documents/unread` lists those documents. An upload with `sync=true` normally waits for `ready`. After a deletion, it can return `searchable` before the index rebuild finishes.
 - With binary search on, or with a model that also decides where topics change, a document is read first, as before.
 
 ### A citation after the full stop is checked
