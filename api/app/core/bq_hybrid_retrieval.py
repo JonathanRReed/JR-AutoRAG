@@ -580,10 +580,6 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             self._last_cache["index_changed"] = "retrieval_aborted"
             return []
 
-        if not self._use_dense(routing_params):
-            _last_bq_debug.set(None)
-            return await super().query(text, top_k, document_ids, routing_params, on_progress)
-
         if self._should_use_bq_hybrid_shortlist(routing_params):
             total_start = time.perf_counter()
             token = _bq_hybrid_shortlist_active.set(True)

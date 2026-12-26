@@ -469,33 +469,43 @@ export function App() {
       return { ids: nextIds, missingCount: 0 };
     });
   }, []);
+  const documentPoll = useRef<AbortController | null>(null);
   const applyLoadedDocuments = (scope: ConnectionScope, loadedDocs: DocumentOut[]) => {
     if (!isCurrentScope(scope)) return;
+    documentPoll.current?.abort();
     setDocuments(loadedDocs);
     setDocumentSelection(prev => reconcileSelectedDocuments(prev, loadedDocs));
   };
-  // The search model reads new documents after they can be searched. This list is short; the documents hold all their text.
-  const waitsForModel = documents.some(isUnread);
   useEffect(() => {
-    if (!waitsForModel) return;
+    const processing = documents.some(doc => (doc.processing_status || doc.metadata?.processing_status) === "processing");
+    const waiting = documents.filter(isUnread).map(doc => doc.id);
+    if (!processing && !waiting.length) return;
+    const scope = currentScope();
+    const controller = new AbortController();
+    documentPoll.current = controller;
+    const { signal } = controller;
+    const current = () => !signal.aborted && isCurrentScope(scope);
     let timer: ReturnType<typeof setTimeout>;
-    let ended = false;
     const look = async () => {
-      const scope = currentScope();
-      const unread = await fetchJson<string[]>(scope, "/documents/unread").catch(() => null);
-      if (ended) return;
-      if (unread && isCurrentScope(scope)) {
-        setDocuments(docs => docs.some(doc => isUnread(doc) && !unread.includes(doc.id))
-          ? docs.map(doc => isUnread(doc) && !unread.includes(doc.id)
-            ? { ...doc, metadata: { ...doc.metadata, processing_status: "ready" } } : doc)
-          : docs);
+      if (!current()) return;
+      // Processing files aren't on the unread list yet. Otherwise check IDs before fetching all the text.
+      try {
+        if (!processing) {
+          const unread = new Set(await fetchJson<string[]>(scope, "/documents/unread", { signal }));
+          if (!current() || waiting.every(id => unread.has(id))) return;
+        }
+        const docs = await fetchJson<DocumentOut[]>(scope, "/documents", { signal });
+        if (current()) applyLoadedDocuments(scope, docs);
+      } catch {
+        // Keep the last known status and try again on the next poll.
+      } finally {
+        if (current()) timer = setTimeout(look, 3000);
       }
-      timer = setTimeout(look, 3000);
     };
     timer = setTimeout(look, 3000);
-    return () => { ended = true; clearTimeout(timer); };
+    return () => { controller.abort(); clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [waitsForModel]);
+  }, [documents]);
   const [ingestTitle, setIngestTitle] = useState("Getting Started");
   const [ingestText, setIngestText] = useState("Paste onboarding doc content here...");
   const [isSavingConfig, setIsSavingConfig] = useState(false);
