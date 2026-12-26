@@ -1831,7 +1831,7 @@ class Orchestrator:
         The proof covers the answer exactly as returned, after redaction. There
         is none when the screening revision or the policy moved during the
         request, or the state could not be read: that answer is not sent back
-        as history.
+        as history. Nor is the notice that the index is being rebuilt.
         """
         if not isinstance(result, dict):
             return result
@@ -1842,6 +1842,7 @@ class Orchestrator:
         proven = (
             history_key is not None
             and isinstance(answer_text, str)
+            and answer_text != INDEX_REBUILDING
             and not self._source_screener.revision_moved(screening_revision)
             and (screening_policy is None or self._source_screener.policy() == screening_policy)
         )
@@ -3152,14 +3153,16 @@ class Orchestrator:
             remember_candidates(evidence)
 
         search = question_search.get()
-        if search is not None and search.interrupted and not search.found:
-            # Nobody has searched the documents, so nobody can say that the answer is not in them.
+        if search is not None and search.interrupted and not search.found and not total_graph_chunks:
+            # Nobody has searched the documents, so nobody can say that the answer is not in them. The overviews that
+            # stand in when nothing is found belong to the newest documents, not to this question.
             if on_token is not None:
                 on_token(INDEX_REBUILDING)
-            return self._result_without_model(
+            result = self._result_without_model(
                 redactor.text(query), INDEX_REBUILDING, "index_rebuilding", pipeline_start, pipeline_steps,
                 conversation_id, redactor,
             )
+            return {**result, "answered": False}
 
         # Source screening guard: whatever path produced a chunk, a withheld
         # document's text stops here. Verified sources go first.

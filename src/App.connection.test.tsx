@@ -2818,9 +2818,11 @@ test("an answer given during a rebuild of the index does not say that evidence i
   expect(container.textContent).toContain("Not searched");
   expect(container.textContent).not.toContain("No evidence");
   expect(container.textContent).not.toContain("Evidence is not strong enough");
-  serverA.streamEvents = result({});
+  serverA.streamEvents = result({}).map(event => ({ ...event, data: { ...event.data, history_turns_withheld: [1] } }));
   await askQuestion("Where is the lamp?");
   expect(container.textContent).toContain("No evidence");
+  // The server left the notice out, for a reason of its own.
+  expect(container.querySelector('[data-testid="history-not-sent"]')).toBeNull();
 });
 
 test("a new document can be asked about while the search model reads it, and the page says so", async () => {

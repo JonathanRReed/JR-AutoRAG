@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from uploads_ready import wait_until_ready
 
+from app.core.gatherer import EvidenceChunk
 from app.core.orchestrator import INDEX_REBUILDING
 from app.main import app
 from app.services import ServiceContainer, get_container
@@ -42,9 +43,27 @@ def test_the_answer_says_that_the_index_is_being_rebuilt(container, binary):
         took = time.monotonic() - started
     assert result["answer"] == INDEX_REBUILDING
     assert result["metrics"]["mode"] == "index_rebuilding" and result["sources"] == []
+    assert result["screening_proof"] is None  # So the page does not send it to the model with the next question.
     assert took < 1.5  # Only the first of its searches waits.
+    assert ask("When?")["screening_proof"]
     again = ask()  # The same question. The reply above was not saved as its answer.
     assert again["answer"] != INDEX_REBUILDING and "quay" in str(again["chunks"])
+
+
+def test_what_the_graph_finds_is_used_during_a_rebuild(container, monkeypatch):
+    orchestrator = container.orchestrator
+    found = EvidenceChunk(id="g", title="Memo 1", snippet="The crane number 1 stands on the quay.", score=1.0,
+                          doc_id=container.document_store.list()[1].id)
+
+    async def from_the_graph(*args, **kwargs):
+        return [found]
+
+    monkeypatch.setattr(orchestrator, "_retrieve_with_graph", from_the_graph)
+    monkeypatch.setattr(orchestrator, "_graph_rag", object())
+    orchestrator._config.retrieval.graph = True
+    with container.retrieval_engine._mutating_index():
+        result = ask()
+    assert result["answer"] != INDEX_REBUILDING and "quay" in str(result["chunks"])
 
 
 def test_a_question_that_finds_nothing_is_not_told_of_a_rebuild(container):

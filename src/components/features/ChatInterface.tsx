@@ -1911,7 +1911,7 @@ export function ChatInterface({
                                             role={turn.role}
                                             content={turn.content}
                                             sources={isLastAssistant ? sourcesForDisplay : undefined}
-                                            notSent={turn.not_sent}
+                                            notSent={turn.not_sent && !turn.not_searched}
                                             historyNotSent={turn.history_not_sent}
                                             onCitationClick={handleCitationClick}
                                             onRegenerate={isLastAssistant && !anyQueryRunning && !askBlockedByMissingDocs && precedingUserQuestion ? () => {

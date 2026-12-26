@@ -759,12 +759,14 @@ export type RAGFuzzStatus = {
 // server sends it to the model again only if the proof still verifies.
 // not_sent marks an answer the server reported it did not send.
 // history_not_sent marks an answer given without the earlier turns, with the reason.
+// not_searched marks the notice of an index that was being rebuilt. The server never sends it to the model.
 export type ChatTurn = {
     role: string;
     content: string;
     screening_proof?: string | null;
     not_sent?: boolean;
     history_not_sent?: HistoryNotSentReason;
+    not_searched?: boolean;
 };
 
 export type HistoryNotSentReason = "flare_generation" | "screening" | "no_generation_call";
