@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Adding a file no longer gets slower as the library grows
+
+For every added file the app built the word index of the whole library again and wrote all of it to disk.
+
+- **An added file costs what that file costs.** Only its own passages are read, and they are appended to the index. A replaced file still takes longer in a large library, because its passages go back to their old place.
+- **A row of added files is saved once,** two seconds after the last one, or about every 30 seconds while files keep coming. If the app is killed before that, the next start builds the index again from the stored documents, with the search vectors it already has. Replaced or deleted text leaves the disk at once, as before.
+- **Files uploaded together no longer throw the index away.** A file stored while another was being indexed did that before, and the next question had to wait for a full build.
+- **A question asked during an upload gets its answer.** Files and questions take turns. A slow question that an upload does interrupt starts once more, and the next file then waits for it, up to 30 seconds.
+- **Passages keep the order of the stored documents,** also after a file was replaced, so equal scores are sorted as after a full build.
+
 ### Keyword search works in every alphabet
 
 Keyword search knew only the letters a to z. A text in Russian, Greek, Arabic, Hindi, Chinese or Thai had no word it could find, only its numbers. A new install searches by keywords only until a search model is fetched, so people who write in these languages found next to nothing.

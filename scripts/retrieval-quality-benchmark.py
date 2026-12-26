@@ -122,7 +122,11 @@ def sparse_performance(sizes=(10000, 50000), repetitions=5) -> list[dict]:
     from app.core.chunking import Chunk
     from app.core.documents import DocumentStore
     from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
-    from rank_bm25 import BM25Okapi
+
+    try:
+        from app.core.postings import WordIndex
+    except ImportError:  # An older revision, given with --api-root.
+        from rank_bm25 import BM25Okapi as WordIndex
 
     rows = []
     with tempfile.TemporaryDirectory(prefix="jr-sparse-benchmark-") as directory:
@@ -136,7 +140,12 @@ def sparse_performance(sizes=(10000, 50000), repetitions=5) -> list[dict]:
                 engine._chunks.append((f"doc-{index}", Chunk(text=text, index=0, start_char=0, end_char=len(text))))
                 engine._doc_title_tokens[f"doc-{index}"] = {"orion"} if index % 1000 == 0 else {"reference"}
             engine._tokenized_corpus = [engine._tokenize(chunk.text) for _, chunk in engine._chunks]
-            engine._bm25 = BM25Okapi(engine._tokenized_corpus)
+            engine._bm25 = WordIndex(engine._tokenized_corpus)
+            engine._doc_chunk_indices = {doc_id: [index] for index, (doc_id, _) in enumerate(engine._chunks)}
+            engine._title_term_doc_ids = {}
+            for doc_id, terms in engine._doc_title_tokens.items():
+                for term in terms:
+                    engine._title_term_doc_ids.setdefault(term, []).append(doc_id)
             for scoped in (False, True):
                 # The baseline did not expose pre-budget scope, so measure the
                 # same global primitive on both revisions and scope separately

@@ -160,7 +160,7 @@ def _rebuild_index_after_delete(container: ServiceContainer) -> None:
     from ..core import ingest
 
     orchestrator = container.orchestrator
-    with ingest._INDEX_LOCK:
+    with container.retrieval_engine.hurry(), ingest._INDEX_LOCK:
         try:
             orchestrator.forget_derived_artifacts()
         finally:

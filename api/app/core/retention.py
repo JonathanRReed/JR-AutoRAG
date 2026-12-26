@@ -326,7 +326,7 @@ def purge(container: Any, now: float | None = None, *, only_if_enforced: bool = 
             # Held from before the plan so an ingest build queued earlier
             # cannot index a document after it is deleted here: the build
             # checks the document still exists under the same lock.
-            with _INDEX_LOCK:
+            with container.retrieval_engine.hurry(), _INDEX_LOCK:
                 # Again after the wait for the index lock: shutdown may have begun.
                 if _stopping.is_set():
                     return None
