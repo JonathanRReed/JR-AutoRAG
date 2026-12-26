@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Uploading the same files again keeps tied passages in order
+
+The app used random file IDs to choose which files to check for missing details. It now uses search rank, then the file title, position and text to break ties. Selected sentences no longer include their internal IDs. With recency off, a question that finds nothing gets overviews in title order.
+
 ### PDF forms keep more of their answers
 
 Darkline sometimes skipped a number printed below a label such as "Seats requested". When the PDF's text layer shows a missing answer, the app can now use that text for the page. A column of numbers does not trigger the switch.

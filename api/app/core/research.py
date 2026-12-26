@@ -44,7 +44,8 @@ def follow_references(query, chunks, store, scope, screener, cancelled, *, limit
     result = []
     docs = []
     scanned = 0
-    for doc in store.list():
+    ranks = {doc_id: i for i, doc_id in enumerate(dict.fromkeys(c.doc_id for c in chunks))}
+    for doc in sorted(store.list(), key=lambda d: (ranks.get(d.id, len(ranks)), d.title)):
         if cancelled():
             raise asyncio.CancelledError
         if allowed is not None and doc.id not in allowed:

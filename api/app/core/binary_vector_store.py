@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 
@@ -24,9 +24,7 @@ from .binary_quantization import (
     get_binary_dimension,
     validate_dimension,
 )
-
-if TYPE_CHECKING:
-    pass
+from .postings import passage_order, top_positions
 
 
 # Precomputed 256-entry popcount lookup table for fast byte-level Hamming distance.
@@ -239,6 +237,10 @@ class MilvusVectorStore:
             vectors.append(vec)
 
         self._vectors = np.array(vectors, dtype=np.uint8)
+        self._passage_order = passage_order(
+            (str(c.metadata.get("doc_title", c.source)), c.metadata.get("start_char", 0), c.text)
+            for c in self._chunks
+        )
         self._vectors_dirty = False
 
     def insert(self, chunks: list[MilvusChunk]) -> list[int]:
@@ -364,51 +366,7 @@ class MilvusVectorStore:
         Returns:
             List of search results sorted by Hamming distance (ascending)
         """
-        self._ensure_connected()
-
-        if not self._chunks:
-            return []
-
-        if self._vectors_dirty or self._vectors is None:
-            self._rebuild_vectors()
-
-        if self._vectors is None:
-            return []
-
-        valid_indices = self._document_filter_indices(filter_expr=filter_expr)
-        if len(valid_indices) == 0:
-            return []
-
-        query_bq = float32_to_binary(query_embedding, self._bq_config)
-        query_arr = np.frombuffer(query_bq, dtype=np.uint8)
-        distances = self._hamming_distance_batch(
-            query_arr, self._vectors[valid_indices]
-        )
-
-        if len(distances) <= top_k:
-            sorted_indices = np.argsort(distances)
-        else:
-            # Use argpartition for efficiency when k << n
-            partition_indices = np.argpartition(distances, top_k)[:top_k]
-            sorted_indices = partition_indices[np.argsort(distances[partition_indices])]
-
-        results = []
-        for idx in sorted_indices[:top_k]:
-            chunk_idx = valid_indices[idx]
-            chunk = self._chunks[chunk_idx]
-            results.append(
-                MilvusSearchResult(
-                    id=chunk.id,
-                    doc_id=chunk.doc_id,
-                    chunk_id=chunk.chunk_id,
-                    source=chunk.source,
-                    text=chunk.text,
-                    metadata=chunk.metadata,
-                    distance=float(distances[idx]),
-                )
-            )
-
-        return results
+        return self.search_binary(float32_to_binary(query_embedding, self._bq_config), top_k, filter_expr)
 
     def search_binary(
         self,
@@ -438,14 +396,9 @@ class MilvusVectorStore:
             query_arr, self._vectors[valid_indices]
         )
 
-        if len(distances) <= top_k:
-            sorted_indices = np.argsort(distances)
-        else:
-            partition_indices = np.argpartition(distances, top_k)[:top_k]
-            sorted_indices = partition_indices[np.argsort(distances[partition_indices])]
-
+        selected = top_positions(-distances.astype(np.int64), valid_indices, top_k, self._passage_order)
         results = []
-        for idx in sorted_indices[:top_k]:
+        for idx in selected:
             chunk_idx = valid_indices[idx]
             chunk = self._chunks[chunk_idx]
             results.append(

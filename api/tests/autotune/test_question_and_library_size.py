@@ -85,3 +85,21 @@ def test_a_question_about_the_whole_library_gets_a_few_overviews(container, rapt
         assert 0 < len(listener.overviews) <= 5
         letters.append(listener.letters)
     assert letters[2] <= letters[1] * 1.3
+
+
+def test_overviews_ignore_upload_order_when_recency_is_off(container):
+    config = container.config_store.read()
+    config.retrieval.recency_weight = 0
+    container.apply_config(config)
+    fill(container, 8)
+    orchestrator = container.orchestrator
+    orchestrator.sync_derived_from_retriever()
+
+    def titles():
+        chunks = asyncio.run(orchestrator._retrieve_with_raptor("What is this about?", None, []))
+        return [c.title for c in chunks if c.title.endswith("(Overview)")]
+
+    first = titles()
+    orchestrator._document_trees = dict(reversed(orchestrator._document_trees.items()))
+    assert len(first) == 5
+    assert titles() == first

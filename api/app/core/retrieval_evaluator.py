@@ -536,11 +536,7 @@ INCORRECT means the context is irrelevant to the query."""
             selected = scored[:max_sentences]
             trimmed_chunks += 1
             trimmed_sentences += len(selected)
-            labeled_sentences = [
-                f"[{chunk.id}::s{i+1}] {sentence}"
-                for i, (sentence, _) in enumerate(selected)
-            ]
-            chunk.snippet = " ".join(labeled_sentences)
+            chunk.snippet = " ".join(sentence for sentence, _ in selected)
         return {
             "trimmed_chunks": trimmed_chunks,
             "trimmed_sentences": trimmed_sentences,
@@ -567,7 +563,9 @@ INCORRECT means the context is irrelevant to the query."""
                 "at", "by", "for", "with", "about", "to", "from", "of",
                 "and", "or", "not", "it", "this", "that", "these", "those"
             }
-            query_terms = {w.lower() for w in query.split() if len(w) > 4 and w.lower() not in ignore_words}
+            query_terms = dict.fromkeys(
+                w.lower() for w in query.split() if len(w) > 4 and w.lower() not in ignore_words
+            )
             if not query_terms:
                 return RetrievalVerdict.CORRECT, 1.0, []
             chunk_text = " ".join(c.snippet.lower() for c in chunks if hasattr(c, 'snippet'))

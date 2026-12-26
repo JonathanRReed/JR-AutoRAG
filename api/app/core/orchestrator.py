@@ -930,6 +930,15 @@ class Orchestrator:
                 kept.append((doc_id, chunk))
         return kept
 
+    def _graph_records(self) -> list[tuple[str, Any]]:
+        records = self._current_chunk_records()
+        titles = {}
+        for doc_id, _ in records:
+            if doc_id not in titles:
+                doc = self._source_screener.stored_document(doc_id)
+                titles[doc_id] = doc.title if doc else ""
+        return sorted(records, key=lambda row: (titles[row[0]], row[1].index))
+
     def _screen_derived(self, chunks: list) -> list:
         """Screen derived context and drop what was built from changed text."""
         current = [
@@ -946,19 +955,31 @@ class Orchestrator:
     ) -> list:
         """Overviews of the documents that ``base_chunks`` come from, never of the whole library.
 
-        "What is this about?" shares no word with any document. When nothing was found, the newest few speak for the library.
+        With no hits, use the newest few documents, or title order when recency is off.
         """
         allowed = {doc_id: tree for doc_id, tree in self._document_trees.items() if not document_ids or doc_id in document_ids}
         # Summaries derive from one document and share its standing.
         if found := dict.fromkeys(chunk.doc_id for chunk in base_chunks):
             return self._screen_derived([part for doc_id in found if doc_id in allowed for part in self._overviews(doc_id, allowed[doc_id])])
-        newest: list[list] = []
-        for doc_id in reversed(allowed):
+        use_recency = self._config is None or self._config.retrieval.recency_weight > 0
+        if use_recency:
+            candidates = reversed(allowed)
+        else:
+            def title(doc_id: str) -> str:
+                tree = allowed[doc_id]
+                root = tree.get_node(tree.root_id)
+                return root.title if root else ""
+
+            candidates = sorted(allowed, key=title)
+        selected: list[list] = []
+        for doc_id in candidates:
             if passed := self._screen_derived(self._overviews(doc_id, allowed[doc_id])):
-                newest.append(passed)
-            if len(newest) == _OVERVIEWS_WHEN_NOTHING_FOUND:
+                selected.append(passed)
+            if len(selected) == _OVERVIEWS_WHEN_NOTHING_FOUND:
                 break
-        return [part for parts in reversed(newest) for part in parts]
+        if use_recency:
+            selected.reverse()
+        return [part for parts in selected for part in parts]
 
     def _overviews(self, doc_id: str, tree: Any) -> list:
         from .gatherer import EvidenceChunk
@@ -1025,7 +1046,7 @@ class Orchestrator:
         allowed_document_ids = set(document_ids) if document_ids else None
 
         # 1. Screening-safe Personalized PageRank (HippoRAG 2-style multi-hop)
-        live_records = self._current_chunk_records()
+        live_records = self._graph_records()
         live_chunk_map: dict[str, tuple[str, Any]] = {}
         candidate_doc_ids: set[str] = set()
         for doc_id, chunk_obj in live_records:
@@ -1047,6 +1068,8 @@ class Orchestrator:
                 ppr_kwargs: dict[str, Any] = {"top_k": 5}
                 if _accepts_kwarg(graph.ppr_retrieve, "allowed_doc_ids"):
                     ppr_kwargs["allowed_doc_ids"] = usable_doc_ids
+                if _accepts_kwarg(graph.ppr_retrieve, "passage_order"):
+                    ppr_kwargs["passage_order"] = {cid: i for i, cid in enumerate(live_chunk_map)}
                 if _accepts_kwarg(graph.ppr_retrieve, "strict_provenance"):
                     ppr_kwargs["strict_provenance"] = True
                 try:
@@ -1065,7 +1088,7 @@ class Orchestrator:
                     if doc_id not in title_cache:
                         stored_doc = self._source_screener.stored_document(doc_id)
                         title_cache[doc_id] = (
-                            stored_doc.title if stored_doc is not None else f"Document {doc_id}"
+                            stored_doc.title if stored_doc is not None else "Document"
                         )
                     chunk_text = getattr(chunk_obj, "text", "") or ""
                     if not chunk_text.strip():
@@ -1195,7 +1218,7 @@ class Orchestrator:
             with outside_request_report():
                 scoped_records = [
                     (doc_id, chunk)
-                    for doc_id, chunk in self._current_chunk_records()
+                    for doc_id, chunk in self._graph_records()
                     if (scoped_document_ids is None or doc_id in scoped_document_ids)
                     and not self._source_screener.is_withheld(doc_id)
                 ]
@@ -1208,7 +1231,7 @@ class Orchestrator:
                     root = tree.get_node(tree.root_id)
                     title = root.title if root else ""
                 if not title:
-                    title = f"Document {doc_id}"
+                    title = "Document"
                 evidence_chunks.append(EvidenceChunk(
                     id=f"{doc_id}-{chunk.index}",
                     title=title,
@@ -1279,10 +1302,11 @@ class Orchestrator:
                 combined = "\n\n".join(parts)
                 if not combined.strip():
                     continue
+                source = self._source_screener.stored_document(doc_id)
                 tree = self._hierarchy_builder.build(
                     combined,
                     document_id=doc_id,
-                    title=f"Document {doc_id}",
+                    title=source.title if source else "Document",
                 )
                 trees[doc_id] = tree
                 if on_progress:
@@ -2679,6 +2703,12 @@ class Orchestrator:
         target_coverage = getattr(plan, "coverage_target", 0.75)
         final_coverage_ratio = 0.0
         last_missing_aspects: list[str] = []
+        candidate_ranks: dict[str, int] = {}
+
+        def remember_candidates(bundle: Any) -> None:
+            for doc_id, rank in getattr(bundle, "candidate_ranks", {}).items():
+                candidate_ranks[doc_id] = min(rank, candidate_ranks.get(doc_id, rank))
+
         # Corrective policy knobs (kept conservative to bound cost)
         policy_config = {
             "incorrect_widen_factor": 1.5,
@@ -2768,6 +2798,7 @@ class Orchestrator:
             for _step_idx, step_query, step_evidence, duration_ms in step_results:
                 plan_step = active_steps[_step_idx] if _step_idx < len(active_steps) else plan.steps[0]
                 iteration_chunks.extend(step_evidence.chunks)
+                remember_candidates(step_evidence)
 
                 embedding_cache = step_evidence.cache_info.get("embedding_cache")
                 literal_hits = step_evidence.cache_info.get("literal_hits", 0)
@@ -2890,7 +2921,7 @@ class Orchestrator:
                         for wr in web_results:
                             from .gatherer import EvidenceChunk
                             web_chunk = EvidenceChunk(
-                                id=f"web_{hash(wr.url) % 10000}",
+                                id=f"web_{content_sha256(wr.url)}",
                                 title=wr.title,
                                 snippet=wr.snippet,
                                 score=0.5,
@@ -2912,6 +2943,7 @@ class Orchestrator:
                         document_ids=document_ids,
                         routing_params=routing_params,
                     )
+                    remember_candidates(sub_evidence)
                     iteration_chunks.extend(sub_evidence.chunks)
                     iteration_details["slot_fill_chunks_added"] = iteration_details.get("slot_fill_chunks_added", 0) + len(sub_evidence.chunks)
 
@@ -2932,6 +2964,7 @@ class Orchestrator:
                             document_ids=document_ids,
                             routing_params=routing_params,
                         )
+                        remember_candidates(clar_evidence)
                         iteration_chunks.extend(clar_evidence.chunks)
                         iteration_details.setdefault("clarification_chunks_added", 0)
                         iteration_details["clarification_chunks_added"] += len(clar_evidence.chunks)
@@ -2946,6 +2979,7 @@ class Orchestrator:
                                 document_ids=document_ids,
                                 routing_params=routing_params,
                             )
+                            remember_candidates(sub_evidence)
                             iteration_chunks.extend(sub_evidence.chunks)
                         iteration_details["decomposed_queries"] = len(sub_queries)
                     except Exception:
@@ -3090,6 +3124,7 @@ class Orchestrator:
                 routing_params=routing_params,
             )
             chunks = aggregate_evidence(evidence.chunks)
+            remember_candidates(evidence)
 
         # Source screening guard: whatever path produced a chunk, a withheld
         # document's text stops here. Verified sources go first.
@@ -3148,6 +3183,8 @@ class Orchestrator:
                         return self._source_screener.is_withheld(doc_id)
 
                 bridge_kwargs: dict[str, Any] = {}
+                if _accepts_kwarg(bridge_fn, "candidate_ranks"):
+                    bridge_kwargs["candidate_ranks"] = candidate_ranks
                 if _accepts_kwarg(bridge_fn, "allowed_doc_ids"):
                     bridge_kwargs["allowed_doc_ids"] = set(document_ids) if document_ids else None
                 elif _accepts_kwarg(bridge_fn, "document_ids"):
