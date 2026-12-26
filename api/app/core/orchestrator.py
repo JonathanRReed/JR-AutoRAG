@@ -89,7 +89,7 @@ from .providers import LLMProvider, ProviderError, ProviderFactory
 from .query_mode import QueryMode, build_no_evidence_answer
 from .ragas_eval import InvocationEvaluator, RAGASEvaluator
 from .reflection import SelfReflector
-from .hybrid_retrieval import MODEL_MESSAGES, EmbeddingModelPreset
+from .hybrid_retrieval import MODEL_MESSAGES, EmbeddingModelPreset, QuestionSearch, question_search
 from .retrieval import HybridRetrievalEngine, RetrievalEngine
 
 from .retrieval_evaluator import RetrievalEvaluator, RetrievalVerdict
@@ -1696,6 +1696,8 @@ class Orchestrator:
         trace_id: str | None = None,
         query_mode: QueryMode | None = None,  # P0.1: Grounded vs Open Domain
         cache_scope: str | None = None,
+        *,
+        allow_keyword_fallback: bool = False,
     ) -> dict:
         """Answer a query, applying the PII redaction policy to every return path.
 
@@ -1731,6 +1733,8 @@ class Orchestrator:
         history, history_withheld = screen_history(history, history_key, proof_settings)
         history_note: dict[str, bool] = {}
         delete_generation = _REQUEST_DELETE_GENERATION.set(self._derived_generation)
+        search = QuestionSearch(allow_keyword_fallback)
+        search_token = question_search.set(search)
         try:
             result = await self._answer_screened(
                 query,
@@ -1757,6 +1761,7 @@ class Orchestrator:
             redactor.exception(exc)
             raise
         finally:
+            question_search.reset(search_token)
             _REQUEST_DELETE_GENERATION.reset(delete_generation)
         redactor.end_token_stream()
         result = redactor.result(result)
@@ -2123,6 +2128,15 @@ class Orchestrator:
                 cache_scope=cache_scope,
                 redactor=redactor,
             )
+            search = question_search.get()
+            if search is not None and search.error is not None:
+                # Optional follow-up searches may catch errors. A comparison still needs to stop.
+                if not search.allow_keyword_fallback:
+                    raise search.error
+                if not search.used_model:
+                    result["metrics"].pop("new_documents_by_words", None)
+                    result["metrics"]["keywords_only"] = True
+                return result
             try:
                 from .preset_metrics import get_preset_metrics_tracker
 
@@ -4564,6 +4578,10 @@ For each question:
             result["metrics"]["cache_write_skipped"] = "screening_changed"
             return result
 
+        search = question_search.get()
+        if search is not None and search.error is not None:
+            result["metrics"]["cache_write_skipped"] = "embedding_failed"
+            return result
         if generation_failed:
             result["metrics"]["cache_write_skipped"] = "generation_failed"
             return result

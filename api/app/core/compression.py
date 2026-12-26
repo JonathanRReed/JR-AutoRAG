@@ -9,12 +9,11 @@ This module provides intelligent context trimming to:
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .words import SENTENCE_BREAK, words
+from .words import split_sentences, words
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -106,8 +105,7 @@ class ContextCompressor:
 
     def _split_sentences(self, text: str) -> list[str]:
         """Split text into sentences."""
-        sentences = re.split(SENTENCE_BREAK, text)
-        return [s.strip() for s in sentences if s.strip()]
+        return [s.strip() for s in split_sentences(text) if s.strip()]
 
     def _extract_terms(self, text: str) -> set[str]:
         """Extract alphanumeric content terms (preserving versions, dates, IDs)."""

@@ -212,7 +212,7 @@ export function IngestPanel({
     };
 
     const hasActiveUpload = isUploadingFile || uploadQueue.some(item => item.status === "pending" || item.status === "uploading" || item.status === "processing");
-    const hasCustomOptions = ocrPolicy !== "auto" || !ingestSync || langextractProfileOverride !== "__global__" || Boolean(langextractPromptOverride.trim());
+    const hasCustomOptions = ocrPolicy !== "auto" || ingestSync || langextractProfileOverride !== "__global__" || Boolean(langextractPromptOverride.trim());
 
     return (
         <Card className="overflow-hidden border-border/70">
@@ -414,14 +414,9 @@ export function IngestPanel({
 
                     <div className="mt-4 space-y-4 border-t border-border/50 pt-4">
                         <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 bg-card px-3.5 py-2.5">
-                            <div className="space-y-0.5">
-                                <Label htmlFor="sync-ingest" className="text-xs font-medium text-foreground">
-                                    Index immediately
-                                </Label>
-                                <p className="text-xs text-muted-foreground">
-                                    Wait for indexing to finish before returning.
-                                </p>
-                            </div>
+                            <Label htmlFor="sync-ingest" className="text-xs font-medium text-foreground">
+                                Wait until the search model has read each file
+                            </Label>
                             <input
                                 id="sync-ingest"
                                 type="checkbox"

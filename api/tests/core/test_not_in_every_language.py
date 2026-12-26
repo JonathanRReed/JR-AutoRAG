@@ -1,0 +1,126 @@
+"""An answer that turns its source around with a "not" is not supported, in the languages the checks are measured in."""
+
+import re
+import time
+import unicodedata
+
+import pytest
+
+from app.core.evidence_contract import EvidenceContract
+from app.core.hallucination_firewall import HallucinationFirewall
+from app.core.words import Nots, find_nots
+
+from test_judging_in_every_alphabet import chunk, supported
+
+
+def says_not(text):
+    return not find_nots(text, re.compile("(?!)")).agree(Nots(frozenset(), frozenset()))
+
+
+# The source, the same with "not", and sentences where that word means something else.
+TURNED = {
+    "German": ("Der Hafen ist im Winter für Boote geöffnet.", "Der Hafen ist im Winter für Boote nicht geöffnet.", ["Die Note ist gut."]),
+    "Spanish": ("El puerto cobra la tasa a los barcos de pesca.", "El puerto nunca cobra la tasa a los barcos de pesca.",
+                ["Sin embargo, el puerto abre a las seis.", "Las Vegas, also called Sin City, has 650,000 residents in the city.", "Sin dal 1990 la città cresce.",
+                 "De tog sin båt till hamnen.",
+                 "The sermon on sin was delivered in Los Angeles.", "They spoke of sin in Playa del Carmen."]),
+    "Romanian": ("Portul este deschis iarna pentru bărci și nave.", "Portul nu este deschis iarna pentru bărci și nave.", ["A nu metal band played."]),
+    "Turkish": ("Liman kış aylarında tekneler için açıktır.", "Liman kış aylarında tekneler için açık değildir.",
+                ["Yemekten önce bir saat bekleyin.", "El promedio de la cuenta.", "Bu firmadan bir tekne alındı.", "Sabah namaz için liman kapanır.", "Bu film bir komedi filmidir.",
+                 "Bu yeni bir uygulamadır.", "Şirketin sermayesi büyüktür.",
+                 "Komedi filmleri bu sinemada gösteriliyor.", "İnanılmaz bir manzara var."]),
+    "Turkish verb": ("Liman kış aylarında bütün teknelerden ücret alıyor.", "Liman kış aylarında bütün teknelerden ücret almıyor.", ["Bu adam için bir oda var."]),
+    "Russian": ("Порт зимой открыт для лодок и судов.", "Порт зимой не открыт для лодок и судов.", ["Плата составляет не менее 130 евро."]),
+    "Greek": ("Το λιμάνι είναι ανοιχτό τον χειμώνα.", "Το λιμάνι δεν είναι ανοιχτό τον χειμώνα.", ["Το δέντρο είναι ψηλό."]),
+    "Arabic": ("الميناء مفتوح للقوارب في فصل الشتاء.", "الميناء ليس مفتوحا للقوارب في فصل الشتاء.", ["لا يزال الميناء مفتوحا.", "الميناء كبير لا سيما في الصيف."]),
+    "Hindi": ("बंदरगाह सर्दियों में नावों के लिए खुला है।", "बंदरगाह सर्दियों में नावों के लिए खुला नहीं है।", ["नगर में एक बंदरगाह है।", "उन्हें सबसे अधिक मत मिले।"]),
+    "Thai": ("ท่าเรือเปิดให้เรือเข้าในฤดูหนาว", "ท่าเรือไม่เปิดให้เรือเข้าในฤดูหนาว", ["ท่าเรือเปิดเมื่อไม่นานมานี้", "ถามว่าเปิดหรือไม่", "ท่าเรือมีอินเทอร์เน็ตไร้สาย"]),
+    "Vietnamese": ("Cảng mở cửa cho thuyền vào mùa đông.", "Cảng không mở cửa cho thuyền vào mùa đông.",
+                   ["Hãng hàng không này rất lớn.", "Hệ thống phòng không này rất lớn.", "Không gian ở cảng rất rộng."]),
+    "Chinese": ("港口冬季对船舶开放。", "港口冬季不对船舶开放。", ["不同的船舶停在港口。", "港口不仅很大。", "无论冬夏都开放。", "两个港口差不多大。", "船用不锈钢制造。", "駐車場は無料です。"]),
+}
+
+
+@pytest.mark.parametrize("language", TURNED)
+def test_a_not_that_the_source_does_not_have_is_seen(language):
+    source, turned, others = TURNED[language]
+    end = "。" if language == "Chinese" else "."
+    contract = EvidenceContract(min_coverage=0.7)
+    for says, text, right in ((source, source, True), (turned, source, False), (source, turned, False), (turned, turned, True)):
+        answer = f"{says.rstrip('.。।')} [1]{end}"
+        assert supported(answer, text, "") is right, (says, text)
+        assert (contract.verify_answer(answer, [chunk(text)]).coverage_ratio == 1) is right, (says, text)
+    assert not any(says_not(other) for other in others)
+
+
+@pytest.mark.parametrize("source, answer", [
+    ("Portul nu este deschis iarna și vara.", "Portul nu este deschis iarna"),  # The answer lost the letter that shows its language.
+    ("El hotel ofrece habitaciones sin desayuno y sin cena.", "Hotel ofrece habitaciones sin desayuno"),
+    ("The graph of y = sin x has a period of two pi.", "The graph has a period of two pi"),
+    ("وقع عُلم الميناء أوّلاً في الصيف الماضي.", "وقع علم الميناء أولا في الصيف الماضي"),  # Vowel signs are often left out.
+    ("El hotel ofrece habitaciones sin desayuno.", "Sin desayuno ofrece el hotel habitaciones"),
+    ("駐車場は施設利用者全員が無料です。", "駐車場施設利用者全員無料"),  # Japanese without its own letters looks like Chinese.
+    ("Hãng hàng  không này bay đến cảng mỗi ngày.", "Hãng này bay đến cảng mỗi ngày"),
+    ("Las Vegas, conocida como Sin City, está en el estado de Nevada.", "Las Vegas está en el estado de Nevada"),
+    ("Liman kış aylarında bütün teknelerden ücret almıyor.", "Liman kış aylarında bütün teknelerden ücret ALMIYOR"),
+    ("无锡博物馆每天早上九点开放。", "博物馆每天早上九点开放"),
+    ("El informe se entrega sin firma.", "El informe se entrega SIN FIRMA"),
+    ("El total de la factura se muestra sin IVA.", "El total de la factura se muestra sin iva"),
+    ("Văn phòng hôm nay không mở cửa.", "Hôm nay văn phòng không mở cửa"),
+    ("Máy in văn phòng hôm nay không hoạt động.", "Hôm nay máy in văn phòng không hoạt động"),
+    ("Nhà hàng hôm nay không mở cửa.", "Hôm nay nhà hàng không mở cửa"),
+    ("Αν δεν βρέξει, ο αγώνας θα γίνει αύριο.", "Αν δε βρέξει, ο αγώνας θα γίνει αύριο"),
+    (unicodedata.normalize("NFD", "Portul nu se deschide iarna și vara."), "Portul nu se deschide iarna"),
+    ("Komedi filmleri bu sinemada gösteriliyor.", "Bu sinemada komedi filmleri gösteriliyor"),
+    ("Οι δε επισκέπτες πληρώνουν εισιτήριο στην είσοδο.", "Οι επισκέπτες πληρώνουν εισιτήριο στην είσοδο"),
+])
+def test_a_right_answer_in_other_words_stays_supported(source, answer):
+    assert supported(f"{answer} [1].", source, "")
+    assert EvidenceContract(min_coverage=0.7).verify_answer(f"{answer} [1].", [chunk(source)]).coverage_ratio == 1
+
+
+@pytest.mark.parametrize("source, answer", [
+    ("Las Vegas, conocida como Sin City, está en el estado de Nevada.", "Las Vegas no está en el estado de Nevada"),
+    ("Nada en la piscina del hotel cada mañana.", "No nada en la piscina del hotel cada mañana"),
+    ("El valor de SIN(0) es cero.", "El valor de SIN(0) no es cero"),
+    ("El valor de sin(0) es cero.", "El valor de sin(0) no es cero"),
+    ("El  puerto funciona sin coste para todos.", "El  puerto funciona con coste para todos"),
+])
+def test_an_opposite_answer_is_not_supported(source, answer):
+    assert not supported(f"{answer} [1].", source, "")
+    assert EvidenceContract(min_coverage=0.7).find_supporting_span(answer, [chunk(source)])[1] is None
+
+
+@pytest.mark.parametrize("beside", ["El puerto abre al amanecer.", "Los barcos pagan por la tarde.", "Portul este deschis tot anul.", "Bu liman için bir ücret var."])
+@pytest.mark.parametrize("source, turned", [
+    ("The sermon on sin was delivered in Boston.", "The sermon was not delivered in Boston"),
+    ("Kapten tog sin båt till hamnen i Malmö.", "The captain did not take the båt till hamnen i Malmö"),
+    ("De haven is nu open voor alle boten.", "De haven is not open voor alle boten"),
+])
+def test_another_source_does_not_change_what_a_short_word_means(source, turned, beside):
+    contract, other = EvidenceContract(min_coverage=0.7), chunk(beside)
+    other.id = "c2"
+    right = source.rstrip(".").replace(" on sin", "").replace(" sin ", " ").replace(" nu ", " ")
+    for says, good in ((right, True), (turned, False)):
+        for answer in (f"{says} [1].", f"{says} [1]. {beside.rstrip('.')} [2]."):
+            for chunks in ([chunk(source)], [chunk(source), other], [chunk(f"{source} {beside}")]):
+                first = HallucinationFirewall().verify(answer, chunks, "").claim_verifications[0]
+                assert (first["status"] == "supported") is good, (answer, len(chunks))
+                claims = contract.verify_answer(answer, chunks).verified_claims
+                assert all(claim.supported is good for claim in claims[:1] if says in claim.claim), (answer, len(chunks))
+        assert contract.find_supporting_span(says, [chunk(source), other])[1] == ("c1" if good else None)
+
+
+def test_other_ways_to_say_not():
+    for text in ("Das ist keineswegs offen.", "港口不同意收费。", "港口不一定开放。", "名单不公开。", "Portul NU este închis iarna și vara.", "Die Tür ist für niemanden offen.",
+                 "Cửa hàng không mở cửa vào chủ nhật.", "Bu liman her hafta açmaz.", "Phòng không có cửa sổ."):
+        assert says_not(text), text
+    source = "The harbour is open in winter for boats."
+    assert not supported("The harbour isn\u2019t open in winter for boats [1].", source, "")
+
+
+@pytest.mark.parametrize("text", ["nu ă " * 60_000, "ma" * 150_000 + "ş", "olup " * 60_000 + "ğ", "sin el " * 40_000, "不得" * 150_000, "không " * 50_000, "หรือ" * 70_000])
+def test_a_long_odd_text_is_searched_quickly(text):
+    start = time.perf_counter()
+    says_not(text)
+    assert time.perf_counter() - start < 1

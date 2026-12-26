@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 from .evidence_framing import evidence_rule, new_boundary, render_chunk_block
 from .pii_detector import clip_text
-from .words import SENTENCE_BREAK, content_words
+from .words import content_words, split_sentences
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -174,7 +174,7 @@ INCORRECT means the context is irrelevant to the query."""
         for chunk in chunks:
             text = chunk.snippet if hasattr(chunk, 'snippet') else str(chunk)
 
-            sentences = re.split(rf'[.!?]+|{SENTENCE_BREAK}', text)
+            sentences = [part for sentence in split_sentences(text) for part in re.split(r'[.!?]+', sentence)]
 
             for sentence in sentences:
                 sentence = sentence.strip()
@@ -349,7 +349,7 @@ INCORRECT means the context is irrelevant to the query."""
             chunk_id = getattr(chunk, 'id', str(id(chunk)))
             text = chunk.snippet if hasattr(chunk, 'snippet') else str(chunk)
 
-            sentences = re.split(SENTENCE_BREAK, text)
+            sentences = split_sentences(text)
 
             for sentence in sentences:
                 sentence = sentence.strip()
@@ -514,7 +514,7 @@ INCORRECT means the context is irrelevant to the query."""
                 continue
             sentences = [
                 s.strip()
-                for s in re.split(SENTENCE_BREAK, snippet)
+                for s in split_sentences(snippet)
                 if s.strip()
             ]
             if not sentences:

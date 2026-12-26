@@ -535,7 +535,7 @@ export function App() {
   const [isClearingCache, setIsClearingCache] = useState(false);
   const [onboarding, setOnboarding] = useState<OnboardingState | null>(null);
   const [isSeedingDemo, setIsSeedingDemo] = useState(false);
-  const [ingestSync, setIngestSync] = useState(true);
+  const [ingestSync, setIngestSync] = useState(false);
   const [langextractProfileOverride, setLangextractProfileOverride] = useState("__global__");
   const [langextractPromptOverride, setLangextractPromptOverride] = useState("");
   const [activeTab, setActiveTab] = useState<TabId>(initialView);

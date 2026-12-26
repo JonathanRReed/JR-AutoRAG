@@ -162,7 +162,11 @@ def test_an_outdated_hit_does_not_hide_another_file(tmp_path):
     assert [hit[2] for hit in found(engine, "harbour crane")] == [keep.text]
 
 
-def test_a_question_keeps_its_vector_snapshot_while_the_reader_finishes(tmp_path):
+def test_a_question_keeps_its_vector_snapshot_while_the_reader_finishes(tmp_path, monkeypatch):
+    from app.core import hybrid_retrieval
+
+    monkeypatch.setattr(hybrid_retrieval, "WAIT_FOR_QUESTIONS", 0)
+    monkeypatch.setattr(hybrid_retrieval, "WAIT_FOR_SECOND_TRY", 0)
     store = DocumentStore(tmp_path / "docs.db")
     engine = make(store)
     engine.index_documents([store.add(title="First", text="The harbour crane stands on the quay.")])

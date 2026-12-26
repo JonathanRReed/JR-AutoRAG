@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from threading import RLock
+from threading import RLock, Timer
 from typing import Any
 
 from .paths import data_path
@@ -88,6 +88,7 @@ class DocumentStore:
         # A save must finish before the old files are removed. Keep this
         # separate from the read lock so questions can run during a save.
         self.index_files = RLock()
+        self._checkpoint_timer: Timer | None = None
         self._saved_indexes: dict[str, Callable[[str], None]] = {}
         self._text_change = 0
         self._changed_id: str | None = None
@@ -362,14 +363,51 @@ class DocumentStore:
 
     def _discard_indexes(self) -> None:
         """Remove old snapshots before committing a change, even if indexing never starts."""
+        first = None
         for remove in self._saved_indexes.values():
-            remove("default")
+            try:
+                remove("default")
+            except Exception as exc:
+                first = first or exc
+        if first is not None:
+            raise first
 
-    def _checkpoint(self) -> None:
-        """Apply secure_delete to the database file and release older pages in the journal."""
-        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    def _checkpoint(self) -> bool:
+        """Try once without changing the writer's busy timeout or using its cursors."""
+        if str(self._path) == ":memory:":
+            return True
+        uri = self._path.absolute().as_uri() + "?mode=rw"
+        with contextlib.closing(sqlite3.connect(uri, timeout=0, uri=True)) as conn:
+            busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            return not busy
 
-    def _write_doc(self, doc: Document, *, replace_pdf: bool = False, original_pdf: bytes | None = None) -> None:
+    def _try_checkpoint(self, attempt: int = 0) -> None:
+        """A committed write stands even if another reader is using the journal."""
+        if attempt:
+            with self._lock:
+                if self._checkpoint_timer is None:
+                    return
+                self._checkpoint_timer = None
+        try:
+            if self._checkpoint():
+                return
+        except sqlite3.Error:
+            logger.debug("Document checkpoint deferred", exc_info=True)
+        if attempt >= 4:
+            return
+        with self._lock:
+            if self._conn is None or self._checkpoint_timer is not None:
+                return
+            retry = Timer(0.1 * 2**attempt, self._try_checkpoint, (attempt + 1,))
+            retry.daemon = True
+            self._checkpoint_timer = retry
+            try:
+                retry.start()
+            except RuntimeError:
+                self._checkpoint_timer = None
+                logger.warning("Could not schedule a document checkpoint")
+
+    def _write_doc(self, doc: Document, *, replace_pdf: bool = False, original_pdf: bytes | None = None) -> bool:
         normalized = self._normalize_title(doc.title)
         metadata_json = json.dumps(doc.metadata)
         updated_at = time.time()
@@ -381,8 +419,7 @@ class DocumentStore:
             changed_at = self._mark_changed()
         self._last_refresh = changed_at
         self._changed(doc.id)
-        if replacing:
-            self._checkpoint()
+        return replacing
 
     def _write_rows(
         self, doc: Document, normalized: str, metadata_json: str, updated_at: float,
@@ -457,7 +494,7 @@ class DocumentStore:
             if before_store is not None:
                 before_store(doc.id)
             try:
-                self._write_doc(doc, replace_pdf=True, original_pdf=original_pdf)
+                replacing = self._write_doc(doc, replace_pdf=True, original_pdf=original_pdf)
             except sqlite3.IntegrityError:
                 if on_duplicate == "reject":
                     raise
@@ -468,10 +505,12 @@ class DocumentStore:
                 doc.id = existing_id
                 if before_store is not None:
                     before_store(doc.id)
-                self._write_doc(doc, replace_pdf=True, original_pdf=original_pdf)
+                replacing = self._write_doc(doc, replace_pdf=True, original_pdf=original_pdf)
             self._docs[doc.id] = doc
             self._title_index[normalized] = doc.id
-            return doc
+        if replacing:
+            self._try_checkpoint()
+        return doc
 
     def list(self) -> list[Document]:
         self._refresh_if_needed()
@@ -514,11 +553,13 @@ class DocumentStore:
             meta["updated_at"] = now
             doc.metadata = meta
             try:
-                self._write_doc(doc)
+                replacing = self._write_doc(doc)
             except sqlite3.IntegrityError as exc:
                 raise ValueError(f"Document title already exists: {doc.title}") from exc
             self._docs[doc.id] = doc
             self._title_index[normalized] = doc.id
+        if replacing:
+            self._try_checkpoint()
 
     def delete(self, doc_id: str) -> None:
         with self.index_files, self._lock:
@@ -543,7 +584,7 @@ class DocumentStore:
             self._changed(doc_id)
             if normalized in self._title_index:
                 del self._title_index[normalized]
-            self._checkpoint()
+        self._try_checkpoint()
 
     def get_original_pdf(self, doc_id: str, expected_text: str) -> bytes | None:
         """Read only bytes bound to the current stored text and their original digest."""
@@ -613,8 +654,8 @@ class DocumentStore:
             self._changed(doc_id)
             if doc is not None and self._title_index.get(self._normalize_title(doc.title)) == doc_id:
                 del self._title_index[self._normalize_title(doc.title)]
-            self._checkpoint()
-            return True
+        self._try_checkpoint()
+        return True
 
     def clear(self) -> list[str]:
         """Delete every document and return the ids that were deleted."""
@@ -638,8 +679,8 @@ class DocumentStore:
             if self._legacy_json_path and self._legacy_json_path.exists():
                 with contextlib.suppress(Exception):
                     self._legacy_json_path.unlink()
-            self._checkpoint()
-            return deleted
+        self._try_checkpoint()
+        return deleted
 
     def _current_text(self, doc_id: str) -> str | None:
         row = self._conn.execute("SELECT text FROM documents WHERE id = ?", (doc_id,)).fetchone()
@@ -881,8 +922,11 @@ class DocumentStore:
     def close(self) -> None:
         """Checkpoint WAL and close the SQLite connection cleanly."""
         with self._lock:
-            if self._conn is not None:
-                with contextlib.suppress(sqlite3.Error):
-                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                self._conn.close()
-                self._conn = None  # type: ignore[assignment]
+            if self._checkpoint_timer is not None:
+                self._checkpoint_timer.cancel()
+                self._checkpoint_timer = None
+            conn, self._conn = self._conn, None
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                self._checkpoint()
+            conn.close()

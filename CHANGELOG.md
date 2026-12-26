@@ -4,7 +4,7 @@
 
 ### Replacing or deleting one file
 
-Search now updates the passages and word counts for the file you changed. Other files keep their vectors and their place in the results. The app removes the old saved index before it changes the stored text. If you quit before the next save, the app rebuilds the index when it starts again.
+Search updates the passages and word counts for the file you changed. Other files keep their vectors. You can keep searching while the model reads a replacement.
 
 Some changes still require a full build. These include deleting several files at once and deleting a file with the knowledge graph enabled.
 
@@ -14,9 +14,24 @@ A new document could be found only after the search model had read all of it. On
 
 - **Search finds a new document by its words as soon as it is cut into passages.** The search model reads it afterwards, while you go on. Until then the Library shows "words only for now", and an answer says when such documents were searched.
 - **A question does not wait for the reading,** and deleting a document no longer makes the others wait for the search model.
-- **If the app is stopped in between,** the next start goes on where it was.
-- **For programs that use the API:** `processing_status` has a new value `searchable`, between `processing` and `ready`. `GET /documents/unread` lists those documents. An upload with `sync=true` still comes back when everything is done.
+- If the app stops midway, it resumes on restart. If you open that database in an older version, it leaves unfinished documents marked `searchable`.
+- The API field `processing_status` now includes `searchable` between `processing` and `ready`. `GET /documents/unread` lists those documents. An upload with `sync=true` normally waits for `ready`. After a deletion, it can return `searchable` before the index rebuild finishes.
 - With binary search on, or with a model that also decides where topics change, a document is read first, as before.
+
+### A citation after the full stop is checked
+
+A sentence is checked against the source it names. When the citation stood after the full stop, as in "The fee is 130 euros. [1]", the check cut it off, and any other source could then confirm the sentence.
+
+- **The citation stays with its sentence,** in every language, with or without a space before it, and also when there are several. A sentence that names the wrong source is now marked as unsupported.
+- **A source named first still belongs to what follows it,** as in "[1] The fee is 130 euros. [2] The office is closed." A citation on a line of its own belongs to no sentence, as before.
+
+### An answer that wrongly says "not" is seen in twelve languages
+
+The checks of an answer knew "not", "never" and "without" in English only. An answer that said the opposite of its source passed as supported in most other languages.
+
+- **Twelve languages now:** English, German, Spanish, Romanian, Turkish, Russian, Greek, Arabic, Hindi, Thai, Vietnamese and Chinese.
+- **Measured on XQuAD** (translated by people, odd articles, 73 to 378 sentences for each language): with a "not" put into the right sentence, 100 of 100 answers passed as supported before in German, Romanian, Turkish, Greek, Russian, Vietnamese, Arabic, Hindi and Thai, and 98 in Chinese. Now it is 2 to 5.5, and 11 in Turkish and Chinese. The right sentences still pass.
+- **Known limits:** the check only asks whether both sides say "not". If the source already has one near by, a second one is not seen. On other texts (FLORES-200, 871 sentences) that let 3 to 7 of 100 through, 11 in Chinese and 13 in Thai, which has no full stops. For the same reason a right answer that leaves out the part with the "not" can now be called unsupported: 5 to 9 of 100 instead of 0 to 6, in Thai 29 instead of 21. English had 8 before and has 8 now. French, Italian, Portuguese, Dutch, Japanese and Korean have no list yet.
 
 ### Answers are checked in every alphabet
 
@@ -25,7 +40,7 @@ The checks of an answer knew only the letters a to z. A right answer in Arabic, 
 - **An answer is compared with its sources in every alphabet:** its words, its numbers, also in digits such as ١٣٠ and with signs such as those in ١٬٣٠٠ or １２．５％, and its sentences, also where no space follows the full stop.
 - **The first files of a new library are found in Chinese, Japanese, Korean and Thai.** With keyword search only, a question about a library of one or two files found nothing in these languages.
 - **Measured on 12 languages** (XQuAD, translated by people): the sentence that holds the answer, given as the answer with its source, passes the check in 99 to 100 of 100 cases. Before, it was 35 to 58 in Greek, Russian, Arabic, Hindi and Chinese. English is unchanged, except that a name such as data_policy now counts as two words.
-- **Known limits:** words such as "not" and "I don't know" are still known in English only, and so is the search for statements that contradict each other. So an answer that wrongly says "not" now passes in Russian, Greek, Arabic, Hindi, Korean and Vietnamese, where the check used to fail nearly every answer. A wrong number written as a word, such as 三十 for 四十, passes too, as it does in English. In Greek, Hindi, Thai and Vietnamese the check now also passes more sentences that belong to another passage of the same article, as it does in Spanish and German.
+- **Known limits:** "I don't know" is still known in English only, and so is the search for statements that contradict each other. A wrong number written as a word, such as 三十 for 四十, passes too, as it does in English. In Greek, Hindi, Thai and Vietnamese the check now also passes more sentences that belong to another passage of the same article, as it does in Spanish and German.
 
 ### The Library shows how many passages a document has
 

@@ -22,7 +22,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Timer
 import re
 import shutil
 import subprocess
@@ -194,13 +194,17 @@ class IngestPipeline:
         self._parser_router = DocumentParserRouter()
         self._reading: dict[str, Document] = {}  # Searchable by keywords. The search model has yet to read them.
 
-    def read_soon(self) -> None:
+    def read_soon(self, tries: int = 0) -> None:
         """Have the search model read, in the background, what it has not read yet."""
-        _READING_EXECUTOR.submit(self._read)
+        _READING_EXECUTOR.submit(self._read, tries)
 
     def unread(self) -> list[str]:
         """The documents that can be searched by keywords only, until the search model has read them."""
-        return list(self._reading)
+        waiting = list(self._reading)
+        for doc_id in waiting:
+            if self._store.get(doc_id) is None:
+                self._reading.pop(doc_id, None)
+        return [doc_id for doc_id in waiting if doc_id in self._reading]
 
     def resume(self) -> None:
         """Finish the documents that an earlier run of the app left halfway. The start has put them into the index."""
@@ -210,21 +214,40 @@ class IngestPipeline:
             self._reading |= halfway
             _READING_EXECUTOR.submit(lambda: (self._retrieval.wait_for_models(), self._read()))
 
-    def _read(self) -> None:
+    def _read(self, tries: int = 0) -> None:
         waiting = list(self._reading)
         try:
             if self._retrieval.finish_vectors(self._settle) and self._on_index_updated is not None:
                 self._on_index_updated()
         except Exception:
             logger.warning("The search model could not read every document", exc_info=True)
-        self._settle(waiting)  # Also without vectors, for example without a model: keywords find them, and /readyz says so.
+            keywords_only = True
+        else:
+            keywords_only = not self._retrieval.has_embedder
+        if self._retrieval.closed:
+            return  # The next start reads the rest.
+        self._settle(waiting if keywords_only else None)
+        # A document deleted during the reading ends it, and until the index is built again the others are not read.
+        if tries < 60 and any(doc_id in self._reading for doc_id in waiting):
+            again = Timer(0.5, self.read_soon, (tries + 1,))
+            again.daemon = True
+            again.start()
 
     def _settle(self, doc_ids: list[str] | None = None) -> None:
-        for doc_id in [doc_id for doc_id in list(self._reading) if self._retrieval.has_vectors(doc_id)] if doc_ids is None else doc_ids:
-            doc = self._reading.pop(doc_id, None)
-            if doc is not None:
-                self._update_stored_metadata(doc, {
-                    "processing_status": "ready", "processed_at": datetime.now(UTC).isoformat()})
+        """With no model, the waiting documents still need a complete keyword index."""
+        ready = self._retrieval.has_vectors if doc_ids is None else self._retrieval.has_document
+        for doc_id in list(self._reading) if doc_ids is None else doc_ids:
+            if not ready(doc_id):
+                if not self._retrieval.has_document(doc_id) and self._store.get(doc_id) is None:
+                    self._reading.pop(doc_id, None)
+                continue
+            self._mark_ready(doc_id)
+
+    def _mark_ready(self, doc_id: str) -> None:
+        doc = self._reading.pop(doc_id, None)
+        if doc is not None:
+            self._update_stored_metadata(doc, {
+                "processing_status": "ready", "processed_at": datetime.now(UTC).isoformat()})
 
     def set_on_index_updated(self, callback: Callable[[], None] | None) -> None:
         """Register a callback invoked after newly ingested documents are indexed."""
@@ -328,17 +351,17 @@ class IngestPipeline:
                     if stored is None or stored.text != doc.text:
                         return
                     self._retrieval.index_documents([doc], vectors=False)
-                    self._reading[doc.id] = doc
                 if self._on_index_updated is not None:
                     try:
                         self._on_index_updated()
                     except Exception:
                         logger.warning("on_index_updated callback failed", exc_info=True)
-                if self._retrieval.has_vectors(doc.id):
-                    self._settle([doc.id])
-                    return
-                self._update_stored_metadata(doc, {"processing_status": SEARCHABLE})
-                if not sync:
+                if not self._retrieval.has_vectors(doc.id):
+                    self._update_stored_metadata(doc, {"processing_status": SEARCHABLE})
+                self._reading[doc.id] = doc
+                if self._retrieval.has_vectors(doc.id):  # The reader may have finished during the status write.
+                    self._mark_ready(doc.id)
+                elif not sync:
                     self.read_soon()
             except Exception as exc:
                 self._update_stored_metadata(doc, {
@@ -347,7 +370,7 @@ class IngestPipeline:
                 })
 
         # Keep the gap between storing a replacement and publishing its words out of search.
-        replacing = on_duplicate == "replace"
+        replacing = on_duplicate == "replace" and getattr(self._retrieval, "can_publish_words", False)
         with getattr(self._retrieval, "replacing", nullcontext)() if replacing else nullcontext():
             doc = self._store.add(
                 title=title, text=stored_text, metadata=meta, on_duplicate=on_duplicate,
@@ -657,7 +680,7 @@ class IngestPipeline:
     def remove_document_artifacts(self, doc_id: str | None = None) -> None:
         """Remove what ingest stored beside a deleted document, or beside every document."""
         if doc_id is None:
-            self._reading.clear()
+            self.unread()  # Drop deleted IDs, keeping uploads that arrived after the delete.
             self._langextract.delete_all_artifacts()
         else:
             self._reading.pop(doc_id, None)

@@ -263,11 +263,9 @@ def test_recency_boost_does_not_invert_negative_logits(tmp_path):
         ],
     )
     now = datetime.now(UTC)
-    engine._doc_timestamps = {
-        docs[0].id: now - timedelta(days=3650),
-        docs[1].id: now,
-        docs[2].id: now,
-    }
+    docs[0].metadata = {"updated_at": (now - timedelta(days=3650)).isoformat()}
+    for doc in docs[1:]:
+        doc.metadata = {"updated_at": now.isoformat()}
     boosted = dict(
         engine._apply_recency_boost(
             [(0, -2.0), (1, -2.0), (2, 0.0)],

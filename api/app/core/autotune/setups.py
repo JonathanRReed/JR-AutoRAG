@@ -129,7 +129,8 @@ def live_view(live: HybridRetrievalEngine, config: HybridConfig, reranker: Any) 
             raise ExamError("The search index is being updated. Try again when it is ready.")
         view = copy.copy(live)
         live._index_shared = True  # The next added file goes into a new word index, not into the one both read.
-    view._taking_in, view._preparing = False, 0  # The copy never hears when the live engine is done.
+    # The copy never hears when the live engine is done.
+    view._taking_in, view._preparing, view._replacements = False, 0, 0
     view._config = config
     view._reranker = reranker
     if getattr(view, "_bq_enabled", False) and not getattr(view, "_bq_ready", False):

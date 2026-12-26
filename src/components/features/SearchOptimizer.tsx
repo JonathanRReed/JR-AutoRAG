@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import type { DocumentOut, ExperimentRun, RankingTrial, SearchExample } from "@/types";
 import { parseSearchExamples } from "@/lib/search-examples";
 import { PipelineReport, type PipelineReportData, type PipelineSettings } from "./PipelineReport";
-import { isSearchable } from "./DocumentScope";
+import { isReady } from "./DocumentScope";
 
 const blank = (validation: boolean): SearchExample => ({ question: "", document_id: "", validation });
 const inputClass = "h-9 min-w-0 w-full rounded-md border bg-background px-2.5 text-sm";
@@ -112,7 +112,7 @@ export function SearchOptimizer({ documents, runs, busy, run, apply, correction,
     reportRef.current?.scrollIntoView?.({ block: "start" });
   }, [pipeline, runs]);
   const [importError, setImportError] = useState("");
-  const ready = documents.filter(isSearchable);
+  const ready = documents.filter(isReady);
   const lastCorrection = useRef<typeof correction>(null);
   const [references, setReferences] = useState(new Map<string, string>());
   const [drafting, setDrafting] = useState(false);

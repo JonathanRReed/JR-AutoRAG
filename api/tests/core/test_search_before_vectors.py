@@ -5,8 +5,10 @@ import asyncio
 import random
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
+import httpx
 import numpy as np
 import pytest
 from test_answer_confidence import FakeProvider, answer_pipeline
@@ -135,9 +137,9 @@ def test_while_the_model_reads_others_go_in_and_everything_is_found(tmp_path, st
 
 def test_an_unread_passage_stands_where_keywords_put_it():
     put = HybridRetrievalEngine._with_unread
-    assert put([(1, 0.9), (2, 0.5)], [(7, 3.0), (1, 2.0), (8, 1.0)], {7, 8}) == [(7, 0.9), (1, 0.9), (8, 0.5)]
-    assert put([(1, 0.9)], [(1, 3.0), (7, 2.0), (2, 1.0)], {7}) == [(1, 0.9), (7, 0.9)]
-    assert put([(1, 0.9)], [(1, 3.0)], {7}) == [(1, 0.9)]
+    assert put([(1, 0.9), (2, 0.5)], [(7, 3.0), (1, 2.0), (8, 1.0)], {7, 8}, 3) == [(7, 0.9), (1, 0.9), (8, 0.5)]
+    assert put([(1, 0.9)], [(1, 3.0), (7, 2.0), (2, 1.0)], {7}, 5) == [(1, 0.9), (7, 0.9)]
+    assert put([(1, 0.9)], [(1, 3.0)], {7}, 5) == [(1, 0.9)]
 
 
 def test_the_first_document_is_found_without_waiting_for_the_model(store):
@@ -346,3 +348,388 @@ def test_the_list_of_unread_documents_holds_only_what_the_reader_may_see(monkeyp
     assert routes.list_unread_documents(None, container) == [ids["boat"]]
     upload.engine._embedder.go.set()
     wait(lambda: not upload.pipeline.unread())
+
+
+def test_a_file_added_without_a_key_is_read_once_the_key_is_back(tmp_path, monkeypatch, store):
+    engine = engine_for(store, tmp_path / "indexes")
+    engine._config.embedding_model = "text-embedding-3-large"
+    model, key = engine._embedder, [True]
+
+    def load():
+        if engine._embedder is None and not engine._embedder_failed:
+            engine._embedder, engine._embedder_failed = (model, False) if key[0] else (None, True)
+
+    monkeypatch.setattr(engine, "_load_embedder", load)
+    monkeypatch.setattr(engine, "_load_reranker", lambda: None)
+    model.api_key = "x"
+    pipeline = IngestPipeline(store, engine)
+    pipeline.ingest_text("Boat", "The boat sails at noon.", sync=True)
+    key[0] = False
+    engine.reconfigure(replace(engine._config))
+    pipeline.ingest_text("Tram", "The tram stops beside the market.", sync=True)
+    key[0] = True
+    engine.reconfigure(replace(engine._config))
+    assert engine._embedder is model and not engine._missing()
+
+
+def test_an_upload_read_in_the_moment_its_state_is_written_ends_ready(store, upload, monkeypatch):
+    write_state = upload.pipeline._update_stored_metadata
+
+    def slow_write(doc, fields):
+        if fields.get("processing_status") == "searchable":
+            upload.engine.finish_vectors(upload.pipeline._settle)  # Another thread reads it just now.
+        write_state(doc, fields)
+
+    monkeypatch.setattr(upload.pipeline, "_update_stored_metadata", slow_write)
+    result = upload.pipeline.ingest_text("Tram", "The tram stops beside the market.", sync=True)
+    assert upload.status(result) == "ready" and not upload.pipeline.unread()
+
+
+def test_a_document_is_not_called_ready_when_the_reading_ends_early(store, upload, monkeypatch):
+    upload.engine._embedder.go.clear()
+    waits, gone = (upload.pipeline.ingest_text(title, f"The {title} stops beside the market.") for title in ("tram", "boat"))
+    wait(lambda: upload.status(waits) == upload.status(gone) == "searchable")
+    finish = upload.engine.finish_vectors
+    monkeypatch.setattr(upload.engine, "finish_vectors", lambda on_read=None: True)  # As when a text is deleted meanwhile.
+    store.delete(gone.document_id)
+    upload.pipeline._read()
+    assert upload.status(waits) == "searchable" and waits.document_id in upload.pipeline.unread()
+    monkeypatch.setattr(upload.engine, "finish_vectors", finish)
+    upload.engine._embedder.go.set()
+    upload.engine.build(vectors=False)
+    wait(lambda: upload.status(waits) == "ready")  # Nobody has to ask for it.
+    assert upload.engine.has_vectors(waits.document_id) and not upload.pipeline.unread()
+
+
+def test_only_a_document_that_was_read_is_ready_when_the_app_stops_during_the_reading(store, upload):
+    upload.engine._embedder.go.clear()
+    result = upload.pipeline.ingest_text("Tram", "The tram stops beside the market.")
+    wait(lambda: upload.status(result) == "searchable" and upload.engine._embedder.started.is_set())
+    upload.engine._closed.set()
+    late = upload.pipeline.ingest_text("Boat", "The boat sails at noon.")
+    wait(lambda: upload.status(late) == "searchable")
+    upload.engine._embedder.go.set()
+    ingest._READING_EXECUTOR.submit(int).result(20)
+    assert upload.status(late) == "searchable" and not upload.engine.has_vectors(late.document_id)
+
+
+def test_rows_wait_for_the_question_under_way(store):
+    engine = engine_for(store)
+    engine.index_documents([store.add(title="Tram", text="The tram stops beside the market.")], vectors=False)
+
+    async def ask():
+        async with engine._question():
+            reading = threading.Thread(target=engine.finish_vectors)
+            reading.start()
+            await asyncio.sleep(0.3)
+            assert engine._missing()
+        return reading
+
+    asyncio.run(ask()).join(20)
+    assert not engine._missing()
+
+
+def test_a_rejected_question_keeps_keyword_results_and_tells_the_reader(tmp_path, monkeypatch):
+    pipeline = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=False)
+    pipeline._provider = FakeProvider("The finance team approves refunds [1].")
+    engine = pipeline._retrieval
+    engine._embedder = Model()
+    engine.build()
+    remote = hybrid_retrieval.RemoteEmbeddingClient("test", "test")
+    engine._embedder = remote
+    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(401))) as remote._client:
+        answer = asyncio.run(pipeline.answer("Who approves refunds?", allow_keyword_fallback=True))
+        assert answer["sources"][0]["title"] == "Refund policy"
+        assert answer["metrics"]["keywords_only"] is True
+        assert asyncio.run(pipeline.answer("What about zebras?", allow_keyword_fallback=True))["metrics"]["keywords_only"] is True
+    engine._embedder = Model()
+    assert "keywords_only" not in asyncio.run(pipeline.answer("Who handles refunds?"))["metrics"]
+
+
+def test_a_query_encode_error_is_logged_and_an_index_change_still_retries(store, monkeypatch, caplog):
+    engine = engine_for(store)
+    engine.index_documents([store.add(title="A", text="Orchids bloom in March.")])
+    failures = iter([hybrid_retrieval._IndexChangedDuringQuery(), AssertionError("unexpected encoder error")])
+
+    def fail(*args, **kwargs):
+        raise next(failures)
+
+    monkeypatch.setattr(engine._embedder, "encode", fail)
+
+    async def ask():
+        assert (await engine.query("orchids"))[0].document.title == "A"
+        assert engine.get_last_cache_info()["index_changed"] == "retrieval_retried"
+
+    token = hybrid_retrieval.question_search.set(hybrid_retrieval.QuestionSearch(allow_keyword_fallback=True))
+    try:
+        asyncio.run(ask())
+    finally:
+        hybrid_retrieval.question_search.reset(token)
+    assert "unexpected encoder error" in caplog.text
+
+
+@pytest.mark.parametrize(("text", "question"), [
+    ("火车站在公园旁边。", "火车站"), ("火车站在公园旁边。", "公园在哪里？"),
+    ("The tram stops beside the market.", "tram schedule"),
+])
+def test_unread_words_when_bm25_gives_them_zero_weight(store, text, question):
+    engine = engine_for(store, recency_weight=0)
+    old = store.add(title="A", text="Orchids bloom in March.")
+    engine.index_documents([old])
+    new = store.add(title="B", text=text)
+    engine.index_documents([new], vectors=False)
+    assert not engine._sparse_search(question, 5)
+    hits = asyncio.run(engine.query(question, routing_params={"dense_weight": 0.9, "sparse_weight": 0.1}))
+    assert hits[0].document.title == "B"
+    assert [h.document.title for h in asyncio.run(engine.query(question, document_ids=[old.id]))] == ["A"]
+
+
+def test_complete_index_matches_main_scores_and_order(store):
+    engine = engine_for(store, recency_weight=0)
+    for title, text in (("A", "Orchids bloom in March."), ("B", "火车站在公园旁边。"), ("C", "The tram stops beside the market.")):
+        engine.index_documents([store.add(title=title, text=text)], vectors=False)
+    engine.finish_vectors()
+    # Float representations from a full build on 4682768 with the same deterministic model and no clock boost.
+    for question, order, scores in [
+        ("火车站", "BCA", ["0x1.0aa4062c5990fp-6", "0x1.e37658f872269p-8", "0x1.d41d41d41d41cp-8"]),
+        ("Where is the tram?", "CBA", ["0x1.57cb9ffaa0d18p-6", "0x1.7c8817c8817c8p-7", "0x1.767dce434a9b1p-7"]),
+    ]:
+        hits = asyncio.run(engine.query(question))
+        assert [hit.document.title for hit in hits] == list(order)
+        assert [float(hit.score).hex() for hit in hits] == scores
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_no_settlement_during_a_rebuild_or_with_a_missing_passage_map(store, upload, force):
+    engine, pipeline = upload.engine, upload.pipeline
+    doc = store.add(title="Boat", text="The boat sails at noon.", metadata={"processing_status": "searchable"})
+    pipeline._reading[doc.id] = doc
+
+    def check():
+        pipeline._settle([doc.id] if force else None)
+        assert pipeline.unread() == [doc.id]
+        assert store.get(doc.id).metadata["processing_status"] == "searchable"
+        assert not engine.has_vectors(doc.id)
+
+    def progress(stage, current, *args):
+        if stage == "building_sparse_index" and current == 0:
+            check()
+
+    engine.build(vectors=False, on_progress=progress)
+    engine.finish_vectors()
+    with engine._mutating_index():
+        check()
+    rows = engine._doc_slots.pop(doc.id)
+    check()
+    engine._doc_slots[doc.id] = rows
+    pipeline._settle()
+    assert not pipeline.unread()
+
+
+def test_blank_documents_do_not_make_the_passage_map_incomplete(store):
+    engine = engine_for(store)
+    blank = store.add(title="Blank", text=" ")
+    engine.build()
+    assert engine.has_vectors(blank.id)
+    boat = store.add(title="Boat", text="The boat sails at noon.")
+    engine.index_documents([boat])
+    assert engine.has_vectors(boat.id) and engine.has_vectors(blank.id)
+    engine._doc_slots.clear()
+    assert not engine.has_vectors(blank.id)
+
+
+def test_deleted_ids_leave_unread_while_the_model_is_busy(store, upload):
+    model = upload.engine._embedder
+    model.go.clear()
+    try:
+        gone = upload.pipeline.ingest_text("Tram", "The tram stops beside the market.")
+        assert model.started.wait(5)
+        store.delete(gone.document_id)
+        upload.engine.build(vectors=False)
+        assert not upload.pipeline.unread()
+        assert gone.document_id not in upload.pipeline._reading
+    finally:
+        model.go.set()
+        ingest._READING_EXECUTOR.submit(int).result(5)
+
+
+def test_an_encode_error_after_close_leaves_the_upload_for_next_start(upload):
+    model = upload.engine._embedder
+    model.go.clear()
+    model.broken = True
+    try:
+        waiting = upload.pipeline.ingest_text("Boat", "The boat sails at noon.")
+        assert model.started.wait(5)
+        upload.engine.close()
+    finally:
+        model.go.set()
+        ingest._READING_EXECUTOR.submit(int).result(5)
+    assert upload.status(waiting) == "searchable"
+    assert upload.pipeline.unread() == [waiting.document_id]
+
+
+@pytest.fixture
+def refunds(tmp_path, monkeypatch):
+    pipeline = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=False)
+    pipeline._provider = FakeProvider("The finance team approves refunds [1].")
+    engine = pipeline._retrieval
+    engine._embedder = Model()
+    engine.build()
+    encode = engine._embedder.encode
+    case = SimpleNamespace(orchestrator=pipeline, retrieval_engine=engine, document_store=engine._docs,
+                           data_dir=tmp_path, calls=0, failures=100, question="Who approves refunds?")
+
+    def read(texts, **options):
+        if texts[0] != engine._docs.list()[0].text:
+            case.calls += 1
+            if case.calls <= case.failures:
+                raise RuntimeError("question failed")
+        return encode(texts, **options)
+
+    monkeypatch.setattr(engine._embedder, "encode", read)
+    return case
+
+
+@pytest.mark.parametrize("setup_id", ["current", "meaning_lean", "larger_chunks"])
+def test_a_failed_question_is_not_a_finished_trial(refunds, setup_id):
+    from app.core.autotune.exam import Exam
+    from app.core.autotune.job import Job
+    from app.core.autotune.setups import Bench, candidates
+    from app.core.autotune.store import Question
+
+    config = refunds.orchestrator._planner._config
+    setup = next(s for s in candidates(config, dense=True) if s.id == setup_id)
+    question = Question(refunds.question, "natural", "finance team", "refunds", "practice")
+    exam, bench = Exam(refunds), Bench(refunds, config)
+
+    def run():
+        return asyncio.run(exam._hits(Job("tune", 30), "run", setup, bench, [question], "Searching"))
+
+    try:
+        with pytest.raises(RuntimeError, match="question failed"):
+            run()
+        assert not exam.store.results("run", setup.id)
+        refunds.failures = 0
+        assert run()[question.id][0].title == "Refund policy"
+        assert refunds.calls == 2
+    finally:
+        exam.close()
+
+
+def test_golden_evaluation_stops_before_scoring_a_failed_question(refunds, tmp_path):
+    from app.core.golden_eval import EvalRunStore, GoldenSetEvaluator, GoldenSetStore, GoldenTestCase
+
+    evaluator = GoldenSetEvaluator(GoldenSetStore(tmp_path / "cases.json"), EvalRunStore(tmp_path / "runs.json"))
+    doc = refunds.document_store.list()[0]
+    evaluator.golden_store.create_set("policy", [GoldenTestCase(refunds.question, [doc.id])])
+    with pytest.raises(RuntimeError, match="question failed"):
+        asyncio.run(evaluator.run_batch(refunds.orchestrator, "policy"))
+    assert not evaluator.run_store.list_runs()
+    refunds.failures = 0
+    result = asyncio.run(evaluator.run_batch(refunds.orchestrator, "policy"))
+    assert result.retrieval_metrics.recall_at_k == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("recover", [False, True])
+def test_ask_counts_retries_and_never_caches_a_failed_search(refunds, monkeypatch, stream, recover):
+    import json
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.routers import query
+
+    app = FastAPI()
+    app.include_router(query.router)
+    app.dependency_overrides[query.get_container] = lambda: refunds
+    monkeypatch.setattr(query, "record_query", lambda *args: None)
+    monkeypatch.setattr(query, "_resolve_query_access", lambda *args: (None, None, None))
+    question = refunds.question
+    if recover:
+        refunds.failures = 1
+        question = "What about zebras?"
+
+    def ask():
+        response = client.post("/query/stream" if stream else "/query", json={"question": question})
+        response.raise_for_status()
+        if not stream:
+            return response.json()
+        event = json.loads(response.text.strip().splitlines()[-1].removeprefix("data: "))
+        assert event["type"] == "result"
+        return event["data"]
+
+    with TestClient(app) as client:
+        first = ask()
+        assert first["sources"][0]["title"] == "Refund policy"
+        assert first["metrics"].get("keywords_only", False) is not recover
+        assert first["metrics"]["cache_write_skipped"] == "embedding_failed"
+        if not recover:
+            key = refunds.retrieval_engine._embedding_cache_key(question)
+            assert refunds.retrieval_engine._cache_manager.embeddings.get(key) is None
+        refunds.failures = 0
+        second = ask()
+        assert second["trace_id"] != first["trace_id"] and "keywords_only" not in second["metrics"]
+        assert ask()["trace_id"] == second["trace_id"]
+
+
+@pytest.mark.parametrize("mode", ["float32", "binary_hybrid", "binary"])
+@pytest.mark.parametrize("configured", [True, False])
+def test_intentional_keyword_search_never_encodes_the_question(store, mode, configured):
+    engine = make(store)
+    engine._bq_enabled = True
+    engine.index_documents([store.add(title="A", text="Orchids bloom in March.")])
+    engine._embedder.read.clear()
+    params = {"retrieval_mode": mode}
+    if configured:
+        engine._config.dense_weight, engine._config.sparse_weight = 0, 1
+    else:
+        params.update(dense_weight=0, sparse_weight=1)
+    hits = asyncio.run(engine.query("When do orchids bloom?", routing_params=params))
+    assert hits[0].document.title == "A"
+    assert not engine._embedder.read
+
+
+def test_unread_literal_match_leaves_room_for_the_older_dense_match(store):
+    engine = engine_for(store, recency_weight=0)
+    engine._embedder.encode = lambda texts, **kw: np.array(
+        [[0.8, 0.6, 0] if "公园" in t else [1, 0, 0] for t in texts], dtype=np.float32)
+    engine.index_documents([store.add(title="A", text="The railway station has two platforms.")])
+    engine.index_documents([store.add(title="B", text="火车站在公园旁边。")], vectors=False)
+    assert titles(engine, "火车站") == ["B", "A"]
+    engine.finish_vectors()
+    assert titles(engine, "火车站") == ["A", "B"]
+
+
+@pytest.mark.parametrize("mode", ["binary_hybrid", "binary"])
+def test_only_the_interactive_question_can_fall_back_during_a_parallel_search(store, mode, monkeypatch):
+    engine = make(store)
+    engine._bq_enabled = True
+    engine.index_documents([store.add(title="A", text="Orchids bloom in March.")])
+    assert engine._bq_ready
+    params = {"retrieval_mode": mode}
+    asyncio.run(engine.query("March", routing_params=params))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("question failed")
+
+    monkeypatch.setattr(engine._embedder, "encode", fail)
+
+    async def interactive():
+        search = hybrid_retrieval.QuestionSearch(allow_keyword_fallback=True)
+        token = hybrid_retrieval.question_search.set(search)
+        try:
+            assert await engine.query("orchids", routing_params=params)
+            assert search.error and not search.used_model
+            assert await engine.query("March", routing_params=params)
+            assert search.used_model  # A cached question vector also counts.
+        finally:
+            hybrid_retrieval.question_search.reset(token)
+
+    async def compare():
+        with pytest.raises(RuntimeError, match="question failed"):
+            await engine.query("orchids", routing_params=params)
+
+    async def together():
+        await asyncio.gather(interactive(), compare())
+
+    asyncio.run(together())
