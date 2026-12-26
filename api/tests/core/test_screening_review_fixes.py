@@ -514,11 +514,12 @@ async def test_raptor_summary_without_a_recorded_digest_is_not_used(tmp_path):
         "rules": HierarchyBuilder().build(ORDINARY_TEXT, document_id="rules", title="Lending rules")
     }
 
+    found = [SimpleNamespace(doc_id="rules")]
     orchestrator._artifact_source_digests = {}
-    assert await orchestrator._retrieve_with_raptor(QUESTION, None, []) == []
+    assert await orchestrator._retrieve_with_raptor(QUESTION, None, found) == []
 
     orchestrator._artifact_source_digests = {"rules": content_sha256(ORDINARY_TEXT)}
-    assert await orchestrator._retrieve_with_raptor(QUESTION, None, [])
+    assert await orchestrator._retrieve_with_raptor(QUESTION, None, found)
 
 
 @pytest.mark.asyncio
