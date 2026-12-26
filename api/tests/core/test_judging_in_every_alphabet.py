@@ -1,6 +1,7 @@
 """The checks of an answer knew only the letters a to z. A right answer in Arabic or Chinese was called unsupported."""
 
 import asyncio
+import random
 import re
 import time
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from app.core.hallucination_firewall import HallucinationFirewall
 from app.core.reflection import SelfReflector
 from app.core.retrieval_evaluator import RetrievalEvaluator
 from app.core.uncertainty_monitor import compute_evidence_coverage
-from app.core.words import SENTENCE_BREAK, count_words, is_other_alphabet, plain_numbers, words_and_values
+from app.core.words import count_words, is_other_alphabet, plain_numbers, sentence_parts, split_sentences, words_and_values
 
 from test_answer_confidence import FakeProvider, answer_pipeline
 
@@ -97,14 +98,62 @@ def test_a_long_context_is_shortened_by_sentence_in_every_alphabet():
     assert "130" in result.text
 
 
-def test_sentences_end_without_a_space_and_keep_their_citation():
-    def cut(text: str) -> list[str]:
-        return re.split(SENTENCE_BREAK, text)
+def test_sentences_end_without_a_space():
+    assert split_sentences("他说：「关门了。」然后走了。") == ["他说：「关门了。」", "然后走了。", ""]
+    assert split_sentences("كم الرسوم؟ مئة يورو. نعم.") == ["كم الرسوم؟", "مئة يورو.", "نعم."]
 
-    assert cut("港口开放。停泊费为130欧元。[1]图书馆闭馆！") == ["港口开放。", "停泊费为130欧元。[1]", "图书馆闭馆！", ""]
-    assert cut("他说：「关门了。」然后走了。") == ["他说：「关门了。」", "然后走了。", ""]
-    assert cut("كم الرسوم؟ مئة يورو. نعم.") == ["كم الرسوم؟", "مئة يورو.", "نعم."]
-    assert cut("It costs 1.5 euros. Yes! [1] See v2.0.") == re.split(r"(?<=[.!?])\s+", "It costs 1.5 euros. Yes! [1] See v2.0.")
+
+@pytest.mark.parametrize("text, cut", [
+    ("The fee is 130 euros. [1] The office is closed. [2]", ["The fee is 130 euros. [1]", "The office is closed. [2]"]),
+    ("The fee is 130 euros.[1] The office is closed.[2]", ["The fee is 130 euros.[1]", "The office is closed.[2]"]),
+    ("The fee is 130 euros [1]. The office is closed [2].", ["The fee is 130 euros [1].", "The office is closed [2]."]),
+    ("Is it 130? [1][2] It is! [1], [3] Good.", ["Is it 130? [1][2]", "It is! [1], [3]", "Good."]),
+    ("It is 130. (Doc: Port rules, 2024) So pay. [Source: 2] (Source: a) End.",
+     ["It is 130. (Doc: Port rules, 2024)", "So pay. [Source: 2] (Source: a)", "End."]),
+    ("费用为130欧元。 [1]图书馆闭馆！[2] [3]好。", ["费用为130欧元。 [1]", "图书馆闭馆！[2] [3]", "好。", ""]),
+    ("शुल्क 130 यूरो है। [1] पुस्तकालय बंद है। [2]", ["शुल्क 130 यूरो है। [1]", "पुस्तकालय बंद है। [2]"]),
+    # The source comes first here.
+    ("[1] The fee is 130 euros. [2] The office is closed.", ["[1] The fee is 130 euros.", "[2] The office is closed."]),
+    ("The fee is 130 euros. [2] says that it is 120.", ["The fee is 130 euros.", "[2] says that it is 120."]),
+    ("1. [1] The fee is 130 euros.", ["1.", "[1] The fee is 130 euros."]),
+    # No citation of ours, or one on a line of its own.
+    ("See there. [note] Go on. [1]: a list", ["See there.", "[note] Go on.", "[1]: a list"]),
+    ("The fee is 130 euros.\n[1] Port rules", ["The fee is 130 euros.", "[1] Port rules"]),
+])
+def test_a_citation_after_the_full_stop_stays_with_its_sentence(text, cut):
+    assert split_sentences(text) == cut
+    assert "".join(sentence_parts(text)) == "".join(sentence_parts(text, lines=True)) == text
+
+
+def test_a_text_without_citations_is_cut_as_before():
+    old = re.compile(r"((?<=[.!?])\s+|\n+)")
+    pick = random.Random(4)
+    for _ in range(3000):
+        text = "".join(pick.choice(["a", "B1", ".", "!", "?", " ", "\n", "[", "]", "(", "x.y", "1"]) for _ in range(pick.randint(0, 25)))
+        if not re.search(r"\[1+\]", text):
+            assert sentence_parts(text, lines=True) == old.split(text), text
+
+
+@pytest.mark.parametrize("right, other, form", [
+    (right, other, form)
+    for right, other in [("The mooring fee for a boat is 130 euros.", "The library is closed every Monday in winter."),
+                         ("Плата за стоянку судна составляет 130 евро.", "Библиотека закрыта каждый понедельник зимой."),
+                         ("船舶停泊费用为130欧元。", "图书馆冬季每周一闭馆休息。")]
+    for form in ("{0}{1} [{2}]", "{0}{1}[{2}]", "{0} [{2}]{1}")
+])
+def test_a_claim_is_checked_against_the_source_it_names(right, other, form):
+    """The citation was cut off, so any source would do."""
+    chunks = [chunk(other), chunk(right)]
+    chunks[0].id, chunks[1].id = "a", "b"
+    for slot, passes in (("1", False), ("2", True), ("9", False)):
+        answer = form.format(right[:-1], right[-1], slot)
+        # Last in the answer, and with a sentence after it.
+        for text in (answer, f"{answer} {form.format(other[:-1], other[-1], '1')}"):
+            claims = HallucinationFirewall().verify(text, chunks, "").claim_verifications
+            assert (claims[0]["status"] == "supported") == passes, text
+            assert all(claim["status"] == "supported" for claim in claims[1:]), text
+            verified = EvidenceContract().verify_answer(text, chunks).verified_claims
+            assert verified[0].supported == passes, text
 
 
 def test_numbers_are_the_same_in_every_script():
@@ -145,11 +194,13 @@ def test_what_counts_as_another_alphabet_and_as_a_word():
     assert count_words("The fee is 130 euros") == 5
 
 
-@pytest.mark.parametrize("text", ["停" * 200_000, "。" * 200_000, "٣" * 200_000, "а.б-" * 50_000, "停1" * 100_000, "“。”" * 60_000])
+@pytest.mark.parametrize("text", ["停" * 200_000, "。" * 200_000, "٣" * 200_000, "а.б-" * 50_000, "停1" * 100_000, "“。”" * 60_000,
+                                  ". [1]" * 40_000, "[1] a. " * 30_000, ". " + " " * 200_000 + "x", ". (Doc: " * 25_000, "- " * 100_000 + ". [1] a"])
 def test_a_long_text_is_judged_quickly(text):
     started = time.perf_counter()
     words_and_values(text, "./%-", "%")
     plain_numbers(text)
-    re.split(SENTENCE_BREAK, text)
+    sentence_parts(text)
+    sentence_parts(text, lines=True)
     is_other_alphabet(text)
     assert time.perf_counter() - started < 3
