@@ -224,8 +224,11 @@ def _scan_edges(data: dict[str, Any], image: Any, lines: dict[tuple[int, ...], s
         if not remaining:
             # Overlapping boxes may join parts of different lines. Only move whole lines near the margin.
             whole = set(lines.values())
-            return [line for line in EdgeFinder.from_pieces(pieces, image.height)
-                    if min(line.height, 1 - line.height) <= 0.10 and line.text in whole]
+            edges = EdgeFinder.from_pieces(pieces, image.height)
+            kept = [line for line in edges if min(line.height, 1 - line.height) <= 0.10 and line.text in whole]
+            if any(line.imprint and line not in kept for line in edges):
+                return [line for line in kept if not line.imprint]
+            return kept
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
         pass  # Positions are optional. The words are still readable.
     return []

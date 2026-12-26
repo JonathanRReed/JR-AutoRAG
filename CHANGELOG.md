@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### PDF forms keep quantities beside their labels
+
+The reader keeps a quantity such as "1" with its field even when it matches the page number. If Darkline misses the quantity, the app uses the PDF's text layer for that page. On scans, the reader uses line positions to separate page marks and publication notices. A web address alone no longer moves a block of small print out of the body.
+
 ### A citation after the full stop is checked
 
 A sentence is checked against the source it names. When the citation stood after the full stop, as in "The fee is 130 euros. [1]", the check cut it off, and any other source could then confirm the sentence.

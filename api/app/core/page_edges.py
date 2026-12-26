@@ -45,15 +45,29 @@ _LONG_FILE = 10  # In so many pages, two lines may be alike and at the same heig
 # Fewer pages say little about what comes back. There a line has to look like a head or a foot: small, or one of these.
 _SMALL = 0.92
 _IMPRINT = (
-    r"\u00a9|\bcopyright\b|\ball rights reserved\b|\blicen[cs]ed?\b|\bissn\b|\bisbn\b|\bdoi\b|https?://|\bwww\."
-    r"|\bdownloaded from\b"
+    r"\u00a9|\bcopyright\b|\ball rights reserved\b|\bissn\b|\bisbn\b|\bdoi\b"
+    r"|\bdownloaded from\b|\bcreative commons\b|\b(?:publication|publishing) licen[cs]e\b"
 )
 _IMPRINT_RE = re.compile(_IMPRINT, re.IGNORECASE)
+_WEB_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+_PUBLICATION_LINE_RE = re.compile(
+    r"(?:printed (?:in|by)|published by|vol(?:ume)?\.? \d+|edition \d+)\b", re.IGNORECASE,
+)
+# These lines belong with what comes before or after them, whatever their type size.
+_BODY_RE = re.compile(
+    r"[$€£¥₹%]|\b(?:USD|GBP|EUR|CAD|AUD|CHF|price|fee|payment|pay|payable|total due|deadline|due|until|before"
+    r"|expires?|disputes?|signature|signed|approved?|approval|return (?:mail|address)|consent|phone"
+    r"|quantity|qty|number of|requested|shipping|dispatch|contact|address|invoice total)\b"
+    r"|^\s*(?:sincerely|regards)\b", re.IGNORECASE,
+)
+_CAPTION_RE = re.compile(
+    r"^\s*(?:notes?(?!\s+to\b)|fig(?:ure)?|caption|source|table)\b", re.IGNORECASE,
+)
 _HEAD_OR_FOOT_RE = re.compile(
-    _IMPRINT + r"|\bvol(?:ume)?\.? ?\d|\bpp?\. ?\d|\bpage \d",
+    _IMPRINT + r"|https?://|\bwww\.|\b(?:vol(?:ume)?|issue)\.? ?\d|\bpp?\. ?\d|\bpage \d",
     re.IGNORECASE,
 )
-_AMOUNT_RE = re.compile(r"\d[.,]\d\d(?!\d)")
+_AMOUNT_RE = re.compile(r"(?<![\d.])\d+[.,]\d\d(?!\d|\.\d)")
 # A number that goes up by one with each of more pages than this is written once, with its first and its last value.
 _LONG_RUN = 20
 _SAME_HEIGHT = 0.01  # as a share of the page's height
@@ -94,6 +108,7 @@ class EdgeLine(NamedTuple):
     height: float  # how far down the page, as a share of it
     small: bool = False
     imprint: bool = False
+    isolated: bool = False
 
 
 _Matrix = tuple[float, float, float, float, float, float]
@@ -203,6 +218,13 @@ class EdgeFinder:
                 if heights > _MOST_LINES:
                     break
             ends = [row for row in ordered[:apart] if min(row[0], height - row[0]) <= _ZONE * height]
+            labels = [" ".join(piece.strip() for _, piece in row[4]) for row in ends]
+            if any(_BODY_RE.search(label) for label in labels):
+                continue
+            if any(_lone_number(label) for label in labels) and any(
+                _looks_like_label(label) and not _HEAD_OR_FOOT_RE.search(label) and len(label.split()) <= 2 for label in labels
+            ):
+                continue
             for row in ends:
                 if row[1] > _LARGEST * body or cls._in_table(row, ordered):
                     continue
@@ -215,13 +237,17 @@ class EdgeFinder:
                 if block <= _MOST_LINES:
                     text = " ".join(text.strip() for _, text in sorted(row[4]))
                     if len(text) <= _LONGEST_LINE:
-                        found.append(EdgeLine(text, row[0] / height, row[1] <= _SMALL * body))
+                        isolated = (row is ordered[0] and min(row[0], height - row[0]) >= body
+                                    and abs(ordered[1][0] - row[0]) > 2 * body)
+                        found.append(EdgeLine(text, row[0] / height, row[1] <= _SMALL * body, isolated=isolated))
         return found
 
     @classmethod
     def _imprint(cls, ordered: list[list[Any]], body: float, page_height: float) -> list[EdgeLine]:
         """A publisher's notice can run to several lines of small print above or below a wide gap."""
         lines: list[EdgeLine] = []
+        marks: list[float] = []
+        publication = False
         for row, following in zip(ordered[:_IMPRINT_ROWS], ordered[1:_IMPRINT_ROWS + 1], strict=False):
             if row[1] > body or sum(len(piece) for _, piece in row[4]) > _LONGEST_LINE:
                 break
@@ -229,12 +255,21 @@ class EdgeFinder:
             text = " ".join(piece.strip() for _, piece in sorted(row[4]))
             if min(height, 1 - height) > _ZONE or len(text) > _LONGEST_LINE:
                 break
+            if _BODY_RE.search(text) or _AMOUNT_RE.search(text) or "__" in text:
+                break
+            if _IMPRINT_RE.match(text):
+                publication = True
+                marks.append(row[0])
+            elif _WEB_RE.fullmatch(text):
+                marks.append(row[0])
+            elif not _PUBLICATION_LINE_RE.match(text):
+                break
             lines.append(EdgeLine(text, height, row[1] <= _SMALL * body, imprint=True))
             if abs(following[0] - row[0]) > 2 * body:
                 if (
                     len(lines) > _MOST_LINES
                     and sum(line.small for line in lines) > len(lines) / 2
-                    and any(_IMPRINT_RE.search(line.text) for line in lines)
+                    and publication and abs(marks[-1] - marks[0]) > 0.5 * body
                     and not any(cls._in_table(item, ordered) for item in ordered[:len(lines)])
                 ):
                     return lines
@@ -285,13 +320,26 @@ def set_edges_apart(pages: list[PdfPage]) -> str:
     def is_head_or_foot(page: PdfPage, line: EdgeLine) -> bool:
         kind, about = _kind(line.text, page.number), round(line.height / _SAME_HEIGHT)
         others = set().union(*(seen_on.get((kind, about + step), ()) for step in (-1, 0, 1))) - {page.number}
+        if _BODY_RE.search(line.text) or _CAPTION_RE.match(line.text) or _AMOUNT_RE.search(line.text):
+            return False
         if len(others) >= (1 if with_text < _LONG_FILE else 2):
             return True
         if many:
             return False
+        if _lone_number(line.text):
+            if _is_page_mark(line.text, page.number):
+                return line.isolated
+            # The number of a longer document stays in the list, beside its publication information.
+            return page.number in cut_out and (line.isolated or any(
+                abs(other.height - line.height) <= _SAME_HEIGHT and _HEAD_OR_FOOT_RE.search(other.text)
+                for other in page.edge_lines
+            ))
+        # OCR boxes measure ink rather than type size. Small letters alone are not a reliable signal.
+        if "tesseract" in page.engine.split(","):
+            return bool(_HEAD_OR_FOOT_RE.search(line.text)) or _is_page_mark(line.text, page.number)
         # The title that stands right under it, once more.
         again = len(_letters(line.text)) >= _TITLE_LETTERS and all_letters.count(_letters(line.text)) > 1
-        looks = (line.small or again or page.number in cut_out) and not _AMOUNT_RE.search(line.text)
+        looks = line.small or again or page.number in cut_out
         return looks or bool(_HEAD_OR_FOOT_RE.search(line.text)) or _is_page_mark(line.text, page.number)
 
     moved: list[tuple[int, list[str]]] = []
@@ -299,27 +347,31 @@ def set_edges_apart(pages: list[PdfPage]) -> str:
         # A word joined across scan lines can leave half a note looking like a footer.
         # Tesseract supplies the lines themselves, so require a complete match after joining.
         scan = set(page.text.splitlines()) if page.edge_lines and "tesseract" in page.engine.split(",") else None
-        edges = [line.text for line in page.edge_lines
-                 if (scan is None or line.text in scan) and _bare(line.text) and is_head_or_foot(page, line)]
-        if not edges:
+        edges = [line.text for line in page.edge_lines if not line.imprint
+                 and (scan is None or line.text in scan) and _bare(line.text) and is_head_or_foot(page, line)]
+        notices = [line for line in page.edge_lines if line.imprint] if not many else []
+        if not edges and not notices:
             continue
         lines = page.text.split("\n")
         filled = [place for place, line in enumerate(lines) if _bare(line)]
-        if filled:
-            first = filled[0]
-            heads = [line.text for line in page.edge_lines if line.small and line.height < 0.5 and line.text in edges]
-            if cut := _joined_head(lines[first], heads):
-                lines[first:first + 1] = [lines[first][:cut], lines[first][cut:].lstrip()]
-                filled = [first, *(place + 1 for place in filled)]
         top, bottom = filled[:_LINES_AT_TOP], filled[_LINES_AT_TOP:][-_LINES_AT_BOTTOM:]
-        found = [_edges_among([(place, lines[place]) for place in top], edges),
-                 _edges_among([(place, lines[place]) for place in reversed(bottom)], edges, at_bottom=True)]
-        if scan is None and not many and any(line.imprint for line in page.edge_lines):
+        if scan is not None:
+            found = [[i for i in end if lines[i] in edges and not _MARKED_RE.match(lines[i])] for end in (top, bottom)]
+        else:
+            found = [_edges_among([(place, lines[place]) for place in top], edges),
+                     _edges_among([(place, lines[place]) for place in reversed(bottom)], edges, at_bottom=True)]
+        if notices:
             for end, places in enumerate((filled[:_IMPRINT_ROWS], filled[-_IMPRINT_ROWS:][::-1])):
-                notice = [line.text for line in page.edge_lines if line.imprint and (line.height > 0.5) == bool(end)]
-                if notice:
+                notice = [line.text for line in notices if (line.height > 0.5) == bool(end)]
+                if notice and (scan is None or all(line in scan for line in notice)):
                     extra = _imprint_among(lines, places, notice).difference(found[1 - end])
                     found[end] = sorted(set(found[end]) | extra)
+        # A reader can split a heading into several lines. A digit in it does not identify
+        # an answer elsewhere on the page as a page number.
+        for at in found:
+            at[:] = [i for i in at if not _lone_number(lines[i])
+                     or (lines[i].strip() in edges and i in (filled[0], filled[-1])
+                         and (i == filled[0] or not _looks_like_label(lines[filled[-2]]) or filled[-2] in at))]
         taken = {place for at in found for place in at}
         if taken and len(taken) < len(filled):  # A page that holds nothing else keeps its lines.
             moved += [(page.number, [lines[place].strip() for place in at]) for at in found if at]
@@ -366,29 +418,24 @@ def _kind(line: str, number: int) -> str:
     return f"#{int(found[0]) - number}" if len(found) == 1 else line.strip()
 
 
+def _lone_number(text: str) -> bool:
+    return bool(re.fullmatch(rf"{_AROUND_A_NUMBER}\d{{1,5}}{_AROUND_A_NUMBER}", text.replace("*", "")))
+
+
+def _looks_like_label(text: str) -> bool:
+    """A short label or field name immediately above a number can make it a value."""
+    label = text.strip()
+    if len(label) > 80 and label.endswith((".", "!", "?")):
+        return False
+    return bool(_BODY_RE.search(label)) or label.endswith(":") or (
+        len(label) <= 60 and label[-1:].isalpha() and len(label.split()) <= 6
+    )
+
+
 def _is_page_mark(line: str, number: int, count: int | None = None) -> bool:
     """"7", "- 7 -", "Page 7" or "7 of 12" on page 7. With a count, "7 of 12" only in a file of 12 pages."""
     found = _PAGE_MARK_RE.fullmatch(line.replace("*", ""))
     return bool(found) and int(found[1]) == number and (count is None or not found[2] or int(found[2]) == count)
-
-
-def _joined_head(line: str, heads: list[str]) -> int | None:
-    """Where a running head ends when the reader put it on the first line of the body."""
-    if not heads or _MARKED_RE.match(line) or line[0].isspace():
-        return None
-    wanted = {_bare(head) for head in heads if len(_letters(head)) >= _TITLE_LETTERS}
-    if not wanted:
-        return None
-    seen = ""
-    for word in re.finditer(r"\S+(?=\s)", line[:_LONGEST_LINE]):
-        seen += _bare(word[0])
-        if seen not in wanted or not line[word.end():_LONGEST_LINE].lstrip()[:1].islower():
-            continue
-        head = line[:word.end()]
-        plain = head.strip("*")
-        if not any(c in plain for c in "*_[`|") and head in (plain, f"*{plain}*", f"**{plain}**"):
-            return word.end()
-    return None
 
 
 def _imprint_among(lines: list[str], places: list[int], notice: list[str]) -> set[int]:
@@ -400,14 +447,15 @@ def _imprint_among(lines: list[str], places: list[int], notice: list[str]) -> se
     found: set[int] = set()
     for place in places:
         line = lines[place]
-        if len(line) > _IMPRINT_ROWS * _LONGEST_LINE or _MARKED_RE.match(line):
+        if (len(line) > _IMPRINT_ROWS * _LONGEST_LINE or _MARKED_RE.match(line)
+                or _BODY_RE.search(line) or _AMOUNT_RE.search(line) or _lone_number(line)):
             break
         here = words(line)
         if not here or not here <= available:
             break
         found.add(place)
         available -= here
-    return found
+    return found if not available else set()
 
 
 def _edges_among(lines: list[tuple[int, str]], edges: list[str], at_bottom: bool = False) -> list[int]:

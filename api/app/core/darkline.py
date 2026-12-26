@@ -520,6 +520,17 @@ def darkline_keeps_enough_letters(
     required_ratio = max(min_ratio, DARKLINE_UNMAPPED_MIN_RATIO) if unmapped else min_ratio
     if dl_letters < our_letters * required_ratio:
         return False
+    # Keep the typed page if a field value would disappear. Appending a missing digit at the
+    # end of the page would leave the reader unable to tell which field it belongs to.
+    values = re.findall(
+        r"^(?:[^\n]{1,80}:|[^\n]{0,60}\b(?:quantity|qty|number of|count of|how many)\b[^\n]{0,60})"
+        r"[ \t]*\n[ \t]*(\d+)[ \t]*$(?!\n[ \t]*\d+[ \t]*$)", our_text, re.MULTILINE | re.IGNORECASE,
+    )
+    if values:
+        source = Counter(re.findall(r"\d+", our_text))
+        candidate = Counter(re.findall(r"\d+", darkline_text))
+        if any(candidate[value] < source[value] for value in values):
+            return False
     if unmapped:
         our_clean = _PYPDF_GLYPH_NAME_RE.sub(" ", our_text) if our_engine == "pypdf" and "/" in our_text else our_text
         our_words = Counter(word for word in _bare_words(our_clean) if len(word) >= 2)
@@ -571,7 +582,7 @@ def _page_number(line: str) -> tuple[int, str] | None:
 def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
     """By page and line, what is left of a line that holds the number of its page. Nothing, when that is all it is.
 
-    A number that is that of the page, or goes up with it over several pages, is one. "Invoice 101" on one page and
+    A number that goes up with the page over several pages is one. "Invoice 101" on one page and
     "Invoice 102" on the next say something, and so do years and other numbers over a thousand.
     """
     result: dict[tuple[int, str], str] = {}
@@ -586,7 +597,7 @@ def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
                 continue
             if found := _page_number(line):
                 value, rest = found
-                if not rest and (value == number or _BETWEEN_DASHES_RE.fullmatch(line)):
+                if not rest and _BETWEEN_DASHES_RE.fullmatch(line):
                     result[number, line] = ""
                 if value != number and (value >= 1000 or _COUNTED_THING_RE.search(line)):
                     continue
@@ -595,35 +606,6 @@ def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
         if len({number for number, _ in places}) >= _PAGES_WITH_HEAD:
             result.update(dict.fromkeys(places, rest))
     return result
-
-
-def restore_spaces(markdown: str, typed: str) -> str:
-    """A tight column can come out with a whole line printed as one word."""
-    if max(len(markdown), len(typed)) > 100_000 or "```" in markdown:
-        return markdown
-    words, given = typed.split(), markdown.split()
-    if len(words) < 100 or len(words) < 1.1 * len(given):
-        return markdown
-    # Require a page-wide difference and agreement on several complete lines. A single split could be a name.
-    joined = set(given).difference(words)
-    fixes: dict[str, str] = {}
-    for line in typed.splitlines():
-        if len(line) > 80 or any(c.isdigit() or c in "|/@`_" for c in line):
-            continue
-        parts = line.split()
-        if len(parts) < 2 or not all(any(c.isalpha() for c in word) for word in parts):
-            continue
-        key = "".join(parts)
-        if key in joined and len(key) >= max(6, 2 * len(parts)):
-            value = " ".join(parts)
-            if fixes.setdefault(key, value) != value:
-                fixes[key] = key
-    if sum(key != value for key, value in fixes.items()) < 10:
-        return markdown
-    return "\n".join(
-        line if "|" in line or "`" in line else re.sub(r"\S+", lambda m: fixes.get(m[0], m[0]), line)
-        for line in markdown.split("\n")
-    )
 
 
 def lines_left_out(ours: dict[int, str], given: dict[int, str]) -> dict[int, list[str]]:

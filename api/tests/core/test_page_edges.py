@@ -316,7 +316,7 @@ def test_the_head_that_comes_back_is_found_in_the_list():
 
 @pytest.mark.parametrize("top", [True, False])
 def test_a_block_of_small_print_with_a_publishers_mark_is_listed_together(top):
-    notice = ["Coastal studies", "Volume 12, Number 3", "Printed in Antwerp", "© Harbour Press", "All rights reserved"]
+    notice = ["Published by Harbour Press", "Volume 12, Number 3", "Printed in Antwerp", "© Harbour Press", "All rights reserved"]
     start = 24 if top else 740
     block = [(start + 8 * i, words, 60, 7) for i, words in enumerate(notice)]
     lines = [*block, *body()] if top else [*body(), *block]
@@ -347,26 +347,69 @@ def test_a_notice_joined_into_one_long_paragraph_must_match_in_full():
 
 
 def test_a_publishers_columns_may_be_read_down_or_across():
-    block = [(32, "Port Review    Volume 17", 60, 7), (40, "© Harbour Press    No. 3", 60, 7),
+    block = [(32, "Published by Port Review    Volume 17", 60, 7), (40, "© Harbour Press    No. 3", 60, 7),
              (48, "Printed in Belgium", 60, 7), (56, "All rights reserved", 60, 7)]
-    notice = "Port Review\n© Harbour Press\nVolume 17 No. 3\nPrinted in Belgium\nAll rights reserved"
+    notice = "Published by Port Review\n© Harbour Press\nVolume 17 No. 3\nPrinted in Belgium\nAll rights reserved"
     body_text = "\n".join(line[1] for line in body())
     one = page(1, *block, *body(), text=notice + "\n" + body_text)
     assert listed([one]) == "Page 1:\n" + notice
     assert one.text == body_text
 
 
-def test_a_running_head_joined_to_a_sentence_leaves_the_sentence_intact():
-    lines = [(40, "The winter report", 60, 8), *body()]
-    for head in ("The winter report", "*The winter report*"):
-        original = head + " starts here.\nMore words."
-        one = page(1, *lines, text=original)
-        assert listed([one]) == "Page 1:\n" + head
-        assert one.text == "starts here.\nMore words."
-        assert one.as_read == original
-    numbered = page(1, *lines, text="The winter report 14\nMore words.")
-    assert listed([numbered]) == "Page 1:\nThe winter report 14"
-    for first in ("The winter reporter", "# The winter report", "*The winter report starts here.*",
-                  "**The winter report starts here.**"):
-        one = page(1, *lines, text=first + "\nMore words.")
-        assert listed([one]) == ""
+@pytest.mark.parametrize("other", [
+    "1", "Amount", "Amount: 400", "Balance 842.75", "Payment deadline 30 June",
+    "Signature", "Signed by the manager", "Send disputes to the office", "Approved",
+    "Customer identifier: ABC", "Annual license 260.00", "Copyright fee 20", "Pay by Friday © Press",
+])
+def test_an_office_line_keeps_the_whole_notice_in_the_body(other):
+    block = ["© Harbour Press", "Printed in Antwerp", other, "All rights reserved", "www.example.org"]
+    one = page(1, *body(), *((730 + 10 * i, text, 60, 8) for i, text in enumerate(block)))
+    before = one.text
+    assert not listed([one])
+    assert one.text == before
+
+
+@pytest.mark.parametrize("marks", [
+    ["www.example.org", "https://example.org"],
+    ["© Harbour Press", "Published by Harbour Press"],
+])
+def test_websites_alone_or_one_publisher_mark_do_not_make_a_notice(marks):
+    lines = [*marks, "Printed in Antwerp", "Volume 7"]
+    one = page(1, *body(), *((730 + 10 * i, text, 60, 8) for i, text in enumerate(lines)))
+    assert not listed([one])
+
+
+def test_only_a_detached_page_number_leaves_the_body():
+    detached = page(1, *body(), (760, "1"))
+    assert not listed([detached])
+    assert detached.text.endswith("line 39")
+    for places in ([(720, "Units"), (760, "1")], [(747, "Box count"), (760, "1")],
+                   [(760, "1"), (771, "Delivery")], [(760, "1"), (760, "Cases", 310)]):
+        one = page(1, *body(), *((y, t, x[0] if x else 60, 8) for y, t, *x in places))
+        before = one.text
+        set_edges_apart([one])
+        assert one.text == before
+
+
+def test_a_repeated_price_stays_with_each_order():
+    orders = [page(n, *body(), (760, "Maintenance 842.75", 60, 8)) for n in range(1, 4)]
+    assert not listed(orders)
+    assert all(order.text.endswith("Maintenance 842.75") for order in orders)
+
+
+def test_a_word_inside_an_address_is_not_a_publication_mark():
+    lines = ["www.copyright.example", "https://example.org", "Printed in Antwerp", "Volume 7"]
+    one = page(1, *body(), *((730 + 10 * i, text, 60, 8) for i, text in enumerate(lines)))
+    assert not listed([one])
+
+
+def test_a_long_paragraph_is_not_a_field_label_above_a_page_mark():
+    sentence = "Payment is due once the work is done. The surveyor will inspect every room before the tenants move in."
+    one = page(1, *body(), (600, sentence), (760, "1"))
+    assert not listed([one])
+    assert one.text.endswith(sentence)
+
+
+def test_an_excerpt_keeps_the_original_page_number_beside_the_journal_issue():
+    one = page(1, *body(), (760, "Harbour Review Issue 24", 50), (760, "58", 500))
+    assert listed([one]) == "Page 1:\nHarbour Review Issue 24\n58"

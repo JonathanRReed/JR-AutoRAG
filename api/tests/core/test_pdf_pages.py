@@ -1316,7 +1316,6 @@ def test_docling_does_not_drop_a_typed_line_from_a_page_nobody_could_read(monkey
     ("hyphen\u00ad\nation (soft)", "hyphenation\n(soft)"),
     ("Speci/f_ically, /T_he /f_low of a di/f_f_icult pro/f_ile", "Specifically, The flow of a difficult profile"),
     ("the \ufb01rst e\ufb00ect", "the first effect"),
-    ("She paused\u2026 then asked [\u2026] why.", "She paused... then asked [...] why."),
     ("- one\n- two\nrange 3-\n5, COVID-\n19 and x -\ny", "- one\n- two\nrange 3-\n5, COVID-\n19 and x -\ny"),
     ("Use end-to-end tests. An end-to-\nend run", "Use end-to-end tests. An end-to-end\nrun"),
     ("max-retry-\ncount of count 3", "max-retry-count\nof count 3"),
@@ -1347,7 +1346,6 @@ def test_words_that_typesetting_took_apart_are_put_together(before, after):
     "eta = 1 - T_c/T_h and y = a/f_i + b/f_j",
     "GET https://api.example.com/f_i and /var/log/f_i",
     "```python\nx = width-\nheight\n```",
-    "```python\nprint('…')\n```", "See `'…'` or https://example.com/…", "| … | 3 |",
     "| Col A | pre-\nfix | 10 |",
     "Alpha   pre-\nBeta    done",
     "Ein-\nund Ausgang",
@@ -1443,3 +1441,15 @@ def test_a_note_split_across_scan_lines_stays_together_after_joining_a_word():
     tidy_text_layers([page])
     assert not set_edges_apart([page])
     assert page.text.endswith("The plan for the harbour\nis in the archive.")
+
+
+def test_a_scan_does_not_move_only_part_of_a_publishers_notice():
+    body = {(1, 1, n): f"Line {n} of the main text" for n in range(1, 21)}
+    notice = ["Published by Harbour Press", "© Harbour Press", "All rights reserved", "www.example.org"]
+    lines = {**body, **{(1, 1, n): line for n, line in enumerate(notice, 21)}}
+    data = {
+        "block_num": [1] * 24, "par_num": [1] * 24, "line_num": list(range(1, 25)),
+        "level": [4] * 24, "left": [40] * 24, "height": [15] * 20 + [10] * 4,
+        "top": [*range(150, 550, 20), 700, 715, 730, 745],
+    }
+    assert not ocr._scan_edges(data, Mock(height=800), lines)

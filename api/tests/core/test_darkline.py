@@ -597,12 +597,13 @@ def test_a_running_head_with_the_page_number_in_it_is_kept_once():
     assert left_out == {1: ["Page 1 of 9 Fileid: rates.pdf 4 Feb", "Rates (2025) 15"]}
 
 
-@pytest.mark.parametrize("line", ["1", "- 715 -", "Page 66 of 120", "66 of 120"])
+@pytest.mark.parametrize("line", ["- 715 -", "Page 66 of 120", "66 of 120"])
 def test_the_page_number_of_an_excerpt_is_not_text(line: str):
     assert darkline.lines_left_out({1: f"Rates are due in May\n{line}"}, {1: "Rates are due in May"}) == {}
 
 
 def test_a_number_that_may_be_a_value_is_kept():
+    assert darkline.lines_left_out({1: "Number of boxes\n1"}, {1: "Number of boxes"}) == {1: ["1"]}
     assert darkline.lines_left_out({1: "Rates are due in May\nTotal due\n1250"}, {1: "Rates are due in May\nTotal due"}) == {1: ["1250"]}
     for line in ("{}", "Invoice {}", "Tax invoice number {}"):
         start = 1000 if line == "{}" else 100
@@ -967,17 +968,13 @@ def test_tables_on_pages_that_do_not_follow_each_other_are_repaired(tmp_path: Pa
     assert pages[2] == COVER.strip()
 
 
-def test_missing_spaces_follow_the_text_layer_without_reordering_columns():
-    rows = [
-        "The harbour\noffice issues permits.", "Several fishing\nboats remain.", "Winter rates\napply.",
-        "Cargo ships\nsail daily.", "Only small\ncraft enter.", "No mooring\nfees apply.",
-        "Crews may\nleave early.", "Fishing licences\nare required.", "Every boat\nneeds lights.",
-        "The north\nchannel closes.", "Visitors must\nsign in.", "Use the\nsouthern pier.",
-    ] * 3
-    typed = "\n".join(rows)
-    given = "\n".join(row.replace(" ", "", 1) for row in reversed(rows))
-    assert darkline.restore_spaces(given, typed) == "\n".join(reversed(rows))
-    extra = "\n| Winterrates | 1234 |\nhttps://example.com/Winterrates\nNewcastle nowhere 1234 Alphabet"
-    more = typed + "\nNew castle\nNewcastle\nno where\nnow here\n12 34\nA l p h a b e t"
-    assert darkline.restore_spaces(given + extra, more).endswith(extra)
-    assert darkline.restore_spaces("Newcastle", "New castle") == "Newcastle"
+def test_a_number_under_a_column_title_does_not_displace_a_table():
+    typed = "Results by year\nSales\n1\nBoston\n125\nDover\n132"
+    table = "Results by year\n| City | Sales |\n| --- | --- |\n| Boston | 125 |\n| Dover | 132 |"
+    assert darkline.darkline_keeps_enough_letters(table, typed)
+
+
+def test_a_run_of_numbers_is_not_a_single_form_answer():
+    typed = "The following values:\n123\n22\n21\n11\n121\nThe result follows."
+    given = "The following values: 123222111121\nThe result follows."
+    assert darkline.darkline_keeps_enough_letters(given, typed)

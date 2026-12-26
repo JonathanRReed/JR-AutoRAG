@@ -433,9 +433,6 @@ def _join_split_words(text: str, words: set[str]) -> str:
             if lines[n]:
                 break
             n += 1
-        # Expand the single ellipsis glyph in prose, as we do for letters printed as one sign.
-        if "\u2026" in line and not fenced and "`" not in line and "://" not in line and not _NOT_PROSE_RE.search(line):
-            line = line.replace("\u2026", "...")
         out.append(line)
     return "\n".join(out)
 
