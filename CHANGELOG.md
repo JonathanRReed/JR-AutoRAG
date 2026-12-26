@@ -8,6 +8,10 @@ Darkline now reads a single page in one process. On 422 one-page PDFs from the o
 
 Both missed the goal of coming within 5% of the time before #272. Reading word positions for tables still costs time. The one-page set took about 10% longer than before #272 and the long file took 27% longer.
 
+### An exam asked for right after an upload
+
+The exam now says that your documents are still being read. Before, it said that it had no documents to use, or asked you to add more.
+
 ### Replacing or deleting one file
 
 Search updates the passages and word counts for the file you changed. Other files keep their vectors. You can search them while the model reads a replacement.
