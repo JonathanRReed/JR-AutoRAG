@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from ..core import retention
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
+from ..core.darkline import scan_reader_installed
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
 from .. import model_store
 from ..core.local_first import current_original_pages_state
@@ -221,6 +222,12 @@ def model_status(payload: ModelStatusRequest, container: ServiceContainer = Depe
             or str(cfg.provider.base_url).startswith(("http://localhost", "http://127.0.0.1", "http://0.0.0.0"))
         ),
     )
+
+
+@router.get("/scan-reader")
+def scan_reader() -> dict[str, bool]:
+    """Say whether darkline and its models for scanned pages are on this computer."""
+    return {"installed": scan_reader_installed()}
 
 
 @router.get("/policy")

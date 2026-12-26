@@ -157,6 +157,8 @@ class FallbackConfig(BaseModel):
 
 class OCRSettings(BaseModel):
     policy: OCRPolicy = OCRPolicy.AUTO
+    # Who reads scanned pages on this computer. darkline is used only when its models are installed.
+    scan_reader: Literal["tesseract", "darkline"] = "tesseract"
     extractable_text_threshold: float = 0.65
     min_characters: int = 80
     allow_cloud_fallback: bool = False

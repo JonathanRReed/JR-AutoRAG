@@ -20,6 +20,8 @@ from typing import Any
 
 _ANGLE_RUN = re.compile(r"<{3,}|>{3,}")
 DATAMARK_CHAR = "^"
+# How much of a passage the steps after the first answer show the model: a whole part of a table with the usual settings.
+SHOWN_LETTERS = 800
 _DATAMARK_WS = re.compile(r"[ \t]+")
 _DATAMARK_SENTINEL = "\u2060"
 _DATAMARK_SENTINEL_ALT = "\u2061"

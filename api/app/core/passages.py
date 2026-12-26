@@ -25,6 +25,11 @@ _HASH_HEADING = re.compile(r"^#{1,6}[ \t]+\S", re.MULTILINE)
 _ROW_END = re.compile(r"[^\s|](?=[\s|])\|?")
 
 
+def table_length(target: int) -> int:
+    """How long a part of a table may be: twice a passage, because the rows of a table explain each other."""
+    return 2 * max(target, 200)
+
+
 def searched_text(chunk: Chunk | MilvusSearchResult) -> str:
     """What the search models and the keyword index read for a passage."""
     lead = (chunk.metadata or {}).get("lead")
@@ -103,7 +108,7 @@ def _cut(text: str, start: int, end: int, chunker: Any, target: int) -> list[Chu
         if text[at:table_start].strip():
             passages += [Chunk(piece.text, 0, at + piece.start_char, at + piece.end_char, piece.metadata)
                          for piece in chunker.chunk(text[at:table_start])]
-        passages += [Chunk(text[a:b], 0, a, b) for a, b in _rows_together(text, table_start, table_end, target)]
+        passages += [Chunk(text[a:b], 0, a, b) for a, b in _rows_together(text, table_start, table_end, table_length(target))]
         at = table_end
     return passages
 

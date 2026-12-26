@@ -20,6 +20,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .bekko import BekkoTokenizer
+
 # The most tokens (padding included) and the most memory of one batch.
 BATCH_TOKENS = 2048
 BATCH_BYTES = 120_000_000
@@ -75,9 +77,12 @@ class OnnxEncoder:
         from tokenizers import Tokenizer
 
         self.model_id = model_id
-        self.tokenizer = Tokenizer.from_file(str(tokenizer_path))
-        self.tokenizer.no_padding()
-        self.tokenizer.no_truncation()
+        if prepared and model_id == "hotchpotch/bekko-embedding-v1-a25m":
+            self.tokenizer = BekkoTokenizer(tokenizer_path)
+        else:
+            self.tokenizer = Tokenizer.from_file(str(tokenizer_path))
+            self.tokenizer.no_padding()
+            self.tokenizer.no_truncation()
         self.pad_id, self.max_tokens = pad_id, max_tokens
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
@@ -169,8 +174,12 @@ class OnnxEmbedder(OnnxEncoder):
         if not items:
             return np.empty((0, self.dimensions), dtype=np.float32)
         rows, owner = [], []
-        for index, coded in enumerate(self.tokenizer.encode_batch_fast([prompt + text for text in items])):
-            ids = coded.ids
+        texts = [prompt + text for text in items]
+        if isinstance(self.tokenizer, BekkoTokenizer):
+            encoded = self.tokenizer.rows(texts)
+        else:
+            encoded = (coded.ids for coded in self.tokenizer.encode_batch_fast(texts))
+        for index, ids in enumerate(encoded):
             if len(ids) <= WINDOW_TOKENS:
                 rows.append(ids)
                 owner.append(index)
