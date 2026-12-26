@@ -1024,6 +1024,13 @@ class HybridRetrievalEngine:
                 (at := bisect_left(missing, row)) < len(missing) and missing[at] == row
                 for row in self._doc_chunk_indices.get(doc_id, []))
 
+    def unread_documents(self) -> set[str]:
+        """The documents that only keywords find for now, because the search model is still reading them."""
+        if self._model_state("embedding_model") not in {"indexing", "catching_up"}:
+            return set()
+        with self._index_lock:
+            return {self._chunks[row][0] for row in self._missing()}
+
     def finish_vectors(self, on_read: Callable[[], None] | None = None) -> bool:
         """Wait for a loading model, then give every passage without a vector its own. True when the index changed.
 

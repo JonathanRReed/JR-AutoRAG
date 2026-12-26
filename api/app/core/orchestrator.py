@@ -2412,6 +2412,10 @@ class Orchestrator:
             query_type == QueryType.COMPARATIVE or learned_route.features.comparison_signal
         )):
             comparison_ids = []
+        # Asked now, because the search model may have read them by the time the answer is written.
+        unread_documents = getattr(self._retrieval, "unread_documents", set)()
+        by_words_only = {"new_documents_by_words": True} if (
+            unread_documents.intersection(document_ids) if document_ids else unread_documents) else {}
 
         planning_details: dict[str, Any] = {
             "num_steps": len(plan.steps),
@@ -3321,6 +3325,7 @@ class Orchestrator:
             no_evidence_response["metrics"]["duration_ms"] = no_evidence_response["metrics"]["total_duration_ms"]
             no_evidence_response["metrics"]["pii_redacted"] = redactor.redacted
             no_evidence_response["metrics"]["conversation_id"] = conversation_id or ""
+            no_evidence_response["metrics"].update(by_words_only)
             trace = self._record_trace(
                 prompt=recorded_query,
                 answer=no_evidence_response["answer"],
@@ -4471,6 +4476,7 @@ For each question:
             "trace_id": trace.id,
             "metrics": {
                 **comparison_metrics,
+                **by_words_only,
                 "follow_up": contextual_query != query,
                 "references_opened": len(references),
                 "table_spans": len(rows),

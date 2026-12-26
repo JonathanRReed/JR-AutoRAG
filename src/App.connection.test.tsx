@@ -66,6 +66,8 @@ type Server = {
   readKey: string | null;
   provider: string;
   docs: unknown[];
+  // Documents the search model has yet to read.
+  unread?: string[];
   gates: Record<string, Promise<unknown>>;
   // Paths whose gates ignore abort so a late body can still arrive after switch.
   ignoreGateAbort?: Record<string, true>;
@@ -359,6 +361,7 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     server.docs = [...server.docs, { id, title: file.name, text: "", metadata: { processing_status: "ready" } }];
     return json(200, { document_id: id, title: file.name, chunk_count: 1 });
   }
+  if (url.pathname === "/documents/unread") return json(200, server.unread ?? []);
   if (url.pathname.startsWith("/documents/reading/")) {
     const name = decodeURIComponent(url.pathname.split("/")[3] ?? "");
     const answers = server.uploadReading?.[name] ?? [];
@@ -2606,6 +2609,31 @@ test("Ask comparison keeps both explicit IDs and reports incomplete source cover
   await askQuestion("Compare retention policies");
   expect(serverA.queryBodies[0]?.document_ids).toEqual(["Old", "New"]);
   expect(container.textContent).toContain("Sources returned for 1 of 2 documents");
+});
+
+
+test("a new document can be asked about while the search model reads it, and the page says so", async () => {
+  storeSessionKey(GOOD_KEY);
+  serverA.docs = [
+    { id: "old", title: "Old", text: "", metadata: { processing_status: "ready" } },
+    { id: "new", title: "New", text: "", metadata: { processing_status: "searchable" } },
+    { id: "waits", title: "Waits", text: "", metadata: { processing_status: "processing" } },
+  ];
+  serverA.unread = ["new"];
+  serverA.streamEvents = [{ type: "result", data: {
+    answer: "From the new one", chunks: [], sources: [], trace_id: "t", metrics: { new_documents_by_words: true }, steps: [],
+  } }];
+  await mount();
+  await openTab("All docs (2)");
+  expect(container.textContent).toContain("Words only for now");
+  await askQuestion("What is new?");
+  expect(container.textContent).toContain("Some new documents were searched by their words only");
+  await openTab("Library");
+  const states = () => [...container.querySelectorAll("span")].map(span => span.textContent).filter(text => text === "words only for now" || text === "ready");
+  expect(states()).toEqual(["ready", "words only for now"]);
+  serverA.unread = [];
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 3100)); });
+  expect(states()).toEqual(["ready", "ready"]);
 });
 
 

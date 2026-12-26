@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### A new document can be searched at once
+
+A new document could be found only after the search model had read all of it. On a small computer that takes seconds for every file and minutes for many.
+
+- **Search finds a new document by its words as soon as it is cut into passages.** The search model reads it afterwards, while you go on. Until then the Library shows "words only for now", and an answer says when such documents were searched.
+- **A question does not wait for the reading,** and deleting a document no longer makes the others wait for the search model.
+- **If the app is stopped in between,** the next start goes on where it was.
+- **For programs that use the API:** `processing_status` has a new value `searchable`, between `processing` and `ready`. `GET /documents/unread` lists those documents. An upload with `sync=true` still comes back when everything is done.
+- With binary search on, or with a model that also decides where topics change, a document is read first, as before.
+
 ### Answers are checked in every alphabet
 
 The checks of an answer knew only the letters a to z. A right answer in Arabic, Chinese or Russian was often called unsupported, and the app then showed low confidence and searched again for nothing.

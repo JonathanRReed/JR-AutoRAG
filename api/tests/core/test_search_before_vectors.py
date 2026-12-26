@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from test_answer_confidence import FakeProvider, answer_pipeline
 from test_adding_files import WORDS, Vectors, assert_like_a_full_build, found, make, one_moment, own_cache, write  # noqa: F401
 
 from app.core import hybrid_retrieval, ingest
@@ -308,3 +309,40 @@ def test_an_upload_that_a_stop_cut_off_is_finished_after_the_next_start(tmp_path
 def test_a_client_cannot_set_the_state(store, upload):
     result = upload.pipeline.ingest_text("Tram", "The tram stops.", metadata={"processing_status": "searchable"}, sync=True)
     assert upload.status(result) == "ready" and ingest.SEARCHABLE == "searchable"
+
+
+def test_an_answer_says_when_new_documents_were_found_by_their_words_only(tmp_path, monkeypatch):
+    pipeline = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=False)
+    pipeline._provider = FakeProvider("The tram stops beside the market [1].")
+    engine = pipeline._retrieval
+
+    def note(question, **scope):
+        return asyncio.run(pipeline.answer(question, **scope))["metrics"].get("new_documents_by_words")
+
+    tram = engine._docs.add(title="Tram", text="The tram stops beside the market.")
+    engine.index_documents([tram], vectors=False)
+    assert note("Where does the tram stop?") is None  # Without a search model it is so for every document.
+    engine._embedder = Model()
+    engine.build(vectors=False)
+    engine.finish_vectors()
+    assert note("Where does the tram stop?") is None
+    boat = engine._docs.add(title="Boat", text="The boat sails at noon.")
+    engine.index_documents([boat], vectors=False)
+    assert engine.unread_documents() == {boat.id}
+    assert note("Where does the tram stop?") is True
+    assert note("Where does the tram stop?", document_ids=[tram.id]) is None
+    assert note("What about zebras?", document_ids=[boat.id]) is True  # Also when nothing is found.
+
+
+def test_the_list_of_unread_documents_holds_only_what_the_reader_may_see(monkeypatch, upload):
+    from app.routers import documents as routes
+
+    upload.engine._embedder.go.clear()
+    ids = {title: upload.pipeline.ingest_text(title, f"The {title} stops beside the market.").document_id for title in ("tram", "boat")}
+    wait(lambda: len(upload.pipeline.unread()) == 2)
+    container = SimpleNamespace(ingest=upload.pipeline)
+    assert sorted(routes.list_unread_documents(None, container)) == sorted(ids.values())
+    monkeypatch.setattr(routes, "_may_read", lambda doc_id, request: doc_id == ids["boat"])
+    assert routes.list_unread_documents(None, container) == [ids["boat"]]
+    upload.engine._embedder.go.set()
+    wait(lambda: not upload.pipeline.unread())

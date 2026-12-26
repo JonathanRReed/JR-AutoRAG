@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 
 import { WorkspaceNav, destinations, initialView, tools, type WorkspaceView as TabId } from "@/components/features/WorkspaceNav";
-import { isSearchable } from "@/components/features/DocumentScope";
+import { isSearchable, isUnread } from "@/components/features/DocumentScope";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -474,6 +474,28 @@ export function App() {
     setDocuments(loadedDocs);
     setDocumentSelection(prev => reconcileSelectedDocuments(prev, loadedDocs));
   };
+  // The search model reads new documents after they can be searched. This list is short; the documents hold all their text.
+  const waitsForModel = documents.some(isUnread);
+  useEffect(() => {
+    if (!waitsForModel) return;
+    let timer: ReturnType<typeof setTimeout>;
+    let ended = false;
+    const look = async () => {
+      const scope = currentScope();
+      const unread = await fetchJson<string[]>(scope, "/documents/unread").catch(() => null);
+      if (ended) return;
+      if (unread && isCurrentScope(scope)) {
+        setDocuments(docs => docs.some(doc => isUnread(doc) && !unread.includes(doc.id))
+          ? docs.map(doc => isUnread(doc) && !unread.includes(doc.id)
+            ? { ...doc, metadata: { ...doc.metadata, processing_status: "ready" } } : doc)
+          : docs);
+      }
+      timer = setTimeout(look, 3000);
+    };
+    timer = setTimeout(look, 3000);
+    return () => { ended = true; clearTimeout(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [waitsForModel]);
   const [ingestTitle, setIngestTitle] = useState("Getting Started");
   const [ingestText, setIngestText] = useState("Paste onboarding doc content here...");
   const [isSavingConfig, setIsSavingConfig] = useState(false);
@@ -765,10 +787,10 @@ export function App() {
       const doc = docs.find(item => item.id === documentId);
       if (doc) {
         const processingStatus = doc.metadata?.processing_status;
-        if (!processingStatus || processingStatus === "ready") {
+        if (isSearchable(doc)) {
           applyLoadedDocuments(scope, docs);
           if (label) {
-            setStatus(`${label} ready`);
+            setStatus(isUnread(doc) ? `${label} can be searched by its words. The search model is still reading it.` : `${label} ready`);
           }
           return;
         }
@@ -2678,11 +2700,11 @@ export function App() {
                                     )}
                                   </div>
                                   <div className="flex flex-wrap items-center gap-2 opacity-80 transition-opacity hover:opacity-100 focus-within:opacity-100">
-                                    <span className={`rounded-full px-2 py-0.5 font-mono text-[11px] ${doc.metadata?.processing_status === "ready" ? "bg-primary/10 text-primary" :
+                                    <span className={`rounded-full px-2 py-0.5 font-mono text-[11px] ${isSearchable(doc) ? "bg-primary/10 text-primary" :
                                       doc.metadata?.processing_status === "error" ? "bg-destructive/10 text-destructive" :
                                         "bg-muted text-muted-foreground"
-                                      }`}>
-                                      {doc.metadata?.processing_status || "unknown"}
+                                      }`} title={isUnread(doc) ? "Search finds it by its words. The search model is still reading it." : undefined}>
+                                      {isUnread(doc) ? "words only for now" : doc.metadata?.processing_status || "unknown"}
                                     </span>
                                     <Button
                                       type="button"

@@ -31,6 +31,7 @@ import {
     Trash2,
     XCircle,
     History,
+    Info,
     Copy,
     RefreshCw,
     ArrowRight,
@@ -1967,6 +1968,13 @@ export function ChatInterface({
                                             </button>)}
                                         </div>
                                     </details>
+                                )}
+                                {!isQuerying && queryResult?.metrics?.new_documents_by_words === true && (
+                                    <Alert>
+                                        <Info data-icon="inline-start" />
+                                        <AlertTitle>Some new documents were searched by their words only</AlertTitle>
+                                        <AlertDescription>The search model was still reading them. If something is missing here, use words from the document, or ask again in a while.</AlertDescription>
+                                    </Alert>
                                 )}
                                 {!isQuerying && comparisonTotal > 0 && Number.isFinite(comparisonSources) && (
                                     <Alert variant={comparisonSources < comparisonTotal ? "warning" : "default"}>

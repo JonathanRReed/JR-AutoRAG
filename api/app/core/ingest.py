@@ -197,6 +197,10 @@ class IngestPipeline:
         """Have the search model read, in the background, what it has not read yet."""
         _READING_EXECUTOR.submit(self._read)
 
+    def unread(self) -> list[str]:
+        """The documents that can be searched by keywords only, until the search model has read them."""
+        return list(self._reading)
+
     def resume(self) -> None:
         """Finish the documents that an earlier run of the app left halfway. The start has put them into the index."""
         halfway = {doc.id: doc for doc in self._store.list()
