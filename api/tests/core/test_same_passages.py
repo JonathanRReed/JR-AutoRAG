@@ -252,6 +252,15 @@ def test_an_untrimmed_price_list_is_no_contradiction():
     ]).has_conflicts
 
 
+def test_an_ellipsis_of_the_text_itself_hides_no_contradiction():
+    from app.core.conflict_detector import ConflictDetector
+
+    assert ConflictDetector().detect([
+        EvidenceChunk("a", "Flight", "… Orion is approved.", 1),
+        EvidenceChunk("b", "Station", "Orion is not approved.", 1),
+    ]).has_conflicts
+
+
 def test_packing_a_long_passage_stays_quick(monkeypatch):
     from app.core import compression
 

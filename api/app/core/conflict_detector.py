@@ -332,9 +332,13 @@ class ConflictDetector:
         sentences = self._SENTENCE_SPLIT_RE.split(chunk.snippet)
         claims = []
         for s in sentences:
-            s = s.strip().removeprefix("… ")
-            # A sentence chosen for the question counts, also when it is short or stands in a list.
-            if len(s.split()) > (2 if chunk.trimmed else 3) and (chunk.trimmed or not s.startswith(('#', '**', '-', '*'))):
+            s = s.strip()
+            if chunk.trimmed:
+                # A sentence chosen for the question counts, also when it is short or stands in a list.
+                s = s.removeprefix("… ")
+                if len(s.split()) > 2:
+                    claims.append(s)
+            elif len(s.split()) > 3 and not s.startswith(('#', '**', '-', '*')):
                 claims.append(s)
         return claims
 
