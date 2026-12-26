@@ -75,6 +75,11 @@ def _bare(text: str) -> str:
     return "".join(ch for ch in unicodedata.normalize("NFKC", text).lower() if ch.isalnum())
 
 
+# What may stand beside the amount at the end of a row of totals.
+_UNIT_RE = re.compile(r"[A-Z]{3}|[^\w\s]{1,3}|(?i:euros?|dollars?|pounds?|francs?|kr|z\u0142|per ?cent|hours?|hrs|days?|pcs|units?|points?"
+                      r"|[mkcµ]?[mgl]|[mk]?wh|tons?|tonnes?)\.?")
+
+
 def _is_number(cell: str) -> bool:
     """"1,250.00", "$ 5", "3.9k" or "12 (4)"."""
     cell = cell[:-1] if cell[-1:] in ("k", "K", "m", "M") else cell
@@ -402,14 +407,15 @@ def _column_goes_on(
 def _is_sentence(row: _Row, pieces: Sequence[tuple[float, float]], strips: Sequence[tuple[float, float]]) -> bool:
     """Whether a row writes across half of the spaces between the columns, and across more than one.
 
-    A row of totals may do that too. Half of its words are numbers, or one stands by itself at the end.
+    A row of totals may do that too. Half of its words are numbers, or one stands by itself at the end, maybe with "EUR".
     """
     across = sum(any(a < left and b > right for a, b in pieces) for left, right in strips)
     if across <= 1 or 2 * across < len(strips):
         return False
     numbers = [_is_number(word.text) for word in row.words]
-    at_the_end = [is_number for word, is_number in zip(row.words, numbers, strict=True) if word.left >= pieces[-1][0]]
-    return not (2 * sum(numbers) >= len(numbers) or (len(pieces) > 1 and all(at_the_end)))
+    at_the_end = [(word.text, is_number) for word, is_number in zip(row.words, numbers, strict=True) if word.left >= pieces[-1][0]]
+    amount = any(is_number for _, is_number in at_the_end) and all(is_number or _UNIT_RE.fullmatch(text) for text, is_number in at_the_end)
+    return not (2 * sum(numbers) >= len(numbers) or (len(pieces) > 1 and amount))
 
 
 def _table_in(band: list[_Row], around: list[_Row], size: float, depth: int) -> list[tuple[list[Cells], list[Word]]]:

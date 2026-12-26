@@ -56,8 +56,8 @@ _MARKED_RE = re.compile(r"\s*(?:#{1,6}\s|\||[-*+\u2022]\s|\d{1,3}[.)]\s)")
 _NUMBER_RE = re.compile(r"(?<!\d)\d{1,5}(?!\d)")
 # No other signs: "$7", "7%" and "+7" are values.
 _AROUND_A_NUMBER = r"[\s|()\[\].\u2013\u2014-]*"
-_PAGE_WORD = r"\b(?:page|p\.|p[\u00e1a]gina|seite)"
-_OF = r"(?:of|/|de|von)"
+_PAGE_WORD = r"\b(?:page|p\.|p[\u00e1a]g(?:ina|\.)?|seite|side|sida|sivu|strona)"
+_OF = r"(?:of|/|de|von|sur|di|van|af|av|z)"
 _PAGE_MARK_RE = re.compile(
     rf"{_AROUND_A_NUMBER}(?:{_PAGE_WORD}\s*)?(\d{{1,5}})(?:\s*{_OF}\s*(\d{{1,5}}))?{_AROUND_A_NUMBER}",
     re.IGNORECASE,
@@ -396,36 +396,54 @@ def list_of_edges(text: str, count: int) -> tuple[int, str]:
     """Where the list starts in the stored text of a file with so many pages, and a running head from it.
 
     That is the first line on more than half of the pages: the heads of chapters, or of two documents in one file, say
-    nothing about the whole. In a file of one page it has to look like a name.
+    nothing about the whole. Left and right pages may each have their own, and then both count. In a file of one page
+    it has to look like a name.
     """
-    from .pdf_pages import parse_page_ranges
-
     at = text.rfind(EDGE_LIST_TITLE) if count else -1
     title, *groups = text[at:].split("\n\n") if at >= 0 else [""]
     if title != EDGE_LIST_TITLE or not groups or not _GROUP_RE.match(groups[0].split("\n", 1)[0]):
         return len(text), ""
     page_mark = re.compile(rf"{_AROUND_A_NUMBER}{_PAGE_WORD}\s*\d{{1,5}}(?:\s*{_OF}\s*\d{{1,5}})?{_AROUND_A_NUMBER}"
                            rf"|{_AROUND_A_NUMBER}(?<!\d)\d{{1,5}}\s*{_OF}\s*{count}(?!\d){_AROUND_A_NUMBER}", re.IGNORECASE)
-    heads: dict[str, tuple[set[int], list[str]]] = {}
+    heads: dict[str, tuple[int, list[str]]] = {}
     for group in groups:
         pages, *lines = group.split("\n")
         if not _GROUP_RE.fullmatch(pages):
             continue
-        on = parse_page_ranges(pages.lstrip("Pages ").rstrip(":"))
+        on = _page_bits(pages.lstrip("Pages ").rstrip(":"), count)
         for line in lines:
             if line == _RUN_NOTE or len(line) > _LONGEST_LINE:
                 continue
             line = page_mark.sub(" ", line).strip(" |*")
             if not _HEAD_OR_FOOT_RE.search(line) and len(kind := _letters(line)) >= _FEWEST_HEAD_LETTERS:
-                seen, same = heads.setdefault(kind, (set(), []))
-                seen |= on
-                same.append(line)
+                seen, same = heads.get(kind, (0, []))
+                heads[kind] = seen | on, [*same, line] if len(same) < 9 else same
+
+    def name(same: list[str]) -> str:
+        # A number that changes from page to page is that of the page. "Guide to Office 365" keeps its own.
+        changes = len({tuple(_NUMBER_RE.findall(line)) for line in same}) > 1
+        return re.sub(r"^\d{1,3}[\s|]+|[\s|]+\d{1,3}$", "", same[0]) if changes else same[0]
+
+    left_and_right = [sum(1 << page for page in range(first, count + 1, 2)) for first in (1, 2)]
+    on_one_side: dict[int, str] = {}
     for seen, same in heads.values():
-        if 2 * len(seen) > count and (count > 1 or not re.search(r"\d|[.!?]$", same[0])):
-            # A number that changes from page to page is that of the page. "Guide to Office 365" keeps its own.
-            changes = len({tuple(_NUMBER_RE.findall(line)) for line in same}) > 1
-            return at, re.sub(r"^\d{1,3}[\s|]+|[\s|]+\d{1,3}$", "", same[0]) if changes else same[0]
-    return at, ""
+        side = next((side for side in left_and_right if count > 2 and seen & side == seen), None)
+        if side is not None:
+            if seen.bit_count() > 1 and 2 * seen.bit_count() > side.bit_count():
+                on_one_side.setdefault(side, name(same))
+        elif 2 * seen.bit_count() > count and (count > 1 or not re.search(r"\d|[.!?]$", same[0])):
+            return at, name(same)
+    return at, "\n".join(on_one_side.values())
+
+
+def _page_bits(ranges: str, count: int) -> int:
+    """The pages in "2-4, 9" as bits, none above the last page. Anyone can write such a line into a document."""
+    bits = 0
+    for first, last in re.findall(r"(\d{1,9})(?:-(\d{1,9}))?(?!\d)", ranges):
+        start, end = int(first), min(int(last or first), count)
+        if 0 < start <= end:
+            bits |= (1 << (end + 1)) - (1 << start)
+    return bits
 
 
 def _pages(ranges: str, on: list[int]) -> str:
