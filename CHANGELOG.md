@@ -2,10 +2,6 @@
 
 ## Unreleased
 
-### Replacing files during a rebuild
-
-You can keep browsing the Library while the index rebuilds. The Library saves the new text and shows the file as processing until search catches up.
-
 ### Darkline reads single-page PDFs faster
 
 Darkline now reads a single page in one process. On 422 one-page PDFs from the olmOCR practice set, the median time over three runs fell from 40.5 to 24.8 seconds. Long files gained less. One 600-page PDF took 15.3 seconds instead of 18.1. The text stayed the same.
@@ -23,6 +19,8 @@ The reader panel says "still being read" for a new file, where it said "0 chunks
 The exam now says that your documents are still being read. Before, it said that it had no documents to use, or asked you to add more.
 
 ### Replacing or deleting one file
+
+You can keep browsing the Library when files in a watched folder change during a rebuild. The Library saves the new text and shows the files as processing until search catches up.
 
 Search updates the passages and word counts for the file you changed. Other files keep their vectors. You can search them while the model reads a replacement.
 
