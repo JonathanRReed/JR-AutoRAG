@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### An exam asked for right after an upload
+
+The exam now says that your documents are still being read. Before, it said that it had no documents to use, or asked you to add more.
+
 ### Replacing or deleting one file
 
 Search updates the passages and word counts for the file you changed. Other files keep their vectors. You can search them while the model reads a replacement.
