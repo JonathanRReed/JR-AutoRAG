@@ -6,7 +6,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .documents import content_sha256
 from .retrieval import RetrievalEngine, RetrievalResult
 from .source_screening import result_source_document_id
 
@@ -43,7 +42,7 @@ class EvidenceChunk:
 
 
 def aggregate_evidence(chunks: list[EvidenceChunk]) -> list[EvidenceChunk]:
-    """Keep each ID's best returned rank and break ties between searches by file.
+    """Keep each ID's best returned rank; ties retain first-seen evidence.
 
     Rank is an ordinal selection policy across retrieval calls, not calibrated
     relevance. Unranked supplemental context follows ranked evidence in arrival
@@ -58,13 +57,7 @@ def aggregate_evidence(chunks: list[EvidenceChunk]) -> list[EvidenceChunk]:
             continue
         if chunk.id not in seen or rank(chunk) < rank(seen[chunk.id]):
             seen[chunk.id] = chunk
-
-    def order(chunk: EvidenceChunk) -> tuple:
-        if chunk.retrieval_rank is None:
-            return (float("inf"),)  # Keep the bridge and other supplements in their own ranked order.
-        return (chunk.retrieval_rank, chunk.title, chunk.start_char or 0, content_sha256(chunk.novelty_text or chunk.snippet))
-
-    return sorted(seen.values(), key=order)
+    return sorted(seen.values(), key=rank)
 
 
 def merge_adjacent_evidence_chunks(

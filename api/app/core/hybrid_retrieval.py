@@ -2705,10 +2705,10 @@ class HybridRetrievalEngine:
             return []
         cached = self._cache_manager.embeddings.get(cache_key)
         if cached is not None:
-            query_embedding = np.array(cached)
+            query_embedding = np.asarray(cached, dtype=np.float32)
             self._last_cache = {"embedding_cache": "hit"}
         else:
-            query_embedding = encode_query(embedder, [query], convert_to_numpy=True)[0]
+            query_embedding = np.asarray(encode_query(embedder, [query], convert_to_numpy=True)[0], dtype=np.float32)
             self._cache_manager.embeddings.set(cache_key, query_embedding.tolist())
             self._last_cache = {"embedding_cache": "miss"}
 

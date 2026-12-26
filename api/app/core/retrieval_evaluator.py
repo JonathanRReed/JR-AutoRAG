@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 from .evidence_framing import SHOWN_LETTERS, evidence_rule, new_boundary, render_chunk_block
 from .pii_detector import clip_text
-from .words import content_words, split_sentences
+from .words import content_words, join_selected_sentences, split_sentences
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -522,21 +522,21 @@ INCORRECT means the context is irrelevant to the query."""
             if not sentences:
                 continue
             total_sentences += len(sentences)
-            scored: list[tuple[str, float]] = []
-            for sentence in sentences:
+            scored: list[tuple[int, float]] = []
+            for index, sentence in enumerate(sentences):
                 sent_terms = set(content_words(sentence))
                 if not sent_terms:
                     continue
                 overlap = len(query_terms & sent_terms) / len(sent_terms)
                 if overlap >= min_overlap:
-                    scored.append((sentence, overlap))
+                    scored.append((index, overlap))
             if not scored:
                 continue
             scored.sort(key=lambda x: x[1], reverse=True)
             selected = scored[:max_sentences]
             trimmed_chunks += 1
             trimmed_sentences += len(selected)
-            chunk.snippet = " ".join(sentence for sentence, _ in selected)
+            chunk.snippet = join_selected_sentences((index, sentences[index]) for index, _ in selected)
         return {
             "trimmed_chunks": trimmed_chunks,
             "trimmed_sentences": trimmed_sentences,

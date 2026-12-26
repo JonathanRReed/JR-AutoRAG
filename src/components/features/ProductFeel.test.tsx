@@ -65,6 +65,7 @@ afterAll(async () => {
 
 describe("Product feel & trust-first citation inspection", () => {
     test("clicking citation [1] resolves by document_id, highlights exact span, and closes on Escape", async () => {
+        const original = "Records must be retained for seven years. This includes drafts. Review records annually.";
         const docs = [
             {
                 id: "doc-old",
@@ -75,7 +76,7 @@ describe("Product feel & trust-first citation inspection", () => {
             {
                 id: "doc-current",
                 title: "Security Handbook",
-                text: "Prefix text. Records must be retained for seven years. Suffix text.",
+                text: `Prefix text. ${original} Suffix text.`,
                 metadata: {},
             },
         ];
@@ -88,11 +89,11 @@ describe("Product feel & trust-first citation inspection", () => {
                     id: "chunk-99",
                     document_id: "doc-current",
                     title: "Security Handbook",
-                    snippet_preview: "Records must be retained for seven years.",
+                    snippet_preview: "Records must be retained for seven years. … Review records annually.",
                     citation_number: 1,
                     score: 0.94,
                     start_char: 13,
-                    end_char: 54,
+                    end_char: 13 + original.length,
                 },
             ],
             trace_id: "trace-span",
@@ -131,7 +132,7 @@ describe("Product feel & trust-first citation inspection", () => {
         expect(dialog!.textContent).not.toContain("Older draft policy");
 
         const mark = container.querySelector('[data-testid="verified-citation-span"]');
-        expect(mark?.textContent).toBe("Records must be retained for seven years.");
+        expect(mark?.textContent).toBe(original);
 
         await act(async () => {
             window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
@@ -1129,7 +1130,7 @@ describe("Product feel & trust-first citation inspection", () => {
                         id: "c1",
                         document_id: "doc-1",
                         title: "Security Handbook",
-                        snippet_preview: "Rotate signing keys every 90 days.",
+                        snippet_preview: "Rotate signing keys every 90 days. … Record each rotation.",
                         citation_number: 1,
                         trust_level: "verified" as const,
                     },
@@ -1163,7 +1164,7 @@ describe("Product feel & trust-first citation inspection", () => {
             await settle();
 
             expect(copiedValues[0]).toBe(
-                'Keys rotate every 90 days [1].\n\n---\n\n### Sources\n[1] **Security Handbook** (verified): "Rotate signing keys every 90 days."',
+                'Keys rotate every 90 days [1].\n\n---\n\n### Sources\n[1] **Security Handbook** (verified): "Rotate signing keys every 90 days. … Record each rotation."',
             );
             expect(mdCopyBtn.textContent).toContain("Copied");
             expect(container.querySelector('button[aria-label="Dismiss notification"]')).toBeNull();

@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-### The same library gives the same extra passages
+### More consistent passages and clearer quotes
 
-If you built the same library twice, an answer could quote different passages. The app now uses search rank to break ties when it looks for missing details. Selected sentences no longer include internal IDs. Ordinary search keeps its existing order. Uploading one file again can move it to the end of that order and change a tie.
+After a fresh upload, a citation could point to a different passage. The app now uses search rank to choose between equally good extra passages. It also keeps the same precision when it reuses a saved search vector.
+
+Selected sentences stay in the order you wrote them. An ellipsis marks a gap in a copied quote. The app skips answers saved with the old sentence labels.
 
 ### Darkline can read scanned pages too, if you want
 

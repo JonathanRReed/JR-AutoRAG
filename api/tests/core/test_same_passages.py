@@ -2,12 +2,14 @@
 
 import asyncio
 
+import numpy as np
 import pytest
 
+from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
 from app.core.compression import ContextCompressor
 from app.core.documents import DocumentStore
-from app.core.gatherer import Gatherer
+from app.core.gatherer import EvidenceChunk, Gatherer, aggregate_evidence
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.retrieval_evaluator import RetrievalEvaluator
 from app.core.span_bridge import find_bridge_spans
@@ -79,17 +81,10 @@ def test_missing_terms_keep_question_order():
     assert missing == ["launch", "schedule", "bypass", "pressure"]
 
 
-def test_equal_ranks_across_queries_use_title_then_position():
-    from app.core.gatherer import EvidenceChunk, aggregate_evidence
-
-    chunks = [
-        EvidenceChunk("a", "Zulu", "First", 1, retrieval_rank=1),
-        EvidenceChunk("b", "Alpha", "Last", 1, retrieval_rank=2),
-        EvidenceChunk("c", "Alpha", "Earlier", 1, retrieval_rank=1, start_char=7),
-        EvidenceChunk("d", "Alpha", "Start", 1, retrieval_rank=1, start_char=0),
-    ]
-    for order in [chunks, list(reversed(chunks))]:
-        assert [c.snippet for c in aggregate_evidence(order)] == ["Start", "Earlier", "First", "Last"]
+def test_first_search_keeps_its_place_at_equal_rank():
+    first = EvidenceChunk("a", "Zulu", "Full question", 1, retrieval_rank=1)
+    next_hit = EvidenceChunk("b", "Alpha", "Follow up", 10, retrieval_rank=1)
+    assert aggregate_evidence([first, next_hit]) == [first, next_hit]
 
 
 @pytest.mark.asyncio
@@ -113,3 +108,110 @@ async def test_interrupted_search_leaves_no_candidate_ranks(tmp_path, monkeypatc
         assert settings == {"recency_weight": 0}
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_near_tie_below_cutoff_is_stable_with_cached_and_concurrent_queries(tmp_path):
+    query = "what is orion launch schedule date 'bypass'"
+    letters = "ZYWVUACDEFGHIJK"
+    files = [(letter, f"Orion launch schedule date {letter}.") for letter in letters[:5]]
+    files += [(letter, f"bypass at station {letter}.") for letter in "AC"]
+    files += [(letter, f"cabin room {letter}.") for letter in letters[7:]]
+    store, engine = library(tmp_path / "near.db", files)
+    vector = np.array([0.27, 0.38, 0.9, 0.19], dtype=np.float32)
+    a = np.array([0.31, 0.21, 0.57, 0.4], dtype=np.float32)
+    c = a.copy()
+    c[1] = np.nextafter(c[1], np.float32(1))
+
+    class Embedder:
+        def encode(self, texts, **kwargs):
+            return np.stack([vector] * len(texts))
+
+    engine._cache_manager = CacheManager()
+    engine._config.rerank_top_k = 10
+    engine._embedder = Embedder()
+    engine._embeddings = np.stack([vector] * 5 + [a, c] + [-vector] * 8)
+
+    async def ask():
+        bundle = await Gatherer(engine).gather(query, top_k=5)
+        assert [chunk.title for chunk in bundle.chunks] == list(letters[:5])
+        extras = find_bridge_spans(query, bundle.chunks, store, candidate_ranks=bundle.candidate_ranks)
+        return [chunk.title for chunk in extras], bundle.cache_info["embedding_cache"]
+
+    try:
+        cold, warm = await ask(), await ask()
+        engine._cache_manager.embeddings.clear()
+        together = await asyncio.gather(ask(), ask())
+        # Float32 rounding can vary by platform. Cache state must never change the winner.
+        assert cold[0] in (["A"], ["C"]) and cold[1] == "miss"
+        assert warm == (cold[0], "hit")
+        assert [titles for titles, _ in together] == [cold[0], cold[0]]
+    finally:
+        store.close()
+
+
+def test_selected_sentences_keep_offsets_and_mark_gaps_in_citations():
+    from app.core.citation_verifier import CitationVerifier
+    from app.core.evidence_contract import EvidenceContract
+    from app.core.hallucination_firewall import HallucinationFirewall
+
+    text = "Orion launch is approved. That statement was withdrawn. Orion launch is delayed."
+    chunk = EvidenceChunk("id", "Flight", text, 1, novelty_text=text, start_char=0, end_char=len(text))
+    query = "Orion launch delayed"
+    RetrievalEvaluator().filter_relevant_sentences(query, [chunk])
+    expected = "Orion launch is approved. … Orion launch is delayed."
+    assert chunk.snippet == expected
+    assert text[chunk.start_char:chunk.end_char] == chunk.novelty_text == text
+    compressor = ContextCompressor()
+    compressed = compressor.compress([chunk], query)
+    plain, citations = compressor.format_passages([chunk])
+    for passage, citation in [(plain[0], citations[0]), (compressed.passages[0], compressed.citations[0])]:
+        assert passage["body"] == citation["snippet_preview"] == expected
+    answer = "Orion launch is delayed [1]."
+    assert CitationVerifier().verify(answer, [chunk]).all_valid
+    contract = EvidenceContract().verify_answer(answer, [chunk])
+    assert contract.verified_claims and contract.pass_threshold
+    assert HallucinationFirewall().verify(answer, [chunk], query).verified_claims == 1
+
+
+def test_compression_marks_a_gap_of_its_own():
+    chunk = EvidenceChunk("id", "Flight", "Orion opens. A very long unrelated line about the weather. Orion closes.", 1)
+    result = ContextCompressor().compress_extractive([chunk], "Orion", max_tokens=9)
+    assert result.citations[0]["snippet_preview"] == "Orion opens. … Orion closes."
+
+
+def test_reopened_answer_cache_skips_previously_labelled_passages(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from app.core import orchestrator
+    from app.core.persistence import DiskQueryCache, QueryCacheConfig
+
+    pipeline = orchestrator.Orchestrator.__new__(orchestrator.Orchestrator)
+    pipeline._config = None
+
+    def old_encoding(payload, **kwargs):
+        payload.pop("passage_selection_version", None)
+        return json.dumps(payload, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(orchestrator, "json", SimpleNamespace(dumps=old_encoding))
+        old_scope = "test:" + pipeline._cache_config_hash(None, "test")
+    config = QueryCacheConfig(db_path=tmp_path / "answers.db")
+    cache = DiskQueryCache(config)
+    cache.set("Orion", {"answer": "[old-id::s1] Orion."}, scope_key=old_scope)
+    cache.close()
+    reopened = DiskQueryCache(config)
+    try:
+        assert reopened.get("Orion", scope_key=old_scope)
+        new_scope = "test:" + pipeline._cache_config_hash(None, "test")
+        assert reopened.get("Orion", scope_key=new_scope) is None
+    finally:
+        reopened.close()
+
+
+def test_adjacent_sentences_fit_without_a_gap_marker():
+    text = "Orion rises. Orion sets."
+    chunk = EvidenceChunk("id", "Sky", text, 1)
+    result = ContextCompressor().compress_extractive([chunk], "Orion", max_tokens=6)
+    assert result.passages[0]["body"] == text
