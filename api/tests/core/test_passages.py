@@ -211,18 +211,43 @@ def test_long_rows_and_odd_tables_end_and_keep_every_word():
         assert {"Before", "After", "Plain", "x", "y"} <= set(WORDS.findall(" ".join(chunk.text for chunk in chunks)))
 
 
+HEADS = "Lines from the top and bottom of the pages\n\nPages 1-3:\nHarbour travel policy\n\nPage 2:\nDraft of May"
+
+
+def leads(text: str, listed: str = HEADS, pages: int = 3) -> tuple[str, str]:
+    """What goes with every passage of a file with so many pages, and with the list of its edge lines."""
+    text += "".join(f"\n\nRule {n}. A boat is booked {n} days ahead by the office." for n in range(30))
+    *passages, last = _cut(f"{text}\n\n{listed}", {STORED_AS_READ: "true", "pages_total": str(pages)})
+    assert last.text == listed and len(passages) > 2
+    # The first one holds its own title.
+    [lead] = {(p.metadata or {}).get("lead", "") for p in passages[1:]}
+    return lead, (last.metadata or {}).get("lead", "")
+
+
 def test_a_title_that_stands_only_at_the_top_of_the_pages_goes_with_every_passage():
-    listed = "Lines from the top and bottom of the pages\n\nPages 1-3:\nHarbour travel policy\n\nPage 2:\nDraft of May"
-    body = "Rooms may cost 120 a night.\n\n" + "\n\n".join(f"Rule {n}. A boat is booked {n} days ahead by the office." for n in range(30))
-    for text in (body, f"# Rooms\n\n{body}"):
-        *passages, last = _cut(f"{text}\n\n{listed}")
-        assert len(passages) > 2 and all("Harbour travel policy\n" in f"{searched_text(p)}\n" for p in passages)
-        assert not any("Rooms may cost" in (p.metadata or {}).get("lead", "") for p in passages)
-        assert last.text == listed and "Rule" not in last.text
-        assert (last.metadata or {}).get("lead", "") == ("Rooms" if text != body else "")
-    # Lines of one page only are no title for a text that has one.
-    *passages, _ = _cut(f"# Rooms\n\n{body}\n\n{listed}".replace("Pages 1-3", "Page 1"))
-    assert not any("travel policy" in searched_text(p) for p in passages)
+    assert leads("Rooms may cost 120 a night.") == ("Harbour travel policy", "")
+    assert leads("Rooms may cost up to 120 euros\na night.") == ("Harbour travel policy", "")
+    assert leads("\u623f\u8d39\u6700\u9ad8120\u6b27\u5143\u3002") == ("Harbour travel policy", "")
+
+
+@pytest.mark.parametrize("line", ["Internal use only", "Harbour Group Ltd", "12 December 2024"])
+def test_a_line_at_the_edge_does_not_push_out_the_title(line: str):
+    listed = HEADS.replace("Harbour travel policy", line)
+    assert leads("Travel policy for sales staff\nRooms may cost 120 a night.", listed) == (
+        f"{line}\nTravel policy for sales staff", "Travel policy for sales staff")
+
+
+def test_a_line_of_few_pages_is_no_title():
+    for listed in (HEADS.replace("Pages 1-3", "Page 1"), HEADS.replace("Pages 1-3", "Pages 1-2")):
+        assert leads("Travel policy", listed, pages=4)[0] == "Travel policy"
+    for foot in ("Thank you for your business. Goods remain ours until paid.", "Registered in England, bank account 1234 5678"):
+        assert leads("Invoice of May", f"Lines from the top and bottom of the pages\n\nPage 1:\n{foot}", pages=1)[0] == "Invoice of May"
+
+
+def test_a_text_that_quotes_such_a_list_is_cut_as_any_other():
+    passages = _cut(f"# Travel policy\n\n{HEADS}\n\n## Chapter 2 Rooms\n\n" + "Rooms may cost 120 a night.\n\n" * 40)
+    assert "Harbour travel policy" not in "".join((p.metadata or {}).get("lead", "") for p in passages)
+    assert passages[-1].metadata["lead"] == "Travel policy\nChapter 2 Rooms"
 
 
 def test_a_row_of_a_table_is_no_title():

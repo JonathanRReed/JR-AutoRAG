@@ -11,6 +11,7 @@ import pytest
 
 from app.core.source_screening import scan_document_text
 from app.core.page_tables import (
+    _is_whole,
     TableArea,
     Word,
     _bare,
@@ -282,6 +283,25 @@ def test_a_note_under_a_table_stays_a_sentence():
     assert repair_tables(f"{read}\n\n{note}", words, [area(words[:-5])]).endswith(f"\n\n{note}")
     tables = find_tables(words)
     assert [table for table, _ in tables] == [[list(row) for row in HARBOURS]]
+
+
+@pytest.mark.parametrize(("total", "at"), [
+    (("Total amount due with every tax", "990"), (0, 240)),
+    (("Total", "15,116,204", "15,372,318", "15,788,422", "16,004,501"), (0, 60, 118, 176, 234)),
+])
+def test_a_row_of_totals_stays_in_the_table(total: tuple, at: tuple):
+    words = rows_of(HARBOURS, (0, 90, 140, 190, 240), (12,) * 6)
+    words += line(max(word.bottom for word in words) + 2, *zip(at, total, strict=True))
+    [(table, _)] = find_tables(words)
+    assert table[-1][0] == total[0] and table[-1][-1] == total[-1] and len(table) == 7
+
+
+def test_small_numbers_are_not_taken_for_two_cells_in_one():
+    rows = [["Boat", "Days", "Crew", "Share"], ["Anna", "1", "2", "125"], ["Berta", "3", "5", "350"]]
+    read = markdown_of([tuple(row) for row in rows]).split("\n")
+    assert _is_whole(read, rows)
+    assert not _is_whole([line.replace("| 1 | 2 |", "| 1 2 | |") for line in read], rows)
+    assert not _is_whole([line.replace("| 1 | 2 |", "| 2 | 1 |") for line in read], rows)
 
 
 def test_a_table_read_with_all_its_columns_and_whole_cells_stays():
