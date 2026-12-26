@@ -245,6 +245,17 @@ def test_a_trial_waits_until_every_document_is_read(store):
     assert (rows == before).all() and len(view._embeddings) == 2
 
 
+def test_a_trial_waits_for_a_library_nobody_has_read(store):
+    store.add(title="Quay", text="The crane stands on the quay.")
+    engine = engine_for(store)
+    engine.build(vectors=False)
+    assert engine._embeddings is None and not engine._no_vector
+    with pytest.raises(ExamError):
+        live_view(engine, engine._config, None)
+    engine._embedder = None  # An install that searches by words only has nothing to wait for.
+    assert live_view(engine, engine._config, None)._chunks
+
+
 def test_binary_search_keeps_its_own_way(store):
     from app.core.bq_hybrid_retrieval import BQHybridRetrievalEngine
 
