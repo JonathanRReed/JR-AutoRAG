@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Adding a file no longer gets slower as the library grows
+
+For every added file the app built the word index of the whole library again and wrote all of it to disk.
+
+- **An added file costs what that file costs.** Only its own passages are read, and they are appended to the index. A replaced file still takes longer in a large library, because its passages go back to their old place.
+- **A row of added files is saved once,** two seconds after the last one, or about every 30 seconds while files keep coming. If the app is killed before that, the next start builds the index again from the stored documents, with the search vectors it already has. Replaced or deleted text leaves the disk at once, as before.
+- **Files uploaded together no longer throw the index away.** A file stored while another was being indexed did that before, and the next question had to wait for a full build.
+- **A question asked during an upload gets its answer.** Files and questions take turns. A slow question that an upload does interrupt starts once more, and the next file then waits for it, up to 30 seconds.
+- **Passages keep the order of the stored documents,** also after a file was replaced, so equal scores are sorted as after a full build.
+
 ### Keyword search works in every alphabet
 
 Keyword search knew only the letters a to z. A text in Russian, Greek, Arabic, Hindi, Chinese or Thai had no word it could find, only its numbers. A new install searches by keywords only until a search model is fetched, so people who write in these languages found next to nothing.
@@ -33,6 +43,7 @@ The app cut every uploaded text into passages, wrote a title, a section and key 
 - **A text is stored as it was read and cut once.** Of the cutting, only long tables show in the stored text: they are stored in parts, each with the row of column names. Tables are cut between rows.
 - **The title and the section stand beside a passage, not in it.** The search reads them with the passage. Answers, quotes and citations see only the document's own words.
 - **A library from before keeps working as it is.** Its index opens unchanged, nothing is computed again and no file has to be uploaded again. **Clear All Caches** rebuilds the index, and then the old texts are cut once too, without the lines that were added. A line is left out only when it fits how the app wrote it, so your own lines that look alike stay. Only a new upload also replaces the stored text.
+- **Settings say when a rebuild would help.** If an older version made the index, a note at the top offers one rebuild and, when the search model runs on this computer, says about how long it takes. Nothing starts by itself, and the note can be dismissed. While the library is rebuilt, questions can't be answered from it.
 - **A file's name is no longer part of its text.** It only helps the search, when the text has no title of its own.
 
 ### Running heads no longer cut the text of a PDF

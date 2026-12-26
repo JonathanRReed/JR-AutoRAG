@@ -362,24 +362,21 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 self._try_binary_update(self._build_bq_index)
             return loaded
 
-    def index_documents(self, docs: list[Document]) -> None:
-        with self._mutating_index():
-            super().index_documents(docs)
-            if not self._bq_enabled:
-                return
-            doc_ids = {doc.id for doc in docs if doc.id}
-            # Subset updates require a complete existing binary store. Capture
-            # readiness before the optional-stage wrapper resets it; a prior
-            # failure may have discarded the handle or left partial contents.
-            complete_store = (
-                self._bq_ready and self._bq_initialized and self._bq_store is not None
-                and self._embeddings is not None
-                and self._bq_embedding_dim == int(self._embeddings.shape[1])
-            )
-            if complete_store:
-                self._try_binary_update(lambda: self._reindex_bq_docs(doc_ids))
-            else:
-                self._try_binary_update(self._build_bq_index)
+    def _documents_changed(self, doc_ids: set[str]) -> None:
+        if not self._bq_enabled:
+            return
+        # Subset updates require a complete existing binary store. Capture
+        # readiness before the optional-stage wrapper resets it; a prior
+        # failure may have discarded the handle or left partial contents.
+        complete_store = (
+            self._bq_ready and self._bq_initialized and self._bq_store is not None
+            and self._embeddings is not None
+            and self._bq_embedding_dim == int(self._embeddings.shape[1])
+        )
+        if complete_store:
+            self._try_binary_update(lambda: self._reindex_bq_docs(doc_ids))
+        else:
+            self._try_binary_update(self._build_bq_index)
 
     def _reset_index_data(self) -> None:
         super()._reset_index_data()
@@ -570,6 +567,11 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             return False
         return bool(self._bq_config.bq_hybrid_shortlist)
 
+    def _make_binary_ready(self) -> None:
+        with self._mutating_index():
+            if not self._bq_ready:
+                self._try_binary_update(self._build_bq_index)
+
     async def query(
         self,
         text: str,
@@ -581,10 +583,11 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         if not text.strip() or top_k <= 0:
             _last_bq_debug.set(None)
             return []
-        with self._index_lock:
-            if self._index_building:
-                self._last_cache["index_changed"] = "retrieval_aborted"
-                return []
+        async with self._question():
+            building = self._index_building
+        if building:
+            self._last_cache["index_changed"] = "retrieval_aborted"
+            return []
 
         if self._should_use_bq_hybrid_shortlist(routing_params):
             total_start = time.perf_counter()
@@ -631,7 +634,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 _bq_hybrid_shortlist_active.reset(token)
 
         if not self._chunks:
-            self.build()
+            await self._prepare(self._build_if_empty)
 
         with self._index_lock:
             binary_buildable = (
@@ -642,8 +645,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         # base index changes. A futile per-query mutation invalidates otherwise
         # correct float/BM25 answer caches. Transient store failures still retry.
         if not self._bq_ready and binary_buildable:
-            with self._mutating_index():
-                self._try_binary_update(self._build_bq_index)
+            await self._prepare(self._make_binary_ready)
 
         if not self._bq_ready:
             fallback_debug = RetrievalDebug(
@@ -673,18 +675,19 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             return fallback_results
 
         loop = asyncio.get_event_loop()
-        with self._index_lock:
-            generation = self._index_generation
-            source_revision = self._docs.get_revision()
-            if self._index_building:
-                return []
 
         def _run_binary_sync():
             self._last_cache = {}
             res = self._query_binary_sync(text, top_k, document_ids, routing_params)
             return res, dict(self._last_cache)
 
-        (results, debug), binary_cache = await loop.run_in_executor(None, _run_binary_sync)
+        async with self._question():
+            with self._index_lock:
+                generation = self._index_generation
+                source_revision = self._docs.get_revision()
+                if self._index_building:
+                    return []
+            (results, debug), binary_cache = await loop.run_in_executor(None, _run_binary_sync)
         if binary_cache:
             self._last_cache = binary_cache
         if results is _FALLBACK_TO_FLOAT32:
@@ -705,7 +708,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
 
         try:
             self._check_index_generation(generation)
-            if self._docs.get_revision() != source_revision:
+            if self._sources_changed(results, source_revision):
                 raise _IndexChangedDuringQuery("Source documents changed during binary retrieval")
         except _IndexChangedDuringQuery:
             self._last_cache["index_changed"] = "retrieval_aborted"

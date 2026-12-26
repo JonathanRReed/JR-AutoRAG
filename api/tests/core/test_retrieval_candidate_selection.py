@@ -101,15 +101,11 @@ def test_sparse_metadata_boosts_are_ranked_before_top_k(make_engine):
     assert engine._chunks[ranked[0][0]][0] == docs[1].id
 
 
-@pytest.mark.parametrize("bm25_available", [True, False])
-def test_title_only_match_is_available_to_sparse_ranking(make_engine, bm25_available):
+def test_title_only_match_is_available_to_sparse_ranking(make_engine):
     engine, docs = make_engine([
         ("Zephyr", "The permitted departure date is October 11.", {}),
         ("Other", "Some unrelated content.", {}),
     ])
-    if not bm25_available:
-        engine._bm25 = None
-
     ranked = engine._sparse_search("zephyr", top_k=1, title_boost=1.0)
 
     assert ranked and engine._chunks[ranked[0][0]][0] == docs[0].id
@@ -455,6 +451,6 @@ async def test_question_stopwords_cannot_vote_twice_against_semantic_hits(make_e
     query = "What are the library opening hours on Sunday?"
     results = await engine.query(query, top_k=5)
     assert results[0].source_document_id == sources[-1].id
-    assert not engine._fallback_sparse_search(query, 5)
+    assert {idx for idx, _ in engine._sparse_search(query, 5)} == set()
     assert engine._literal_search("the", 5)[0]
     assert engine._literal_search("the results are on the desk", 5)[0]

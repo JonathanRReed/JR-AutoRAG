@@ -10,7 +10,7 @@ import pytest
 
 from app.core.chunking import Chunk, ChunkingStrategy, get_chunker
 from app.core.documents import Document, DocumentStore
-from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
+from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine, RemoteEmbeddingClient
 from app.core.ingest import IngestPipeline
 from app.core.added_lines import STORED_AS_READ, AddedLines, added_lines
 from app.core.passages import cut_passages, repeat_table_heads, searched_text
@@ -253,3 +253,22 @@ def test_a_text_that_quotes_such_a_list_is_cut_as_any_other():
 def test_a_row_of_a_table_is_no_title():
     passages = _cut("| Boat | Crew |\n| --- | --- |\n| Anna | 4 |\n\nThe boats leave at noon.", {STORED_AS_READ: "true", "filename": "boat_list.pdf"})
     assert passages[-1].metadata["lead"] == "boat list"
+
+
+def test_settings_offer_a_rebuild_only_for_an_index_with_the_old_lines(engine):
+    search = engine()
+    old = search._docs.add(title="Harbour", text=OLD["stored"], metadata=OLD["metadata"])
+    search._docs.add(title="By chance", text="Document: Lease\n---\nThe rent is paid each month. " * 20, metadata={STORED_AS_READ: "true"})
+    search.build()
+    assert not search.indexed_by_older_version()
+    # The index as the older version left it: the first passage begins with the added lines.
+    search._chunks[0] = (old.id, Chunk(OLD["stored"][:300], 0, 0, 300))
+    assert search.indexed_by_older_version() and search.rebuild_seconds() >= 0
+    search.clear_cache()
+    search.build()
+    assert not search.indexed_by_older_version()
+    search._embedder = None
+    assert search.rebuild_seconds() is None
+    search._embedder = RemoteEmbeddingClient(model="far-away", api_key="none", base_url="http://127.0.0.1:9")
+    search._embedder.encode = lambda *_, **__: pytest.fail("text was sent out for an estimate")
+    assert search.rebuild_seconds() is None

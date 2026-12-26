@@ -541,11 +541,10 @@ def test_rebuild_completes_through_trust_change_or_added_document(tmp_path, chan
 
     engine.build()
 
-    # Every batch ran: 70 + 3 + 1 chunks in batches of 64.
-    assert len(embedder.calls) == 2
+    # Every batch ran: 70 + 3 + 1 chunks in batches of 64. A document added meanwhile follows by itself.
     assert BRAVO_MARK in " ".join(embedder.calls[1])
-    if change == "trust":
-        assert {doc_id for doc_id, _ in engine.get_chunk_records()} == {"alpha", "bravo", "charlie"}
+    assert embedder.calls[2:] == ([] if change == "trust" else [["Delta arrived later."]])
+    assert {doc_id for doc_id, _ in engine.get_chunk_records()} == {doc.id for doc in store.list()}
 
 
 def test_index_documents_skips_document_deleted_before_it_ran(tmp_path):
