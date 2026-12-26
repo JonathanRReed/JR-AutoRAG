@@ -787,6 +787,9 @@ def test_an_earlier_upload_finishes_after_the_next_change(store, tmp_path, monke
 
     from app.core.bq_hybrid_retrieval import BQHybridRetrievalEngine
 
+    # Keep the search deadline well inside the pause in encode.
+    monkeypatch.setattr(hybrid_retrieval, "WAIT_FOR_FILE", 0.15)
+    monkeypatch.setattr("app.core.bq_hybrid_retrieval.WAIT_FOR_FILE", 0.15)
     engine = engine_for(store, cls=BQHybridRetrievalEngine)
     engine._bq_enabled = True
     docs = [store.add(title=f"Quay {i}", text=f"Crane {i} stands here.") for i in range(4)]
@@ -812,12 +815,14 @@ def test_an_earlier_upload_finishes_after_the_next_change(store, tmp_path, monke
 
     def check_queries(expected):
         for mode in ("binary", "float32"):
-            def search(doc):
-                return [hit.chunk_text for hit in asyncio.run(engine.query(
-                    "crane", top_k=1, document_ids=[doc.id], routing_params={"retrieval_mode": mode}))]
+            async def search(doc):
+                hits = await engine.query("crane", top_k=1, document_ids=[doc.id], routing_params={"retrieval_mode": mode})
+                aborted = engine.get_last_cache_info().get("index_changed") == "retrieval_aborted"
+                assert aborted == (doc is old and not expected and next_change != "delete")
+                return [hit.chunk_text for hit in hits]
 
-            assert search(keep) == [keep.text]
-            assert search(old) == expected
+            assert asyncio.run(search(keep)) == [keep.text]
+            assert asyncio.run(search(old)) == expected
 
     with ThreadPoolExecutor(max_workers=1) as files:
         try:
@@ -832,7 +837,7 @@ def test_an_earlier_upload_finishes_after_the_next_change(store, tmp_path, monke
                 ingest._INDEX_EXECUTOR.submit(int).result(5)
                 assert old.id not in pipeline._reading
             else:
-                if next_change == "file":  # Folder watcher uploads files synchronously.
+                if next_change == "file":  # A caller explicitly waiting for the file.
                     upload = files.submit(pipeline.ingest_file, old.title, b"Crane moved again.",
                                           metadata={"filename": "quay.txt"}, sync=True, on_duplicate="replace")
                     assert second.wait(5)

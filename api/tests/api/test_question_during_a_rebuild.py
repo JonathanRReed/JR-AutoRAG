@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from uploads_ready import wait_until_ready
 
+from app.core import ingest
 from app.core.gatherer import EvidenceChunk
 from app.core.orchestrator import INDEX_REBUILDING
 from app.main import app
@@ -68,3 +69,18 @@ def test_what_the_graph_finds_is_used_during_a_rebuild(container, monkeypatch):
 
 def test_a_question_that_finds_nothing_is_not_told_of_a_rebuild(container):
     assert ask("zzqx")["answer"] != INDEX_REBUILDING
+
+
+def test_a_question_about_a_replacement_waits_only_once(container):
+    # A reader from setup can notice the changed source and trigger a rebuild of its own.
+    ingest._INDEX_EXECUTOR.submit(int).result(10)
+    ingest._READING_EXECUTOR.submit(int).result(10)
+    with ingest._INDEX_LOCK:
+        updated = container.ingest.ingest_text("Memo 0", "The lighthouse is purple.", on_duplicate="replace")
+        started = time.monotonic()
+        reply = ask("What colour is the lighthouse?")
+        elapsed = time.monotonic() - started
+    wait_until_ready(container, updated.document_id)
+    assert reply["answer"] == INDEX_REBUILDING and reply["metrics"]["mode"] == "index_rebuilding"
+    assert elapsed < 1.5
+    assert "purple" in str(ask("What colour is the lighthouse?")["chunks"])

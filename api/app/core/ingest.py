@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -397,13 +397,16 @@ class IngestPipeline:
                 })
             return True
 
-        # Keep the gap between storing a replacement and publishing its words out of search.
-        replacing = on_duplicate == "replace" and getattr(self._retrieval, "can_publish_words", False)
-        with getattr(self._retrieval, "replacing", nullcontext)() if replacing else nullcontext():
+        replacing = on_duplicate == "replace" and hasattr(self._retrieval, "replacing")
+        with ExitStack() as pending:
+            if replacing:
+                stored = pending.enter_context(self._retrieval.replacing())
             doc = self._store.add(
                 title=title, text=stored_text, metadata=meta, on_duplicate=on_duplicate,
                 original_pdf=original_pdf, before_store=before_store,
             )
+            if replacing:
+                stored(doc)
             store_directive_scan(self._store, doc.id, directive_scan, stored_text)
 
             self._persist_langextract_artifact(doc.id, title, langextract_result, doc)
@@ -411,8 +414,12 @@ class IngestPipeline:
 
             if sync:
                 do_build()
-            elif not replacing or not do_build(inline=True):
-                _INDEX_EXECUTOR.submit(do_build)
+            elif not replacing or not self._retrieval.can_publish_words or not do_build(inline=True):
+                job = _INDEX_EXECUTOR.submit(do_build)
+                if replacing:
+                    # Transfer only after submit succeeds. A cancelled or failed job releases it too.
+                    release = pending.pop_all()
+                    job.add_done_callback(lambda _: release.close())
         if sync and self._reading.get(doc.id) is doc:
             self._read()
 

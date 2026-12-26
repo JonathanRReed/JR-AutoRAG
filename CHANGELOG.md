@@ -30,6 +30,8 @@ The exam now says that your documents are still being read. Before, it said that
 
 You can keep browsing the Library when files in a watched folder change during a rebuild. The Library saves the new text and shows the files as processing until search catches up.
 
+If search finds nothing while a replacement is being indexed, it waits for the new text and tries again. If the wait runs out, the answer says the index is being rebuilt.
+
 Search updates the passages and word counts for the file you changed. Other files keep their vectors. You can search them while the model reads a replacement.
 
 With binary search or a model that chooses where passages end, the replacement can stay marked "processing" until the model finishes. Otherwise you can search the new text by its words as soon as the passages are indexed.
