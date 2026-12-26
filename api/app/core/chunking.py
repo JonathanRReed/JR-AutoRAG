@@ -7,14 +7,18 @@ intelligent semantic-boundary detection using embeddings.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from enum import Enum
+from itertools import chain, islice
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
 
 import numpy as np
+
+from ..embedding_profiles import fits
 
 
 class ChunkingStrategy(str, Enum):
@@ -44,23 +48,22 @@ def _trim_span(text: str, start: int, end: int) -> tuple[int, int]:
     return start, end
 
 
-def _segment_spans(text: str, separator: str) -> list[tuple[int, int]]:
+# Places are found one at a time, never as a whole list: a text can have millions of sentences of two letters.
+def _segment_spans(text: str, separator: str) -> Iterator[tuple[int, int]]:
     """Locate segments directly; searching reconstructed text loses repeats/CRLF."""
-    spans = []
     start = 0
     for match in re.finditer(separator, text):
         left, right = _trim_span(text, start, match.start())
         if left < right:
-            spans.append((left, right))
+            yield left, right
         start = match.end()
     left, right = _trim_span(text, start, len(text))
     if left < right:
-        spans.append((left, right))
-    return spans
+        yield left, right
 
 
 def _chunks_from_spans(
-    text: str, spans: list[tuple[int, int]], metadata: dict[str, str] | None = None
+    text: str, spans: Iterable[tuple[int, int]], metadata: dict[str, str] | None = None
 ) -> list[Chunk]:
     chunks = []
     for start, end in spans:
@@ -78,6 +81,47 @@ def _chunks_from_spans(
     return chunks or [Chunk(text="", index=0, start_char=0, end_char=0)]
 
 
+# A full stop and a space, or a full stop of Chinese and Japanese, which has no space after it.
+_SENTENCE_END = re.compile(r"[.!?\u061f\u06d4\u0964\u0965](?P<space>\s+)(?=[\u00bf\u00a1]?(?P<letter>[^\W\d_]))|[\u3002\uff01\uff1f]+[\u300d\u300f\uff09\u3011\u201d\u2019]*(?P<none>\s*)(?=\S)")
+
+
+def _sentence_spans(text: str) -> Iterator[tuple[int, int]]:
+    """The sentences. After a full stop and a space the next letter must be a capital, or of an alphabet without capitals."""
+    start = 0
+    for match in _SENTENCE_END.finditer(text):
+        if match["space"] and match["letter"].islower():
+            continue
+        left, right = _trim_span(text, start, match.start("space") if match["space"] else match.start("none"))
+        if left < right:
+            yield left, right
+        start = match.end()
+    left, right = _trim_span(text, start, len(text))
+    if left < right:
+        yield left, right
+
+
+# A text with more sentences than this is cut by length, not by topic. A book of 3,000 pages has about 60,000.
+_MOST_SENTENCES = 200_000
+
+# No sentence or paragraph gets over this many passage lengths. Shorter ones stay whole: on contracts, whose sentences are
+# long, cutting them smaller finds less.
+_LONGEST = 4
+
+
+def split_long(text: str, spans: Iterable[tuple[int, int]], target: int) -> Iterator[tuple[int, int]]:
+    """The spans, with every very long one cut between paragraphs, lines or words.
+
+    A list, a form or a text without spaces is one "sentence", and a search model refuses it or reads only its beginning.
+    """
+    target = max(target, 200)  # Very small passages must not cut through words.
+    splitter = RecursiveChunker(_LONGEST * target, 0)
+    for start, end in spans:
+        if end - start > _LONGEST * target:
+            yield from splitter._split_spans(text, start, end, splitter._separators)
+        else:
+            yield start, end
+
+
 class FixedChunker:
     """Paragraph-based chunking with exact source spans (backward compatible)."""
 
@@ -88,7 +132,7 @@ class FixedChunker:
         self._overlap = overlap
 
     def chunk(self, text: str) -> list[Chunk]:
-        paragraphs = _segment_spans(text, r"\r?\n[ \t]*\r?\n|\r[ \t]*\r|\f")
+        paragraphs = split_long(text, _segment_spans(text, r"\r?\n[ \t]*\r?\n|\r[ \t]*\r|\f"), self._target_size)
         spans = []
         current: tuple[int, int] | None = None
         for start, end in paragraphs:
@@ -124,26 +168,24 @@ class SemanticChunker:
         self._overlap_sentences = overlap_sentences
         self._similarity_threshold = similarity_threshold
 
-    def _split_sentences(self, text: str) -> list[str]:
-        """Split text into sentences."""
-        # Simple sentence splitter - handles common cases
-        pattern = r'(?<=[.!?])\s+(?=[A-Z])'
-        sentences = re.split(pattern, text)
-        return [s.strip() for s in sentences if s.strip()]
-
     def _find_semantic_boundaries(self, sentences: list[str]) -> list[int]:
         """Find indices where semantic shifts occur."""
         if (
             not self._embedder
-            or getattr(self._embedder, "supports_semantic_chunking", True) is False
             or len(sentences) < 3
+            or not all(fits(self._embedder, sentence) for sentence in sentences)
         ):
             return []
 
-        embeddings = np.asarray(
-            self._embedder.encode(sentences, convert_to_numpy=True),
-            dtype=np.float32,
-        )
+        try:
+            embeddings = np.asarray(
+                self._embedder.encode(sentences, convert_to_numpy=True),
+                dtype=np.float32,
+            )
+        except Exception as error:  # noqa: BLE001 - too little memory, for example
+            print(f"Warning: The search model failed, so passages are cut by length only: {error}")
+            self._embedder = None
+            return []
         norms = np.linalg.norm(embeddings, axis=1)
 
         boundaries: list[int] = []
@@ -162,11 +204,13 @@ class SemanticChunker:
         return boundaries
 
     def chunk(self, text: str) -> list[Chunk]:
-        sentence_spans = _segment_spans(text, r"(?<=[.!?])\s+(?=[A-Z])")
-        if not sentence_spans:
-            return _chunks_from_spans(text, [])
-        sentences = [text[start:end] for start, end in sentence_spans]
-        boundaries = set(self._find_semantic_boundaries(sentences))
+        sentence_spans: Iterable[tuple[int, int]] = split_long(text, _sentence_spans(text), self._target_size)
+        boundaries: set[int] = set()
+        if self._embedder and getattr(self._embedder, "supports_semantic_chunking", True) is not False:
+            first = list(islice(sentence_spans, _MOST_SENTENCES + 1))
+            if len(first) <= _MOST_SENTENCES:
+                boundaries.update(self._find_semantic_boundaries([text[start:end] for start, end in first]))
+            sentence_spans = chain(first, sentence_spans)
         spans = []
         current: list[tuple[int, int]] = []
         for i, sentence_span in enumerate(sentence_spans):
@@ -200,55 +244,46 @@ class RecursiveChunker:
             raise ValueError("overlap must be nonnegative and smaller than target_size")
         self._target_size = target_size
         self._overlap = overlap
-        self._separators = separators or ["\n\n", "\n", ". ", " ", ""]
+        self._separators = separators or ["\n\n", "\n", ". ", "\u3002", " ", ""]
 
     def _split_spans(
         self, text: str, start: int, end: int, separators: list[str]
-    ) -> list[tuple[int, int]]:
+    ) -> Iterator[tuple[int, int]]:
         start, end = _trim_span(text, start, end)
         if start >= end:
-            return []
+            return
         if end - start <= self._target_size:
-            return [(start, end)]
+            yield start, end
+            return
         if not separators or not separators[0]:
-            step = self._target_size - self._overlap
-            spans = []
-            for i in range(start, end, step):
-                right = min(i + self._target_size, end)
-                spans.append((i, right))
+            for left in range(start, end, self._target_size - self._overlap):
+                right = min(left + self._target_size, end)
+                yield left, right
                 if right == end:
-                    break
-            return spans
+                    return
 
         separator, remaining = separators[0], separators[1:]
-        matches = list(re.finditer(re.escape(separator), text[start:end]))
-        if not matches:
-            return self._split_spans(text, start, end, remaining)
-        parts = []
-        cursor = start
-        for match in matches:
-            boundary = start + match.end()
-            parts.append((cursor, boundary))
-            cursor = boundary
-        if cursor < end:
-            parts.append((cursor, end))
-
-        spans = []
+        if text.find(separator, start, end) < 0:
+            yield from self._split_spans(text, start, end, remaining)
+            return
         current: tuple[int, int] | None = None
-        for left, right in parts:
-            left, right = _trim_span(text, left, right)
+        cursor = start
+        while cursor < end:
+            found = text.find(separator, cursor, end)
+            boundary = found + len(separator) if found >= 0 else end
+            left, right = _trim_span(text, cursor, boundary)
+            cursor = boundary
             if left >= right:
                 continue
             if current is not None and right - current[0] > self._target_size:
-                spans.append(current)
+                yield current
                 current = None
             if right - left > self._target_size:
-                spans.extend(self._split_spans(text, left, right, remaining))
+                yield from self._split_spans(text, left, right, remaining)
             else:
                 current = (current[0] if current else left, right)
         if current is not None:
-            spans.append(current)
-        return spans
+            yield current
 
     def _split_recursive(self, text: str, separators: list[str]) -> list[str]:
         """Compatibility helper; the main path retains source coordinates."""

@@ -38,6 +38,7 @@ from ..embedding_profiles import (
     ProfiledEmbedder,
     embedding_fingerprint,
     encode_query,
+    fits,
     load_profiled_embedder,
     stored_as_int8,
     to_int8,
@@ -251,6 +252,8 @@ MODEL_MESSAGES = {
         "needs_extra": "The chosen search model needs the optional PyTorch packages, so search uses keywords only. "
                        f"Install them with: {EXTRA_COMMAND}, or choose a light model in Settings.",
         "indexing": "Search works by keywords. Meaning-based search starts when the stored documents are processed.",
+        "no_vectors": "The search model could not read the stored documents, so search uses keywords only. "
+                      "Restart the app to try again. The server log has the reason.",
     },
     "reranker_model": {
         "loading": "The model that sorts results is still loading. Search works without it.",
@@ -954,6 +957,9 @@ class HybridRetrievalEngine:
             self.increment_corpus_version()
             return True
 
+    def _fits(self, text: str) -> bool:
+        return self._embedder is None or fits(self._embedder, text)
+
     def _complete_vectors(self) -> bool:
         """Give an index built without the model its vectors. Search goes on meanwhile."""
         while not self._closed.is_set():
@@ -973,8 +979,8 @@ class HybridRetrievalEngine:
                 )
                 if self._drop_index_if_stale(indexed_sources):
                     return True
-            if split_differs:
-                self.build()  # This model also decides where passages end.
+            if split_differs or not all(fits(embedder, searched_text(chunk)) for _, chunk in chunks):
+                self.build()  # This model also decides where passages end, or can't read one of them whole.
                 return True
             # Encoding is outside the write lock: documents can still be added, which
             # moves the generation and starts this over. Finished rows are cached.
@@ -1956,7 +1962,7 @@ class HybridRetrievalEngine:
                 print(f"HybridRetrievalEngine: Skipping empty document: {doc.title}")
                 continue
 
-            chunks = cut_passages(doc, chunker, self._config.chunk_size)
+            chunks = cut_passages(doc, chunker, self._config.chunk_size, self._fits)
             print(
                 f"HybridRetrievalEngine: Processing '{doc.title}' -> {len(chunks)} chunks"
             )
@@ -2228,7 +2234,7 @@ class HybridRetrievalEngine:
             stored = self._docs.get(doc.id)
             if stored is None or stored.text != doc.text:
                 continue
-            chunks = cut_passages(doc, chunker, self._config.chunk_size)
+            chunks = cut_passages(doc, chunker, self._config.chunk_size, self._fits)
             for chunk in chunks:
                 new_chunks.append((doc.id, chunk))
                 new_texts.append(searched_text(chunk))
@@ -3987,12 +3993,13 @@ class HybridRetrievalEngine:
         return dict(self._last_cache)
 
     def _model_state(self, kind: str) -> str:
-        """ready, indexing, loading, missing, needs_extra, failed, or pending (nobody asked for it yet)."""
+        """ready, indexing, no_vectors, loading, missing, needs_extra, failed, or pending (nobody asked for it yet)."""
         loaded, failed = ((self._embedder, self._embedder_failed) if kind == "embedding_model"
                           else (self._reranker, self._reranker_failed))
         if loaded:
-            waiting = kind == "embedding_model" and self._chunks and self._embeddings is None and self.loading()
-            return "indexing" if waiting else "ready"
+            if kind == "embedding_model" and self._chunks and self._embeddings is None:
+                return "indexing" if self.loading() or self._index_building else "no_vectors"
+            return "ready"
         if failed:
             return self._model_trouble.get(kind, "failed")
         return "loading" if self.loading() else "pending"
