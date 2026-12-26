@@ -29,6 +29,7 @@ from contextlib import asynccontextmanager, contextmanager, nullcontext, suppres
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -3745,12 +3746,11 @@ class HybridRetrievalEngine:
         routing_params: dict[str, Any] | None = None,
         on_progress: Callable[[str, float], None] | None = None,
     ) -> list[RetrievalResult]:
-        """Retrieve against one index generation, retrying one concurrent update."""
+        """Retrieve against one index generation. Start again when the index changed meanwhile, for a limited time."""
         interrupted = False
-        for attempt in range(2):
+        give_up = float("inf")
+        for attempt in count():
             await self._until_ready(built=interrupted)
-            # A build that begins from here on interrupts this question, which then waits for it once.
-            interrupted = not self._index_building
             # Build on demand unless the loader is at it. Another writer may be indexing the first document: wait for it.
             if top_k > 0 and not self._chunks and not self._loader_building:
                 if on_progress:
@@ -3758,9 +3758,11 @@ class HybridRetrievalEngine:
                 await self._prepare(self._build_if_empty)
                 interrupted = True
             try:
-                async with self._question(attempt):
+                async with self._question(min(attempt, 1)):
                     generation = self._index_generation
                     results = await self._query_once(text, top_k, document_ids, routing_params, on_progress)
+                    if not results and (self._index_building or self._index_generation != generation):
+                        raise _IndexChangedDuringQuery  # It may have found an index that was just emptied.
                 # Only a question whose hits all changed needs the replacement. Leave
                 # the question guard before waiting so the writer can publish it.
                 if not attempt and not results and self._last_cache.get("source_changed") and self._replacements:
@@ -3773,10 +3775,12 @@ class HybridRetrievalEngine:
                 self._note_question_search()
                 return results
             except _IndexChangedDuringQuery:
-                if attempt:
+                interrupted = True  # So the next try waits for the build.
+                give_up = min(give_up, time.monotonic() + WAIT_FOR_FILE)
+                # A delete can stop a build and start its own, so one more try is not always enough.
+                if attempt and time.monotonic() >= give_up:
                     self._last_cache["index_changed"] = "retrieval_aborted"
                     return []
-        return []
 
     @contextmanager
     def replacing(self) -> Iterator[None]:

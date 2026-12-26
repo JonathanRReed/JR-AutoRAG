@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from rank_bm25 import BM25Okapi
 
-from app.core import hybrid_retrieval
+from app.core import bq_hybrid_retrieval, hybrid_retrieval
 from app.core.autotune.setups import live_view
 from app.core.bq_hybrid_retrieval import BQHybridRetrievalEngine
 from app.core.cache import CacheManager
@@ -324,6 +324,58 @@ def test_questions_wait_for_a_delete_that_comes_in_during_their_build(tmp_path, 
         return await asyncio.gather(asyncio.to_thread(delete), *(ask() for _ in range(4)))
 
     assert asyncio.run(all_of_them())[1:] == [5] * 4
+
+
+def build_that_embeds_for(engine, monkeypatch, seconds):
+    """Start a full build in the background, and return once it has its passages but not their vectors."""
+    embedding, encode = threading.Event(), engine._embedder.encode
+
+    def read_slowly(texts, **options):
+        if len(texts) > 1:
+            embedding.set()
+            time.sleep(seconds)
+        return encode(texts, **options)
+
+    monkeypatch.setattr(engine._embedder, "encode", read_slowly)
+    engine._cache_manager = CacheManager()
+    thread = threading.Thread(target=engine.build)
+    thread.start()
+    assert embedding.wait(5) and engine._chunks
+    return thread
+
+
+@pytest.mark.parametrize("engine_class, mode", [
+    (HybridRetrievalEngine, "float32"), (BQHybridRetrievalEngine, "float32"),
+    (BQHybridRetrievalEngine, "binary"), (BQHybridRetrievalEngine, "binary_hybrid"),
+])
+def test_a_question_asked_during_a_build_waits_for_it(tmp_path, monkeypatch, engine_class, mode):
+    store = DocumentStore(tmp_path / "docs.db")
+    for n in range(6):
+        store.add(title=f"Memo {n}", text=f"The crane number {n} stands on the quay.")
+    engine = make(store, cls=engine_class)
+    if mode != "float32":
+        engine._bq_enabled = True
+    engine.build()
+    building = build_that_embeds_for(engine, monkeypatch, 0.3)
+    hits = asyncio.run(engine.query("quay crane", top_k=5, routing_params={"retrieval_mode": mode}))
+    building.join()
+    assert len(hits) == 5
+
+
+@pytest.mark.parametrize("engine_class", [HybridRetrievalEngine, BQHybridRetrievalEngine])
+def test_a_question_does_not_wait_for_a_long_build_forever(tmp_path, monkeypatch, engine_class):
+    monkeypatch.setattr(hybrid_retrieval, "WAIT_FOR_FILE", 0.1)
+    monkeypatch.setattr(bq_hybrid_retrieval, "WAIT_FOR_FILE", 0.1)
+    store = DocumentStore(tmp_path / "docs.db")
+    for n in range(6):
+        store.add(title=f"Memo {n}", text=f"The crane number {n} stands on the quay.")
+    engine = make(store, cls=engine_class)
+    engine.build()
+    building = build_that_embeds_for(engine, monkeypatch, 1.0)
+    started = time.monotonic()
+    assert asyncio.run(engine.query("quay crane")) == []
+    assert time.monotonic() - started < 0.8 and building.is_alive()
+    building.join()
 
 
 def test_a_library_without_passages_is_built_once_a_question(tmp_path, monkeypatch):
