@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .evidence_contract import EvidenceContract
+from .words import content_words
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -100,8 +101,7 @@ class RAGASEvaluator:
 
     def _tokenize(self, text: str) -> set[str]:
         """Tokenize and filter stopwords."""
-        words = re.findall(r'\b[a-z]+\b', text.lower())
-        return {w for w in words if w not in self.STOPWORDS and len(w) > 2}
+        return set(content_words(text)) - self.STOPWORDS
 
     def evaluate_faithfulness(
         self,

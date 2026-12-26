@@ -17,6 +17,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from .evidence_framing import evidence_rule, new_boundary, render_chunk_block
+from .words import says_something, words
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -80,6 +81,10 @@ class SelfRAGConfig:
 
     use_llm_critic: bool = True
     fallback_to_heuristic: bool = True
+
+
+def _long_words(text: str) -> set[str]:
+    return {word for word in words(text) if says_something(word, 4)}
 
 
 class SelfRAGCritic:
@@ -293,11 +298,11 @@ SUGGESTIONS: [comma-separated improvements]"""
         issues = []
         suggestions = []
 
-        query_terms = {w.lower() for w in re.findall(r'\b\w{4,}\b', query)}
-        response_terms = {w.lower() for w in re.findall(r'\b\w{4,}\b', response)}
+        query_terms = _long_words(query)
+        response_terms = _long_words(response)
         chunk_terms = set()
         for c in chunks:
-            chunk_terms.update(w.lower() for w in re.findall(r'\b\w{4,}\b', c.snippet))
+            chunk_terms |= _long_words(c.snippet)
 
         query_chunk_overlap = len(query_terms & chunk_terms) / max(len(query_terms), 1)
         if query_chunk_overlap >= 0.6:
