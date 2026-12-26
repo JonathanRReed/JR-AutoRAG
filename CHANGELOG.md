@@ -4,7 +4,7 @@
 
 ### The Library shows how many passages a document has
 
-It said "0 chunks" for every document once the page was loaded again, because the document list never sent the number. It does now. A document that is not in the index, such as one that is withheld, shows no number.
+It said "0 chunks" for every document once the page was loaded again, because the document list never sent the number. It does now. While a document is not in the index yet, it shows no number.
 
 ### Adding a file no longer gets slower as the library grows
 
