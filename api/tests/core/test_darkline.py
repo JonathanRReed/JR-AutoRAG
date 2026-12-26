@@ -1059,3 +1059,40 @@ def test_keep_darkline_when_the_answer_is_present_or_the_number_has_no_label(mon
 def test_keep_darkline_for_a_run_of_numbers_below_a_label(monkeypatch):
     _, meta, _ = _read_field(monkeypatch, "For input:", "222\n22\n21\n11")
     assert meta["extraction_engine"] == "darkline"
+
+
+@pytest.mark.parametrize("finish", ["raise SystemExit(1)", "time.sleep(5)", "import os; os.close(1); time.sleep(5)"])
+def test_a_complete_page_survives_unfinished_tables(tmp_path, monkeypatch, finish):
+    fake = make_fake_darkline(
+        tmp_path,
+        f"""
+        import json, sys, time
+        page = {{"pages": [1], "content": "<!-- page 1 -->\\nHarbour fees"}}
+        record = json.dumps({{"schema": "reader.batch/1", "id": 1, "ok": True, "records": [page]}})
+        print(record[:30], end="", flush=True)
+        time.sleep(0.02)
+        print(record[30:], flush=True)
+        print('{{"schema":', end="", flush=True)
+        {finish}
+        """,
+    )
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+    monkeypatch.setattr(darkline, "_MOST_SECONDS_FOR_TABLES", 0.15)
+    started = time.monotonic()
+    pages = darkline.read_pdf_with_darkline(tmp_path / "one.pdf", expected_page_count=1, timeout=3)
+    assert time.monotonic() - started < 2
+    assert pages == {1: "Harbour fees"}
+
+
+def test_an_incomplete_batch_record_is_never_a_page(tmp_path, monkeypatch):
+    fake = make_fake_darkline(
+        tmp_path,
+        """
+        import json
+        page = {"pages": [1], "content": "<!-- page 1 -->\\nHarbour fees"}
+        print(json.dumps({"schema": "reader.batch/1", "id": 1, "ok": True, "records": [page]}), end="")
+        raise SystemExit(1)
+        """,
+    )
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
+    assert darkline.read_pdf_with_darkline(tmp_path / "one.pdf", expected_page_count=1) == {}

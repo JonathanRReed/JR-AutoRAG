@@ -360,6 +360,12 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
+@dataclass
+class _PageBatch:
+    until: float
+    markdown: dict[str, Any] | None = None
+
+
 def _run_darkline_process(
     binary: Path,
     pdf_path: Path,
@@ -369,10 +375,10 @@ def _run_darkline_process(
     arguments: tuple[str, ...] = _READ_ARGUMENTS,
     instead: str = "using the built-in PDF reader",
     folder: str | None = None,
+    batch: _PageBatch | None = None,
 ) -> bytes | None:
     path = str(pdf_path.resolve())
-    batch = arguments == _BATCH_ARGUMENTS
-    cmd = [str(binary.resolve()), *arguments]
+    cmd = [str(binary.resolve()), *(_BATCH_ARGUMENTS if batch else arguments)]
     directory = nullcontext(folder) if folder else tempfile.TemporaryDirectory(prefix="jr-darkline-")
     with directory as work_dir, (
         tempfile.TemporaryFile() if batch else nullcontext()
@@ -402,20 +408,15 @@ def _run_darkline_process(
             selector = selectors.DefaultSelector()
             selector.register(stdout_fd, selectors.EVENT_READ)
 
-            deadline = time.monotonic() + timeout
+            deadline = batch.until if batch else time.monotonic() + timeout
             chunks: list[bytes] = []
             total = 0
 
             while True:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if remaining <= 0 or not selector.select(timeout=remaining):
                     _kill_process_tree(proc)
-                    logger.warning("Darkline timed out after %.1fs; %s", timeout, instead)
-                    return None
-                events = selector.select(timeout=remaining)
-                if not events:
-                    _kill_process_tree(proc)
-                    logger.warning("Darkline timed out after %.1fs; %s", timeout, instead)
+                    logger.warning("Darkline timed out; %s", instead)
                     return None
                 try:
                     data = os.read(stdout_fd, _READ_CHUNK_BYTES)
@@ -423,30 +424,30 @@ def _run_darkline_process(
                     continue
                 if not data:
                     break
+                chunk = data[:max_output_bytes - total]
+                chunks.append(chunk)
+                if batch and batch.markdown is None and b"\n" in chunk:
+                    # The remaining records share the table budget with Python's repair work.
+                    deadline = batch.until = min(deadline, time.monotonic() + _MOST_SECONDS_FOR_TABLES)
+                    batch.markdown = _batch_record(b"".join(chunks).partition(b"\n")[0], 1)
+                    if batch.markdown:
+                        instead = "tables stay as read"
                 total += len(data)
                 if total > max_output_bytes:
                     _kill_process_tree(proc)
-                    # Word positions can be much larger than the complete Markdown record before them.
-                    if batch:
-                        chunks.append(data[:len(data) - (total - max_output_bytes)])
-                        first, end, _ = b"".join(chunks).partition(b"\n")
-                        if end and _batch_record(first, 1):
-                            logger.warning("Darkline output exceeded %d bytes; tables stay as read", max_output_bytes)
-                            return first + end
                     logger.warning(
                         "Darkline output exceeded %d bytes; %s",
                         max_output_bytes,
                         instead,
                     )
                     return None
-                chunks.append(data)
 
             remaining = max(0.0, deadline - time.monotonic())
             try:
                 returncode = proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
                 _kill_process_tree(proc)
-                logger.warning("Darkline timed out after %.1fs; %s", timeout, instead)
+                logger.warning("Darkline timed out; %s", instead)
                 return None
 
             if returncode != 0:
@@ -789,35 +790,38 @@ def read_pdf_with_darkline(
         return {}
     started = time.monotonic()
     # For one page the range of each command is already known. Larger files need bounded batches.
-    single = expected_page_count == 1
+    batch = _PageBatch(started + effective_timeout) if expected_page_count == 1 else None
     raw = _run_darkline_process(
         binary,
         pdf_path,
         timeout=effective_timeout,
         max_output_bytes=max_output_bytes,
-        arguments=_BATCH_ARGUMENTS if single else _READ_ARGUMENTS,
+        batch=batch,
     )
-    if raw is None:
+    # A later record can fail after the complete Markdown record arrived.
+    payload = batch.markdown if batch and batch.markdown else raw
+    if payload is None:
         return {}
-    records = raw.split(b"\n", 3) if single else []
-    first = _batch_record(records[0], 1) if single else None
     parsed = parse_darkline_json(
-        first or raw,
+        payload,
         expected_page_count=expected_page_count,
         unmapped_out=unmapped_out,
     )
     if parsed is None:
         logger.warning("Darkline returned unusable output; using the built-in PDF reader")
         return {}
-    until = min(started + effective_timeout, time.monotonic() + _MOST_SECONDS_FOR_TABLES)
-    if single:
+    if batch:
         from .page_tables import parse_table_areas, parse_words, repair_page_tables
 
-        if not first or len(records) < 3 or not parsed:
+        if not raw or not batch.markdown or not parsed or time.monotonic() >= batch.until:
+            return parsed
+        records = raw.split(b"\n", 3)
+        if len(records) < 3:
             return parsed
         words = parse_words(_batch_record(records[1], 2))
         areas = parse_table_areas(_batch_record(records[2], 3)) if re.search(r"^\|", parsed[1], re.MULTILINE) else {}
-        return repair_page_tables(parsed, words, areas, until=until)
+        return repair_page_tables(parsed, words, areas, until=batch.until)
+    until = min(started + effective_timeout, time.monotonic() + _MOST_SECONDS_FOR_TABLES)
     return _with_repaired_tables(binary, pdf_path, parsed, until)
 
 
