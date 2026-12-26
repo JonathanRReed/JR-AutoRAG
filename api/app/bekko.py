@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from array import array
 from bisect import bisect_left
 from collections.abc import Iterator, Sequence
@@ -63,6 +64,9 @@ class BekkoTokenizer:
         self.base = Tokenizer.from_str(json.dumps(config, ensure_ascii=False))
         self.base.no_padding()
         self.base.no_truncation()
+        self._start, self._end = self.base.encode("").ids
+        initials = {token["content"][0] for token in config["added_tokens"]}
+        self._special = re.compile("^ |  |[" + re.escape("▁" + "".join(initials)) + "]")
 
     def _merge(self, row: list[int]) -> Iterator[int]:
         """Join the lowest ranked adjacent pair, breaking ties from the left."""
@@ -95,8 +99,23 @@ class BekkoTokenizer:
         return (v for v in row if v >= 0)
 
     def rows(self, texts: Sequence[str]) -> Iterator[list[int]]:
-        # encode_batch_fast omits word IDs. Only adjacent tokens in the same word may merge.
+        # Reuse ordinary words only within this call. Keep long strings out of the cache.
+        def encode_word(word: str) -> tuple[int, ...]:
+            return tuple(self._merge(self.base.encode(word or " ", add_special_tokens=False).ids))
+
+        cached = lru_cache(maxsize=4096)(encode_word)
         for text in texts:
+            # Bekko prefixes each word with the same space marker. Keep added tokens,
+            # literal markers and unusual spacing in the full pipeline.
+            if text and not self._special.search(text):
+                row = [self._start]
+                for word in text.split(" "):
+                    row.extend(cached(word) if len(word) <= 64 else encode_word(word))
+                row.append(self._end)
+                yield row
+                continue
+
+            # encode_batch_fast omits word IDs. Only adjacent tokens in the same word may merge.
             coded = self.base.encode(text)
             row = []
             for word, group in groupby(zip(coded.word_ids, coded.ids), itemgetter(0)):
