@@ -26,6 +26,8 @@ _SENTENCE_ENDS = re.compile(_SENTENCE_END)
 _SENTENCE_OR_LINE_ENDS = re.compile(rf"{_SENTENCE_END}|(?P<line>\n+)")
 # "[1] The fee is 130 euros. [2] The office is closed." and "1. [1] The fee is 130 euros." name the source first.
 _SOURCE_FIRST = re.compile(rf"\s*{_CITATION}|[-*#>(\s]*(?:\d{{1,3}}|[^\W\d_])[.](?=\s+{_CITATION})")
+# In "Smith et al. [1] The fee is 130 euros." the full stop ends no sentence, so the citation is left where it stands.
+_SHORTENED = re.compile(r"\b(?:al|e\.g|i\.e|cf|vs|Dr|Mrs?|Ms|Prof|Fig|No)\.\Z")
 
 
 def sentence_parts(text: str, lines: bool = False) -> list[str]:
@@ -38,7 +40,9 @@ def sentence_parts(text: str, lines: bool = False) -> list[str]:
         kind = "line" if lines and end["line"] is not None else "gap" if end["gap"] is not None else "gap_joined"
         stop, after = end.span(kind)
         cited = "" if kind == "line" else end["cited" if kind == "gap" else "cited_joined"]
-        if cited[:1].isspace() and (_SOURCE_FIRST.match(text, start) or text[after:after + 1].islower()):
+        if cited[:1].isspace() and (
+                _SOURCE_FIRST.match(text, max(start, text.rfind("\n", start, stop) + 1)) or text[after:after + 1].islower()
+                or _SHORTENED.search(text, max(start, end.start() - 6), end.start() + 1)):
             stop -= len(cited)
             after = stop + len(cited) - len(cited.lstrip())
         parts += [text[start:stop], text[stop:after]]
