@@ -91,7 +91,7 @@ from .providers import LLMProvider, ProviderError, ProviderFactory
 from .query_mode import QueryMode, build_no_evidence_answer
 from .ragas_eval import InvocationEvaluator, RAGASEvaluator
 from .reflection import SelfReflector
-from .hybrid_retrieval import MODEL_MESSAGES, EmbeddingModelPreset
+from .hybrid_retrieval import MODEL_MESSAGES, EmbeddingModelPreset, QuestionSearch, question_search
 from .retrieval import HybridRetrievalEngine, RetrievalEngine
 
 from .retrieval_evaluator import RetrievalEvaluator, RetrievalVerdict
@@ -1708,6 +1708,8 @@ class Orchestrator:
         trace_id: str | None = None,
         query_mode: QueryMode | None = None,  # P0.1: Grounded vs Open Domain
         cache_scope: str | None = None,
+        *,
+        allow_keyword_fallback: bool = False,
     ) -> dict:
         """Answer a query, applying the PII redaction policy to every return path.
 
@@ -1743,6 +1745,8 @@ class Orchestrator:
         history, history_withheld = screen_history(history, history_key, proof_settings)
         history_note: dict[str, bool] = {}
         delete_generation = _REQUEST_DELETE_GENERATION.set(self._derived_generation)
+        search = QuestionSearch(allow_keyword_fallback)
+        search_token = question_search.set(search)
         try:
             result = await self._answer_screened(
                 query,
@@ -1769,6 +1773,7 @@ class Orchestrator:
             redactor.exception(exc)
             raise
         finally:
+            question_search.reset(search_token)
             _REQUEST_DELETE_GENERATION.reset(delete_generation)
         redactor.end_token_stream()
         result = redactor.result(result)
@@ -2082,7 +2087,7 @@ class Orchestrator:
             if raw_embeddings is None or not raw_chunks:
                 return None
             try:
-                if len(raw_embeddings) != len(raw_chunks):
+                if len(raw_embeddings) != len(raw_chunks) or getattr(self._retrieval, "_no_vector", None):
                     return None
             except TypeError:
                 return None
@@ -2135,6 +2140,15 @@ class Orchestrator:
                 cache_scope=cache_scope,
                 redactor=redactor,
             )
+            search = question_search.get()
+            if search is not None and search.error is not None:
+                # Optional follow-up searches may catch errors. A comparison still needs to stop.
+                if not search.allow_keyword_fallback:
+                    raise search.error
+                if not search.used_model:
+                    result["metrics"].pop("new_documents_by_words", None)
+                    result["metrics"]["keywords_only"] = True
+                return result
             try:
                 from .preset_metrics import get_preset_metrics_tracker
 
@@ -2424,6 +2438,10 @@ class Orchestrator:
             query_type == QueryType.COMPARATIVE or learned_route.features.comparison_signal
         )):
             comparison_ids = []
+        # Asked now, because the search model may have read them by the time the answer is written.
+        unread_documents = getattr(self._retrieval, "unread_documents", set)()
+        by_words_only = {"new_documents_by_words": True} if (
+            unread_documents.intersection(document_ids) if document_ids else unread_documents) else {}
 
         planning_details: dict[str, Any] = {
             "num_steps": len(plan.steps),
@@ -3346,6 +3364,7 @@ class Orchestrator:
             no_evidence_response["metrics"]["duration_ms"] = no_evidence_response["metrics"]["total_duration_ms"]
             no_evidence_response["metrics"]["pii_redacted"] = redactor.redacted
             no_evidence_response["metrics"]["conversation_id"] = conversation_id or ""
+            no_evidence_response["metrics"].update(by_words_only)
             trace = self._record_trace(
                 prompt=recorded_query,
                 answer=no_evidence_response["answer"],
@@ -4498,6 +4517,7 @@ For each question:
             "trace_id": trace.id,
             "metrics": {
                 **comparison_metrics,
+                **by_words_only,
                 "follow_up": contextual_query != query,
                 "references_opened": len(references),
                 "table_spans": len(rows),
@@ -4585,6 +4605,10 @@ For each question:
             result["metrics"]["cache_write_skipped"] = "screening_changed"
             return result
 
+        search = question_search.get()
+        if search is not None and search.error is not None:
+            result["metrics"]["cache_write_skipped"] = "embedding_failed"
+            return result
         if generation_failed:
             result["metrics"]["cache_write_skipped"] = "generation_failed"
             return result

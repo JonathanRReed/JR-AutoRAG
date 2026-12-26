@@ -2,9 +2,20 @@ import { useState } from "react";
 import { FileText } from "lucide-react";
 import type { DocumentOut } from "@/types";
 
-export function isSearchable(doc: DocumentOut) {
-    const status = doc.processing_status || doc.metadata?.processing_status;
+const statusOf = (doc: DocumentOut) => doc.processing_status || doc.metadata?.processing_status;
+
+export function isReady(doc: DocumentOut) {
+    const status = statusOf(doc);
     return !status || status === "ready";
+}
+
+export function isSearchable(doc: DocumentOut) {
+    return isReady(doc) || isUnread(doc);
+}
+
+/** Search finds it by its words only, until the search model has read it. */
+export function isUnread(doc: DocumentOut) {
+    return statusOf(doc) === "searchable";
 }
 
 export const comparisonPrompt = "Compare the selected documents. Where do they agree or disagree? Cite each document and flag any gaps.";
@@ -50,6 +61,7 @@ export function DocumentScope({ documents, selected, onChange, disabled, missing
                             onChange={event => onChange(event.target.checked ? [...selected, doc.id] : selected.filter(id => id !== doc.id))} />
                         <FileText className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
                         <span className="truncate" title={doc.title}>{doc.title}</span>
+                        {isUnread(doc) && <span className="ml-auto shrink-0 text-xs text-muted-foreground">Words only for now</span>}
                         {!isSearchable(doc) && <span className="shrink-0 text-xs">Unavailable</span>}
                     </label>
                 ))}

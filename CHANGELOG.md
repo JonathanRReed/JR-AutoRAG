@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### A new document can be searched at once
+
+A new document could be found only after the search model had read all of it. On a small computer that takes seconds for every file and minutes for many.
+
+- **Search finds a new document by its words as soon as it is cut into passages.** The search model reads it afterwards, while you go on. Until then the Library shows "words only for now", and an answer says when such documents were searched.
+- **A question does not wait for the reading,** and deleting a document no longer makes the others wait for the search model.
+- If the app stops midway, it resumes on restart. If you open that database in an older version, it leaves unfinished documents marked `searchable`.
+- The API field `processing_status` now includes `searchable` between `processing` and `ready`. `GET /documents/unread` lists those documents. An upload with `sync=true` normally waits for `ready`. After a deletion, it can return `searchable` before the index rebuild finishes.
+- With binary search on, or with a model that also decides where topics change, a document is read first, as before.
+
 ### More consistent passages and clearer quotes
 
 After a fresh upload, a citation could point to a different passage. The app now uses search rank to choose between equally good extra passages. It also keeps the same precision when it reuses a saved search vector.

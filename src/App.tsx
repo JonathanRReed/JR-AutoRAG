@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 
 import { WorkspaceNav, destinations, initialView, tools, type WorkspaceView as TabId } from "@/components/features/WorkspaceNav";
-import { isSearchable } from "@/components/features/DocumentScope";
+import { isSearchable, isUnread } from "@/components/features/DocumentScope";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -469,11 +469,51 @@ export function App() {
       return { ids: nextIds, missingCount: 0 };
     });
   }, []);
+  const documentPoll = useRef<AbortController | null>(null);
   const applyLoadedDocuments = (scope: ConnectionScope, loadedDocs: DocumentOut[]) => {
     if (!isCurrentScope(scope)) return;
+    documentPoll.current?.abort();
     setDocuments(loadedDocs);
     setDocumentSelection(prev => reconcileSelectedDocuments(prev, loadedDocs));
   };
+  // Not left to the next refresh: that can fail, and a list asked for before the deletion still holds the document.
+  const forgetDocument = (id: string) => {
+    documentPoll.current?.abort();
+    setDocuments(docs => docs.filter(doc => doc.id !== id));
+    setDocumentSelection(prev => reconcileSelectedDocuments(prev, prev.ids.filter(kept => kept !== id).map(kept => ({ id: kept }))));
+  };
+  useEffect(() => {
+    const processing = documents.some(doc => (doc.processing_status || doc.metadata?.processing_status) === "processing");
+    const waiting = documents.filter(isUnread).map(doc => doc.id);
+    if (!processing && !waiting.length) return;
+    const scope = currentScope();
+    const controller = new AbortController();
+    documentPoll.current = controller;
+    const { signal } = controller;
+    const current = () => !signal.aborted && isCurrentScope(scope);
+    let timer: ReturnType<typeof setTimeout>;
+    const look = async () => {
+      if (!current()) return;
+      // An answer that never ends must not be the last look.
+      const attempt = { signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]) };
+      // Processing files aren't on the unread list yet. Otherwise check IDs before fetching all the text.
+      try {
+        if (!processing) {
+          const unread = new Set(await fetchJson<string[]>(scope, "/documents/unread", attempt));
+          if (!current() || waiting.every(id => unread.has(id))) return;
+        }
+        const docs = await fetchJson<DocumentOut[]>(scope, "/documents", attempt);
+        if (current()) applyLoadedDocuments(scope, docs);
+      } catch {
+        // Keep the last known status and try again on the next poll.
+      } finally {
+        if (current()) timer = setTimeout(look, 3000);
+      }
+    };
+    timer = setTimeout(look, 3000);
+    return () => { controller.abort(); clearTimeout(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [documents]);
   const [ingestTitle, setIngestTitle] = useState("Getting Started");
   const [ingestText, setIngestText] = useState("Paste onboarding doc content here...");
   const [isSavingConfig, setIsSavingConfig] = useState(false);
@@ -513,7 +553,7 @@ export function App() {
   const [isClearingCache, setIsClearingCache] = useState(false);
   const [onboarding, setOnboarding] = useState<OnboardingState | null>(null);
   const [isSeedingDemo, setIsSeedingDemo] = useState(false);
-  const [ingestSync, setIngestSync] = useState(true);
+  const [ingestSync, setIngestSync] = useState(false);
   const [langextractProfileOverride, setLangextractProfileOverride] = useState("__global__");
   const [langextractPromptOverride, setLangextractPromptOverride] = useState("");
   const [activeTab, setActiveTab] = useState<TabId>(initialView);
@@ -765,10 +805,10 @@ export function App() {
       const doc = docs.find(item => item.id === documentId);
       if (doc) {
         const processingStatus = doc.metadata?.processing_status;
-        if (!processingStatus || processingStatus === "ready") {
+        if (isSearchable(doc)) {
           applyLoadedDocuments(scope, docs);
           if (label) {
-            setStatus(`${label} ready`);
+            setStatus(isUnread(doc) ? `${label} can be searched by its words. The search model is still reading it.` : `${label} ready`);
           }
           return;
         }
@@ -804,6 +844,7 @@ export function App() {
         throw new Error(await response.text());
       }
       if (!isCurrentScope(scope)) return;
+      forgetDocument(id);
       setStatus(`Deleted ${title}`);
       toast({ title: "Document deleted", description: title, variant: "success" });
       void refreshAll(scope);
@@ -2678,11 +2719,11 @@ export function App() {
                                     )}
                                   </div>
                                   <div className="flex flex-wrap items-center gap-2 opacity-80 transition-opacity hover:opacity-100 focus-within:opacity-100">
-                                    <span className={`rounded-full px-2 py-0.5 font-mono text-[11px] ${doc.metadata?.processing_status === "ready" ? "bg-primary/10 text-primary" :
+                                    <span className={`rounded-full px-2 py-0.5 font-mono text-[11px] ${isSearchable(doc) ? "bg-primary/10 text-primary" :
                                       doc.metadata?.processing_status === "error" ? "bg-destructive/10 text-destructive" :
                                         "bg-muted text-muted-foreground"
-                                      }`}>
-                                      {doc.metadata?.processing_status || "unknown"}
+                                      }`} title={isUnread(doc) ? "Search finds it by its words. The search model is still reading it." : undefined}>
+                                      {isUnread(doc) ? "words only for now" : doc.metadata?.processing_status || "unknown"}
                                     </span>
                                     <Button
                                       type="button"

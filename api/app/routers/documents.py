@@ -167,8 +167,9 @@ def _rebuild_index_after_delete(container: ServiceContainer) -> None:
         finally:
             # Read after the forget, whether or not it raised. A later delete moves it.
             generation = orchestrator.derived_generation
-            container.retrieval_engine.build()
+            container.retrieval_engine.build(vectors=False)
             orchestrator.take_derived_artifacts_after_rebuild(generation)
+    container.ingest.read_soon()
 
 
 def _clean_up_after_delete(
@@ -255,18 +256,17 @@ def _document_out(doc: Document, trust: TrustRecord | None, passages: int | None
     )
 
 
-def _ensure_document_read_access(document_id: str, request: Request) -> None:
+def _may_read(document_id: str, request: Request) -> bool:
     auth_enabled = get_auth().require_auth()
-    if not auth_enabled:
-        return
-    scopes = getattr(request.state, "scopes", [])
-    if "admin" in scopes:
-        return
+    if not auth_enabled or "admin" in getattr(request.state, "scopes", []):
+        return True
     default_public, _ = resolve_acl_defaults(auth_enabled)
     enforcer = get_acl_enforcer(default_public=default_public)
-    user_id = getattr(request.state, "user_id", None)
-    allowed, _ = enforcer.check_access(document_id, user_id, "read")
-    if not allowed:
+    return enforcer.check_access(document_id, getattr(request.state, "user_id", None), "read")[0]
+
+
+def _ensure_document_read_access(document_id: str, request: Request) -> None:
+    if not _may_read(document_id, request):
         raise HTTPException(status_code=403, detail="Insufficient permissions to read this document")
 
 
@@ -305,6 +305,12 @@ def list_documents(
                 doc for doc in allowed_docs if container.document_store.get(doc.id) is not None
             ]
     return [_document_out(doc, trust.get(doc.id), passages.get(doc.id)) for doc in allowed_docs]
+
+
+@router.get("/unread", response_model=list[str])
+def list_unread_documents(request: Request, container: ServiceContainer = Depends(get_container)):
+    """The ids of new documents that can be searched by keywords only, until the search model has read them."""
+    return [doc_id for doc_id in container.ingest.unread() if _may_read(doc_id, request)]
 
 
 @router.get("/{document_id}/preview", response_model=DocumentPreviewResponse)

@@ -332,8 +332,8 @@ def delete_api(tmp_path, monkeypatch):
     docs = [store.add(title="Lending rules", text=ORDINARY_TEXT), store.add(title="Renewal note", text=CLEAN_TEXT)]
     memory = ConversationMemory()
     container = SimpleNamespace(
-        document_store=store, memory=memory, retrieval_engine=SimpleNamespace(build=lambda: None, hurry=nullcontext),
-        ingest=SimpleNamespace(remove_document_artifacts=lambda doc_id=None: None),
+        document_store=store, memory=memory, retrieval_engine=SimpleNamespace(build=lambda **_: None, hurry=nullcontext),
+        ingest=SimpleNamespace(remove_document_artifacts=lambda doc_id=None: None, read_soon=lambda: None),
         orchestrator=SimpleNamespace(
             forget_derived_artifacts=lambda: None, derived_generation=0,
             take_derived_artifacts_after_rebuild=lambda generation=None: None,

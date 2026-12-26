@@ -165,7 +165,7 @@ def test_poison_index_failure_returns_error_and_leaves_nothing(
 ) -> None:
     client, container = audit_env
 
-    def broken_index(docs: object) -> None:
+    def broken_index(docs: object, vectors: bool = True) -> None:
         raise RuntimeError("index unavailable")
 
     monkeypatch.setattr(container.retrieval_engine, "index_documents", broken_index)

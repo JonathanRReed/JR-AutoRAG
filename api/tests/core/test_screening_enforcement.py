@@ -498,8 +498,11 @@ def test_langextract_is_skipped_for_flagged_text(tmp_path, monkeypatch):
     store = DocumentStore(tmp_path / "documents.db")
 
     class Indexer:
-        def index_documents(self, docs):
+        def index_documents(self, docs, vectors=True):
             pass
+
+        def has_vectors(self, _doc_id):
+            return True
 
     ingest = IngestPipeline(store, Indexer(), config_getter=lambda: AppConfig())
     sent: list[str] = []
