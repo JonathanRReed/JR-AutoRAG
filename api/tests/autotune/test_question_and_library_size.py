@@ -8,6 +8,9 @@ import re
 import pytest
 from exam_world import fill
 
+from app.core.answer_prompt import REFUSAL
+from app.core.query_mode import KEYWORDS_ONLY_MESSAGE
+
 
 class Listener:
     """Counts what a model is sent."""
@@ -21,7 +24,7 @@ class Listener:
     async def chat(self, messages, **_):
         self.letters += sum(len(str(message.get("content", ""))) for message in messages)
         self.overviews.update(re.findall(r"Record \d+ \(Overview\)", str(messages)))
-        return "The papers do not say."
+        return REFUSAL
 
 
 @pytest.mark.parametrize("raptor", [False, True])
@@ -68,11 +71,9 @@ def test_a_long_title_is_not_cut_inside_an_address(container):
     assert titles[0].endswith("(Overview)") and not any("alice" in title for title in titles)
 
 
-@pytest.mark.xfail(strict=True, reason="One-call answers give no overviews when words alone find nothing. Open.")
-@pytest.mark.parametrize("raptor", [False, True])
-def test_a_question_about_the_whole_library_gets_a_few_overviews(container, raptor):
+def test_a_question_about_the_whole_library_gets_a_few_overviews(container):
     config = container.config_store.read()
-    config.retrieval.raptor = raptor
+    config.retrieval.raptor = True
     container.apply_config(config)
     orchestrator, letters = container.orchestrator, []
     for documents in (1, 15, 90):
@@ -82,7 +83,40 @@ def test_a_question_about_the_whole_library_gets_a_few_overviews(container, rapt
         orchestrator._planner.set_provider(listener)
         # Shares no word with any document.
         result = asyncio.run(orchestrator.answer("What is this about?"))
-        assert result["answer"] == "The papers do not say."
+        # The model declined, and a search by words can't know that the documents say nothing.
+        assert result["answer"] == KEYWORDS_ONLY_MESSAGE
         assert 0 < len(listener.overviews) <= 5
         letters.append(listener.letters)
     assert letters[2] <= letters[1] * 1.3
+
+
+def test_an_answer_from_the_overviews_is_given(container):
+    config = container.config_store.read()
+    config.retrieval.raptor = True
+    container.apply_config(config)
+    fill(container, 3)
+    orchestrator = container.orchestrator
+    orchestrator.sync_derived_from_retriever()
+    orchestrator._provider = listener = Listener()
+    orchestrator._planner.set_provider(listener)
+
+    async def answer(messages, **_):
+        await Listener.chat(listener, messages)
+        return "They are records about cranes [1]."
+
+    listener.chat = answer
+    result = asyncio.run(orchestrator.answer("What is this about?"))
+    assert result["answer"].startswith("They are records about cranes") and result["sources"]
+
+
+def test_without_overviews_the_app_says_that_search_runs_without_its_model(container):
+    config = container.config_store.read()
+    config.retrieval.raptor = False
+    container.apply_config(config)
+    fill(container, 3)
+    orchestrator = container.orchestrator
+    orchestrator.sync_derived_from_retriever()
+    orchestrator._provider = listener = Listener()
+    orchestrator._planner.set_provider(listener)
+    assert asyncio.run(orchestrator.answer("What is this about?"))["answer"] == KEYWORDS_ONLY_MESSAGE
+    assert listener.letters == 0

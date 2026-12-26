@@ -2183,9 +2183,14 @@ class Orchestrator:
                 )
                 chunks.extend(chunk for chunk in extra.chunks if chunk.doc_id == doc_id)
             req.search_aborted = aborted
+            embedding_cache = [sub_query["embedding_cache"] for sub_query in sub_queries]
+            # What these searches did, not what is configured: "skipped" means no embeddings were compared.
+            req.keywords_only = bool(embedding_cache) and set(embedding_cache) == {"skipped"}
 
             overviews: list[EvidenceChunk] = []
-            if cfg.raptor and chunks:
+            # "What is this about?" shares no word with a document. If the model can't answer from the overviews
+            # either, the reply says that search runs without its model.
+            if cfg.raptor and (chunks or req.keywords_only) and not aborted:
                 try:
                     overviews = await self._retrieve_with_raptor(req.query, req.document_ids, chunks)
                 except Exception as exc:
@@ -2202,9 +2207,6 @@ class Orchestrator:
                     graph_step.status = "completed" if graph_chunks else "skipped"
             chunks = [*chunks, *overviews, *graph_chunks]
             req.redactor.register_chunks(chunks)
-            embedding_cache = [sub_query["embedding_cache"] for sub_query in sub_queries]
-            # What these searches did, not what is configured: "skipped" means no embeddings were compared.
-            req.keywords_only = bool(embedding_cache) and set(embedding_cache) == {"skipped"}
             step.details = {
                 "sub_queries": sub_queries,
                 "searches": total + len(absent),
