@@ -603,6 +603,7 @@ class HybridRetrievalEngine:
         )
         self._doc_title_tokens: dict[str, set[str]] = {}
         self._doc_chunk_indices: dict[str, list[int]] = {}
+        self._documents_without_passages: set[str] = set()
         self._chunk_heading_tokens: dict[int, set[str]] = {}
         self._doc_timestamps: dict[str, datetime] = {}
 
@@ -1026,21 +1027,29 @@ class HybridRetrievalEngine:
         return self._embedder is not None
 
     def has_document(self, doc_id: str) -> bool:
-        return doc_id in self._indexed_source_hashes
+        """A build records source hashes before it knows the passages."""
+        with self._index_lock:
+            if self._index_building or doc_id not in self._indexed_source_hashes:
+                return False
+            mapped = len(self._doc_chunk_indices) + len(self._documents_without_passages)
+            return mapped == len(self._indexed_source_hashes) and (
+                bool(self._doc_chunk_indices.get(doc_id)) or doc_id in self._documents_without_passages)
 
     def has_vectors(self, doc_id: str) -> bool:
         """False while this document is not in the index, or some of it can be found by keywords only."""
         with self._index_lock:
+            if not self.has_document(doc_id):
+                return False
             missing = self._missing()  # In rising order.
-            return doc_id in self._indexed_source_hashes and not any(
+            return not any(
                 (at := bisect_left(missing, row)) < len(missing) and missing[at] == row
                 for row in self._doc_chunk_indices.get(doc_id, []))
 
     def unread_documents(self) -> set[str]:
         """The documents that only keywords find for now, because the search model is still reading them."""
-        if self._model_state("embedding_model") not in {"indexing", "catching_up"}:
-            return set()
         with self._index_lock:
+            if self._index_building or self._model_state("embedding_model") not in {"indexing", "catching_up"}:
+                return set()
             return {self._chunks[row][0] for row in self._missing()}
 
     def finish_vectors(self, on_read: Callable[[], None] | None = None) -> bool:
@@ -1483,6 +1492,8 @@ class HybridRetrievalEngine:
             self._doc_chunk_indices.setdefault(doc_id, []).append(idx)
             places.setdefault(doc_id, {})[chunk.index] = idx
         for doc in docs:
+            if doc.id not in self._doc_chunk_indices:
+                self._documents_without_passages.add(doc.id)
             timestamp = self._extract_doc_timestamp(doc.metadata or {})
             if timestamp:
                 self._doc_timestamps[doc.id] = timestamp
@@ -1506,6 +1517,7 @@ class HybridRetrievalEngine:
                     self._heading_term_chunk_indices.setdefault(term, []).append(idx)
 
     def _forget_descriptions(self) -> None:
+        self._documents_without_passages = set()
         self._doc_title_tokens, self._title_term_doc_ids, self._doc_timestamps = {}, {}, {}
         self._doc_chunk_indices, self._chunk_heading_tokens, self._heading_term_chunk_indices = {}, {}, {}
 
@@ -2042,6 +2054,7 @@ class HybridRetrievalEngine:
         emit("chunking_documents", len(docs), len(docs))
 
         if not corpus_texts:
+            self._describe_documents(docs)
             print(
                 "HybridRetrievalEngine: No text chunks generated (all docs might be empty)."
             )

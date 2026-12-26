@@ -199,7 +199,11 @@ class IngestPipeline:
 
     def unread(self) -> list[str]:
         """The documents that can be searched by keywords only, until the search model has read them."""
-        return list(self._reading)
+        waiting = list(self._reading)
+        for doc_id in waiting:
+            if self._store.get(doc_id) is None:
+                self._reading.pop(doc_id, None)
+        return [doc_id for doc_id in waiting if doc_id in self._reading]
 
     def resume(self) -> None:
         """Finish the documents that an earlier run of the app left halfway. The start has put them into the index."""
@@ -216,11 +220,12 @@ class IngestPipeline:
                 self._on_index_updated()
         except Exception:
             logger.warning("The search model could not read every document", exc_info=True)
-            self._settle(waiting)  # Keywords find them, and /readyz says that the model failed.
-            return
+            keywords_only = True
+        else:
+            keywords_only = not self._retrieval.has_embedder
         if self._retrieval.closed:
             return  # The next start reads the rest.
-        self._settle(None if self._retrieval.has_embedder else waiting)
+        self._settle(waiting if keywords_only else None)
         # A document deleted during the reading ends it, and until the index is built again the others are not read.
         if tries < 60 and any(doc_id in self._reading for doc_id in waiting):
             again = Timer(0.5, self.read_soon, (tries + 1,))
@@ -228,15 +233,20 @@ class IngestPipeline:
             again.start()
 
     def _settle(self, doc_ids: list[str] | None = None) -> None:
-        """The documents that are read, or gone, no longer wait. With ``doc_ids``, these, read or not."""
+        """With no model, the waiting documents still need a complete keyword index."""
+        ready = self._retrieval.has_vectors if doc_ids is None else self._retrieval.has_document
         for doc_id in list(self._reading) if doc_ids is None else doc_ids:
-            if doc_ids is None and not self._retrieval.has_vectors(doc_id) and (
-                    self._retrieval.has_document(doc_id) or self._store.get(doc_id) is not None):
+            if not ready(doc_id):
+                if not self._retrieval.has_document(doc_id) and self._store.get(doc_id) is None:
+                    self._reading.pop(doc_id, None)
                 continue
-            doc = self._reading.pop(doc_id, None)
-            if doc is not None:
-                self._update_stored_metadata(doc, {
-                    "processing_status": "ready", "processed_at": datetime.now(UTC).isoformat()})
+            self._mark_ready(doc_id)
+
+    def _mark_ready(self, doc_id: str) -> None:
+        doc = self._reading.pop(doc_id, None)
+        if doc is not None:
+            self._update_stored_metadata(doc, {
+                "processing_status": "ready", "processed_at": datetime.now(UTC).isoformat()})
 
     def set_on_index_updated(self, callback: Callable[[], None] | None) -> None:
         """Register a callback invoked after newly ingested documents are indexed."""
@@ -352,16 +362,12 @@ class IngestPipeline:
                         self._on_index_updated()
                     except Exception:
                         logger.warning("on_index_updated callback failed", exc_info=True)
+                if not self._retrieval.has_vectors(doc.id):
+                    self._update_stored_metadata(doc, {"processing_status": SEARCHABLE})
                 self._reading[doc.id] = doc
-                if self._retrieval.has_vectors(doc.id):
-                    self._settle([doc.id])
-                    return
-                self._update_stored_metadata(doc, {"processing_status": SEARCHABLE})
-                if doc.id not in self._reading:  # It was read in this moment, and "ready" may have been written over.
-                    self._reading[doc.id] = doc
-                    self._settle([doc.id])
-                    return
-                if not sync:
+                if self._retrieval.has_vectors(doc.id):  # The reader may have finished during the status write.
+                    self._mark_ready(doc.id)
+                elif not sync:
                     self.read_soon()
             except Exception as exc:
                 self._update_stored_metadata(doc, {
@@ -668,8 +674,10 @@ class IngestPipeline:
     def remove_document_artifacts(self, doc_id: str | None = None) -> None:
         """Remove what ingest stored beside a deleted document, or beside every document."""
         if doc_id is None:
+            self.unread()  # Drop deleted IDs, keeping uploads that arrived after the delete.
             self._langextract.delete_all_artifacts()
         else:
+            self._reading.pop(doc_id, None)
             self._langextract.delete_artifact(doc_id)
 
     def _update_stored_metadata(self, doc, fields: dict[str, str]) -> None:

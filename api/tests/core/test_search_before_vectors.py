@@ -493,3 +493,72 @@ def test_complete_index_matches_main_scores_and_order(store):
         hits = asyncio.run(engine.query(question))
         assert [hit.document.title for hit in hits] == list(order)
         assert [float(hit.score).hex() for hit in hits] == scores
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_no_settlement_during_a_rebuild_or_with_a_missing_passage_map(store, upload, force):
+    engine, pipeline = upload.engine, upload.pipeline
+    doc = store.add(title="Boat", text="The boat sails at noon.", metadata={"processing_status": "searchable"})
+    pipeline._reading[doc.id] = doc
+
+    def check():
+        pipeline._settle([doc.id] if force else None)
+        assert pipeline.unread() == [doc.id]
+        assert store.get(doc.id).metadata["processing_status"] == "searchable"
+        assert not engine.has_vectors(doc.id)
+
+    def progress(stage, current, *args):
+        if stage == "building_sparse_index" and current == 0:
+            check()
+
+    engine.build(vectors=False, on_progress=progress)
+    engine.finish_vectors()
+    with engine._mutating_index():
+        check()
+    rows = engine._doc_chunk_indices.pop(doc.id)
+    check()
+    engine._doc_chunk_indices[doc.id] = rows
+    pipeline._settle()
+    assert not pipeline.unread()
+
+
+def test_blank_documents_do_not_make_the_passage_map_incomplete(store):
+    engine = engine_for(store)
+    blank = store.add(title="Blank", text=" ")
+    engine.build()
+    assert engine.has_vectors(blank.id)
+    boat = store.add(title="Boat", text="The boat sails at noon.")
+    engine.index_documents([boat])
+    assert engine.has_vectors(boat.id) and engine.has_vectors(blank.id)
+    engine._doc_chunk_indices.clear()
+    assert not engine.has_vectors(blank.id)
+
+
+def test_deleted_ids_leave_unread_while_the_model_is_busy(store, upload):
+    model = upload.engine._embedder
+    model.go.clear()
+    try:
+        gone = upload.pipeline.ingest_text("Tram", "The tram stops beside the market.")
+        assert model.started.wait(5)
+        store.delete(gone.document_id)
+        upload.engine.build(vectors=False)
+        assert not upload.pipeline.unread()
+        assert gone.document_id not in upload.pipeline._reading
+    finally:
+        model.go.set()
+        ingest._READING_EXECUTOR.submit(int).result(5)
+
+
+def test_an_encode_error_after_close_leaves_the_upload_for_next_start(upload):
+    model = upload.engine._embedder
+    model.go.clear()
+    model.broken = True
+    try:
+        waiting = upload.pipeline.ingest_text("Boat", "The boat sails at noon.")
+        assert model.started.wait(5)
+        upload.engine.close()
+    finally:
+        model.go.set()
+        ingest._READING_EXECUTOR.submit(int).result(5)
+    assert upload.status(waiting) == "searchable"
+    assert upload.pipeline.unread() == [waiting.document_id]
