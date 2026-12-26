@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 
-import { formatSourceScore } from "./utils";
+import { countOf, formatSourceScore } from "./utils";
+
+test("counts one thing and several", () => {
+  expect([1, 2].map(n => countOf(n, "chunk"))).toEqual(["1 chunk", "2 chunks"]);
+});
 
 describe("formatSourceScore", () => {
   test("shows a score between 0 and 1 as a percentage", () => {

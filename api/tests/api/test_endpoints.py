@@ -393,6 +393,15 @@ def test_document_ingest_query_and_evaluation(client: TestClient) -> None:
     assert eval_data["average_coverage"] >= 0
 
 
+def test_the_document_list_counts_the_passages_in_the_index(client):
+    ids = [client.post("/documents/text", json={"title": title, "text": text}).json()["document_id"]
+           for title, text in (("Short", "The crane stands on the quay."), ("Long", "The lamp is lit at dusk by the keeper. " * 60))]
+    engine = app.dependency_overrides[get_container]().retrieval_engine
+    listed = {doc["id"]: doc["chunk_count"] for doc in client.get("/documents").json()}
+    assert listed[ids[0]] == 1 < listed[ids[1]]
+    assert sum(listed.values()) == len(engine.get_chunk_records())
+
+
 def test_onboarding_scope_resolution_is_method_specific() -> None:
     assert _resolve_required_scope("/onboarding", "GET") == "read"
     assert _resolve_required_scope("/onboarding/demo/seed", "POST") == "write"

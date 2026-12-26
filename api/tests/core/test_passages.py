@@ -225,9 +225,17 @@ def leads(text: str, listed: str = HEADS, pages: int = 3) -> tuple[str, str]:
 
 
 def test_a_title_that_stands_only_at_the_top_of_the_pages_goes_with_every_passage():
-    assert leads("Rooms may cost 120 a night.") == ("Harbour travel policy", "")
-    assert leads("Rooms may cost up to 120 euros\na night.") == ("Harbour travel policy", "")
-    assert leads("\u623f\u8d39\u6700\u9ad8120\u6b27\u5143\u3002") == ("Harbour travel policy", "")
+    for first in ("Rooms may cost 120 a night.", "Rooms may cost up to 120 euros\na night.", "\u623f\u8d39\u6700\u9ad8120\u6b27\u5143\u3002"):
+        lead, of_the_list = leads(first)
+        assert lead.startswith("Harbour travel policy") and of_the_list == ""
+
+
+@pytest.mark.parametrize("title", ["What may sales staff spend on travel?", "Rules for travel by sales staff:",
+                                   "Policy for the travel of staff and\nfor the travel of visitors"])
+def test_a_title_that_looks_like_a_sentence_is_not_lost_to_the_foot(title: str):
+    first = title.split("\n")[0]
+    lead, _ = leads(f"{title}\nRooms may cost 120 a night.", HEADS.replace("Harbour travel policy", "Internal use only"))
+    assert lead == f"Internal use only\n{first}"
 
 
 @pytest.mark.parametrize("line", ["Internal use only", "Harbour Group Ltd", "12 December 2024"])

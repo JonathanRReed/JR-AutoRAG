@@ -306,7 +306,7 @@ export type DocumentOut = {
     trust_level?: TrustLevel;
     content_sha256?: string;
     created_at?: string;
-    chunk_count?: number;
+    chunk_count?: number | null;
     processing_status?: string;
     processing_error?: string;
 };

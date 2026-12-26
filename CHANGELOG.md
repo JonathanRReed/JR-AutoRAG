@@ -11,6 +11,10 @@ Tesseract stays the reader of scanned pages. If you use Darkline, **Settings > R
 - **It is slower.** On a computer with two processors a page took 12 to 54 seconds, against 5 to 22 with Tesseract, and it needs about 1.3 GB of memory while it reads. If a long file would not be finished in time, Tesseract reads the pages that are left.
 - **Tesseract stays behind it.** It takes a page that Darkline can't read, and every page while the models are missing or changed.
 
+### The Library shows how many passages a document has
+
+It said "0 chunks" for every document once the page was loaded again, because the document list never sent the number. It does now. While a document is not in the index yet, it shows no number.
+
 ### Adding a file no longer gets slower as the library grows
 
 For every added file the app built the word index of the whole library again and wrote all of it to disk.

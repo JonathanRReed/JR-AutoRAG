@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
@@ -242,7 +243,7 @@ def _record_ingest(request: Request, result, existing: Document | None, *, sourc
     })
 
 
-def _document_out(doc: Document, trust: TrustRecord | None) -> DocumentOut:
+def _document_out(doc: Document, trust: TrustRecord | None, passages: int | None) -> DocumentOut:
     return DocumentOut(
         id=doc.id,
         title=doc.title,
@@ -250,6 +251,7 @@ def _document_out(doc: Document, trust: TrustRecord | None) -> DocumentOut:
         metadata=doc.metadata,
         trust_level=effective_trust(doc, trust),
         content_sha256=content_sha256(doc.text),
+        chunk_count=passages,
     )
 
 
@@ -278,13 +280,14 @@ def list_documents(
     docs = container.document_store.list()
     trust_records = getattr(container.document_store, "trust_records", None)
     trust = trust_records() if trust_records is not None else {}
+    passages = Counter(doc_id for doc_id, _ in container.retrieval_engine.get_chunk_records())
     auth_enabled = get_auth().require_auth()
     if not auth_enabled:
-        return [_document_out(doc, trust.get(doc.id)) for doc in docs]
+        return [_document_out(doc, trust.get(doc.id), passages.get(doc.id)) for doc in docs]
 
     scopes = getattr(request.state, "scopes", [])
     if "admin" in scopes:
-        return [_document_out(doc, trust.get(doc.id)) for doc in docs]
+        return [_document_out(doc, trust.get(doc.id), passages.get(doc.id)) for doc in docs]
 
     default_public, _ = resolve_acl_defaults(auth_enabled)
     enforcer = get_acl_enforcer(default_public=default_public)
@@ -301,7 +304,7 @@ def list_documents(
             allowed_docs = [
                 doc for doc in allowed_docs if container.document_store.get(doc.id) is not None
             ]
-    return [_document_out(doc, trust.get(doc.id)) for doc in allowed_docs]
+    return [_document_out(doc, trust.get(doc.id), passages.get(doc.id)) for doc in allowed_docs]
 
 
 @router.get("/{document_id}/preview", response_model=DocumentPreviewResponse)

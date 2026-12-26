@@ -287,6 +287,9 @@ def test_a_note_under_a_table_stays_a_sentence():
 
 @pytest.mark.parametrize(("total", "at"), [
     (("Total amount due with every tax", "990"), (0, 240)),
+    (("Total amount due with every tax", "286.00 EUR"), (0, 240)),
+    (("Total amount due with every tax", "286,00 \u20ac"), (0, 240)),
+    (("Total amount due with every tax", "286 euros"), (0, 240)),
     (("Total", "15,116,204", "15,372,318", "15,788,422", "16,004,501"), (0, 60, 118, 176, 234)),
 ])
 def test_a_row_of_totals_stays_in_the_table(total: tuple, at: tuple):
