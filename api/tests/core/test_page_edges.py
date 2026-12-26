@@ -247,6 +247,36 @@ def test_the_heads_of_chapters_and_of_two_documents_in_one_file_name_none_of_it(
         assert list_of_edges(set_edges_apart(pages), 6)[1] == ""
 
 
+def test_left_and_right_pages_may_have_their_own_head():
+    def head(*lines: str) -> str:
+        return list_of_edges(set_edges_apart([page(n, (40, line), *body()) if line else page(n, *body())
+                                              for n, line in enumerate(lines, 1)]), len(lines))[1]
+
+    assert head(*["Acme travel policy", "Rules for staff"] * 3) == "Acme travel policy\nRules for staff"
+    assert head("Rules for staff", "Acme travel policy", "Rules for staff", "Acme travel policy", "Rules for staff") == "Rules for staff\nAcme travel policy"
+    assert head("", "Acme travel policy", "", "Acme travel policy", "") == "Acme travel policy"
+    # The names of chapters on the right pages say nothing about the whole.
+    assert head("Rooms", "Acme policy", "Rooms", "Acme policy", "Meals", "Acme policy", "Meals", "Acme policy") == "Acme policy"
+
+
+def test_page_ranges_in_a_text_take_no_memory():
+    def head(pages: str, count: int = 2) -> str:
+        return list_of_edges(f"Body.\n\n{EDGE_LIST_TITLE}\n\n{pages}:\nAcme travel policy", count)[1]
+
+    started = time.monotonic()
+    assert head("Pages 1-999999999") == "Acme travel policy"
+    assert head("Pages 3-999999999") == head("Pages 5-2") == head("Pages 0-0") == ""
+    assert head("Pages " + "1-2000, " * 50_000 + "1-2000", 2000) == "Acme travel policy"
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("line", ["Page {n} sur {c}", "Pagina {n} di {c}", "Pagina {n} van {c}", "P\u00e1g. {n} de {c}", "Side {n} af {c}",
+                                  "Sida {n} av {c}", "Seite {n} von {c}"])
+def test_page_numbers_of_other_languages_are_no_part_of_the_head(line: str):
+    pages = [page(n, (40, f"Acme 7 seas   {line.format(n=n, c=4)}"), *body()) for n in range(1, 5)]
+    assert list_of_edges(set_edges_apart(pages), 4)[1] == "Acme 7 seas"
+
+
 def test_a_head_that_the_reader_gives_on_the_first_page_only_is_listed_with_all_its_pages():
     pages = [page(n, (40, "Harbour travel policy"), *body()) for n in range(1, 5)]
     for later in pages[1:]:

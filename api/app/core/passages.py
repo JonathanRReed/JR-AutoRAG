@@ -76,10 +76,12 @@ def _parts(doc: Document) -> list[tuple[int, int, str, Any]]:
     about = title
     if head:
         # The first heading may be that of a section. The line at the top of the pages is often the only one that says
-        # what the document is. Without a heading the title is only the first line, which may be any sentence.
-        if _opens_with_text(doc.text) and not (hash_headings and _HASH_HEADING.search(doc.text, 0, edges)):
-            title, about = head, ""  # The list holds the head itself.
-        elif pages != "1":
+        # what the document is, but it may also be "Internal use only". Without a heading the title is only the first
+        # line, which may be any sentence. That one goes along too: a title can end in "?" or go on below.
+        opens_with_text = _opens_with_text(doc.text) and not (hash_headings and _HASH_HEADING.search(doc.text, 0, edges))
+        if opens_with_text:
+            about = ""  # The list holds the head itself.
+        if opens_with_text or pages != "1":
             title = "\n".join(dict.fromkeys((head, title)))
     parts = [(0, edges, title, enricher._index_headings(doc.text[:edges], hash_headings=hash_headings))]
     return [*parts, (edges, len(doc.text), about, "")] if edges < len(doc.text) else parts
