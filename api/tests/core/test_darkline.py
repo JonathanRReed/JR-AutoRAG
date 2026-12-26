@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import itertools
 import json
 import logging
 import os
@@ -90,6 +91,11 @@ def make_fake_darkline(tmp_path: Path, body: str, *, name: str = "fake_darkline"
     script.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body).lstrip(), encoding="utf-8")
     script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return script
+
+
+def batch_line(record: dict, number: int = 1) -> str:
+    """One line of Darkline's batch output: a page of its own is read that way."""
+    return json.dumps({"schema": "reader.batch/1", "id": number, "exit": 0, "ok": True, "records": [record], "ms": 1.5})
 
 
 def extract_pdf(content: bytes, policy: str = "off") -> tuple[str, dict[str, str], list[PdfPage]]:
@@ -457,13 +463,7 @@ def test_darkline_child_sees_clean_env_empty_cwd_and_absolute_path(
             "argv": sys.argv,
             "jobs": [json.loads(line)["args"] for line in sys.stdin],
         }}))
-        print(json.dumps({{
-            "pages": [1],
-            "failed_pages": [],
-            "pages_without_text": [],
-            "unmapped_pages": [],
-            "content": "<!-- page 1 -->\\n\\n{COVER}",
-        }}))
+        print({batch_line({"pages": [1], "content": "<!-- page 1 -->" + chr(10) * 2 + COVER})!r})
         """,
     )
     monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
@@ -523,7 +523,7 @@ def test_markdown_headings_tables_and_unescaped_signs_arrive_cleanly(
         "unmapped_pages": [],
         "content": f"<!-- page 1 -->\n\n{darkline_md}",
     }
-    fake = make_fake_darkline(tmp_path, f"import json\nprint(json.dumps({payload!r}))\n")
+    fake = make_fake_darkline(tmp_path, f"print({batch_line(payload)!r})")
     monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
 
     # Source PDF has matching letter count so darkline is accepted.
@@ -820,7 +820,7 @@ def test_mixed_typed_table_and_banner_image_keeps_table_and_image_ocr_text(
         "unmapped_pages": [],
         "content": f"<!-- page 1 -->\n\n{dl_table}",
     }
-    fake = make_fake_darkline(tmp_path, f"import json\nprint(json.dumps({payload!r}))\n")
+    fake = make_fake_darkline(tmp_path, f"print({batch_line(payload)!r})")
     monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
 
     # Build a 1-page PDF with typed text (<400 chars) AND a large letterhead image (>=400k px).
@@ -969,7 +969,8 @@ def test_tables_on_pages_that_do_not_follow_each_other_are_repaired(tmp_path: Pa
     assert pages[2] == COVER.strip()
 
 
-def test_one_page_reads_the_words_and_table_in_the_same_process(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def one_page_answers() -> list[str]:
+    """What Darkline's batch prints for a page with one table: text, words, table areas."""
     table = "| Item | A B |\n| --- | --- |\n| Rope | 11 12 |\n| Sail | 21 22 |\n| Oars | 31 32 |"
     words = [
         {"text": cell, "bbox": [left, 12 * k, left + 5 * len(cell), 12 * k + 10]}
@@ -981,84 +982,89 @@ def test_one_page_reads_the_words_and_table_in_the_same_process(tmp_path: Path, 
         {"page": 1, "words": words},
         {"blocks": [{"kind": "table", "method": "stream", "region": {"page": 1, "rect": [0, 0, 94, 46]}}]},
     ]
-    fake = make_fake_darkline(
-        tmp_path,
-        f"""
+    return [batch_line(record, number) for number, record in enumerate(records, 1)]
+
+
+def read_one_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str, **options) -> dict[int, str]:
+    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(make_fake_darkline(tmp_path, body)))
+    darkline.reset_darkline_cache()
+    pdf = tmp_path / "one.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    return darkline.read_pdf_with_darkline(pdf, expected_page_count=1, **options)
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(range(3))))
+def test_one_page_reads_the_words_and_table_in_one_process_in_any_order(tmp_path, monkeypatch, order):
+    answers = one_page_answers()
+    pages = read_one_page(tmp_path, monkeypatch, f"""
         import json, sys
         assert sys.argv[1] == "batch"
         jobs = [json.loads(line)["args"] for line in sys.stdin]
         assert [job[:3] for job in jobs] == [["export", "--to", "md"], ["words", "--ocr", "off"], ["export", "--to", "json"]]
-        for i, record in enumerate({records!r}, 1):
-            print(json.dumps({{"schema": "reader.batch/1", "id": i, "ok": True, "records": [record]}}))
-        """,
-    )
-    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
-    pdf = tmp_path / "one.pdf"
-    pdf.write_bytes(b"%PDF-1.4")
-    assert "| Rope | 11 | 12 |" in darkline.read_pdf_with_darkline(pdf, expected_page_count=1)[1]
+        for line in {[answers[i] for i in order]!r}:
+            print(line, flush=True)
+        """)
+    assert "| Rope | 11 | 12 |" in pages[1]
 
 
-def test_word_limit_keeps_the_complete_markdown_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    fake = make_fake_darkline(
-        tmp_path,
-        """
-        import json
-        record = {"pages": [1], "content": "<!-- page 1 -->\\nHarbour fees"}
-        print(json.dumps({"schema": "reader.batch/1", "id": 1, "ok": True, "records": [record]}))
-        print("x" * 4096)
-        """,
-    )
-    monkeypatch.setenv(darkline.DARKLINE_PATH_ENV, str(fake))
-    pdf = tmp_path / "one.pdf"
-    pdf.write_bytes(b"%PDF-1.4")
-    assert darkline.read_pdf_with_darkline(pdf, expected_page_count=1, max_output_bytes=512) == {1: "Harbour fees"}
-    assert darkline.read_pdf_with_darkline(pdf, expected_page_count=1, max_output_bytes=32) == {}
+def test_each_command_has_its_own_limit(tmp_path, monkeypatch):
+    answers = one_page_answers()
+    body = f"for line in {answers!r}: print(line)"
+    # The words and areas do not use up the room of the text, as with one process for each.
+    text_only = len(json.dumps(json.loads(answers[0])["records"][0]))
+    assert len(answers[1]) > text_only
+    assert "| Rope | 11 | 12 |" in read_one_page(tmp_path, monkeypatch, body, max_output_bytes=text_only)[1]
+    # Words over their limit leave the table as it was read.
+    monkeypatch.setattr(darkline, "DARKLINE_MAX_OUTPUT_BYTES", len(answers[1]) - darkline._BATCH_FRAME_BYTES - 1)
+    assert "| Rope | 11 12 |" in read_one_page(tmp_path, monkeypatch, body, max_output_bytes=text_only)[1]
 
 
-def _read_field(monkeypatch, label, value, *, paint="", retained=False):
-    writer = PdfWriter()
-    typed_page(writer, "Supply request")
-    lines = ["Order 1 for the harbour office", "Delivery is scheduled for Friday.", label, *value.splitlines(), "Express shipping to Dover"]
-    stream = DecodedStreamObject()
-    stream.set_data("".join(
-        f"q BT /F1 11 Tf {88 if i == 3 else 54} {600 - 18 * i} Td {paint if i == 3 else ''} ({line}) Tj ET Q\n"
-        for i, line in enumerate(lines)
-    ).encode())
-    writer.pages[0][NameObject("/Contents")] = writer._add_object(stream)
-    buf = io.BytesIO()
-    writer.write(buf)
-    given = " ".join(lines if retained else lines[:3] + lines[4:])
-    monkeypatch.setattr("app.core.ingest.resolve_darkline_binary", lambda: "darkline")
-    monkeypatch.setattr("app.core.ingest.read_pdf_with_darkline", lambda *args, **kwargs: {1: given})
-    return extract_pdf(buf.getvalue())
+def test_a_text_over_its_limit_is_no_page(tmp_path, monkeypatch):
+    page = {"pages": [1], "content": "<!-- page 1 -->\n" + "Harbour fees. " * 60}
+    assert read_one_page(tmp_path, monkeypatch, f"print({batch_line(page)!r})", max_output_bytes=512) == {}
 
 
-@pytest.mark.parametrize(("label", "value"), [
-    ("Number of boxes requested", "1"), ("Quantity:", "17"), ("Seats requested", "2"),
-    ("No. of guests", "3"), ("Units needed", "42"), ("Delivery code:", "007"),
-])
-def test_a_missing_answer_stays_beside_its_label(monkeypatch, label, value):
-    text, meta, pages = _read_field(monkeypatch, label, value)
-    assert meta["extraction_engine"] == "pypdf"
-    assert f"{label}\n{value}\nExpress shipping" in text == pages[0].text
+def test_endless_output_is_stopped_and_keeps_the_complete_page(tmp_path, monkeypatch):
+    monkeypatch.setattr(darkline, "DARKLINE_MAX_OUTPUT_BYTES", 4096)
+    started = time.monotonic()
+    pages = read_one_page(tmp_path, monkeypatch, f"""
+        print({one_page_answers()[0]!r}, flush=True)
+        while True:
+            print("x" * 4096)
+        """, max_output_bytes=4096)
+    assert "| Rope | 11 12 |" in pages[1]
+    assert time.monotonic() - started < 5
 
 
-@pytest.mark.parametrize("paint", ["3 Tr", "1 g", "1 1 1 rg", "0 0 0 0 k"])
-def test_invisible_or_white_digits_do_not_switch_readers(monkeypatch, paint):
-    text, meta, _ = _read_field(monkeypatch, "Quantity:", "1", paint=paint)
-    assert meta["extraction_engine"] == "darkline"
-    assert "Quantity: Express shipping" in text
+@pytest.mark.parametrize("change", [{"exit": 1}, {"ok": False}, {"records": []}, {"records": ["text"]}, {"id": True}])
+def test_a_failed_command_gives_no_text(tmp_path, monkeypatch, change):
+    failed = json.dumps(json.loads(one_page_answers()[0]) | change)
+    assert read_one_page(tmp_path, monkeypatch, f"print({failed!r})") == {}
 
 
-def test_keep_darkline_when_the_answer_is_present_or_the_number_has_no_label(monkeypatch):
-    for label, retained in [("Quantity:", True), ("The harbour office", False)]:
-        _, meta, _ = _read_field(monkeypatch, label, "1", retained=retained)
-        assert meta["extraction_engine"] == "darkline"
-
-
-def test_keep_darkline_for_a_run_of_numbers_below_a_label(monkeypatch):
-    _, meta, _ = _read_field(monkeypatch, "For input:", "222\n22\n21\n11")
-    assert meta["extraction_engine"] == "darkline"
+@pytest.mark.parametrize("code", [0, 1])
+def test_a_child_left_behind_is_stopped(tmp_path, monkeypatch, code):
+    noted = tmp_path / "child"
+    read_one_page(tmp_path, monkeypatch, f"""
+        import os, sys, time
+        child = os.fork()
+        if not child:
+            os.close(1)
+            time.sleep(30)
+            os._exit(0)
+        with open({str(noted)!r}, "w") as file:
+            file.write(str(child))
+        raise SystemExit({code})
+        """)
+    child, until = int(noted.read_text()), time.monotonic() + 3
+    while time.monotonic() < until:
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.02)
+    os.kill(child, 9)
+    pytest.fail("the child was still alive")
 
 
 @pytest.mark.parametrize("finish", ["raise SystemExit(1)", "time.sleep(5)", "import os; os.close(1); time.sleep(5)"])

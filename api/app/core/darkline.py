@@ -21,7 +21,7 @@ import time
 import unicodedata
 from collections import Counter
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +48,8 @@ _READ_ARGUMENTS = (
 _WORDS_ARGUMENTS = ("words", "--ocr", "off", "--json", "--pages")
 _AREAS_ARGUMENTS = ("export", "--to", "json", "--ocr", "off", "--images", "none", "--no-cache", "--pages")
 _BATCH_ARGUMENTS = ("batch", "--jobs", "3", "--threads", "3")
+_PAGE_TEXT, _PAGE_WORDS, _PAGE_AREAS = 1, 2, 3  # The commands of a batch, by the number it gives them.
+_BATCH_FRAME_BYTES = 256  # What a batch puts around each answer: number, exit code, time.
 _PAGES_AT_A_TIME = 40
 _MOST_SECONDS_FOR_TABLES = 10.0
 
@@ -362,8 +364,32 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
 
 @dataclass
 class _PageBatch:
+    """The answers for a one-page file. Each complete line counts by its number, whatever came before it or follows."""
+
     until: float
-    markdown: dict[str, Any] | None = None
+    limits: dict[int, int]
+    answers: dict[int, dict[str, Any]] = field(default_factory=dict)  # An empty one: that command failed.
+    _line: bytearray = field(default_factory=bytearray)
+
+    @property
+    def most_bytes(self) -> int:
+        return sum(limit + _BATCH_FRAME_BYTES for limit in self.limits.values())
+
+    def take(self, data: bytes) -> None:
+        first, *more = data.split(b"\n")
+        self._line += first
+        for part in more:
+            self._keep(bytes(self._line))
+            self._line = bytearray(part)
+
+    def _keep(self, line: bytes) -> None:
+        number, answer = _batch_answer(line)
+        if number not in self.limits or number in self.answers:
+            return
+        self.answers[number] = answer if len(line) <= self.limits[number] + _BATCH_FRAME_BYTES else {}
+        if number == _PAGE_TEXT:
+            # The other answers share the table budget with Python's repair work.
+            self.until = min(self.until, time.monotonic() + _MOST_SECONDS_FOR_TABLES)
 
 
 def _run_darkline_process(
@@ -415,7 +441,6 @@ def _run_darkline_process(
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not selector.select(timeout=remaining):
-                    _kill_process_tree(proc)
                     logger.warning("Darkline timed out; %s", instead)
                     return None
                 try:
@@ -425,16 +450,17 @@ def _run_darkline_process(
                 if not data:
                     break
                 chunk = data[:max_output_bytes - total]
-                chunks.append(chunk)
-                if batch and batch.markdown is None and b"\n" in chunk:
-                    # The remaining records share the table budget with Python's repair work.
-                    deadline = batch.until = min(deadline, time.monotonic() + _MOST_SECONDS_FOR_TABLES)
-                    batch.markdown = _batch_record(b"".join(chunks).partition(b"\n")[0], 1)
-                    if batch.markdown:
-                        instead = "tables stay as read"
+                if batch:
+                    batch.take(chunk)
+                    if _PAGE_TEXT in batch.answers:
+                        if not batch.answers[_PAGE_TEXT]:
+                            logger.warning("Darkline could not read the page; %s", instead)
+                            return None
+                        deadline, instead = batch.until, "tables stay as read"
+                else:
+                    chunks.append(chunk)
                 total += len(data)
                 if total > max_output_bytes:
-                    _kill_process_tree(proc)
                     logger.warning(
                         "Darkline output exceeded %d bytes; %s",
                         max_output_bytes,
@@ -446,7 +472,6 @@ def _run_darkline_process(
             try:
                 returncode = proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
-                _kill_process_tree(proc)
                 logger.warning("Darkline timed out; %s", instead)
                 return None
 
@@ -455,8 +480,6 @@ def _run_darkline_process(
                 return None
             return b"".join(chunks)
         except Exception as exc:
-            if proc is not None and proc.poll() is None:
-                _kill_process_tree(proc)
             logger.warning("Darkline failed (%s); %s", type(exc).__name__, instead)
             return None
         finally:
@@ -465,8 +488,7 @@ def _run_darkline_process(
             if proc is not None:
                 if proc.stdout is not None:
                     proc.stdout.close()
-                if proc.poll() is None:
-                    _kill_process_tree(proc)
+                _kill_process_tree(proc)  # Also when it has ended: it can leave a child behind.
 
 
 def _int_page_list(value: Any) -> list[int] | None:
@@ -760,17 +782,17 @@ def _effective_timeout(timeout: float | None) -> float:
     return DARKLINE_DEFAULT_TIMEOUT_SECONDS
 
 
-def _batch_record(line: bytes, number: int) -> dict[str, Any]:
-    """Each single-page command returns one record, in input order."""
+def _batch_answer(line: bytes) -> tuple[int, dict[str, Any]]:
+    """The number of the command and its one record, which is empty when the command failed. (0, {}) for any other line."""
     try:
         job = json.loads(line)
-        if job["schema"] == "reader.batch/1" and job["id"] == number and job["ok"] is True:
-            record, = job["records"]
-            if isinstance(record, dict):
-                return record
+        if job["schema"] != "reader.batch/1" or type(job["id"]) is not int:
+            return 0, {}
     except (ValueError, KeyError, TypeError, RecursionError):
-        pass
-    return {}
+        return 0, {}
+    records = job.get("records")
+    good = job.get("ok") is True and job.get("exit", 0) == 0 and isinstance(records, list) and len(records) == 1
+    return job["id"], records[0] if good and isinstance(records[0], dict) else {}
 
 
 def read_pdf_with_darkline(
@@ -790,20 +812,22 @@ def read_pdf_with_darkline(
         return {}
     started = time.monotonic()
     # For one page the range of each command is already known. Larger files need bounded batches.
-    batch = _PageBatch(started + effective_timeout) if expected_page_count == 1 else None
+    batch = _PageBatch(started + effective_timeout, {
+        _PAGE_TEXT: max_output_bytes, _PAGE_WORDS: DARKLINE_MAX_OUTPUT_BYTES, _PAGE_AREAS: DARKLINE_MAX_OUTPUT_BYTES,
+    }) if expected_page_count == 1 else None
     raw = _run_darkline_process(
         binary,
         pdf_path,
         timeout=effective_timeout,
-        max_output_bytes=max_output_bytes,
+        max_output_bytes=batch.most_bytes if batch else max_output_bytes,
         batch=batch,
     )
-    # A later record can fail after the complete Markdown record arrived.
-    payload = batch.markdown if batch and batch.markdown else raw
-    if payload is None:
+    # The page counts once its answer is complete, also if the process failed later.
+    payload = batch.answers.get(_PAGE_TEXT) if batch else raw
+    if not payload and raw is None:
         return {}
     parsed = parse_darkline_json(
-        payload,
+        payload or b"",
         expected_page_count=expected_page_count,
         unmapped_out=unmapped_out,
     )
@@ -813,14 +837,11 @@ def read_pdf_with_darkline(
     if batch:
         from .page_tables import parse_table_areas, parse_words, repair_page_tables
 
-        if not raw or not batch.markdown or not parsed or time.monotonic() >= batch.until:
+        words = batch.answers.get(_PAGE_WORDS)
+        if not words or not parsed or time.monotonic() >= batch.until:
             return parsed
-        records = raw.split(b"\n", 3)
-        if len(records) < 3:
-            return parsed
-        words = parse_words(_batch_record(records[1], 2))
-        areas = parse_table_areas(_batch_record(records[2], 3)) if re.search(r"^\|", parsed[1], re.MULTILINE) else {}
-        return repair_page_tables(parsed, words, areas, until=batch.until)
+        areas = batch.answers.get(_PAGE_AREAS) if re.search(r"^\|", parsed[1], re.MULTILINE) else None
+        return repair_page_tables(parsed, parse_words(words), parse_table_areas(areas or {}), until=batch.until)
     until = min(started + effective_timeout, time.monotonic() + _MOST_SECONDS_FOR_TABLES)
     return _with_repaired_tables(binary, pdf_path, parsed, until)
 
