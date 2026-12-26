@@ -233,6 +233,18 @@ class _IndexChangedDuringQuery(RuntimeError):
     """Abort ordinal ranking when its source index has changed."""
 
 
+@dataclass
+class QuestionSearch:
+    """Shared by one answer's searches, including parallel steps, corrections and retries."""
+
+    allow_keyword_fallback: bool
+    error: Exception | None = None
+    used_model: bool = False
+
+
+question_search: ContextVar[QuestionSearch | None] = ContextVar("question_search", default=None)
+
+
 # What a person reads in /readyz, by model state. No names or paths: that endpoint is public.
 MODEL_MESSAGES = {
     "embedding_model": {
@@ -2846,12 +2858,33 @@ class HybridRetrievalEngine:
             return encode_query(embedder, [query], convert_to_numpy=True)[0]
         except _IndexChangedDuringQuery:
             raise
-        except httpx.HTTPError as exc:
-            logging.getLogger(__name__).warning("Question embedding failed: %s", type(exc).__name__)
-        except Exception:
-            logging.getLogger(__name__).exception("Could not encode the question")
+        except Exception as exc:
+            search = question_search.get()
+            if search is None:
+                raise
+            search.error = exc
+            if not search.allow_keyword_fallback:
+                raise
+            if isinstance(exc, httpx.HTTPError):
+                logging.getLogger(__name__).warning("Question embedding failed: %s", type(exc).__name__)
+            else:
+                logging.getLogger(__name__).exception("Could not encode the question")
         self._last_cache = {"embedding_cache": "failed"}
         return None
+
+    def _note_question_search(self) -> None:
+        search = question_search.get()
+        if search is not None and self._last_cache.get("embedding_cache") in {"hit", "miss"}:
+            search.used_model = True
+
+    def _use_dense(self, routing_params: dict[str, Any] | None) -> bool:
+        # Automatic weights can otherwise turn a deliberate keyword search back into a hybrid one.
+        params = routing_params or {}
+        if self._config.dense_weight <= 0:
+            return False
+        if "dense_weight" in params:
+            return float(params["dense_weight"] or 0) > 0
+        return float(params.get("sparse_weight") or 0) < 1
 
     def _dense_search(
         self, query: str, top_k: int, allowed_indices: set[int] | None = None,
@@ -3168,7 +3201,7 @@ class HybridRetrievalEngine:
 
     @staticmethod
     def _with_unread(
-        dense: list[tuple[int, float]], sparse: list[tuple[int, float]], unread: set[int],
+        dense: list[tuple[int, float]], sparse: list[tuple[int, float]], unread: set[int], top_k: int,
     ) -> list[tuple[int, float]]:
         """The dense results, with each passage the model has not read yet at the place that keywords give it.
 
@@ -3179,7 +3212,7 @@ class HybridRetrievalEngine:
             if row in unread:
                 place = min(place, len(ranked))
                 ranked.insert(place, (row, ranked[min(place, len(ranked) - 1)][1]))
-        return ranked[:max(len(dense), len(sparse))]
+        return ranked[:top_k]
 
     def _reciprocal_rank_fusion(
         self,
@@ -3577,6 +3610,7 @@ class HybridRetrievalEngine:
                     results = await self._query_once(text, top_k, document_ids, routing_params, on_progress)
                 if attempt:
                     self._last_cache["index_changed"] = "retrieval_retried"
+                self._note_question_search()
                 return results
             except _IndexChangedDuringQuery:
                 if attempt:
@@ -3668,12 +3702,10 @@ class HybridRetrievalEngine:
             if on_progress:
                 on_progress(msg, val)
 
-        if top_k <= 0:
-            return []
-        if not self._chunks or not text.strip():
+        self._last_cache = {}
+        if top_k <= 0 or not self._chunks or not text.strip():
             return []
 
-        self._last_cache = {}
         # Inject query text for per-query weight computation
         params_with_query = dict(routing_params or {})
         params_with_query.setdefault("query", text)
@@ -3701,6 +3733,8 @@ class HybridRetrievalEngine:
         loop = asyncio.get_event_loop()
 
         async def run_dense():
+            if not self._use_dense(routing_params):
+                return [], {"embedding_cache": "skipped"}
             emit("Semantic search (dense)...", 0.1)
 
             def _dense_in_context():
@@ -3753,7 +3787,7 @@ class HybridRetrievalEngine:
             self._last_cache["literal_hits"] = literal_hits
         if unread and dense_results:
             # In a two-passage library BM25 can give every matching word zero weight.
-            dense_results = self._with_unread(dense_results, sparse_results or literal_results, unread)
+            dense_results = self._with_unread(dense_results, sparse_results or literal_results, unread, rerank_k)
 
         # Handle fallback cases
         if not dense_results and not sparse_results and not literal_results:

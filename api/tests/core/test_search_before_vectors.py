@@ -137,9 +137,9 @@ def test_while_the_model_reads_others_go_in_and_everything_is_found(tmp_path, st
 
 def test_an_unread_passage_stands_where_keywords_put_it():
     put = HybridRetrievalEngine._with_unread
-    assert put([(1, 0.9), (2, 0.5)], [(7, 3.0), (1, 2.0), (8, 1.0)], {7, 8}) == [(7, 0.9), (1, 0.9), (8, 0.5)]
-    assert put([(1, 0.9)], [(1, 3.0), (7, 2.0), (2, 1.0)], {7}) == [(1, 0.9), (7, 0.9)]
-    assert put([(1, 0.9)], [(1, 3.0)], {7}) == [(1, 0.9)]
+    assert put([(1, 0.9), (2, 0.5)], [(7, 3.0), (1, 2.0), (8, 1.0)], {7, 8}, 3) == [(7, 0.9), (1, 0.9), (8, 0.5)]
+    assert put([(1, 0.9)], [(1, 3.0), (7, 2.0), (2, 1.0)], {7}, 5) == [(1, 0.9), (7, 0.9)]
+    assert put([(1, 0.9)], [(1, 3.0)], {7}, 5) == [(1, 0.9)]
 
 
 def test_the_first_document_is_found_without_waiting_for_the_model(store):
@@ -438,10 +438,10 @@ def test_a_rejected_question_keeps_keyword_results_and_tells_the_reader(tmp_path
     remote = hybrid_retrieval.RemoteEmbeddingClient("test", "test")
     engine._embedder = remote
     with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(401))) as remote._client:
-        answer = asyncio.run(pipeline.answer("Who approves refunds?"))
+        answer = asyncio.run(pipeline.answer("Who approves refunds?", allow_keyword_fallback=True))
         assert answer["sources"][0]["title"] == "Refund policy"
         assert answer["metrics"]["keywords_only"] is True
-        assert asyncio.run(pipeline.answer("What about zebras?"))["metrics"]["keywords_only"] is True
+        assert asyncio.run(pipeline.answer("What about zebras?", allow_keyword_fallback=True))["metrics"]["keywords_only"] is True
     engine._embedder = Model()
     assert "keywords_only" not in asyncio.run(pipeline.answer("Who handles refunds?"))["metrics"]
 
@@ -460,7 +460,11 @@ def test_a_query_encode_error_is_logged_and_an_index_change_still_retries(store,
         assert (await engine.query("orchids"))[0].document.title == "A"
         assert engine.get_last_cache_info()["index_changed"] == "retrieval_retried"
 
-    asyncio.run(ask())
+    token = hybrid_retrieval.question_search.set(hybrid_retrieval.QuestionSearch(allow_keyword_fallback=True))
+    try:
+        asyncio.run(ask())
+    finally:
+        hybrid_retrieval.question_search.reset(token)
     assert "unexpected encoder error" in caplog.text
 
 
@@ -562,3 +566,170 @@ def test_an_encode_error_after_close_leaves_the_upload_for_next_start(upload):
         ingest._READING_EXECUTOR.submit(int).result(5)
     assert upload.status(waiting) == "searchable"
     assert upload.pipeline.unread() == [waiting.document_id]
+
+
+@pytest.fixture
+def refunds(tmp_path, monkeypatch):
+    pipeline = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=False)
+    pipeline._provider = FakeProvider("The finance team approves refunds [1].")
+    engine = pipeline._retrieval
+    engine._embedder = Model()
+    engine.build()
+    encode = engine._embedder.encode
+    case = SimpleNamespace(orchestrator=pipeline, retrieval_engine=engine, document_store=engine._docs,
+                           data_dir=tmp_path, calls=0, failures=100, question="Who approves refunds?")
+
+    def read(texts, **options):
+        if texts[0] != engine._docs.list()[0].text:
+            case.calls += 1
+            if case.calls <= case.failures:
+                raise RuntimeError("question failed")
+        return encode(texts, **options)
+
+    monkeypatch.setattr(engine._embedder, "encode", read)
+    return case
+
+
+@pytest.mark.parametrize("setup_id", ["current", "meaning_lean", "larger_chunks"])
+def test_a_failed_question_is_not_a_finished_trial(refunds, setup_id):
+    from app.core.autotune.exam import Exam
+    from app.core.autotune.job import Job
+    from app.core.autotune.setups import Bench, candidates
+    from app.core.autotune.store import Question
+
+    config = refunds.orchestrator._planner._config
+    setup = next(s for s in candidates(config, dense=True) if s.id == setup_id)
+    question = Question(refunds.question, "natural", "finance team", "refunds", "practice")
+    exam, bench = Exam(refunds), Bench(refunds, config)
+
+    def run():
+        return asyncio.run(exam._hits(Job("tune", 30), "run", setup, bench, [question], "Searching"))
+
+    try:
+        with pytest.raises(RuntimeError, match="question failed"):
+            run()
+        assert not exam.store.results("run", setup.id)
+        refunds.failures = 0
+        assert run()[question.id][0].title == "Refund policy"
+        assert refunds.calls == 2
+    finally:
+        exam.close()
+
+
+def test_golden_evaluation_stops_before_scoring_a_failed_question(refunds, tmp_path):
+    from app.core.golden_eval import EvalRunStore, GoldenSetEvaluator, GoldenSetStore, GoldenTestCase
+
+    evaluator = GoldenSetEvaluator(GoldenSetStore(tmp_path / "cases.json"), EvalRunStore(tmp_path / "runs.json"))
+    doc = refunds.document_store.list()[0]
+    evaluator.golden_store.create_set("policy", [GoldenTestCase(refunds.question, [doc.id])])
+    with pytest.raises(RuntimeError, match="question failed"):
+        asyncio.run(evaluator.run_batch(refunds.orchestrator, "policy"))
+    assert not evaluator.run_store.list_runs()
+    refunds.failures = 0
+    result = asyncio.run(evaluator.run_batch(refunds.orchestrator, "policy"))
+    assert result.retrieval_metrics.recall_at_k == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("recover", [False, True])
+def test_ask_counts_retries_and_never_caches_a_failed_search(refunds, monkeypatch, stream, recover):
+    import json
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.routers import query
+
+    app = FastAPI()
+    app.include_router(query.router)
+    app.dependency_overrides[query.get_container] = lambda: refunds
+    monkeypatch.setattr(query, "record_query", lambda *args: None)
+    monkeypatch.setattr(query, "_resolve_query_access", lambda *args: (None, None, None))
+    question = refunds.question
+    if recover:
+        refunds.failures = 1
+        question = "What about zebras?"
+
+    def ask():
+        response = client.post("/query/stream" if stream else "/query", json={"question": question})
+        response.raise_for_status()
+        if not stream:
+            return response.json()
+        event = json.loads(response.text.strip().splitlines()[-1].removeprefix("data: "))
+        assert event["type"] == "result"
+        return event["data"]
+
+    with TestClient(app) as client:
+        first = ask()
+        assert first["sources"][0]["title"] == "Refund policy"
+        assert first["metrics"].get("keywords_only", False) is not recover
+        assert first["metrics"]["cache_write_skipped"] == "embedding_failed"
+        if not recover:
+            key = refunds.retrieval_engine._embedding_cache_key(question)
+            assert refunds.retrieval_engine._cache_manager.embeddings.get(key) is None
+        refunds.failures = 0
+        second = ask()
+        assert second["trace_id"] != first["trace_id"] and "keywords_only" not in second["metrics"]
+        assert ask()["trace_id"] == second["trace_id"]
+
+
+@pytest.mark.parametrize("mode", ["float32", "binary_hybrid", "binary"])
+@pytest.mark.parametrize("configured", [True, False])
+def test_intentional_keyword_search_never_encodes_the_question(store, mode, configured):
+    engine = make(store)
+    engine._bq_enabled = True
+    engine.index_documents([store.add(title="A", text="Orchids bloom in March.")])
+    engine._embedder.read.clear()
+    params = {"retrieval_mode": mode}
+    if configured:
+        engine._config.dense_weight, engine._config.sparse_weight = 0, 1
+    else:
+        params.update(dense_weight=0, sparse_weight=1)
+    hits = asyncio.run(engine.query("When do orchids bloom?", routing_params=params))
+    assert hits[0].document.title == "A"
+    assert not engine._embedder.read
+
+
+def test_unread_literal_match_leaves_room_for_the_older_dense_match(store):
+    engine = engine_for(store, recency_weight=0)
+    engine._embedder.encode = lambda texts, **kw: np.array(
+        [[0.8, 0.6, 0] if "公园" in t else [1, 0, 0] for t in texts], dtype=np.float32)
+    engine.index_documents([store.add(title="A", text="The railway station has two platforms.")])
+    engine.index_documents([store.add(title="B", text="火车站在公园旁边。")], vectors=False)
+    assert titles(engine, "火车站") == ["B", "A"]
+    engine.finish_vectors()
+    assert titles(engine, "火车站") == ["A", "B"]
+
+
+@pytest.mark.parametrize("mode", ["binary_hybrid", "binary"])
+def test_only_the_interactive_question_can_fall_back_during_a_parallel_search(store, mode, monkeypatch):
+    engine = make(store)
+    engine._bq_enabled = True
+    engine.index_documents([store.add(title="A", text="Orchids bloom in March.")])
+    assert engine._bq_ready
+    params = {"retrieval_mode": mode}
+    asyncio.run(engine.query("March", routing_params=params))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("question failed")
+
+    monkeypatch.setattr(engine._embedder, "encode", fail)
+
+    async def interactive():
+        search = hybrid_retrieval.QuestionSearch(allow_keyword_fallback=True)
+        token = hybrid_retrieval.question_search.set(search)
+        try:
+            assert await engine.query("orchids", routing_params=params)
+            assert search.error and not search.used_model
+            assert await engine.query("March", routing_params=params)
+            assert search.used_model  # A cached question vector also counts.
+        finally:
+            hybrid_retrieval.question_search.reset(token)
+
+    async def compare():
+        with pytest.raises(RuntimeError, match="question failed"):
+            await engine.query("orchids", routing_params=params)
+
+    async def together():
+        await asyncio.gather(interactive(), compare())
+
+    asyncio.run(together())

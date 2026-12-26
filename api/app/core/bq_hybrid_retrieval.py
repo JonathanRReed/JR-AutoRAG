@@ -595,6 +595,10 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             self._last_cache["index_changed"] = "retrieval_aborted"
             return []
 
+        if not self._use_dense(routing_params):
+            _last_bq_debug.set(None)
+            return await super().query(text, top_k, document_ids, routing_params, on_progress)
+
         if self._should_use_bq_hybrid_shortlist(routing_params):
             total_start = time.perf_counter()
             token = _bq_hybrid_shortlist_active.set(True)
@@ -680,8 +684,6 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             _last_bq_debug.set(fallback_debug)
             return fallback_results
 
-        loop = asyncio.get_event_loop()
-
         def _run_binary_sync():
             self._last_cache = {}
             res = self._query_binary_sync(text, top_k, document_ids, routing_params)
@@ -693,7 +695,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 source_revision = self._docs.get_revision()
                 if self._index_building:
                     return []
-            (results, debug), binary_cache = await loop.run_in_executor(None, _run_binary_sync)
+            (results, debug), binary_cache = await asyncio.to_thread(_run_binary_sync)
         if binary_cache:
             self._last_cache = binary_cache
         if results is _FALLBACK_TO_FLOAT32:
@@ -720,6 +722,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             self._last_cache["index_changed"] = "retrieval_aborted"
             return []
         _last_bq_debug.set(debug)
+        self._note_question_search()
         return results
 
     def _should_use_binary(self, routing_params: dict[str, Any] | None) -> bool:
