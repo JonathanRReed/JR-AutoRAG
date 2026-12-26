@@ -585,6 +585,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             results = await self._query_in_mode(text, top_k, document_ids, routing_params, on_progress)
             if self._last_cache.get("index_changed") != "retrieval_aborted":
                 if results or not self._replacement_pending(document_ids):
+                    self._note_question_search(results)
                     return results
                 if not await self._wait_for_replacement(generation, document_ids, give_up):
                     return self._give_up()
@@ -729,7 +730,6 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             self._last_cache["index_changed"] = "retrieval_aborted"
             return []
         _last_bq_debug.set(debug)
-        self._note_question_search(results)
         return results
 
     def _should_use_binary(self, routing_params: dict[str, Any] | None) -> bool:
@@ -870,6 +870,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             for hit in hits:
                 doc = sources.get(hit.doc_id)
                 if doc is None:
+                    self._last_cache["source_changed"] = "retrieval_aborted"
                     continue
                 start = int(hit.metadata.get("start_char", 0))
                 end = int(hit.metadata.get("end_char", 0))
@@ -925,7 +926,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 continue
             start = int(result.metadata.get("start_char", 0))
             end = int(result.metadata.get("end_char", 0))
-            if self._indexed_source_hashes.get(doc.id) != self.compute_content_hash(doc.text) or not 0 <= start <= end <= len(doc.text) or doc.text[start:end] != result.text:
+            digest = self._indexed_source_hashes.get(doc.id, "")
+            if digest != self.compute_content_hash(doc.text) or not 0 <= start <= end <= len(doc.text) or doc.text[start:end] != result.text:
                 self._last_cache["source_changed"] = "retrieval_aborted"
                 return []
 
@@ -958,6 +960,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                     start_char=int(result.metadata.get("start_char", 0)),
                     end_char=int(result.metadata.get("end_char", 0)),
                     source_document_id=doc.id,
+                    source_digest=digest,
                 )
             )
 

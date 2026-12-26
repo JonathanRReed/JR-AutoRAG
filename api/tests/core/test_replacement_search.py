@@ -13,7 +13,9 @@ from uploads_ready import wait_until_ready
 from app.core import bq_hybrid_retrieval, hybrid_retrieval, ingest
 from app.core.chunking import ChunkingStrategy
 from app.core.documents import DocumentStore
+from app.core.gatherer import Gatherer
 from app.core.hybrid_retrieval import HybridRetrievalEngine, QuestionSearch, question_search
+from app.core.source_screening import SourceScreener
 
 
 @pytest.fixture()
@@ -150,3 +152,34 @@ def test_a_cancelled_job_does_not_end_the_next_replacement(library, monkeypatch)
     assert library.engine._replacements == 1
     assert jobs[1].cancel()
     assert library.engine._replacements == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("library", ["words", "binary"], indirect=True)
+@pytest.mark.parametrize("missing", [False, True])
+async def test_all_hits_changed_without_a_pending_job(library, missing):
+    store, engine = library.document_store, library.engine
+    if missing:
+        store.delete(library.doc.id)
+    else:
+        store.add(library.doc.title, "The lighthouse is purple.", on_duplicate="replace")
+    search = QuestionSearch(allow_keyword_fallback=True)
+    token = question_search.set(search)
+    try:
+        hits = await engine.query("lighthouse", document_ids=[library.doc.id], routing_params={"retrieval_mode": library.mode})
+        assert not hits and engine.get_last_cache_info()["source_changed"] == "retrieval_aborted"
+        assert search.interrupted
+    finally:
+        question_search.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("library", ["words", "binary"], indirect=True)
+async def test_screening_checks_the_text_that_produced_the_passage(library):
+    store = library.document_store
+    screener = SourceScreener(store)
+    hits = await library.engine.query("lighthouse", document_ids=[library.doc.id], routing_params={"retrieval_mode": library.mode})
+    chunks = Gatherer._to_chunks(hits)
+    assert chunks and screener.screen_chunks(chunks) == chunks
+    store.add(library.doc.title, "The lighthouse is purple.", on_duplicate="replace")
+    assert not screener.screen_chunks(chunks)

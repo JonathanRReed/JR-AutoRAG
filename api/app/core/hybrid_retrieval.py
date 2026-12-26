@@ -224,6 +224,7 @@ class RetrievalResult:
     # transient per-chunk copy whose id is the chunk id, so screening and
     # response assembly read the source from here, never from the chunk id.
     source_document_id: str = ""
+    source_digest: str = ""
 
 
 class _ReconfigurationRejected(ValueError):
@@ -242,7 +243,7 @@ class QuestionSearch:
     error: Exception | None = None
     used_model: bool = False
     found: bool = False
-    interrupted: bool = False  # A build took longer than a search waits, so this one came back empty.
+    interrupted: bool = False  # A build or a changed source left the search without usable hits.
 
 
 question_search: ContextVar[QuestionSearch | None] = ContextVar("question_search", default=None)
@@ -3066,6 +3067,8 @@ class HybridRetrievalEngine:
         search = question_search.get()
         if search is not None and results:
             search.found = True
+        elif search is not None and self._last_cache.get("source_changed"):
+            search.interrupted = True
         if search is not None and self._last_cache.get("embedding_cache") in {"hit", "miss"}:
             search.used_model = True
 
@@ -3784,15 +3787,17 @@ class HybridRetrievalEngine:
         give_up = float("inf")
         for attempt in count():
             await self._until_ready(built=interrupted)
+            # A stopped build can clear the passages between the empty check and the question guard.
+            generation = self._index_generation
             # Build on demand unless the loader is at it. Another writer may be indexing the first document: wait for it.
             if top_k > 0 and not self._chunks and not self._loader_building:
                 if on_progress:
                     on_progress("Building retrieval index...", 0.0)
                 await self._prepare(self._build_if_empty)
+                generation = self._index_generation
                 interrupted = True
             try:
                 async with self._question(min(attempt, 1)):
-                    generation = self._index_generation
                     results = await self._query_once(text, top_k, document_ids, routing_params, on_progress)
                     if not results and (self._index_building or self._index_generation != generation):
                         raise _IndexChangedDuringQuery  # It may have found an index that was just emptied.
@@ -3891,6 +3896,8 @@ class HybridRetrievalEngine:
                     self.build()
                 if self._docs.get_revision() == revision:
                     return  # Otherwise a document deleted meanwhile may have stopped the build and left the index empty.
+            if not self._chunks:
+                self._give_up()
 
     async def _prepare(self, step: Callable[[], None]) -> None:
         """Do what a question needs first, without stopping the app. Other questions wait until it is done."""
@@ -4177,9 +4184,10 @@ class HybridRetrievalEngine:
                     if allowed_ids is not None and doc_id not in allowed_ids:
                         continue
                     doc = id_to_doc.get(doc_id)
-                    if not doc:
-                        continue
-                    if self._indexed_source_hashes.get(doc_id) != self.compute_content_hash(doc.text) or not 0 <= chunk.start_char <= chunk.end_char <= len(doc.text) or doc.text[chunk.start_char:chunk.end_char] != chunk.text:
+                    digest = self._indexed_source_hashes.get(doc_id, "")
+                    if (not doc or digest != self.compute_content_hash(doc.text)
+                            or not 0 <= chunk.start_char <= chunk.end_char <= len(doc.text)
+                            or doc.text[chunk.start_char:chunk.end_char] != chunk.text):
                         self._last_cache["source_changed"] = "retrieval_aborted"
                         continue
 
@@ -4212,6 +4220,7 @@ class HybridRetrievalEngine:
                             start_char=chunk.start_char,
                             end_char=chunk.end_char,
                             source_document_id=doc.id,
+                            source_digest=digest,
                         )
                     )
 

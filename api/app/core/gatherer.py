@@ -41,6 +41,7 @@ class EvidenceChunk:
     start_char: int | None = None
     end_char: int | None = None
     chunk_id: str | None = None
+    source_digest: str = ""
 
 
 def aggregate_evidence(chunks: list[EvidenceChunk]) -> list[EvidenceChunk]:
@@ -188,6 +189,7 @@ def merge_adjacent_evidence_chunks(
                     start_char=run_start,
                     end_char=run_end,
                     chunk_id=anchor.chunk_id,
+                    source_digest=getattr(anchor, "source_digest", ""),
                 ),
             )
         )
@@ -327,6 +329,7 @@ class Gatherer:
                     start_char=start_char,
                     end_char=end_char,
                     chunk_id=raw_chunk_id or chunk_identifier,
+                    source_digest=getattr(result, "source_digest", ""),
                 )
             )
         return chunks
