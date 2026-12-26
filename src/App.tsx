@@ -476,6 +476,12 @@ export function App() {
     setDocuments(loadedDocs);
     setDocumentSelection(prev => reconcileSelectedDocuments(prev, loadedDocs));
   };
+  // Not left to the next refresh: that can fail, and a list asked for before the deletion still holds the document.
+  const forgetDocument = (id: string) => {
+    documentPoll.current?.abort();
+    setDocuments(docs => docs.filter(doc => doc.id !== id));
+    setDocumentSelection(prev => reconcileSelectedDocuments(prev, prev.ids.filter(kept => kept !== id).map(kept => ({ id: kept }))));
+  };
   useEffect(() => {
     const processing = documents.some(doc => (doc.processing_status || doc.metadata?.processing_status) === "processing");
     const waiting = documents.filter(isUnread).map(doc => doc.id);
@@ -488,13 +494,15 @@ export function App() {
     let timer: ReturnType<typeof setTimeout>;
     const look = async () => {
       if (!current()) return;
+      // An answer that never ends must not be the last look.
+      const attempt = { signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]) };
       // Processing files aren't on the unread list yet. Otherwise check IDs before fetching all the text.
       try {
         if (!processing) {
-          const unread = new Set(await fetchJson<string[]>(scope, "/documents/unread", { signal }));
+          const unread = new Set(await fetchJson<string[]>(scope, "/documents/unread", attempt));
           if (!current() || waiting.every(id => unread.has(id))) return;
         }
-        const docs = await fetchJson<DocumentOut[]>(scope, "/documents", { signal });
+        const docs = await fetchJson<DocumentOut[]>(scope, "/documents", attempt);
         if (current()) applyLoadedDocuments(scope, docs);
       } catch {
         // Keep the last known status and try again on the next poll.
@@ -836,6 +844,7 @@ export function App() {
         throw new Error(await response.text());
       }
       if (!isCurrentScope(scope)) return;
+      forgetDocument(id);
       setStatus(`Deleted ${title}`);
       toast({ title: "Document deleted", description: title, variant: "success" });
       void refreshAll(scope);

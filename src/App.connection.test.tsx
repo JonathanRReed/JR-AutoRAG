@@ -1672,7 +1672,7 @@ describe("Operation identity across a connection switch", () => {
     serverB.docs = docsB();
     await mount();
     await openTab("Library");
-    expect(documentCount()).toBe("1");
+    expect(documentCount()).toBe(String(docs.length));
   };
 
   test("provider credentials entered for A are not reused on B", async () => {
@@ -2093,6 +2093,66 @@ describe("Operation identity across a connection switch", () => {
     expect(documentsPanel().textContent).not.toContain("words only for now");
     await openTab("Ask");
     await openTab("All docs (2)");
+  });
+
+  // The next lists of documents, answered by the test instead of the server.
+  const answerLists = (...answers: Array<(signal?: AbortSignal | null) => Response | Promise<Response>>) => {
+    const served = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const isList = new URL(String(input), location.href).pathname === "/documents" && (init?.method ?? "GET") === "GET";
+      const answer = isList ? answers.shift() : undefined;
+      return answer ? answer(init?.signal) : served(input, init);
+    }) as typeof fetch;
+  };
+  const oneFile = (processing_status: string) => [{ id: "a", title: "A", text: "", metadata: { processing_status } }];
+
+  test("a deleted document stays away when the refresh fails and an older list arrives late", async () => {
+    const poll = controlDocumentPoll();
+    await setup([...oneFile("processing"), { id: "b", title: "B", text: "", metadata: { processing_status: "processing" } }]);
+    const held = deferred();
+    const older = [...oneFile("ready"), { id: "b", title: "B", text: "", metadata: { processing_status: "ready" } }];
+    answerLists(async () => { await held.promise; return json(200, older); }, () => json(503, { detail: "busy" }));
+    await poll();
+    await clickDocumentsButton("Delete");
+    await settle();
+    expect(toasts()).toContain("Document deleted: A");
+    expect(documentCount()).toBe("1");
+    await release(held);
+    expect(documentCount()).toBe("1");
+    serverA.docs = [older[1]];
+    await poll();
+    expect(documentsPanel().textContent).not.toContain("processing");
+  });
+
+  test("an older list cannot follow the refresh after a deletion", async () => {
+    const poll = controlDocumentPoll();
+    await setup(oneFile("processing"));
+    const held = deferred();
+    answerLists(async () => { await held.promise; return json(200, oneFile("ready")); }, () => { held.resolve(); return json(200, []); });
+    await poll();
+    await clickDocumentsButton("Delete");
+    await settle();
+    expect(documentCount()).toBe("0");
+  });
+
+  test("a list whose body never ends does not stop the next look", async () => {
+    const poll = controlDocumentPoll();
+    const deadline = new AbortController();
+    const realTimeout = AbortSignal.timeout;
+    AbortSignal.timeout = () => deadline.signal;
+    try {
+      await setup(oneFile("processing"));
+      answerLists(signal => hangingBody(signal ?? undefined, true));
+      await poll();
+      serverA.docs = oneFile("ready");
+      await act(async () => { deadline.abort(); });
+      await settle();
+      AbortSignal.timeout = realTimeout;
+      await poll();
+      expect(documentsPanel().textContent).not.toContain("processing");
+    } finally {
+      AbortSignal.timeout = realTimeout;
+    }
   });
 
   test("a processing poll cannot replace the next connection's documents", async () => {
