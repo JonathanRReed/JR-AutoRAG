@@ -111,7 +111,8 @@ def test_a_text_without_full_stops_is_still_cut(strategy, text):
     """A search model refuses a passage of 21,000 letters, or reads only its beginning."""
     chunks = get_chunker(strategy, target_size=400).chunk(text)
 
-    assert max(len(chunk.text) for chunk in chunks) <= 2 * 400 + 1
+    # Pieces of up to four passage lengths. With semantic cutting a passage begins with the last piece of the one before.
+    assert max(len(chunk.text) for chunk in chunks) <= 4 * 400 * (2 if strategy == "semantic" else 1) + 1
     covered = {i for chunk in chunks for i in range(chunk.start_char, chunk.end_char)}
     assert not "".join(letter for i, letter in enumerate(text) if i not in covered).strip()
 

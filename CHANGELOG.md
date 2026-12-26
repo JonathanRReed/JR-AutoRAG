@@ -7,7 +7,7 @@
 A long list, a form or a text without spaces became a single passage of any length. So did every document in Russian, Greek, Arabic, Hindi, Chinese or Japanese, because the app knew the end of a sentence only before a Latin capital letter. EmbeddingGemma 2, the default search model, refuses more than 8,192 tokens. One such file was enough: the whole library was then searched by keywords only, and the app still called the search model ready.
 
 - **Sentences end in every alphabet.** A document in one of these languages is now cut into passages as an English one is. A file uploaded before gets this after **Clear All Caches**.
-- **A passage has a longest length.** A sentence or paragraph over twice the chosen passage length is cut between paragraphs, lines or words.
+- **A passage has a longest length.** A sentence or paragraph over four times the chosen passage length is cut between paragraphs, lines or words.
 - **The limit also holds in the tokens of the search model.** If a passage is still too long for the model, because you chose very long passages or a model that reads little, it is cut smaller.
 - **A library that lost its search by meaning this way gets it back** when the app starts. Its passages are cut again once.
 - **If the search model can't read the stored documents, the app says so,** also when something else is the reason, such as too little memory. Until now a failing model could leave the library empty and every question with an error; search by words now goes on.

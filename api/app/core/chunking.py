@@ -98,8 +98,9 @@ def _sentence_spans(text: str) -> list[tuple[int, int]]:
     return [*spans, (left, right)] if left < right else spans
 
 
-# A sentence or paragraph over this many passage lengths is split. Shorter ones stay whole.
-_LONGEST = 2
+# No sentence or paragraph gets over this many passage lengths. Shorter ones stay whole: on contracts, whose sentences are
+# long, cutting them smaller finds less.
+_LONGEST = 4
 
 
 def split_long(text: str, spans: list[tuple[int, int]], target: int) -> list[tuple[int, int]]:
@@ -108,7 +109,7 @@ def split_long(text: str, spans: list[tuple[int, int]], target: int) -> list[tup
     A list, a form or a text without spaces is one "sentence", and a search model refuses it or reads only its beginning.
     """
     target = max(target, 200)  # Very small passages must not cut through words.
-    splitter = RecursiveChunker(target, 0)
+    splitter = RecursiveChunker(_LONGEST * target, 0)
     return [part for start, end in spans for part in (
         splitter._split_spans(text, start, end, splitter._separators) if end - start > _LONGEST * target else [(start, end)])]
 
