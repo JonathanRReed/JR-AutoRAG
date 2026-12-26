@@ -11,13 +11,22 @@ Tesseract stays the reader of scanned pages. If you use Darkline, **Settings > R
 - **It is slower.** On a computer with two processors a page took 12 to 54 seconds, against 5 to 22 with Tesseract, and it needs about 1.3 GB of memory while it reads. If a long file would not be finished in time, Tesseract reads the pages that are left.
 - **Tesseract stays behind it.** It takes a page that Darkline can't read, and every page while the models are missing or changed.
 
+### Keyword search works in every alphabet
+
+Keyword search knew only the letters a to z. A text in Russian, Greek, Arabic, Hindi, Chinese or Thai had no word it could find, only its numbers. A new install searches by keywords only until a search model is fetched, so people who write in these languages found next to nothing.
+
+- **Words are found in every alphabet.** Chinese, Japanese and Thai have no spaces between words, and Korean joins endings to them. There the search compares every two letters.
+- **Accents and vowel signs can be left out of a question.** "stationnement a la mer" finds "à la mer", and "елка" finds "ёлка". Digits of other alphabets count as 0 to 9.
+- **Measured on the same 1,190 questions in 12 languages** (XQuAD, translated by people), by keywords only. The right passage was among the first five results for 80 to 99 of 100 questions in Russian, Greek, Arabic, Hindi, Chinese and Thai, against 10 to 30 before. English stayed at 96. Vietnamese went from 73 to 92. German and Romanian may have lost one or two of 100.
+- Nothing has to be uploaded again. The keyword index is built anew at every start.
+
 ### One text without full stops no longer switches off search by meaning
 
 A long list, a form or a text without spaces became a single passage of any length. So did every document in Russian, Greek, Arabic, Hindi, Chinese or Japanese, because the app knew the end of a sentence only before a Latin capital letter. EmbeddingGemma 2, the default search model, refuses more than 8,192 tokens. One such file was enough: the whole library was then searched by keywords only, and the app still called the search model ready.
 
 - **Sentences end in every alphabet.** A document in one of these languages is now cut into passages as an English one is. A file uploaded before gets this after **Clear All Caches**.
 - **A passage has a longest length.** A sentence or paragraph over four times the chosen passage length is cut between paragraphs, lines or words.
-- **Cutting a text takes little memory,** also when it is almost nothing but full stops, spaces or empty lines.
+- **Cutting a text takes little memory,** also when it is almost nothing but full stops, spaces or empty lines. A search model that also decides where topics change still needs memory for every sentence. A text of more than 200,000 sentences is therefore cut by length only.
 - **The limit also holds in the tokens of the search model.** If a passage is still too long for the model, because you chose very long passages or a model that reads little, it is cut smaller.
 - **A library that lost its search by meaning this way gets it back** when the app starts. Its passages are cut again once.
 - **If the search model can't read the stored documents, the app says so,** also when something else is the reason, such as too little memory. Until now a failing model could leave the library empty and every question with an error; search by words now goes on.
