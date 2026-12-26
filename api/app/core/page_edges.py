@@ -56,7 +56,8 @@ _MARKED_RE = re.compile(r"\s*(?:#{1,6}\s|\||[-*+\u2022]\s|\d{1,3}[.)]\s)")
 _NUMBER_RE = re.compile(r"(?<!\d)\d{1,5}(?!\d)")
 # No other signs: "$7", "7%" and "+7" are values.
 _AROUND_A_NUMBER = r"[\s|()\[\].\u2013\u2014-]*"
-_PAGE_WORD = r"\b(?:page|p\.|p[\u00e1a]g(?:ina|\.)?|seite|side|sida|sivu|strona)"
+# "Side 2" is page 2 in Danish and Norwegian. In "Rooms on the East Side 2" it is part of a name.
+_PAGE_WORD = r"\b(?:page|p\.|p[\u00e1a]g(?:ina|\.)?|seite|(?<![^\W\d_]\s)side|sida|sivu|strona)"
 _OF = r"(?:of|/|de|von|sur|di|van|af|av|z)"
 _PAGE_MARK_RE = re.compile(
     rf"{_AROUND_A_NUMBER}(?:{_PAGE_WORD}\s*)?(\d{{1,5}})(?:\s*{_OF}\s*(\d{{1,5}}))?{_AROUND_A_NUMBER}",

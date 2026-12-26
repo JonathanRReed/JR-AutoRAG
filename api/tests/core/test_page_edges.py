@@ -291,6 +291,11 @@ def test_page_numbers_of_other_languages_are_no_part_of_the_head(line: str):
     assert list_of_edges(set_edges_apart(pages), 4)[1] == "Acme 7 seas"
 
 
+def test_a_name_that_ends_in_side_and_a_number_stays_whole():
+    pages = [page(n, (40, "Rooms on the East Side 2"), *body()) for n in range(1, 5)]
+    assert list_of_edges(set_edges_apart(pages), 4)[1] == "Rooms on the East Side 2"
+
+
 def test_a_head_that_the_reader_gives_on_the_first_page_only_is_listed_with_all_its_pages():
     pages = [page(n, (40, "Harbour travel policy"), *body()) for n in range(1, 5)]
     for later in pages[1:]:
