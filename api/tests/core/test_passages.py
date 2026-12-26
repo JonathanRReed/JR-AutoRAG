@@ -13,7 +13,7 @@ from app.core.documents import Document, DocumentStore
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.ingest import IngestPipeline
 from app.core.added_lines import STORED_AS_READ, AddedLines, added_lines
-from app.core.passages import cut_passages, repeat_table_heads, searched_text
+from app.core.passages import cut_passages, repeat_table_heads, searched_text, table_length
 from app.schemas.config import AppConfig, RetrievalDefaults
 
 OLD = json.loads((Path(__file__).resolve().parents[1] / "fixtures" / "stored_before_one_cut.json").read_text())
@@ -56,7 +56,7 @@ def test_an_upload_is_stored_as_read_and_embedded_about_once(engine):
     search = engine()
     result = IngestPipeline(search._docs, search).ingest_text("harbour.md", READ, {"filename": "harbour.txt"}, sync=True)
     stored = search._docs.get(result.document_id)
-    assert stored.text == repeat_table_heads(READ, 400) and "Document:" not in stored.text
+    assert stored.text == repeat_table_heads(READ, table_length(400)) and "Document:" not in stored.text
     chunks = [chunk for _, chunk in search.get_chunk_records()]
     assert result.chunk_count == len(chunks) == len(search._embedder.read)
     # One sentence of overlap, the titles and the table heads. Before, it was about five times the text.
@@ -89,6 +89,15 @@ def test_rows_of_a_long_table_stay_whole_and_name_their_columns():
     assert all(line.count("|") == 4 for chunk in rows for line in chunk.text.splitlines())
     assert sorted(int(n) for chunk in rows for n in re.findall(r"Berth (\d+)", chunk.text)) == list(range(1, 13))
     assert repeat_table_heads("No table | here.\nOnly a line.", 400) == "No table | here.\nOnly a line."
+
+
+def test_a_table_of_up_to_two_passage_lengths_stays_whole():
+    rows = [f"| Berth {n} | {n}0 euros |" for n in range(40)]
+    table = "| Berth | Fee |\n| --- | --- |\n" + "\n".join(rows[:30])
+    assert 700 < len(table) < 800
+    assert [chunk.text for chunk in _cut(f"The fees.\n\n{table}\n\nThe end.")] == ["The fees.", table, "The end."]
+    longer = [chunk.text for chunk in _cut(table + "\n" + "\n".join(rows[30:])) if "|" in chunk.text]
+    assert len(longer) == 2 and max(map(len, longer)) <= 800
 
 
 def test_a_text_stored_before_is_cut_without_the_lines_that_were_added():
@@ -160,7 +169,7 @@ def test_small_passages_do_not_repeat_the_head_of_a_table_for_every_row(engine):
     search = engine()
     pipeline = IngestPipeline(search._docs, search, config_getter=lambda: AppConfig(retrieval=RetrievalDefaults(chunk_size=80)))
     result = pipeline.ingest_text("harbour.md", READ, {"filename": "harbour.txt"}, sync=True)
-    assert search._docs.get(result.document_id).text == repeat_table_heads(READ, 200) != repeat_table_heads(READ, 80)
+    assert search._docs.get(result.document_id).text == repeat_table_heads(READ, table_length(200)) != repeat_table_heads(READ, 80)
 
 
 @pytest.mark.parametrize("end", ["\f", "\r\r"])
@@ -206,6 +215,6 @@ def test_long_rows_and_odd_tables_end_and_keep_every_word():
     text = "Before.\n| A | B |\n|---|---|\n| " + "word " * 900 + "|\n| x | y |\n\n| A | B |\n|---|---|\nAfter | that\nPlain line."
     for stored in (text, repeat_table_heads(text, 200), text.replace("\n", "\r\n")):
         chunks = _cut(stored, target=200)
-        assert max(len(chunk.text) for chunk in chunks) <= 200
+        assert max(len(chunk.text) for chunk in chunks) <= table_length(200) == 400
         assert sum(chunk.text.count("word") for chunk in chunks) == 900
         assert {"Before", "After", "Plain", "x", "y"} <= set(WORDS.findall(" ".join(chunk.text for chunk in chunks)))

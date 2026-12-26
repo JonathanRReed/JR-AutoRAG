@@ -21,7 +21,7 @@ A long list, a form or a text without spaces became a single passage of any leng
 
 The app cut every uploaded text into passages, wrote a title, a section and key words above each one, joined them again, and then cut the result a second time for the search. The search model read 2.2 to 2.7 times as much as it does now, passages broke in odd places, and the added lines were stored as if they were part of the document.
 
-- **A text is stored as it was read and cut once.** Of the cutting, only long tables show in the stored text: they are stored in parts, each with the row of column names. Tables are cut between rows.
+- **A text is stored as it was read and cut once.** Of the cutting, only long tables show in the stored text: they are stored in parts, each with the row of column names. Tables are cut between rows, into parts of up to twice the passage length, because the rows explain each other.
 - **The title and the section stand beside a passage, not in it.** The search reads them with the passage. Answers, quotes and citations see only the document's own words.
 - **A library from before keeps working as it is.** Its index opens unchanged, nothing is computed again and no file has to be uploaded again. **Clear All Caches** rebuilds the index, and then the old texts are cut once too, without the lines that were added. A line is left out only when it fits how the app wrote it, so your own lines that look alike stay. Only a new upload also replaces the stored text.
 - **A file's name is no longer part of its text.** It only helps the search, when the text has no title of its own.
