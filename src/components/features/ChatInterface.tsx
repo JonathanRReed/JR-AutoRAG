@@ -926,7 +926,9 @@ function WhyAnswerPanel({
     const confidence = queryResult?.confidence?.overall;
     const confidencePercent = typeof confidence === "number" ? Math.round(confidence * 100) : null;
     const grounding = queryResult?.grounding;
-    const noEvidence = Boolean(grounding?.no_evidence_response || (!isQuerying && queryResult && sources.length === 0));
+    // Without a search there is nothing to say about the evidence.
+    const notSearched = !isQuerying && queryResult?.metrics?.mode === "index_rebuilding";
+    const noEvidence = !notSearched && Boolean(grounding?.no_evidence_response || (!isQuerying && queryResult && sources.length === 0));
 
     const routingDetails = routingStep?.details ?? {};
     const retrievalDetails = retrievalStep?.details ?? {};
@@ -971,7 +973,7 @@ function WhyAnswerPanel({
                     </div>
                 </div>
                 <Badge variant={noEvidence ? "destructive" : confidencePercent !== null && confidencePercent < 50 ? "secondary" : "outline"} className="font-mono tabular-nums">
-                    {noEvidence ? "No evidence" : confidencePercent !== null ? `${confidencePercent}%` : isQuerying ? "Streaming" : "Ready"}
+                    {notSearched ? "Not searched" : noEvidence ? "No evidence" : confidencePercent !== null ? `${confidencePercent}%` : isQuerying ? "Streaming" : "Ready"}
                 </Badge>
             </div>
 

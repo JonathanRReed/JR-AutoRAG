@@ -480,6 +480,9 @@ class _UnlessDeletedWriter:
 
 
 _OVERVIEWS_WHEN_NOTHING_FOUND = 5
+INDEX_REBUILDING = (
+    "The search index is being rebuilt, so your documents could not be searched just now. Ask again in a moment."
+)
 
 
 class Orchestrator:
@@ -1982,7 +1985,6 @@ class Orchestrator:
         )
         if on_token is not None:
             on_token(answer)
-        total_duration_ms = sum(s.duration_ms for s in pipeline_steps)
         recorded_query = redactor.text(query)
         # Record only the redacted question and the public refusal. A trust
         # change can leave no admissible passages for a follow-up.
@@ -1996,13 +1998,29 @@ class Orchestrator:
             )
             if self._screening_changed_during_request():
                 self._forget_after_screening_change()
+        result = self._result_without_model(
+            recorded_query, answer, "sources_withheld", pipeline_start, pipeline_steps, conversation_id, redactor,
+        )
+        return self._attach_screening(result, report)
+
+    def _result_without_model(
+        self,
+        recorded_query: str,
+        answer: str,
+        mode: str,
+        pipeline_start: datetime,
+        pipeline_steps: list[PipelineStep],
+        conversation_id: str | None,
+        redactor: _RequestRedactor,
+    ) -> dict:
+        """A fixed reply, traced and shaped like an answer."""
         metrics = {
             "chunks": 0,
             "coverage": 0.0,
             "tokens": 0,
-            "duration_ms": total_duration_ms,
+            "duration_ms": sum(s.duration_ms for s in pipeline_steps),
             "cache_hit": False,
-            "mode": "sources_withheld",
+            "mode": mode,
             "pii_redacted": redactor.redacted,
             "conversation_id": conversation_id or "",
         }
@@ -2013,7 +2031,7 @@ class Orchestrator:
             steps=pipeline_steps,
             started_at=pipeline_start,
         )
-        result = {
+        return {
             "answer": answer,
             "chunks": [],
             "sources": [],
@@ -2023,7 +2041,6 @@ class Orchestrator:
             "metrics": metrics,
             "steps": [pipeline_step_to_public_dict(s) for s in pipeline_steps],
         }
-        return self._attach_screening(result, report)
 
     def _resolve_active_preset_id(self) -> str:
         """Resolve the active retrieval preset name from config or best preset match."""
@@ -3133,6 +3150,16 @@ class Orchestrator:
             )
             chunks = aggregate_evidence(evidence.chunks)
             remember_candidates(evidence)
+
+        search = question_search.get()
+        if search is not None and search.interrupted and not search.found:
+            # Nobody has searched the documents, so nobody can say that the answer is not in them.
+            if on_token is not None:
+                on_token(INDEX_REBUILDING)
+            return self._result_without_model(
+                redactor.text(query), INDEX_REBUILDING, "index_rebuilding", pipeline_start, pipeline_steps,
+                conversation_id, redactor,
+            )
 
         # Source screening guard: whatever path produced a chunk, a withheld
         # document's text stops here. Verified sources go first.
@@ -4619,6 +4646,9 @@ For each question:
         search = question_search.get()
         if search is not None and search.error is not None:
             result["metrics"]["cache_write_skipped"] = "embedding_failed"
+            return result
+        if search is not None and search.interrupted:
+            result["metrics"]["cache_write_skipped"] = "index_rebuilding"
             return result
         if generation_failed:
             result["metrics"]["cache_write_skipped"] = "generation_failed"
