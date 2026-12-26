@@ -48,6 +48,8 @@ bun run pdf:sync
 
 `pdf:sync` downloads Darkline 1.5.14 for macOS (arm64, x64) or Linux (arm64, x64 musl), checks its SHA-256 hash, and places it in `tools/` inside the app's data folder. The app never downloads it on its own, and checks the file's hash once per start before running it. Darkline is not on Windows yet; on Windows JR AutoRAG keeps using its built-in PDF reader. To use your own copy instead, set `AUTORAG_DARKLINE_PATH` (that copy is not checksum-checked). A PDF added earlier keeps its old text; delete it and upload it again to re-read it with Darkline.
 
+Darkline can also read scanned pages. `bun run pdf:sync --scans` fetches its models (PaddlePaddle's PP-OCR, Apache-2.0, 46 MB, each file checked against its SHA-256), and **Settings > Read scanned pages with Darkline** switches it on. It is off by default.
+
 Scanned PDFs also need Tesseract and Poppler:
 
 ```bash

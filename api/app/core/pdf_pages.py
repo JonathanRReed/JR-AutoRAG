@@ -30,6 +30,9 @@ FULL_PAGE_CHARACTERS = 400
 USABLE_WITHOUT_A_SCORE = 40
 # Tesseract gives a score to every page. Below this its words are mostly wrong, as on a sideways or faint scan.
 RELIABLE_OCR_CONFIDENCE = 0.5
+# Darkline is surer of everything it reads, so its limit is higher. On 89 scanned practice pages 19 of 168 checks pass
+# below it, and 178 of 309 from there on.
+RELIABLE_CONFIDENCE = {"tesseract": RELIABLE_OCR_CONFIDENCE, "darkline-scan": 0.9}
 # Commands packed into more bytes than this say something. An empty page packs into about eight.
 EMPTY_PACKED_BYTES = 32
 # Stop walking nested Form XObjects after this many unique forms per page.
@@ -536,7 +539,9 @@ def parse_page_ranges(spec: str) -> set[int]:
 
 def is_unread(page: PdfPage) -> bool:
     """Nothing could be read, or only words nobody should rely on. Such words stay searchable."""
-    guessed = page.state == "ocr" and "tesseract" in page.engine.split(",") and page.confidence < RELIABLE_OCR_CONFIDENCE
+    # "darkline,tesseract": the typed table of a page beside what was read from its picture.
+    least = max(RELIABLE_CONFIDENCE.get(engine, 0.0) for engine in page.engine.split(","))
+    guessed = page.state == "ocr" and page.confidence < least
     return page.state == "unread" or guessed
 
 
