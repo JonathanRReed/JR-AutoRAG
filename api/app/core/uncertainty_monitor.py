@@ -7,6 +7,8 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from .words import words_and_values
+
 UNCERTAINTY_PATTERNS: tuple[str, ...] = (
     r"\b(maybe|perhaps|possibly|might|could be|I think|I believe)\b",
     r"\b(not sure|uncertain|unclear|unknown)\b",
@@ -32,7 +34,6 @@ _COVERAGE_STOPWORDS: frozenset[str] = frozenset({
     "of", "in", "on", "at", "by", "with", "from", "as", "into", "through",
     "it", "its", "they", "their", "them", "we", "our", "you", "your",
 })
-_COVERAGE_TOKEN_RE = re.compile(r"\b[a-z0-9]+(?:[./-][a-z0-9]+)*\b")
 _CITATION_MARKER_RE = re.compile(
     r"\[\d+\]|\[Source:\s*\d+\]|\(Doc:\s*[^\)]+\)|\(Source:\s*[^\)]+\)"
 )
@@ -45,12 +46,7 @@ def tokenize_evidence_terms(text: str) -> set[str]:
         return set()
     cleaned = _FRAMING_LINE_RE.sub(" ", text)
     cleaned = _CITATION_MARKER_RE.sub(" ", cleaned)
-    tokens = _COVERAGE_TOKEN_RE.findall(cleaned.lower())
-    return {
-        tok
-        for tok in tokens
-        if any(ch.isdigit() for ch in tok) or (len(tok) > 2 and tok not in _COVERAGE_STOPWORDS)
-    }
+    return words_and_values(cleaned, "./-") - _COVERAGE_STOPWORDS
 
 
 def compute_evidence_coverage(

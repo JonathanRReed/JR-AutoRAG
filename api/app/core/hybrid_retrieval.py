@@ -58,7 +58,7 @@ from .passages import cut_passages, searched_text
 from .paths import data_path
 from .postings import WordIndex, best, with_all
 from .secrets_vault import get_secrets_vault
-from .words import words
+from .words import says_something, words
 
 if TYPE_CHECKING:
     from sentence_transformers import CrossEncoder, SentenceTransformer
@@ -3040,9 +3040,9 @@ class HybridRetrievalEngine:
 
     def _literal_search(
         self, query: str, top_k: int, allowed_indices: set[int] | None = None,
-        expected_generation: int | None = None,
+        expected_generation: int | None = None, pairs: bool = False,
     ) -> tuple[list[tuple[int, float]], int]:
-        """Literal grep-style scoring for exact phrase/token matches."""
+        """Literal grep-style scoring for exact phrase/token matches. ``pairs`` counts letters written without spaces too."""
         with self._index_lock:
             self._check_index_generation(expected_generation)
             chunks = self._chunks
@@ -3058,7 +3058,7 @@ class HybridRetrievalEngine:
             self._last_literal_phrase_indices = set()
             return [], 0
 
-        tokens = [t for t in all_tokens if len(t) > 2]
+        tokens = [t for t in all_tokens if len(t) > 2 or (pairs and says_something(t, 3))]
         phrase_pattern = re.compile(r"(?<!\w)" + re.escape(cleaned) + r"(?!\w)")
         scores: list[tuple[int, float]] = []
         exact_phrase_indices: set[int] = set()
@@ -3675,12 +3675,12 @@ class HybridRetrievalEngine:
                 generation,
             )
 
-        async def run_literal():
+        async def run_literal(pairs: bool = False):
             emit("Literal search...", 0.4)
 
             def _literal_in_context():
                 self._last_literal_phrase_indices = None
-                res, hits = self._literal_search(text, rerank_k, allowed_indices, generation)
+                res, hits = self._literal_search(text, rerank_k, allowed_indices, generation, pairs)
                 return res, hits, self._last_literal_phrase_indices
 
             literal_ctx = contextvars.copy_context()
@@ -3706,7 +3706,13 @@ class HybridRetrievalEngine:
 
         # Handle fallback cases
         if not dense_results and not sparse_results and not literal_results:
-            return []
+            # In a library of one or two files every word is common, and counts for nothing in the keyword search. Longer
+            # words were counted by the literal search. Chinese, Japanese and Thai are searched by every two letters.
+            literal_results, literal_hits, exact_phrase_indices = await run_literal(pairs=True)
+            self._check_index_generation(generation)
+            if not literal_results:
+                return []
+            self._last_cache["literal_hits"] = literal_hits
 
         emit("Fusing results...", 0.5)
         fusion_mode = str(

@@ -25,6 +25,7 @@ class DocumentOut(BaseModel):
         default="",
         description="SHA-256 of the document text returned in this record.",
     )
+    chunk_count: int | None = Field(default=None, description="Passages in the index. Null when it holds none of this document.")
 
 
 class DocumentTrustUpdate(BaseModel):

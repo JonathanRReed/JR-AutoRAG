@@ -36,6 +36,22 @@ def test_a_question_finds_its_text_by_words_only(tmp_path, language):
     assert found[0].source_document_id == ids[language]
 
 
+@pytest.mark.parametrize("others", [0, 1, 2])
+@pytest.mark.parametrize("language", FEES)
+def test_the_first_files_of_a_new_library_are_found_in_every_language(tmp_path, language, others):
+    text, question = FEES[language]
+    store = DocumentStore(tmp_path / "documents.db")
+    wanted = store.add(title="1", text=text).id
+    for number in range(others):
+        store.add(title=str(number + 2), text=f"Refund {number} needs a signed request to the finance team.")
+    engine = HybridRetrievalEngine(store, HybridConfig(embedding_model="", use_reranking=False), persist_path=None)
+    engine.build()
+
+    assert [hit.source_document_id for hit in asyncio.run(engine.query(question, top_k=3))] == [wanted]
+    # Nothing is made up from small words: no passage says anything about this.
+    assert asyncio.run(engine.query("Is it so?", top_k=3)) == [] == asyncio.run(engine.query("天气", top_k=3))
+
+
 def test_the_words_of_a_plain_english_text_are_the_same_as_before():
     text = "What's AutoRAG? It costs $1,300.50 in the U.S., see foo_bar-2 (A4)."
     assert words(text) == re.findall(r"[a-z0-9]+", text.lower())
