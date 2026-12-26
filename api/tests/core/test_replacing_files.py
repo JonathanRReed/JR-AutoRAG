@@ -196,3 +196,117 @@ def test_filling_vectors_only_refreshes_passages_if_they_changed(tmp_path, monke
     monkeypatch.setattr(engine, "finish_vectors", lambda on_read: engine.build() or True)
     pipeline.ingest_text("Boat", "The boat sails at dawn.", sync=True)
     assert calls == [1, 1, 0]
+
+
+@pytest.mark.parametrize("mode", ["words", "vectors", "binary"])
+@pytest.mark.parametrize("delete", [False, True])
+def test_trial_started_during_edit_keeps_its_passage_numbers(tmp_path, monkeypatch, mode, delete):
+    import threading
+
+    from app.core.autotune.setups import live_view
+
+    store = DocumentStore(tmp_path / "docs.db")
+    engine = make(store, vectors=mode != "words", raptor=True)
+    engine._bq_enabled = mode == "binary"
+    old = store.add(title="First", text="Mango grows near water.")
+    pear = store.add(title="Second", text="Pear stands alone.")
+    for i in range(3):
+        store.add(title=f"File {i}", text=f"The tram stops at station {i}.")
+    engine.build()
+    if engine._embedder:
+        engine._embedder.read.clear()
+    entered, release = threading.Event(), threading.Event()
+    original = engine._no_questions
+
+    def pause(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        return original(*args, **kwargs)
+
+    def edit():
+        if delete:
+            store.delete(old.id)
+            engine.build(vectors=False)
+        else:
+            new = store.add(title=old.title, text="Mango grows near water. " * 50, on_duplicate="replace")
+            engine.index_documents([new])
+
+    monkeypatch.setattr(engine, "_no_questions", pause)
+    options = {"document_ids": [pear.id]}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        editing = pool.submit(edit)
+        try:
+            assert entered.wait(5)
+            trial = live_view(engine, engine._config, None)
+            before = found(trial, "pear", **options)
+            assert before[0][2] == pear.text
+            if engine._embedder:
+                engine._embedder.read.clear()
+        finally:
+            release.set()
+        editing.result(10)
+
+    if engine._embedder:
+        assert not engine._embedder.read
+    assert trial._bm25.get("pear")[0].tolist() == [1]
+    assert found(trial, "pear", **options) == before
+    assert found(engine, "pear", **options)[0][2] == pear.text
+    assert len(trial.get_chunk_records()) == 5
+    if mode == "binary":
+        assert trial._bq_store.count() == 5
+        for index in (trial, engine):
+            assert found(index, "pear", routing_params={"retrieval_mode": "binary"}, **options)[0][2] == pear.text
+    assert_like_a_full_build(engine, store, raptor=True)
+
+
+@pytest.mark.parametrize("mode", ["words", "vectors", "binary"])
+def test_random_edits_with_trials_match_a_reopened_library(tmp_path, mode):
+    from app.core.autotune.setups import live_view
+
+    def build(store):
+        index = make(store, vectors=mode != "words", raptor=True)
+        index._bq_enabled = mode == "binary"
+        index.build()
+        return index
+
+    rng = random.Random(834991)
+    store = DocumentStore(tmp_path / "docs.db")
+    for i in range(6):
+        store.add(title=f"File {i}", text=write(rng))
+    engine = build(store)
+    edits = ["add", "replace", "replace", "delete"] * 5
+    rng.shuffle(edits)
+    for i, edit in enumerate(edits):
+        trial = live_view(engine, engine._config, None)
+        previous = trial._bm25.terms()
+        if engine._embedder:
+            engine._embedder.read.clear()
+        old = rng.choice(store.list())
+        changed_id = None
+        if edit == "delete":
+            store.delete(old.id)
+            engine.build(vectors=False)
+        else:
+            title = old.title if edit == "replace" else f"Added {i}"
+            doc = store.add(title=title, text=write(rng), on_duplicate="replace")
+            changed_id = doc.id
+            engine.index_documents([doc], vectors=False)
+        engine.finish_vectors()
+        if engine._embedder:
+            expected = {searched_text(c) for key, c in engine._chunks if key == changed_id}
+            assert set(engine._embedder.read) <= expected
+        assert trial._bm25.terms() == previous
+
+        reopened = DocumentStore(store._path)
+        try:
+            fresh = build(reopened)
+            assert engine.get_chunk_records() == fresh.get_chunk_records()
+            assert engine._bm25.terms() == fresh._bm25.terms()
+            assert np.array_equal(engine._embeddings, fresh._embeddings)
+            scope = [d.id for d in reopened.list()[::2]] if i % 2 else None
+            modes = ("binary", "binary_hybrid") if mode == "binary" else ("float32",)
+            for search in modes:
+                options = {"routing_params": {"retrieval_mode": search}, "document_ids": scope}
+                assert found(engine, "harbour crane", **options) == found(fresh, "harbour crane", **options)
+        finally:
+            reopened.close()

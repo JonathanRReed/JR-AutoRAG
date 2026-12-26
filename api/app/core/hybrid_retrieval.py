@@ -2010,7 +2010,7 @@ class HybridRetrievalEngine:
 
     def _apply_deletion(self, vectors: bool) -> bool:
         """Keep the index when the only change since the last build is one missing document."""
-        if (not self._bm25 or self._index_shared or self._index_mutation_depth or self._config.graph
+        if (not self._bm25 or self._index_mutation_depth or self._config.graph
                 or (vectors and self._embedder is not None and self._missing())):
             return False
         revision = self._docs.get_revision()
@@ -2025,7 +2025,7 @@ class HybridRetrievalEngine:
                 self._text_change = change
                 del self._indexed_source_hashes[doc_id]
                 self._digests.pop(doc_id, None)
-                self._splice(doc_id, [], [], None)
+                self._splice(doc_id, [], [], None, {})
             self._documents_changed({doc_id})
         if self._persist_path:
             self._save_soon()
@@ -2368,7 +2368,7 @@ class HybridRetrievalEngine:
         replaced = ids & self._indexed_source_hashes.keys()
         passages = [passage for doc in docs for passage in cut[doc.id]]
         words = [self._tokenize(searched_text(chunk)) for _, chunk in passages]
-        splice = (len(ids) == 1 and bool(replaced) and not self._index_shared and self._bm25 is not None
+        splice = (len(ids) == 1 and bool(replaced) and self._bm25 is not None
                   and (self._embeddings is None or len(self._embeddings) == len(self._chunks))
                   and (not with_vectors or self._embedder is None or self._embeddings is not None))
         if splice:
@@ -2396,9 +2396,10 @@ class HybridRetrievalEngine:
                 self._chunked_without_embedder |= self._embedder is None
                 self._indexed_source_hashes.update(self._source_hashes(docs))
                 if splice:
-                    start = self._splice(docs[0].id, passages, words, vectors)
-                    self._trees.update(trees)
-                    self._describe_documents(docs, start, start + len(passages))
+                    start = self._splice(docs[0].id, passages, words, vectors, trees)
+                    if start is not None:
+                        self._trees.update(trees)
+                        self._describe_documents(docs, start, start + len(passages))
                 else:
                     self._embeddings, self._no_vector = vectors, no_vector
                 if self._embeddings is None:
@@ -2446,15 +2447,25 @@ class HybridRetrievalEngine:
         return start
 
     def _splice(self, doc_id: str, passages: list[tuple[str, Chunk]], words: list[list[str]],
-                vectors: np.ndarray | None) -> int:
-        """Exchange one file's contiguous rows. Queries already scoring a snapshot keep the old lists."""
+                vectors: np.ndarray | None, trees: dict[str, DocumentTree]) -> int | None:
+        """Return the first row to describe, or None when the shared-index path described all rows."""
+        self._doc_content_hashes.pop(doc_id, None)
+        self._graph_ready = self._graph_failed = False
+        self._graph_rag = None
+        self._vector_room = self._mrl_embeddings = self._embedding_norms = None
+        # A trial can join during encoding. Decide under the publication lock,
+        # before touching postings or descriptions it still reads.
+        if self._index_shared:
+            kept = [i for i, (key, _) in enumerate(self._chunks) if key != doc_id]
+            self._embeddings, self._no_vector = self._room_for(passages, kept, vectors)
+            self._put_in_order(passages, words, {doc_id}, trees)
+            return None
         start = self._doc_start(doc_id)
         self._documents_without_passages.discard(doc_id)
         self.passage_revision += 1
         old_slots = self._doc_slots.pop(doc_id, [])
         end = start + len(old_slots)
         delta = len(passages) - len(old_slots)
-        self._doc_content_hashes.pop(doc_id, None)
         self._trees.pop(doc_id, None)
         for term in self._doc_title_tokens.pop(doc_id, ()):
             docs = self._title_term_doc_ids[term]
@@ -2482,9 +2493,6 @@ class HybridRetrievalEngine:
             self._embeddings = np.concatenate((old[:start], vectors, old[end:]))
         else:
             self._embeddings, self._no_vector = vectors, []
-        self._vector_room = self._mrl_embeddings = self._embedding_norms = None
-        self._graph_ready = self._graph_failed = False
-        self._graph_rag = None
         return start
 
     @contextmanager
@@ -2591,8 +2599,10 @@ class HybridRetrievalEngine:
             self._vectors_failed = True
             return None
 
-    def _room_for(self, passages: list[tuple[str, Chunk]], kept: list[int] | None) -> tuple[np.ndarray | None, list[int]]:
-        """The rows of the ``kept`` passages (None: of all), then zeros for ``passages``, and which rows hold no vector."""
+    def _room_for(
+        self, passages: list[tuple[str, Chunk]], kept: list[int] | None, vectors: np.ndarray | None = None,
+    ) -> tuple[np.ndarray | None, list[int]]:
+        """Keep existing rows, then append the new vectors or reserve zero rows until they are ready."""
         with self._index_lock:
             rows, missing = self._embeddings, self._no_vector
             if rows is None or len(rows) != len(self._chunks):
@@ -2600,6 +2610,8 @@ class HybridRetrievalEngine:
         if kept is not None:
             left_out = set(missing)
             rows, missing = rows[kept], [new for new, old in enumerate(kept) if old in left_out]
+        if vectors is not None:
+            return self._rows_and(rows, vectors), missing
         total = len(rows) + len(passages)
         room = self._rows_and(rows, np.zeros((len(passages), rows.shape[1]), dtype=rows.dtype)) if passages else rows
         return room, [*missing, *range(len(rows), total)]
