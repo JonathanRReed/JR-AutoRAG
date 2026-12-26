@@ -672,21 +672,56 @@ def test_ask_counts_retries_and_never_caches_a_failed_search(refunds, monkeypatc
         assert ask()["trace_id"] == second["trace_id"]
 
 
-@pytest.mark.parametrize("mode", ["float32", "binary_hybrid", "binary"])
-@pytest.mark.parametrize("configured", [True, False])
-def test_intentional_keyword_search_never_encodes_the_question(store, mode, configured):
+@pytest.fixture
+def stations(store):
+    from app.schemas.config import AppConfig, RetrievalDefaults
+    from app.services import _build_retrieval_config
+
+    config = AppConfig(retrieval=RetrievalDefaults(
+        embedding_model="", use_reranking=False, dense_weight=0, sparse_weight=1, recency_weight=0))
+    station = store.add(title="A", text="The railway station has two platforms.")
+    orchids = store.add(title="B", text="Orchids bloom in March.")
+    store.add(title="C", text="A tram stops here.")
     engine = make(store)
-    engine._bq_enabled = True
-    engine.index_documents([store.add(title="A", text="Orchids bloom in March.")])
-    engine._embedder.read.clear()
-    params = {"retrieval_mode": mode}
-    if configured:
-        engine._config.dense_weight, engine._config.sparse_weight = 0, 1
-    else:
-        params.update(dense_weight=0, sparse_weight=1)
-    hits = asyncio.run(engine.query("When do orchids bloom?", routing_params=params))
-    assert hits[0].document.title == "A"
-    assert not engine._embedder.read
+    engine._config = _build_retrieval_config(config)
+    engine._embedder.encode = lambda texts, **kw: np.array([
+        [1, 0, 0] if "station" in text or text in {"火车站", "Train depot"} else
+        [0, 1, 0] if "Orchids" in text or "blossom" in text else [0, 0, 1]
+        for text in texts], dtype=np.float32)
+    engine.build()
+    return config, engine, station, orchids
+
+
+def test_optimize_saves_dense_trial_ranks_with_zero_live_dense_weight(tmp_path, store, stations):
+    from app.core.experiments import ExperimentRunStore
+    from app.core.gatherer import Gatherer
+    from app.routers.experiments import run_experiment
+    from app.schemas.experiments import SearchExample, SearchExperiment
+
+    config, engine, station, orchids = stations
+    container = SimpleNamespace(config_store=SimpleNamespace(read=lambda: config), document_store=store,
+                                retrieval_engine=engine, gatherer=Gatherer(engine))
+    runs = ExperimentRunStore(tmp_path / "runs.json")
+    cases = SearchExperiment(examples=[
+        SearchExample(question="火车站", document_id=station.id),
+        SearchExample(question="When do plants blossom?", document_id=orchids.id),
+        SearchExample(question="Train depot", document_id=station.id, validation=True),
+        SearchExample(question="When does it blossom?", document_id=orchids.id, validation=True),
+    ])
+    run = asyncio.run(run_experiment(cases, SimpleNamespace(state=SimpleNamespace()), container, runs))
+    trials = runs.get(run["id"])["trials"]
+    assert {(t["ranking"]["fusion_mode"], t["ranking"]["dense_weight"]) for t in trials} == {
+        (fusion, weight) for fusion in ("rrf", "cc_dbsf") for weight in (0, 0.25, 0.75)}
+    assert all(t["tuning_ranks"] == [1, 1] for t in trials)
+
+
+def test_hybrid_off_finds_a_match_without_shared_words(stations):
+    from app.services import _build_retrieval_config
+
+    config, engine, station, _ = stations
+    config.retrieval.hybrid = False
+    engine._config = _build_retrieval_config(config)
+    assert titles(engine, "Train depot")[:1] == [station.title]
 
 
 def test_unread_literal_match_leaves_room_for_the_older_dense_match(store):

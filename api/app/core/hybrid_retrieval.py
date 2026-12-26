@@ -2877,15 +2877,6 @@ class HybridRetrievalEngine:
         if search is not None and self._last_cache.get("embedding_cache") in {"hit", "miss"}:
             search.used_model = True
 
-    def _use_dense(self, routing_params: dict[str, Any] | None) -> bool:
-        # Automatic weights can otherwise turn a deliberate keyword search back into a hybrid one.
-        params = routing_params or {}
-        if self._config.dense_weight <= 0:
-            return False
-        if "dense_weight" in params:
-            return float(params["dense_weight"] or 0) > 0
-        return float(params.get("sparse_weight") or 0) < 1
-
     def _dense_search(
         self, query: str, top_k: int, allowed_indices: set[int] | None = None,
         expected_generation: int | None = None,
@@ -3733,8 +3724,6 @@ class HybridRetrievalEngine:
         loop = asyncio.get_event_loop()
 
         async def run_dense():
-            if not self._use_dense(routing_params):
-                return [], {"embedding_cache": "skipped"}
             emit("Semantic search (dense)...", 0.1)
 
             def _dense_in_context():
