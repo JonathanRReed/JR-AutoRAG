@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 from .evidence_framing import SHOWN_LETTERS, evidence_rule, new_boundary, render_chunk_block
 from .pii_detector import clip_text
-from .words import content_words, split_sentences
+from .words import content_words, join_selected_sentences, split_sentences
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -522,25 +522,22 @@ INCORRECT means the context is irrelevant to the query."""
             if not sentences:
                 continue
             total_sentences += len(sentences)
-            scored: list[tuple[str, float]] = []
-            for sentence in sentences:
+            scored: list[tuple[int, float]] = []
+            for index, sentence in enumerate(sentences):
                 sent_terms = set(content_words(sentence))
                 if not sent_terms:
                     continue
                 overlap = len(query_terms & sent_terms) / len(sent_terms)
                 if overlap >= min_overlap:
-                    scored.append((sentence, overlap))
+                    scored.append((index, overlap))
             if not scored:
                 continue
             scored.sort(key=lambda x: x[1], reverse=True)
             selected = scored[:max_sentences]
             trimmed_chunks += 1
             trimmed_sentences += len(selected)
-            labeled_sentences = [
-                f"[{chunk.id}::s{i+1}] {sentence}"
-                for i, (sentence, _) in enumerate(selected)
-            ]
-            chunk.snippet = " ".join(labeled_sentences)
+            chunk.snippet = join_selected_sentences((index, sentences[index]) for index, _ in selected)
+            chunk.trimmed = True
         return {
             "trimmed_chunks": trimmed_chunks,
             "trimmed_sentences": trimmed_sentences,
@@ -567,7 +564,9 @@ INCORRECT means the context is irrelevant to the query."""
                 "at", "by", "for", "with", "about", "to", "from", "of",
                 "and", "or", "not", "it", "this", "that", "these", "those"
             }
-            query_terms = {w.lower() for w in query.split() if len(w) > 4 and w.lower() not in ignore_words}
+            query_terms = dict.fromkeys(
+                w.lower() for w in query.split() if len(w) > 4 and w.lower() not in ignore_words
+            )
             if not query_terms:
                 return RetrievalVerdict.CORRECT, 1.0, []
             chunk_text = " ".join(c.snippet.lower() for c in chunks if hasattr(c, 'snippet'))

@@ -1047,6 +1047,8 @@ class Orchestrator:
                 ppr_kwargs: dict[str, Any] = {"top_k": 5}
                 if _accepts_kwarg(graph.ppr_retrieve, "allowed_doc_ids"):
                     ppr_kwargs["allowed_doc_ids"] = usable_doc_ids
+                if _accepts_kwarg(graph.ppr_retrieve, "indexed_chunks"):
+                    ppr_kwargs["indexed_chunks"] = live_chunk_map.keys()
                 if _accepts_kwarg(graph.ppr_retrieve, "strict_provenance"):
                     ppr_kwargs["strict_provenance"] = True
                 try:
@@ -1597,6 +1599,7 @@ class Orchestrator:
         report = current_screening_report()
         payload = {
             "comparison_refill_version": 3,
+            "passage_selection_version": 1,
             "nli": semantic_evidence.model_revision(),
             "document_ids": document_ids or [],
             "cache_scope": cache_scope or "",
@@ -2679,6 +2682,12 @@ class Orchestrator:
         target_coverage = getattr(plan, "coverage_target", 0.75)
         final_coverage_ratio = 0.0
         last_missing_aspects: list[str] = []
+        candidate_ranks: dict[str, int] = {}
+
+        def remember_candidates(bundle: Any) -> None:
+            for doc_id, rank in getattr(bundle, "candidate_ranks", {}).items():
+                candidate_ranks[doc_id] = min(rank, candidate_ranks.get(doc_id, rank))
+
         # Corrective policy knobs (kept conservative to bound cost)
         policy_config = {
             "incorrect_widen_factor": 1.5,
@@ -2768,6 +2777,7 @@ class Orchestrator:
             for _step_idx, step_query, step_evidence, duration_ms in step_results:
                 plan_step = active_steps[_step_idx] if _step_idx < len(active_steps) else plan.steps[0]
                 iteration_chunks.extend(step_evidence.chunks)
+                remember_candidates(step_evidence)
 
                 embedding_cache = step_evidence.cache_info.get("embedding_cache")
                 literal_hits = step_evidence.cache_info.get("literal_hits", 0)
@@ -2912,6 +2922,7 @@ class Orchestrator:
                         document_ids=document_ids,
                         routing_params=routing_params,
                     )
+                    remember_candidates(sub_evidence)
                     iteration_chunks.extend(sub_evidence.chunks)
                     iteration_details["slot_fill_chunks_added"] = iteration_details.get("slot_fill_chunks_added", 0) + len(sub_evidence.chunks)
 
@@ -2932,6 +2943,7 @@ class Orchestrator:
                             document_ids=document_ids,
                             routing_params=routing_params,
                         )
+                        remember_candidates(clar_evidence)
                         iteration_chunks.extend(clar_evidence.chunks)
                         iteration_details.setdefault("clarification_chunks_added", 0)
                         iteration_details["clarification_chunks_added"] += len(clar_evidence.chunks)
@@ -2946,6 +2958,7 @@ class Orchestrator:
                                 document_ids=document_ids,
                                 routing_params=routing_params,
                             )
+                            remember_candidates(sub_evidence)
                             iteration_chunks.extend(sub_evidence.chunks)
                         iteration_details["decomposed_queries"] = len(sub_queries)
                     except Exception:
@@ -3090,6 +3103,7 @@ class Orchestrator:
                 routing_params=routing_params,
             )
             chunks = aggregate_evidence(evidence.chunks)
+            remember_candidates(evidence)
 
         # Source screening guard: whatever path produced a chunk, a withheld
         # document's text stops here. Verified sources go first.
@@ -3148,6 +3162,8 @@ class Orchestrator:
                         return self._source_screener.is_withheld(doc_id)
 
                 bridge_kwargs: dict[str, Any] = {}
+                if _accepts_kwarg(bridge_fn, "candidate_ranks"):
+                    bridge_kwargs["candidate_ranks"] = candidate_ranks
                 if _accepts_kwarg(bridge_fn, "allowed_doc_ids"):
                     bridge_kwargs["allowed_doc_ids"] = set(document_ids) if document_ids else None
                 elif _accepts_kwarg(bridge_fn, "document_ids"):

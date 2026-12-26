@@ -9,11 +9,12 @@ This module provides intelligent context trimming to:
 
 from __future__ import annotations
 
+from bisect import bisect
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .words import split_sentences, words
+from .words import join_selected_sentences, split_sentences, words
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -210,24 +211,21 @@ class ContextCompressor:
         scored_passages.sort(key=lambda p: (not p.verified, -p.relevance_score))
 
         max_chars = max_tokens * self.CHARS_PER_TOKEN
-        selected: list[CitedPassage] = []
+        by_source: dict[str, list[tuple[int, str]]] = {}
         current_chars = 0
-        used_chunk_ids = set()
-
         for passage in scored_passages:
-            passage_chars = len(passage.text)
+            chosen = by_source.get(passage.chunk_id, [])
+            sentence = (passage.sentence_index, passage.text)
+            at = bisect(chosen, sentence)
+            # Only the two neighbours decide what stands between the sentences.
+            around = chosen[max(0, at - 1):at], chosen[at:at + 1]
+            passage_chars = len(join_selected_sentences([*around[0], sentence, *around[1]])) - len(
+                join_selected_sentences([*around[0], *around[1]]))
             if current_chars + passage_chars > max_chars:
                 continue
-
-            selected.append(passage)
-            used_chunk_ids.add(passage.chunk_id)
+            chosen.insert(at, sentence)
+            by_source[passage.chunk_id] = chosen
             current_chars += passage_chars
-
-        by_source: dict[str, list[tuple[int, str]]] = {}
-        for passage in selected:
-            by_source.setdefault(passage.chunk_id, []).append(
-                (passage.sentence_index, passage.text)
-            )
 
         texts = []
         citations = []
@@ -240,14 +238,10 @@ class ContextCompressor:
             [chunk.id for chunk in chunks if chunk.id in by_source] + list(by_source)
         ))
         for i, chunk_id in enumerate(ordered_sources, 1):
-            # Restore original sentence order within each chunk.
-            ordered_sentences = [
-                text for _, text in sorted(by_source[chunk_id], key=lambda item: item[0])
-            ]
             chunk_obj = chunk_by_id.get(chunk_id)
             chunk_title = chunk_obj.title if chunk_obj is not None else "Unknown"
 
-            combined = " ".join(ordered_sentences)
+            combined = join_selected_sentences(by_source[chunk_id])
             texts.append(f"[{i}] {combined}")
             passages.append(_passage(i, chunk_obj, chunk_id, chunk_title, combined))
             citations.append({
