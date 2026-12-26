@@ -3045,12 +3045,13 @@ class HybridRetrievalEngine:
             return []
         cached = self._cache_manager.embeddings.get(cache_key)
         if cached is not None:
-            query_embedding = np.array(cached)
+            query_embedding = np.asarray(cached, dtype=np.float32)
             self._last_cache = {"embedding_cache": "hit"}
         else:
             query_embedding = self._encode_question(embedder, query)
             if query_embedding is None:
                 return []
+            query_embedding = np.asarray(query_embedding, dtype=np.float32)
             self._cache_manager.embeddings.set(cache_key, query_embedding.tolist())
             self._last_cache = {"embedding_cache": "miss"}
 
@@ -4039,6 +4040,7 @@ class HybridRetrievalEngine:
             half_life_days=overrides["recency_half_life_days"],
         )
         final_results.sort(key=lambda x: x[1], reverse=True)
+        candidates = final_results
         final_results = await loop.run_in_executor(
             None,
             self._apply_diversity_rerank,
@@ -4115,8 +4117,17 @@ class HybridRetrievalEngine:
                         )
                     )
 
+            # Only the gatherer asks for the shortlist below top_k. Report
+            # its ranks after the source check so failed attempts leave none.
+            ranks = params_with_query.get("_candidate_ranks")
+            if isinstance(ranks, dict):
+                candidate_ids = [self._chunks[i][0] for i, _ in candidates if 0 <= i < len(self._chunks)]
+
         if self._sources_changed(results, source_revision):
             raise _IndexChangedDuringQuery("Source documents changed during retrieval")
+        if isinstance(ranks, dict):
+            for rank, doc_id in enumerate(candidate_ids, 1):
+                ranks.setdefault(doc_id, rank)
         return results
 
     def _sources_changed(self, results: list[RetrievalResult], revision: str) -> bool:

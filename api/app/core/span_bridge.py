@@ -9,9 +9,11 @@ bounded local scan and opens clean sentence/paragraph spans around the hit.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
+from .documents import content_sha256
 from .gatherer import EvidenceChunk
 
 _MAX_DOC_SCAN_CHARS = 200_000
@@ -400,6 +402,7 @@ def find_bridge_spans(
     document_store: Any,
     *,
     allowed_doc_ids: set[str] | None = None,
+    candidate_ranks: dict[str, int] | None = None,
     is_withheld: Callable[[str], bool] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
     missing_aspects: list[str] | None = None,
@@ -432,6 +435,7 @@ def find_bridge_spans(
     existing_intervals: dict[str, list[tuple[int, int]]] = {}
     existing_snippets: dict[str, list[str]] = {}
     doc_trust: dict[str, str] = {}
+    ranks = dict(candidate_ranks or {})
     chunk_doc_order: list[str] = []
     chunk_doc_set: set[str] = set()
 
@@ -442,6 +446,7 @@ def find_bridge_spans(
         if doc_id not in chunk_doc_set:
             chunk_doc_set.add(doc_id)
             chunk_doc_order.append(doc_id)
+            ranks[doc_id] = chunk.retrieval_rank or len(chunk_doc_order)
         if doc_id not in doc_trust and chunk.trust_level:
             doc_trust[doc_id] = chunk.trust_level
         if (
@@ -488,7 +493,7 @@ def find_bridge_spans(
         remaining_slots = max_candidate_docs - len(candidate_docs)
         extra_docs: list[Any] = []
         if allowed_doc_ids is not None:
-            for doc_id in sorted(allowed_doc_ids):
+            for doc_id in allowed_doc_ids:
                 if doc_id in seen_doc_ids or not _doc_permitted(doc_id):
                     continue
                 doc, fallback_map = _fetch_store_doc(document_store, doc_id, fallback_map)
@@ -514,10 +519,13 @@ def find_bridge_spans(
 
         # Prefer extra docs whose title matches a probe or query token
         probe_lowers = [p_low for _, p_low, _, _ in compiled_probes]
+        # Stored titles are unique. Only hash whole files for stores that allow duplicates.
+        titles = Counter(d.title for d in extra_docs)
         extra_docs.sort(
             key=lambda d: (
                 -sum(1 for p_low in probe_lowers if p_low in (getattr(d, "title", "") or "").lower()),
-                str(getattr(d, "id", "")),
+                ranks.get(d.id, float("inf")), d.title,
+                content_sha256(d.text) if titles[d.title] > 1 else "",
             )
         )
         for doc in extra_docs[:remaining_slots]:
@@ -592,7 +600,10 @@ def find_bridge_spans(
         return []
 
     raw_candidates.sort(
-        key=lambda item: (-item[0], -item[1], -item[2], str(item[3].id), item[4], item[5])
+        key=lambda item: (
+            -item[0], -item[1], -item[2], ranks.get(item[3].id, float("inf")),
+            item[3].title, item[4], item[5], content_sha256(item[6]),
+        )
     )
 
     selected: list[EvidenceChunk] = []

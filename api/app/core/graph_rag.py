@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
@@ -317,15 +317,12 @@ STRICT FORMATTING RULES:
         """
         import asyncio
 
-        all_entities: list[Entity] = []
-        all_relationships: list[Relationship] = []
-
         # Limit concurrent LLM calls to prevent local provider overload (e.g. Ollama queue full)
         semaphore = asyncio.Semaphore(3)
         total_chunks = len(chunks)
         processed_chunks = 0
 
-        async def process_chunk(chunk: EvidenceChunk) -> None:
+        async def process_chunk(chunk: EvidenceChunk) -> tuple[list[Entity], list[Relationship]]:
             nonlocal processed_chunks
             chunk_id = getattr(chunk, 'id', str(id(chunk)))
             chunk_doc_id = getattr(chunk, 'doc_id', None)
@@ -335,28 +332,29 @@ STRICT FORMATTING RULES:
 
             if not chunk_text:
                 processed_chunks += 1
-                return
+                return [], []
 
             async with semaphore:
                 if should_continue is not None and not should_continue():
-                    return
+                    return [], []
                 # Optimized: Extract both in one call
                 chunk_entities, chunk_relationships = await self.extract_knowledge_from_chunk(
                     chunk_text, chunk_id, provider, should_continue=should_continue,
                 )
 
-            all_entities.extend(chunk_entities)
-            all_relationships.extend(chunk_relationships)
-
             processed_chunks += 1
             if on_progress:
                 detail = f"Found {len(chunk_entities)} entities, {len(chunk_relationships)} relations"
                 on_progress("extracting_graph", processed_chunks, total_chunks, detail)
+            return chunk_entities, chunk_relationships
 
         if on_progress:
             on_progress("extracting_graph", 0, total_chunks)
 
-        await asyncio.gather(*(process_chunk(c) for c in chunks))
+        # Merge in passage order, independent of which model call finished first.
+        results = await asyncio.gather(*(process_chunk(c) for c in chunks))
+        all_entities = [entity for entities, _ in results for entity in entities]
+        all_relationships = [rel for _, relationships in results for rel in relationships]
 
         for entity in all_entities:
             norm_name = self._normalize_name(entity.name)
@@ -421,10 +419,10 @@ STRICT FORMATTING RULES:
                 communities_set = list(nx.connected_components(self._graph))
 
             self.communities = []
-            for i, members in enumerate(communities_set):
+            for i, members in enumerate(sorted(sorted(group) for group in communities_set)):
                 community = Community(
                     id=i,
-                    entities=list(members),
+                    entities=members,
                 )
                 self.communities.append(community)
 
@@ -534,7 +532,7 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
             if overlap > 0:
                 scored_entities.append((entity, overlap))
 
-        scored_entities.sort(key=lambda x: x[1], reverse=True)
+        scored_entities.sort(key=lambda x: (-x[1], self._normalize_name(x[0].name)))
         return [e for e, _ in scored_entities[:top_k]]
 
     def multi_hop_query(
@@ -557,7 +555,7 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
             if not start_entities:
                 return []
 
-            visited_chunks: set[str] = set()
+            visited_chunks: dict[str, None] = {}
             visited_entities: set[str] = set()
 
             queue = [(self._normalize_name(e.name), 0) for e in start_entities]
@@ -570,10 +568,10 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
                 visited_entities.add(entity_name)
 
                 if entity_name in self.entities:
-                    visited_chunks.update(self.entities[entity_name].mentions)
+                    visited_chunks.update(dict.fromkeys(self.entities[entity_name].mentions))
 
                 if depth < hops and entity_name in self._graph:
-                    for neighbor in self._graph.neighbors(entity_name):
+                    for neighbor in sorted(self._graph.neighbors(entity_name)):
                         if neighbor not in visited_entities:
                             queue.append((neighbor, depth + 1))
 
@@ -591,6 +589,7 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
         seed_entities: list[str] | None = None,
         allowed_doc_ids: set[str] | list[str] | None = None,
         strict_provenance: bool = True,
+        indexed_chunks: Iterable[str] | None = None,
     ) -> list[tuple[str, float]]:
         """Deterministic Personalized PageRank over the entity-chunk bipartite graph.
 
@@ -619,20 +618,21 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
         entity_names = sorted(self.entities.keys())
         entity_index = {name: i for i, name in enumerate(entity_names)}
 
-        chunk_id_set: set[str] = set()
-        for entity in self.entities.values():
-            for cid in entity.mentions:
+        mentions: dict[str, None] = {}
+        for name in entity_names:
+            for cid in self.entities[name].mentions:
                 if chunk_allowed(cid):
-                    chunk_id_set.add(cid)
+                    mentions[cid] = None
         for rel in self.relationships:
             for cid in rel.chunk_ids:
                 if chunk_allowed(cid):
-                    chunk_id_set.add(cid)
+                    mentions[cid] = None
 
-        if not chunk_id_set:
+        if not mentions:
             return []
 
-        chunk_ids = sorted(chunk_id_set)
+        # Use the live index order when available, otherwise first mention.
+        chunk_ids = list(mentions) if indexed_chunks is None else [cid for cid in indexed_chunks if cid in mentions]
         num_entities = len(entity_names)
         chunk_index = {cid: num_entities + i for i, cid in enumerate(chunk_ids)}
         num_nodes = num_entities + len(chunk_ids)
@@ -754,7 +754,7 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
             for cid in chunk_ids
             if r[chunk_index[cid]] > 0.0
         ]
-        ranked_chunks.sort(key=lambda item: (-item[1], item[0]))
+        ranked_chunks.sort(key=lambda item: -item[1])
         return ranked_chunks[:top_k]
 
     def get_entity_context(self, entity_name: str) -> dict[str, Any]:

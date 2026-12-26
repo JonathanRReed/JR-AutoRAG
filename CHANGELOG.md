@@ -18,6 +18,12 @@ A new document could be found only after the search model had read all of it. On
 - The API field `processing_status` now includes `searchable` between `processing` and `ready`. `GET /documents/unread` lists those documents. An upload with `sync=true` normally waits for `ready`. After a deletion, it can return `searchable` before the index rebuild finishes.
 - With binary search on, or with a model that also decides where topics change, a document is read first, as before.
 
+### More consistent passages and clearer quotes
+
+After a fresh upload, a citation could point to a different passage. The app now uses search rank to choose between equally good extra passages. It also keeps the same precision when it reuses a saved search vector.
+
+Selected sentences stay in the order you wrote them. An ellipsis marks a gap in a copied quote. The app skips answers saved with the old sentence labels.
+
 ### Darkline can read scanned pages too, if you want
 
 Tesseract stays the reader of scanned pages. If you use Darkline, **Settings > Read scanned pages with Darkline** now lets it read them instead.
