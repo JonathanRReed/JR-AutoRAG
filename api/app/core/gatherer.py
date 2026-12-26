@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .retrieval import RetrievalEngine, RetrievalResult
@@ -30,6 +30,8 @@ class EvidenceChunk:
     # Original retrieved body, before query-specific trimming.
     # Only novelty checks read this metadata; generated context uses snippet.
     novelty_text: str | None = None
+    # The snippet holds only sentences chosen for the question.
+    trimmed: bool = False
     # Trust level of the source document, set by source screening.
     trust_level: str = "unverified"
     # Text derived from several documents (a graph community summary) lists
@@ -236,6 +238,7 @@ class EvidenceBundle:
     coverage: float
     token_estimate: int
     cache_info: dict[str, str]
+    candidate_ranks: dict[str, int] = field(default_factory=dict)
 
 
 class Gatherer:
@@ -255,6 +258,9 @@ class Gatherer:
         routing_params: dict | None = None,
         on_progress: Callable[[str, float], None] | None = None,
     ) -> EvidenceBundle:
+        # Only this call owns the output, even when plan steps share routing settings.
+        ranks: dict[str, int] = {}
+        routing_params = {**(routing_params or {}), "_candidate_ranks": ranks}
         results, cache_info = await self._retrieve(query, top_k, document_ids, routing_params, on_progress)
         chunks = self._to_chunks(results)
         if self._source_screener is not None:
@@ -264,12 +270,16 @@ class Gatherer:
                 # Withheld text must not use up retrieval slots. One wider
                 # call, bounded, then keep the first top_k usable chunks.
                 refill_k = min(top_k * _MAX_REFILL_FACTOR, top_k + max(top_k, 2 * dropped))
+                ranks.clear()
                 results, cache_info = await self._retrieve(query, refill_k, document_ids, routing_params, on_progress)
                 screened = self._source_screener.screen_chunks(self._to_chunks(results))[:top_k]
             chunks = screened
         coverage = min(1.0, len(chunks) / top_k) if top_k else 0.0
         token_estimate = sum(len(chunk.snippet.split()) for chunk in chunks)
-        return EvidenceBundle(chunks=chunks, coverage=coverage, token_estimate=token_estimate, cache_info=cache_info)
+        return EvidenceBundle(
+            chunks=chunks, coverage=coverage, token_estimate=token_estimate,
+            cache_info=cache_info, candidate_ranks=ranks if chunks else {},
+        )
 
     async def _retrieve(
         self,
