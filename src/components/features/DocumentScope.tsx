@@ -4,9 +4,13 @@ import type { DocumentOut } from "@/types";
 
 const statusOf = (doc: DocumentOut) => doc.processing_status || doc.metadata?.processing_status;
 
-export function isSearchable(doc: DocumentOut) {
+export function isReady(doc: DocumentOut) {
     const status = statusOf(doc);
-    return !status || status === "ready" || isUnread(doc);
+    return !status || status === "ready";
+}
+
+export function isSearchable(doc: DocumentOut) {
+    return isReady(doc) || isUnread(doc);
 }
 
 /** Search finds it by its words only, until the search model has read it. */

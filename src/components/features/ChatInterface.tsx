@@ -49,7 +49,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 
 import { Answer } from "./Answer";
 import type { CitationSource } from "./AnswerMarkdown";
-import { DocumentScope, comparisonPrompt, isSearchable } from "./DocumentScope";
+import { DocumentScope, comparisonPrompt, isReady, isSearchable } from "./DocumentScope";
 import { OriginalPage, type ReadPage } from "./OriginalPage";
 import { PresetSelector } from "./PresetSelector";
 import { ConfidenceIndicator } from "./ConfidenceIndicator";
@@ -1433,10 +1433,11 @@ export function ChatInterface({
         ? "minmax(0, 1fr)"
         : `${showHistory ? "260px" : "0px"} minmax(0, 1fr) ${showSources && layoutHasSources ? "340px" : "0px"}`;
 
-    const readyDocs = documents.filter(isSearchable);
+    const searchableDocs = documents.filter(isSearchable);
+    const readyDocs = documents.filter(isReady);
     const inScope = selectedDocumentIds.length
-        ? readyDocs.filter(doc => selectedDocumentIds.includes(doc.id))
-        : readyDocs;
+        ? searchableDocs.filter(doc => selectedDocumentIds.includes(doc.id))
+        : searchableDocs;
     const comparisonTotal = Number(queryResult?.metrics?.comparison_documents);
     const comparisonSources = Number(queryResult?.metrics?.comparison_sources);
 
@@ -1663,7 +1664,7 @@ export function ChatInterface({
         ? `${selectedDocumentIds.length} selected`
         : askBlockedByMissingDocs
             ? "Picked documents gone"
-            : `All docs (${readyDocs.length})`;
+            : `All docs (${searchableDocs.length})`;
 
     const lastQuestion = history.findLast(turn => turn.role === "user")?.content;
     const emptyChat = !hasAnswer && !history.length && !isQuerying;
@@ -1685,7 +1686,7 @@ export function ChatInterface({
                                     : "The documents you picked are no longer in this library. Choose documents to search, or search all documents."}
                             </span>
                             <div className="flex flex-wrap items-center gap-2">
-                                {readyDocs.length > 0 ? (
+                                {searchableDocs.length > 0 ? (
                                     <Button
                                         type="button"
                                         variant="outline"
