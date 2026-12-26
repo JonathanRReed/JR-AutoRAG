@@ -56,6 +56,18 @@ def test_withheld_documents_do_not_use_up_the_places_of_the_overviews(container)
     assert len({part.doc_id for part in overviews}) == 5 and not {part.doc_id for part in overviews} & set(newest)
 
 
+def test_a_long_title_is_not_cut_inside_an_address(container):
+    fill(container, 1)
+    orchestrator = container.orchestrator
+    orchestrator.sync_derived_from_retriever()
+    doc_id, tree = next(iter(orchestrator._document_trees.items()))
+    tree.get_node(tree.root_id).title = "x " * 96 + "alice@example.com"
+
+    titles = [part.title for part in orchestrator._overviews(doc_id, tree)]
+
+    assert titles[0].endswith("(Overview)") and not any("alice" in title for title in titles)
+
+
 @pytest.mark.parametrize("raptor", [False, True])
 def test_a_question_about_the_whole_library_gets_a_few_overviews(container, raptor):
     config = container.config_store.read()
