@@ -175,57 +175,122 @@ _SHOPS = "".join(rf"|(?<=\b{word} hàng )" for word in ("cửa", "nhà", "khách
 _AIR_DEFENCE = "".join(rf"(?<!\b{word} phòng )" for word in ("thống", "lượng", "lửa", "súng", "pháo", "đội", "địa", "vị", "chủng", "quân"))
 # Words that turn a statement around, in the languages the checks are measured in. English has its own list in each check.
 # Chosen on public texts that stand in all these languages and in English (XQuAD, FLORES-200).
-_NOT = re.compile("|".join((
-    r"\b(?:nicht|nichts|kein(?:e[mnrs]?|erlei|eswegs)?|nie|niemals|niemand(?:e[mns])?|ohne|weder)\b",  # German
-    r"\b(?:nunca|jamás|ningun[ao]s?|ningún|nadie|tampoco)\b",  # Spanish
-    r"\b(?:fără|nimeni|nimic|niciodată)\b",  # Romanian
-    r"\b(?:değil\w*|yok(?:tur|tu)?(?! e[dt])|hiç(?:bir)?|asla)\b",  # Turkish
-    r"\b(?:не(?! менее| более)|нет|ни|никогда|нельзя|без|никто|ничего|невозможно)\b",  # Russian
-    r"\b(?:δεν|(?<!\b[οη] )(?<!\b(?:οι|το|τα) )δε|μην?|όχι|χωρίς|ούτε|κανένα[ςν]?|καμία|καμιά)\b",  # Greek
-    r"\b[وف]?(?:لا(?! (?:[يت]زال|سيما|بد))|لم|لن|ليس(?:ت|وا)?|بدون|دون)\b",  # Arabic
-    r"(?<!\S)(?:नहीं|नही|न|ना|बिना)(?=[\s।,.!?]|$)",  # Hindi
-    "(?<!หรือ)ไม่(?!นาน|กี่|ว่า|เพียงแต่)|มิได้|ไร้(?!สาย)",  # Thai
-    r"\b(?:(?<!hay )(?:(?<!hàng )" + _SHOPS + ")" + _AIR_DEFENCE + r"không(?! (?:gian|khí|quân|chỉ|lâu sau))|chưa|chẳng(?! hạn)|đừng)\b",  # Vietnamese
-)), re.IGNORECASE)
+_NOT = re.compile(r"\b(?:" + "|".join((
+    r"(?:nicht|nichts|kein(?:e[mnrs]?|erlei|eswegs)?|(?-i:nie|NIE|^Nie(?= [a-zäöü]))|niemals|niemand(?:e[mns])?|ohne|weder)",  # German
+    r"(?:nunca|jamás|ningun[ao]s?|ningún|nadie|tampoco)",  # Spanish
+    r"(?:fără|nimeni|nimic|niciodată)",  # Romanian
+    r"(?:değil\w*|yok(?:tur|tu)?(?! e[dt])|hiç(?:bir)?|asla)",  # Turkish
+    r"(?:не(?! менее| более)|нет|ни|никогда|нельзя|без|никто|ничего|невозможно)",  # Russian
+    r"(?:δεν|(?<!\b[οη] )(?<!\b(?:οι|το|τα) )δε|μην?|όχι|χωρίς|ούτε|κανένα[ςν]?|καμία|καμιά)",  # Greek
+    r"[وف]?(?:لا(?! (?:[يت]زال|سيما|بد))|لم|لن|ليس(?:ت|وا)?|بدون|دون)",  # Arabic
+    r"(?:(?<!hay )(?:(?<!hàng )" + _SHOPS + ")" + _AIR_DEFENCE + r"không(?! (?:gian|khí|quân|chỉ|lâu sau))|chưa|chẳng(?! hạn)|đừng)",  # Vietnamese
+)) + r")\b", re.IGNORECASE)
+_NOT_HINDI_THAI = re.compile(
+    r"(?<!\S)(?:नहीं|नही|न|ना|बिना)(?=[\s।,.!?]|$)"
+    "|(?<!หรือ)ไม่(?!นาน|กี่|ว่า|เพียงแต่)|มิได้|ไร้(?!สาย)")
+
 _KANA = re.compile("[\u3040-\u30ff]")  # Japanese has its own words with the letters below.
 _NOT_CHINESE = re.compile(
     "(?<!不得)(?<![差对對必])不(?!同(?!意)|一(?!定)|公(?!开|開|布|佈)|[仅僅但断斷少过過久管论論列错錯幸至平等锈鏽丹]|服从|服從|得不|动产|動產)"
     "|(?<![淹沉埋出])[没沒](?![收落])|未(?![来來])|[无無](?![论論线線数數限辜]|人[机機驾駕潜潛]|[锡錫])|[并並]非|绝非|絕非")
 # Short words and endings that mean something else in other languages count only beside a clue to their own.
-_NOT_BESIDE = (
-    (re.compile(r"\b(?:que|[Ll]os|[Ll]as|[Ee]l|del|una|por)(?= [a-záéíóúñ])"), re.compile(r"(?:\b(?:sin|SIN)|^\W*Sin(?! [A-Z][a-z]))\b(?!\(| (?i:embargo|d(?:a|al|all\w*|ai|agli)|[a-z])\b)")),  # Spanish
-    (re.compile(r"[ăîșşțţ]|\b(?:este|sunt|pentru)\b"), re.compile(r"\b(?:[Nn]u|NU|[Nn]ici(?:un|o|odată)?)\b|\b[Nn]-(?:a|o|au|ar|am|ai)\b")),  # Romanian
-    (re.compile(r"[ğışĞİŞ]|\b(?:bir|ve|[Bb]u|için)\b"), re.compile(  # Turkish puts "not" inside the verb.
-        r"(?<!olup )\b(?!namaz|damad|\w*(?:komedi|sermaye|hükmed)|temas|paslanmaz|[iİ]nanılmaz)(?:\w{2,}m(?:[ae](?:d[ıi](?!yor|r\b)|m[ıi]ş|m[ae]k|m[ae]s|z(?:\b|s|d|l[ae]r)|s[ae]\b|y[ae](?:c|n))|[ıiuü]yor)"
+_NOT_BESIDE = {
+    "es": (re.compile(r"\b(?:que|[Ll]os|[Ll]as|[Ee]l|del|una|por)(?= [a-záéíóúñ])"), re.compile(r"(?:\b(?:sin|SIN)|^\W*Sin(?! [A-Z][a-z]))\b(?!\(| (?i:embargo|d(?:a|al|all\w*|ai|agli)|[a-z])\b)")),  # Spanish
+    "ro": (re.compile(r"[ăîșşțţ]|\b(?:este|sunt|pentru)\b"), re.compile(r"\b(?:[Nn]u|NU|[Nn]ici(?:un|o|odată)?)\b|\b[Nn]-(?:a|o|au|ar|am|ai)\b")),  # Romanian
+    # The ability endings identify Turkish even in sentences without distinctive letters.
+    "tr": (re.compile(r"[ğışĞİŞ]|\b(?:bir|ve|[Bb]u|için|[a-zçğıöşü]{2,}(?:amaz|emez|abilir|ebilir)(?:ler|lar)?)\b"), re.compile(  # Turkish puts "not" inside the verb.
+        r"(?<!olup )\b(?=\w{2,}m[aeıiuü])(?!(?-i:[A-ZÇĞİÖŞÜ][a-zçğıöşü]+m[ae]z\b))"
+        r"(?!namaz|damad|\w*(?:komedi|sermaye|hükmed)|temas|paslanmaz|[iİ]nanılmaz)(?:\w{2,}m(?:[ae](?:d[ıi](?!yor|r\b)|m[ıi]ş|m[ae]k|m[ae]s|z(?:\b|s|d|l[ae]r)|s[ae]\b|y[ae](?:c|n))|[ıiuü]yor)"
         r"|(?:ol|yap|et|kal|gel|git|al|ver|gör|bil|ed[ie]l|yapıl)m[ae]d[ae]n\b(?! önce))", re.IGNORECASE)),
-)
+}
 
-
-_ALWAYS, _CHINESE, _JAPANESE = -1, -2, -3  # "Not" whatever stands around it; unless Japanese does; Japanese does.
+_ALWAYS, _CHINESE, _JAPANESE, _NO = "always", "zh", "ja", "no"
+# Clues for shared words such as French "pas" (Dutch "step") and Italian "non".
+# Some words, like "não", identify their language on their own.
+_CLUES = {
+    "fr": frozenset("le la les des une un du dans au aux que pour sur et est sont il ne à avec qui ce elle ont mais plus".split()),
+    "it": frozenset("il lo gli di nel nella per che una del della con da si sono è al alla e ha più degli dei questa essere anche possono dalla dagli".split()),
+    "pt": frozenset("os uma não ao aos em na nas pelo pela com também são foi pode podem estão".split()),
+    "nl": frozenset("het de een zijn er op van voor heeft te met om niet".split()),
+    "sv": frozenset("en ett den det och att är får för inte av till på som kan ska".split()),
+}
+_NEGATIVES = re.compile(
+    r"\b(?:"
+    r"(?P<fr>(?<!\bfaux )(?<!\bun )(?<!\bfranchir le )(?<!\bmarquer le )pas(?! (?:seulement|de deux|à pas)\b)"
+    r"|sans(?![- ]s[eé]rif\b)|aucune?s?|jamais|rien)"
+    r"|(?P<it>non(?!-| (?:solo|soltanto|profit|stop)\b)|nessun[oa]?|senza|niente|nulla)"
+    r"|(?P<pt>não(?! (?:só|apenas|bộ)\b)|nenhumas?|nenhuns?|ninguém|sem)"  # Vietnamese "não bộ" means brain.
+    r"|(?P<nl>niet(?! alleen\b)|geen|nooit|niets|zonder|niemand)"
+    r"|(?P<sv>inte(?! bara\b)|ej|ingen|inget|inga|aldrig|utan)"
+    r")\b")
+# Look for endings directly in the kana. Skip adjectives, invitations, "might" and "must".
+_NOT_JAPANESE = re.compile(
+    r"(?<!かもしれ)(?<!なければなら)(?<!なくてはなら)(?<![少危幼汚切])な(?:い(?!か[?？])|かった)"
+    r"|(?<!かもしれ)(?<!なければなり)(?<!なくてはなり)ません(?!か)")
+_CONCORD = frozenset("nessuno nessuna nessun niente nulla ninguém nenhuma nenhum nenhuns nenhumas".split())
 
 
 class Nots(NamedTuple):
     """Which words for "not" a sentence may hold, and whose short ones the rest of it speaks for."""
-    found: frozenset[int]
-    clues: frozenset[int]
+    found: frozenset[str]
+    clues: frozenset[str]
+    repeated: frozenset[str] = frozenset()
 
     def agree(self, other: "Nots") -> bool:
-        """Whether both say "not" or neither does. Only these two sentences decide what their short words mean."""
+        """Compare negations using clues from these two sentences alone."""
         clues = self.clues | other.clues
         if _JAPANESE in clues:
             clues -= {_CHINESE}
+        if "pt" in clues:
+            clues -= {_NO}  # Portuguese "no" means "in the".
+        if self.repeated.isdisjoint(clues) != other.repeated.isdisjoint(clues):
+            return False
         return self.found.isdisjoint(clues) == other.found.isdisjoint(clues)
 
 
 def find_nots(text: str, english: re.Pattern[str]) -> Nots:
-    """The words for "not" in one sentence: English ones from the check's own list, and those in German, Spanish, Romanian,
-    Turkish, Russian, Greek, Arabic, Hindi, Thai, Vietnamese and Chinese."""
+    """Collect possible negations and language clues separately for each sentence."""
     text = " ".join(unicodedata.normalize("NFC", text).split())
-    plain = _LEFT_OUT.sub("", text)
-    found = {number for number, (_, word) in enumerate(_NOT_BESIDE) if word.search(text)}
-    if english.search(text.replace("\u2019", "'")) or _NOT.search(plain):
+    plain = text if text.isascii() else _LEFT_OUT.sub("", text)
+    found = {key for key, (_, word) in _NOT_BESIDE.items() if word.search(text)}
+    clues = {key for key, (clue, _) in _NOT_BESIDE.items() if clue.search(text)}
+    clues.update((_ALWAYS, _NO))
+    # Ignore capitalized names and titles, but allow sentence-initial "Non è" and "Sem o".
+    if text[:1].isupper() and text.partition(" ")[2][:1].islower():
+        text = text[:1].lower() + text[1:]
+    tokens = set(text.split())
+    clues.update(key for key, hints in _CLUES.items() if not hints.isdisjoint(tokens))
+    text = text.replace("\u2019", "'")
+    if " n'" in text or text.startswith("n'"):
+        clues.add("fr")
+    if text.startswith("l'"):
+        clues.add("it")
+    if _NOT.search(plain) or (not text.isascii() and _NOT_HINDI_THAI.search(text)):
         found.add(_ALWAYS)
-    if _NOT_CHINESE.search(plain):
-        found.add(_CHINESE)
-    clues = {number for number, (clue, _) in enumerate(_NOT_BESIDE) if clue.search(text)}
-    return Nots(frozenset(found), frozenset(clues | {_ALWAYS, _JAPANESE if _KANA.search(text) else _CHINESE}))
+    for match in english.finditer(text):
+        if match[0].lower() != "no":
+            found.add(_ALWAYS)
+            break
+        if match[0] == "No" and match.start() and text[match.start() - 1] in '"“«' and text[match.end() + 1:match.end() + 2].isupper():
+            continue  # A quoted title such as "No Man's Land".
+        found.add(_NO)
+    repeated = set()
+    if not text.isascii() and _KANA.search(text):
+        text = re.sub(r"『[^『』]*』|ない(?:わけでは|ことは|では)ない", " ", text)
+        clues.add(_JAPANESE)
+        if matches := _NOT_JAPANESE.findall(text):
+            found.add(_JAPANESE)
+            if len(matches) > 1:
+                repeated.add(_JAPANESE)
+    else:
+        clues.add(_CHINESE)
+        if not text.isascii() and _JOINED_LETTER.search(text) and _NOT_CHINESE.search(plain):
+            found.add(_CHINESE)
+    for match in _NEGATIVES.finditer(text):
+        key = match.lastgroup
+        if key is not None:
+            # In "non ... niente" and "não ... ninguém" two words express one negative.
+            if key in found and match[0] not in _CONCORD:
+                repeated.add(key)
+            found.add(key)
+    return Nots(frozenset(found), frozenset(clues), frozenset(repeated))

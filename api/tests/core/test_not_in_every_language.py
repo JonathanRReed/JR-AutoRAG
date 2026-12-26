@@ -124,3 +124,82 @@ def test_a_long_odd_text_is_searched_quickly(text):
     start = time.perf_counter()
     says_not(text)
     assert time.perf_counter() - start < 1
+
+
+# Check each translation both ways. Repeating either rule should also pass.
+PARKING = {
+    "English": ("Guests may park in the north yard.", "Guests may not park in the north yard."),
+    "German": ("Gäste dürfen im Nordhof parken.", "Gäste dürfen im Nordhof nicht parken."),
+    "Spanish": ("Los visitantes pueden aparcar en el patio norte.", "Los visitantes no pueden aparcar en el patio norte."),
+    "Romanian": ("Vizitatorii pot parca în curtea de nord.", "Vizitatorii nu pot parca în curtea de nord."),
+    "Turkish": ("Ziyaretçiler kuzey avluya park edebilir.", "Ziyaretçiler kuzey avluya park edemez."),
+    "Greek": ("Οι επισκέπτες μπορούν να σταθμεύουν στη βόρεια αυλή.", "Οι επισκέπτες δεν μπορούν να σταθμεύουν στη βόρεια αυλή."),
+    "Russian": ("Гости могут парковаться в северном дворе.", "Гости не могут парковаться в северном дворе."),
+    "Vietnamese": ("Khách được đỗ xe ở sân phía bắc.", "Khách không được đỗ xe ở sân phía bắc."),
+    "Arabic": ("يمكن للزوار الوقوف في الساحة الشمالية.", "لا يمكن للزوار الوقوف في الساحة الشمالية."),
+    "Hindi": ("मेहमान उत्तरी आँगन में गाड़ी खड़ी कर सकते हैं।", "मेहमान उत्तरी आँगन में गाड़ी खड़ी नहीं कर सकते हैं।"),
+    "Chinese": ("访客可以在北院停车。", "访客不可以在北院停车。"),
+    "Thai": ("ผู้มาเยือนจอดรถในลานทิศเหนือได้", "ผู้มาเยือนจอดรถในลานทิศเหนือไม่ได้"),
+    "French": ("Les visiteurs peuvent stationner dans la cour nord.", "Les visiteurs ne peuvent pas stationner dans la cour nord."),
+    "Italian": ("Gli ospiti possono parcheggiare nel cortile nord.", "Gli ospiti non possono parcheggiare nel cortile nord."),
+    "Portuguese": ("Os visitantes podem estacionar no pátio norte.", "Os visitantes não podem estacionar no pátio norte."),
+    "Dutch": ("Bezoekers mogen op de noordplaats parkeren.", "Bezoekers mogen niet op de noordplaats parkeren."),
+    "Swedish": ("Gäster får parkera på den norra gården.", "Gäster får inte parkera på den norra gården."),
+    "Japanese": ("来客は北側の中庭に駐車できます。", "来客は北側の中庭に駐車できません。"),
+}
+
+
+@pytest.mark.parametrize("language", PARKING)
+def test_parking_rule_in_both_directions(language):
+    contract = EvidenceContract()
+    end = "。" if language in ("Chinese", "Japanese") else "."
+    for source in PARKING[language]:
+        for claim in PARKING[language]:
+            answer = f"{claim.rstrip('.。।')} [1]{end}"
+            assert supported(answer, source, "") == (source == claim)
+            assert (contract.verify_answer(answer, [chunk(source)]).coverage_ratio == 1) == (source == claim)
+
+
+@pytest.mark.parametrize("negative, ordinary", [
+    ("Misafirler burada kalamaz.", "The exhibit lists Yaramaz and Korkmaz."),
+    ("Misafirler eve giremez.", "Bu akşam namaz vakti geldi."),
+    ("Le bureau n'ouvre jamais le dimanche.", "Le bureau n'ouvre que le dimanche."),
+    ("Les visiteurs entrent sans billet.", "Les visiteurs viennent pas seulement le dimanche."),
+    ("Il museo è chiuso senza preavviso.", "This is a non profit group."),
+    ("Os visitantes entram sem bilhete.", "Sem wrote the report in May."),
+    ("Er zijn geen plaatsen meer.", "De heer Geen woont in Utrecht."),
+    ("Besökare får ej gå in.", "The artist Ej lives in Malmö."),
+    ("来客は北側の中庭に駐車できない。", "子供が少ない町は静かです。"),
+    ("昨日は営業しなかった。", "危ない場所に行きます。"),
+])
+def test_other_negatives_and_similar_words(negative, ordinary):
+    assert says_not(negative)
+    assert not says_not(ordinary)
+
+
+@pytest.mark.parametrize("source, answer", [
+    ("Die Ärztin Nie arbeitet heute im Krankenhaus.", "Die Ärztin arbeitet heute im Krankenhaus"),
+    ("The festival screened “No Man's Land” on Friday.", "The festival screened on Friday"),
+    ("Bu hafta Yaramaz ailesi eve geliyor.", "Bu hafta aile eve geliyor"),
+    ("Os visitantes podem estacionar no pátio norte.", "Os visitantes podem estacionar"),
+])
+def test_a_name_or_preposition_is_not_a_negative(source, answer):
+    assert supported(f"{answer} [1].", source, "")
+    assert EvidenceContract().find_supporting_span(answer, [chunk(source)])[1] == "c1"
+
+
+def test_another_negative_in_a_second_clause():
+    for source, claim in [
+        ("Il museo non apre e il bar apre.", "Il museo non apre e il bar non apre."),
+        ("入口は閉まらないが、出口は閉まる。", "入口は閉まらないが、出口は閉まらない。"),
+    ]:
+        assert says_not(source)
+        assert not supported(f"{claim.rstrip('.。')} [1].", source, "")
+    assert says_not("Il museo non vende niente.")
+    assert find_nots("Il museo non vende niente.", re.compile("(?!)")).agree(find_nots("Il museo non vende.", re.compile("(?!)")))
+
+
+def test_japanese_invitations_and_titles():
+    assert says_not("来客は駐車できません。")
+    for other in ("一緒に行きませんか？", "映画『帰らない』を見た。", "行かないわけではない。", "明日は雨かもしれない。"):
+        assert not says_not(other)
