@@ -6,7 +6,7 @@ that uses the in-process Milvus-compatible store for memory-efficient search.
 
 from __future__ import annotations
 
-from ..embedding_profiles import encode_query, embedding_fingerprint
+from ..embedding_profiles import embedding_fingerprint
 
 import asyncio
 import contextvars
@@ -484,10 +484,10 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             query_embedding = np.asarray(cached, dtype=np.float32)
             self._last_cache = {"embedding_cache": "hit"}
         else:
-            query_embedding = np.asarray(
-                encode_query(embedder, [query], convert_to_numpy=True)[0],
-                dtype=np.float32,
-            )
+            encoded = self._encode_question(embedder, query)
+            if encoded is None:
+                return []
+            query_embedding = np.asarray(encoded, dtype=np.float32)
             self._cache_manager.embeddings.set(cache_key, query_embedding.tolist())
             self._last_cache = {"embedding_cache": "miss"}
 
@@ -741,7 +741,9 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         if cached is not None:
             self._last_cache = {"embedding_cache": "hit"}
             return list(cached)
-        embedding = encode_query(embedder, [query], convert_to_numpy=True)[0]
+        embedding = self._encode_question(embedder, query)
+        if embedding is None:
+            return None
         self._cache_manager.embeddings.set(cache_key, embedding.tolist())
         self._last_cache = {"embedding_cache": "miss"}
         return embedding.tolist()

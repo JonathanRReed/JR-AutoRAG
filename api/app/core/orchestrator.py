@@ -2634,6 +2634,7 @@ class Orchestrator:
         graph_retrieval_ms = 0.0
         embedding_cache_hits = 0
         embedding_cache_misses = 0
+        embedding_failed = False
 
         cfg_use_hyde = bool(getattr(cfg_retrieval, "use_hyde", False))
         hyde_allowed, hyde_gate_reason = self._should_use_hyde(query, query_type)
@@ -2770,6 +2771,8 @@ class Orchestrator:
                     embedding_cache_hits += 1
                 elif embedding_cache == "miss":
                     embedding_cache_misses += 1
+                elif embedding_cache == "failed":
+                    embedding_failed = True
                 if isinstance(literal_hits, int):
                     gatherer_details["literal_hits"] += literal_hits
 
@@ -3038,6 +3041,8 @@ class Orchestrator:
             iteration += 1
 
         all_chunks = accumulated_chunks
+        if embedding_failed and not (embedding_cache_hits or embedding_cache_misses):
+            by_words_only = {"keywords_only": True}
         gatherer_details["total_iterations"] = len(gatherer_details["iterations"])
         gatherer_details["final_verdict"] = retrieval_verdict.value if retrieval_verdict else "unknown"
         gatherer_details["embedding_cache_hits"] = embedding_cache_hits

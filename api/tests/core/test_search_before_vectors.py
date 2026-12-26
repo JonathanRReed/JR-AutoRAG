@@ -8,6 +8,7 @@ import time
 from dataclasses import replace
 from types import SimpleNamespace
 
+import httpx
 import numpy as np
 import pytest
 from test_answer_confidence import FakeProvider, answer_pipeline
@@ -426,3 +427,69 @@ def test_rows_wait_for_the_question_under_way(store):
 
     asyncio.run(ask()).join(20)
     assert not engine._missing()
+
+
+def test_a_rejected_question_keeps_keyword_results_and_tells_the_reader(tmp_path, monkeypatch):
+    pipeline = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=False)
+    pipeline._provider = FakeProvider("The finance team approves refunds [1].")
+    engine = pipeline._retrieval
+    engine._embedder = Model()
+    engine.build()
+    remote = hybrid_retrieval.RemoteEmbeddingClient("test", "test")
+    engine._embedder = remote
+    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(401))) as remote._client:
+        answer = asyncio.run(pipeline.answer("Who approves refunds?"))
+        assert answer["sources"][0]["title"] == "Refund policy"
+        assert answer["metrics"]["keywords_only"] is True
+        assert asyncio.run(pipeline.answer("What about zebras?"))["metrics"]["keywords_only"] is True
+    engine._embedder = Model()
+    assert "keywords_only" not in asyncio.run(pipeline.answer("Who handles refunds?"))["metrics"]
+
+
+def test_a_query_encode_error_is_logged_and_an_index_change_still_retries(store, monkeypatch, caplog):
+    engine = engine_for(store)
+    engine.index_documents([store.add(title="A", text="Orchids bloom in March.")])
+    failures = iter([hybrid_retrieval._IndexChangedDuringQuery(), AssertionError("unexpected encoder error")])
+
+    def fail(*args, **kwargs):
+        raise next(failures)
+
+    monkeypatch.setattr(engine._embedder, "encode", fail)
+
+    async def ask():
+        assert (await engine.query("orchids"))[0].document.title == "A"
+        assert engine.get_last_cache_info()["index_changed"] == "retrieval_retried"
+
+    asyncio.run(ask())
+    assert "unexpected encoder error" in caplog.text
+
+
+@pytest.mark.parametrize(("text", "question"), [
+    ("火车站在公园旁边。", "火车站"), ("火车站在公园旁边。", "公园在哪里？"),
+    ("The tram stops beside the market.", "tram schedule"),
+])
+def test_unread_words_when_bm25_gives_them_zero_weight(store, text, question):
+    engine = engine_for(store, recency_weight=0)
+    old = store.add(title="A", text="Orchids bloom in March.")
+    engine.index_documents([old])
+    new = store.add(title="B", text=text)
+    engine.index_documents([new], vectors=False)
+    assert not engine._sparse_search(question, 5)
+    hits = asyncio.run(engine.query(question, routing_params={"dense_weight": 0.9, "sparse_weight": 0.1}))
+    assert hits[0].document.title == "B"
+    assert [h.document.title for h in asyncio.run(engine.query(question, document_ids=[old.id]))] == ["A"]
+
+
+def test_complete_index_matches_main_scores_and_order(store):
+    engine = engine_for(store, recency_weight=0)
+    for title, text in (("A", "Orchids bloom in March."), ("B", "火车站在公园旁边。"), ("C", "The tram stops beside the market.")):
+        engine.index_documents([store.add(title=title, text=text)], vectors=False)
+    engine.finish_vectors()
+    # Float representations from a full build on 4682768 with the same deterministic model and no clock boost.
+    for question, order, scores in [
+        ("火车站", "BCA", ["0x1.0aa4062c5990fp-6", "0x1.e37658f872269p-8", "0x1.d41d41d41d41cp-8"]),
+        ("Where is the tram?", "CBA", ["0x1.57cb9ffaa0d18p-6", "0x1.7c8817c8817c8p-7", "0x1.767dce434a9b1p-7"]),
+    ]:
+        hits = asyncio.run(engine.query(question))
+        assert [hit.document.title for hit in hits] == list(order)
+        assert [float(hit.score).hex() for hit in hits] == scores

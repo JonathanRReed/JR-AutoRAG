@@ -2612,6 +2612,17 @@ test("Ask comparison keeps both explicit IDs and reports incomplete source cover
 });
 
 
+test("Ask reports when the search model could not read the question", async () => {
+  storeSessionKey(GOOD_KEY);
+  serverA.docs = [{ id: "old", title: "Old", text: "", metadata: { processing_status: "ready" } }];
+  serverA.streamEvents = [{ type: "result", data: {
+    answer: "The tram stops here.", chunks: [], sources: [], trace_id: "t", metrics: { keywords_only: true }, steps: [],
+  } }];
+  await mount();
+  await askQuestion("Where does the tram stop?");
+  expect(container.textContent).toContain("Search used keywords only");
+});
+
 test("a new document can be asked about while the search model reads it, and the page says so", async () => {
   storeSessionKey(GOOD_KEY);
   serverA.docs = [

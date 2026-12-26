@@ -1969,6 +1969,13 @@ export function ChatInterface({
                                         </div>
                                     </details>
                                 )}
+                                {!isQuerying && queryResult?.metrics?.keywords_only === true && (
+                                    <Alert>
+                                        <Info data-icon="inline-start" />
+                                        <AlertTitle>Search used keywords only</AlertTitle>
+                                        <AlertDescription>The search model could not read this question. Try words from the document.</AlertDescription>
+                                    </Alert>
+                                )}
                                 {!isQuerying && queryResult?.metrics?.new_documents_by_words === true && (
                                     <Alert>
                                         <Info data-icon="inline-start" />

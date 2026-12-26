@@ -15,6 +15,7 @@ import contextvars
 import gc
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -2827,6 +2828,18 @@ class HybridRetrievalEngine:
             if expected is not None and (self._index_building or self._index_generation != expected):
                 raise _IndexChangedDuringQuery("Retrieval index changed during query")
 
+    def _encode_question(self, embedder: Any, query: str) -> np.ndarray | None:
+        try:
+            return encode_query(embedder, [query], convert_to_numpy=True)[0]
+        except _IndexChangedDuringQuery:
+            raise
+        except httpx.HTTPError as exc:
+            logging.getLogger(__name__).warning("Question embedding failed: %s", type(exc).__name__)
+        except Exception:
+            logging.getLogger(__name__).exception("Could not encode the question")
+        self._last_cache = {"embedding_cache": "failed"}
+        return None
+
     def _dense_search(
         self, query: str, top_k: int, allowed_indices: set[int] | None = None,
         expected_generation: int | None = None,
@@ -2854,7 +2867,9 @@ class HybridRetrievalEngine:
             query_embedding = np.array(cached)
             self._last_cache = {"embedding_cache": "hit"}
         else:
-            query_embedding = encode_query(embedder, [query], convert_to_numpy=True)[0]
+            query_embedding = self._encode_question(embedder, query)
+            if query_embedding is None:
+                return []
             self._cache_manager.embeddings.set(cache_key, query_embedding.tolist())
             self._last_cache = {"embedding_cache": "miss"}
 
@@ -3668,6 +3683,8 @@ class HybridRetrievalEngine:
             )
         if allowed_indices is not None and not allowed_indices:
             return []
+        if allowed_indices is not None:
+            unread.intersection_update(allowed_indices)
         loop = asyncio.get_event_loop()
 
         async def run_dense():
@@ -3708,7 +3725,7 @@ class HybridRetrievalEngine:
 
         dense_task = asyncio.create_task(run_dense())
         sparse_task = asyncio.create_task(run_sparse())
-        literal_task = asyncio.create_task(run_literal())
+        literal_task = asyncio.create_task(run_literal(pairs=bool(unread)))
 
         (
             (dense_results, dense_cache),
@@ -3722,10 +3739,13 @@ class HybridRetrievalEngine:
         if literal_hits:
             self._last_cache["literal_hits"] = literal_hits
         if unread and dense_results:
-            dense_results = self._with_unread(dense_results, sparse_results, unread)
+            # In a two-passage library BM25 can give every matching word zero weight.
+            dense_results = self._with_unread(dense_results, sparse_results or literal_results, unread)
 
         # Handle fallback cases
         if not dense_results and not sparse_results and not literal_results:
+            if unread:  # The literal search already counted pairs.
+                return []
             # In a library of one or two files every word is common, and counts for nothing in the keyword search. Longer
             # words were counted by the literal search. Chinese, Japanese and Thai are searched by every two letters.
             literal_results, literal_hits, exact_phrase_indices = await run_literal(pairs=True)
