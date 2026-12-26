@@ -1,4 +1,4 @@
-"""Cut a text into the words that keyword search compares, in every alphabet."""
+"""Cut a text into the words that keyword search and the checks of an answer compare, in every alphabet."""
 
 from __future__ import annotations
 
@@ -12,6 +12,14 @@ _ASCII_WORDS = re.compile(r"[a-z0-9]+")
 _LEFT_OUT = re.compile("[\u0300-\u036f\u0591-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7\u0610-\u061a\u0640\u064b-\u065f\u0670]")
 # These are written without spaces between words, or (Korean) with endings joined to them: every two letters are a "word".
 _JOINED = "\u0e00-\u0eff\u1000-\u109f\u1100-\u11ff\u1780-\u17ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\U00020000-\U0003ffff"
+_JOINED_LETTER = re.compile(f"[{_JOINED}]")
+# Between two sentences. Chinese and Japanese put no space after the full stop, only a closing quote or a citation.
+_AFTER_A_STOP = "\u300d\u300f\uff09\u3011\u201d\u2019"
+SENTENCE_BREAK = (
+    r"(?<=[.!?\u061f\u06d4\u0964\u0965])\s+"
+    rf"|(?:(?<=[\u3002\uff01\uff1f])|(?<=[\u3002\uff01\uff1f][{_AFTER_A_STOP}])|(?<=[\u3002\uff01\uff1f]\[\d\]))"
+    rf"(?![{_AFTER_A_STOP}\u3002\uff01\uff1f\[])\s*"
+)
 
 
 @lru_cache(maxsize=1)
@@ -44,6 +52,14 @@ def _signs() -> dict[int, str]:
     return table
 
 
+def _plain(text: str) -> str:
+    """Without capitals, accents and other forms of the same letter."""
+    if text.isascii():
+        return text.lower()
+    plain = unicodedata.normalize("NFKD", text.translate(_signs())).casefold()
+    return unicodedata.normalize("NFC", _LEFT_OUT.sub("", plain))
+
+
 def words(text: str) -> list[str]:
     if text.isascii():
         return _ASCII_WORDS.findall(text.lower())
@@ -51,12 +67,73 @@ def words(text: str) -> list[str]:
     if "\u00ad" in text:
         # It shows where a word may break, but many PDFs use it as a real hyphen. So the word counts whole and in parts.
         text = broken.sub(lambda word: f"{word[0].replace(chr(0xad), '')} {word[0]}", text)
-    plain = unicodedata.normalize("NFKD", text.translate(_signs())).casefold()
-    text = unicodedata.normalize("NFC", _LEFT_OUT.sub("", plain))
-    return [word for run in found.findall(text) for part in parts.findall(run) for word in _pairs(part)]
+    return [word for run in found.findall(_plain(text)) for part in parts.findall(run) for word in _pairs(part)]
 
 
 def _pairs(part: str) -> list[str]:
     if len(part) < 3 or not re.match(f"[{_JOINED}]", part):
         return [part]
     return [part[at:at + 2] for at in range(len(part) - 1)]
+
+
+def says_something(word: str, shortest: int) -> bool:
+    """Long enough to compare. Two letters are, in an alphabet that joins its words."""
+    return len(word) >= shortest or (len(word) == 2 and _JOINED_LETTER.match(word) is not None)
+
+
+def content_words(text: str, shortest: int = 3) -> list[str]:
+    """The words without numbers and without the short ones."""
+    return [word for word in words(text) if says_something(word, shortest) and not any(ch.isdigit() for ch in word)]
+
+
+@lru_cache(maxsize=8)
+def _compound(inside: str, after: str) -> re.Pattern[str]:
+    letter = _patterns()[0].pattern
+    return re.compile(rf"(?<!\w){letter}(?:[{re.escape(inside)}]{letter})*" + (f"{re.escape(after)}?" if after else ""))
+
+
+def words_and_values(text: str, inside: str, after: str = "", shortest: int = 3) -> set[str]:
+    """The words, and whole values such as "2024-05-01", "v2.1" and "50%", with the signs that may stand in or after one."""
+    found: set[str] = set()
+    for token in _compound(inside, after).findall(_apart(_plain(text))):
+        parts = _patterns()[1].findall(token) if _JOINED_LETTER.search(token) else [token]
+        for part in parts:
+            if any(ch.isdigit() for ch in part):
+                found.add(part.strip(inside) if len(parts) > 1 else part)
+            else:
+                found.update(word for word in _pairs(part) if says_something(word, shortest))
+    return found
+
+
+_BORDER = re.compile(rf"(?<=[{_JOINED}])(?=[+-]?\d|[^\W{_JOINED}])|(?<=[^\W{_JOINED}])(?=[{_JOINED}])")
+
+
+def _apart(text: str) -> str:
+    """With a space between letters that need none and a number or a word in other letters."""
+    return text if text.isascii() else _BORDER.sub(" ", text)
+
+
+_NUMBER_SIGNS = re.compile(r"(?<=\d)(?:(?P<group>\u066c|\uff0c(?=\d{3}(?!\d)))|(?P<point>[\u066b\uff0e])(?=\d))"
+                           r"|(?<=\d)(?P<gap>\s?)[\u066a\uff05]|\uff0d(?=\d)")
+
+
+def _ascii_sign(sign: re.Match[str]) -> str:
+    return "," if sign["group"] else "." if sign["point"] else "-" if sign["gap"] is None else f"{sign['gap']}%"
+
+
+def plain_numbers(text: str) -> str:
+    """The text with the digits 0 to 9 and the signs , . - % in its numbers, and each apart from letters that need no space."""
+    if text.isascii():
+        return text
+    return _apart(_NUMBER_SIGNS.sub(_ascii_sign, "".join(str(unicodedata.decimal(ch)) if ch.isdecimal() else ch for ch in text)))
+
+
+def count_words(text: str) -> int:
+    """About how many words a sentence has. Two joined letters count as one."""
+    return max(len(text.split()), len(_JOINED_LETTER.findall(text)) // 2)
+
+
+def is_other_alphabet(text: str) -> bool:
+    """Whether most letters are none of the Latin alphabet."""
+    letters = [ch for ch in text if ch.isalpha()]
+    return 2 * sum(ord(ch) > 0x24f and not 0x1e00 <= ord(ch) < 0x1f00 for ch in letters) > len(letters)
