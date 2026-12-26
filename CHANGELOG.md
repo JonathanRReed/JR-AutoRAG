@@ -8,6 +8,16 @@ Darkline now reads a single page in one process. On 422 one-page PDFs from the o
 
 Both missed the goal of coming within 5% of the time before #272. Reading word positions for tables still costs time. The one-page set took about 10% longer than before #272 and the long file took 27% longer.
 
+### Replacing or deleting one file
+
+Search updates the passages and word counts for the file you changed. Other files keep their vectors. You can search them while the model reads a replacement.
+
+With binary search or a model that chooses where passages end, the replacement can stay marked "processing" until the model finishes. Otherwise you can search the new text by its words as soon as the passages are indexed.
+
+Replacing or deleting a file no longer shifts passage numbers in a running search trial. When no passage matches, the overview uses document order, even after a replacement.
+
+Deleting several files at once or deleting a file with the knowledge graph enabled can still require a full build.
+
 ### A new document can be searched at once
 
 A new document could be found only after the search model had read all of it. On a small computer that takes seconds for every file and minutes for many.

@@ -420,10 +420,8 @@ async def test_recency_can_promote_a_candidate_before_final_top_k(make_engine):
         ("Archive", "Orion launch date is October 4.", {"updated_at": "2000-01-01T00:00:00+00:00"}),
         ("Latest", "Orion launch date is October 11.", {"updated_at": datetime.now(UTC).isoformat()}),
     ])
-    # SQLite records import/update times; inject controlled publication dates
-    # into the scoring cache to isolate the final-selection ordering.
-    engine._doc_timestamps[docs[0].id] = datetime(2000, 1, 1, tzinfo=UTC)
-    engine._doc_timestamps[docs[1].id] = datetime.now(UTC)
+    docs[0].metadata = {"updated_at": "2000-01-01T00:00:00+00:00"}
+    docs[1].metadata = {"updated_at": datetime.now(UTC).isoformat()}
 
     results = await engine.query("Orion launch date", top_k=1, routing_params={"recency_weight": 5.0})
 

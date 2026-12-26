@@ -129,8 +129,16 @@ def live_view(live: HybridRetrievalEngine, config: HybridConfig, reranker: Any) 
         if live._index_building or (live.has_embedder and live._missing()):
             raise ExamError("The search index is being updated. Try again when it is ready.")
         view = copy.copy(live)
+        view._indexed_source_hashes = live._indexed_source_hashes.copy()
+        view._doc_content_hashes = live._doc_content_hashes.copy()
+        view._digests = {}
+        if getattr(live, "_bq_store", None) is not None:
+            # The store replaces its packed array on updates. Give the trial its own list of records.
+            view._bq_store = copy.copy(live._bq_store)
+            view._bq_store._chunks = live._bq_store._chunks.copy()
         live._index_shared = True  # The next added file goes into a new word index, not into the one both read.
-    view._taking_in, view._preparing = False, 0  # The copy never hears when the live engine is done.
+    # The copy never hears when the live engine is done.
+    view._taking_in, view._preparing, view._replacements = False, 0, 0
     view._config = config
     view._reranker = reranker
     if getattr(view, "_bq_enabled", False) and not getattr(view, "_bq_ready", False):
