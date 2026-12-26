@@ -166,8 +166,9 @@ def _rebuild_index_after_delete(container: ServiceContainer) -> None:
         finally:
             # Read after the forget, whether or not it raised. A later delete moves it.
             generation = orchestrator.derived_generation
-            container.retrieval_engine.build()
+            container.retrieval_engine.build(vectors=False)
             orchestrator.take_derived_artifacts_after_rebuild(generation)
+    container.ingest.read_soon()
 
 
 def _clean_up_after_delete(

@@ -41,7 +41,10 @@ class IndexingStub:
         self.indexed = []
         self.during_index = during_index
 
-    def index_documents(self, docs):
+    def has_vectors(self, _doc_id) -> bool:
+        return True
+
+    def index_documents(self, docs, vectors=True):
         self.indexed.extend(docs)
         if self.during_index is not None:
             self.during_index(docs)

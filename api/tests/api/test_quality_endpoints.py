@@ -34,7 +34,10 @@ class FakeRetrieval:
     def __init__(self) -> None:
         self.indexed = False
 
-    def index_documents(self, _docs) -> None:
+    def has_vectors(self, _doc_id) -> bool:
+        return True
+
+    def index_documents(self, _docs, vectors=True) -> None:
         self.indexed = True
 
 

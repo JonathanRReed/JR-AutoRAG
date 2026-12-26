@@ -121,6 +121,9 @@ def _get_docx() -> Any:
 
 _INDEX_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autorag-index")
 _INDEX_LOCK = Lock()
+SEARCHABLE = "searchable"  # The processing status between "processing" and "ready": keywords find the document already.
+# The search model reads new documents here, after they went into the index. Meanwhile others can go in.
+_READING_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autorag-reading")
 _LANGEXTRACT_SYNTHETIC_BEGIN = "[[LANGEXTRACT_SYNTHETIC_FACTS_BEGIN]]"
 _LANGEXTRACT_SYNTHETIC_END = "[[LANGEXTRACT_SYNTHETIC_FACTS_END]]"
 _BINARY_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
@@ -188,6 +191,35 @@ class IngestPipeline:
         self._policy_registry = policy_registry
         self._on_index_updated = on_index_updated
         self._parser_router = DocumentParserRouter()
+        self._reading: dict[str, Document] = {}  # Searchable by keywords. The search model has yet to read them.
+
+    def read_soon(self) -> None:
+        """Have the search model read, in the background, what it has not read yet."""
+        _READING_EXECUTOR.submit(self._read)
+
+    def resume(self) -> None:
+        """Finish the documents that an earlier run of the app left halfway. The start has put them into the index."""
+        halfway = {doc.id: doc for doc in self._store.list()
+                   if doc.metadata.get("processing_status") in {"processing", SEARCHABLE}}
+        if halfway:
+            self._reading |= halfway
+            _READING_EXECUTOR.submit(lambda: (self._retrieval.wait_for_models(), self._read()))
+
+    def _read(self) -> None:
+        waiting = list(self._reading)
+        try:
+            if self._retrieval.finish_vectors(self._settle) and self._on_index_updated is not None:
+                self._on_index_updated()
+        except Exception:
+            logger.warning("The search model could not read every document", exc_info=True)
+        self._settle(waiting)  # Also without vectors, for example without a model: keywords find them, and /readyz says so.
+
+    def _settle(self, doc_ids: list[str] | None = None) -> None:
+        for doc_id in [doc_id for doc_id in list(self._reading) if self._retrieval.has_vectors(doc_id)] if doc_ids is None else doc_ids:
+            doc = self._reading.pop(doc_id, None)
+            if doc is not None:
+                self._update_stored_metadata(doc, {
+                    "processing_status": "ready", "processed_at": datetime.now(UTC).isoformat()})
 
     def set_on_index_updated(self, callback: Callable[[], None] | None) -> None:
         """Register a callback invoked after newly ingested documents are indexed."""
@@ -297,21 +329,19 @@ class IngestPipeline:
                     # before it must not put the deleted document back.
                     if self._store.get(doc.id) is None:
                         return
-                    if hasattr(self._retrieval, "index_documents"):
-                        self._retrieval.index_documents([doc])
-                    else:
-                        self._retrieval.build()
-                        if hasattr(self._retrieval, "increment_corpus_version"):
-                            self._retrieval.increment_corpus_version()
+                    self._retrieval.index_documents([doc], vectors=False)
                 if self._on_index_updated is not None:
                     try:
                         self._on_index_updated()
                     except Exception:
                         logger.warning("on_index_updated callback failed", exc_info=True)
-                self._update_stored_metadata(doc, {
-                    "processing_status": "ready",
-                    "processed_at": datetime.now(UTC).isoformat(),
-                })
+                self._reading[doc.id] = doc
+                if self._retrieval.has_vectors(doc.id):
+                    self._settle([doc.id])
+                    return
+                self._update_stored_metadata(doc, {"processing_status": SEARCHABLE})
+                if not sync:
+                    self.read_soon()
             except Exception as exc:
                 self._update_stored_metadata(doc, {
                     "processing_status": "error",
@@ -320,6 +350,8 @@ class IngestPipeline:
 
         if sync:
             do_build()
+            if doc.id in self._reading:
+                self._read()
         else:
             _INDEX_EXECUTOR.submit(do_build)
 

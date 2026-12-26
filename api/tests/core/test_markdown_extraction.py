@@ -411,7 +411,10 @@ def test_system_markup_inside_code_or_mid_line_is_kept_and_matches() -> None:
 
 
 class _NoIndex:
-    def index_documents(self, _docs) -> None:
+    def has_vectors(self, _doc_id) -> bool:
+        return True
+
+    def index_documents(self, _docs, vectors=True) -> None:
         return None
 
 

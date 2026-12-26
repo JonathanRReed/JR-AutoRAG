@@ -2070,7 +2070,7 @@ class Orchestrator:
             if raw_embeddings is None or not raw_chunks:
                 return None
             try:
-                if len(raw_embeddings) != len(raw_chunks):
+                if len(raw_embeddings) != len(raw_chunks) or getattr(self._retrieval, "_no_vector", None):
                     return None
             except TypeError:
                 return None

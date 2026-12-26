@@ -125,7 +125,7 @@ def load_reranker(live: HybridRetrievalEngine) -> Any:
 def live_view(live: HybridRetrievalEngine, config: HybridConfig, reranker: Any) -> HybridRetrievalEngine:
     """The live index seen through other search settings. The live engine itself is not changed."""
     with live._index_lock:
-        if live._index_building:
+        if live._index_building or live._no_vector:
             raise ExamError("The search index is being updated. Try again when it is ready.")
         view = copy.copy(live)
         live._index_shared = True  # The next added file goes into a new word index, not into the one both read.

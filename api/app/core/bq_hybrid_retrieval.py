@@ -165,6 +165,9 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             self._bq_ready = False
             self._last_bq_error = f"Binary index update failed ({type(error).__name__})"
 
+    def _words_first(self) -> bool:
+        return not self._bq_enabled and super()._words_first()  # Binary rows are added file by file, from the vectors.
+
     def _vectors_added(self) -> None:
         if self._bq_enabled:
             self._try_binary_update(self._build_bq_index)
@@ -210,7 +213,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         if not self._bq_enabled:
             self._bq_ready = False
             return
-        if not self._chunks or self._embeddings is None:
+        if self._missing() or not self._chunks:
             self._bq_ready = False
             return
 
@@ -337,9 +340,10 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
     def build(
         self,
         on_progress: Callable[[str, int, int, str | None], None] | None = None,
+        vectors: bool = True,
     ) -> None:
         with self._mutating_index():
-            super().build(on_progress=on_progress)
+            super().build(on_progress=on_progress, vectors=vectors)
             if self._bq_enabled:
                 self._try_binary_update(self._build_bq_index)
 
@@ -436,6 +440,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         active = _bq_hybrid_shortlist_active.get()
         if active is None:
             active = bool(self._bq_config.bq_hybrid_shortlist)
+        with self._index_lock:
+            active = active and not self._missing()
         if not active:
             return super()._dense_search(
                 query,
@@ -638,7 +644,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
 
         with self._index_lock:
             binary_buildable = (
-                bool(self._chunks) and self._embeddings is not None
+                bool(self._chunks) and not self._missing()
                 and validate_dimension(int(self._embeddings.shape[1]))
             )
         # Missing or unaligned embeddings cannot become binary-ready until the
