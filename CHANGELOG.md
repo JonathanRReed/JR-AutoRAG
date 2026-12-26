@@ -20,7 +20,7 @@ Both missed the goal of coming within 5% of the time before #272. Reading word p
 
 Such a question could come back at once with nothing found, although the documents hold the answer. This happened most easily just after a delete. The question now waits for the build, for up to ten seconds. If a build takes longer than that, the answer says that the index is being rebuilt and that your documents were not searched.
 
-If a build stops during a second search, the app tries again. If a file changes or cannot be read and no usable passages remain, the app asks you to try again. Before, it could give an answer without sources or say it found nothing.
+If a build stops during a second search, the app tries again. If the second search still finds nothing, the answer keeps the passages of the first one. If a file changes or cannot be read and no usable passages remain, the app asks you to try again. Before, it could give an answer without sources or say it found nothing.
 
 The reader panel says "still being read" for a new file, where it said "0 chunks".
 

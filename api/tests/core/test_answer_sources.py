@@ -124,6 +124,9 @@ async def test_a_missing_source_at_a_late_screening_step(tmp_path, monkeypatch, 
 
     result = await pipeline.answer(QUESTION, on_stage=stage)
     assert missed
+    if when == "compression_retry":  # The file can be read again, so the first passage still counts.
+        assert result["answered"] and result["sources"] and not result["withheld_sources"]
+        return
     assert result["answer"].startswith(INDEX_REBUILDING)
     assert not result["answered"] and result["screening_proof"] is None
     assert result["withheld_sources"][0]["reason"] == "unresolved_source"
@@ -146,19 +149,26 @@ async def test_a_replaced_source_cannot_support_the_previous_text(pipeline, when
 
 
 @pytest.mark.asyncio
-async def test_a_retry_that_runs_out_of_time_does_not_generate_without_sources(pipeline, monkeypatch):
+@pytest.mark.parametrize("why", ["still building", "no hits"])
+async def test_a_second_search_that_finds_nothing_keeps_the_first_passages(pipeline, monkeypatch, why):
     engine = pipeline._retrieval
     monkeypatch.setattr(hybrid_retrieval, "WAIT_FOR_FILE", 0.03)
     stages = []
 
     def stage(name):
         stages.append(name)
-        if name == "retrieval_retry":
+        if name == "retrieval_retry" and why == "still building":
             monkeypatch.setattr(engine, "_index_building", True)
+        elif name == "retrieval_retry":
+            monkeypatch.setattr(engine, "_query_once", nothing)
+
+    async def nothing(*_):
+        return []
 
     result = await pipeline.answer(QUESTION, on_stage=stage)
     assert "retrieval_retry" in stages
-    assert result["answer"] == INDEX_REBUILDING
+    assert result["answer"].startswith("Finance approves refunds [1]")
+    assert result["sources"] and result["chunks"]
     assert "generation_retry" not in stages
 
 

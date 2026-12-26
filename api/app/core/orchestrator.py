@@ -4278,26 +4278,31 @@ For each question:
                 on_stage("compression_retry")
             context, citations, chunks = run_compression_step("compression_retry", chunks)
             if not chunks and effective_query_mode == QueryMode.GROUNDED:
-                return index_rebuilding()
-            conflict_result = self._conflict_detector.detect(chunks)
-            conflict_instruction = _build_conflict_instruction(conflict_result)
-
-            if on_stage:
-                on_stage("generation_retry")
-            answer, retry_gen_details, citations, chunks = await run_generation_step(
-                "generation_retry",
-                context,
-                citations,
-                conflict_instruction,
-                chunks,
-                allow_flare=False,
-                extra_details={"retry": True},
-            )
-            if retry_gen_details.get("status") == "error":
-                # The model stopped answering. Keep the draft; it is checked again below.
+                # The second search found nothing. The first passages still count, unless their documents changed.
+                first = checked_draft[3]
+                if len(self._source_screener.screen_chunks(first)) < len(first):
+                    return index_rebuilding()
                 answer, context, citations, chunks, conflict_result = checked_draft
             else:
-                no_generator_reason = _no_generator_reason(retry_gen_details)
+                conflict_result = self._conflict_detector.detect(chunks)
+                conflict_instruction = _build_conflict_instruction(conflict_result)
+
+                if on_stage:
+                    on_stage("generation_retry")
+                answer, retry_gen_details, citations, chunks = await run_generation_step(
+                    "generation_retry",
+                    context,
+                    citations,
+                    conflict_instruction,
+                    chunks,
+                    allow_flare=False,
+                    extra_details={"retry": True},
+                )
+                if retry_gen_details.get("status") == "error":
+                    # The model stopped answering. Keep the draft; it is checked again below.
+                    answer, context, citations, chunks, conflict_result = checked_draft
+                else:
+                    no_generator_reason = _no_generator_reason(retry_gen_details)
 
             # Re-verify the replacement answer so stale check results from the
             # discarded draft are never attached to confidence or metrics.
