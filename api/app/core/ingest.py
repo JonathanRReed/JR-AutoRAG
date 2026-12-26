@@ -186,6 +186,7 @@ class IngestPipeline:
         self._langextract = LangExtractEnricher(data_dir=data_dir)
         self._policy_registry = policy_registry
         self._on_index_updated = on_index_updated
+        self._published_revision: int | None = None
         self._parser_router = DocumentParserRouter()
         self._reading_lock = Lock()
         self._reading: dict[str, Document] = {}  # Searchable by keywords. The search model has yet to read them.
@@ -225,8 +226,8 @@ class IngestPipeline:
     def _read(self, tries: int = 0) -> None:
         waiting = self._reading.copy()
         try:
-            if self._retrieval.finish_vectors(self._settle) and self._on_index_updated is not None:
-                self._on_index_updated()
+            if self._retrieval.finish_vectors(self._settle):
+                self._publish_passages()
         except Exception:
             logger.warning("The search model could not read every document", exc_info=True)
             keywords_only = True
@@ -258,6 +259,14 @@ class IngestPipeline:
     def set_on_index_updated(self, callback: Callable[[], None] | None) -> None:
         """Register a callback invoked after newly ingested documents are indexed."""
         self._on_index_updated = callback
+        self._published_revision = None
+
+    def _publish_passages(self) -> None:
+        """Refresh derived data once, and again if the model had to recut the passages."""
+        revision = getattr(self._retrieval, "passage_revision", None)
+        if self._on_index_updated is not None and (revision is None or revision != self._published_revision):
+            self._on_index_updated()
+            self._published_revision = revision
 
     def ingest_text(
         self,
@@ -356,11 +365,10 @@ class IngestPipeline:
                     if not self._current(doc):
                         return
                     self._retrieval.index_documents([doc], vectors=False)
-                if self._on_index_updated is not None:
-                    try:
-                        self._on_index_updated()
-                    except Exception:
-                        logger.warning("on_index_updated callback failed", exc_info=True)
+                try:
+                    self._publish_passages()
+                except Exception:
+                    logger.warning("on_index_updated callback failed", exc_info=True)
                 if not self._retrieval.has_vectors(doc.id) and self._retrieval.has_document(doc.id):
                     self._update_stored_metadata(doc, {"processing_status": SEARCHABLE})
                 with self._reading_lock:

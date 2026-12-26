@@ -633,6 +633,7 @@ class HybridRetrievalEngine:
         self._index_lock = threading.RLock()
         self._index_write_lock = threading.RLock()
         self._index_generation = 0
+        self.passage_revision = 0  # Filling vector rows leaves the passages and their trees unchanged.
         self._embedding_norms_key: tuple[int, int] | None = None
         self._embedding_norms: np.ndarray | None = None
         self._mrl_key: tuple[int, int, int] | None = None
@@ -1528,7 +1529,8 @@ class HybridRetrievalEngine:
         return {doc_id: self._doc_rows(doc_id) for doc_id in self._doc_slots}
 
     def _describe_documents(self, docs: Iterable[Document], start: int = 0, stop: int | None = None) -> None:
-        """Keep the dates, title words and heading words of ``docs``, whose passages begin at ``start``."""
+        """Keep the title and heading words of ``docs``, whose passages begin at ``start``."""
+        self.passage_revision += 1
         places: dict[str, dict[int, int]] = {}
         for idx in range(start, len(self._chunks) if stop is None else stop):
             doc_id, chunk = self._chunks[idx]
@@ -1558,6 +1560,7 @@ class HybridRetrievalEngine:
                     self._heading_term_chunk_indices.setdefault(term, []).append(idx)
 
     def _forget_descriptions(self) -> None:
+        self.passage_revision += 1
         self._documents_without_passages = set()
         self._doc_title_tokens, self._title_term_doc_ids = {}, {}
         self._doc_slots, self._chunk_heading_tokens, self._heading_term_chunk_indices = {}, {}, {}
@@ -2447,6 +2450,7 @@ class HybridRetrievalEngine:
         """Exchange one file's contiguous rows. Queries already scoring a snapshot keep the old lists."""
         start = self._doc_start(doc_id)
         self._documents_without_passages.discard(doc_id)
+        self.passage_revision += 1
         old_slots = self._doc_slots.pop(doc_id, [])
         end = start + len(old_slots)
         delta = len(passages) - len(old_slots)

@@ -179,3 +179,20 @@ def test_a_question_keeps_its_vector_snapshot_while_the_reader_finishes(tmp_path
     finally:
         engine._questions -= 1
     assert engine._embeddings[-1].any() and not before[-1].any()
+
+
+def test_filling_vectors_only_refreshes_passages_if_they_changed(tmp_path, monkeypatch):
+    from app.core.ingest import IngestPipeline
+
+    store = DocumentStore(tmp_path / "docs.db")
+    engine = make(store)
+    calls = []
+    pipeline = IngestPipeline(store, engine, data_dir=tmp_path, on_index_updated=lambda: calls.append(len(engine._missing())))
+    result = pipeline.ingest_text("Tram", "The tram stops at noon.", sync=True)
+    assert engine.has_vectors(result.document_id)
+    assert calls == [1]
+
+    # A newly loaded model may need to cut the passages again.
+    monkeypatch.setattr(engine, "finish_vectors", lambda on_read: engine.build() or True)
+    pipeline.ingest_text("Boat", "The boat sails at dawn.", sync=True)
+    assert calls == [1, 1, 0]
