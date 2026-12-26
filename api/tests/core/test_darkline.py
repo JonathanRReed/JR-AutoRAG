@@ -965,3 +965,19 @@ def test_tables_on_pages_that_do_not_follow_each_other_are_repaired(tmp_path: Pa
     for number in (1, 3):
         assert pages[number].splitlines()[2:] == ["| Rope | 11 | 12 |", "| Sail | 21 | 22 |", "| Oars | 31 | 32 |"]
     assert pages[2] == COVER.strip()
+
+
+def test_missing_spaces_follow_the_text_layer_without_reordering_columns():
+    rows = [
+        "The harbour\noffice issues permits.", "Several fishing\nboats remain.", "Winter rates\napply.",
+        "Cargo ships\nsail daily.", "Only small\ncraft enter.", "No mooring\nfees apply.",
+        "Crews may\nleave early.", "Fishing licences\nare required.", "Every boat\nneeds lights.",
+        "The north\nchannel closes.", "Visitors must\nsign in.", "Use the\nsouthern pier.",
+    ] * 3
+    typed = "\n".join(rows)
+    given = "\n".join(row.replace(" ", "", 1) for row in reversed(rows))
+    assert darkline.restore_spaces(given, typed) == "\n".join(reversed(rows))
+    extra = "\n| Winterrates | 1234 |\nhttps://example.com/Winterrates\nNewcastle nowhere 1234 Alphabet"
+    more = typed + "\nNew castle\nNewcastle\nno where\nnow here\n12 34\nA l p h a b e t"
+    assert darkline.restore_spaces(given + extra, more).endswith(extra)
+    assert darkline.restore_spaces("Newcastle", "New castle") == "Newcastle"

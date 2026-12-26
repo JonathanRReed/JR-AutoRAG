@@ -597,6 +597,35 @@ def _without_page_numbers(pages: dict[int, str]) -> dict[tuple[int, str], str]:
     return result
 
 
+def restore_spaces(markdown: str, typed: str) -> str:
+    """A tight column can come out with a whole line printed as one word."""
+    if max(len(markdown), len(typed)) > 100_000 or "```" in markdown:
+        return markdown
+    words, given = typed.split(), markdown.split()
+    if len(words) < 100 or len(words) < 1.1 * len(given):
+        return markdown
+    # Require a page-wide difference and agreement on several complete lines. A single split could be a name.
+    joined = set(given).difference(words)
+    fixes: dict[str, str] = {}
+    for line in typed.splitlines():
+        if len(line) > 80 or any(c.isdigit() or c in "|/@`_" for c in line):
+            continue
+        parts = line.split()
+        if len(parts) < 2 or not all(any(c.isalpha() for c in word) for word in parts):
+            continue
+        key = "".join(parts)
+        if key in joined and len(key) >= max(6, 2 * len(parts)):
+            value = " ".join(parts)
+            if fixes.setdefault(key, value) != value:
+                fixes[key] = key
+    if sum(key != value for key, value in fixes.items()) < 10:
+        return markdown
+    return "\n".join(
+        line if "|" in line or "`" in line else re.sub(r"\S+", lambda m: fixes.get(m[0], m[0]), line)
+        for line in markdown.split("\n")
+    )
+
+
 def lines_left_out(ours: dict[int, str], given: dict[int, str]) -> dict[int, list[str]]:
     """By page, the lines of our text that darkline did not give, such as a date in a running head.
 

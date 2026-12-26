@@ -39,6 +39,7 @@ from .darkline import (
     lines_left_out,
     read_pdf_with_darkline,
     resolve_darkline_binary,
+    restore_spaces,
 )
 from .directive_detector import combine_scans
 from .documents import Document, DocumentStore
@@ -1097,7 +1098,7 @@ class IngestPipeline:
                         )
                     ):
                         ours[page.number] = page.text
-                        page.text = candidate
+                        page.text = restore_spaces(candidate, page.text)
                         page.engine = "darkline"
                 for page in mixed_pages:
                     candidate = darkline_pages.get(page.number)
@@ -1112,7 +1113,7 @@ class IngestPipeline:
                         )
                     ):
                         assert mixed_darkline is not None
-                        mixed_darkline[page.number] = (candidate, page.text)
+                        mixed_darkline[page.number] = (restore_spaces(candidate, page.text), page.text)
                 # Darkline leaves out running heads and puts a paragraph that crosses pages on the first one.
                 left_out = lines_left_out(ours, {page.number: page.text for page in pages})
                 for page in pages:
