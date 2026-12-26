@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### A question asked while the index is being built
+
+Such a question could come back at once with nothing found, although the documents hold the answer. This happened most easily just after a delete. The question now waits for the build, for up to ten seconds. If a build takes longer than that, the question can still find nothing.
+
+The reader panel says "still being read" for a new file, where it said "0 chunks".
+
 ### An exam asked for right after an upload
 
 The exam now says that your documents are still being read. Before, it said that it had no documents to use, or asked you to add more.

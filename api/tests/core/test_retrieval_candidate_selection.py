@@ -330,7 +330,8 @@ async def test_rebuild_within_same_document_retries_with_exact_new_evidence(make
 
 
 @pytest.mark.asyncio
-async def test_repeated_index_mutation_aborts_instead_of_returning_misranked_evidence(make_engine):
+async def test_repeated_index_mutation_aborts_instead_of_returning_misranked_evidence(make_engine, monkeypatch):
+    monkeypatch.setattr("app.core.hybrid_retrieval.WAIT_FOR_FILE", 0.0)
     engine, docs = make_engine([("Orion", "Orion launch date is October 4.", {})])
     rebuilds = 0
 
