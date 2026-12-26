@@ -220,15 +220,11 @@ _NOT_BESIDE = {
 
 _ALWAYS, _CHINESE, _JAPANESE = "always", "zh", "ja"
 _LEADING_MARKS = re.compile(rf"^(?:{_CITATION}|\d+[.)](?=\s)|[-*…•|>“«\"\s])+")
-# Portuguese "no" precedes a noun. One shared word like Spanish "os" or English "em" is insufficient.
-_AFTER_NO = re.compile(r" (?!em\b|os\b|na\b|ao\b)[a-záéíóúãõç]{3,}\b")
-_TITLE = re.compile(r" [A-Z][a-z]+'s [A-Z]")
+_QUOTED_TITLE = re.compile(r"""(?<=["“«])No(?= [A-Z][a-z]+'s [A-Z])""")
 # Clues for shared words such as French "pas" (Dutch "step") and Italian "non".
-# Some words, like "não", identify their language on their own.
 _CLUES = {
     "fr": frozenset("le la les des une un du dans au aux que pour sur et est sont il ne à avec qui ce elle ont mais plus".split()),
     "it": frozenset("il lo gli di nel nella per che una del della con da si sono è al alla e ha più degli dei questa essere anche possono dalla dagli".split()),
-    "pt": frozenset("os uma não ao aos em na nas pelo pela com também são foi pode podem estão".split()),
     "nl": frozenset("het de een zijn er op van voor heeft te met om niet".split()),
     "sv": frozenset("ett den det och att är får för inte av till på som kan ska".split()),
 }
@@ -237,7 +233,6 @@ _NEGATIVES = re.compile(
     r"(?P<fr>(?<!\bfaux )(?<!\bun )(?<!\bfranchir le )(?<!\bmarquer le )pas(?! (?:seulement|de deux|à pas)\b)"
     r"|sans(?![- ]s[eé]rif\b)|aucune?s?|jamais|rien)"
     r"|(?P<it>non(?!-| (?:solo|soltanto|profit|stop)\b)|nessun[oa]?|senza|niente|nulla)"
-    r"|(?P<pt>não(?! (?:só|apenas)\b)|nenhumas?|nenhuns?|ninguém|sem)"
     r"|(?P<nl>niet(?! alleen\b)|geen|nooit|niets|zonder|niemand)"
     r"|(?P<sv>inte(?! (?:bara|enbart)\b)|ej|ingen|inget|inga|aldrig|utan(?! (?:också|även)\b))"
     r")\b")
@@ -245,7 +240,7 @@ _NEGATIVES = re.compile(
 _NOT_JAPANESE = re.compile(
     r"(?<!かもしれ)(?<!なければなら)(?<!なくてはなら)(?<!あぶ)(?<!きた)(?<!おさ)(?<![少危幼汚切])な(?:い(?!か[?？])|かった)"
     r"|(?<!かもしれ)(?<!なければなり)(?<!なくてはなり)ません(?!か)")
-_CONCORD = frozenset("nessuno nessuna nessun niente nulla ninguém nenhuma nenhum nenhuns nenhumas".split())
+_CONCORD = frozenset("nessuno nessuna nessun niente nulla".split())
 _VIETNAMESE_LETTER = re.compile("[ĐđƠơƯưẠ-ỹ]")
 
 
@@ -261,7 +256,7 @@ class Nots(NamedTuple):
         if _JAPANESE in clues:
             clues -= {_CHINESE}
         if "vi" in clues:
-            clues -= {"it", "pt"}  # Vietnamese "não" means brain and "núi non" means mountains.
+            clues -= {"it"}  # Vietnamese "núi non" means mountains.
         if self.repeated.isdisjoint(clues) != other.repeated.isdisjoint(clues):
             return False
         return self.found.isdisjoint(clues) == other.found.isdisjoint(clues)
@@ -288,22 +283,10 @@ def find_nots(text: str, english: re.Pattern[str]) -> Nots:
         clues.add("fr")
     if text.startswith("l'"):
         clues.add("it")
-    if _NOT.search(plain) or (not text.isascii() and _NOT_HINDI_THAI.search(text)):
+    if "No " in text:
+        text = _QUOTED_TITLE.sub("", text)
+    if english.search(text) or _NOT.search(plain) or (not text.isascii() and _NOT_HINDI_THAI.search(text)):
         found.add(_ALWAYS)
-    portuguese = None
-    for match in english.finditer(text):
-        if match[0].lower() == "no":
-            if match.start() and text[match.start() - 1] in '"“«':
-                if _TITLE.match(text, match.end()):
-                    continue
-                found.add(_ALWAYS)
-                break
-            if portuguese is None:
-                portuguese = "ão" in lower or len(tokens & _CLUES["pt"]) + ("o" in tokens) >= 2
-            if portuguese and _AFTER_NO.match(lower, match.end()):
-                continue
-        found.add(_ALWAYS)
-        break
     repeated = set()
     if not text.isascii() and _KANA.search(text):
         text = re.sub(r"『[^『』]*』|ない(?:わけでは|ことは|では|といけ)ない", " ", text)

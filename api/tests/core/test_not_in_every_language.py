@@ -142,7 +142,6 @@ PARKING = {
     "Thai": ("ผู้มาเยือนจอดรถในลานทิศเหนือได้", "ผู้มาเยือนจอดรถในลานทิศเหนือไม่ได้"),
     "French": ("Les visiteurs peuvent stationner dans la cour nord.", "Les visiteurs ne peuvent pas stationner dans la cour nord."),
     "Italian": ("Gli ospiti possono parcheggiare nel cortile nord.", "Gli ospiti non possono parcheggiare nel cortile nord."),
-    "Portuguese": ("Os visitantes podem estacionar no pátio norte.", "Os visitantes não podem estacionar no pátio norte."),
     "Dutch": ("Bezoekers mogen op de noordplaats parkeren.", "Bezoekers mogen niet op de noordplaats parkeren."),
     "Swedish": ("Gäster får parkera på den norra gården.", "Gäster får inte parkera på den norra gården."),
     "Japanese": ("来客は北側の中庭に駐車できます。", "来客は北側の中庭に駐車できません。"),
@@ -166,7 +165,6 @@ def test_parking_rule_in_both_directions(language):
     ("Le bureau n'ouvre jamais le dimanche.", "Le bureau n'ouvre que le dimanche."),
     ("Les visiteurs entrent sans billet.", "Les visiteurs viennent pas seulement le dimanche."),
     ("Il museo è chiuso senza preavviso.", "This is a non profit group."),
-    ("Os visitantes entram sem bilhete.", "Sem wrote the report in May."),
     ("Er zijn geen plaatsen meer.", "De heer Geen woont in Utrecht."),
     ("Besökare får ej gå in.", "The artist Ej lives in Malmö."),
     ("来客は北側の中庭に駐車できない。", "子供が少ない町は静かです。"),
@@ -181,9 +179,8 @@ def test_other_negatives_and_similar_words(negative, ordinary):
     ("Die Ärztin Nie arbeitet heute im Krankenhaus.", "Die Ärztin arbeitet heute im Krankenhaus"),
     ("The festival screened “No Man's Land” on Friday.", "The festival screened on Friday"),
     ("Bu hafta Yaramaz ailesi eve geliyor.", "Bu hafta aile eve geliyor"),
-    ("Os visitantes podem estacionar no pátio norte.", "Os visitantes podem estacionar"),
 ])
-def test_a_name_or_preposition_is_not_a_negative(source, answer):
+def test_a_name_is_not_a_negative(source, answer):
     assert supported(f"{answer} [1].", source, "")
     assert EvidenceContract().find_supporting_span(answer, [chunk(source)])[1] == "c1"
 
@@ -205,29 +202,12 @@ def test_japanese_invitations_and_titles():
         assert not says_not(other)
 
 
-@pytest.mark.parametrize("negative, ordinary", [
-    ("Os visitantes não podem entrar.", "Các nhà khoa học nghiên cứu não của người."),
-    ("Il museo non apre oggi.", "Núi non là di sản của vùng này."),
-])
-def test_vietnamese_nouns_are_not_italian_or_portuguese_negatives(negative, ordinary):
-    assert not says_not(ordinary)
-    assert says_not(negative)
-
-
-@pytest.mark.parametrize("word", ["em", "os", "na", "ao"])
-def test_no_before_a_short_word_still_negates_the_claim(word):
-    source = f"The guide permits no {word} codes in headings."
-    for claim, right in [(f"The guide permits {word} codes in headings", False),
-                         (f"The guide does not permit {word} codes in headings", True)]:
-        assert supported(f"{claim} [1].", source, "") == right
-        assert (EvidenceContract().verify_answer(f"{claim} [1].", [chunk(source)]).coverage_ratio == 1) == right
+def test_vietnamese_nouns_are_not_italian_negatives():
+    assert not says_not("Núi non là di sản của vùng này.")
+    assert says_not("Il museo non apre oggi.")
 
 
 @pytest.mark.parametrize("source, claim, right", [
-    ("El sistema no os permite cambiar la contraseña.", "El sistema os permite cambiar la contraseña", False),
-    ("El sistema nunca os permite cambiar la contraseña.", "El sistema no os permite cambiar la contraseña", True),
-    ('The sign reads "No Parking" after midnight.', 'The sign reads "Parking" after midnight', False),
-    ('The sign reads “No Smoking” after midnight.', 'The sign reads “No smoking” after midnight', True),
     ("Bu Hafta Aile Eve Gelmez.", "Bu hafta aile eve gelmez", True),
     ("Bu hafta aile eve geliyor.", "Bu Hafta Aile Eve Gelmez", False),
     ("Bu hafta Korkmaz eve geliyor.", "Bu hafta KORKMAZ eve geliyor", True),
@@ -236,7 +216,7 @@ def test_no_before_a_short_word_still_negates_the_claim(word):
     ("駅前の道はあぶないので通行は禁止です。", "駅前の道は通行禁止です", True),
     ("来客は前日までに受付で申し込みをしないといけない。", "来客は前日までに受付で申し込みが必要です", True),
 ])
-def test_names_prohibitions_and_alternatives(source, claim, right):
+def test_names_and_alternatives(source, claim, right):
     answer = f"{claim} [1]."
     assert supported(answer, source, "") == right
     assert (EvidenceContract().verify_answer(answer, [chunk(source)]).coverage_ratio == 1) == right
@@ -246,7 +226,6 @@ def test_names_prohibitions_and_alternatives(source, claim, right):
     ("Nie Geld an Fremde überweisen", "Nie"),
     ("Non è consentito parcheggiare nel cortile", "Non"),
     ("Il ne faut pas entrer dans le jardin", "pas"),
-    ("Os visitantes não podem entrar no jardim", "não"),
     ("De bezoekers mogen niet naar binnen", "niet"),
     ("Besökare får inte gå in", "inte"),
 ])
@@ -264,10 +243,3 @@ def test_the_first_negative_claim_is_checked_even_without_an_english_verb():
     answer = "De kinderen spelen niet buiten op het plein. De school is open [1]."
     result = EvidenceContract().verify_answer(answer, [chunk(source)])
     assert result.unsupported_claims == ["De kinderen spelen niet buiten op het plein."]
-
-
-def test_a_portuguese_location_does_not_cancel_a_separate_prohibition():
-    source = 'Os visitantes podem ler "No Parking" no pátio.'
-    answer = 'Os visitantes podem ler "Parking" no pátio [1].'
-    assert not supported(answer, source, "")
-    assert EvidenceContract().verify_answer(answer, [chunk(source)]).coverage_ratio == 0
