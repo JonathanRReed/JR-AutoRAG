@@ -90,7 +90,7 @@ The title of a report, a page number or a licence line at the top or bottom of e
 
 This applies to typed pages read with the optional Darkline reader. Where Darkline finds no table, or puts two columns into one, the app now reads the table again from the place of each word on the page.
 
-- **On practice pages it helps.** On the 87 typed practice files with tables from the public olmOCR-bench, 355 of 461 checks on table cells pass, against 327 before. Nearly all of that gain is on the half of the files that was looked at while this was built (170 against 143). On the other half it is 185 against 184, so expect little on tables that Darkline already reads.
+- **On practice pages it helps.** On the 87 typed practice files with tables from the public olmOCR-bench, 337 of 461 checks on table cells pass, against 303 before. Most of that gain is on the half of the files that was looked at while this was built (162 against 135 of 206). On the other half it is 175 against 168 of 255, so expect a small gain on tables that Darkline already reads.
 - **When in doubt, the page stays as Darkline gave it.** That is so when a letter or a sign would come or go, when a value beside the table reads the same as one in it, when the new table would have fewer columns, and when there is a link in it. Lines are joined into one row only when they plainly are the rest of a cell.
 - **Screening for instructions to the assistant also reads the rows of a table as lines.**
 - **Tables with drawn lines are left to Darkline,** because it reads those well.
