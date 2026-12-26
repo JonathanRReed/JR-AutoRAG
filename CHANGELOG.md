@@ -11,6 +11,10 @@ Tesseract stays the reader of scanned pages. If you use Darkline, **Settings > R
 - **It is slower.** On a computer with two processors most pages took 11 to 52 seconds, against 5 to 28 with Tesseract, and it needs about 1.3 GB of memory while it reads. If a long file would not be finished in time, Tesseract reads the pages that are left.
 - **Tesseract stays behind it.** It takes a page that Darkline can't read, and every page while the models are missing or changed.
 
+### PDF forms keep more of their answers
+
+Darkline sometimes skipped a number printed below a label such as "Seats requested". When the PDF's text layer shows a missing answer, the app can now use that text for the page. A column of numbers does not trigger the switch.
+
 ### The light search model Bekko a25m needs less memory
 
 It now keeps the rules for cutting text into tokens as numbers instead of strings. The results stay the same. On an Apple silicon Mac with the Ettin 32M reranker, the most memory the app used fell from 817 to 537 MB while adding 200 SciFact abstracts, and from 785 to 503 MB while answering 40 questions (middle of three runs each). The search model was ready 0.3 seconds later in an empty library.
