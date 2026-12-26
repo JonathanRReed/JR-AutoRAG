@@ -1,18 +1,14 @@
 import { expect, test } from "bun:test";
-import { createElement, type ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ProviderConfig } from "./ProviderConfig";
 
-const box = (ocr: Record<string, unknown>) => {
-    const props = { config: { ingest: { ocr } }, modelOptions: [] } as unknown as ComponentProps<typeof ProviderConfig>;
-    return renderToStaticMarkup(createElement(ProviderConfig, props)).match(/<input id="scanReader"[^>]*>/)?.[0];
-};
+import type { OCRPolicy } from "@/types";
+import { ScanReaderSetting } from "./ScanReaderSetting";
 
-test("the reader of scanned pages shows what is saved", () => {
-    expect(box({ scan_reader: "tesseract" })).not.toMatch(/checked/);
-    expect(box({ scan_reader: "darkline" })).toContain("checked");
-});
+const shown = (policy: OCRPolicy) =>
+  renderToStaticMarkup(<ScanReaderSetting reader="darkline" policy={policy} apiBaseUrl="" apiKey="" onChange={() => {}} />);
 
-test("an API that does not know the setting gets no switch for it", () => {
-    expect(box({})).toBeUndefined();
+test("says when another setting makes the choice without effect", () => {
+  expect(shown("off")).toContain("switched off now, so this has no effect");
+  expect(shown("vision_model")).toContain("A vision model reads scanned pages now, so this has no effect");
+  for (const policy of ["auto", "dedicated_ocr", "hybrid"] as const) expect(shown(policy)).not.toContain("no effect");
 });
