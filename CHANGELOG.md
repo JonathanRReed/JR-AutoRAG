@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### The answer checks recognize "not" in six more languages
+
+Both checks now catch a parking rule reversed in French, Italian, Portuguese, Dutch, Swedish and Japanese. They also distinguish Turkish "park edebilir" from "park edemez".
+
+On FLORES-200 devtest, a script added a negative to 871 lines per new language. The firewall accepted 42 of 5,226 edits, down from 5,220. The evidence contract accepted 182, down from 5,212. It still accepted 45 of 871 in Dutch and 75 of 871 in Turkish with "değil". Both checks kept the same scores on the 6,072 unchanged lines in the six new languages.
+
+Both checks still miss Turkish "giremem" and French "ne ... plus". Each accepted three more of the 871 Vietnamese edits than before. We then fixed a mix-up between Vietnamese "não" and Portuguese "não". We did not rerun devtest.
+
 ### Darkline can read scanned pages too, if you want
 
 Tesseract stays the reader of scanned pages. If you use Darkline, **Settings > Read scanned pages with Darkline** now lets it read them instead.
@@ -32,7 +40,7 @@ The checks of an answer knew "not", "never" and "without" in English only. An an
 
 - **Twelve languages now:** English, German, Spanish, Romanian, Turkish, Russian, Greek, Arabic, Hindi, Thai, Vietnamese and Chinese.
 - **Measured on XQuAD** (translated by people, odd articles, 73 to 378 sentences for each language): with a "not" put into the right sentence, 100 of 100 answers passed as supported before in German, Romanian, Turkish, Greek, Russian, Vietnamese, Arabic, Hindi and Thai, and 98 in Chinese. Now it is 2 to 5.5, and 11 in Turkish and Chinese. The right sentences still pass.
-- **Known limits:** the check only asks whether both sides say "not". If the source already has one near by, a second one is not seen. On other texts (FLORES-200, 871 sentences) that let 3 to 7 of 100 through, 11 in Chinese and 13 in Thai, which has no full stops. For the same reason a right answer that leaves out the part with the "not" can now be called unsupported: 5 to 9 of 100 instead of 0 to 6, in Thai 29 instead of 21. English had 8 before and has 8 now. French, Italian, Portuguese, Dutch, Japanese and Korean have no list yet.
+- **Known limits:** the check only asks whether both sides say "not". If the source already has one near by, a second one is not seen. On other texts (FLORES-200, 871 sentences) that let 3 to 7 of 100 through, 11 in Chinese and 13 in Thai, which has no full stops. For the same reason a right answer that leaves out the part with the "not" can now be called unsupported: 5 to 9 of 100 instead of 0 to 6, in Thai 29 instead of 21. English had 8 before and has 8 now. Korean has no list yet.
 
 ### Answers are checked in every alphabet
 
