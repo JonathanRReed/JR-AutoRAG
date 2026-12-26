@@ -157,6 +157,10 @@ class EvidenceContract:
                 if pattern.search(sentence if sentence.endswith((".", "!", "?")) else sentence + "."):
                     claims.append(sentence)
                     break
+            else:
+                # An uncited sentence can contradict the source even without an English verb.
+                if not find_nots(sentence, self._NEGATION_RE).agree(Nots(frozenset(), frozenset())):
+                    claims.append(sentence)
 
         return list(dict.fromkeys(claims))
 

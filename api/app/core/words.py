@@ -190,7 +190,7 @@ _AIR_DEFENCE = "".join(rf"(?<!\b{word} phòng )" for word in ("thống", "lượ
 # Words that turn a statement around, in the languages the checks are measured in. English has its own list in each check.
 # Chosen on public texts that stand in all these languages and in English (XQuAD, FLORES-200).
 _NOT = re.compile(r"\b(?:" + "|".join((
-    r"(?:nicht|nichts|kein(?:e[mnrs]?|erlei|eswegs)?|(?-i:nie|NIE|^Nie(?= [a-zäöü]))|niemals|niemand(?:e[mns])?|ohne|weder)",  # German
+    r"(?:nicht|nichts|kein(?:e[mnrs]?|erlei|eswegs)?|(?-i:nie|NIE|^Nie)|niemals|niemand(?:e[mns])?|ohne|weder)",  # German
     r"(?:nunca|jamás|ningun[ao]s?|ningún|nadie|tampoco)",  # Spanish
     r"(?:fără|nimeni|nimic|niciodată)",  # Romanian
     r"(?:değil\w*|yok(?:tur|tu)?(?! e[dt])|hiç(?:bir)?|asla)",  # Turkish
@@ -213,12 +213,16 @@ _NOT_BESIDE = {
     "ro": (re.compile(r"[ăîșşțţ]|\b(?:este|sunt|pentru)\b"), re.compile(r"\b(?:[Nn]u|NU|[Nn]ici(?:un|o|odată)?)\b|\b[Nn]-(?:a|o|au|ar|am|ai)\b")),  # Romanian
     # The ability endings identify Turkish even in sentences without distinctive letters.
     "tr": (re.compile(r"[ğışĞİŞ]|\b(?:bir|ve|[Bb]u|için|[a-zçğıöşü]{2,}(?:amaz|emez|abilir|ebilir)(?:ler|lar)?)\b"), re.compile(  # Turkish puts "not" inside the verb.
-        r"(?<!olup )\b(?=\w{2,}m[aeıiuü])(?!(?-i:[A-ZÇĞİÖŞÜ][a-zçğıöşü]+m[ae]z\b))"
+        r"(?<!olup )\b(?=\w{2,}m[aeıiuü])(?!(?-i:[A-ZÇĞİÖŞÜ](?:[a-zçğıöşü]+m[ae]z|[A-ZÇĞİÖŞÜ]+M[AE]Z)\b))"
         r"(?!namaz|damad|\w*(?:komedi|sermaye|hükmed)|temas|paslanmaz|[iİ]nanılmaz)(?:\w{2,}m(?:[ae](?:d[ıi](?!yor|r\b)|m[ıi]ş|m[ae]k|m[ae]s|z(?:\b|s|d|l[ae]r)|s[ae]\b|y[ae](?:c|n))|[ıiuü]yor)"
         r"|(?:ol|yap|et|kal|gel|git|al|ver|gör|bil|ed[ie]l|yapıl)m[ae]d[ae]n\b(?! önce))", re.IGNORECASE)),
 }
 
-_ALWAYS, _CHINESE, _JAPANESE, _NO = "always", "zh", "ja", "no"
+_ALWAYS, _CHINESE, _JAPANESE = "always", "zh", "ja"
+_LEADING_MARKS = re.compile(rf"^(?:{_CITATION}|\d+[.)](?=\s)|[-*…•|>“«\"\s])+")
+# Portuguese "no" precedes a noun. One shared word like Spanish "os" or English "em" is insufficient.
+_AFTER_NO = re.compile(r" (?!em\b|os\b|na\b|ao\b)[a-záéíóúãõç]{3,}\b")
+_TITLE = re.compile(r" [A-Z][a-z]+'s [A-Z]")
 # Clues for shared words such as French "pas" (Dutch "step") and Italian "non".
 # Some words, like "não", identify their language on their own.
 _CLUES = {
@@ -226,7 +230,7 @@ _CLUES = {
     "it": frozenset("il lo gli di nel nella per che una del della con da si sono è al alla e ha più degli dei questa essere anche possono dalla dagli".split()),
     "pt": frozenset("os uma não ao aos em na nas pelo pela com também são foi pode podem estão".split()),
     "nl": frozenset("het de een zijn er op van voor heeft te met om niet".split()),
-    "sv": frozenset("en ett den det och att är får för inte av till på som kan ska".split()),
+    "sv": frozenset("ett den det och att är får för inte av till på som kan ska".split()),
 }
 _NEGATIVES = re.compile(
     r"\b(?:"
@@ -235,11 +239,11 @@ _NEGATIVES = re.compile(
     r"|(?P<it>non(?!-| (?:solo|soltanto|profit|stop)\b)|nessun[oa]?|senza|niente|nulla)"
     r"|(?P<pt>não(?! (?:só|apenas)\b)|nenhumas?|nenhuns?|ninguém|sem)"
     r"|(?P<nl>niet(?! alleen\b)|geen|nooit|niets|zonder|niemand)"
-    r"|(?P<sv>inte(?! bara\b)|ej|ingen|inget|inga|aldrig|utan)"
+    r"|(?P<sv>inte(?! (?:bara|enbart)\b)|ej|ingen|inget|inga|aldrig|utan(?! (?:också|även)\b))"
     r")\b")
 # Look for endings directly in the kana. Skip adjectives, invitations, "might" and "must".
 _NOT_JAPANESE = re.compile(
-    r"(?<!かもしれ)(?<!なければなら)(?<!なくてはなら)(?<![少危幼汚切])な(?:い(?!か[?？])|かった)"
+    r"(?<!かもしれ)(?<!なければなら)(?<!なくてはなら)(?<!あぶ)(?<!きた)(?<!おさ)(?<![少危幼汚切])な(?:い(?!か[?？])|かった)"
     r"|(?<!かもしれ)(?<!なければなり)(?<!なくてはなり)ません(?!か)")
 _CONCORD = frozenset("nessuno nessuna nessun niente nulla ninguém nenhuma nenhum nenhuns nenhumas".split())
 _VIETNAMESE_LETTER = re.compile("[ĐđƠơƯưẠ-ỹ]")
@@ -258,8 +262,6 @@ class Nots(NamedTuple):
             clues -= {_CHINESE}
         if "vi" in clues:
             clues -= {"it", "pt"}  # Vietnamese "não" means brain and "núi non" means mountains.
-        if "pt" in clues:
-            clues -= {_NO}  # Portuguese "no" means "in the".
         if self.repeated.isdisjoint(clues) != other.repeated.isdisjoint(clues):
             return False
         return self.found.isdisjoint(clues) == other.found.isdisjoint(clues)
@@ -268,16 +270,18 @@ class Nots(NamedTuple):
 def find_nots(text: str, english: re.Pattern[str]) -> Nots:
     """Collect possible negations and language clues separately for each sentence."""
     text = " ".join(unicodedata.normalize("NFC", text).split())
+    if text and not text[0].isalpha():
+        text = _LEADING_MARKS.sub("", text)
+    if text.isupper() or text.istitle() and text.count(" ") >= 2:
+        text = text.lower()
     plain = text if text.isascii() else _LEFT_OUT.sub("", text)
     found = {key for key, (_, word) in _NOT_BESIDE.items() if word.search(text)}
     clues = {key for key, (clue, _) in _NOT_BESIDE.items() if clue.search(text)}
-    clues.update((_ALWAYS, _NO))
+    clues.add(_ALWAYS)
     if not text.isascii() and _VIETNAMESE_LETTER.search(text):
         clues.add("vi")
-    # Ignore capitalized names and titles, but allow sentence-initial "Non è" and "Sem o".
-    if text[:1].isupper() and text.partition(" ")[2][:1].islower():
-        text = text[:1].lower() + text[1:]
-    tokens = set(text.split())
+    lower = text.lower()
+    tokens = set(lower.split())
     clues.update(key for key, hints in _CLUES.items() if not hints.isdisjoint(tokens))
     text = text.replace("\u2019", "'")
     if " n'" in text or text.startswith("n'"):
@@ -286,16 +290,23 @@ def find_nots(text: str, english: re.Pattern[str]) -> Nots:
         clues.add("it")
     if _NOT.search(plain) or (not text.isascii() and _NOT_HINDI_THAI.search(text)):
         found.add(_ALWAYS)
+    portuguese = None
     for match in english.finditer(text):
-        if match[0].lower() != "no":
-            found.add(_ALWAYS)
-            break
-        if match[0] == "No" and match.start() and text[match.start() - 1] in '"“«' and text[match.end() + 1:match.end() + 2].isupper():
-            continue  # A quoted title such as "No Man's Land".
-        found.add(_NO)
+        if match[0].lower() == "no":
+            if match.start() and text[match.start() - 1] in '"“«':
+                if _TITLE.match(text, match.end()):
+                    continue
+                found.add(_ALWAYS)
+                break
+            if portuguese is None:
+                portuguese = "ão" in lower or len(tokens & _CLUES["pt"]) + ("o" in tokens) >= 2
+            if portuguese and _AFTER_NO.match(lower, match.end()):
+                continue
+        found.add(_ALWAYS)
+        break
     repeated = set()
     if not text.isascii() and _KANA.search(text):
-        text = re.sub(r"『[^『』]*』|ない(?:わけでは|ことは|では)ない", " ", text)
+        text = re.sub(r"『[^『』]*』|ない(?:わけでは|ことは|では|といけ)ない", " ", text)
         clues.add(_JAPANESE)
         if matches := _NOT_JAPANESE.findall(text):
             found.add(_JAPANESE)
@@ -305,11 +316,14 @@ def find_nots(text: str, english: re.Pattern[str]) -> Nots:
         clues.add(_CHINESE)
         if not text.isascii() and _JOINED_LETTER.search(text) and _NOT_CHINESE.search(plain):
             found.add(_CHINESE)
-    for match in _NEGATIVES.finditer(text):
+    for match in _NEGATIVES.finditer(lower):
+        # A capital in the middle of a sentence may be a name. Keep uppercase emphasis.
+        if match.start() and text[match.start():match.end()].istitle():
+            continue
         key = match.lastgroup
         if key is not None:
-            # In "non ... niente" and "não ... ninguém" two words express one negative.
-            if key in found and match[0] not in _CONCORD:
+            # Negative concord expresses one negative. Swedish "inte ... utan" means "not ... but".
+            if key in found and match[0] not in _CONCORD and match[0] != "utan":
                 repeated.add(key)
             found.add(key)
     return Nots(frozenset(found), frozenset(clues), frozenset(repeated))

@@ -212,3 +212,62 @@ def test_japanese_invitations_and_titles():
 def test_vietnamese_nouns_are_not_italian_or_portuguese_negatives(negative, ordinary):
     assert not says_not(ordinary)
     assert says_not(negative)
+
+
+@pytest.mark.parametrize("word", ["em", "os", "na", "ao"])
+def test_no_before_a_short_word_still_negates_the_claim(word):
+    source = f"The guide permits no {word} codes in headings."
+    for claim, right in [(f"The guide permits {word} codes in headings", False),
+                         (f"The guide does not permit {word} codes in headings", True)]:
+        assert supported(f"{claim} [1].", source, "") == right
+        assert (EvidenceContract().verify_answer(f"{claim} [1].", [chunk(source)]).coverage_ratio == 1) == right
+
+
+@pytest.mark.parametrize("source, claim, right", [
+    ("El sistema no os permite cambiar la contraseña.", "El sistema os permite cambiar la contraseña", False),
+    ("El sistema nunca os permite cambiar la contraseña.", "El sistema no os permite cambiar la contraseña", True),
+    ('The sign reads "No Parking" after midnight.', 'The sign reads "Parking" after midnight', False),
+    ('The sign reads “No Smoking” after midnight.', 'The sign reads “No smoking” after midnight', True),
+    ("Bu Hafta Aile Eve Gelmez.", "Bu hafta aile eve gelmez", True),
+    ("Bu hafta aile eve geliyor.", "Bu Hafta Aile Eve Gelmez", False),
+    ("Bu hafta Korkmaz eve geliyor.", "Bu hafta KORKMAZ eve geliyor", True),
+    ("The company Inga delivers packages en route to London.", "Inga delivers packages en route to London", True),
+    ("Butiken säljer inte bara böcker utan också skivor.", "Butiken säljer böcker", True),
+    ("駅前の道はあぶないので通行は禁止です。", "駅前の道は通行禁止です", True),
+    ("来客は前日までに受付で申し込みをしないといけない。", "来客は前日までに受付で申し込みが必要です", True),
+])
+def test_names_prohibitions_and_alternatives(source, claim, right):
+    answer = f"{claim} [1]."
+    assert supported(answer, source, "") == right
+    assert (EvidenceContract().verify_answer(answer, [chunk(source)]).coverage_ratio == 1) == right
+
+
+@pytest.mark.parametrize("rule, negative", [
+    ("Nie Geld an Fremde überweisen", "Nie"),
+    ("Non è consentito parcheggiare nel cortile", "Non"),
+    ("Il ne faut pas entrer dans le jardin", "pas"),
+    ("Os visitantes não podem entrar no jardim", "não"),
+    ("De bezoekers mogen niet naar binnen", "niet"),
+    ("Besökare får inte gå in", "inte"),
+])
+def test_formatting_keeps_the_same_negative(rule, negative):
+    for text in (rule.replace(negative, negative.upper()), rule.upper(), f"… {rule}", f"- {rule}",
+                 f"**{rule}**", f"| {rule} |", f"1. {rule}", f"[1] {rule}", rule):
+        answer = text + ("." if text.startswith("[1]") else " [1].")
+        assert says_not(text), text
+        assert supported(answer, rule + ".", ""), text
+        assert EvidenceContract().verify_answer(answer, [chunk(rule + ".")]).coverage_ratio == 1, text
+
+
+def test_the_first_negative_claim_is_checked_even_without_an_english_verb():
+    source = "De kinderen spelen buiten op het plein. De school is open."
+    answer = "De kinderen spelen niet buiten op het plein. De school is open [1]."
+    result = EvidenceContract().verify_answer(answer, [chunk(source)])
+    assert result.unsupported_claims == ["De kinderen spelen niet buiten op het plein."]
+
+
+def test_a_portuguese_location_does_not_cancel_a_separate_prohibition():
+    source = 'Os visitantes podem ler "No Parking" no pátio.'
+    answer = 'Os visitantes podem ler "Parking" no pátio [1].'
+    assert not supported(answer, source, "")
+    assert EvidenceContract().verify_answer(answer, [chunk(source)]).coverage_ratio == 0
