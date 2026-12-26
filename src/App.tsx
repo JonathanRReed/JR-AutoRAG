@@ -35,6 +35,7 @@ import { unreadPages } from "@/lib/unread-pages";
 import { savedOriginalPages } from "@/lib/original-pages";
 import { waitUntilRead } from "@/lib/upload-reading";
 import { CutOffUploads } from "@/components/features/CutOffUploads";
+import { OlderIndexNote } from "@/components/features/OlderIndexNote";
 import { useMonitoringStream } from "@/lib/use-monitoring-stream";
 import { TrustLabel } from "@/components/features/TrustLabel";
 
@@ -2377,6 +2378,7 @@ export function App() {
                   <div>
                     <h2 className="font-editorial text-2xl font-medium tracking-tight text-foreground">Models and retrieval</h2>
                   </div>
+                  <OlderIndexNote key={currentScope().generation} baseUrl={baseUrl} apiKey={apiKey} onRebuilt={() => void refreshAll(currentScope())} />
 
                   <div className="grid min-w-0 grid-cols-1 gap-6">
                     <Suspense fallback={<LoadingSpinner message="Loading providers..." />}>

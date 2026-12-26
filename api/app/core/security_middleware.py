@@ -51,6 +51,7 @@ DOCS_PATHS = {"/docs", "/openapi.json", "/redoc"}
 ROUTE_SCOPES = {
     "/api/artifacts/build": "admin",
     "/api/cache/clear": "admin",
+    "/api/cache/older-index": "admin",  # Only who may rebuild is offered it.
     "/api/cache/rebuild": "admin",
     "/api/metrics/presets/clear": "admin",
     "/monitoring/cache/clear": "admin",
@@ -99,6 +100,7 @@ ROUTE_TIMEOUTS = {
     "/experiments": 130,
     # Long work runs as a job. Applying a setup can rebuild the search index.
     "/exam": 900,
+    "/api/cache/rebuild": 3600,
     "/monitoring/watchers/scan": 300,
     "/monitoring/stream": 300,
     "default": 60,
@@ -108,6 +110,7 @@ ROUTE_TIMEOUTS = {
 # Work that goes on after its request has timed out.
 STILL_RUNNING = {
     "/documents/upload": "The file is still being read and may yet appear in the Library, so look there before you upload it again.",
+    "/api/cache/rebuild": "The library is still being rebuilt. Questions find it again when that is done.",
     "/monitoring/watchers/scan": "The scan is still running. Its files appear in the Library as they are read.",
 }
 

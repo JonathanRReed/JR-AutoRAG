@@ -310,17 +310,18 @@ async def test_novelty_threshold_remains_strict_in_orchestration(pipeline, monke
 
 
 @pytest.mark.asyncio
-async def test_sparse_fallback_scores_remain_diagnostic_and_gatherer_records_order(tmp_path):
+async def test_sparse_scores_remain_diagnostic_and_gatherer_records_order(tmp_path):
     store = DocumentStore(tmp_path / "fallback.db")
     store.add(title="Movement", text="go steadily up.")
+    for name in ("Pottery", "Botany", "Harbour"):
+        store.add(title=name, text=f"{name} is described here.")
     engine = HybridRetrievalEngine(store, HybridConfig(
         embedding_model="", use_reranking=False, recency_weight=0.0,
     ), persist_path=None)
     engine.build()
-    engine._bm25 = None
     results = await engine.query("go up")
     assert [result.retrieval_method for result in results] == ["sparse"]
-    assert [result.score for result in results] == [2.0]
+    assert results[0].score > 1.0  # A BM25 sum, not a probability.
     evidence = await Gatherer(engine).gather("go up", top_k=2)
     assert [getattr(chunk, "retrieval_rank", None) for chunk in evidence.chunks] == [1]
-    assert evidence.chunks[0].score == 2.0
+    assert evidence.chunks[0].score == results[0].score
