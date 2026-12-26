@@ -66,6 +66,8 @@ type Server = {
   readKey: string | null;
   provider: string;
   docs: unknown[];
+  // Documents the search model has yet to read.
+  unread?: string[];
   gates: Record<string, Promise<unknown>>;
   // Paths whose gates ignore abort so a late body can still arrive after switch.
   ignoreGateAbort?: Record<string, true>;
@@ -99,6 +101,8 @@ type Server = {
   trustUpdates?: Array<{ id: string; body: unknown }>;
   // File names this server accepted on POST /documents/upload, in order.
   uploads?: string[];
+  uploadSync?: (FormDataEntryValue | null)[];
+  textSync?: boolean;
   // Per-file-name hold on POST /documents/upload. Ignores abort like a server mid-write.
   uploadGates?: Record<string, Promise<unknown>>;
   // Files read in the background: what GET /documents/reading/:name answers, the last one from then on. null is a lost answer.
@@ -219,6 +223,7 @@ let serverB: Server;
 let log: Logged[];
 const realFetch = globalThis.fetch;
 const realSetInterval = globalThis.setInterval;
+const realSetTimeout = globalThis.setTimeout;
 const HEARTBEAT_MS = 20000;
 let heartbeat: (() => void) | undefined;
 
@@ -352,12 +357,19 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (denied) return denied;
     if (file.name === "endless.pdf") return new Response("Request timed out. The file is still being read.", { status: 504 });
     server.uploads = [...(server.uploads ?? []), file.name];
+    server.uploadSync = [...(server.uploadSync ?? []), (init?.body as FormData).get("sync")];
     if (server.uploadReading?.[file.name] && (init?.body as FormData).get("background") === "true") {
       return json(202, { upload_id: file.name, title: file.name, status: "reading" });
     }
     const id = `up-${file.name}`;
-    server.docs = [...server.docs, { id, title: file.name, text: "", metadata: { processing_status: "ready" } }];
+    const processing_status = server.unread?.includes(id) ? "searchable" : "ready";
+    server.docs = [...server.docs, { id, title: file.name, text: "", metadata: { processing_status } }];
     return json(200, { document_id: id, title: file.name, chunk_count: 1 });
+  }
+  if (url.pathname === "/documents/unread") {
+    const snapshot = json(200, server.unread ?? []);
+    await waitGate(server.gates[url.pathname]);
+    return snapshot;
   }
   if (url.pathname.startsWith("/documents/reading/")) {
     const name = decodeURIComponent(url.pathname.split("/")[3] ?? "");
@@ -372,7 +384,8 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (method === "POST" && url.pathname === "/documents/text") {
     const denied = authFailure();
     if (denied) return denied;
-    const body = JSON.parse(String(init?.body ?? "{}")) as { title?: string };
+    const body = JSON.parse(String(init?.body ?? "{}")) as { title?: string; sync?: boolean };
+    server.textSync = body.sync;
     return json(200, { document_id: "doc-new", title: body.title ?? "Untitled", chunk_count: 1 });
   }
 
@@ -554,6 +567,24 @@ const tickHeartbeat = async () => {
   await settle();
 };
 
+// Advance the document poll without waiting three seconds or changing other timers.
+const controlDocumentPoll = () => {
+  let pending: (() => void) | undefined;
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms !== 3000) return realSetTimeout(() => fn(...args), ms);
+    const timer = realSetTimeout(() => fn(...args), 60_000);
+    pending = () => { clearTimeout(timer); fn(...args); };
+    return timer;
+  }) as typeof setTimeout;
+  return async () => {
+    const tick = pending;
+    pending = undefined;
+    expect(tick).toBeDefined();
+    await act(async () => { tick!(); });
+    await settle();
+  };
+};
+
 const storeSessionKey = (key: string, origin = ORIGIN_A) => {
   sessionStorage.setItem("jr-autorag-api-key", key);
   sessionStorage.setItem("jr-autorag-api-key-origin", origin);
@@ -601,6 +632,7 @@ afterEach(async () => {
   window.confirm = realConfirm;
   globalThis.fetch = realFetch;
   globalThis.setInterval = realSetInterval;
+  globalThis.setTimeout = realSetTimeout;
   clearRenderTimings();
   // Release detached DOM graphs between the large ownership scenarios.
   Bun.gc(true);
@@ -1640,7 +1672,7 @@ describe("Operation identity across a connection switch", () => {
     serverB.docs = docsB();
     await mount();
     await openTab("Library");
-    expect(documentCount()).toBe("1");
+    expect(documentCount()).toBe(String(docs.length));
   };
 
   test("provider credentials entered for A are not reused on B", async () => {
@@ -1990,6 +2022,7 @@ describe("Operation identity across a connection switch", () => {
     expect(documentCount()).toBe("2");
     expect(toasts()).toContain("Ingest queued: Getting Started");
     expect(statusLog).toContain("Getting Started ready");
+    expect(serverA.textSync).toBe(false);
   });
 
   // A multi-file upload is one operation: it stays on the connection it started on.
@@ -2011,6 +2044,159 @@ describe("Operation identity across a connection switch", () => {
     });
   };
   const uploadRequests = (mark = 0) => since(mark).filter(entry => entry.path === "/documents/upload");
+
+  test("a late unread reply cannot mark a later upload ready", async () => {
+    const poll = controlDocumentPoll();
+    await setup();
+    serverA.unread = ["up-first.txt"];
+    await uploadFiles(["first.txt"]);
+    const held = deferred();
+    serverA.gates["/documents/unread"] = held.promise;
+    await poll();
+    expect(log.at(-1)?.path).toBe("/documents/unread");
+    serverA.unread.push("up-second.txt");
+    await uploadFiles(["second.txt"]);
+    const unread = () => [...documentsPanel().querySelectorAll("span")].filter(node => node.textContent === "words only for now");
+    expect(unread()).toHaveLength(2);
+    const mark = log.length;
+    await release(held);
+    expect(unread()).toHaveLength(2);
+    await poll();
+    expect(unread()).toHaveLength(2);
+    expect(since(mark).map(entry => entry.path)).toEqual(["/documents/unread"]);
+  });
+
+  test("after reload the Library follows processing files until search or failure", async () => {
+    const poll = controlDocumentPoll();
+    const files = (statuses: string[]) => statuses.map((processing_status, i) => ({
+      id: String(i), title: `File ${i}`, text: "", metadata: { processing_status },
+    }));
+    storeSessionKey(GOOD_KEY);
+    serverA.docs = files(["processing", "processing", "processing"]);
+    await mount();
+    await openTab("Library");
+    serverA.docs = files(["processing", "searchable", "error"]);
+    serverA.unread = ["1"];
+    await poll();
+    expect(documentsPanel().textContent).toContain("words only for now");
+    expect(documentsPanel().textContent).toContain("error");
+    serverA.docs = files(["ready", "searchable", "error"]);
+    await poll();
+    expect(documentsPanel().textContent).not.toContain("processing");
+    const mark = log.length;
+    await poll();
+    expect(since(mark).map(entry => entry.path)).toEqual(["/documents/unread"]);
+    serverA.unread = [];
+    serverA.docs = files(["ready", "ready", "error"]);
+    await poll();
+    expect(since(mark).map(entry => entry.path)).toEqual(["/documents/unread", "/documents/unread", "/documents"]);
+    expect(documentsPanel().textContent).not.toContain("words only for now");
+    await openTab("Ask");
+    await openTab("All docs (2)");
+  });
+
+  // The next lists of documents, answered by the test instead of the server.
+  const answerLists = (...answers: Array<(signal?: AbortSignal | null) => Response | Promise<Response>>) => {
+    const served = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const isList = new URL(String(input), location.href).pathname === "/documents" && (init?.method ?? "GET") === "GET";
+      const answer = isList ? answers.shift() : undefined;
+      return answer ? answer(init?.signal) : served(input, init);
+    }) as typeof fetch;
+  };
+  const oneFile = (processing_status: string) => [{ id: "a", title: "A", text: "", metadata: { processing_status } }];
+
+  test("a deleted document stays away when the refresh fails and an older list arrives late", async () => {
+    const poll = controlDocumentPoll();
+    await setup([...oneFile("processing"), { id: "b", title: "B", text: "", metadata: { processing_status: "processing" } }]);
+    const held = deferred();
+    const older = [...oneFile("ready"), { id: "b", title: "B", text: "", metadata: { processing_status: "ready" } }];
+    answerLists(async () => { await held.promise; return json(200, older); }, () => json(503, { detail: "busy" }));
+    await poll();
+    await clickDocumentsButton("Delete");
+    await settle();
+    expect(toasts()).toContain("Document deleted: A");
+    expect(documentCount()).toBe("1");
+    await release(held);
+    expect(documentCount()).toBe("1");
+    serverA.docs = [older[1]];
+    await poll();
+    expect(documentsPanel().textContent).not.toContain("processing");
+  });
+
+  test("an older list cannot follow the refresh after a deletion", async () => {
+    const poll = controlDocumentPoll();
+    await setup(oneFile("processing"));
+    const held = deferred();
+    answerLists(async () => { await held.promise; return json(200, oneFile("ready")); }, () => { held.resolve(); return json(200, []); });
+    await poll();
+    await clickDocumentsButton("Delete");
+    await settle();
+    expect(documentCount()).toBe("0");
+  });
+
+  test("a list whose body never ends does not stop the next look", async () => {
+    const poll = controlDocumentPoll();
+    const deadline = new AbortController();
+    const realTimeout = AbortSignal.timeout;
+    AbortSignal.timeout = () => deadline.signal;
+    try {
+      await setup(oneFile("processing"));
+      answerLists(signal => hangingBody(signal ?? undefined, true));
+      await poll();
+      serverA.docs = oneFile("ready");
+      await act(async () => { deadline.abort(); });
+      await settle();
+      AbortSignal.timeout = realTimeout;
+      await poll();
+      expect(documentsPanel().textContent).not.toContain("processing");
+    } finally {
+      AbortSignal.timeout = realTimeout;
+    }
+  });
+
+  test("a processing poll cannot replace the next connection's documents", async () => {
+    const poll = controlDocumentPoll();
+    await setup([{ id: "a", title: "A", text: "", metadata: { processing_status: "processing" } }]);
+    const held = deferred();
+    serverA.gates["/documents"] = held.promise;
+    serverA.ignoreGateAbort = { "/documents": true };
+    await poll();
+    expect(log.at(-1)?.path).toBe("/documents");
+    await switchToB();
+    const before = snapshot();
+    await release(held);
+    expectBUntouchedSince(before);
+  });
+
+  test("the next upload starts when the first file is searchable and still unread", async () => {
+    await setup();
+    serverA.unread = ["up-one.txt"];
+    const poll = deferred();
+    serverA.gates["/documents"] = poll.promise;
+    await uploadFiles(["one.txt", "two.txt"]);
+    expect(serverA.uploads).toEqual(["one.txt"]);
+    await release(poll);
+    expect(serverA.uploads).toEqual(["one.txt", "two.txt"]);
+    expect(serverA.uploadSync).toEqual(["false", "false"]);
+    expect(uploadRows()).toEqual(["one.txt:done", "two.txt:done"]);
+    expect(documentsPanel().textContent).toContain("words only for now");
+  });
+
+  test("waiting for the search model is an option for both files and pasted text", async () => {
+    await setup();
+    const box = documentsPanel().querySelector<HTMLInputElement>("#sync-ingest")!;
+    const summary = box.closest("details")!.querySelector("summary")!;
+    expect(box.checked).toBe(false);
+    expect(summary.textContent).not.toContain("(custom)");
+    await act(async () => { summary.click(); box.click(); });
+    expect(summary.textContent).toContain("(custom)");
+    await uploadFiles(["one.txt"]);
+    expect(serverA.uploadSync).toEqual(["true"]);
+    serverA.docs.push({ id: "doc-new", title: "Getting Started", text: "", metadata: { processing_status: "ready" } });
+    await clickDocumentsButton("Ingest Text");
+    expect(serverA.textSync).toBe(true);
+  });
 
   test("a multi-file upload held on its first file at A sends no remaining file to B", async () => {
     await setup();
@@ -2609,6 +2795,44 @@ test("Ask comparison keeps both explicit IDs and reports incomplete source cover
 });
 
 
+test("Ask reports when the search model could not read the question", async () => {
+  storeSessionKey(GOOD_KEY);
+  serverA.docs = [{ id: "old", title: "Old", text: "", metadata: { processing_status: "ready" } }];
+  serverA.streamEvents = [{ type: "result", data: {
+    answer: "The tram stops here.", chunks: [], sources: [], trace_id: "t", metrics: { keywords_only: true }, steps: [],
+  } }];
+  await mount();
+  await askQuestion("Where does the tram stop?");
+  expect(container.textContent).toContain("Search used keywords only");
+});
+
+test("a new document can be asked about while the search model reads it, and the page says so", async () => {
+  const poll = controlDocumentPoll();
+  storeSessionKey(GOOD_KEY);
+  serverA.docs = [
+    { id: "old", title: "Old", text: "", metadata: { processing_status: "ready" } },
+    { id: "new", title: "New", text: "", metadata: { processing_status: "searchable" } },
+    { id: "waits", title: "Waits", text: "", metadata: { processing_status: "processing" } },
+  ];
+  serverA.unread = ["new"];
+  serverA.streamEvents = [{ type: "result", data: {
+    answer: "From the new one", chunks: [], sources: [], trace_id: "t", metrics: { new_documents_by_words: true }, steps: [],
+  } }];
+  await mount();
+  await openTab("All docs (2)");
+  expect(container.textContent).toContain("Words only for now");
+  await askQuestion("What is new?");
+  expect(container.textContent).toContain("Some new documents were searched by their words only");
+  await openTab("Library");
+  const states = () => [...container.querySelectorAll("span")].map(span => span.textContent).filter(text => text === "words only for now" || text === "ready");
+  expect(states()).toEqual(["ready", "words only for now"]);
+  serverA.unread = [];
+  serverA.docs[1] = { id: "new", title: "New", text: "", metadata: { processing_status: "ready" } };
+  await poll();
+  expect(states()).toEqual(["ready", "ready"]);
+});
+
+
 test("Ask is the default with four primary destinations and advanced tools in Settings", async () => {
   await mount();
   expect(localStorage.getItem("activeTab")).toBe("query");
@@ -2639,9 +2863,13 @@ test("Ask is the default with four primary destinations and advanced tools in Se
 test("correcting an answer adds a draft in Optimize without running an experiment", async () => {
   storeSessionKey(GOOD_KEY);
   serverA.docs = ["Old", "New"].map(title => ({ id: title, title, text: "", metadata: { processing_status: "ready" } }));
+  serverA.docs.push({ id: "pending", title: "Pending", text: "", metadata: { processing_status: "searchable" } });
+  serverA.unread = ["pending"];
   await mount();
   await askQuestion("Which supplier changed terms?");
-  const correction = [...container.querySelectorAll("#tabpanel-query details button")].find(
+  const choices = [...container.querySelectorAll("#tabpanel-query details button")];
+  expect(choices.some(button => button.textContent?.includes("Pending") && button.textContent.includes("Use in Optimize"))).toBe(false);
+  const correction = choices.find(
     button => button.textContent?.includes("New") && button.textContent?.includes("Use in Optimize"),
   ) as HTMLButtonElement;
   expect(correction).toBeTruthy();
@@ -2652,7 +2880,9 @@ test("correcting an answer adds a draft in Optimize without running an experimen
   await settle();
   expect(input("Tuning question 1").value).toBe("Which supplier changed terms?");
   expect(input("Tuning expected answer 1").value).toBe("30 days");
-  expect((container.querySelector('select[aria-label="Tuning source 1"]') as HTMLSelectElement).value).toBe("New");
+  const source = container.querySelector('select[aria-label="Tuning source 1"]') as HTMLSelectElement;
+  expect(source.value).toBe("New");
+  expect(source.textContent).not.toContain("Pending");
   expect(log.some(entry => entry.path === "/experiments" && entry.method === "POST")).toBe(false);
 });
 

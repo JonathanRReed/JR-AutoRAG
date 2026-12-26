@@ -6,7 +6,7 @@ that uses the in-process Milvus-compatible store for memory-efficient search.
 
 from __future__ import annotations
 
-from ..embedding_profiles import encode_query, embedding_fingerprint
+from ..embedding_profiles import embedding_fingerprint
 
 import asyncio
 import contextvars
@@ -165,6 +165,9 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             self._bq_ready = False
             self._last_bq_error = f"Binary index update failed ({type(error).__name__})"
 
+    def _words_first(self) -> bool:
+        return not self._bq_enabled and super()._words_first()  # Binary rows are added file by file, from the vectors.
+
     def _vectors_added(self) -> None:
         if self._bq_enabled:
             self._try_binary_update(self._build_bq_index)
@@ -210,7 +213,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         if not self._bq_enabled:
             self._bq_ready = False
             return
-        if not self._chunks or self._embeddings is None:
+        if self._missing() or not self._chunks:
             self._bq_ready = False
             return
 
@@ -337,9 +340,10 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
     def build(
         self,
         on_progress: Callable[[str, int, int, str | None], None] | None = None,
+        vectors: bool = True,
     ) -> None:
         with self._mutating_index():
-            super().build(on_progress=on_progress)
+            super().build(on_progress=on_progress, vectors=vectors)
             if self._bq_enabled:
                 self._try_binary_update(self._build_bq_index)
 
@@ -436,6 +440,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         active = _bq_hybrid_shortlist_active.get()
         if active is None:
             active = bool(self._bq_config.bq_hybrid_shortlist)
+        with self._index_lock:
+            active = active and not self._missing()
         if not active:
             return super()._dense_search(
                 query,
@@ -478,10 +484,10 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             query_embedding = np.asarray(cached, dtype=np.float32)
             self._last_cache = {"embedding_cache": "hit"}
         else:
-            query_embedding = np.asarray(
-                encode_query(embedder, [query], convert_to_numpy=True)[0],
-                dtype=np.float32,
-            )
+            encoded = self._encode_question(embedder, query)
+            if encoded is None:
+                return []
+            query_embedding = np.asarray(encoded, dtype=np.float32)
             self._cache_manager.embeddings.set(cache_key, query_embedding.tolist())
             self._last_cache = {"embedding_cache": "miss"}
 
@@ -638,7 +644,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
 
         with self._index_lock:
             binary_buildable = (
-                bool(self._chunks) and self._embeddings is not None
+                bool(self._chunks) and not self._missing()
                 and validate_dimension(int(self._embeddings.shape[1]))
             )
         # Missing or unaligned embeddings cannot become binary-ready until the
@@ -674,8 +680,6 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             _last_bq_debug.set(fallback_debug)
             return fallback_results
 
-        loop = asyncio.get_event_loop()
-
         def _run_binary_sync():
             self._last_cache = {}
             res = self._query_binary_sync(text, top_k, document_ids, routing_params)
@@ -687,7 +691,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 source_revision = self._docs.get_revision()
                 if self._index_building:
                     return []
-            (results, debug), binary_cache = await loop.run_in_executor(None, _run_binary_sync)
+            (results, debug), binary_cache = await asyncio.to_thread(_run_binary_sync)
         if binary_cache:
             self._last_cache = binary_cache
         if results is _FALLBACK_TO_FLOAT32:
@@ -714,6 +718,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             self._last_cache["index_changed"] = "retrieval_aborted"
             return []
         _last_bq_debug.set(debug)
+        self._note_question_search()
         return results
 
     def _should_use_binary(self, routing_params: dict[str, Any] | None) -> bool:
@@ -735,7 +740,9 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         if cached is not None:
             self._last_cache = {"embedding_cache": "hit"}
             return list(cached)
-        embedding = encode_query(embedder, [query], convert_to_numpy=True)[0]
+        embedding = self._encode_question(embedder, query)
+        if embedding is None:
+            return None
         self._cache_manager.embeddings.set(cache_key, embedding.tolist())
         self._last_cache = {"embedding_cache": "miss"}
         return embedding.tolist()

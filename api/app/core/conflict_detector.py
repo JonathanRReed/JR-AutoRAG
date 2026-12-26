@@ -333,7 +333,12 @@ class ConflictDetector:
         claims = []
         for s in sentences:
             s = s.strip()
-            if len(s.split()) > 3 and not s.startswith(('#', '**', '-', '*')):
+            if chunk.trimmed:
+                # A sentence chosen for the question counts, also when it is short or stands in a list.
+                s = s.removeprefix("… ")
+                if len(s.split()) > 2:
+                    claims.append(s)
+            elif len(s.split()) > 3 and not s.startswith(('#', '**', '-', '*')):
                 claims.append(s)
         return claims
 

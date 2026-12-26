@@ -91,7 +91,7 @@ from .providers import LLMProvider, ProviderError, ProviderFactory
 from .query_mode import QueryMode, build_no_evidence_answer
 from .ragas_eval import InvocationEvaluator, RAGASEvaluator
 from .reflection import SelfReflector
-from .hybrid_retrieval import MODEL_MESSAGES, EmbeddingModelPreset
+from .hybrid_retrieval import MODEL_MESSAGES, EmbeddingModelPreset, QuestionSearch, question_search
 from .retrieval import HybridRetrievalEngine, RetrievalEngine
 
 from .retrieval_evaluator import RetrievalEvaluator, RetrievalVerdict
@@ -1047,6 +1047,8 @@ class Orchestrator:
                 ppr_kwargs: dict[str, Any] = {"top_k": 5}
                 if _accepts_kwarg(graph.ppr_retrieve, "allowed_doc_ids"):
                     ppr_kwargs["allowed_doc_ids"] = usable_doc_ids
+                if _accepts_kwarg(graph.ppr_retrieve, "indexed_chunks"):
+                    ppr_kwargs["indexed_chunks"] = live_chunk_map.keys()
                 if _accepts_kwarg(graph.ppr_retrieve, "strict_provenance"):
                     ppr_kwargs["strict_provenance"] = True
                 try:
@@ -1597,6 +1599,7 @@ class Orchestrator:
         report = current_screening_report()
         payload = {
             "comparison_refill_version": 3,
+            "passage_selection_version": 1,
             "nli": semantic_evidence.model_revision(),
             "document_ids": document_ids or [],
             "cache_scope": cache_scope or "",
@@ -1705,6 +1708,8 @@ class Orchestrator:
         trace_id: str | None = None,
         query_mode: QueryMode | None = None,  # P0.1: Grounded vs Open Domain
         cache_scope: str | None = None,
+        *,
+        allow_keyword_fallback: bool = False,
     ) -> dict:
         """Answer a query, applying the PII redaction policy to every return path.
 
@@ -1740,6 +1745,8 @@ class Orchestrator:
         history, history_withheld = screen_history(history, history_key, proof_settings)
         history_note: dict[str, bool] = {}
         delete_generation = _REQUEST_DELETE_GENERATION.set(self._derived_generation)
+        search = QuestionSearch(allow_keyword_fallback)
+        search_token = question_search.set(search)
         try:
             result = await self._answer_screened(
                 query,
@@ -1766,6 +1773,7 @@ class Orchestrator:
             redactor.exception(exc)
             raise
         finally:
+            question_search.reset(search_token)
             _REQUEST_DELETE_GENERATION.reset(delete_generation)
         redactor.end_token_stream()
         result = redactor.result(result)
@@ -2079,7 +2087,7 @@ class Orchestrator:
             if raw_embeddings is None or not raw_chunks:
                 return None
             try:
-                if len(raw_embeddings) != len(raw_chunks):
+                if len(raw_embeddings) != len(raw_chunks) or getattr(self._retrieval, "_no_vector", None):
                     return None
             except TypeError:
                 return None
@@ -2132,6 +2140,15 @@ class Orchestrator:
                 cache_scope=cache_scope,
                 redactor=redactor,
             )
+            search = question_search.get()
+            if search is not None and search.error is not None:
+                # Optional follow-up searches may catch errors. A comparison still needs to stop.
+                if not search.allow_keyword_fallback:
+                    raise search.error
+                if not search.used_model:
+                    result["metrics"].pop("new_documents_by_words", None)
+                    result["metrics"]["keywords_only"] = True
+                return result
             try:
                 from .preset_metrics import get_preset_metrics_tracker
 
@@ -2421,6 +2438,10 @@ class Orchestrator:
             query_type == QueryType.COMPARATIVE or learned_route.features.comparison_signal
         )):
             comparison_ids = []
+        # Asked now, because the search model may have read them by the time the answer is written.
+        unread_documents = getattr(self._retrieval, "unread_documents", set)()
+        by_words_only = {"new_documents_by_words": True} if (
+            unread_documents.intersection(document_ids) if document_ids else unread_documents) else {}
 
         planning_details: dict[str, Any] = {
             "num_steps": len(plan.steps),
@@ -2679,6 +2700,12 @@ class Orchestrator:
         target_coverage = getattr(plan, "coverage_target", 0.75)
         final_coverage_ratio = 0.0
         last_missing_aspects: list[str] = []
+        candidate_ranks: dict[str, int] = {}
+
+        def remember_candidates(bundle: Any) -> None:
+            for doc_id, rank in getattr(bundle, "candidate_ranks", {}).items():
+                candidate_ranks[doc_id] = min(rank, candidate_ranks.get(doc_id, rank))
+
         # Corrective policy knobs (kept conservative to bound cost)
         policy_config = {
             "incorrect_widen_factor": 1.5,
@@ -2768,6 +2795,7 @@ class Orchestrator:
             for _step_idx, step_query, step_evidence, duration_ms in step_results:
                 plan_step = active_steps[_step_idx] if _step_idx < len(active_steps) else plan.steps[0]
                 iteration_chunks.extend(step_evidence.chunks)
+                remember_candidates(step_evidence)
 
                 embedding_cache = step_evidence.cache_info.get("embedding_cache")
                 literal_hits = step_evidence.cache_info.get("literal_hits", 0)
@@ -2912,6 +2940,7 @@ class Orchestrator:
                         document_ids=document_ids,
                         routing_params=routing_params,
                     )
+                    remember_candidates(sub_evidence)
                     iteration_chunks.extend(sub_evidence.chunks)
                     iteration_details["slot_fill_chunks_added"] = iteration_details.get("slot_fill_chunks_added", 0) + len(sub_evidence.chunks)
 
@@ -2932,6 +2961,7 @@ class Orchestrator:
                             document_ids=document_ids,
                             routing_params=routing_params,
                         )
+                        remember_candidates(clar_evidence)
                         iteration_chunks.extend(clar_evidence.chunks)
                         iteration_details.setdefault("clarification_chunks_added", 0)
                         iteration_details["clarification_chunks_added"] += len(clar_evidence.chunks)
@@ -2946,6 +2976,7 @@ class Orchestrator:
                                 document_ids=document_ids,
                                 routing_params=routing_params,
                             )
+                            remember_candidates(sub_evidence)
                             iteration_chunks.extend(sub_evidence.chunks)
                         iteration_details["decomposed_queries"] = len(sub_queries)
                     except Exception:
@@ -3090,6 +3121,7 @@ class Orchestrator:
                 routing_params=routing_params,
             )
             chunks = aggregate_evidence(evidence.chunks)
+            remember_candidates(evidence)
 
         # Source screening guard: whatever path produced a chunk, a withheld
         # document's text stops here. Verified sources go first.
@@ -3148,6 +3180,8 @@ class Orchestrator:
                         return self._source_screener.is_withheld(doc_id)
 
                 bridge_kwargs: dict[str, Any] = {}
+                if _accepts_kwarg(bridge_fn, "candidate_ranks"):
+                    bridge_kwargs["candidate_ranks"] = candidate_ranks
                 if _accepts_kwarg(bridge_fn, "allowed_doc_ids"):
                     bridge_kwargs["allowed_doc_ids"] = set(document_ids) if document_ids else None
                 elif _accepts_kwarg(bridge_fn, "document_ids"):
@@ -3330,6 +3364,7 @@ class Orchestrator:
             no_evidence_response["metrics"]["duration_ms"] = no_evidence_response["metrics"]["total_duration_ms"]
             no_evidence_response["metrics"]["pii_redacted"] = redactor.redacted
             no_evidence_response["metrics"]["conversation_id"] = conversation_id or ""
+            no_evidence_response["metrics"].update(by_words_only)
             trace = self._record_trace(
                 prompt=recorded_query,
                 answer=no_evidence_response["answer"],
@@ -4482,6 +4517,7 @@ For each question:
             "trace_id": trace.id,
             "metrics": {
                 **comparison_metrics,
+                **by_words_only,
                 "follow_up": contextual_query != query,
                 "references_opened": len(references),
                 "table_spans": len(rows),
@@ -4569,6 +4605,10 @@ For each question:
             result["metrics"]["cache_write_skipped"] = "screening_changed"
             return result
 
+        search = question_search.get()
+        if search is not None and search.error is not None:
+            result["metrics"]["cache_write_skipped"] = "embedding_failed"
+            return result
         if generation_failed:
             result["metrics"]["cache_write_skipped"] = "generation_failed"
             return result

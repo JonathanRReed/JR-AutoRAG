@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Darkline reads single-page PDFs faster
+
+Darkline now reads a single page in one process. On 422 one-page PDFs from the olmOCR practice set, the median time over three runs fell from 40.5 to 24.8 seconds. Long files gained less. One 600-page PDF took 15.3 seconds instead of 18.1. The text stayed the same.
+
+Both missed the goal of coming within 5% of the time before #272. Reading word positions for tables still costs time. The one-page set took about 10% longer than before #272 and the long file took 27% longer.
+
+### A new document can be searched at once
+
+A new document could be found only after the search model had read all of it. On a small computer that takes seconds for every file and minutes for many.
+
+- **Search finds a new document by its words as soon as it is cut into passages.** The search model reads it afterwards, while you go on. Until then the Library shows "words only for now", and an answer says when such documents were searched.
+- **A question does not wait for the reading,** and deleting a document no longer makes the others wait for the search model.
+- If the app stops midway, it resumes on restart. If you open that database in an older version, it leaves unfinished documents marked `searchable`.
+- The API field `processing_status` now includes `searchable` between `processing` and `ready`. `GET /documents/unread` lists those documents. An upload with `sync=true` normally waits for `ready`. After a deletion, it can return `searchable` before the index rebuild finishes.
+- With binary search on, or with a model that also decides where topics change, a document is read first, as before.
+
+### More consistent passages and clearer quotes
+
+After a fresh upload, a citation could point to a different passage. The app now uses search rank to choose between equally good extra passages. It also keeps the same precision when it reuses a saved search vector.
+
+Selected sentences stay in the order you wrote them. An ellipsis marks a gap in a copied quote. The app skips answers saved with the old sentence labels.
+
 ### Darkline can read scanned pages too, if you want
 
 Tesseract stays the reader of scanned pages. If you use Darkline, **Settings > Read scanned pages with Darkline** now lets it read them instead.

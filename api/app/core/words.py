@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterable
 from functools import lru_cache
 from typing import NamedTuple
 
@@ -50,6 +51,19 @@ def sentence_parts(text: str, lines: bool = False) -> list[str]:
 
 def split_sentences(text: str, lines: bool = False) -> list[str]:
     return sentence_parts(text, lines)[::2]
+
+
+def join_selected_sentences(selected: Iterable[tuple[int, str]]) -> str:
+    """Restore source order and mark gaps between excerpts."""
+    parts = []
+    previous = None
+    for index, sentence in sorted(selected, key=lambda item: item[0]):
+        # Compression can receive a gap already marked during retrieval.
+        if previous is not None and index > previous + 1 and not sentence.startswith("… "):
+            parts.append("…")
+        parts.append(sentence)
+        previous = index
+    return " ".join(parts)
 
 
 @lru_cache(maxsize=1)

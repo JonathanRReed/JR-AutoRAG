@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Timer
 import re
 import shutil
 import subprocess
@@ -121,6 +121,9 @@ def _get_docx() -> Any:
 
 _INDEX_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autorag-index")
 _INDEX_LOCK = Lock()
+SEARCHABLE = "searchable"  # The processing status between "processing" and "ready": keywords find the document already.
+# The search model reads new documents here, after they went into the index. Meanwhile others can go in.
+_READING_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autorag-reading")
 _LANGEXTRACT_SYNTHETIC_BEGIN = "[[LANGEXTRACT_SYNTHETIC_FACTS_BEGIN]]"
 _LANGEXTRACT_SYNTHETIC_END = "[[LANGEXTRACT_SYNTHETIC_FACTS_END]]"
 _BINARY_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
@@ -183,6 +186,73 @@ class IngestPipeline:
         self._policy_registry = policy_registry
         self._on_index_updated = on_index_updated
         self._parser_router = DocumentParserRouter()
+        self._reading_lock = Lock()
+        self._reading: dict[str, Document] = {}  # Searchable by keywords. The search model has yet to read them.
+
+    def read_soon(self, tries: int = 0) -> None:
+        """Have the search model read, in the background, what it has not read yet."""
+        _READING_EXECUTOR.submit(self._read, tries)
+
+    def unread(self) -> list[str]:
+        """The documents that can be searched by keywords only, until the search model has read them."""
+        for doc in self._reading.copy().values():
+            if not self._current(doc):
+                self._forget(doc)
+        return list(self._reading)
+
+    def _current(self, doc: Document) -> bool:
+        stored = self._store.get(doc.id)
+        return stored is not None and stored.text == doc.text
+
+    def _forget(self, doc: Document) -> bool:
+        with self._reading_lock:
+            if self._reading.get(doc.id) is not doc:
+                return False
+            del self._reading[doc.id]
+            return True
+
+    def resume(self) -> None:
+        """Finish the documents that an earlier run of the app left halfway. The start has put them into the index."""
+        halfway = {doc.id: doc for doc in self._store.list()
+                   if doc.metadata.get("processing_status") in {"processing", SEARCHABLE}}
+        if halfway:
+            with self._reading_lock:
+                for key, doc in halfway.items():
+                    self._reading.setdefault(key, doc)
+            _READING_EXECUTOR.submit(lambda: (self._retrieval.wait_for_models(), self._read()))
+
+    def _read(self, tries: int = 0) -> None:
+        waiting = self._reading.copy()
+        try:
+            if self._retrieval.finish_vectors(self._settle) and self._on_index_updated is not None:
+                self._on_index_updated()
+        except Exception:
+            logger.warning("The search model could not read every document", exc_info=True)
+            keywords_only = True
+        else:
+            keywords_only = not self._retrieval.has_embedder
+        if self._retrieval.closed:
+            return  # The next start reads the rest.
+        self._settle(waiting if keywords_only else None)
+        # A document deleted during the reading ends it, and until the index is built again the others are not read.
+        if tries < 60 and any(self._reading.get(key) is doc for key, doc in waiting.items()):
+            again = Timer(0.5, self.read_soon, (tries + 1,))
+            again.daemon = True
+            again.start()
+
+    def _settle(self, waiting: dict[str, Document] | None = None) -> None:
+        """With no model, the waiting documents still need a complete keyword index."""
+        ready = self._retrieval.has_vectors if waiting is None else self._retrieval.has_document
+        for doc in (self._reading.copy() if waiting is None else waiting).values():
+            if ready(doc.id):
+                self._mark_ready(doc)
+            elif not self._current(doc):
+                self._forget(doc)
+
+    def _mark_ready(self, doc: Document) -> None:
+        if self._forget(doc):
+            self._update_stored_metadata(doc, {
+                "processing_status": "ready", "processed_at": datetime.now(UTC).isoformat()})
 
     def set_on_index_updated(self, callback: Callable[[], None] | None) -> None:
         """Register a callback invoked after newly ingested documents are indexed."""
@@ -290,23 +360,24 @@ class IngestPipeline:
                 with _INDEX_LOCK:
                     # A retention purge deletes under this lock. A build queued
                     # before it must not put the deleted document back.
-                    if self._store.get(doc.id) is None:
+                    if not self._current(doc):
                         return
-                    if hasattr(self._retrieval, "index_documents"):
-                        self._retrieval.index_documents([doc])
-                    else:
-                        self._retrieval.build()
-                        if hasattr(self._retrieval, "increment_corpus_version"):
-                            self._retrieval.increment_corpus_version()
+                    self._retrieval.index_documents([doc], vectors=False)
                 if self._on_index_updated is not None:
                     try:
                         self._on_index_updated()
                     except Exception:
                         logger.warning("on_index_updated callback failed", exc_info=True)
-                self._update_stored_metadata(doc, {
-                    "processing_status": "ready",
-                    "processed_at": datetime.now(UTC).isoformat(),
-                })
+                if not self._retrieval.has_vectors(doc.id) and self._retrieval.has_document(doc.id):
+                    self._update_stored_metadata(doc, {"processing_status": SEARCHABLE})
+                with self._reading_lock:
+                    if not self._current(doc):
+                        return
+                    self._reading[doc.id] = doc
+                if self._retrieval.has_vectors(doc.id):  # The reader may have finished during the status write.
+                    self._mark_ready(doc)
+                elif not sync:
+                    self.read_soon()
             except Exception as exc:
                 self._update_stored_metadata(doc, {
                     "processing_status": "error",
@@ -315,6 +386,8 @@ class IngestPipeline:
 
         if sync:
             do_build()
+            if self._reading.get(doc.id) is doc:
+                self._read()
         else:
             _INDEX_EXECUTOR.submit(do_build)
 
@@ -610,16 +683,20 @@ class IngestPipeline:
     def remove_document_artifacts(self, doc_id: str | None = None) -> None:
         """Remove what ingest stored beside a deleted document, or beside every document."""
         if doc_id is None:
+            self.unread()  # Drop deleted IDs, keeping uploads that arrived after the delete.
             self._langextract.delete_all_artifacts()
         else:
+            with self._reading_lock:
+                self._reading.pop(doc_id, None)
             self._langextract.delete_artifact(doc_id)
 
     def _update_stored_metadata(self, doc, fields: dict[str, str]) -> None:
         """Merge fields into the current stored row, not a stale snapshot of it."""
-        doc.metadata.update(fields)
         if hasattr(self._store, "update_metadata_fields"):
-            self._store.update_metadata_fields(doc.id, fields)
-        else:
+            if self._store.update_metadata_fields(doc.id, fields, expected_text=doc.text):
+                doc.metadata.update(fields)
+        elif self._current(doc):
+            doc.metadata.update(fields)
             self._store.upsert(doc)
 
     def _run_langextract(

@@ -15,14 +15,16 @@ import contextvars
 import gc
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 import threading
 import time
 import weakref
+from bisect import bisect_left
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -231,6 +233,18 @@ class _IndexChangedDuringQuery(RuntimeError):
     """Abort ordinal ranking when its source index has changed."""
 
 
+@dataclass
+class QuestionSearch:
+    """Shared by one answer's searches, including parallel steps, corrections and retries."""
+
+    allow_keyword_fallback: bool
+    error: Exception | None = None
+    used_model: bool = False
+
+
+question_search: ContextVar[QuestionSearch | None] = ContextVar("question_search", default=None)
+
+
 # What a person reads in /readyz, by model state. No names or paths: that endpoint is public.
 MODEL_MESSAGES = {
     "embedding_model": {
@@ -241,6 +255,8 @@ MODEL_MESSAGES = {
         "needs_extra": "The chosen search model needs the optional PyTorch packages, so search uses keywords only. "
                        f"Install them with: {EXTRA_COMMAND}, or choose a light model in Settings.",
         "indexing": "Search works by keywords. Meaning-based search starts when the stored documents are processed.",
+        "catching_up": "New documents are searched by keywords until the search model has read them. "
+                       "The others are searched by meaning too.",
         "no_vectors": "The search model could not read the stored documents, so search uses keywords only. "
                       "Restart the app to try again. The server log has the reason.",
     },
@@ -300,6 +316,8 @@ def _load_in_background(engine_ref: weakref.ref, build: bool) -> None:
 
 # Added files are saved together: this many seconds after the last one, and at the latest this many after the first.
 SAVE_WHEN_QUIET_FOR, SAVE_AT_LATEST_AFTER = 2.0, 30.0
+# The search model reads this many passages at a time. More when that was quick, fewer when it was slow.
+FEWEST_PASSAGES, MOST_PASSAGES, QUICK, SLOW = 16, 2048, 2.0, 8.0
 # A file waits this long for running questions before it goes into the index, and a question this long for a file.
 # A question that a file has cut off once gets more time for its second try.
 WAIT_FOR_QUESTIONS, WAIT_FOR_SECOND_TRY, WAIT_FOR_FILE = 2.0, 30.0, 10.0
@@ -571,6 +589,10 @@ class HybridRetrievalEngine:
         self._chunks: list[tuple[str, Chunk]] = []  # (doc_id, chunk)
         self._embeddings: np.ndarray | None = None
         self._vector_room: np.ndarray | None = None  # The array that _embeddings is the first part of.
+        # Rows of _embeddings that are still zeros: the model has not read these passages. Replaced, never changed.
+        self._no_vector: list[int] = []
+        self._vectors_failed = False  # The model could not read some passage. Nobody tries again before the next document.
+        self._vectors_turn = threading.Lock()  # Held by the one thread that gives passages their vectors.
         self._embeddings_model_name: str = ""
         self._bm25: WordIndex | None = None
         self._tokenized_corpus: list[list[str]] = []
@@ -593,6 +615,7 @@ class HybridRetrievalEngine:
         )
         self._doc_title_tokens: dict[str, set[str]] = {}
         self._doc_chunk_indices: dict[str, list[int]] = {}
+        self._documents_without_passages: set[str] = set()
         self._chunk_heading_tokens: dict[int, set[str]] = {}
         self._doc_timestamps: dict[str, datetime] = {}
 
@@ -847,6 +870,28 @@ class HybridRetrievalEngine:
         combined = {**cached_map, **encoded_map}
         return np.vstack([combined[t] for t in texts]).astype(np.float32, copy=False)
 
+    def _stored_vectors(self, texts: list[str], embedder: Any) -> tuple[np.ndarray | None, list[int]]:
+        """The rows for ``texts`` that were made before, zeros for the others, and which those are."""
+        from .persistence import get_disk_embedding_cache
+
+        dimensions = self._expected_embedding_dim(embedder)
+        if self._persist_path is None or not dimensions:
+            return None, []
+        namespace = self._embedding_namespace(prompt_mode="document", embedder=embedder)
+        small = stored_as_int8(self._embedder_model_id(embedder) or self._config.embedding_model)
+        rows = np.zeros((len(texts), dimensions), dtype=np.int8 if small else np.float32)
+        missing, cache = [], get_disk_embedding_cache()
+        for start in range(0, len(texts), 512):
+            part = texts[start:start + 512]
+            known = (cache.get_rows(part, namespace, dimensions) if small
+                     else cache.get_many(part, model=namespace, expected_dim=dimensions, track_hits=False))
+            for row, text in enumerate(part, start):
+                if text in known:
+                    rows[row] = known[text]
+                else:
+                    missing.append(row)
+        return (rows, missing) if len(missing) < len(texts) else (None, [])
+
     def _encode_int8(
         self, texts: list[str], embedder: Any, cache: Any, namespace: str,
         on_batch: Callable[[int, int], None] | None, should_stop: Callable[[], bool] | None,
@@ -980,53 +1025,136 @@ class HybridRetrievalEngine:
     def _fits(self, text: str) -> bool:
         return self._embedder is None or fits(self._embedder, text)
 
-    def _complete_vectors(self) -> bool:
-        """Give an index built without the model its vectors. Search goes on meanwhile."""
+    def _missing(self) -> Sequence[int]:
+        """The rows without a vector."""
+        rows = self._embeddings
+        return self._no_vector if rows is not None and len(rows) == len(self._chunks) else range(len(self._chunks))
+
+    @property
+    def closed(self) -> bool:
+        return self._closed.is_set()
+
+    @property
+    def has_embedder(self) -> bool:
+        return self._embedder is not None
+
+    def has_document(self, doc_id: str) -> bool:
+        """A build records source hashes before it knows the passages."""
+        with self._index_lock:
+            if self._index_building or doc_id not in self._indexed_source_hashes:
+                return False
+            stored = self._docs.get(doc_id)
+            if stored is None or self._indexed_source_hashes[doc_id] != self._source_hashes([stored])[doc_id]:
+                return False
+            mapped = len(self._doc_chunk_indices) + len(self._documents_without_passages)
+            return mapped == len(self._indexed_source_hashes) and (
+                bool(self._doc_chunk_indices.get(doc_id)) or doc_id in self._documents_without_passages)
+
+    def has_vectors(self, doc_id: str) -> bool:
+        """False while this document is not in the index, or some of it can be found by keywords only."""
+        with self._index_lock:
+            if not self.has_document(doc_id):
+                return False
+            missing = self._missing()  # In rising order.
+            return not any(
+                (at := bisect_left(missing, row)) < len(missing) and missing[at] == row
+                for row in self._doc_chunk_indices.get(doc_id, []))
+
+    def unread_documents(self) -> set[str]:
+        """The documents that only keywords find for now, because the search model is still reading them."""
+        with self._index_lock:
+            if self._index_building or self._model_state("embedding_model") not in {"indexing", "catching_up"}:
+                return set()
+            return {self._chunks[row][0] for row in self._missing()}
+
+    def finish_vectors(self, on_read: Callable[[], None] | None = None) -> bool:
+        """Wait for a loading model, then give every passage without a vector its own. True when the index changed.
+
+        ``on_read`` runs each time more passages have theirs.
+        """
+        self._init_models()
+        return self._complete_vectors(on_read)
+
+    def _complete_vectors(self, on_read: Callable[[], None] | None = None) -> bool:
+        """Give passages without a vector theirs, some at a time. Search goes on, and finds the others by keywords."""
+        while not self._vectors_turn.acquire(timeout=0.2):
+            if self._closed.is_set():
+                return False
+        try:
+            self._vectors_failed = False
+            return self._read_missing(on_read)
+        except Exception:
+            self._vectors_failed = True
+            raise
+        finally:
+            self._vectors_turn.release()
+
+    def _read_missing(self, on_read: Callable[[], None] | None) -> bool:
+        changed, size = False, 64
         while not self._closed.is_set():
             with self._index_write_lock, self._index_lock:
-                embedder = self._embedder
-                if embedder is None:
-                    return False
+                embedder, missing = self._embedder, self._missing()
+                if embedder is None or not missing:
+                    break
                 generation = self._index_generation
-                chunks = list(self._chunks)
-                indexed_sources = dict(self._indexed_source_hashes)
-                if not chunks or (self._embeddings is not None and len(self._embeddings) == len(chunks)):
-                    return False
-                split_differs = (
-                    self._chunked_without_embedder
-                    and self._config.chunking_strategy == ChunkingStrategy.SEMANTIC
-                    and getattr(embedder, "supports_semantic_chunking", True) is not False
-                )
-                if self._drop_index_if_stale(indexed_sources):
+                rows = list(missing[:size])
+                passages = [self._chunks[row] for row in rows]
+                sources = {doc_id: self._indexed_source_hashes.get(doc_id) for doc_id, _ in passages}
+                cut_again = self._chunked_without_embedder and (
+                    self._cuts_by_meaning(embedder) or not all(fits(embedder, searched_text(self._chunks[row][1])) for row in missing))
+                if self._drop_index_if_stale(dict(self._indexed_source_hashes)):
                     return True
-            if split_differs or not all(fits(embedder, searched_text(chunk)) for _, chunk in chunks):
+            if cut_again:
                 self.build()  # This model also decides where passages end, or can't read one of them whole.
                 return True
-            # Encoding is outside the write lock: documents can still be added, which
-            # moves the generation and starts this over. Finished rows are cached.
-            def should_stop() -> bool:
-                return (self._closed.is_set() or self._index_generation != generation
-                        or self._indexed_sources_changed(indexed_sources))
-
-            rows = self._encode_documents_cached(
-                [searched_text(chunk) for _, chunk in chunks],
-                should_stop=should_stop,
+            # Encoding is outside the write lock: documents can still be added, and are searched by keywords at once.
+            began = time.monotonic()
+            made = self._encode_documents_cached(
+                [searched_text(chunk) for _, chunk in passages],
+                should_stop=lambda sources=sources: self._closed.is_set() or self._indexed_sources_changed(sources),
                 embedder=embedder,
             )
-            with self._index_write_lock:
+            took = time.monotonic() - began
+            if made is None:
+                continue
+            if len(made) != len(passages):
+                raise ValueError("Embedding rows do not match indexed chunks")
+            with self._questions_done:  # These rows can wait. A question under way would have to start again.
+                self._questions_done.wait_for(lambda: not self._questions or self._closed.is_set(), WAIT_FOR_SECOND_TRY)
+            with self._index_write_lock, self._no_questions(), self._mutating_index():
                 with self._index_lock:
-                    if rows is None or self._index_generation != generation or self._embedder is not embedder:
+                    if self._embedder is not embedder:
                         continue
-                    self._embeddings = rows
+                    self._put_vectors(rows, passages, made, moved=self._index_generation != generation + 1)
                     self._embeddings_model_name = self._embedder_model_id(embedder)
-                    self.increment_corpus_version()
-                self._vectors_added()
-                if self._persist_path:
-                    self.save_index()
-                # Last, because a document can change at any moment up to here.
-                self._drop_index_if_stale(indexed_sources)
-                return True
-        return False
+                    done = not self._no_vector
+                changed = True
+                if done:
+                    self._vectors_added()
+            if done and self._persist_path:
+                self.save_index()
+            if on_read is not None:
+                on_read()
+            size = min(size * 2, MOST_PASSAGES) if took < QUICK else max(size // 2, FEWEST_PASSAGES) if took > SLOW else size
+        # Last, because a document can change at any moment up to here.
+        return self._drop_index_if_stale(dict(self._indexed_source_hashes)) or changed
+
+    def _put_vectors(self, rows: list[int], passages: list[tuple[str, Chunk]], made: np.ndarray, moved: bool) -> None:
+        """Write the vectors of ``passages`` where these stand now: other documents may have come in between."""
+        missing = self._missing()
+        if moved:
+            place = {id(self._chunks[row][1]): row for row in missing}
+            found = [(place[id(chunk)], number) for number, (_, chunk) in enumerate(passages) if id(chunk) in place]
+            rows, made = [row for row, _ in found], made[[number for _, number in found]]
+        if self._embeddings is None or len(self._embeddings) != len(self._chunks):
+            self._embeddings, self._vector_room = np.zeros((len(self._chunks), made.shape[1]), dtype=made.dtype), None
+        elif made.dtype != self._embeddings.dtype or made.shape[1] != self._embeddings.shape[1]:
+            raise ValueError("Embedding dimensions do not match existing index")
+        elif self._index_shared:
+            self._embeddings, self._vector_room = self._embeddings.copy(), None  # A copy of this engine reads it.
+        self._embeddings[rows] = made
+        given = set(rows)
+        self._no_vector = [row for row in missing if row not in given]
 
     def _vectors_added(self) -> None:
         """Hook for engines that derive more data from the vectors."""
@@ -1278,11 +1406,11 @@ class HybridRetrievalEngine:
             self.build()
             return True
 
-        # A document added while the model was missing, or refused its key, drops every vector.
+        # A document added while the model was missing, or refused its key, has no vectors.
         model_is_back = self._embedder is not None and (
             embedder_was_missing or getattr(self._embedder, "api_key", None) != previous_api_key
         )
-        if model_is_back and rebuild is not False and self._chunks and self._embeddings is None:
+        if model_is_back and rebuild is not False and self._missing():
             self.build()
             return True
 
@@ -1379,6 +1507,8 @@ class HybridRetrievalEngine:
             self._doc_chunk_indices.setdefault(doc_id, []).append(idx)
             places.setdefault(doc_id, {})[chunk.index] = idx
         for doc in docs:
+            if doc.id not in self._doc_chunk_indices:
+                self._documents_without_passages.add(doc.id)
             timestamp = self._extract_doc_timestamp(doc.metadata or {})
             if timestamp:
                 self._doc_timestamps[doc.id] = timestamp
@@ -1402,6 +1532,7 @@ class HybridRetrievalEngine:
                     self._heading_term_chunk_indices.setdefault(term, []).append(idx)
 
     def _forget_descriptions(self) -> None:
+        self._documents_without_passages = set()
         self._doc_title_tokens, self._title_term_doc_ids, self._doc_timestamps = {}, {}, {}
         self._doc_chunk_indices, self._chunk_heading_tokens, self._heading_term_chunk_indices = {}, {}, {}
 
@@ -1602,9 +1733,7 @@ class HybridRetrievalEngine:
                 for pos, idx in enumerate(valid_pool):
                     n = float(norms[pos])
                     if np.isfinite(n) and n > 0.0:
-                        norm_vecs[idx] = sub[pos] / n
-                    else:
-                        norm_vecs[idx] = np.zeros(sub.shape[1], dtype=np.float32)
+                        norm_vecs[idx] = sub[pos] / n  # The others are compared by their words.
 
         token_cache: dict[int, set[str]] = {}
 
@@ -1835,18 +1964,20 @@ class HybridRetrievalEngine:
     def build(
         self,
         on_progress: Callable[[str, int, int, str | None], None] | None = None,
+        vectors: bool = True,
     ) -> None:
         # Serialize mutations and mark both boundaries. Queries may run while
         # an index is being built, but must never reuse its old ordinal scores.
         with self._index_write_lock:
             with self._mutating_index():
-                self._build_index(on_progress)
+                self._build_index(on_progress, vectors or not self._words_first())
             while self._indexed_source_hashes and (added := self._waiting()):
-                self._take_in(added)
+                self._take_in(added, vectors or not self._words_first())
 
     def _build_index(
         self,
         on_progress: Callable[[str, int, int, str | None], None] | None = None,
+        vectors: bool = True,
     ) -> None:
         """Build the retrieval index from all documents.
 
@@ -1938,6 +2069,7 @@ class HybridRetrievalEngine:
         emit("chunking_documents", len(docs), len(docs))
 
         if not corpus_texts:
+            self._describe_documents(docs)
             print(
                 "HybridRetrievalEngine: No text chunks generated (all docs might be empty)."
             )
@@ -1956,19 +2088,23 @@ class HybridRetrievalEngine:
                 return False
 
             try:
-                embeddings = self._encode_documents_cached(
-                    corpus_texts,
-                    batch_size=64,
-                    on_batch=lambda done, total: emit("embedding_chunks", done, total),
-                    should_stop=_check_build_stopped,
-                    embedder=embedder,
-                )
+                if vectors:
+                    embeddings, no_vector = self._encode_documents_cached(
+                        corpus_texts,
+                        batch_size=64,
+                        on_batch=lambda done, total: emit("embedding_chunks", done, total),
+                        should_stop=_check_build_stopped,
+                        embedder=embedder,
+                    ), []
+                else:
+                    embeddings, no_vector = self._stored_vectors(corpus_texts, embedder)
                 if stopped:
                     return
-                self._embeddings = embeddings
+                self._embeddings, self._no_vector = embeddings, no_vector
                 self._embeddings_model_name = self._embedder_model_id(embedder)
             except Exception as e:
                 print(f"Warning: Embedding failed: {e}")
+                self._vectors_failed = True
                 self._embeddings = None
                 self._embeddings_model_name = ""
 
@@ -2084,18 +2220,33 @@ class HybridRetrievalEngine:
             self.save_index()
             emit("saving_index", 1, 1)
 
-    def index_documents(self, docs: list[Document]) -> None:
-        """Index new and replaced documents, and any other stored document that is not in the index as it is stored."""
+    def _words_first(self) -> bool:
+        """True when a document can be searched by keywords before the search model has read it."""
+        return self._embedder is None or not self._cuts_by_meaning(self._embedder)
+
+    def _cuts_by_meaning(self, embedder: Any) -> bool:
+        """True when the search model decides where passages end."""
+        return (self._config.chunking_strategy == ChunkingStrategy.SEMANTIC
+                and getattr(embedder, "supports_semantic_chunking", True) is not False)
+
+    def index_documents(self, docs: list[Document], vectors: bool = True) -> None:
+        """Index new and replaced documents, and any other stored document that is not in the index as it is stored.
+
+        With ``vectors=False`` they can be searched by keywords after this, and ``finish_vectors`` does the rest.
+        """
         if not docs:
             return
-        # Wait for a loading model here, not while others wait for the write lock.
-        self._init_models()
+        vectors = vectors or not self._words_first()
+        if vectors:
+            # Wait for a loading model here, not while others wait for the write lock.
+            self._init_models()
+            vectors = not (self.loading() and self._words_first())  # The loader reads what has no vector yet.
         with self._index_write_lock:
             if self._loader_building and not self._indexed_source_hashes:
                 return  # The build that is about to start reads the store, with these documents.
             waiting = self._waiting(docs)
             while waiting:
-                self._take_in(waiting)
+                self._take_in(waiting, vectors)
                 # Nothing is left after a delete or a replacement came in between: the next build starts over.
                 waiting = self._waiting() if self._indexed_source_hashes else []
 
@@ -2116,7 +2267,7 @@ class HybridRetrievalEngine:
         return [Document(doc.id, doc.title, doc.text, dict(doc.metadata)) for doc in odd
                 if indexed.get(doc.id) != hashes[doc.id] or given.get(doc.id) == doc.text]
 
-    def _take_in(self, docs: list[Document]) -> None:
+    def _take_in(self, docs: list[Document], with_vectors: bool = True) -> None:
         """Put these documents into the index, in the place a full build gives them.
 
         Reading and embedding them comes first. Search goes on with the index as it was meanwhile.
@@ -2135,7 +2286,7 @@ class HybridRetrievalEngine:
             if stored is not None and stored.text == doc.text:
                 cut[doc.id] = ([(doc.id, chunk) for chunk in cut_passages(doc, chunker, self._config.chunk_size, self._fits)]
                                if doc.text.strip() else [])
-        docs = [doc for doc in docs if doc.id in cut and not self._same_as_indexed(doc, cut[doc.id])]
+        docs = [doc for doc in docs if doc.id in cut and not self._same_as_indexed(doc, cut[doc.id], with_vectors)]
         if not docs:
             self._drop_index_if_stale(self._indexed_source_hashes)
             return
@@ -2145,7 +2296,7 @@ class HybridRetrievalEngine:
         passages = [passage for doc in docs for passage in cut[doc.id]]
         words = [self._tokenize(searched_text(chunk)) for _, chunk in passages]
         kept = [row for row, (doc_id, _) in enumerate(self._chunks) if doc_id not in ids] if replaced else None
-        vectors = self._vectors_with(passages, docs, kept)
+        vectors, no_vector = (self._vectors_with(passages, docs, kept), []) if with_vectors else self._room_for(passages, kept)
         if self._docs.get_revision() != self._checked_revision and len(self._still_stored(docs)) != len(docs):
             # Deleted or replaced while it was read. It has to go from the index too, if that holds an earlier text.
             self._drop_index_if_stale(self._indexed_source_hashes)
@@ -2161,41 +2312,34 @@ class HybridRetrievalEngine:
                     trees[doc.id] = builder.build(doc.text, doc.id, doc.title, hash_headings=uses_hash_headings(doc.metadata))
                     builder.associate_chunks(trees[doc.id], [chunk for _, chunk in cut[doc.id]], doc.text)
 
-        with self._questions_done:
-            self._questions_done.wait_for(lambda: not self._questions, WAIT_FOR_QUESTIONS)
-            self._questions_done.wait_for(lambda: not self._second_tries or self._hurried, WAIT_FOR_SECOND_TRY)
-            self._taking_in = True
-        try:
-            with self._mutating_index():
-                with self._index_lock:
-                    self._chunked_without_embedder |= self._embedder is None
-                    self._indexed_source_hashes.update(self._source_hashes(docs))
-                    self._embeddings = vectors
-                    if vectors is None:
-                        self._vector_room = None
-                    self._embeddings_model_name = self._embedder_model_id(self._embedder) if vectors is not None else ""
-                    if replaced or self._index_shared or not self._follows_the_rest(ids):
-                        self._put_in_order(passages, words, ids, trees)
-                    else:
-                        start = len(self._chunks)
-                        # In place: a question that is reading them finds the earlier passages where they were.
-                        self._chunks.extend(passages)
-                        self._tokenized_corpus.extend(words)
-                        if self._bm25 is None:
-                            self._bm25 = WordIndex()
-                        self._bm25.add(words)
-                        self._trees.update(trees)
-                        self._describe_documents(docs, start)
-                    self._graph_ready = False
-                    self._graph_rag = None
-                    self._graph_failed = False
-                    for doc in docs:
-                        if content_hash := (doc.metadata or {}).get("content_hash"):
-                            self.register_doc_hash(doc.id, content_hash)
-                self._documents_changed(ids)
-        finally:
+        with self._no_questions(), self._mutating_index():
             with self._index_lock:
-                self._taking_in = False
+                self._chunked_without_embedder |= self._embedder is None
+                self._indexed_source_hashes.update(self._source_hashes(docs))
+                self._embeddings, self._no_vector = vectors, no_vector
+                if vectors is None:
+                    self._vector_room = None
+                if with_vectors or vectors is None:
+                    self._embeddings_model_name = self._embedder_model_id(self._embedder) if vectors is not None else ""
+                if replaced or self._index_shared or not self._follows_the_rest(ids):
+                    self._put_in_order(passages, words, ids, trees)
+                else:
+                    start = len(self._chunks)
+                    # In place: a question that is reading them finds the earlier passages where they were.
+                    self._chunks.extend(passages)
+                    self._tokenized_corpus.extend(words)
+                    if self._bm25 is None:
+                        self._bm25 = WordIndex()
+                    self._bm25.add(words)
+                    self._trees.update(trees)
+                    self._describe_documents(docs, start)
+                self._graph_ready = False
+                self._graph_rag = None
+                self._graph_failed = False
+                for doc in docs:
+                    if content_hash := (doc.metadata or {}).get("content_hash"):
+                        self.register_doc_hash(doc.id, content_hash)
+            self._documents_changed(ids)
         if self._persist_path:
             if replaced or first:
                 # The saved files hold titles and headings of the text that was replaced, maybe before this start.
@@ -2204,11 +2348,24 @@ class HybridRetrievalEngine:
             else:
                 self._save_soon()
 
-    def _same_as_indexed(self, doc: Document, passages: list[tuple[str, Chunk]]) -> bool:
+    @contextmanager
+    def _no_questions(self) -> Iterator[None]:
+        """Wait a moment for the running questions, and let the next ones wait for this change."""
+        with self._questions_done:
+            self._questions_done.wait_for(lambda: not self._questions, WAIT_FOR_QUESTIONS)
+            self._questions_done.wait_for(lambda: not self._second_tries or self._hurried, WAIT_FOR_SECOND_TRY)
+            self._taking_in = True
+        try:
+            yield
+        finally:
+            with self._index_lock:
+                self._taking_in = False
+
+    def _same_as_indexed(self, doc: Document, passages: list[tuple[str, Chunk]], with_vectors: bool = True) -> bool:
         """True when the index has this very document, so that indexing it again would change nothing."""
         with self._index_lock:
             if self._indexed_source_hashes.get(doc.id) != self.compute_content_hash(doc.text) or (
-                    self._embedder is not None and self._embeddings is None):
+                    with_vectors and self._embedder is not None and self._missing()):
                 return False
             rows = self._doc_chunk_indices.get(doc.id, [])
             tree = self._trees.get(doc.id)
@@ -2246,6 +2403,8 @@ class HybridRetrievalEngine:
         self._tokenized_corpus = [tokenized[row] for row in order]
         if self._embeddings is not None:
             self._embeddings, self._vector_room = self._embeddings[order], None
+            missing = set(self._no_vector)
+            self._no_vector = [new for new, old in enumerate(order) if old in missing] if missing else []
         self._bm25 = WordIndex(self._tokenized_corpus)
         self._trees = {doc_id: tree for doc_id, tree in self._trees.items() if doc_id not in ids} | trees
         self._forget_descriptions()
@@ -2259,7 +2418,7 @@ class HybridRetrievalEngine:
         with self._index_lock:
             embedder, rows = self._embedder, self._embeddings
             chunks = self._chunks if kept is None else [self._chunks[row] for row in kept]
-            complete = not self._chunks or (rows is not None and len(rows) == len(self._chunks))
+            complete = not self._missing()
         if embedder is None:
             return None
         if complete and rows is not None and kept is not None:
@@ -2267,7 +2426,7 @@ class HybridRetrievalEngine:
         if not complete:
             if self.loading():
                 return None  # _complete_vectors is encoding this index and starts over with these passages.
-            # An embedding failed before. Rows of the new texts alone would belong to the wrong passages.
+            # An embedding failed before, or was left for later. Rows of the new texts alone would belong to the wrong passages.
             passages, rows = chunks + passages, None
         if not passages:
             return rows
@@ -2292,7 +2451,21 @@ class HybridRetrievalEngine:
             return made if rows is None or not len(rows) else self._rows_and(rows, made)
         except Exception as e:
             print(f"Warning: Incremental embedding failed: {e}")
+            self._vectors_failed = True
             return None
+
+    def _room_for(self, passages: list[tuple[str, Chunk]], kept: list[int] | None) -> tuple[np.ndarray | None, list[int]]:
+        """The rows of the ``kept`` passages (None: of all), then zeros for ``passages``, and which rows hold no vector."""
+        with self._index_lock:
+            rows, missing = self._embeddings, self._no_vector
+            if rows is None or len(rows) != len(self._chunks):
+                return None, []
+        if kept is not None:
+            left_out = set(missing)
+            rows, missing = rows[kept], [new for new, old in enumerate(kept) if old in left_out]
+        total = len(rows) + len(passages)
+        room = self._rows_and(rows, np.zeros((len(passages), rows.shape[1]), dtype=rows.dtype)) if passages else rows
+        return room, [*missing, *range(len(rows), total)]
 
     def _rows_and(self, rows: np.ndarray, made: np.ndarray) -> np.ndarray:
         """``rows`` followed by ``made``. There is room for an eighth more, so that not every file copies all rows."""
@@ -2313,9 +2486,9 @@ class HybridRetrievalEngine:
 
         Stopped before that, the next start builds it again: the documents are stored, and their vectors cached.
         """
-        if self._embeddings is None:
-            return
         with self._index_lock:
+            if self._missing():
+                return  # finish_vectors saves it.
             now = time.monotonic()
             if self._unsaved_since is None:
                 self._unsaved_since = now
@@ -2387,7 +2560,7 @@ class HybridRetrievalEngine:
 
         with self._index_lock:
             chunks = list(self._chunks)
-            embeddings = self._embeddings
+            embeddings = None if self._missing() else self._embeddings
             embeddings_model_name = self._embeddings_model_name or self._embedder_model_id(self._embedder)
             indexed_sources = dict(self._indexed_source_hashes)
             trees = dict(self._trees)
@@ -2658,6 +2831,8 @@ class HybridRetrievalEngine:
         self._chunks = []
         self._embeddings = None
         self._vector_room = None
+        self._no_vector = []
+        self._vectors_failed = False
         self._embeddings_model_name = ""
         self._embedding_norms = None
         self._embedding_norms_key = None
@@ -2680,6 +2855,30 @@ class HybridRetrievalEngine:
         with self._index_lock:
             if expected is not None and (self._index_building or self._index_generation != expected):
                 raise _IndexChangedDuringQuery("Retrieval index changed during query")
+
+    def _encode_question(self, embedder: Any, query: str) -> np.ndarray | None:
+        try:
+            return encode_query(embedder, [query], convert_to_numpy=True)[0]
+        except _IndexChangedDuringQuery:
+            raise
+        except Exception as exc:
+            search = question_search.get()
+            if search is None:
+                raise
+            search.error = exc
+            if not search.allow_keyword_fallback:
+                raise
+            if isinstance(exc, httpx.HTTPError):
+                logging.getLogger(__name__).warning("Question embedding failed: %s", type(exc).__name__)
+            else:
+                logging.getLogger(__name__).exception("Could not encode the question")
+        self._last_cache = {"embedding_cache": "failed"}
+        return None
+
+    def _note_question_search(self) -> None:
+        search = question_search.get()
+        if search is not None and self._last_cache.get("embedding_cache") in {"hit", "miss"}:
+            search.used_model = True
 
     def _dense_search(
         self, query: str, top_k: int, allowed_indices: set[int] | None = None,
@@ -2705,10 +2904,13 @@ class HybridRetrievalEngine:
             return []
         cached = self._cache_manager.embeddings.get(cache_key)
         if cached is not None:
-            query_embedding = np.array(cached)
+            query_embedding = np.asarray(cached, dtype=np.float32)
             self._last_cache = {"embedding_cache": "hit"}
         else:
-            query_embedding = encode_query(embedder, [query], convert_to_numpy=True)[0]
+            query_embedding = self._encode_question(embedder, query)
+            if query_embedding is None:
+                return []
+            query_embedding = np.asarray(query_embedding, dtype=np.float32)
             self._cache_manager.embeddings.set(cache_key, query_embedding.tolist())
             self._last_cache = {"embedding_cache": "miss"}
 
@@ -2991,6 +3193,21 @@ class HybridRetrievalEngine:
             return [], 0
         scores.sort(key=lambda x: x[1], reverse=True)
         return scores[:top_k], len(scores)
+
+    @staticmethod
+    def _with_unread(
+        dense: list[tuple[int, float]], sparse: list[tuple[int, float]], unread: set[int], top_k: int,
+    ) -> list[tuple[int, float]]:
+        """The dense results, with each passage the model has not read yet at the place that keywords give it.
+
+        Otherwise every older passage gets points here that a new one can't get, and stands before it.
+        """
+        ranked = list(dense)
+        for place, (row, _) in enumerate(sparse):
+            if row in unread:
+                place = min(place, len(ranked))
+                ranked.insert(place, (row, ranked[min(place, len(ranked) - 1)][1]))
+        return ranked[:top_k]
 
     def _reciprocal_rank_fusion(
         self,
@@ -3388,6 +3605,7 @@ class HybridRetrievalEngine:
                     results = await self._query_once(text, top_k, document_ids, routing_params, on_progress)
                 if attempt:
                     self._last_cache["index_changed"] = "retrieval_retried"
+                self._note_question_search()
                 return results
             except _IndexChangedDuringQuery:
                 if attempt:
@@ -3479,12 +3697,10 @@ class HybridRetrievalEngine:
             if on_progress:
                 on_progress(msg, val)
 
-        if top_k <= 0:
-            return []
-        if not self._chunks or not text.strip():
+        self._last_cache = {}
+        if top_k <= 0 or not self._chunks or not text.strip():
             return []
 
-        self._last_cache = {}
         # Inject query text for per-query weight computation
         params_with_query = dict(routing_params or {})
         params_with_query.setdefault("query", text)
@@ -3500,12 +3716,15 @@ class HybridRetrievalEngine:
             generation = self._index_generation
             source_revision = self._docs.get_revision()
             self._check_index_generation(generation)
+            unread = set(self._no_vector) if self._embeddings is not None else set()
             allowed_indices = (
                 {idx for idx, (doc_id, _) in enumerate(self._chunks) if doc_id in allowed_ids}
                 if allowed_ids is not None else None
             )
         if allowed_indices is not None and not allowed_indices:
             return []
+        if allowed_indices is not None:
+            unread.intersection_update(allowed_indices)
         loop = asyncio.get_event_loop()
 
         async def run_dense():
@@ -3546,7 +3765,7 @@ class HybridRetrievalEngine:
 
         dense_task = asyncio.create_task(run_dense())
         sparse_task = asyncio.create_task(run_sparse())
-        literal_task = asyncio.create_task(run_literal())
+        literal_task = asyncio.create_task(run_literal(pairs=bool(unread)))
 
         (
             (dense_results, dense_cache),
@@ -3559,9 +3778,14 @@ class HybridRetrievalEngine:
             self._last_cache.update(dense_cache)
         if literal_hits:
             self._last_cache["literal_hits"] = literal_hits
+        if unread and dense_results:
+            # In a two-passage library BM25 can give every matching word zero weight.
+            dense_results = self._with_unread(dense_results, sparse_results or literal_results, unread, rerank_k)
 
         # Handle fallback cases
         if not dense_results and not sparse_results and not literal_results:
+            if unread:  # The literal search already counted pairs.
+                return []
             # In a library of one or two files every word is common, and counts for nothing in the keyword search. Longer
             # words were counted by the literal search. Chinese, Japanese and Thai are searched by every two letters.
             literal_results, literal_hits, exact_phrase_indices = await run_literal(pairs=True)
@@ -3656,6 +3880,7 @@ class HybridRetrievalEngine:
             half_life_days=overrides["recency_half_life_days"],
         )
         final_results.sort(key=lambda x: x[1], reverse=True)
+        candidates = final_results
         final_results = await loop.run_in_executor(
             None,
             self._apply_diversity_rerank,
@@ -3732,8 +3957,17 @@ class HybridRetrievalEngine:
                         )
                     )
 
+            # Only the gatherer asks for the shortlist below top_k. Report
+            # its ranks after the source check so failed attempts leave none.
+            ranks = params_with_query.get("_candidate_ranks")
+            if isinstance(ranks, dict):
+                candidate_ids = [self._chunks[i][0] for i, _ in candidates if 0 <= i < len(self._chunks)]
+
         if self._sources_changed(results, source_revision):
             raise _IndexChangedDuringQuery("Source documents changed during retrieval")
+        if isinstance(ranks, dict):
+            for rank, doc_id in enumerate(candidate_ids, 1):
+                ranks.setdefault(doc_id, rank)
         return results
 
     def _sources_changed(self, results: list[RetrievalResult], revision: str) -> bool:
@@ -3753,8 +3987,12 @@ class HybridRetrievalEngine:
         loaded, failed = ((self._embedder, self._embedder_failed) if kind == "embedding_model"
                           else (self._reranker, self._reranker_failed))
         if loaded:
-            if kind == "embedding_model" and self._chunks and self._embeddings is None:
-                return "indexing" if self.loading() or self._index_building else "no_vectors"
+            with self._index_lock:
+                missing = kind == "embedding_model" and len(self._missing())
+                if missing:
+                    if self._vectors_failed and not (self.loading() or self._index_building):
+                        return "no_vectors"
+                    return "indexing" if missing == len(self._chunks) else "catching_up"
             return "ready"
         if failed:
             return self._model_trouble.get(kind, "failed")
@@ -3788,9 +4026,7 @@ class HybridRetrievalEngine:
         """Return non-invasive retrieval readiness facts."""
         docs = self._docs.list()
         chunk_count = len(self._chunks)
-        embedding_count = (
-            int(len(self._embeddings)) if self._embeddings is not None else 0
-        )
+        embedding_count = chunk_count - len(self._missing())
         sparse_ready = bool(self._bm25 and self._tokenized_corpus)
         dense_ready = self._embeddings is not None and embedding_count > 0
         model_status = self.get_model_status()
@@ -3855,9 +4091,7 @@ class HybridRetrievalEngine:
         fingerprint_payload = {
             "documents": document_hashes,
             "chunk_count": len(self._chunks),
-            "embedding_count": int(len(self._embeddings))
-            if self._embeddings is not None
-            else 0,
+            "embedding_count": len(self._chunks) - len(self._missing()),
             "corpus_version": self.get_corpus_version(),
         }
         fingerprint = hashlib.sha256(
@@ -3870,9 +4104,7 @@ class HybridRetrievalEngine:
             "fingerprint": fingerprint,
             "document_count": len(documents),
             "chunk_count": len(self._chunks),
-            "embedding_count": int(len(self._embeddings))
-            if self._embeddings is not None
-            else 0,
+            "embedding_count": len(self._chunks) - len(self._missing()),
             "corpus_version": self.get_corpus_version(),
             "documents": document_hashes,
         }

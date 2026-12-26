@@ -1388,10 +1388,10 @@ async def test_a_mark_that_could_not_be_cleared_is_cleared_by_the_next_scan(isol
 
     real = container.document_store.update_metadata_fields
 
-    def locked(document_id, updates):
+    def locked(document_id, updates, **options):
         if "watch_missing" in updates:
             raise RuntimeError("database is locked")
-        return real(document_id, updates)
+        return real(document_id, updates, **options)
 
     with monkeypatch.context() as patch:
         patch.setattr(container.document_store, "update_metadata_fields", locked)
