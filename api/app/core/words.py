@@ -191,7 +191,7 @@ _NOT_BESIDE = (
     (re.compile(r"\b(?:que|los|las|el|El|Los|del|una|por)\b"), re.compile(r"\bsin\b(?! (?:embargo|d(?:a|al|all\w*|ai|agli)|[a-z])\b)|\bnada\b")),  # Spanish
     (re.compile(r"[ăîșşțţ]|\b(?:este|sunt|pentru)\b"), re.compile(r"\b(?:[Nn]u|NU|[Nn]ici(?:un|o|odată)?)\b|\b[Nn]-(?:a|o|au|ar|am|ai)\b")),  # Romanian
     (re.compile(r"[ğış]|\b(?:bir|ve|[Bb]u|için)\b"), re.compile(  # Turkish puts "not" inside the verb.
-        r"(?<!olup )\b(?!namaz|damad)(?:\w{2,}m(?:[ae](?:d[ıi](?!yor)|m[ıi]ş|m[ae]k|m[ae]s|z(?:\b|s|d|l[ae]r)|s[ae]\b|y[ae](?:c|n))|[ıiuü]yor)"
+        r"(?<!olup )\b(?!namaz|damad|\w*(?:komedi|sermaye|hükmed)|temas|paslanmaz|inanılmaz)(?:\w{2,}m(?:[ae](?:d[ıi](?!yor|r\b)|m[ıi]ş|m[ae]k|m[ae]s|z(?:\b|s|d|l[ae]r)|s[ae]\b|y[ae](?:c|n))|[ıiuü]yor)"
         r"|(?:ol|yap|et|kal|gel|git|al|ver|gör|bil|ed[ie]l|yapıl)m[ae]d[ae]n\b(?! önce))")),
 )
 
