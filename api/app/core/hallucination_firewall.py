@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .words import SENTENCE_BREAK, count_words, plain_numbers, words_and_values
+from .words import count_words, plain_numbers, sentence_parts, split_sentences, words_and_values
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -74,8 +74,6 @@ class HallucinationFirewall:
         r"\b(?:not|no|never|without|cannot|can't|won't|isn't|aren't|doesn't|didn't|wasn't|weren't|neither|nor)\b",
         re.IGNORECASE,
     )
-    _SENTENCE_SPLIT_RE = re.compile(rf"{SENTENCE_BREAK}|\n+")
-    _SENTENCE_PARTS_RE = re.compile(rf"({SENTENCE_BREAK}|\n+)")
     _CITATION_PATTERNS = (
         ("slot", re.compile(r"\[Source:\s*(\d+)\]")),
         ("slot", re.compile(r"\[(\d+)\]")),
@@ -239,7 +237,7 @@ class HallucinationFirewall:
             numbers = self._extract_numeric_tokens(snippet)
             sent_list = [
                 (self._tokenize(s), self._is_negated(s))
-                for s in self._SENTENCE_SPLIT_RE.split(snippet)
+                for s in split_sentences(snippet, lines=True)
                 if s.strip()
             ]
             chunk_features.append((chunk, terms, numbers, sent_list))
@@ -260,7 +258,7 @@ class HallucinationFirewall:
                 if title_key:
                     title_lookup.setdefault(title_key, []).append(idx)
 
-        parts = self._SENTENCE_PARTS_RE.split(answer)
+        parts = sentence_parts(answer, lines=True)
 
         flagged: list[str] = []
         verified_count = 0
