@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from .evidence_framing import evidence_rule, new_boundary, render_chunk_block
+from .evidence_framing import SHOWN_LETTERS, evidence_rule, new_boundary, render_chunk_block
 from .words import says_something, words
 
 if TYPE_CHECKING:
@@ -168,6 +168,7 @@ SUGGESTIONS: [comma-separated improvements]"""
         response: str,
         chunks: list[EvidenceChunk],
         provider: LLMProvider | None = None,
+        shown_letters: int = SHOWN_LETTERS,
     ) -> CriticResult:
         """Evaluate a generated response using Self-RAG critic.
 
@@ -176,13 +177,14 @@ SUGGESTIONS: [comma-separated improvements]"""
             response: Generated response text
             chunks: Evidence chunks used for generation
             provider: Optional LLM provider for LLM-based critique
+            shown_letters: How much of each passage the model sees
 
         Returns:
             CriticResult with evaluation scores and regeneration decision
         """
         if provider is not None and self.config.use_llm_critic:
             try:
-                return await self._critique_llm(query, response, chunks, provider)
+                return await self._critique_llm(query, response, chunks, provider, shown_letters)
             except Exception as e:
                 if self.config.fallback_to_heuristic:
                     result = self._critique_heuristic(query, response, chunks)
@@ -198,11 +200,12 @@ SUGGESTIONS: [comma-separated improvements]"""
         response: str,
         chunks: list[EvidenceChunk],
         provider: LLMProvider,
+        shown_letters: int = SHOWN_LETTERS,
     ) -> CriticResult:
         """Use LLM for Self-RAG critique."""
         # Format evidence in the same delimited block as the generator's.
         boundary = new_boundary()
-        evidence_text = render_chunk_block(chunks[:8], boundary, max_chars=500)
+        evidence_text = render_chunk_block(chunks[:8], boundary, max_chars=shown_letters)
 
         prompt = self.CRITIQUE_PROMPT.format(
             query=query,

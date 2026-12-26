@@ -4,7 +4,7 @@
 
 ### Replacing or deleting one file
 
-Search updates the passages and word counts for the file you changed. Other files keep their vectors. You can keep searching while the model reads a replacement.
+Search updates the passages and word counts for the file you changed. Other files keep their vectors. You can search other files while the model reads a replacement.
 
 Some changes still require a full build. These include deleting several files at once and deleting a file with the knowledge graph enabled.
 
@@ -17,6 +17,19 @@ A new document could be found only after the search model had read all of it. On
 - If the app stops midway, it resumes on restart. If you open that database in an older version, it leaves unfinished documents marked `searchable`.
 - The API field `processing_status` now includes `searchable` between `processing` and `ready`. `GET /documents/unread` lists those documents. An upload with `sync=true` normally waits for `ready`. After a deletion, it can return `searchable` before the index rebuild finishes.
 - With binary search on, or with a model that also decides where topics change, a document is read first, as before.
+
+### Darkline can read scanned pages too, if you want
+
+Tesseract stays the reader of scanned pages. If you use Darkline, **Settings > Read scanned pages with Darkline** now lets it read them instead.
+
+- **You fetch the models yourself.** `bun run pdf:sync --scans` gets them: PaddlePaddle's PP-OCR, Apache-2.0, 46 MB, each file checked against its SHA-256. The app never downloads them, and reads everything on your computer.
+- **Better on clean scans, not on old ones.** On practice pages from the public olmOCR-bench, 138 of 210 checks pass on scans of modern documents, against 90 with Tesseract. On old scans it is 70 of 267 against 72.
+- **It is slower.** On a computer with two processors most pages took 11 to 52 seconds, against 5 to 28 with Tesseract, and it needs about 1.3 GB of memory while it reads. If a long file would not be finished in time, Tesseract reads the pages that are left.
+- **Tesseract stays behind it.** It takes a page that Darkline can't read, and every page while the models are missing or changed.
+
+### PDF forms keep more of their answers
+
+Darkline sometimes skipped a number printed below a label such as "Seats requested". When the PDF's text layer shows a missing answer, the app can now use that text for the page. A column of numbers does not trigger the switch.
 
 ### The light search model Bekko a25m needs less memory
 
@@ -88,7 +101,7 @@ A long list, a form or a text without spaces became a single passage of any leng
 
 The app cut every uploaded text into passages, wrote a title, a section and key words above each one, joined them again, and then cut the result a second time for the search. The search model read 2.2 to 2.7 times as much as it does now, passages broke in odd places, and the added lines were stored as if they were part of the document.
 
-- **A text is stored as it was read and cut once.** Of the cutting, only long tables show in the stored text: they are stored in parts, each with the row of column names. Tables are cut between rows.
+- **A text is stored as it was read and cut once.** Of the cutting, only long tables show in the stored text: they are stored in parts, each with the row of column names. Tables are cut between rows, into parts of up to twice the passage length, because the rows explain each other.
 - **The title and the section stand beside a passage, not in it.** The search reads them with the passage. Answers, quotes and citations see only the document's own words.
 - **A library from before keeps working as it is.** Its index opens unchanged, nothing is computed again and no file has to be uploaded again. **Clear All Caches** rebuilds the index, and then the old texts are cut once too, without the lines that were added. A line is left out only when it fits how the app wrote it, so your own lines that look alike stay. Only a new upload also replaces the stored text.
 - **Settings say when a rebuild would help.** If an older version made the index, a note at the top offers one rebuild and, when the search model runs on this computer, says about how long it takes. Nothing starts by itself, and the note can be dismissed. While the library is rebuilt, questions can't be answered from it.

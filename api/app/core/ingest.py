@@ -60,7 +60,7 @@ from .office_text import (
     extract_pptx_text,
     extract_xlsx_text,
 )
-from .passages import cut_passages, repeat_table_heads, table_spans
+from .passages import cut_passages, repeat_table_heads, table_length, table_spans
 from .page_edges import set_edges_apart
 from .pdf_pages import (
     USABLE_WITHOUT_A_SCORE,
@@ -333,7 +333,7 @@ class IngestPipeline:
         meta["content_hash"] = content_hash
 
         target, chunker = self._chunker()
-        stored_text = repeat_table_heads(augmented_text, max(target, 200))
+        stored_text = repeat_table_heads(augmented_text, table_length(target))
         meta[STORED_AS_READ] = "true"
         # As the index will cut it, unless the search model also has a say in where passages end.
         chunks = cut_passages(Document("", title, stored_text, meta), chunker, target)
@@ -1067,7 +1067,7 @@ class IngestPipeline:
         if pdf_pages is not None:
             pdf_pages.extend(pages)
 
-        if any("darkline" in page.engine.split(",") for page in pages):
+        if any({"darkline", "darkline-scan"}.intersection(page.engine.split(",")) for page in pages):
             text = "\n\n".join(page.text for page in pages if page.text)
         else:
             text = "\n".join(page.text for page in pages)
@@ -1093,7 +1093,7 @@ class IngestPipeline:
         elif ocr_policy == OCRPolicy.HYBRID:
             method = "hybrid_ocr"
         else:
-            method = "dedicated_ocr" if "tesseract" in engines else "vision_model"
+            method = "dedicated_ocr" if {"tesseract", "darkline-scan"} & set(engines) else "vision_model"
 
         details = self._build_extraction_metadata(
             extraction_method=method,
@@ -1171,6 +1171,7 @@ class IngestPipeline:
                     if (
                         candidate
                         and not is_garbled(candidate)
+                        and page.keeps_answers(candidate)
                         and darkline_keeps_enough_letters(
                             candidate,
                             page.text,
@@ -1186,6 +1187,7 @@ class IngestPipeline:
                     if (
                         candidate
                         and not is_garbled(candidate)
+                        and page.keeps_answers(candidate)
                         and darkline_keeps_enough_letters(
                             candidate,
                             page.text,
@@ -1373,6 +1375,7 @@ class IngestPipeline:
         if cfg is None:
             return type("FallbackOCRSettings", (), {
                 "policy": self._resolve_ocr_policy(metadata),
+                "scan_reader": "tesseract",
                 "extractable_text_threshold": 0.65,
                 "min_characters": 80,
                 "allow_cloud_fallback": False,

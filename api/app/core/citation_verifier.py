@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .evidence_framing import evidence_rule, new_boundary, render_chunk_block
+from .evidence_framing import SHOWN_LETTERS, evidence_rule, new_boundary, render_chunk_block
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -191,6 +191,7 @@ Output ONLY the corrected answer text, nothing else."""
         provider: LLMProvider,
         *,
         datamark_unverified: bool = False,
+        shown_letters: int = SHOWN_LETTERS,
     ) -> VerificationResult:
         """Verify citations and attempt LLM-based repair if invalid.
 
@@ -199,6 +200,7 @@ Output ONLY the corrected answer text, nothing else."""
             chunks: Source evidence chunks
             provider: LLM provider for repair attempts
             datamark_unverified: Whether to Spotlighting-datamark unverified chunks
+            shown_letters: How much of each passage the model sees
 
         Returns:
             VerificationResult with repaired answer if needed
@@ -220,7 +222,7 @@ Output ONLY the corrected answer text, nothing else."""
             chunk_list = render_chunk_block(
                 chunks,
                 boundary,
-                max_chars=400,
+                max_chars=shown_letters,
                 datamark_unverified=datamark_unverified,
             )
 
