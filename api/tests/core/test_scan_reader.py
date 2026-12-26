@@ -176,7 +176,8 @@ def test_a_file_too_long_for_its_pace_goes_on_with_tesseract(monkeypatch, tmp_pa
     engines = [page.engine for page in read(scans(12), scan_reader="darkline")]
     # The last pages may go to Darkline again, when there is time left for them.
     assert engines[:3] == ["darkline-scan", "tesseract", "tesseract"] and len(engines) == 12
-    assert time.monotonic() - started < 2.0
+    # The file may use its 2 seconds in full. All twelve pages with Darkline would take 3.6 or more.
+    assert time.monotonic() - started < 3.0
 
 
 def test_the_fetch_command_keeps_only_files_with_the_right_checksum(monkeypatch, tmp_path):
