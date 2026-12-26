@@ -41,7 +41,7 @@ def sentence_parts(text: str, lines: bool = False) -> list[str]:
         stop, after = end.span(kind)
         cited = "" if kind == "line" else end["cited" if kind == "gap" else "cited_joined"]
         if cited[:1].isspace() and (
-                _SOURCE_FIRST.match(text, max(start, text.rfind("\n", start, stop) + 1)) or text[after:after + 1].islower()
+                _SOURCE_FIRST.match(text, start) or _SOURCE_FIRST.match(text, max(start, text.rfind("\n", start, stop) + 1)) or text[after:after + 1].islower()
                 or _SHORTENED.search(text, max(start, end.start() - 6), end.start() + 1)):
             stop -= len(cited)
             after = stop + len(cited) - len(cited.lstrip())

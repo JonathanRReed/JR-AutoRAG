@@ -130,6 +130,7 @@ def test_a_source_named_first_on_a_later_line_or_after_a_shortened_word_stays_wi
         "Here are the rules:\n\n1.", "[1] The fee is 130 euros.", "[2] The office is closed."]
     assert split_sentences("Rules:\n[1] The fee is 130 euros. [2] The office is closed.") == [
         "Rules:\n[1] The fee is 130 euros.", "[2] The office is closed."]
+    assert split_sentences("[1] The fee is\n130 euros. [2] The office is closed.") == ["[1] The fee is\n130 euros.", "[2] The office is closed."]
     for start in ("Smith et al.", "See e.g.", "Dr."):
         assert split_sentences(f"{start} [1] The fee is 130 euros.") == [start, "[1] The fee is 130 euros."]
     assert split_sentences("It is due before noon. [1] The office is closed. [2]") == ["It is due before noon. [1]", "The office is closed. [2]"]
