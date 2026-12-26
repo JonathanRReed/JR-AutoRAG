@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .words import Nots, count_words, find_nots, not_clues, plain_numbers, sentence_parts, split_sentences, words_and_values
+from .words import Nots, count_words, find_nots, plain_numbers, sentence_parts, split_sentences, words_and_values
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -231,9 +231,8 @@ class HallucinationFirewall:
             snippet = chunk.snippet or ""
             terms = self._tokenize(snippet)
             numbers = self._extract_numeric_tokens(snippet)
-            clues = not_clues(snippet)
             sent_list = [
-                (self._tokenize(s), find_nots(s, clues, self._NEGATION_RE))
+                (self._tokenize(s), find_nots(s, self._NEGATION_RE))
                 for s in split_sentences(snippet, lines=True)
                 if s.strip()
             ]
@@ -279,7 +278,7 @@ class HallucinationFirewall:
             clean_sentence = self._strip_citations(sentence, citations) if has_citation else sentence
             sentence_terms = self._tokenize(clean_sentence)
             claim_numbers = self._extract_numeric_tokens(clean_sentence)
-            claim_nots = find_nots(clean_sentence, not_clues(clean_sentence), self._NEGATION_RE)
+            claim_nots = find_nots(clean_sentence, self._NEGATION_RE)
 
             cited_indices: list[int] = []
             all_citations_valid = True

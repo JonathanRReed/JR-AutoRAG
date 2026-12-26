@@ -8,13 +8,13 @@ import pytest
 
 from app.core.evidence_contract import EvidenceContract
 from app.core.hallucination_firewall import HallucinationFirewall
-from app.core.words import Nots, find_nots, not_clues
+from app.core.words import Nots, find_nots
 
 from test_judging_in_every_alphabet import chunk, supported
 
 
 def says_not(text):
-    return not find_nots(text, not_clues(text), re.compile("(?!)")).agree(Nots(frozenset(), frozenset()))
+    return not find_nots(text, re.compile("(?!)")).agree(Nots(frozenset(), frozenset()))
 
 
 # The source, the same with "not", and sentences where that word means something else.
@@ -61,6 +61,9 @@ def test_a_not_that_the_source_does_not_have_is_seen(language):
     ("El hotel ofrece habitaciones sin desayuno.", "Sin desayuno ofrece el hotel habitaciones"),
     ("駐車場は施設利用者全員が無料です。", "駐車場施設利用者全員無料"),  # Japanese without its own letters looks like Chinese.
     ("Hãng hàng  không này bay đến cảng mỗi ngày.", "Hãng này bay đến cảng mỗi ngày"),
+    ("Las Vegas, conocida como Sin City, está en el estado de Nevada.", "Las Vegas está en el estado de Nevada"),
+    ("Liman kış aylarında bütün teknelerden ücret almıyor.", "Liman kış aylarında bütün teknelerden ücret ALMIYOR"),
+    ("无锡博物馆每天早上九点开放。", "博物馆每天早上九点开放"),
     ("Αν δεν βρέξει, ο αγώνας θα γίνει αύριο.", "Αν δε βρέξει, ο αγώνας θα γίνει αύριο"),
     (unicodedata.normalize("NFD", "Portul nu se deschide iarna și vara."), "Portul nu se deschide iarna"),
     ("Komedi filmleri bu sinemada gösteriliyor.", "Bu sinemada komedi filmleri gösteriliyor"),
@@ -69,6 +72,18 @@ def test_a_not_that_the_source_does_not_have_is_seen(language):
 def test_a_right_answer_in_other_words_stays_supported(source, answer):
     assert supported(f"{answer} [1].", source, "")
     assert EvidenceContract(min_coverage=0.7).verify_answer(f"{answer} [1].", [chunk(source)]).coverage_ratio == 1
+
+
+@pytest.mark.parametrize("source, answer", [
+    ("Las Vegas, conocida como Sin City, está en el estado de Nevada.", "Las Vegas no está en el estado de Nevada"),
+    ("Nada en la piscina del hotel cada mañana.", "No nada en la piscina del hotel cada mañana"),
+    ("El valor de SIN(0) es cero.", "El valor de SIN(0) no es cero"),
+    ("El valor de sin(0) es cero.", "El valor de sin(0) no es cero"),
+    ("El  puerto funciona sin coste para todos.", "El  puerto funciona con coste para todos"),
+])
+def test_an_opposite_answer_is_not_supported(source, answer):
+    assert not supported(f"{answer} [1].", source, "")
+    assert EvidenceContract(min_coverage=0.7).find_supporting_span(answer, [chunk(source)])[1] is None
 
 
 @pytest.mark.parametrize("beside", ["El puerto abre al amanecer.", "Los barcos pagan por la tarde.", "Portul este deschis tot anul.", "Bu liman için bir ücret var."])
@@ -83,7 +98,7 @@ def test_another_source_does_not_change_what_a_short_word_means(source, turned, 
     right = source.rstrip(".").replace(" on sin", "").replace(" sin ", " ").replace(" nu ", " ")
     for says, good in ((right, True), (turned, False)):
         for answer in (f"{says} [1].", f"{says} [1]. {beside.rstrip('.')} [2]."):
-            for chunks in ([chunk(source)], [chunk(source), other]):
+            for chunks in ([chunk(source)], [chunk(source), other], [chunk(f"{source} {beside}")]):
                 first = HallucinationFirewall().verify(answer, chunks, "").claim_verifications[0]
                 assert (first["status"] == "supported") is good, (answer, len(chunks))
                 claims = contract.verify_answer(answer, chunks).verified_claims

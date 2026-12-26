@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .citation_verifier import CitationVerifier
-from .words import Nots, content_words, count_words, find_nots, is_other_alphabet, not_clues, plain_numbers, split_sentences
+from .words import Nots, content_words, count_words, find_nots, is_other_alphabet, plain_numbers, split_sentences
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -120,7 +120,6 @@ class EvidenceContract:
         """Pre-tokenize chunk sentences once per verify_answer call."""
         indexed: dict[str, list[tuple[str, set[str], set[str], Nots]]] = {}
         for chunk in chunks:
-            clues = not_clues(chunk.snippet)
             entries: list[tuple[str, set[str], set[str], Nots]] = []
             for sentence in split_sentences(chunk.snippet):
                 sent_terms = self._tokenize(sentence)
@@ -130,7 +129,7 @@ class EvidenceContract:
                     sentence.strip(),
                     sent_terms,
                     self._extract_numbers(sentence),
-                    find_nots(sentence, clues, self._NEGATION_RE),
+                    find_nots(sentence, self._NEGATION_RE),
                 ))
             indexed[chunk.id] = entries
         return indexed
@@ -177,7 +176,7 @@ class EvidenceContract:
             return (None, None, 0.0)
 
         claim_numbers = self._extract_numbers(clean_claim)
-        claim_nots = find_nots(clean_claim, not_clues(clean_claim), self._NEGATION_RE)
+        claim_nots = find_nots(clean_claim, self._NEGATION_RE)
         best_match: tuple[str | None, str | None, float] = (None, None, 0.0)
 
         for chunk in chunks:
