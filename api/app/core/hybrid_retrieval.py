@@ -1016,6 +1016,17 @@ class HybridRetrievalEngine:
         rows = self._embeddings
         return self._no_vector if rows is not None and len(rows) == len(self._chunks) else range(len(self._chunks))
 
+    @property
+    def closed(self) -> bool:
+        return self._closed.is_set()
+
+    @property
+    def has_embedder(self) -> bool:
+        return self._embedder is not None
+
+    def has_document(self, doc_id: str) -> bool:
+        return doc_id in self._indexed_source_hashes
+
     def has_vectors(self, doc_id: str) -> bool:
         """False while this document is not in the index, or some of it can be found by keywords only."""
         with self._index_lock:
@@ -1083,6 +1094,8 @@ class HybridRetrievalEngine:
                 continue
             if len(made) != len(passages):
                 raise ValueError("Embedding rows do not match indexed chunks")
+            with self._questions_done:  # These rows can wait. A question under way would have to start again.
+                self._questions_done.wait_for(lambda: not self._questions or self._closed.is_set(), WAIT_FOR_SECOND_TRY)
             with self._index_write_lock, self._no_questions(), self._mutating_index():
                 with self._index_lock:
                     if self._embedder is not embedder:
@@ -1368,11 +1381,11 @@ class HybridRetrievalEngine:
             self.build()
             return True
 
-        # A document added while the model was missing, or refused its key, drops every vector.
+        # A document added while the model was missing, or refused its key, has no vectors.
         model_is_back = self._embedder is not None and (
             embedder_was_missing or getattr(self._embedder, "api_key", None) != previous_api_key
         )
-        if model_is_back and rebuild is not False and self._chunks and self._embeddings is None:
+        if model_is_back and rebuild is not False and self._missing():
             self.build()
             return True
 

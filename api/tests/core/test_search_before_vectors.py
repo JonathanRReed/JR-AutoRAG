@@ -5,6 +5,7 @@ import asyncio
 import random
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -346,3 +347,82 @@ def test_the_list_of_unread_documents_holds_only_what_the_reader_may_see(monkeyp
     assert routes.list_unread_documents(None, container) == [ids["boat"]]
     upload.engine._embedder.go.set()
     wait(lambda: not upload.pipeline.unread())
+
+
+def test_a_file_added_without_a_key_is_read_once_the_key_is_back(tmp_path, monkeypatch, store):
+    engine = engine_for(store, tmp_path / "indexes")
+    engine._config.embedding_model = "text-embedding-3-large"
+    model, key = engine._embedder, [True]
+
+    def load():
+        if engine._embedder is None and not engine._embedder_failed:
+            engine._embedder, engine._embedder_failed = (model, False) if key[0] else (None, True)
+
+    monkeypatch.setattr(engine, "_load_embedder", load)
+    monkeypatch.setattr(engine, "_load_reranker", lambda: None)
+    model.api_key = "x"
+    pipeline = IngestPipeline(store, engine)
+    pipeline.ingest_text("Boat", "The boat sails at noon.", sync=True)
+    key[0] = False
+    engine.reconfigure(replace(engine._config))
+    pipeline.ingest_text("Tram", "The tram stops beside the market.", sync=True)
+    key[0] = True
+    engine.reconfigure(replace(engine._config))
+    assert engine._embedder is model and not engine._missing()
+
+
+def test_an_upload_read_in_the_moment_its_state_is_written_ends_ready(store, upload, monkeypatch):
+    write_state = upload.pipeline._update_stored_metadata
+
+    def slow_write(doc, fields):
+        if fields.get("processing_status") == "searchable":
+            upload.engine.finish_vectors(upload.pipeline._settle)  # Another thread reads it just now.
+        write_state(doc, fields)
+
+    monkeypatch.setattr(upload.pipeline, "_update_stored_metadata", slow_write)
+    result = upload.pipeline.ingest_text("Tram", "The tram stops beside the market.", sync=True)
+    assert upload.status(result) == "ready" and not upload.pipeline.unread()
+
+
+def test_a_document_is_not_called_ready_when_the_reading_ends_early(store, upload, monkeypatch):
+    upload.engine._embedder.go.clear()
+    waits, gone = (upload.pipeline.ingest_text(title, f"The {title} stops beside the market.") for title in ("tram", "boat"))
+    wait(lambda: upload.status(waits) == upload.status(gone) == "searchable")
+    finish = upload.engine.finish_vectors
+    monkeypatch.setattr(upload.engine, "finish_vectors", lambda on_read=None: True)  # As when a text is deleted meanwhile.
+    store.delete(gone.document_id)
+    upload.pipeline._read()
+    assert upload.status(waits) == "searchable" and waits.document_id in upload.pipeline.unread()
+    monkeypatch.setattr(upload.engine, "finish_vectors", finish)
+    upload.engine._embedder.go.set()
+    upload.engine.build(vectors=False)
+    wait(lambda: upload.status(waits) == "ready")  # Nobody has to ask for it.
+    assert upload.engine.has_vectors(waits.document_id) and not upload.pipeline.unread()
+
+
+def test_only_a_document_that_was_read_is_ready_when_the_app_stops_during_the_reading(store, upload):
+    upload.engine._embedder.go.clear()
+    result = upload.pipeline.ingest_text("Tram", "The tram stops beside the market.")
+    wait(lambda: upload.status(result) == "searchable" and upload.engine._embedder.started.is_set())
+    upload.engine._closed.set()
+    late = upload.pipeline.ingest_text("Boat", "The boat sails at noon.")
+    wait(lambda: upload.status(late) == "searchable")
+    upload.engine._embedder.go.set()
+    ingest._READING_EXECUTOR.submit(int).result(20)
+    assert upload.status(late) == "searchable" and not upload.engine.has_vectors(late.document_id)
+
+
+def test_rows_wait_for_the_question_under_way(store):
+    engine = engine_for(store)
+    engine.index_documents([store.add(title="Tram", text="The tram stops beside the market.")], vectors=False)
+
+    async def ask():
+        async with engine._question():
+            reading = threading.Thread(target=engine.finish_vectors)
+            reading.start()
+            await asyncio.sleep(0.3)
+            assert engine._missing()
+        return reading
+
+    asyncio.run(ask()).join(20)
+    assert not engine._missing()

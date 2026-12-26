@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Timer
 import re
 import shutil
 import subprocess
@@ -193,9 +193,9 @@ class IngestPipeline:
         self._parser_router = DocumentParserRouter()
         self._reading: dict[str, Document] = {}  # Searchable by keywords. The search model has yet to read them.
 
-    def read_soon(self) -> None:
+    def read_soon(self, tries: int = 0) -> None:
         """Have the search model read, in the background, what it has not read yet."""
-        _READING_EXECUTOR.submit(self._read)
+        _READING_EXECUTOR.submit(self._read, tries)
 
     def unread(self) -> list[str]:
         """The documents that can be searched by keywords only, until the search model has read them."""
@@ -209,17 +209,30 @@ class IngestPipeline:
             self._reading |= halfway
             _READING_EXECUTOR.submit(lambda: (self._retrieval.wait_for_models(), self._read()))
 
-    def _read(self) -> None:
+    def _read(self, tries: int = 0) -> None:
         waiting = list(self._reading)
         try:
             if self._retrieval.finish_vectors(self._settle) and self._on_index_updated is not None:
                 self._on_index_updated()
         except Exception:
             logger.warning("The search model could not read every document", exc_info=True)
-        self._settle(waiting)  # Also without vectors, for example without a model: keywords find them, and /readyz says so.
+            self._settle(waiting)  # Keywords find them, and /readyz says that the model failed.
+            return
+        if self._retrieval.closed:
+            return  # The next start reads the rest.
+        self._settle(None if self._retrieval.has_embedder else waiting)
+        # A document deleted during the reading ends it, and until the index is built again the others are not read.
+        if tries < 60 and any(doc_id in self._reading for doc_id in waiting):
+            again = Timer(0.5, self.read_soon, (tries + 1,))
+            again.daemon = True
+            again.start()
 
     def _settle(self, doc_ids: list[str] | None = None) -> None:
-        for doc_id in [doc_id for doc_id in list(self._reading) if self._retrieval.has_vectors(doc_id)] if doc_ids is None else doc_ids:
+        """The documents that are read, or gone, no longer wait. With ``doc_ids``, these, read or not."""
+        for doc_id in list(self._reading) if doc_ids is None else doc_ids:
+            if doc_ids is None and not self._retrieval.has_vectors(doc_id) and (
+                    self._retrieval.has_document(doc_id) or self._store.get(doc_id) is not None):
+                continue
             doc = self._reading.pop(doc_id, None)
             if doc is not None:
                 self._update_stored_metadata(doc, {
@@ -344,6 +357,10 @@ class IngestPipeline:
                     self._settle([doc.id])
                     return
                 self._update_stored_metadata(doc, {"processing_status": SEARCHABLE})
+                if doc.id not in self._reading:  # It was read in this moment, and "ready" may have been written over.
+                    self._reading[doc.id] = doc
+                    self._settle([doc.id])
+                    return
                 if not sync:
                     self.read_soon()
             except Exception as exc:
