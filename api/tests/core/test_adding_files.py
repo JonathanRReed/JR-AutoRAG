@@ -293,8 +293,10 @@ def test_questions_wait_for_a_build_that_another_question_started(tmp_path, monk
     assert len(reads) == 1 and not engine._preparing
 
 
+# The delete's own build starts during the question's build, right at its end, or after it.
+@pytest.mark.parametrize("build_after", [0, 0.1, 0.12, 0.3])
 @pytest.mark.parametrize("engine_class", [HybridRetrievalEngine, BQHybridRetrievalEngine])
-def test_questions_wait_for_a_delete_that_comes_in_during_their_build(tmp_path, monkeypatch, engine_class):
+def test_questions_wait_for_a_delete_that_comes_in_during_their_build(tmp_path, monkeypatch, engine_class, build_after):
     store = DocumentStore(tmp_path / "docs.db")
     docs = [store.add(title=f"Memo {n}", text=f"The crane number {n} stands on the quay.") for n in range(6)]
     engine = make(store, cls=engine_class)
@@ -311,6 +313,7 @@ def test_questions_wait_for_a_delete_that_comes_in_during_their_build(tmp_path, 
         time.sleep(0.1)
         store.delete(docs[0].id)
         engine._cache_manager = CacheManager()  # So that the rebuild takes as long as the build.
+        time.sleep(build_after)
         with engine.hurry():
             engine.build()
 
@@ -321,6 +324,15 @@ def test_questions_wait_for_a_delete_that_comes_in_during_their_build(tmp_path, 
         return await asyncio.gather(asyncio.to_thread(delete), *(ask() for _ in range(4)))
 
     assert asyncio.run(all_of_them())[1:] == [5] * 4
+
+
+def test_a_library_without_passages_is_built_once_a_question(tmp_path, monkeypatch):
+    store = DocumentStore(tmp_path / "docs.db")
+    engine = make(store)
+    builds = []
+    monkeypatch.setattr(engine, "build", lambda: builds.append(1))
+    store.add(title="Memo", text="The crane stands on the quay.")
+    assert asyncio.run(engine.query("crane")) == [] and len(builds) == 1
 
 
 def test_clearing_the_caches_does_not_stop_the_app(tmp_path, monkeypatch):

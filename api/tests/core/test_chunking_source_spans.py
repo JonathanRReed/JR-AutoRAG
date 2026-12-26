@@ -1,5 +1,7 @@
 """Every quoted chunk must be an exact slice of its indexed source text."""
 
+import tracemalloc
+
 import pytest
 
 from app.core.chunking import get_chunker
@@ -122,7 +124,8 @@ def test_a_text_without_full_stops_is_still_cut(strategy, text):
     """A search model refuses a passage of 21,000 letters, or reads only its beginning."""
     chunks = get_chunker(strategy, target_size=400).chunk(text)
 
-    assert max(len(chunk.text) for chunk in chunks) <= 2 * 400 + 1
+    # Pieces of up to four passage lengths. With semantic cutting a passage begins with the last piece of the one before.
+    assert max(len(chunk.text) for chunk in chunks) <= 4 * 400 * (2 if strategy == "semantic" else 1) + 1
     covered = {i for chunk in chunks for i in range(chunk.start_char, chunk.end_char)}
     assert not "".join(letter for i, letter in enumerate(text) if i not in covered).strip()
 
@@ -163,3 +166,18 @@ def test_sentences_end_in_every_alphabet(text):
 def test_a_full_stop_before_a_small_letter_does_not_end_a_sentence():
     text = "See approx. twelve boats, т. е. all of them. " * 20
     assert not any(chunk.text.startswith(("twelve", "е.")) for chunk in get_chunker("semantic", target_size=200).chunk(text))
+
+
+@pytest.mark.parametrize("strategy", ["fixed", "semantic", "recursive", "late"])
+@pytest.mark.parametrize("unit", ["\u3002A", "A. ", "a ", "a\n\n"])
+def test_a_text_of_tiny_sentences_takes_little_memory(strategy, unit):
+    text = unit * (300_000 // len(unit))
+    chunker = get_chunker(strategy, target_size=800, overlap=0)
+    tracemalloc.start()
+    try:
+        chunks = chunker.chunk(text)
+        most = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert len(chunks) > 50
+    assert most < 8 * len(text)  # A list of every sentence takes 60 to 120 bytes a letter.

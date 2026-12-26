@@ -3415,12 +3415,16 @@ class HybridRetrievalEngine:
         on_progress: Callable[[str, float], None] | None = None,
     ) -> list[RetrievalResult]:
         """Retrieve against one index generation, retrying one concurrent update."""
+        interrupted = False
         for attempt in range(2):
-            await self._until_ready()
+            await self._until_ready(built=interrupted)
+            # A build that begins from here on interrupts this question, which then waits for it once.
+            interrupted = not self._index_building
             try:
                 if top_k > 0 and self._waits_for_first_index():
                     if on_progress:
                         on_progress("Building retrieval index...", 0.0)
+                    interrupted = True
                     await self._wait_for_first_index()
                 async with self._question(attempt):
                     results = await self._query_once(text, top_k, document_ids, routing_params, on_progress)
@@ -3490,8 +3494,12 @@ class HybridRetrievalEngine:
 
     def _build_if_empty(self) -> None:
         with self._index_write_lock:
-            if not self._chunks and not self._closed.is_set():
-                self.build()
+            for _ in range(3):
+                revision = self._docs.get_revision()
+                if not self._chunks and not self._closed.is_set():
+                    self.build()
+                if self._docs.get_revision() == revision:
+                    return  # Otherwise a document deleted meanwhile may have stopped the build and left the index empty.
 
     def _waits_for_first_index(self) -> bool:
         """Whether there is no index to ask yet. The passages are there before their vectors are."""
