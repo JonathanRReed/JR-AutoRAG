@@ -80,6 +80,9 @@ async def test_binary_background_update_is_fail_closed_until_binary_store_is_rea
     worker = threading.Thread(target=rebuild)
     worker.start()
     assert started.wait(3)
+    # A question waits a while for the build. After that it gets nothing, never half of an update.
+    monkeypatch.setattr("app.core.bq_hybrid_retrieval.WAIT_FOR_FILE", 0.1)
+    monkeypatch.setattr("app.core.hybrid_retrieval.WAIT_FOR_FILE", 0.1)
     try:
         assert await asyncio.wait_for(engine.query("orion launch"), 1) == []
     finally:

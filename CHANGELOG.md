@@ -8,6 +8,12 @@ Darkline now reads a single page in one process. On 422 one-page PDFs from the o
 
 Both missed the goal of coming within 5% of the time before #272. Reading word positions for tables still costs time. The one-page set took about 10% longer than before #272 and the long file took 27% longer.
 
+### A question asked while the index is being built
+
+Such a question could come back at once with nothing found, although the documents hold the answer. This happened most easily just after a delete. The question now waits for the build, for up to ten seconds. If a build takes longer than that, the question can still find nothing.
+
+The reader panel says "still being read" for a new file, where it said "0 chunks".
+
 ### An exam asked for right after an upload
 
 The exam now says that your documents are still being read. Before, it said that it had no documents to use, or asked you to add more.

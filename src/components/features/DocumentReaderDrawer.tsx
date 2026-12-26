@@ -204,7 +204,9 @@ export function DocumentReaderDrawer({
                         </h2>
                         <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px] text-muted-foreground">
                             <span className="rounded-full border border-border/60 bg-muted/50 px-2 py-0.5 font-mono tabular-nums">
-                                {doc.chunk_count ?? 0} {doc.chunk_count === 1 ? "chunk" : "chunks"}
+                                {doc.chunk_count == null && doc.metadata?.processing_status === "processing"
+                                    ? "still being read"
+                                    : `${doc.chunk_count ?? 0} ${doc.chunk_count === 1 ? "chunk" : "chunks"}`}
                             </span>
                             {isLoadingPreview && !preview && (
                                 <span className="inline-flex items-center gap-1 rounded-full border border-border/60 bg-muted/40 px-2 py-0.5">
