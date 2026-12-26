@@ -4,7 +4,7 @@
 
 ### A question asked while the index is being built
 
-Such a question could come back at once with nothing found, although the documents hold the answer. This happened most easily just after a delete. The question now waits for the build, for up to ten seconds. If a build takes longer than that, the question can still find nothing.
+Such a question could come back at once with nothing found, although the documents hold the answer. This happened most easily just after a delete. The question now waits for the build, for up to ten seconds. If a build takes longer than that, the answer says that the index is being rebuilt and that your documents were not searched.
 
 The reader panel says "still being read" for a new file, where it said "0 chunks".
 

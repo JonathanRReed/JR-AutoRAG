@@ -575,12 +575,16 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         if not text.strip() or top_k <= 0:
             _last_bq_debug.set(None)
             return []
+        if self._waited_already():
+            return self._give_up()
         give_up = time.monotonic() + WAIT_FOR_FILE
         while True:
             await self._until_ready(built=True)  # For a build that is under way, also one that nobody asked for.
             results = await self._query_in_mode(text, top_k, document_ids, routing_params, on_progress)
-            if self._last_cache.get("index_changed") != "retrieval_aborted" or time.monotonic() >= give_up:
+            if self._last_cache.get("index_changed") != "retrieval_aborted":
                 return results
+            if time.monotonic() >= give_up:
+                return self._give_up()
 
     async def _query_in_mode(
         self,
@@ -718,7 +722,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             self._last_cache["index_changed"] = "retrieval_aborted"
             return []
         _last_bq_debug.set(debug)
-        self._note_question_search()
+        self._note_question_search(results)
         return results
 
     def _should_use_binary(self, routing_params: dict[str, Any] | None) -> bool:

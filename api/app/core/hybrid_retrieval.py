@@ -241,6 +241,8 @@ class QuestionSearch:
     allow_keyword_fallback: bool
     error: Exception | None = None
     used_model: bool = False
+    found: bool = False
+    interrupted: bool = False  # A build took longer than a search waits, so this one came back empty.
 
 
 question_search: ContextVar[QuestionSearch | None] = ContextVar("question_search", default=None)
@@ -3033,8 +3035,10 @@ class HybridRetrievalEngine:
         self._last_cache = {"embedding_cache": "failed"}
         return None
 
-    def _note_question_search(self) -> None:
+    def _note_question_search(self, results: list[RetrievalResult]) -> None:
         search = question_search.get()
+        if search is not None and results:
+            search.found = True
         if search is not None and self._last_cache.get("embedding_cache") in {"hit", "miss"}:
             search.used_model = True
 
@@ -3747,6 +3751,8 @@ class HybridRetrievalEngine:
         on_progress: Callable[[str, float], None] | None = None,
     ) -> list[RetrievalResult]:
         """Retrieve against one index generation. Start again when the index changed meanwhile, for a limited time."""
+        if self._waited_already():
+            return self._give_up()
         interrupted = False
         give_up = float("inf")
         for attempt in count():
@@ -3772,15 +3778,26 @@ class HybridRetrievalEngine:
                     continue
                 if attempt:
                     self._last_cache["index_changed"] = "retrieval_retried"
-                self._note_question_search()
+                self._note_question_search(results)
                 return results
             except _IndexChangedDuringQuery:
                 interrupted = True  # So the next try waits for the build.
                 give_up = min(give_up, time.monotonic() + WAIT_FOR_FILE)
                 # A delete can stop a build and start its own, so one more try is not always enough.
                 if attempt and time.monotonic() >= give_up:
-                    self._last_cache["index_changed"] = "retrieval_aborted"
-                    return []
+                    return self._give_up()
+
+    def _waited_already(self) -> bool:
+        """An answer can search many times. Only its first search waits for a long build."""
+        search = question_search.get()
+        return search is not None and search.interrupted and self._index_building
+
+    def _give_up(self) -> list[RetrievalResult]:
+        self._last_cache["index_changed"] = "retrieval_aborted"
+        search = question_search.get()
+        if search is not None:
+            search.interrupted = True
+        return []
 
     @contextmanager
     def replacing(self) -> Iterator[None]:
