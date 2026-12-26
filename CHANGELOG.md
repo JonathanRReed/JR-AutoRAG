@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Darkline reads single-page PDFs faster
+
+Darkline now reads a single page in one process. On 422 one-page PDFs from the olmOCR practice set, the median time over three runs fell from 40.5 to 24.8 seconds. Long files gained less. One 600-page PDF took 15.3 seconds instead of 18.1. The text stayed the same.
+
+Both missed the goal of coming within 5% of the time before #272. Reading word positions for tables still costs time. The one-page set took about 10% longer than before #272 and the long file took 27% longer.
+
 ### A question asked while the index is being built
 
 Such a question could come back at once with nothing found, although the documents hold the answer. This happened most easily just after a delete. The question now waits for the build, for up to ten seconds. If a build takes longer than that, the answer says that the index is being rebuilt and that your documents were not searched.
