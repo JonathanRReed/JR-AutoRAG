@@ -219,7 +219,7 @@ _NEGATIVES = re.compile(
     r"(?P<fr>(?<!\bfaux )(?<!\bun )(?<!\bfranchir le )(?<!\bmarquer le )pas(?! (?:seulement|de deux|à pas)\b)"
     r"|sans(?![- ]s[eé]rif\b)|aucune?s?|jamais|rien)"
     r"|(?P<it>non(?!-| (?:solo|soltanto|profit|stop)\b)|nessun[oa]?|senza|niente|nulla)"
-    r"|(?P<pt>não(?! (?:só|apenas|bộ)\b)|nenhumas?|nenhuns?|ninguém|sem)"  # Vietnamese "não bộ" means brain.
+    r"|(?P<pt>não(?! (?:só|apenas)\b)|nenhumas?|nenhuns?|ninguém|sem)"
     r"|(?P<nl>niet(?! alleen\b)|geen|nooit|niets|zonder|niemand)"
     r"|(?P<sv>inte(?! bara\b)|ej|ingen|inget|inga|aldrig|utan)"
     r")\b")
@@ -228,6 +228,7 @@ _NOT_JAPANESE = re.compile(
     r"(?<!かもしれ)(?<!なければなら)(?<!なくてはなら)(?<![少危幼汚切])な(?:い(?!か[?？])|かった)"
     r"|(?<!かもしれ)(?<!なければなり)(?<!なくてはなり)ません(?!か)")
 _CONCORD = frozenset("nessuno nessuna nessun niente nulla ninguém nenhuma nenhum nenhuns nenhumas".split())
+_VIETNAMESE_LETTER = re.compile("[ĐđƠơƯưẠ-ỹ]")
 
 
 class Nots(NamedTuple):
@@ -241,6 +242,8 @@ class Nots(NamedTuple):
         clues = self.clues | other.clues
         if _JAPANESE in clues:
             clues -= {_CHINESE}
+        if "vi" in clues:
+            clues -= {"it", "pt"}  # Vietnamese "não" means brain and "núi non" means mountains.
         if "pt" in clues:
             clues -= {_NO}  # Portuguese "no" means "in the".
         if self.repeated.isdisjoint(clues) != other.repeated.isdisjoint(clues):
@@ -255,6 +258,8 @@ def find_nots(text: str, english: re.Pattern[str]) -> Nots:
     found = {key for key, (_, word) in _NOT_BESIDE.items() if word.search(text)}
     clues = {key for key, (clue, _) in _NOT_BESIDE.items() if clue.search(text)}
     clues.update((_ALWAYS, _NO))
+    if not text.isascii() and _VIETNAMESE_LETTER.search(text):
+        clues.add("vi")
     # Ignore capitalized names and titles, but allow sentence-initial "Non è" and "Sem o".
     if text[:1].isupper() and text.partition(" ")[2][:1].islower():
         text = text[:1].lower() + text[1:]

@@ -203,3 +203,12 @@ def test_japanese_invitations_and_titles():
     assert says_not("来客は駐車できません。")
     for other in ("一緒に行きませんか？", "映画『帰らない』を見た。", "行かないわけではない。", "明日は雨かもしれない。"):
         assert not says_not(other)
+
+
+@pytest.mark.parametrize("negative, ordinary", [
+    ("Os visitantes não podem entrar.", "Các nhà khoa học nghiên cứu não của người."),
+    ("Il museo non apre oggi.", "Núi non là di sản của vùng này."),
+])
+def test_vietnamese_nouns_are_not_italian_or_portuguese_negatives(negative, ordinary):
+    assert not says_not(ordinary)
+    assert says_not(negative)
