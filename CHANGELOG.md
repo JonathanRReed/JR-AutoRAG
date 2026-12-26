@@ -2,15 +2,11 @@
 
 ## Unreleased
 
-### The answer checks recognize "not" in five more languages
+### The answer checks recognize French and Japanese negatives
 
-Both checks now catch a parking rule reversed in French, Italian, Dutch, Swedish and Japanese. They also distinguish Turkish "park edebilir" from "park edemez". A bullet or bold text no longer hides a prohibition.
+If a source allows parking, both checks now catch an answer that forbids it in French or Japanese. On the last FLORES-200 devtest count, a script added a negative to 871 lines per language. Of 1,742 edits the firewall accepted 25 instead of 1,736. The evidence contract accepted 44 instead of 1,733.
 
-On FLORES-200 devtest, a script added a negative to 871 lines per new language. On the second count, each check accepted 36 of 4,355 edits. Before this change the firewall accepted 4,349 and the evidence contract accepted 4,342. Neither lost a pass on the 5,060 repeats with normalized endings.
-
-A correct answer can fail if it leaves out the part of the source that says "not". On FLORES-200 dev, a script kept the first two thirds of 4,985 lines across the five languages. The firewall rejected 6.9% of these cuts, up from 0.2%. The evidence contract rejected 11.2%, up from 5.0%. Some cuts change the meaning.
-
-We left Portuguese out after both checks accepted 52 of 871 edits on FLORES-200 devtest, above the limit of 43. The checks still miss Turkish "giremem" and French "ne ... plus".
+A correct answer can still fail if it leaves out an exception. On FLORES-200 dev, a script kept the first two thirds of 997 lines per language. The firewall lost 52 previously accepted answers in French and 91 in Japanese. The evidence contract lost 47 and 86. Some cuts change the meaning. The checks still miss short French statements and Japanese negatives written only in kanji.
 
 ### Bekko a8m uses less memory
 
@@ -92,7 +88,7 @@ The checks of an answer knew "not", "never" and "without" in English only. An an
 
 - **Twelve languages now:** English, German, Spanish, Romanian, Turkish, Russian, Greek, Arabic, Hindi, Thai, Vietnamese and Chinese.
 - **Measured on XQuAD** (translated by people, odd articles, 73 to 378 sentences for each language): with a "not" put into the right sentence, 100 of 100 answers passed as supported before in German, Romanian, Turkish, Greek, Russian, Vietnamese, Arabic, Hindi and Thai, and 98 in Chinese. Now it is 2 to 5.5, and 11 in Turkish and Chinese. The right sentences still pass.
-- **Known limits:** the check only asks whether both sides say "not". If the source already has one near by, a second one is not seen. On other texts (FLORES-200, 871 sentences) that let 3 to 7 of 100 through, 11 in Chinese and 13 in Thai, which has no full stops. For the same reason a right answer that leaves out the part with the "not" can now be called unsupported: 5 to 9 of 100 instead of 0 to 6, in Thai 29 instead of 21. English had 8 before and has 8 now. Korean has no list yet.
+- **Known limits:** the check only asks whether both sides say "not". If the source already has one near by, a second one is not seen. On other texts (FLORES-200, 871 sentences) that let 3 to 7 of 100 through, 11 in Chinese and 13 in Thai, which has no full stops. For the same reason a right answer that leaves out the part with the "not" can now be called unsupported: 5 to 9 of 100 instead of 0 to 6, in Thai 29 instead of 21. English had 8 before and has 8 now. Italian, Portuguese, Dutch, Swedish and Korean have no list yet.
 
 ### Answers are checked in every alphabet
 
