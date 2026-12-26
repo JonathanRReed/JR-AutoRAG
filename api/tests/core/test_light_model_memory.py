@@ -39,6 +39,18 @@ def test_every_model_uses_the_same_threads(monkeypatch):
     assert light_runtime.worker_count() == 5
 
 
+def test_one_question_keeps_its_result_without_another_copy():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    net = OnnxEmbedder.__new__(OnnxEmbedder)
+    net.inputs, net.output, net.pad_id = set(), "out", 0
+    vector = np.array([[1, 2, 3]], dtype=np.float32)
+    net.session = SimpleNamespace(run=lambda *args: [vector])
+    assert net._run([[1, 2]], None, lambda hidden, mask: hidden) is vector
+
+
 @pytest.mark.parametrize("size", ["a8m", "a25m"])
 def test_bekko_keeps_merge_ranks_and_word_boundaries_without_loading_the_full_vocab(tmp_path, monkeypatch, size):
     import sys
