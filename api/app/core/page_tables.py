@@ -399,21 +399,28 @@ def _column_goes_on(
     )
 
 
-def _is_sentence(pieces: Sequence[tuple[float, float]], strips: Sequence[tuple[float, float]]) -> bool:
-    """Whether a row writes across half of the spaces between the columns, and across more than one."""
+def _is_sentence(row: _Row, pieces: Sequence[tuple[float, float]], strips: Sequence[tuple[float, float]]) -> bool:
+    """Whether a row writes across half of the spaces between the columns, and across more than one.
+
+    A row of totals may do that too. Half of its words are numbers, or one stands by itself at the end.
+    """
     across = sum(any(a < left and b > right for a, b in pieces) for left, right in strips)
-    return across > 1 and 2 * across >= len(strips)
+    if across <= 1 or 2 * across < len(strips):
+        return False
+    numbers = [_is_number(word.text) for word in row.words]
+    at_the_end = [is_number for word, is_number in zip(row.words, numbers, strict=True) if word.left >= pieces[-1][0]]
+    return not (2 * sum(numbers) >= len(numbers) or (len(pieces) > 1 and all(at_the_end)))
 
 
 def _table_in(band: list[_Row], around: list[_Row], size: float, depth: int) -> list[tuple[list[Cells], list[Word]]]:
     long_pieces = [row.pieces for row in band]
     _set_pieces(band, size, _WORD_SPACE)
     strips = _strips(band, size)
-    if len(band) > 3 and _is_sentence(long_pieces[-1], strips):
+    if len(band) > 3 and _is_sentence(band[-1], long_pieces[-1], strips):
         # A note under the table, with a wide space somewhere in it. The table ends above it.
         for row, pieces in zip(band, long_pieces, strict=True):
             row.pieces = pieces
-        while len(band) > 3 and (len(band[-1].pieces) < 2 or _is_sentence(band[-1].pieces, strips)):
+        while len(band) > 3 and (len(band[-1].pieces) < 2 or _is_sentence(band[-1], band[-1].pieces, strips)):
             around, band = [*around, band[-1]], band[:-1]
         return _table_in(band, around, size, depth)
     words = [word for row in band for word in row.words]
@@ -465,12 +472,22 @@ def _columns(block: Sequence[str]) -> int:
 
 
 def _is_whole(block: Sequence[str], table: Sequence[Cells]) -> bool:
-    """Whether darkline has the same table with as many columns, no more rows, and no cell that holds two of ours."""
+    """Whether darkline has the same table: as many columns, no more rows, the same cells of a row in the same places,
+    and no cell that holds two of ours."""
     if _columns(block) != len(table[0]) or len(block) - 1 > len(table):
         return False
-    cells = "|".join(_bare(cell) for line in block for cell in re.split(r"(?<!\\)\|", line))
-    pairs = (_bare(a + b) for row in table for a, b in zip(row, row[1:], strict=False) if a and b)
-    return not any(pair and pair in cells for pair in pairs)
+    rows = [[_spaced(cell) for cell in re.split(r"(?<!\\)\|", line)[1:-1]] for line in block]
+    ours = [[_spaced(cell) for cell in row] for row in table]
+    places = {tuple(sorted(row)): row for row in ours}
+    if any(places.get(tuple(sorted(row)), row) != row for row in rows):
+        return False
+    cells = "|".join(cell for row in rows for cell in row)
+    return not any(a + b[1:] in cells for row in ours for a, b in zip(row, row[1:], strict=False) if a and b)
+
+
+def _spaced(cell: str) -> str:
+    """The bare words with a space around each, so that "1" and "2" are not found in "125"."""
+    return "".join(f" {bare}" for word in cell.split() if (bare := _bare(word))) + " " if _bare(cell) else ""
 
 
 class _Places:

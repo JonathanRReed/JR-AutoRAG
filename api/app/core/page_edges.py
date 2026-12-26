@@ -56,8 +56,10 @@ _MARKED_RE = re.compile(r"\s*(?:#{1,6}\s|\||[-*+\u2022]\s|\d{1,3}[.)]\s)")
 _NUMBER_RE = re.compile(r"(?<!\d)\d{1,5}(?!\d)")
 # No other signs: "$7", "7%" and "+7" are values.
 _AROUND_A_NUMBER = r"[\s|()\[\].\u2013\u2014-]*"
+_PAGE_WORD = r"\b(?:page|p\.|p[\u00e1a]gina|seite)"
+_OF = r"(?:of|/|de|von)"
 _PAGE_MARK_RE = re.compile(
-    rf"{_AROUND_A_NUMBER}(?:(?:page|p\.|p[\u00e1a]gina|seite)\s*)?(\d{{1,5}})(?:\s*(?:of|/|de|von)\s*(\d{{1,5}}))?{_AROUND_A_NUMBER}",
+    rf"{_AROUND_A_NUMBER}(?:{_PAGE_WORD}\s*)?(\d{{1,5}})(?:\s*{_OF}\s*(\d{{1,5}}))?{_AROUND_A_NUMBER}",
     re.IGNORECASE,
 )
 _HEAD_AND_NUMBER_RE = re.compile(r"\D+[^|]*\|\s*(\d{1,3})")
@@ -67,6 +69,7 @@ _TITLE_LETTERS = 12
 _LINK_TARGET_RE = re.compile(r"\]\([^)\s]*\)")
 _GROUP_RE = re.compile(r"Page(s?) \d[\d, -]*:")
 _FEWEST_HEAD_LETTERS = 4
+_RUN_NOTE = "The number goes up by one with each page, from the first to the last of these lines:"
 
 
 def _bare(text: str) -> str:
@@ -263,7 +266,18 @@ def set_edges_apart(pages: list[PdfPage]) -> str:
             page.as_read = page.text
             rest = "\n".join(line for place, line in enumerate(lines) if place not in taken)
             page.text = re.sub(r"\n{3,}", "\n\n", rest).strip("\n")
-    return _listed(moved, len(pages))
+    # darkline leaves a head out where it comes back, and gives it on the first page only. The list says where it stood.
+    listed: dict[str, set[int]] = defaultdict(set)
+    for number, lines in moved:
+        for line in lines:
+            listed[_letters(line)].add(number)
+    for page in pages:
+        left_out = [line.text for line in page.edge_lines if (on := listed.get(_letters(line.text))) and page.number not in on
+                    and len(_letters(line.text)) >= _FEWEST_HEAD_LETTERS and is_head_or_foot(page, line)]
+        if left_out:
+            text = _bare(page.text)
+            moved += [(page.number, [line]) for line in left_out if _bare(line) not in text]
+    return _listed(sorted(moved, key=lambda entry: entry[0]), len(pages))
 
 
 def _from_a_longer_document(page: PdfPage, count: int) -> bool:
@@ -374,32 +388,44 @@ def _listed(moved: list[tuple[int, list[str]]], count: int) -> str:
     listed = [f"{_pages(page_ranges(on), on)}\n" + "\n".join(group) for group, on in groups.items()]
     for run in long_runs:
         on, (first, last) = [number for number, _ in run], (min(run)[1], max(run)[1])
-        listed.append(f"{_pages(page_ranges(on), on)}\nThe number goes up by one with each page, from the first to the last of these lines:\n{first}\n{last}")
+        listed.append(f"{_pages(page_ranges(on), on)}\n{_RUN_NOTE}\n{first}\n{last}")
     return "\n\n".join([EDGE_LIST_TITLE, *listed]) if listed else ""
 
 
-def list_of_edges(text: str) -> tuple[int, str, bool]:
-    """Where the list starts in a stored text, a running head from it, and whether that stands on several pages.
+def list_of_edges(text: str, count: int) -> tuple[int, str]:
+    """Where the list starts in the stored text of a file with so many pages, and a running head from it.
 
-    The first head that comes back is the one, before that of a single page.
+    That is the first line on more than half of the pages: the heads of chapters, or of two documents in one file, say
+    nothing about the whole. In a file of one page it has to look like a name.
     """
-    at = text.rfind(EDGE_LIST_TITLE)
+    from .pdf_pages import parse_page_ranges
+
+    at = text.rfind(EDGE_LIST_TITLE) if count else -1
     title, *groups = text[at:].split("\n\n") if at >= 0 else [""]
     if title != EDGE_LIST_TITLE or not groups or not _GROUP_RE.match(groups[0].split("\n", 1)[0]):
-        return len(text), "", False
-    heads: list[str] = []
-    on: Counter[str] = Counter()
+        return len(text), ""
+    page_mark = re.compile(rf"{_AROUND_A_NUMBER}{_PAGE_WORD}\s*\d{{1,5}}(?:\s*{_OF}\s*\d{{1,5}})?{_AROUND_A_NUMBER}"
+                           rf"|{_AROUND_A_NUMBER}(?<!\d)\d{{1,5}}\s*{_OF}\s*{count}(?!\d){_AROUND_A_NUMBER}", re.IGNORECASE)
+    heads: dict[str, tuple[set[int], list[str]]] = {}
     for group in groups:
         pages, *lines = group.split("\n")
-        if found := _GROUP_RE.fullmatch(pages):
-            for line in lines:
-                kind = _letters(line) if len(line) <= _LONGEST_LINE and not _HEAD_OR_FOOT_RE.search(line) else ""
-                if len(kind) >= _FEWEST_HEAD_LETTERS:
-                    heads.append(line)
-                    on[kind] += 2 if found[1] else 1
-    head = next((line for line in heads if on[_letters(line)] > 1), heads[0] if heads else "")
-    # Without the number of the page beside it. "Report 2024" keeps its year.
-    return at, re.sub(r"[\s|]+\d{1,3}$", "", head.strip(" |*")), on[_letters(head)] > 1
+        if not _GROUP_RE.fullmatch(pages):
+            continue
+        on = parse_page_ranges(pages.lstrip("Pages ").rstrip(":"))
+        for line in lines:
+            if line == _RUN_NOTE or len(line) > _LONGEST_LINE:
+                continue
+            line = page_mark.sub(" ", line).strip(" |*")
+            if not _HEAD_OR_FOOT_RE.search(line) and len(kind := _letters(line)) >= _FEWEST_HEAD_LETTERS:
+                seen, same = heads.setdefault(kind, (set(), []))
+                seen |= on
+                same.append(line)
+    for seen, same in heads.values():
+        if 2 * len(seen) > count and (count > 1 or not re.search(r"\d|[.!?]$", same[0])):
+            # A number that changes from page to page is that of the page. "Guide to Office 365" keeps its own.
+            changes = len({tuple(_NUMBER_RE.findall(line)) for line in same}) > 1
+            return at, re.sub(r"^\d{1,3}[\s|]+|[\s|]+\d{1,3}$", "", same[0]) if changes else same[0]
+    return at, ""
 
 
 def _pages(ranges: str, on: list[int]) -> str:

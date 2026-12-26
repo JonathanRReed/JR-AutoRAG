@@ -229,12 +229,37 @@ def test_the_count_of_a_longer_document_is_kept_and_that_of_this_file_is_not():
     assert listed([page(n, *body(), (770, f"{n} of 3")) for n in range(1, 4)]) == ""
 
 
+def test_a_head_is_named_without_the_number_of_its_page():
+    def head(count: int, line: str) -> str:
+        return list_of_edges(set_edges_apart([page(n, *body(), (770, line.format(n=n, count=count))) for n in range(1, count + 1)]), count)[1]
+
+    assert head(4, "Acme travel policy   Page {n} of {count}") == "Acme travel policy"
+    assert head(4, "{n}   Acme travel policy") == "Acme travel policy"
+    assert head(4, "Acme travel policy | {n}/{count}") == "Acme travel policy"
+    assert head(25, "Acme Ltd - Page {n}") == "Acme Ltd"  # The list gives the first and the last line only.
+    assert head(4, "Guide to Office 365") == "Guide to Office 365"
+
+
+def test_the_heads_of_chapters_and_of_two_documents_in_one_file_name_none_of_it():
+    for heads in (["Chapter One", "Chapter One", "Hotels and meals", "Hotels and meals", "Flights", "Flights"],
+                  ["Acme travel policy"] * 3 + ["Borealis travel policy"] * 3):
+        pages = [page(n, (40, line), *body()) for n, line in enumerate(heads, 1)]
+        assert list_of_edges(set_edges_apart(pages), 6)[1] == ""
+
+
+def test_a_head_that_the_reader_gives_on_the_first_page_only_is_listed_with_all_its_pages():
+    pages = [page(n, (40, "Harbour travel policy"), *body()) for n in range(1, 5)]
+    for later in pages[1:]:
+        later.text = later.text.replace("Harbour travel policy\n", "")
+    assert set_edges_apart(pages) == f"{EDGE_LIST_TITLE}\n\nPages 1-4:\nHarbour travel policy"
+
+
 def test_the_head_that_comes_back_is_found_in_the_list():
     pages = [page(1, (40, "Harbour Office"), *body(), (760, "1")),
              *(page(n, (40, f"Travel policy {n}"), *body(), (760, "www.harbour.example")) for n in range(2, 5))]
     text = set_edges_apart(pages)
-    assert list_of_edges("Body.\n\n" + text) == (7, "Travel policy", True)
+    assert list_of_edges("Body.\n\n" + text, 4) == (7, "Travel policy")
     pages = [page(n, (40, "Travel policy"), *body(), (760, "www.harbour.example")) for n in range(1, 4)]
-    assert list_of_edges(set_edges_apart(pages)) == (0, "Travel policy", True)
+    assert list_of_edges(set_edges_apart(pages), 3) == (0, "Travel policy")
     for other in ("", "Body.", EDGE_LIST_TITLE, f"See {EDGE_LIST_TITLE}\n\nof this book."):
-        assert list_of_edges(other) == (len(other), "", False)
+        assert list_of_edges(other, 3) == (len(other), "")

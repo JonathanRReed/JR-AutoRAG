@@ -421,7 +421,9 @@ def _main_sparse_reference(engine, query, top_k, *, title_boost, heading_boost, 
     """Exact sparse scoring algorithm from main (for parity verification)."""
     from collections import Counter
 
-    bm25 = engine._bm25
+    from rank_bm25 import BM25Okapi
+
+    bm25 = BM25Okapi(engine._tokenized_corpus)
     tokenized_corpus = engine._tokenized_corpus
     query_tokens = engine._lexical_query_tokens(query)
     query_terms = {t for t in query_tokens if len(t) > 2}
@@ -460,9 +462,9 @@ def _main_sparse_reference(engine, query, top_k, *, title_boost, heading_boost, 
         indices.intersection_update(allowed_indices)
     adjusted = []
     for idx in sorted(indices):
-        score = bm25_scores.get(idx, 0.0) + engine._field_boost(
-            idx, query_terms, title_boost=title_boost, heading_boost=heading_boost,
-        )
+        title_terms = engine._doc_title_tokens.get(engine._chunks[idx][0], set())
+        score = (bm25_scores.get(idx, 0.0) + len(query_terms & title_terms) * title_boost
+                 + len(query_terms & engine._chunk_heading_tokens.get(idx, set())) * heading_boost)
         if proximity_weight > 0 and query_terms:
             score += proximity_weight * engine._term_proximity(query_terms, tokenized_corpus[idx])
         if score > 0:
@@ -483,7 +485,7 @@ def test_sparse_search_matches_main_with_title_boost_and_negative_idf(tmp_path):
             store, HybridConfig(embedding_model="", use_reranking=False), persist_path=None, load_models=False,
         )
         engine.build()
-        assert engine._bm25.idf["common"] < 0
+        assert engine._bm25.weight("common") < 0
         for query in ("common report", "common", "common unique5"):
             for allowed in (None, {0, 1, 5}):
                 got = engine._sparse_search(
@@ -551,7 +553,7 @@ def test_documents_stored_before_the_first_index_are_found_while_vectors_are_mad
     network.gate = threading.Event()
     engine.start_loading()
     assert network.entered.wait(10)
-    # Two uploads in a row: both are stored before the first of them reaches the index, which is then thrown away.
+    # Two uploads in a row: both are stored before the first of them reaches the index, which then takes in both.
     first = store.add(title="Ferry", text="The ferry leaves the pier at nine.")
     store.add(title="Tram", text="The tram stops beside the market.")
     engine.index_documents([first])

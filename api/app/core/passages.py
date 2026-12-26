@@ -76,17 +76,27 @@ def _parts(doc: Document) -> list[tuple[int, int, str, Any]]:
         return [(lines.end, end, lines.title, lines.section) for lines, end in zip(added, ends, strict=True)]
     enricher, hash_headings = ContextualEnricher(), uses_hash_headings(doc.metadata)
     title = enricher.extract_document_title(doc.text, doc.metadata.get("filename") or doc.title, hash_headings=hash_headings)
-    edges, head, on_many = list_of_edges(doc.text)
+    pages = str(doc.metadata.get("pages_total") or "")
+    edges, head = list_of_edges(doc.text, int(pages) if pages.isdigit() else 0)
     about = title
     if head:
         # The first heading may be that of a section. The line at the top of the pages is often the only one that says
         # what the document is. Without a heading the title is only the first line, which may be any sentence.
-        if not (hash_headings and _HASH_HEADING.search(doc.text, 0, edges)):
+        if _opens_with_text(doc.text) and not (hash_headings and _HASH_HEADING.search(doc.text, 0, edges)):
             title, about = head, ""  # The list holds the head itself.
-        elif on_many:
+        elif pages != "1":
             title = "\n".join(dict.fromkeys((head, title)))
     parts = [(0, edges, title, enricher._index_headings(doc.text[:edges], hash_headings=hash_headings))]
     return [*parts, (edges, len(doc.text), about, "")] if edges < len(doc.text) else parts
+
+
+def _opens_with_text(text: str) -> bool:
+    """Whether the first line is a sentence, or a piece of one that goes on below, and so no name."""
+    first, _, below = text.partition("\n")
+    first = first.strip()
+    return (re.search(r"[\u3002\uff01\uff1f]$", first) is not None
+            or (len(first.split()) > 3 and first[-1] in ".!?;,:\u061f\u06d4\u0964")
+            or (first != "" and below[:1].islower()))
 
 
 def _cut(text: str, start: int, end: int, chunker: Any, target: int) -> list[Chunk]:

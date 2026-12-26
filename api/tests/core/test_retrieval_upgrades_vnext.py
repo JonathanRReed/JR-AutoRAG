@@ -92,25 +92,6 @@ def test_sparse_postings_exact_parity_with_bm25_okapi(tmp_path):
     assert all(idx in allowed for idx, _ in got_scoped)
 
 
-def test_sparse_search_graceful_fallback_for_custom_bm25(tmp_path):
-    engine, _ = _build_engine(
-        tmp_path,
-        [
-            ("Doc A", "alpha beta gamma", {}),
-            ("Doc B", "delta epsilon", {}),
-        ],
-    )
-
-    class CustomBM25:
-        def get_scores(self, query_tokens):
-            return np.array([0.2, 5.5])
-
-    engine._bm25 = CustomBM25()
-    ranked = engine._sparse_search("alpha", top_k=2)
-    assert ranked[0][0] == 1
-    assert ranked[0][1] == pytest.approx(5.5)
-
-
 def test_sparse_and_literal_release_index_lock_during_scoring(tmp_path, monkeypatch):
     engine, _ = _build_engine(
         tmp_path,

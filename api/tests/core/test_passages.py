@@ -10,7 +10,7 @@ import pytest
 
 from app.core.chunking import Chunk, ChunkingStrategy, get_chunker
 from app.core.documents import Document, DocumentStore
-from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
+from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine, RemoteEmbeddingClient
 from app.core.ingest import IngestPipeline
 from app.core.added_lines import STORED_AS_READ, AddedLines, added_lines
 from app.core.passages import cut_passages, repeat_table_heads, searched_text, table_length
@@ -220,20 +220,64 @@ def test_long_rows_and_odd_tables_end_and_keep_every_word():
         assert {"Before", "After", "Plain", "x", "y"} <= set(WORDS.findall(" ".join(chunk.text for chunk in chunks)))
 
 
+HEADS = "Lines from the top and bottom of the pages\n\nPages 1-3:\nHarbour travel policy\n\nPage 2:\nDraft of May"
+
+
+def leads(text: str, listed: str = HEADS, pages: int = 3) -> tuple[str, str]:
+    """What goes with every passage of a file with so many pages, and with the list of its edge lines."""
+    text += "".join(f"\n\nRule {n}. A boat is booked {n} days ahead by the office." for n in range(30))
+    *passages, last = _cut(f"{text}\n\n{listed}", {STORED_AS_READ: "true", "pages_total": str(pages)})
+    assert last.text == listed and len(passages) > 2
+    # The first one holds its own title.
+    [lead] = {(p.metadata or {}).get("lead", "") for p in passages[1:]}
+    return lead, (last.metadata or {}).get("lead", "")
+
+
 def test_a_title_that_stands_only_at_the_top_of_the_pages_goes_with_every_passage():
-    listed = "Lines from the top and bottom of the pages\n\nPages 1-3:\nHarbour travel policy\n\nPage 2:\nDraft of May"
-    body = "Rooms may cost 120 a night.\n\n" + "\n\n".join(f"Rule {n}. A boat is booked {n} days ahead by the office." for n in range(30))
-    for text in (body, f"# Rooms\n\n{body}"):
-        *passages, last = _cut(f"{text}\n\n{listed}")
-        assert len(passages) > 2 and all("Harbour travel policy\n" in f"{searched_text(p)}\n" for p in passages)
-        assert not any("Rooms may cost" in (p.metadata or {}).get("lead", "") for p in passages)
-        assert last.text == listed and "Rule" not in last.text
-        assert (last.metadata or {}).get("lead", "") == ("Rooms" if text != body else "")
-    # Lines of one page only are no title for a text that has one.
-    *passages, _ = _cut(f"# Rooms\n\n{body}\n\n{listed}".replace("Pages 1-3", "Page 1"))
-    assert not any("travel policy" in searched_text(p) for p in passages)
+    assert leads("Rooms may cost 120 a night.") == ("Harbour travel policy", "")
+    assert leads("Rooms may cost up to 120 euros\na night.") == ("Harbour travel policy", "")
+    assert leads("\u623f\u8d39\u6700\u9ad8120\u6b27\u5143\u3002") == ("Harbour travel policy", "")
+
+
+@pytest.mark.parametrize("line", ["Internal use only", "Harbour Group Ltd", "12 December 2024"])
+def test_a_line_at_the_edge_does_not_push_out_the_title(line: str):
+    listed = HEADS.replace("Harbour travel policy", line)
+    assert leads("Travel policy for sales staff\nRooms may cost 120 a night.", listed) == (
+        f"{line}\nTravel policy for sales staff", "Travel policy for sales staff")
+
+
+def test_a_line_of_few_pages_is_no_title():
+    for listed in (HEADS.replace("Pages 1-3", "Page 1"), HEADS.replace("Pages 1-3", "Pages 1-2")):
+        assert leads("Travel policy", listed, pages=4)[0] == "Travel policy"
+    for foot in ("Thank you for your business. Goods remain ours until paid.", "Registered in England, bank account 1234 5678"):
+        assert leads("Invoice of May", f"Lines from the top and bottom of the pages\n\nPage 1:\n{foot}", pages=1)[0] == "Invoice of May"
+
+
+def test_a_text_that_quotes_such_a_list_is_cut_as_any_other():
+    passages = _cut(f"# Travel policy\n\n{HEADS}\n\n## Chapter 2 Rooms\n\n" + "Rooms may cost 120 a night.\n\n" * 40)
+    assert "Harbour travel policy" not in "".join((p.metadata or {}).get("lead", "") for p in passages)
+    assert passages[-1].metadata["lead"] == "Travel policy\nChapter 2 Rooms"
 
 
 def test_a_row_of_a_table_is_no_title():
     passages = _cut("| Boat | Crew |\n| --- | --- |\n| Anna | 4 |\n\nThe boats leave at noon.", {STORED_AS_READ: "true", "filename": "boat_list.pdf"})
     assert passages[-1].metadata["lead"] == "boat list"
+
+
+def test_settings_offer_a_rebuild_only_for_an_index_with_the_old_lines(engine):
+    search = engine()
+    old = search._docs.add(title="Harbour", text=OLD["stored"], metadata=OLD["metadata"])
+    search._docs.add(title="By chance", text="Document: Lease\n---\nThe rent is paid each month. " * 20, metadata={STORED_AS_READ: "true"})
+    search.build()
+    assert not search.indexed_by_older_version()
+    # The index as the older version left it: the first passage begins with the added lines.
+    search._chunks[0] = (old.id, Chunk(OLD["stored"][:300], 0, 0, 300))
+    assert search.indexed_by_older_version() and search.rebuild_seconds() >= 0
+    search.clear_cache()
+    search.build()
+    assert not search.indexed_by_older_version()
+    search._embedder = None
+    assert search.rebuild_seconds() is None
+    search._embedder = RemoteEmbeddingClient(model="far-away", api_key="none", base_url="http://127.0.0.1:9")
+    search._embedder.encode = lambda *_, **__: pytest.fail("text was sent out for an estimate")
+    assert search.rebuild_seconds() is None
