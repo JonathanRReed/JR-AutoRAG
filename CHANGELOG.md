@@ -4,7 +4,9 @@
 
 ### Replacing or deleting one file
 
-Search updates the passages and word counts for the file you changed. Other files keep their vectors. You can search other files while the model reads a replacement.
+Search updates the passages and word counts for the file you changed. Other files keep their vectors. You can search them while the model reads a replacement.
+
+With binary search or a model that chooses where passages end, the replacement can stay marked "processing" until the model finishes. Otherwise you can search the new text by its words as soon as the passages are indexed.
 
 Some changes still require a full build. These include deleting several files at once and deleting a file with the knowledge graph enabled.
 

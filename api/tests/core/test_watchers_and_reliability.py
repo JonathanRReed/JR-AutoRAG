@@ -2335,3 +2335,107 @@ async def test_lifespan_shutdown_closes_document_store_before_demo_tmpdir_cleanu
         pass
 
     assert events == ["document_store.close", "tmpdir.cleanup"]
+
+
+@pytest.mark.parametrize("vectors", [False, True])
+def test_concurrent_upload_scan_delete_and_query(isolated_env, tmp_path, vectors):
+    import random
+
+    from test_adding_files import Vectors
+    from test_answer_confidence import FakeProvider
+
+    from app.core.documents import DocumentStore
+    from app.core.ingest import _INDEX_EXECUTOR, _READING_EXECUTOR
+
+    client, container, _, _ = isolated_env
+    engine = container.retrieval_engine
+    assert engine.wait_for_models(5)
+    engine._config.embedding_model = ""
+    engine._embedder = Vectors() if vectors else None
+    container.orchestrator._provider = FakeProvider("The harbour office opens at noon [1].")
+    root = tmp_path / "watched"
+    root.mkdir()
+    set_folder_watcher(_watcher(container, root, tmp_path))
+    rng = random.Random(401)
+    order = rng.sample(range(8), 8)
+    expected, retired = {}, set()
+
+    def upload(name, text):
+        response = client.post("/documents/upload", files={"file": (name, text, "text/plain")}, data={"title": name, "sync": "true"})
+        assert response.status_code == 200, response.text
+        return response.json()["document_id"]
+
+    def scan():
+        response = client.post("/monitoring/watchers/scan", params={"force": "true"})
+        assert response.status_code == 200, response.text
+        summary = response.json()
+        assert not summary["warnings"] and not summary["failed"], summary
+
+    anchor = "The harbour office opens at noon."
+    anchor_id = upload("office.txt", anchor)
+    expected["office.txt"] = anchor
+    gone = {}
+    for i in order:
+        (root / f"watch{i}.txt").write_text(f"formerword{i} is filed.")
+        retired.update((f"formerword{i}", f"goneword{i}"))
+        gone[i] = upload(f"remove{i}.txt", f"goneword{i} is filed.")
+    scan()
+    start = threading.Barrier(4, timeout=5)
+
+    def run(i, operation):
+        start.wait()
+        if operation == "upload":
+            upload(f"added{i}.txt", f"addedword{i} is filed.")
+        elif operation == "replace":
+            (root / f"watch{i}.txt").write_text(f"currentword{i} is now filed.")
+            scan()
+        elif operation == "delete":
+            response = client.delete(f"/documents/{gone[i]}")
+            assert response.status_code == 204, response.text
+        else:
+            response = client.post("/query", json={
+                "question": f"When does the harbour office open? Request {i}", "document_ids": [anchor_id]})
+            if response.status_code in (409, 503) and "try again" in response.text.lower():
+                return
+            assert response.status_code == 200, response.text
+            assert any(s["title"] == "office.txt" for s in response.json()["sources"]), response.text
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for i in order:
+            calls = [pool.submit(run, i, op) for op in ("upload", "replace", "delete", "ask")]
+            for call in calls:
+                call.result(timeout=10)
+            expected[f"added{i}.txt"] = f"addedword{i} is filed."
+            expected[f"watch{i}.txt"] = f"currentword{i} is now filed."
+
+    for executor in (_INDEX_EXECUTOR, _READING_EXECUTOR):
+        executor.submit(int).result(5)
+    assert client.get("/documents/unread").json() == []
+    listing = client.get("/documents").json()
+    assert {doc["title"]: doc["chunk_count"] for doc in listing} == dict.fromkeys(expected, 1)
+
+    def check(store, index):
+        docs = store.list()
+        assert {doc.title: doc.text for doc in docs} == expected
+        assert all(doc.metadata["processing_status"] == "ready" for doc in docs)
+        chunks = index.get_chunk_records()
+        assert sorted((key, chunk.text) for key, chunk in chunks) == sorted((doc.id, doc.text) for doc in docs)
+        for doc in docs:
+            word = "harbour" if doc.id == anchor_id else doc.text.split()[0]
+            assert [chunks[row][0] for row, _ in index._literal_search(word, 10)[0]] == [doc.id]
+            assert asyncio.run(index.query(word, top_k=1))[0].source_document_id == doc.id
+        for word in retired:
+            assert not index._literal_search(word, 10)[0]
+
+    check(container.document_store, engine)
+    engine.close()
+    store = DocumentStore(container.document_store._path)
+    again = type(engine)(store, engine._config, persist_path=engine._persist_path, load_models=False)
+    try:
+        again._embedder = Vectors() if vectors else None
+        if not again.load_index():
+            again.build()
+        check(store, again)
+    finally:
+        again.close()
+        store.close()
