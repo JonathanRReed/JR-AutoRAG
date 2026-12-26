@@ -293,6 +293,36 @@ def test_questions_wait_for_a_build_that_another_question_started(tmp_path, monk
     assert len(reads) == 1 and not engine._preparing
 
 
+@pytest.mark.parametrize("engine_class", [HybridRetrievalEngine, BQHybridRetrievalEngine])
+def test_questions_wait_for_a_delete_that_comes_in_during_their_build(tmp_path, monkeypatch, engine_class):
+    store = DocumentStore(tmp_path / "docs.db")
+    docs = [store.add(title=f"Memo {n}", text=f"The crane number {n} stands on the quay.") for n in range(6)]
+    engine = make(store, cls=engine_class)
+    encode = engine._embedder.encode
+
+    def read_slowly(texts, **options):
+        if len(texts) > 1:
+            time.sleep(0.2)
+        return encode(texts, **options)
+
+    monkeypatch.setattr(engine._embedder, "encode", read_slowly)
+
+    def delete():
+        time.sleep(0.1)
+        store.delete(docs[0].id)
+        engine._cache_manager = CacheManager()  # So that the rebuild takes as long as the build.
+        with engine.hurry():
+            engine.build()
+
+    async def ask():
+        return len(await engine.query("quay crane", top_k=5))
+
+    async def all_of_them():
+        return await asyncio.gather(asyncio.to_thread(delete), *(ask() for _ in range(4)))
+
+    assert asyncio.run(all_of_them())[1:] == [5] * 4
+
+
 def test_clearing_the_caches_does_not_stop_the_app(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -475,6 +505,34 @@ def test_questions_are_answered_while_files_are_added(tmp_path, cls, vectors):
     assert_like_a_full_build(engine, store)
 
 
+@pytest.mark.parametrize("engine_class", [HybridRetrievalEngine, BQHybridRetrievalEngine])
+def test_a_question_does_not_have_to_find_a_gap_between_two_files(tmp_path, engine_class):
+    store = DocumentStore(tmp_path / "docs.db")
+    engine = make(store, vectors=False, cls=engine_class)
+    store.add(title="Memo", text="The crane stands on the quay.")
+    engine.build()
+    engine._taking_in, stop = True, threading.Event()
+
+    def add_without_a_pause() -> None:
+        while not stop.is_set():  # What a file does. The next one starts at once.
+            time.sleep(0.01)
+            with engine._questions_done:
+                engine._taking_in = False
+                engine._questions_done.wait_for(lambda: not engine._questions, 2)
+                engine._taking_in = True
+        engine._taking_in = False
+
+    adding = threading.Thread(target=add_without_a_pause)
+    adding.start()
+    started = time.monotonic()
+    try:
+        assert len(asyncio.run(engine.query("quay crane", top_k=5))) == 1
+        assert time.monotonic() - started < 2
+    finally:
+        stop.set()
+        adding.join()
+
+
 def test_a_copy_of_the_engine_keeps_its_index_while_files_are_added(tmp_path):
     store = DocumentStore(tmp_path / "docs.db")
     engine = make(store)
@@ -482,7 +540,9 @@ def test_a_copy_of_the_engine_keeps_its_index_while_files_are_added(tmp_path):
         store.add(title=f"File {number}", text=f"Quay {number} has a crane.")
     engine.build()
     engine.index_documents([store.add(title="File 10", text="Quay 10 has a crane.")])
+    engine._preparing = 1  # A question is about to do some work first. The copy would never hear that it is done.
     view = live_view(engine, engine._config, None)
+    engine._preparing = 0
     rows = view._embeddings.copy()
     before = [hit[0] for hit in found(view, "quay crane")]
     for number in range(10):

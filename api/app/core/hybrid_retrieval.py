@@ -3414,12 +3414,16 @@ class HybridRetrievalEngine:
         with self._index_lock:
             self._preparing += 1
         await asyncio.shield(asyncio.create_task(work()))  # It goes on when this question is cancelled.
+        await self._until_ready(built=True)
 
-    async def _until_ready(self) -> None:
-        """Wait while a file goes into the index, which takes milliseconds, or for a build another question started."""
+    async def _until_ready(self, built: bool = False) -> None:
+        """Wait for a build another question started, and for a delete that came in during it and builds again."""
+        built = built or bool(self._preparing)
+        while self._preparing:
+            await asyncio.sleep(0.01)
         give_up = time.monotonic() + WAIT_FOR_FILE
-        while self._preparing or (self._taking_in and time.monotonic() < give_up):
-            await asyncio.sleep(0.01 if self._preparing else 0.002)
+        while built and self._index_building and time.monotonic() < give_up:
+            await asyncio.sleep(0.002)
 
     @asynccontextmanager
     async def _question(self, attempt: int = 0) -> AsyncIterator[None]:
@@ -3429,6 +3433,10 @@ class HybridRetrievalEngine:
             self._questions += 1
             self._second_tries += attempt
         try:
+            # One file may be going in right now, which takes milliseconds. The one after it already waits for this question.
+            give_up = time.monotonic() + WAIT_FOR_FILE
+            while self._taking_in and time.monotonic() < give_up:
+                await asyncio.sleep(0.002)
             yield
         finally:
             with self._questions_done:

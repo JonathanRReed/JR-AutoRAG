@@ -583,11 +583,11 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         if not text.strip() or top_k <= 0:
             _last_bq_debug.set(None)
             return []
-        await self._until_ready()
-        with self._index_lock:
-            if self._index_building:
-                self._last_cache["index_changed"] = "retrieval_aborted"
-                return []
+        async with self._question():
+            building = self._index_building
+        if building:
+            self._last_cache["index_changed"] = "retrieval_aborted"
+            return []
 
         if self._should_use_bq_hybrid_shortlist(routing_params):
             total_start = time.perf_counter()
