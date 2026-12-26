@@ -293,6 +293,12 @@ def test_a_table_read_with_all_its_columns_and_whole_cells_stays():
     assert repair_tables(read, words, [area(words)]) == read
 
 
+def test_a_table_with_as_many_columns_but_two_names_in_one_cell_is_read_again():
+    joined = JOINED.replace("| Data set | n | m Ratio |", "| Data set | n | m | Ratio |").replace("| --- | --- | --- |", "| --- | --- | --- | --- |")
+    joined = joined.replace("3.9k 217 | 1.14", "3.9k 217 |  | 1.14").replace("500k 10k |  | 1.76", "500k 10k |  |  | 1.76").replace("22k | 2.47", "22k |  | 2.47")
+    assert "| Cancer | 3.9k | 217 | 1.14 |" in repair_tables(joined, CLOSE, [area(CLOSE)])
+
+
 def test_a_repaired_table_stays_under_its_headings():
     """darkline gave the names of the columns as pieces of text, one of them before the heading."""
     words = [*line(-60, (0, "Yearly report of the harbour office")), *CLOSE]

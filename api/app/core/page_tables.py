@@ -464,6 +464,15 @@ def _columns(block: Sequence[str]) -> int:
     return len(re.findall(r"(?<!\\)\|", block[0])) - 1
 
 
+def _is_whole(block: Sequence[str], table: Sequence[Cells]) -> bool:
+    """Whether darkline has the same table with as many columns, no more rows, and no cell that holds two of ours."""
+    if _columns(block) != len(table[0]) or len(block) - 1 > len(table):
+        return False
+    cells = "|".join(_bare(cell) for line in block for cell in re.split(r"(?<!\\)\|", line))
+    pairs = (_bare(a + b) for row in table for a, b in zip(row, row[1:], strict=False) if a and b)
+    return not any(pair and pair in cells for pair in pairs)
+
+
 class _Places:
     """Where a block's letters stand in the words of the page."""
 
@@ -583,10 +592,8 @@ def repair_tables(
             continue  # The words on the page do not say where a link leads.
         if any(_is_table(blocks[k]) and _columns(blocks[k]) > len(table[0]) for k in touched):
             continue
-        if len(touched) == 1 and _is_table(blocks[touched[0]]) and (
-            _columns(blocks[touched[0]]) == len(table[0]) and len(blocks[touched[0]]) - 1 <= len(table)
-        ):
-            continue  # The same table with the same columns, and its cells over several lines are whole already.
+        if len(touched) == 1 and _is_table(blocks[touched[0]]) and _is_whole(blocks[touched[0]], table):
+            continue
         touched.sort()
         beside = [words[i] for i in sorted(here - inside)]
         if len(beside) > len(inside) + 8:
