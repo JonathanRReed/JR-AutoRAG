@@ -29,25 +29,53 @@ def binary_index(tmp_path):
     return engine, docs
 
 
-def test_binary_waits_for_every_row_and_recovers(tmp_path):
+@pytest.mark.asyncio
+async def test_binary_waits_for_every_row_and_recovers(tmp_path):
     engine, docs = binary_index(tmp_path)
     broken = True
 
     def encode(texts, **_):
-        if "moved" in texts[0] and broken:
+        if "The crane moved." in texts[0] and broken:
             raise RuntimeError("reading interrupted")
         return np.ones((len(texts), 16), dtype=np.float32)
 
     engine._embedder.encode = encode
     pipeline = IngestPipeline(engine._docs, engine, data_dir=tmp_path)
     pipeline.ingest_text(docs[0].title, "The crane moved.", sync=True, on_duplicate="replace")
-    assert engine._missing()
-    assert not asyncio.run(engine.query("zebra", top_k=1, routing_params=BINARY))
+    assert engine._missing() == [0] and not engine._embeddings[0].any()
     assert not engine._bq_ready and not engine._bq_store.count()
+
+    # No passage contains this word. Only the three unchanged files have vectors.
+    hits = await engine.query("zebra", routing_params=BINARY)
+    assert {hit.source_document_id for hit in hits} == {doc.id for doc in docs[1:]}
+    assert all(hit.retrieval_method == "dense" for hit in hits)
+    debug = engine.get_last_bq_debug()
+    assert debug["fallback_triggered"] and debug["mode"] == "binary->float32"
+    assert not await engine.query("zebra", document_ids=[docs[0].id], routing_params=BINARY)
+
+    weights = {"dense_weight": 0.75, "sparse_weight": 0.25}
+    ordinary = await engine.query("moved", routing_params=weights)
+    fallback = await engine.query("moved", routing_params={**BINARY, **weights})
+    assert fallback[0].chunk_text == "The crane moved."
+    assert [(h.chunk_id, h.score) for h in fallback] == [(h.chunk_id, h.score) for h in ordinary]
+
     broken = False
     engine.finish_vectors()
-    assert engine._bq_ready
-    assert found(engine, "zebra", routing_params=BINARY)[0][2] == "The crane moved."
+    assert engine._bq_ready and not engine._missing()
+    hit = (await engine.query("zebra", top_k=1, routing_params=BINARY))[0]
+    assert hit.retrieval_method == "binary" and hit.chunk_text == "The crane moved."
+
+
+@pytest.mark.asyncio
+async def test_binary_fallback_reports_keyword_search_without_a_model(tmp_path):
+    store = DocumentStore(tmp_path / "docs.db")
+    doc = store.add(title="Tram", text="The tram stops here.")
+    engine = make(store, vectors=False)
+    engine._bq_enabled = True
+    engine.build()
+    hits = await engine.query("tram", routing_params=BINARY)
+    assert hits[0].source_document_id == doc.id
+    assert engine.get_last_bq_debug()["mode"] == "binary->keywords"
 
 
 @pytest.mark.parametrize("action", ["disable", "default", "delete", "replace"])

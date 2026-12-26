@@ -640,18 +640,10 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
             await self._prepare(self._make_binary_ready)
 
         if not binary_buildable or not self._bq_ready:
-            if missing:
-                routing_params = {**(routing_params or {}), "dense_weight": 0.0}
-            fallback_debug = RetrievalDebug(
-                mode="binary->keywords" if missing else "binary->float32",
-                top_k=top_k,
-                candidates_searched=0,
-                results_returned=0,
-                timings=RetrievalTimings(),
-                fallback_triggered=True,
-                fallback_reason=self._last_bq_error or "Binary index unavailable",
-                embedding_version=embedding_fingerprint(self._bq_config.embedding_model),
-                quantization_version=self._bq_config.bq_config.version,
+            # Ordinary search keeps the caller's weights and finds unread passages by their words.
+            fallback_debug = self._fallback_debug(
+                top_k, RetrievalTimings(),
+                "Some passages have no vector yet" if missing else self._last_bq_error or "Binary index unavailable",
             )
             token = _bq_hybrid_shortlist_active.set(False)
             try:
@@ -664,6 +656,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 )
             finally:
                 _bq_hybrid_shortlist_active.reset(token)
+            if self._last_cache.get("embedding_cache") in {"skipped", "failed"}:
+                fallback_debug.mode = "binary->keywords"
             fallback_debug.results_returned = len(fallback_results)
             _last_bq_debug.set(fallback_debug)
             return fallback_results
