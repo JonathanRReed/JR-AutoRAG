@@ -47,6 +47,7 @@ from .conflict_detector import ConflictDetector
 from .decision_logger import get_decision_logger
 from .evidence_contract import EvidenceContract
 from .evidence_framing import (
+    SHOWN_LETTERS,
     evidence_rule,
     new_boundary,
     order_by_trust,
@@ -72,6 +73,7 @@ from .hyde import get_hyde_generator
 from .learned_router import LearnedRouter, RouteDecision, RoutingOutcome
 from .local_first import LocalFirstRegistry
 from .memory import ConversationMemory
+from .passages import table_length
 from .persistence import get_disk_query_cache
 from .pii_detector import (
     PIIRedactionState,
@@ -574,6 +576,13 @@ class Orchestrator:
         # chunk records.
         self._derived_lock = threading.Lock()
         self._derived_generation = 0
+
+    def _shown_letters(self) -> int:
+        """How much of a passage the steps after the first answer show the model.
+
+        A part of a table is the longest passage. Shown in half, it could lack the very row that was looked for.
+        """
+        return max(SHOWN_LETTERS, table_length(self._config.retrieval.chunk_size)) if self._config else SHOWN_LETTERS
 
     def _untrusted_directive_policy(self) -> str:
         retrieval_config = getattr(self._config, "retrieval", None)
@@ -2800,7 +2809,7 @@ class Orchestrator:
             redactor.register_chunks(iteration_chunks)
 
             eval_result = await self._retrieval_evaluator.evaluate(
-                current_query, iteration_chunks, self._provider
+                current_query, iteration_chunks, self._provider, shown_letters=self._shown_letters()
             )
             retrieval_verdict = eval_result.verdict
             iteration_details["verdict"] = eval_result.verdict.value
@@ -3396,6 +3405,7 @@ class Orchestrator:
 
         def frame_flare_results(results: list) -> str:
             """Frame FLARE's added passages with the same boundary and numbering as the main context."""
+            shown = self._shown_letters()
             passages = []
             added = self._source_screener.screen_chunks(Gatherer._to_chunks(list(results)))
             for chunk in added:
@@ -3409,7 +3419,7 @@ class Orchestrator:
                     "chunk_id": chunk.id,
                     "title": chunk.title,
                     "trust_level": chunk.trust_level,
-                    "body": chunk.snippet[:500],
+                    "body": chunk.snippet[:shown],
                 })
             return render_evidence_block(
                 passages,
@@ -4064,7 +4074,7 @@ For each question:
                     repair_kwargs["datamark_unverified"] = datamark_unverified
                 citation_result = await asyncio.wait_for(
                     self._citation_verifier.verify_and_repair(
-                        answer, context_chunks, self._provider, **repair_kwargs
+                        answer, context_chunks, self._provider, shown_letters=self._shown_letters(), **repair_kwargs
                     ),
                     timeout=45.0,  # Overall timeout for citation repair
                 )
@@ -4130,6 +4140,7 @@ For each question:
                     response=answer,
                     chunks=chunks,
                     provider=self._provider,
+                    shown_letters=self._shown_letters(),
                 )
                 reflection_details["self_rag"] = {
                     "relevance": critic_result.relevance.value,

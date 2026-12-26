@@ -550,7 +550,7 @@ class TestOrchestratorUpgrades:
         # Always request a refined second iteration
         from app.core.retrieval_evaluator import EvaluationResult, RetrievalVerdict
 
-        async def low_cov_eval(query, chunks, provider=None):
+        async def low_cov_eval(query, chunks, provider=None, **_):
             return EvaluationResult(RetrievalVerdict.LOW_COVERAGE, 0.6, "need more", suggested_query="refined query")
 
         monkeypatch.setattr(orchestrator._retrieval_evaluator, "evaluate", low_cov_eval)
