@@ -11,6 +11,10 @@ The checks of an answer knew only the letters a to z. A right answer in Arabic, 
 - **Measured on 12 languages** (XQuAD, translated by people): the sentence that holds the answer, given as the answer with its source, passes the check in 99 to 100 of 100 cases. Before, it was 35 to 58 in Greek, Russian, Arabic, Hindi and Chinese. English is unchanged, except that a name such as data_policy now counts as two words.
 - **Known limits:** words such as "not" and "I don't know" are still known in English only, and so is the search for statements that contradict each other. So an answer that wrongly says "not" now passes in Russian, Greek, Arabic, Hindi, Korean and Vietnamese, where the check used to fail nearly every answer. A wrong number written as a word, such as 三十 for 四十, passes too, as it does in English. In Greek, Hindi, Thai and Vietnamese the check now also passes more sentences that belong to another passage of the same article, as it does in Spanish and German.
 
+### The Library shows how many passages a document has
+
+It said "0 chunks" for every document once the page was loaded again, because the document list never sent the number. It does now. While a document is not in the index yet, it shows no number.
+
 ### Adding a file no longer gets slower as the library grows
 
 For every added file the app built the word index of the whole library again and wrote all of it to disk.
