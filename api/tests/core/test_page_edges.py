@@ -312,3 +312,13 @@ def test_the_head_that_comes_back_is_found_in_the_list():
     assert list_of_edges(set_edges_apart(pages), 3) == (0, "Travel policy")
     for other in ("", "Body.", EDGE_LIST_TITLE, f"See {EDGE_LIST_TITLE}\n\nof this book."):
         assert list_of_edges(other, 3) == (len(other), "")
+
+
+def test_pages_without_edge_lines_need_no_text_comparison(monkeypatch):
+    from app.core import page_edges
+
+    def unexpected(text):
+        pytest.fail("There is no running head to compare with the text")
+
+    monkeypatch.setattr(page_edges, "_bare", unexpected)
+    assert set_edges_apart([PdfPage(1, "A line in the body.")]) == ""

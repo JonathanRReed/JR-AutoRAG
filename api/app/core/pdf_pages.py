@@ -79,24 +79,20 @@ def readable_characters(text: str) -> int:
     return sum(1 for ch in text if ch.isalnum())
 
 
-def _is_control(ch: str) -> bool:
-    if ch in ("\t", "\n", "\r", "\f"):
-        return False
-    code = ord(ch)
-    return code < 0x20 or 0x7F <= code <= 0x9F
+_LOST_RE = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f-\x9f\ue000-\uf8ff\ufffd]|\(cid:\d+\)")
+_ALNUM_RE = re.compile(r"[^\W_]")
 
 
 def is_garbled(text: str) -> bool:
     """A font without a character map gives symbols that nobody can read."""
-    visible = sum(1 for ch in text if not ch.isspace() or _is_control(ch))
-    if not visible:
-        return False
-    lost = sum(1 for ch in text if ch == "\ufffd" or "\ue000" <= ch <= "\uf8ff" or _is_control(ch))
-    lost += sum(len(match) for match in re.findall(r"\(cid:\d+\)", text))
-    if lost / visible > 0.2:
-        return True
+    lost = sum(len(match[0]) for match in _LOST_RE.finditer(text))
+    if lost:
+        # Some controls count as whitespace in Python but represent lost characters here.
+        visible = sum(1 for ch in text if not ch.isspace() or ch in "\v\x1c\x1d\x1e\x1f\x85")
+        if lost / visible > 0.2:
+            return True
     # Many different signs and not one letter or digit: the font gives the wrong ones.
-    return not readable_characters(text) and len({ch for ch in text if not ch.isspace()}) >= 8
+    return not _ALNUM_RE.search(text) and len({ch for ch in text if not ch.isspace()}) >= 8
 
 
 def text_score(text: str) -> float:
