@@ -10,6 +10,7 @@ import io
 import logging
 import re
 import unicodedata
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -57,6 +58,12 @@ _USES = (
 # Notes that show no text of their own on the page.
 _NOT_PAINTED_NOTES = ("/Link", "/Popup")
 _HIDDEN_NOTE = 0b100010  # the flags Hidden and NoView
+# One answer below a short label. A column of numbers is not a single answer.
+_FIELD_ANSWER = re.compile(
+    r"^(?:[^\n]{1,80}:|[^\n]{0,60}\b(?:quantity|qty|number of|no\. of|count of|how many"
+    r"|requested|needed|ordered|required)\b[^\n]{0,60})[ \t]*\n[ \t]*(\d+)[ \t]*$(?!\n[ \t]*\d+[ \t]*$)",
+    re.MULTILINE | re.IGNORECASE,
+)
 
 
 @dataclass
@@ -73,6 +80,28 @@ class PdfPage:
     engine: str = "pypdf"
     edge_lines: list[EdgeLine] = field(default_factory=list)  # Set apart from the text by free space.
     as_read: str = ""  # The text with those lines, when they were taken out of it.
+    field_answers: tuple[str, ...] = ()
+
+    def keeps_answers(self, other: str) -> bool:
+        """The same number may also occur in an order ID or date elsewhere on the page."""
+        if not self.field_answers:
+            return True
+        missing = Counter(re.findall(r"\d+", self.text)) - Counter(re.findall(r"\d+", other))
+        return not any(answer in missing for answer in self.field_answers)
+
+
+def _field_answers(source: Any, text: str) -> tuple[str, ...]:
+    answers = _FIELD_ANSWER.findall(text)
+    if not answers:
+        return ()
+    # Use this extra evidence only for plain text. A white or invisible layer can differ from the printed page.
+    try:
+        for operands, op in source.get_contents().operations:
+            if op in (b"gs", b"BDC", b"Do", b"sc", b"scn", b"k") or (op in (b"Tr", b"g", b"rg") and any(operands)):
+                return ()
+    except Exception:
+        return ()
+    return tuple(answers)
 
 
 def readable_characters(text: str) -> int:
@@ -136,6 +165,7 @@ def look_at_pages(reader: Any) -> list[PdfPage]:
             finder = EdgeFinder(source)
             page.text = finder.read()
             page.edge_lines = finder.lines()
+            page.field_answers = _field_answers(source, page.text)
         except Exception:
             logger.info("The text layer of PDF page %d could not be read", number, exc_info=True)
             page.failed = True
