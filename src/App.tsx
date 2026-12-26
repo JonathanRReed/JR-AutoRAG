@@ -34,6 +34,7 @@ import { requestDocumentTrust, type TrustUpdateResult } from "@/lib/document-tru
 import { unreadPages } from "@/lib/unread-pages";
 import { savedOriginalPages } from "@/lib/original-pages";
 import { waitUntilRead } from "@/lib/upload-reading";
+import { countOf } from "@/lib/utils";
 import { CutOffUploads } from "@/components/features/CutOffUploads";
 import { OlderIndexNote } from "@/components/features/OlderIndexNote";
 import { useMonitoringStream } from "@/lib/use-monitoring-stream";
@@ -2669,7 +2670,7 @@ export function App() {
                                         </span>
                                       )}
                                       {doc.created_at && <span>{formatDateTime(doc.created_at)}</span>}
-                                      <span className="font-mono tabular-nums">{doc.chunk_count ?? 0} chunks</span>
+                                      {doc.chunk_count ? <span className="font-mono tabular-nums">{countOf(doc.chunk_count, "chunk")}</span> : null}
                                       {doc.trust_level && <TrustLabel level={doc.trust_level} />}
                                     </div>
                                     {unreadPages(doc.metadata) && (

@@ -12,6 +12,7 @@ import {
     X,
 } from "lucide-react";
 
+import { countOf } from "@/lib/utils";
 import { PRESET_DEFINITIONS, type DocumentOut, type PresetLevel } from "@/types";
 
 import { destinations, tools, type WorkspaceView } from "./WorkspaceNav";
@@ -240,7 +241,7 @@ export function CommandPalette({
             id: `doc-${doc.id}`,
             group: "Documents",
             label: doc.title,
-            detail: `${doc.chunk_count ?? 0} chunks`,
+            detail: doc.chunk_count ? countOf(doc.chunk_count, "chunk") : undefined,
             keywords: `${doc.id} ${doc.metadata?.source ?? ""}`,
             badge: doc.trust_level,
             icon: <FileText className="size-4" aria-hidden="true" />,
