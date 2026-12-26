@@ -42,8 +42,21 @@ def test_a_not_that_the_source_does_not_have_is_seen(language):
     assert not any(says_not(other) for other in others)
 
 
+@pytest.mark.parametrize("source, answer", [
+    ("Portul nu este deschis iarna și vara.", "Portul nu este deschis iarna"),  # The answer lost the letter that shows its language.
+    ("El hotel ofrece habitaciones sin desayuno y sin cena.", "Hotel ofrece habitaciones sin desayuno"),
+    ("The graph of y = sin x has a period of two pi.", "The graph has a period of two pi"),
+    ("وقع عُلم الميناء أوّلاً في الصيف الماضي.", "وقع علم الميناء أولا في الصيف الماضي"),  # Vowel signs are often left out.
+    ("Οι δε επισκέπτες πληρώνουν εισιτήριο στην είσοδο.", "Οι επισκέπτες πληρώνουν εισιτήριο στην είσοδο"),
+])
+def test_a_right_answer_in_other_words_stays_supported(source, answer):
+    assert supported(f"{answer} [1].", source, "")
+    assert EvidenceContract(min_coverage=0.7).verify_answer(f"{answer} [1].", [chunk(source)]).coverage_ratio == 1
+
+
 def test_other_ways_to_say_not():
-    for text in ("Das ist keineswegs offen.", "港口不同意收费。", "港口不一定开放。", "名单不公开。", "Portul NU este închis iarna și vara."):
+    for text in ("Das ist keineswegs offen.", "港口不同意收费。", "港口不一定开放。", "名单不公开。", "Portul NU este închis iarna și vara.", "Die Tür ist für niemanden offen.",
+                 "Cửa hàng không mở cửa vào chủ nhật.", "Bu liman her hafta açmaz."):
         assert says_not(text), text
     source = "The harbour is open in winter for boats."
     assert not supported("The harbour isn\u2019t open in winter for boats [1].", source, "")

@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .words import count_words, plain_numbers, says_not, sentence_parts, split_sentences, words_and_values
+from .words import count_words, not_clues, plain_numbers, says_not, sentence_parts, split_sentences, words_and_values
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -144,8 +144,8 @@ class HallucinationFirewall:
             tokens.add(f"{prefix_sign}{currency}{normalized}{pct}")
         return tokens
 
-    def _is_negated(self, text: str) -> bool:
-        return bool(self._NEGATION_RE.search(text.replace("\u2019", "'"))) or says_not(text)
+    def _is_negated(self, text: str, clues: frozenset[int]) -> bool:
+        return bool(self._NEGATION_RE.search(text.replace("\u2019", "'"))) or says_not(text, clues)
 
     def _extract_citations_typed(self, sentence: str) -> list[tuple[str, str, str]]:
         """Return list of (kind, citation_key, matched_text) tuples."""
@@ -220,6 +220,7 @@ class HallucinationFirewall:
         claim.
         """
         # Precompute per-chunk terms, numeric tokens, and sentence-level polarity
+        clues = not_clues(answer, *(chunk.snippet or "" for chunk in chunks))
         chunk_features: list[tuple[EvidenceChunk, set[str], set[str], list[tuple[set[str], bool]]]] = []
         all_source_terms: set[str] = set()
         all_source_numbers: set[str] = set()
@@ -236,7 +237,7 @@ class HallucinationFirewall:
             terms = self._tokenize(snippet)
             numbers = self._extract_numeric_tokens(snippet)
             sent_list = [
-                (self._tokenize(s), self._is_negated(s))
+                (self._tokenize(s), self._is_negated(s, clues))
                 for s in split_sentences(snippet, lines=True)
                 if s.strip()
             ]
@@ -282,7 +283,7 @@ class HallucinationFirewall:
             clean_sentence = self._strip_citations(sentence, citations) if has_citation else sentence
             sentence_terms = self._tokenize(clean_sentence)
             claim_numbers = self._extract_numeric_tokens(clean_sentence)
-            claim_negated = self._is_negated(clean_sentence)
+            claim_negated = self._is_negated(clean_sentence, clues)
 
             cited_indices: list[int] = []
             all_citations_valid = True

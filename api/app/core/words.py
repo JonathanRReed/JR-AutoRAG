@@ -26,8 +26,6 @@ _SENTENCE_ENDS = re.compile(_SENTENCE_END)
 _SENTENCE_OR_LINE_ENDS = re.compile(rf"{_SENTENCE_END}|(?P<line>\n+)")
 # "[1] The fee is 130 euros. [2] The office is closed." and "1. [1] The fee is 130 euros." name the source first.
 _SOURCE_FIRST = re.compile(rf"\s*{_CITATION}|[-*#>(\s]*(?:\d{{1,3}}|[^\W\d_])[.](?=\s+{_CITATION})")
-# In "Smith et al. [1] The fee is 130 euros." the full stop ends no sentence, so the citation is left where it stands.
-_SHORTENED = re.compile(r"\b(?:al|e\.g|i\.e|cf|vs|Dr|Mrs?|Ms|Prof|Fig)\.\Z")
 
 
 def sentence_parts(text: str, lines: bool = False) -> list[str]:
@@ -41,8 +39,7 @@ def sentence_parts(text: str, lines: bool = False) -> list[str]:
         stop, after = end.span(kind)
         cited = "" if kind == "line" else end["cited" if kind == "gap" else "cited_joined"]
         if cited[:1].isspace() and (
-                _SOURCE_FIRST.match(text, start) or _SOURCE_FIRST.match(text, max(start, text.rfind("\n", start, stop) + 1)) or text[after:after + 1].islower()
-                or _SHORTENED.search(text, max(start, end.start() - 6), end.start() + 1)):
+                _SOURCE_FIRST.match(text, start) or _SOURCE_FIRST.match(text, max(start, text.rfind("\n", start, stop) + 1)) or text[after:after + 1].islower()):
             stop -= len(cited)
             after = stop + len(cited) - len(cited.lstrip())
         parts += [text[start:stop], text[stop:after]]
@@ -174,33 +171,39 @@ def is_other_alphabet(text: str) -> bool:
 # Words that turn a statement around, in the languages the checks are measured in. English has its own list in each check.
 # Chosen on public texts that stand in all these languages and in English (XQuAD, FLORES-200).
 _NOT = re.compile("|".join((
-    r"\b(?:nicht|nichts|kein(?:e[mnrs]?|erlei|eswegs)?|nie|niemals|niemand|ohne|weder)\b",  # German
+    r"\b(?:nicht|nichts|kein(?:e[mnrs]?|erlei|eswegs)?|nie|niemals|niemand(?:e[mns])?|ohne|weder)\b",  # German
     r"\b(?:nunca|jamás|ningun[ao]s?|ningún|nadie|tampoco)\b",  # Spanish
     r"\b(?:fără|nimeni|nimic|niciodată)\b",  # Romanian
     r"\b(?:değil\w*|yok(?:tur|tu)?(?! e[dt])|hiç(?:bir)?|asla)\b",  # Turkish
     r"\b(?:не(?! менее| более)|нет|ни|никогда|нельзя|без|никто|ничего|невозможно)\b",  # Russian
-    r"\b(?:δεν?|μην?|όχι|χωρίς|ούτε|κανένα[ςν]?|καμία|καμιά)\b",  # Greek
+    r"\b(?:δεν|(?<!\b[οη] )(?<!\b(?:οι|το|τα|αν) )δε|μην?|όχι|χωρίς|ούτε|κανένα[ςν]?|καμία|καμιά)\b",  # Greek
     r"\b[وف]?(?:لا(?! (?:[يت]زال|سيما|بد))|لم|لن|ليس(?:ت|وا)?|بدون|دون)\b",  # Arabic
     r"(?<!\S)(?:नहीं|नही|न|ना|बिना)(?=[\s।,.!?]|$)",  # Hindi
     "(?<!หรือ)ไม่(?!นาน|กี่|ว่า|เพียงแต่)|มิได้|ไร้(?!สาย)",  # Thai
-    r"\b(?:(?<!hay )(?<!hàng )(?<!phòng )không(?! (?:gian|khí|quân|chỉ|lâu sau))|chưa|chẳng(?! hạn)|đừng)\b",  # Vietnamese
+    r"\b(?:(?<!hay )(?:(?<!hàng )|(?<=cửa hàng )|(?<=khách hàng )|(?<=ngân hàng ))(?<!phòng )không(?! (?:gian|khí|quân|chỉ|lâu sau))|chưa|chẳng(?! hạn)|đừng)\b",  # Vietnamese
 )), re.IGNORECASE)
-# Short words and endings that mean something else in other languages count only beside a letter or word of their own.
+_JAPANESE = re.compile("[\u3040-\u30ff]")  # It has its own words with these letters.
+_NOT_CHINESE = re.compile(
+    "(?<!不得)(?<![差对對必])不(?!同(?!意)|一(?!定)|公(?!开|開|布|佈)|[仅僅但断斷少过過久管论論列错錯幸至平等锈鏽丹]|服从|服從|得不|动产|動產)"
+    "|(?<![淹沉埋出])[没沒](?![收落])|未(?![来來])|[无無](?![论論线線数數限辜]|人[机機驾駕潜潛])|[并並]非|绝非|絕非")
+# Short words and endings that mean something else in other languages count only beside a clue to their own.
 _NOT_BESIDE = (
-    (re.compile(r"\b(?:que|los|las|el|y)\b"), re.compile(r"\bsin\b(?! embargo)|\bnada\b")),  # Spanish
-    (re.compile("[ăîșşțţ]"), re.compile(r"\b(?:[Nn]u|NU|[Nn]ici(?:un|o|odată)?)\b|\b[Nn]-(?:a|o|au|ar|am|ai)\b")),  # Romanian
-    (re.compile(r"[ğış]|\b(?:bir|ve|bu|için)\b"), re.compile(  # Turkish puts "not" inside the verb.
+    (re.compile(r"\b(?:que|los|las|el|El|Los|del|una|por)\b"), re.compile(r"\bsin\b(?! (?:embargo|d(?:a|al|all\w*|ai|agli)|[a-z])\b)|\bnada\b")),  # Spanish
+    (re.compile(r"[ăîșşțţ]|\b(?:este|sunt|pentru)\b"), re.compile(r"\b(?:[Nn]u|NU|[Nn]ici(?:un|o|odată)?)\b|\b[Nn]-(?:a|o|au|ar|am|ai)\b")),  # Romanian
+    (re.compile(r"[ğış]|\b(?:bir|ve|[Bb]u|için)\b"), re.compile(  # Turkish puts "not" inside the verb.
         r"(?<!olup )\b(?!namaz|damad)(?:\w{2,}m(?:[ae](?:d[ıi](?!yor)|m[ıi]ş|m[ae]k|m[ae]s|z(?:\b|s|d|l[ae]r)|s[ae]\b|y[ae](?:c|n))|[ıiuü]yor)"
         r"|(?:ol|yap|et|kal|gel|git|al|ver|gör|bil|ed[ie]l|yapıl)m[ae]d[ae]n\b(?! önce))")),
-    # Chinese. Japanese has kana, and its own words with these letters.
-    (re.compile("^[^\u3040-\u30ff]*$"), re.compile(
-        "(?<!不得)(?<![差对對必])不(?!同(?!意)|一(?!定)|公(?!开|開|布|佈)|[仅僅但断斷少过過久管论論列错錯幸至平等锈鏽丹]|服从|服從|得不|动产|動產)"
-        "|(?<![淹沉埋出])[没沒](?![收落])|未(?![来來])|[无無](?![论論线線数數限辜]|人[机機驾駕潜潛])|[并並]非|绝非|絕非")),
 )
 
 
-def says_not(text: str) -> bool:
+def not_clues(*texts: str) -> frozenset[int]:
+    """Whose short words for "not" may be meant in these texts. A short answer alone may not show its language."""
+    return frozenset(number for number, (clue, _) in enumerate(_NOT_BESIDE) if any(map(clue.search, texts)))
+
+
+def says_not(text: str, clues: frozenset[int] = frozenset()) -> bool:
     """Whether a word such as "not" stands in a text in German, Spanish, Romanian, Turkish, Russian, Greek, Arabic, Hindi,
-    Thai, Vietnamese or Chinese."""
-    text = unicodedata.normalize("NFC", text)
-    return _NOT.search(text) is not None or any(beside.search(text) and word.search(text) for beside, word in _NOT_BESIDE)
+    Thai, Vietnamese or Chinese. ``clues`` come from the texts around it."""
+    text = _LEFT_OUT.sub("", unicodedata.normalize("NFC", text))
+    return (_NOT.search(text) is not None or _JAPANESE.search(text) is None and _NOT_CHINESE.search(text) is not None
+            or any((number in clues or clue.search(text)) and word.search(text) for number, (clue, word) in enumerate(_NOT_BESIDE)))
