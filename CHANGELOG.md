@@ -2,13 +2,15 @@
 
 ## Unreleased
 
-### The answer checks recognize "not" in six more languages
+### The answer checks recognize "not" in five more languages
 
-Both checks now catch a parking rule reversed in French, Italian, Portuguese, Dutch, Swedish and Japanese. They also distinguish Turkish "park edebilir" from "park edemez". A bullet or bold text no longer hides a prohibition.
+Both checks now catch a parking rule reversed in French, Italian, Dutch, Swedish and Japanese. They also distinguish Turkish "park edebilir" from "park edemez". A bullet or bold text no longer hides a prohibition.
 
-On FLORES-200 devtest, a script added a negative to 871 lines per new language. On the second count, each check accepted 88 of 5,226 edits. Before this change the firewall accepted 5,220 and the evidence contract accepted 5,212. Neither check lost a pass on the 6,072 repeats with normalized endings.
+On FLORES-200 devtest, a script added a negative to 871 lines per new language. On the second count, each check accepted 36 of 4,355 edits. Before this change the firewall accepted 4,349 and the evidence contract accepted 4,342. Neither lost a pass on the 5,060 repeats with normalized endings.
 
-Portuguese missed the 5% target. Both checks accepted 52 of 871 edits. They still miss Turkish "giremem" and French "ne ... plus". A correct answer can also fail when it leaves out a separate exception in the source.
+A correct answer can fail if it leaves out the part of the source that says "not". On FLORES-200 dev, a script kept the first two thirds of 4,985 lines across the five languages. The firewall rejected 6.9% of these cuts, up from 0.2%. The evidence contract rejected 11.2%, up from 5.0%. Some cuts change the meaning.
+
+We left Portuguese out after both checks accepted 52 of 871 edits on FLORES-200 devtest, above the limit of 43. The checks still miss Turkish "giremem" and French "ne ... plus".
 
 ### Darkline reads single-page PDFs faster
 
