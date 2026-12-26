@@ -145,8 +145,8 @@ def sync_scan_models(*, data_dir: Path | None = None) -> int:
     """The models that read scanned pages, 46 MB, each checked against its pinned SHA-256."""
     darkline = _load_darkline_module()
     folder = darkline.scan_models_folder((data_dir or _target_data_dir()) / "tools")
-    for name, checksums in darkline.SCAN_MODELS.items():
-        for ending, checksum in zip((".onnx", ".yml"), checksums, strict=True):
+    for name, (model, settings) in darkline.SCAN_MODELS.items():
+        for ending, checksum in ((".onnx", model), (".yml", settings)):  # Python 3.9, which macOS brings, runs this.
             target = folder / name / f"inference{ending}"
             if target.is_file() and darkline.sha256_file(target) == checksum:
                 continue
