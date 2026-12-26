@@ -584,12 +584,12 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         if not text.strip() or top_k <= 0:
             _last_bq_debug.set(None)
             return []
-        await self._until_ready()
-        with self._index_lock:
+        async with self._question():
             # While there is no index yet, a question waits for it below, as every search does.
-            if self._index_building and not self._waits_for_first_index():
-                self._last_cache["index_changed"] = "retrieval_aborted"
-                return []
+            building = self._index_building and not self._waits_for_first_index()
+        if building:
+            self._last_cache["index_changed"] = "retrieval_aborted"
+            return []
 
         if self._should_use_bq_hybrid_shortlist(routing_params):
             total_start = time.perf_counter()

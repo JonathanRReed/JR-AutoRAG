@@ -2185,7 +2185,7 @@ class Orchestrator:
             req.search_aborted = aborted
 
             overviews: list[EvidenceChunk] = []
-            if (cfg.raptor or not chunks) and not aborted:
+            if cfg.raptor and chunks:
                 try:
                     overviews = await self._retrieve_with_raptor(req.query, req.document_ids, chunks)
                 except Exception as exc:
