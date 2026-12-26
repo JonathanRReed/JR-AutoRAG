@@ -180,9 +180,9 @@ _NOT = re.compile("|".join((
     r"\b(?:değil\w*|yok(?:tur|tu)?(?! e[dt])|hiç(?:bir)?|asla)\b",  # Turkish
     r"\b(?:не(?! менее| более)|нет|ни|никогда|нельзя|без|никто|ничего|невозможно)\b",  # Russian
     r"\b(?:δεν?|μην?|όχι|χωρίς|ούτε|κανένα[ςν]?|καμία|καμιά)\b",  # Greek
-    r"\b[وف]?(?:لا(?! (?:[يت]زال|سيما|بد))|لم|لن|ليس(?:ت|وا)?|بدون|دون|غير)\b",  # Arabic
+    r"\b[وف]?(?:لا(?! (?:[يت]زال|سيما|بد))|لم|لن|ليس(?:ت|وا)?|بدون|دون)\b",  # Arabic
     r"(?<!\S)(?:नहीं|नही|न|ना|बिना)(?=[\s।,.!?]|$)",  # Hindi
-    "(?<!หรือ)ไม่(?!นาน|กี่|ว่า|เพียงแต่)|มิได้|ไร้(?!สาย)|ห้าม(?!ล้อ)",  # Thai
+    "(?<!หรือ)ไม่(?!นาน|กี่|ว่า|เพียงแต่)|มิได้|ไร้(?!สาย)",  # Thai
     r"\b(?:(?<!hay )(?<!hàng )(?<!phòng )không(?! (?:gian|khí|quân|chỉ|lâu sau))|chưa|chẳng(?! hạn)|đừng)\b",  # Vietnamese
 )), re.IGNORECASE)
 # Short words and endings that mean something else in other languages count only beside a letter or word of their own.
