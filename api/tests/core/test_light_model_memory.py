@@ -43,6 +43,7 @@ def test_every_model_uses_the_same_threads(monkeypatch):
 def test_bekko_keeps_merge_ranks_and_word_boundaries_without_loading_the_full_vocab(tmp_path, monkeypatch, size):
     import sys
     from types import SimpleNamespace
+    from unittest.mock import patch
 
     from tokenizers import Tokenizer, models, normalizers, pre_tokenizers, processors
 
@@ -67,8 +68,16 @@ def test_bekko_keeps_merge_ranks_and_word_boundaries_without_loading_the_full_vo
 
     assert hasattr(small, "base")
     assert small.base.token_to_id("abc") is None
-    texts = ["", "abc ab a", "aaaaa", "a b", "<s>abc<s> a", "abc\nbc\t🍎", "a" * 1025, "bca" * 100]
+    texts = ["", "abc ab a", "abc ", "  a  b", "aaaaa", "a b", "<s>abc<s> a", "abc\nbc\t🍎", "a" * 1025, "bca" * 100]
     assert list(small.rows(texts)) == [c.ids for c in original.encode_batch_fast(texts)]
+
+    # Repeated words in a batch need only one pass through the merge rules.
+    texts = ["abc abc", "abc"]
+    with patch.object(small, "_merge", wraps=small._merge) as merge:
+        assert list(small.rows(texts)) == [c.ids for c in original.encode_batch_fast(texts)]
+        merge.assert_called_once()
+        list(small.rows(texts))
+        assert merge.call_count == 2
 
 
 def test_bekko_reads_merges_in_blocks():
