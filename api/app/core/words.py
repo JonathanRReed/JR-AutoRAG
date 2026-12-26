@@ -169,6 +169,10 @@ def is_other_alphabet(text: str) -> bool:
     return 2 * sum(ord(ch) > 0x24f and not 0x1e00 <= ord(ch) < 0x1f00 for ch in letters) > len(letters)
 
 
+# Vietnamese "không" is "not", except in "hàng không" (aviation) and "phòng không" (air defence). A shop, a customer or a
+# goods word ends in "hàng" too, and "phòng" alone is a room.
+_SHOPS = "".join(rf"|(?<=\b{word} hàng )" for word in ("cửa", "nhà", "khách", "ngân", "đơn", "mặt", "giao", "bán", "nhận", "kiện", "lô"))
+_AIR_DEFENCE = "".join(rf"(?<!\b{word} phòng )" for word in ("thống", "lượng", "lửa", "súng", "pháo", "đội", "địa", "vị", "chủng", "quân"))
 # Words that turn a statement around, in the languages the checks are measured in. English has its own list in each check.
 # Chosen on public texts that stand in all these languages and in English (XQuAD, FLORES-200).
 _NOT = re.compile("|".join((
@@ -181,7 +185,7 @@ _NOT = re.compile("|".join((
     r"\b[وف]?(?:لا(?! (?:[يت]زال|سيما|بد))|لم|لن|ليس(?:ت|وا)?|بدون|دون)\b",  # Arabic
     r"(?<!\S)(?:नहीं|नही|न|ना|बिना)(?=[\s।,.!?]|$)",  # Hindi
     "(?<!หรือ)ไม่(?!นาน|กี่|ว่า|เพียงแต่)|มิได้|ไร้(?!สาย)",  # Thai
-    r"\b(?:(?<!hay )(?:(?<!hàng )|(?<=cửa hàng )|(?<=khách hàng )|(?<=ngân hàng ))(?<!phòng )không(?! (?:gian|khí|quân|chỉ|lâu sau))|chưa|chẳng(?! hạn)|đừng)\b",  # Vietnamese
+    r"\b(?:(?<!hay )(?:(?<!hàng )" + _SHOPS + ")" + _AIR_DEFENCE + r"không(?! (?:gian|khí|quân|chỉ|lâu sau))|chưa|chẳng(?! hạn)|đừng)\b",  # Vietnamese
 )), re.IGNORECASE)
 _KANA = re.compile("[\u3040-\u30ff]")  # Japanese has its own words with the letters below.
 _NOT_CHINESE = re.compile(
@@ -189,7 +193,7 @@ _NOT_CHINESE = re.compile(
     "|(?<![淹沉埋出])[没沒](?![收落])|未(?![来來])|[无無](?![论論线線数數限辜]|人[机機驾駕潜潛]|[锡錫])|[并並]非|绝非|絕非")
 # Short words and endings that mean something else in other languages count only beside a clue to their own.
 _NOT_BESIDE = (
-    (re.compile(r"\b(?:que|[Ll]os|[Ll]as|[Ee]l|del|una|por)(?= [a-záéíóúñ])"), re.compile(r"(?:\bsin|^\W*Sin)\b(?!\(| (?:[A-Z]|(?:embargo|d(?:a|al|all\w*|ai|agli)|[a-z])\b))")),  # Spanish
+    (re.compile(r"\b(?:que|[Ll]os|[Ll]as|[Ee]l|del|una|por)(?= [a-záéíóúñ])"), re.compile(r"(?:\b(?:sin|SIN)|^\W*Sin(?! [A-Z][a-z]))\b(?!\(| (?i:embargo|d(?:a|al|all\w*|ai|agli)|[a-z])\b)")),  # Spanish
     (re.compile(r"[ăîșşțţ]|\b(?:este|sunt|pentru)\b"), re.compile(r"\b(?:[Nn]u|NU|[Nn]ici(?:un|o|odată)?)\b|\b[Nn]-(?:a|o|au|ar|am|ai)\b")),  # Romanian
     (re.compile(r"[ğışĞİŞ]|\b(?:bir|ve|[Bb]u|için)\b"), re.compile(  # Turkish puts "not" inside the verb.
         r"(?<!olup )\b(?!namaz|damad|\w*(?:komedi|sermaye|hükmed)|temas|paslanmaz|[iİ]nanılmaz)(?:\w{2,}m(?:[ae](?:d[ıi](?!yor|r\b)|m[ıi]ş|m[ae]k|m[ae]s|z(?:\b|s|d|l[ae]r)|s[ae]\b|y[ae](?:c|n))|[ıiuü]yor)"
