@@ -2285,6 +2285,25 @@ class HybridRetrievalEngine:
         """Whether an upload can publish its passages before encoding them."""
         return self._words_first()
 
+    def publish_replacement(self, doc: Document, *, inline: bool) -> bool:
+        """Only the background worker can wait out a long build."""
+        if not self._index_write_lock.acquire(timeout=2 if inline else -1):
+            return False
+        try:
+            if self.closed:
+                return True  # The next start indexes anything stored while we waited.
+            if self._words_first():
+                self.index_documents([doc], vectors=False)
+                return True
+        finally:
+            self._index_write_lock.release()
+
+        # A model loaded while we waited. It decides where passages end, outside the request.
+        if inline:
+            return False
+        self.index_documents([doc], vectors=False)
+        return True
+
     def _words_first(self) -> bool:
         """True when a document can be searched by keywords before the search model has read it."""
         return self._embedder is None or not self._cuts_by_meaning(self._embedder)

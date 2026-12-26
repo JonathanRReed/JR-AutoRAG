@@ -356,15 +356,26 @@ class IngestPipeline:
         # so the text as stored is scanned too. The stored result is the union.
         directive_scan = combine_scans(directive_scan, scan_document_text(stored_text, title, markdown_upload))
 
-        # Run indexing in a shared background worker to keep API responsive
-        def do_build() -> None:
+        def do_build(*, inline: bool = False) -> bool:
+            """Return False if the index worker needs to take over."""
             try:
-                with _INDEX_LOCK:
+                # Only one replacement waits for a running build. The rest join new files in the worker.
+                if not _INDEX_LOCK.acquire(blocking=not inline):
+                    return False
+                try:
                     # A retention purge deletes under this lock. A build queued
                     # before it must not put the deleted document back.
-                    if not self._current(doc):
-                        return
-                    self._retrieval.index_documents([doc], vectors=False)
+                    if (replacing and self._retrieval.closed) or not self._current(doc):
+                        return True
+                    if replacing and not sync:
+                        if not self._retrieval.publish_replacement(doc, inline=inline):
+                            return False
+                    else:
+                        self._retrieval.index_documents([doc], vectors=False)
+                finally:
+                    _INDEX_LOCK.release()
+                if replacing and self._retrieval.closed:
+                    return True
                 try:
                     self._publish_passages()
                 except Exception:
@@ -373,7 +384,7 @@ class IngestPipeline:
                     self._update_stored_metadata(doc, {"processing_status": SEARCHABLE})
                 with self._reading_lock:
                     if not self._current(doc):
-                        return
+                        return True
                     self._reading[doc.id] = doc
                 if self._retrieval.has_vectors(doc.id):  # The reader may have finished during the status write.
                     self._mark_ready(doc)
@@ -384,6 +395,7 @@ class IngestPipeline:
                     "processing_status": "error",
                     "processing_error": str(exc),
                 })
+            return True
 
         # Keep the gap between storing a replacement and publishing its words out of search.
         replacing = on_duplicate == "replace" and getattr(self._retrieval, "can_publish_words", False)
@@ -397,9 +409,9 @@ class IngestPipeline:
             self._persist_langextract_artifact(doc.id, title, langextract_result, doc)
             self._log_langextract_audit(doc.id, title, langextract_result)
 
-            if sync or replacing:
+            if sync:
                 do_build()
-            else:
+            elif not replacing or not do_build(inline=True):
                 _INDEX_EXECUTOR.submit(do_build)
         if sync and self._reading.get(doc.id) is doc:
             self._read()

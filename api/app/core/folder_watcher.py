@@ -1428,7 +1428,7 @@ class FolderWatcher:
                 f"saved {datetime.fromtimestamp(candidate.mtime_ns / 1e9):%Y-%m-%d %H:%M}",
                 "file_bytes_sha256": file_sha256,
             },
-            sync=True,
+            sync=not replaces,
             on_duplicate="replace" if replaces else "reject",
             before_store=set_access_rule,
         )

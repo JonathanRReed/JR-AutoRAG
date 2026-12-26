@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Replacing files during a rebuild
+
+You can keep browsing the Library while the index rebuilds. The Library saves the new text and shows the file as processing until search catches up.
+
 ### Darkline reads single-page PDFs faster
 
 Darkline now reads a single page in one process. On 422 one-page PDFs from the olmOCR practice set, the median time over three runs fell from 40.5 to 24.8 seconds. Long files gained less. One 600-page PDF took 15.3 seconds instead of 18.1. The text stayed the same.
