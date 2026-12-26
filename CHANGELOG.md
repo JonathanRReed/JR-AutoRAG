@@ -17,6 +17,7 @@ A long list, a form or a text without spaces became a single passage of any leng
 
 - **Sentences end in every alphabet.** A document in one of these languages is now cut into passages as an English one is. A file uploaded before gets this after **Clear All Caches**.
 - **A passage has a longest length.** A sentence or paragraph over four times the chosen passage length is cut between paragraphs, lines or words.
+- **Cutting a text takes little memory,** also when it is almost nothing but full stops, spaces or empty lines.
 - **The limit also holds in the tokens of the search model.** If a passage is still too long for the model, because you chose very long passages or a model that reads little, it is cut smaller.
 - **A library that lost its search by meaning this way gets it back** when the app starts. Its passages are cut again once.
 - **If the search model can't read the stored documents, the app says so,** also when something else is the reason, such as too little memory. Until now a failing model could leave the library empty and every question with an error; search by words now goes on.
