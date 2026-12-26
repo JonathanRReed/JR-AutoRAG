@@ -985,7 +985,7 @@ class IngestPipeline:
         if pdf_pages is not None:
             pdf_pages.extend(pages)
 
-        if any("darkline" in page.engine.split(",") for page in pages):
+        if any({"darkline", "darkline-scan"}.intersection(page.engine.split(",")) for page in pages):
             text = "\n\n".join(page.text for page in pages if page.text)
         else:
             text = "\n".join(page.text for page in pages)
@@ -1011,7 +1011,7 @@ class IngestPipeline:
         elif ocr_policy == OCRPolicy.HYBRID:
             method = "hybrid_ocr"
         else:
-            method = "dedicated_ocr" if "tesseract" in engines else "vision_model"
+            method = "dedicated_ocr" if {"tesseract", "darkline-scan"} & set(engines) else "vision_model"
 
         details = self._build_extraction_metadata(
             extraction_method=method,
@@ -1293,6 +1293,7 @@ class IngestPipeline:
         if cfg is None:
             return type("FallbackOCRSettings", (), {
                 "policy": self._resolve_ocr_policy(metadata),
+                "scan_reader": "tesseract",
                 "extractable_text_threshold": 0.65,
                 "min_characters": 80,
                 "allow_cloud_fallback": False,

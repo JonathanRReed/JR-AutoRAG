@@ -6,6 +6,15 @@
 
 The app used random file IDs to choose which files to check for missing details. It now uses search rank, then the file title, position and text to break ties. Selected sentences no longer include their internal IDs. With recency off, a question that finds nothing gets overviews in title order.
 
+### Darkline can read scanned pages too, if you want
+
+Tesseract stays the reader of scanned pages. If you use Darkline, **Settings > Read scanned pages with Darkline** now lets it read them instead.
+
+- **You fetch the models yourself.** `bun run pdf:sync --scans` gets them: PaddlePaddle's PP-OCR, Apache-2.0, 46 MB, each file checked against its SHA-256. The app never downloads them, and reads everything on your computer.
+- **Better on clean scans, not on old ones.** On practice pages from the public olmOCR-bench, 138 of 210 checks pass on scans of modern documents, against 90 with Tesseract. On old scans it is 70 of 267 against 72.
+- **It is slower.** On a computer with two processors most pages took 11 to 52 seconds, against 5 to 28 with Tesseract, and it needs about 1.3 GB of memory while it reads. If a long file would not be finished in time, Tesseract reads the pages that are left.
+- **Tesseract stays behind it.** It takes a page that Darkline can't read, and every page while the models are missing or changed.
+
 ### PDF forms keep more of their answers
 
 Darkline sometimes skipped a number printed below a label such as "Seats requested". When the PDF's text layer shows a missing answer, the app can now use that text for the page. A column of numbers does not trigger the switch.
