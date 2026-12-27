@@ -8,6 +8,12 @@ The assistant now looks for units above a table and in its headings. The answer 
 
 New uploads record where a long table splits. On older uploads, a repeated heading alone won't carry a scale over to the next part.
 
+### The model reads whole passages
+
+With compression off, the assistant only saw up to three sentences from each passage it found, cut at 200 letters. A total or a table row could be missing even though the search had found the right page. It now sees up to 1,800 letters per passage, with the same limit on the whole prompt as before.
+
+Tables that name their unit in a line below, such as "in thousands", now carry that unit too.
+
 ### When a passage answers a different question
 
 The app now asks the model to check who did what, where and when before answering. If the documents cover a different case, the model should say which detail is missing and cite what it found.

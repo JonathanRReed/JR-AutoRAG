@@ -116,25 +116,6 @@ def _blocks(text: str) -> Iterator[tuple[int, int, list[str]]]:
         yield start, end, rows
 
 
-def contains_table(text: str) -> bool:
-    """Two aligned rows, or a Markdown header and its rule."""
-    if "|" not in text and "\t" not in text:
-        return False
-    for _, _, rows in _blocks(text):
-        if len(rows) < 2:
-            continue
-        if _is_table_header_pair(*rows[:2]):
-            return True
-        head, data = map(_cells, rows[:2])
-        if len(head) < 2 or len(head) != len(data):
-            continue
-        if all(row.strip().startswith("|") and row.strip().endswith("|") for row in rows[:2]):
-            return True
-        if any(_NUMBER.match(cell.strip()) for cell in data):
-            return True
-    return False
-
-
 def _unit_below(text: str, start: int, end: int, *, last: bool, redact: Callable[[str], str]) -> str:
     """A unit declared under a table. The last line before another table is that table's caption."""
     lines = [line.strip() for line in text[start:min(end, start + 1024)].split("\n")]

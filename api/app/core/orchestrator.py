@@ -3277,7 +3277,6 @@ class Orchestrator:
 
         # Adjacent-span auto-merge right before cohort poisoning guard and compression.
         adjacent_chunks_merged = 0
-        merged_chunk_ids: set[str] = set()
         max_merged_chars = int(getattr(cfg_retrieval, "max_merged_chars", 1800))
         if chunks and bool(getattr(cfg_retrieval, "merge_adjacent_chunks", True)):
             merge_fn = merge_adjacent_evidence_chunks
@@ -3289,10 +3288,6 @@ class Orchestrator:
                 except ImportError:
                     merge_fn = None
             if merge_fn is not None:
-                before_spans = {
-                    c.id: (c.start_char, c.end_char, len(c.snippet))
-                    for c in chunks
-                }
                 max_merge_gap_chars = int(getattr(cfg_retrieval, "max_merge_gap_chars", 80))
                 merge_kwargs: dict[str, Any] = {}
                 if _accepts_kwarg(merge_fn, "max_merged_chars"):
@@ -3315,10 +3310,6 @@ class Orchestrator:
                         adjacent_chunks_merged = max(0, len(chunks) - len(merged_chunks))
                     chunks = order_by_trust(list(merged_chunks))
                     if adjacent_chunks_merged > 0:
-                        for c in chunks:
-                            prev = before_spans.get(c.id)
-                            if prev is None or (c.start_char, c.end_char, len(c.snippet)) != prev:
-                                merged_chunk_ids.add(c.id)
                         redactor.register_chunks(chunks)
         retrieval_details["adjacent_chunks_merged"] = adjacent_chunks_merged
 

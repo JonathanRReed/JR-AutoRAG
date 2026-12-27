@@ -304,14 +304,6 @@ def test_redaction_precedes_unit_recognition_and_preserves_source_offsets():
     assert note == "column 3 only: %"
 
 
-def test_incidental_separators_are_not_tables():
-    from app.core.table_units import contains_table
-
-    assert not contains_table("I used A | B in the search.\nThe example was C | D in the help text.")
-    assert not contains_table("\tFirst paragraph.\n\tSecond paragraph.")
-    assert contains_table("Dock | Fee\nMain | 80")
-    assert contains_table("Dock\tFee\nMain\t80")
-
 
 def test_parenthesized_exception():
     from app.core.table_units import table_units
