@@ -29,6 +29,7 @@ _UNIT = re.compile(
 _ROW = re.compile(r"^[^\n]*[|\t][^\n]*", re.M)
 _NUMBER = re.compile(r"^[(+\-−$€£¥₹ ]*\d")
 _YEAR_LABEL = re.compile(r"\s*\d{4}\s*[(\[]")
+_PER = re.compile(r"(?:\b(?:per|each|every)|/)\s*(?:an?\b|one\b|[\d.,]+)?$", re.I)
 _DECLARATION = re.compile(r"(?:(?:all|tabular)\s+)?(?:amounts|figures|values|units)(?:\s+are)?(?:\s+in)?\s*:?", re.I)
 
 
@@ -36,6 +37,11 @@ _DECLARATION = re.compile(r"(?:(?:all|tabular)\s+)?(?:amounts|figures|values|uni
 _REACH = 50_000
 _BUDGET = 1_000_000
 _MAX_ROW = 10_000
+
+
+def _starts_table(row: str, rule: str) -> bool:
+    """A heading and its rule inside running rows. A row of single dashes only holds missing values."""
+    return _is_table_header_pair(row, rule) and all(cell.count("-") >= 3 for cell in _cells(rule))
 
 
 def _unit(label: str, *, header: bool) -> tuple[str, bool]:
@@ -49,6 +55,8 @@ def _unit(label: str, *, header: bool) -> tuple[str, bool]:
     if not match or len(label) > 512 or "@" in label or "_REDACTED]" in label:
         return "", False
     before = label[:match.start()].rstrip()
+    if _PER.search(before):
+        return "", False  # "Cost per thousand" is a rate
     after = label[match.end():].rstrip()
     if before.endswith(("(", "[")):
         closer = ")" if before.endswith("(") else "]"
@@ -84,7 +92,7 @@ def _cells(row: str) -> list[str]:
 def _header_units(rows: list[str]) -> list[str]:
     notes = []
     for index, row in enumerate(rows):
-        if index and _is_table_header_pair(rows[index - 1], row):
+        if index and _is_table_header_pair(rows[index - 1], row) and (index == 1 or _starts_table(rows[index - 1], row)):
             break
         cells = _cells(row)
         if index and cells[0].strip() and not _unit(cells[0], header=False)[0]:
@@ -115,7 +123,7 @@ def _blocks(text: str, start: int, end: int) -> Iterator[tuple[int, int, list[st
             line, following = following, next(lines, None)
             if not line or line.start() != end + 1:
                 break
-            if following and following.start() == line.end() + 1 and _is_table_header_pair(line.group(), following.group()):
+            if following and following.start() == line.end() + 1 and _starts_table(line.group(), following.group()):
                 break
         yield start, end, rows
 
@@ -188,6 +196,7 @@ def add_table_units(
     """Annotate only the prompt copies of screened passages, including isolated row hits."""
     by_id = {chunk.id: chunk for chunk in chunks}
     documents: dict[str, tuple[str, set[int]]] = {}
+    found: dict[tuple[str, int, int], list[tuple[int, int, str]]] = {}
     budget = _BUDGET
     for passage in passages:
         chunk = by_id.get(passage["chunk_id"])
@@ -208,10 +217,15 @@ def add_table_units(
         text, continuations = documents[chunk.doc_id]
         if start < 0 or end > len(text) or text[start:end] != original:
             continue
-        budget -= min(start, _REACH) + end - start
-        if budget < 0:
-            break
-        tables = table_units(text, continuations, redact=redact, around=(start, end))
+        # A preview and its longer copy share one reading.
+        place = (chunk.doc_id, start, end)
+        if place not in found:
+            cost = min(start, _REACH) + end - start
+            if cost > budget:
+                continue
+            budget -= cost
+            found[place] = table_units(text, continuations, redact=redact, around=(start, end))
+        tables = found[place]
         if not tables:
             continue
         body = passage["body"]
