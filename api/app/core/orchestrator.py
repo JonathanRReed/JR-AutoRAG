@@ -1614,7 +1614,7 @@ class Orchestrator:
         report = current_screening_report()
         payload = {
             "comparison_refill_version": 3,
-            "passage_selection_version": 2,
+            "passage_selection_version": 3,
             "nli": semantic_evidence.model_revision(),
             "document_ids": document_ids or [],
             "cache_scope": cache_scope or "",
@@ -3508,7 +3508,7 @@ class Orchestrator:
                     "trust_level": chunk.trust_level,
                     "body": chunk.snippet[:shown],
                 })
-            add_table_units(passages, added, self._source_screener)
+            add_table_units(passages, added, self._source_screener, redact=redactor.text)
             return render_evidence_block(
                 passages,
                 evidence_boundary,
@@ -3588,7 +3588,7 @@ class Orchestrator:
             numbered_ids = {chunk.id for chunk in numbered}
             ordered_chunks = numbered + [chunk for chunk in chunk_list if chunk.id not in numbered_ids]
             if self._provider is not None:
-                add_table_units(passages, numbered, self._source_screener)
+                add_table_units(passages, numbered, self._source_screener, redact=redactor.text)
             context_text = render_evidence_block(
                 passages,
                 evidence_boundary,
