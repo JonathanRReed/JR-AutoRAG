@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### No more sudden end on Apple computers
+
+One question can start several searches at the same time. On a Mac, their use of the graphics chip could end the whole app without a message. The search models now take turns there. Other computers work as before.
+
 ### Finding names and dates in a selected document
 
 When you search one document with Bekko and Ettin, the reranker now also reads the document's opening passage, even if it lacks the search terms. It takes the last spot in a full list of candidates.
