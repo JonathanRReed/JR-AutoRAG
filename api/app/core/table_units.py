@@ -14,7 +14,13 @@ if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
     from .source_screening import SourceScreener
 
-_CURRENCY = r"(?:[$€£¥₹]|\b(?:USD|EUR|GBP|CAD|AUD|JPY|CNY|INR|CHF|dollars?|euros?|pounds?))"
+_CURRENCY = (
+    r"(?:[$€£¥₹]|\b(?:"
+    r"(?:(?:U\.?S\.?|United States|American|Canadian|Australian|New Zealand|Singapore|Hong Kong)\s+)?dollars?"
+    r"|euros?|(?:British\s+)?pounds?(?:\s+sterling)?|(?:Swiss\s+)?francs?"
+    r"|(?:Japanese\s+)?yen|(?:Chinese\s+)?yuan|(?:Indian\s+)?rupees?"
+    r")\b|\b(?:USD|EUR|GBP|CAD|AUD|JPY|CNY|INR|CHF))"
+)
 _SCALE = r"(?:thousands?|millions?|billions?|trillions?)\b"
 _UNIT = re.compile(
     rf"{_CURRENCY}(?:\s*(?:(?:in\s+)?{_SCALE}|(?:bn|[mk])\b))?|\b(?:in\s+)?{_SCALE}(?:\s+of\s+{_CURRENCY})?|%|\bpercent(?:age)?\b",
@@ -31,6 +37,7 @@ def _unit(label: str, *, header: bool) -> tuple[str, bool]:
     label = label.strip(" *\r")
     if label.endswith(("...", "…")):
         return "", False
+    sentence_end = label.endswith((".", "?", "!"))
     label = label.removesuffix(":").removesuffix(".").strip()
     match = _UNIT.search(label)
     if not match or len(label) > 512 or "@" in label or "_REDACTED]" in label:
@@ -42,6 +49,8 @@ def _unit(label: str, *, header: bool) -> tuple[str, bool]:
         if not after.endswith(closer):
             return "", False
         before, after = before[:-1].rstrip(), after[:-1].rstrip()
+        if not header and before and sentence_end:
+            return "", False
     elif not header and before and not _DECLARATION.fullmatch(before):
         return "", False
 

@@ -222,15 +222,17 @@ def test_same_markdown_head_does_not_continue_a_table_without_a_recorded_split(s
     assert text[start:end] == first.split("\n", 1)[1] and note == "in millions"
 
 
-def test_adjacent_tables_stay_separate_when_ingested():
+def test_adjacent_tables_have_separate_units_in_one_stored_passage():
     from app.core.passages import table_spans
     from app.core.table_units import table_units
 
     first = "| Cost ($) | Count |\n|---|---|\n| 9 | 1 |"
     second = "| Growth (%) | Year |\n|---|---|\n| 3 | 2022 |"
     text = f"{first}\n{second}"
-    assert [text[a:b] for a, b in table_spans(text, 0, len(text))] == [first, second]
-    assert [note for _, _, note in table_units(text)] == ["column 1 only: $", "column 1 only: %"]
+    assert table_spans(text, 0, len(text)) == [(0, len(text))]
+    scopes = table_units(text)
+    assert [text[a:b] for a, b, _ in scopes] == [first, second]
+    assert [note for _, _, note in scopes] == ["column 1 only: $", "column 1 only: %"]
 
 
 @pytest.mark.parametrize("head", ["| | Rent ($) | Growth (%) |", "| | Rent ($) | Growth (%)", "|| Rent ($) | Growth (%) |"])
@@ -341,3 +343,56 @@ def test_a_long_exception_is_skipped_instead_of_cut_short_to_fit_the_prompt(tmp_
     assert 11920 < len(result) <= 12000
     assert "EPS | 1.22" in result and "millions" not in result
     store.close()
+
+
+def test_recording_splits_preserves_stored_text_and_passage_places():
+    # Uploads on bd81528 keep the dash row and adjacent tables in the same passage.
+    head = "| Item | Amount |\n|---|---|\n"
+    dash = head + "| A | 2 |\n| - | - |"
+    other = "| Fee | Tax |\n|---|---|\n| 2 | 5 |"
+    rows = [f"| B | {n} |" for n in range(45)]
+    long = "\n".join([dash, *rows])
+    first = "\n".join([dash, *rows[:33]])
+    rest = head + "\n".join(rows[33:])
+    for source, expected, splits in [
+        (dash, [dash], []),
+        (dash + "\n" + other, [dash + "\n" + other], []),
+        (long, [first, rest], [410]),
+        ("\n\n".join([long, other, long]), [first, rest, other, first, rest], [410, 1008]),
+    ]:
+        positions = []
+        stored = repeat_table_heads(f"Report\n\n{source}\n\nClosing paragraph.", 400, continuations=positions)
+        pieces = ["Report", *expected, "Closing paragraph."]
+        assert stored == "\n\n".join(pieces)
+        assert positions == splits
+        doc = Document("d", "Report", stored, {"stored_as_read": "true"})
+        chunks = cut_passages(doc, get_chunker("fixed", target_size=200, overlap=0), 200)
+        start = 0
+        for index, (piece, chunk) in enumerate(zip(pieces, chunks, strict=True)):
+            end = start + len(piece)
+            assert (chunk.index, chunk.start_char, chunk.end_char, chunk.text) == (index, start, end, piece)
+            start = end + 2
+
+
+@pytest.mark.parametrize("currency", [
+    "US dollars", "U.S. dollars", "Canadian dollars", "Australian dollars", "British pounds",
+    "pounds sterling", "Swiss francs", "Japanese yen", "Chinese yuan", "Indian rupees", "euros",
+])
+def test_named_currency_after_the_scale(currency):
+    from app.core.table_units import table_units
+
+    label = f"In millions of {currency}"
+    text = f"{label}\nItem | Value\nLease | 72"
+    assert [note for _, _, note in table_units(text)] == [label]
+
+
+@pytest.mark.parametrize("sentence", [
+    "We report sales (in millions).", "The team reported its expenses (in thousands).",
+    "Did revenues increase (in dollars)?", "Sales rose last year (in millions)!",
+])
+def test_prose_with_a_parenthesized_amount_is_not_a_caption(sentence):
+    from app.core.table_units import table_units
+
+    rows = "\nItem | Value\nLease | 72"
+    assert not table_units(sentence + rows)
+    assert table_units("Balance sheet (in thousands)" + rows)[0][2] == "in thousands"
