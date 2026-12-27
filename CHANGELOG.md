@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Units in table answers
+
+The assistant now looks for units above a table and in its headings. The answer prompt asks it to include the scale with each amount and respect exceptions such as earnings per share.
+
+New uploads record where a long table splits. On older uploads, a repeated heading alone won't carry a scale over to the next part.
+
 ### No more sudden end on Apple computers
 
 One question can start several searches at the same time. On a Mac, their use of the graphics chip could end the whole app without a message. The search models now take turns there. Other computers work as before.

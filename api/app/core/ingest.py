@@ -342,7 +342,11 @@ class IngestPipeline:
         meta["content_hash"] = content_hash
 
         target, chunker = self._chunker()
-        stored_text = repeat_table_heads(augmented_text, table_length(target))
+        continuations: list[int] = []
+        stored_text = repeat_table_heads(augmented_text, table_length(target), continuations=continuations)
+        meta.pop("table_continuations", None)
+        if continuations:
+            meta["table_continuations"] = ",".join(map(str, continuations))
         meta[STORED_AS_READ] = "true"
         # As the index will cut it, unless the search model also has a say in where passages end.
         chunks = cut_passages(Document("", title, stored_text, meta), chunker, target)
