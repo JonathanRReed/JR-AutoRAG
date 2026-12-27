@@ -89,6 +89,51 @@ async def test_unknown_scope_does_not_fall_back_to_other_documents(make_engine):
     assert await engine.query("Orion launch", document_ids=["missing"]) == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("light", [True, False])
+async def test_single_document_reranker_can_find_the_opening_without_more_candidates(make_engine, light):
+    opening = "Northwind and Alpine agreed to the following terms. " * 6
+    sections = [f"Section {n}. " + "Payment is due in April. " * 12 for n in range(4)]
+    engine, docs = make_engine([
+        ("Other", "An unrelated document.", {}),
+        ("Agreement", "\n\n".join([opening, *sections]), {}),
+    ], rerank_top_k=2)
+    scope = [docs[1].id]
+    original = await engine.query("payment", top_k=2, document_ids=scope)
+    assert len(original) == 2 and all("Payment" in hit.chunk_text for hit in original)
+
+    class Reranker:
+        def predict(self, pairs):
+            self.pairs = pairs
+            return [float(text.endswith(opening.strip())) for _, text in pairs]
+
+    reranker = Reranker()
+    engine._reranker = reranker
+    engine._config.use_reranking = True
+    default = HybridConfig()
+    engine._config.embedding_model, engine._config.reranker_model = (
+        ("hotchpotch/bekko-embedding-v1-a8m", "cross-encoder/ettin-reranker-32m-v1")
+        if light else (default.embedding_model, default.reranker_model)
+    )
+    engine._cache_manager.clear_all()
+    results = await engine.query("payment", top_k=2, document_ids=scope)
+
+    assert len(reranker.pairs) == 2
+    if not light:
+        assert all("Payment" in text for _, text in reranker.pairs)
+        return
+    assert results[0].chunk_text == opening.strip()
+    assert results[1].chunk_text == original[0].chunk_text
+
+    def fail(pairs):
+        raise RuntimeError("Reranker unavailable")
+
+    reranker.predict = fail
+    engine._cache_manager.clear_all()
+    fallback = await engine.query("payment", top_k=2, document_ids=scope)
+    assert [hit.chunk_id for hit in fallback] == [hit.chunk_id for hit in original]
+
+
 def test_sparse_metadata_boosts_are_ranked_before_top_k(make_engine):
     documents = [
         ("General notes", "orion " * 20, {}),
