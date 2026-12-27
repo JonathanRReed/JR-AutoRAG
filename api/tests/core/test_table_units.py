@@ -225,7 +225,7 @@ def test_ambiguous_caption_gives_no_scale(above):
     assert not table_units(above + "\nFleet | Price\nBlue | 72")
 
 
-@pytest.mark.parametrize("below", ["Table 2 (in millions)", "Schedule B: Rents (in millions)", "Note: Sales in millions."])
+@pytest.mark.parametrize("below", ["Table 2 (in millions)", "Schedule B: Rents (in millions)", "Table IV (in millions)", "Exhibit ii (in millions)", "Note: Sales in millions."])
 def test_no_units_from_below(below):
     from app.core.table_units import table_units
 
@@ -466,4 +466,38 @@ def test_one_question_reads_a_limited_amount_of_text(tmp_path, monkeypatch):
     monkeypatch.setattr(units, "_BUDGET", 2 * len(text))
     units.add_table_units(passages, chunks, SourceScreener(store))
     assert ["millions" in passage["body"] for passage in passages] == [True, True, False, False]
+    store.close()
+
+
+def test_a_row_of_missing_values_does_not_end_the_table():
+    from app.core.table_units import table_units
+
+    text = "Amounts in millions\n| Fleet | Price |\n|---|---|\n| Blue | 2 |\n| - | - |\n| Red | 3 |"
+    [(start, end, note)] = table_units(text)
+    assert text[start:end].endswith("| Red | 3 |") and note == "in millions"
+
+
+@pytest.mark.parametrize("label", ["Cost per thousand", "Price per million", "Rate per $", "Deaths per 100 thousand", "Cost / thousand"])
+def test_a_rate_is_not_a_scale(label):
+    from app.core.table_units import table_units
+
+    assert table_units(f"Item | {label}\nAds | 5") == []
+
+
+def test_the_longer_copy_of_a_passage_keeps_its_unit_when_the_limit_is_reached(tmp_path, monkeypatch):
+    from app.core import table_units as units
+    from app.core.documents import DocumentStore
+    from app.core.gatherer import EvidenceChunk
+    from app.core.source_screening import SourceScreener
+
+    text = "Rent (in millions)\nFleet | Price\n" + "\n".join(f"Ship {i} | {i}" for i in range(40))
+    store = DocumentStore(tmp_path / "docs.db")
+    doc = store.add("Costs", text)
+    start = text.index("Ship 20")
+    chunks = [EvidenceChunk(name, doc.title, text[at:], 1, doc_id=doc.id, start_char=at, end_char=len(text))
+              for name, at in (("first", start), ("second", text.index("Ship 30")))]
+    copies = [{"chunk_id": chunk.id, "body": chunk.snippet[:size]} for size in (20, 9999) for chunk in chunks]
+    monkeypatch.setattr(units, "_BUDGET", len(text))
+    units.add_table_units(copies, chunks, SourceScreener(store))
+    assert ["in millions" in copy["body"] for copy in copies] == [True, False, True, False]
     store.close()
