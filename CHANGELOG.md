@@ -14,6 +14,10 @@ With compression off, the assistant only saw up to three sentences from each pas
 
 Tables that name their unit in a line below, such as "in thousands", now carry that unit too.
 
+### Questions that need two steps
+
+"Which county is the town where someone died in?" needs two searches, and only the first one can start from the question. When the first answer lacks support, the app now searches again with the names it just found and leaves out passages the model has already read. Before, it searched for loose words from its own answer.
+
 ### When a passage answers a different question
 
 The app now asks the model to check who did what, where and when before answering. If the documents cover a different case, the model should say which detail is missing and cite what it found.

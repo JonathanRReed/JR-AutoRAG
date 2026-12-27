@@ -4063,25 +4063,41 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                     "verified_claims": len(contract_result.verified_claims),
                     "unsupported_claims": len(contract_result.unsupported_claims),
                 }
-                redactor.words(contract_details, "suggested_retrievals", contract_result.suggested_retrievals[:3])
+                follow_up = "" if contract_result.pass_threshold else self._evidence_contract.follow_up_query(query, answer, chunks)
+                suggestions = [s for s in (follow_up, *contract_result.suggested_retrievals) if s][:3]
+                redactor.words(contract_details, "suggested_retrievals", suggestions)
                 record_step(self._make_step(contract_step_name, contract_start, contract_start_time, contract_details))
                 if contract_result.pass_threshold or contract_retries >= max_evidence_contract_retries:
                     break
-                suggestions = [s for s in contract_result.suggested_retrievals if s][:3]
                 if not suggestions:
                     break
                 targeted_chunks: list = []
+
+                def is_shown(found: EvidenceChunk, shown: list[EvidenceChunk] = chunks) -> bool:
+                    return any(
+                        chunk.id == found.id or (
+                            chunk.doc_id == found.doc_id and None not in (chunk.start_char, chunk.end_char, found.start_char, found.end_char)
+                            and chunk.start_char <= found.start_char and found.end_char <= chunk.end_char)
+                        for chunk in shown)
+
                 for suggestion in suggestions:
                     try:
                         bundle = await self._gatherer.gather(
                             suggestion,
-                            top_k=4,
+                            top_k=4 + len(chunks) if suggestion == follow_up else 4,
                             document_ids=document_ids,
                             routing_params=routing_params,
                         )
-                        targeted_chunks.extend(bundle.chunks)
                     except Exception:
                         continue
+                    if suggestion != follow_up:
+                        targeted_chunks.extend(bundle.chunks)
+                        continue
+                    # The passages that gave the names come up again. Only others can hold the next step.
+                    found = [chunk for chunk in bundle.chunks if not is_shown(chunk)][:4]
+                    if found:
+                        targeted_chunks = [dataclasses.replace(chunk, retrieval_rank=rank) for rank, chunk in enumerate(found, 1)]
+                        break
                 if not targeted_chunks:
                     break
                 redactor.register_chunks(targeted_chunks)

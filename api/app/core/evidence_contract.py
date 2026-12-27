@@ -83,6 +83,8 @@ class EvidenceContract:
         re.IGNORECASE,
     )
 
+    _NAME_RE = re.compile(r"[^\W_]+")
+
     def __init__(self, min_coverage: float = 0.7, min_overlap: float = 0.3):
         """Initialize evidence contract.
 
@@ -268,6 +270,20 @@ class EvidenceContract:
             pass_threshold=coverage >= self.min_coverage,
             suggested_retrievals=suggestions,
         )
+
+    def follow_up_query(self, question: str, answer: str, chunks: list[EvidenceChunk]) -> str:
+        """The question with the names the draft took from the passages, or nothing without a new name.
+
+        The first search can only know the words of the question. "Which county is the town where X died in?"
+        needs the name of the town, and the draft has just found it.
+        """
+        for _, marker in self._citation_verifier.extract_citations(answer):
+            answer = answer.replace(marker, " ")
+        known = {word.casefold() for word in self._NAME_RE.findall(question)} | self.STOPWORDS
+        shown = {word for chunk in chunks for word in self._NAME_RE.findall(chunk.snippet)}
+        names = [word for word in dict.fromkeys(self._NAME_RE.findall(answer))
+                 if len(word) > 2 and word[0].isupper() and word in shown and word.casefold() not in known]
+        return f"{question} {' '.join(names[:8])}" if names else ""
 
     def _generate_retrieval_suggestions(
         self,
