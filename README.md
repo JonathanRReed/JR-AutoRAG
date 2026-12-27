@@ -22,12 +22,12 @@ bun run doctor
 bun run dev:all
 ```
 
-**Light engine.** It took under 0.8 GB for the same files and a third of the time, without PyTorch. It finds the right passage slightly less often: among the first ten results for 94 of 100 public test questions, against 96. The texts were placed straight in the library for that test, not uploaded as files.
+**Light engine.** Choose Bekko a8m with Ettin 32M to run without PyTorch. Bekko a25m remains available. [See how the two setups compared](#light-engine-results).
 
 ```bash
 bun install
 bun run api:sync
-bun run models:get hotchpotch/bekko-embedding-v1-a25m cross-encoder/ettin-reranker-32m-v1
+bun run models:get hotchpotch/bekko-embedding-v1-a8m cross-encoder/ettin-reranker-32m-v1
 bun run doctor
 bun run dev:all
 ```
@@ -66,6 +66,22 @@ For another frontend port:
 ```bash
 PORT=3001 BUN_PUBLIC_BROWSER_API_BASE_URL=http://127.0.0.1:8000 bun --hot src/index.ts
 ```
+
+### Light engine results
+
+On Linux with two processors, the new light setup took about a third of the time to add 5,658 files, down from 6,408 to 1,937 seconds. In three runs with 200 SciFact abstracts, median peak memory while adding files fell about 38%, from 704 to 435 MB.
+
+Search quality was a tie across 1,551 fresh questions. The table shows nDCG@10, which gives more credit when the right passage appears earlier. The score fell on TAT-QA and QASPER and rose on the other three sets. Each 95% confidence interval for the change included zero.
+
+| Confirmation set | Questions | Previous setup | New setup |
+| --- | ---: | ---: | ---: |
+| TAT-QA | 400 | 0.953 | 0.950 |
+| QASPER | 301 | 0.290 | 0.273 |
+| CUAD | 400 | 0.361 | 0.382 |
+| SQuAD2 | 150 | 0.902 | 0.921 |
+| MuSiQue | 300 | 0.714 | 0.721 |
+
+Both setups used Ettin 32M with a pool of 20 passages. The new setup switched from Bekko a25m to a8m, gave priority to the first ten matches from each search and halved the batch size to 1,024 tokens. The test measured all three changes together. Ettin trained on SQuAD, so scores on SQuAD2 and MuSiQue, which draws partly on SQuAD, may be optimistic.
 
 ## Ask a document question
 

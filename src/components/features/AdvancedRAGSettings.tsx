@@ -328,7 +328,7 @@ export function AdvancedRAGSettings({
                                         Each model has to be downloaded first. The light ones need nothing else, and the others also need the optional PyTorch packages. Switching models rebuilds the index, and Qwen3 4B needs significantly more RAM.
                                     </p>
                                     <p className="text-xs leading-relaxed text-muted-foreground">
-                                        Bekko a25m with the Ettin 32M reranker uses about a seventh of the memory of the default models while indexing and takes a third of the time. It finds the right passage slightly less often.
+                                        For a light setup, choose Bekko a8m with Ettin 32M.
                                     </p>
                                 </div>
                                 <div className="space-y-1.5">

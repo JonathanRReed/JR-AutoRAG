@@ -71,6 +71,10 @@ Tesseract stays the reader of scanned pages. If you use Darkline, **Settings > R
 
 Darkline sometimes skipped a number printed below a label such as "Seats requested". When the PDF's text layer shows a missing answer, the app can now use that text for the page. A column of numbers does not trigger the switch.
 
+### Recommended light models
+
+We now recommend Bekko a8m with Ettin 32M. [The comparison](README.md#light-engine-results) covers search quality, indexing time and memory use. Your saved models and index stay as they are. You can still choose a25m.
+
 ### The light search model Bekko a25m needs less memory
 
 It now keeps the rules for cutting text into tokens as numbers instead of strings. The results stay the same. On an Apple silicon Mac with the Ettin 32M reranker, the most memory the app used fell from 817 to 537 MB while adding 200 SciFact abstracts, and from 785 to 503 MB while answering 40 questions (middle of three runs each). The search model was ready 0.3 seconds later in an empty library.
@@ -173,7 +177,6 @@ This applies to typed pages read with the optional Darkline reader. Where Darkli
 
 - **Search can run without PyTorch.** Settings offers small embedding models (Bekko a8m and a25m, Granite 97M) and rerankers (Ettin, English only) that run on ONNX Runtime. Their files are pinned by revision, size and SHA-256 and checked before they are loaded. The settings still start with EmbeddingGemma 2 and the MiniLM reranker, and saved choices stay as they are.
 - **A new install searches by keywords only until a search model has been fetched.** `bun run api:sync` alone is no longer enough. For the engine people had before, run `bun run api:sync:ml` and then `bun run models:get`. For the light engine, `bun run api:sync` is enough: fetch the light models, then choose them in Settings. `bun run doctor` says when the search model is not ready, with the command to run.
-- **The small models need far less, and find slightly less.** Bekko a25m with Ettin 32M used about a seventh of the memory of the default models and a third of the time to index 200 short files on a Mac. The right passage was among the first ten results for 94 of 100 questions, against 96 with the default models (four public question sets, 728 questions, with the texts placed straight in the library instead of uploaded). A question took about as long as before.
 - **On upgrade: PyTorch, Docling and Sentence Transformers moved to `bun run api:sync:ml`.** `bun run api:sync` no longer installs them, and does not remove them if they are there. The Docker image has never had them. Without them the app reads PDF, Word, Excel, PowerPoint, email, web page, Markdown and text files with its own readers, and refuses old `.doc` files and pictures with the command to run.
 - **A larger light reranker is a choice too.** Ettin 68M (74 MB, English) reads the found passages more slowly than Ettin 32M. Set **Rerank Pool** to 50 with it, the number it was tested with. In one round on a busy Mac a question then took 3.3 seconds instead of 1.4. Nothing changes unless you choose it.
 - **Settings say what a search model still needs** ("not downloaded", "needs the optional PyTorch packages") and which of the two models a note is about.
