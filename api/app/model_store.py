@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import hashlib
 import importlib.util
 import json
@@ -527,12 +528,38 @@ LOAD_LOCK = threading.RLock()
 _loaded: weakref.WeakValueDictionary[tuple, Any] = weakref.WeakValueDictionary()
 
 
+_APPLE_GPU_TURN = threading.RLock()
+
+
+def take_turns_on_apple_gpu(model: Any) -> Any:
+    """The model, with one call at a time on an Apple GPU, over all models. Other devices stay as they are.
+
+    One question can search from several threads. PyTorch then changes the same table of GPU programs from each of
+    them, and the whole app ends without a message.
+    """
+    if not str(getattr(model, "device", "")).startswith("mps") or getattr(model, "_takes_turns", False):
+        return model
+
+    def in_turn(call: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(call)
+        def wait_then_call(*args: Any, **options: Any) -> Any:
+            with _APPLE_GPU_TURN:
+                return call(*args, **options)
+        return wait_then_call
+
+    for name in ("encode", "predict"):
+        if hasattr(model, name):
+            setattr(model, name, in_turn(getattr(model, name)))
+    model._takes_turns = True
+    return model
+
+
 def shared_model(key: tuple, load: Callable[[], Any]) -> Any:
     """The model already in use under this key, or a newly loaded one."""
     with LOAD_LOCK:
         model = _loaded.get(key)
         if model is None:
-            model = load()
+            model = take_turns_on_apple_gpu(load())
             try:
                 _loaded[key] = model
             except TypeError:
