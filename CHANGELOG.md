@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Smaller batches for light models
+
+Light models now process up to 1,024 tokens per batch instead of 2,048. Existing indexes still work without a rebuild.
+
 ### Bekko a8m uses less memory
 
 Bekko a8m now stores token rules as numbers, just like a25m. Both models reuse repeated words within a batch.

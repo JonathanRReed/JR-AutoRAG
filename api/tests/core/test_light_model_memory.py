@@ -25,11 +25,11 @@ def test_no_batch_takes_more_memory_than_one_long_text():
 
 def test_long_texts_get_a_batch_of_their_own_and_short_ones_share():
     assert [len(batch) for batch in _batches([1024] * 3)] == [1, 1, 1]
-    assert [len(batch) for batch in _batches([100] * 40)] == [20, 20]
+    assert [len(batch) for batch in _batches([100] * 40)] == [10, 10, 10, 10]
 
 
 def test_a_reranker_groups_its_texts_by_tokens_alone():
-    assert [len(batch) for batch in _batches([512] * 8, OnnxReranker)] == [4, 4]
+    assert [len(batch) for batch in _batches([512] * 8, OnnxReranker)] == [2, 2, 2, 2]
 
 
 def test_every_model_uses_the_same_threads(monkeypatch):
