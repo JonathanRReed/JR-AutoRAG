@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from .document_parser import _is_table_header_pair
 from .documents import content_sha256
+from .evidence_framing import render_evidence_block
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -27,9 +28,12 @@ _DECLARATION = re.compile(r"(?:(?:all|tabular)\s+)?(?:amounts|figures|values|uni
 
 def _unit(label: str, *, header: bool) -> tuple[str, bool]:
     """Return a complete declaration and whether it applies to the whole table."""
-    label = label.strip(" *\r").rstrip(":.").strip()
+    label = label.strip(" *\r")
+    if label.endswith(("...", "…")):
+        return "", False
+    label = label.removesuffix(":").removesuffix(".").strip()
     match = _UNIT.search(label)
-    if not match or len(label) > 512 or "@" in label:
+    if not match or len(label) > 512 or "@" in label or "_REDACTED]" in label:
         return "", False
     before = label[:match.start()].rstrip()
     after = label[match.end():].rstrip()
@@ -42,10 +46,14 @@ def _unit(label: str, *, header: bool) -> tuple[str, bool]:
         return "", False
 
     # Retain every word of an exception. An incomplete or ambiguous tail invalidates the scale.
-    if after and (not re.fullmatch(r",?\s*except\s+.+", after, re.I)
-                  or re.search(r"(?:[,;:]|\.\.\.|…|\b(?:and|or|for))$", after, re.I)
-                  or after.count("(") != after.count(")")):
-        return "", False
+    if after:
+        exception = after.lstrip(" ,")
+        if exception.startswith("(") and exception.endswith(")"):
+            exception = exception[1:-1].strip()
+        if (not re.fullmatch(r"except\s+.+", exception, re.I)
+                or re.search(r"(?:[,;:]|\.\.\.|…|\b(?:and|or|for))$", exception, re.I)
+                or exception.count("(") != exception.count(")")):
+            return "", False
     unit = match.group() + after
     return unit, not before or bool(_DECLARATION.fullmatch(before))
 
@@ -64,6 +72,8 @@ def _header_units(rows: list[str]) -> list[str]:
         if index and _is_table_header_pair(rows[index - 1], row):
             break
         cells = _cells(row)
+        if index and cells[0].strip() and not _unit(cells[0], header=False)[0]:
+            break
         if index and any(re.search(r"\d", cell) and not _YEAR_LABEL.match(cell) for cell in cells):
             break
         for col, cell in enumerate(cells, 1):
@@ -97,13 +107,19 @@ def _blocks(text: str) -> Iterator[tuple[int, int, list[str]]]:
 
 def contains_table(text: str) -> bool:
     """Two aligned rows, or a Markdown header and its rule."""
+    if "|" not in text and "\t" not in text:
+        return False
     for _, _, rows in _blocks(text):
         if len(rows) < 2:
             continue
         if _is_table_header_pair(*rows[:2]):
             return True
-        widths = [len(_cells(row)) for row in rows]
-        if widths[0] >= 2 and widths[0] == widths[1]:
+        head, data = map(_cells, rows[:2])
+        if len(head) < 2 or len(head) != len(data):
+            continue
+        if all(row.strip().startswith("|") and row.strip().endswith("|") for row in rows[:2]):
+            return True
+        if any(_NUMBER.match(cell.strip()) for cell in data):
             return True
     return False
 
@@ -170,3 +186,40 @@ def add_table_units(
                 continue
             body = f"{body[:at]}[Table units, context only: {note}]\n{body[at:]}"
         passage["body"] = body
+
+
+def render_table_passages(
+    passages: list[dict], longer: dict[int, dict], chunks: list[EvidenceChunk], screener: SourceScreener | None,
+    boundary: str, *, datamark_unverified: bool, redact: Callable[[str], str],
+) -> str:
+    """Reserve every preview and its label, then add units and expand tables in rank order."""
+    def render(block: list[dict]) -> str:
+        return render_evidence_block(block, boundary, datamark_unverified=datamark_unverified)
+
+    for passage in passages:
+        if "|" in passage["body"] or "\t" in passage["body"]:
+            passage["body"] = redact(passage["body"])
+    base = render(passages)
+    room = 12_000 - len(base)
+    if room <= 0:
+        return base
+
+    chosen = list(passages)
+    if screener is not None:
+        previews = [p.copy() for p in passages]
+        add_table_units([*previews, *longer.values()], chunks, screener, redact=redact)
+        for index, preview in enumerate(previews):
+            if preview == passages[index]:
+                continue
+            cost = len(render([preview])) - len(render([passages[index]]))
+            if cost <= room:
+                chosen[index] = preview
+                room -= cost
+
+    for index, full in longer.items():
+        cost = len(render([full])) - len(render([chosen[index]]))
+        if cost > room:
+            break
+        chosen[index] = full
+        room -= cost
+    return render(chosen) if chosen != passages else base

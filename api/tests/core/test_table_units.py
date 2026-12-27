@@ -241,10 +241,11 @@ def test_empty_first_header_cell_counts(head):
 
 
 @pytest.mark.asyncio
-async def test_only_the_redacted_header_can_supply_a_unit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("compression", [False, True])
+async def test_only_the_redacted_header_can_supply_a_unit(tmp_path, monkeypatch, compression):
     pipeline, provider, _ = build_pipeline(tmp_path, monkeypatch, [
         ("d", "Leases", "| Pier | percent@example.org |\n|---|---|\n| Cove | 91 |")
-    ], chunk_size=400)
+    ], chunk_size=400, compression=compression)
     pipeline._config.data_policy.pii_redaction_required = True
     await ask(pipeline, "How much is the Cove lease?")
     assert provider.generator_calls()
@@ -279,3 +280,64 @@ async def test_table_growth_uses_only_the_room_left_after_all_previews(tmp_path,
             assert 0 < len(expanded) < 20 and expanded == list(range(len(expanded)))
         else:
             assert not expanded
+
+
+def test_incomplete_exceptions_cannot_supply_a_scale():
+    from app.core.table_units import table_units
+
+    for exception in ("except employees...", "except ratios and", "except ratios…", "except (share data"):
+        assert not table_units(f"USD in thousands, {exception}\nFleet | Price\nBlue | 72")
+
+
+def test_redaction_precedes_unit_recognition_and_preserves_source_offsets():
+    from app.core.table_units import table_units
+
+    text = "Amounts in thousands\n| Pier | Fee (USD) | Growth (%) |\n|---|---|---|\n| Cove | 12 | 3 |"
+
+    def redact(line):
+        return line.replace("thousands", "removed").replace("USD", "removed")
+
+    (start, end, note), = table_units(text, redact=redact)
+    assert text[start:end] == text.split("\n", 1)[1]
+    assert note == "column 3 only: %"
+
+
+def test_incidental_separators_are_not_tables():
+    from app.core.table_units import contains_table
+
+    assert not contains_table("I used A | B in the search.\nThe example was C | D in the help text.")
+    assert not contains_table("\tFirst paragraph.\n\tSecond paragraph.")
+    assert contains_table("Dock | Fee\nMain | 80")
+    assert contains_table("Dock\tFee\nMain\t80")
+
+
+def test_parenthesized_exception():
+    from app.core.table_units import table_units
+
+    label = "USD in millions (except earnings per share)"
+    assert table_units(label + "\nItem | Amount\nEPS | 1.22")[0][2] == label
+
+
+def test_currency_data_rows_do_not_define_units():
+    from app.core.table_units import table_units
+
+    assert not table_units("Office | Currency\nLondon | GBP\nParis | EUR")
+
+
+def test_a_long_exception_is_skipped_instead_of_cut_short_to_fit_the_prompt(tmp_path):
+    from app.core.documents import DocumentStore
+    from app.core.gatherer import EvidenceChunk
+    from app.core.source_screening import SourceScreener
+    from app.core.table_units import render_table_passages
+
+    store = DocumentStore(tmp_path / "tables.db")
+    text = "Amounts in millions, except employee counts and earnings per share\nItem | Amount\nEPS | 1.22"
+    doc = store.add("Estimates", text)
+    start = text.index("EPS")
+    chunk = EvidenceChunk("row", doc.title, text[start:], 1, doc_id=doc.id, start_char=start, end_char=len(text))
+    passages = [{"number": 1, "chunk_id": "row", "body": chunk.snippet},
+                {"number": 2, "chunk_id": "other", "body": "a" * 11770}]
+    result = render_table_passages(passages, {}, [chunk], SourceScreener(store), "mark", datamark_unverified=False, redact=str)
+    assert 11920 < len(result) <= 12000
+    assert "EPS | 1.22" in result and "millions" not in result
+    store.close()

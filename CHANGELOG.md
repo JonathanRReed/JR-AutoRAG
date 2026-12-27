@@ -4,7 +4,9 @@
 
 ### Units in table answers
 
-When a table splits across passages, the assistant now sees the units listed above the table or in its headings. The answer prompt asks it to include those units with the numbers. This also works on existing documents when the stored text still has the units.
+The assistant now looks for units above a table and in its headings. The answer prompt asks it to include the scale with each amount and respect exceptions such as earnings per share.
+
+New uploads record where a long table splits. On older uploads, a repeated heading alone won't carry a scale over to the next part.
 
 ### Finding names and dates in a selected document
 
