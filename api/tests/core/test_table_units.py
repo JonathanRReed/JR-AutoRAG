@@ -1,0 +1,77 @@
+"""The model needs the unit even when it gets only a row from the middle of a table."""
+
+import pytest
+
+from app.core.chunking import get_chunker
+from app.core.documents import Document
+from app.core.passages import cut_passages, repeat_table_heads
+from test_screening_enforcement import ask, build_pipeline
+
+ROWS = "\n".join(f"| Pier {n} | {n * 8} | 4 |" for n in range(1, 70))
+HEAD = "| Pier | Rent | Change (%) |\n|---|---|---|\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compression", [False, True])
+async def test_units_reach_the_answer_but_stay_out_of_quotes(tmp_path, monkeypatch, compression):
+    text = repeat_table_heads("Lease schedule (USD in thousands, except per share)\n\n" + HEAD + ROWS, 400)
+    pipeline, provider, _ = build_pipeline(tmp_path, monkeypatch, [("d", "Lease schedule", text)],
+                                            chunk_size=200, compression=compression, merge_adjacent_chunks=False)
+    result = await ask(pipeline, "What is the rent at Pier 69?")
+    calls = provider.generator_calls()
+    assert calls
+    for call in calls:
+        passages = str(call[-1]["content"]).split(" SOURCE [")
+        hits = [p for p in passages if "Pier 69 | 552" in p]
+        assert hits and all("USD in thousands, except per share" in p for p in hits)
+        assert "unit and scale" in call[0]["content"]
+    assert result["sources"]
+    for source in result["sources"]:
+        assert "Table units" not in str(source)
+
+
+def test_each_piece_keeps_its_scope_and_exact_text():
+    from app.core.table_units import table_units
+
+    text = repeat_table_heads("Amounts in millions\n\n" + HEAD + ROWS, 400)
+    doc = Document("d", "Rents", text, {})
+    parts = cut_passages(doc, get_chunker("fixed", target_size=200), 200)
+    tables = table_units(text)
+    assert len(parts) > 3
+    for part in parts:
+        assert part.text == text[part.start_char:part.end_char]
+        if "Pier " in part.text:
+            note, = [note for start, end, note in tables if start <= part.start_char < end]
+            assert "millions" in note and "column 3" in note and "%" in note
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("Table 3. Fleet costs (£ millions)\n\nFleet | Price\nBlue | 72", "£ millions"),
+    ("Amounts in thousands, except per share data\nFleet\tPrice\nBlue\t72", "in thousands, except per share"),
+    ("| ($ in millions) | 2025 |\n|---|---|\n| Blue | 72 |", "$ in millions"),
+    (" | 2025 | 2024\n(in thousands) | |\nBlue | 72 | 80", "in thousands"),
+    ("Fleet | Price\nBlue | 72\n\nTotal fleet costs (in thousands):", "in thousands"),
+    ("Fleet | Price (€m) | Weight (kg)\nBlue | 72 | 12", "column 2"),
+])
+def test_unit_declarations(text, expected):
+    from app.core.table_units import table_units
+
+    (start, end, note), = table_units(text)
+    assert "Blue" in text[start:end]
+    assert expected in note
+
+
+def test_columns_and_unrelated_tables_do_not_share_units():
+    from app.core.table_units import table_units
+
+    text = ("Fleet | Rent (USD millions) | Discount (%)\nBlue | 72 | 2\n\n"
+            "Other costs in thousands\nFleet | Price\nRed | 3\n\n"
+            "A sale brought $7 million last month.\nFleet | Price\nGreen | 6")
+    first, second = table_units(text)
+    assert "Blue" in text[first[0]:first[1]]
+    assert "column 2" in first[2] and "USD millions" in first[2] and "column 3" in first[2] and "%" in first[2]
+    assert "thousands" not in first[2]
+    assert "Red" in text[second[0]:second[1]]
+    assert "thousands" in second[2] and "millions" not in second[2]
+    assert "Green" not in text[second[0]:second[1]]
+    assert not table_units("Fleet | Price\nBlue | 72")
