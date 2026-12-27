@@ -1291,6 +1291,7 @@ describe("Product feel & trust-first citation inspection", () => {
         await settle();
 
         expect(container.textContent).toContain("Ranking, outline, and evidence guards");
+        expect(container.textContent).toContain("Bekko a8m with Ettin 32M");
         expect(container.querySelector("#fusionMode")).not.toBeNull();
         expect(container.querySelector("#thinkingOutlineMode")).not.toBeNull();
         expect(container.querySelector("#datamarkUnverified")).not.toBeNull();
