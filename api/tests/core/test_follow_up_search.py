@@ -7,7 +7,7 @@ from app.core.evidence_contract import EvidenceContract
 from app.core.gatherer import EvidenceChunk
 
 QUESTION = "Which county is the town where the sailor Orla Vint died in?"
-DRAFT = "I cannot answer. The passages do not name the county. They state that Orla Vint died in Quarrowby [1]."
+DRAFT = "I cannot answer. The passages only describe sailors whose county remains unnamed, and state that Orla Vint died in Quarrowby [1]."
 
 
 def chunk(text):
