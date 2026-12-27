@@ -3515,21 +3515,19 @@ class HybridRetrievalEngine:
 
     def _rerank(
         self, query: str, candidates: list[tuple[int, float]], top_k: int,
-        expected_generation: int | None = None,
+        expected_generation: int | None = None, opening: int | None = None,
     ) -> list[tuple[int, float]]:
         """Rerank candidates using cross-encoder."""
         if self._reranker is None or not candidates:
             return candidates[:top_k]
 
-        pairs = []
-        pair_indices = []
         with self._index_lock:
             self._check_index_generation(expected_generation)
-            for idx, _ in candidates:
-                if 0 <= idx < len(self._chunks):
-                    _, chunk = self._chunks[idx]
-                    pairs.append((query, searched_text(chunk)))
-                    pair_indices.append(idx)
+            pair_indices = [idx for idx, _ in candidates if 0 <= idx < len(self._chunks)]
+            # Names and dates in the opening can lack the search terms. Keep the original list for fallback.
+            if opening is not None and top_k > 1 and len(pair_indices) == top_k and opening not in pair_indices:
+                pair_indices[-1] = opening
+            pairs = [(query, searched_text(self._chunks[idx][1])) for idx in pair_indices]
 
         if not pairs:
             return candidates[:top_k]
@@ -4099,11 +4097,12 @@ class HybridRetrievalEngine:
             else self._config.use_colbert
         )
 
-        if (
-            use_reranking and self._reranker
-            and self._config.embedding_model.startswith("hotchpotch/bekko-")
+        # Both changes to the reranker's list were measured with these models only.
+        light = (
+            self._config.embedding_model.startswith("hotchpotch/bekko-")
             and self._config.reranker_model.startswith("cross-encoder/ettin-reranker-")
-        ):
+        )
+        if use_reranking and self._reranker and light:
             # Keep fusion order within each group, including the protected literal at the front.
             first = {i for seq in (dense_results, sparse_results) for i, _ in seq[:10]}
             if (
@@ -4117,8 +4116,10 @@ class HybridRetrievalEngine:
         # Rerank if enabled (Slowest step, run in executor)
         if use_reranking and self._reranker:
             emit("Reranking candidates...", 0.6)
+            one_document = allowed_indices and allowed_ids and len(allowed_ids) == 1
+            opening = min(allowed_indices) if light and one_document else None
             final_results = await loop.run_in_executor(
-                None, self._rerank, text, fused, rerank_k, generation
+                None, self._rerank, text, fused, rerank_k, generation, opening
             )
         else:
             final_results = fused

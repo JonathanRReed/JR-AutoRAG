@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Finding names and dates in a selected document
+
+When you search one document with Bekko and Ettin, the reranker now also reads the document's opening passage, even if it lacks the search terms. It takes the last spot in a full list of candidates.
+
+On 400 fresh questions about contracts, Bekko a8m with Ettin 32M rose from 0.382 to 0.406 nDCG@10. The 95% range of the gain is 0.008 to 0.046. Scientific papers and financial tables stayed level, and a search took no longer. Other models keep their old candidates.
+
 ### Smaller batches for light models
 
 Light models now process up to 1,024 tokens per batch instead of 2,048. Existing indexes still work without a rebuild.
