@@ -2014,7 +2014,7 @@ export function ChatInterface({
                                     </div>
                                 )}
 
-                                {!isQuerying && queryResult && !hasSources && (
+                                {!isQuerying && queryResult && !hasSources && queryResult.metrics?.mode !== "index_rebuilding" && (
                                     <Alert variant="warning">
                                         <AlertTriangle data-icon="inline-start" />
                                         <AlertTitle>No cited evidence returned</AlertTitle>
