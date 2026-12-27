@@ -292,6 +292,7 @@ class ScreeningReport:
     history_skipped_by_flare: bool = False
     # Optional cohort-level diversity & poisoning cluster summary.
     cohort_security: dict[str, Any] | None = None
+    source_changed: bool = False
 
     def record(self, assessment: SourceAssessment, dropped_chunks: int = 0) -> None:
         """Keep the latest decision for each document."""
@@ -731,7 +732,7 @@ class SourceScreener:
         """Drop chunks of withheld or unresolvable documents and label the rest."""
         kept: list[EvidenceChunk] = []
         report = current_screening_report()
-        decisions: dict[tuple[str, ...], tuple[bool, TrustLevel]] = {}
+        decisions: dict[tuple[str, ...], tuple[bool, TrustLevel, str]] = {}
         for chunk in chunks:
             sources = chunk_source_document_ids(chunk)
             if not sources:
@@ -739,11 +740,21 @@ class SourceScreener:
                     report.unidentified_chunks += 1
                 continue
             if sources not in decisions:
-                decisions[sources] = self.assess_sources(sources)
-            usable, trust = decisions[sources]
+                if len(sources) == 1:
+                    assessment = self.assess(sources[0])
+                    decisions[sources] = not assessment.withheld, assessment.trust_level, assessment.content_sha256
+                else:
+                    decisions[sources] = (*self.assess_sources(sources), "")
+            usable, trust, current_digest = decisions[sources]
             if not usable:
                 if report is not None:
                     report.chunks_withheld += 1
+                continue
+            # A replacement has the same id but its screening applies only to the new text.
+            digest = getattr(chunk, "source_digest", "")
+            if digest and digest != current_digest:
+                if report is not None:
+                    report.source_changed = True
                 continue
             if hasattr(chunk, "trust_level"):
                 chunk.trust_level = trust

@@ -1842,7 +1842,7 @@ class Orchestrator:
         proven = (
             history_key is not None
             and isinstance(answer_text, str)
-            and answer_text != INDEX_REBUILDING
+            and (result.get("metrics") or {}).get("mode") != "index_rebuilding"
             and not self._source_screener.revision_moved(screening_revision)
             and (screening_policy is None or self._source_screener.policy() == screening_policy)
         )
@@ -2370,6 +2370,10 @@ class Orchestrator:
             scope_key=disk_cache_scope,
         )
         cache_event = disk_cache.get_last_event()
+        # Older versions could cache a retry that lost all its passages.
+        if (effective_query_mode == QueryMode.GROUNDED and cached_result is not None
+                and cached_result.get("chunks") == [] and cached_result.get("sources") == []):
+            cached_result = None
         if cached_result is not None and hasattr(self._retrieval, "get_corpus_version") and self._retrieval.get_corpus_version() != cache_corpus_version:
             cached_result = None
 
@@ -3152,10 +3156,7 @@ class Orchestrator:
             chunks = aggregate_evidence(evidence.chunks)
             remember_candidates(evidence)
 
-        search = question_search.get()
-        if search is not None and search.interrupted and not search.found and not total_graph_chunks:
-            # Nobody has searched the documents, so nobody can say that the answer is not in them. The overviews that
-            # stand in when nothing is found belong to the newest documents, not to this question.
+        def index_rebuilding() -> dict:
             if on_token is not None:
                 on_token(INDEX_REBUILDING)
             result = self._result_without_model(
@@ -3164,10 +3165,17 @@ class Orchestrator:
             )
             return {**result, "answered": False}
 
+        search = question_search.get()
+        if search is not None and search.interrupted and not search.found and not total_graph_chunks:
+            # An overview of the newest documents cannot stand in for an interrupted search.
+            return index_rebuilding()
+
         # Source screening guard: whatever path produced a chunk, a withheld
         # document's text stops here. Verified sources go first.
         chunks = order_by_trust(self._source_screener.screen_chunks(chunks))
         screening_report = current_screening_report()
+        if not chunks and screening_report is not None and screening_report.source_changed:
+            return index_rebuilding()
         if not chunks and screening_report is not None and screening_report.anything_withheld:
             self._register_screened_sources(redactor, screening_report)
             return self._build_withheld_only_response(
@@ -3325,6 +3333,8 @@ class Orchestrator:
             return guarded
 
         chunks = apply_cohort_guard_and_record(chunks)
+        if not chunks and screening_report is not None and (screening_report.unresolved or screening_report.source_changed):
+            return index_rebuilding()
         redactor.register_chunks(chunks)
 
         if document_ids:
@@ -3818,6 +3828,8 @@ For each question:
 
         # Step 3: Context Compression (new!)
         context, citations, chunks = run_compression_step("compression", chunks)
+        if not chunks and effective_query_mode == QueryMode.GROUNDED:
+            return index_rebuilding()
 
         if on_stage:
             on_stage("conflict_detection")
@@ -4089,6 +4101,8 @@ For each question:
                     f"compression_contract_retry_{contract_retries}",
                     chunks,
                 )
+                if not chunks and effective_query_mode == QueryMode.GROUNDED:
+                    return index_rebuilding()
                 conflict_result = self._conflict_detector.detect(chunks)
                 conflict_instruction = _build_conflict_instruction(conflict_result)
                 answer, retry_gen_details, citations, chunks = await run_generation_step(
@@ -4263,25 +4277,32 @@ For each question:
             if on_stage:
                 on_stage("compression_retry")
             context, citations, chunks = run_compression_step("compression_retry", chunks)
-            conflict_result = self._conflict_detector.detect(chunks)
-            conflict_instruction = _build_conflict_instruction(conflict_result)
-
-            if on_stage:
-                on_stage("generation_retry")
-            answer, retry_gen_details, citations, chunks = await run_generation_step(
-                "generation_retry",
-                context,
-                citations,
-                conflict_instruction,
-                chunks,
-                allow_flare=False,
-                extra_details={"retry": True},
-            )
-            if retry_gen_details.get("status") == "error":
-                # The model stopped answering. Keep the draft; it is checked again below.
+            if not chunks and effective_query_mode == QueryMode.GROUNDED:
+                # The second search found nothing. The first passages still count, unless their documents changed.
+                first = checked_draft[3]
+                if len(self._source_screener.screen_chunks(first)) < len(first):
+                    return index_rebuilding()
                 answer, context, citations, chunks, conflict_result = checked_draft
             else:
-                no_generator_reason = _no_generator_reason(retry_gen_details)
+                conflict_result = self._conflict_detector.detect(chunks)
+                conflict_instruction = _build_conflict_instruction(conflict_result)
+
+                if on_stage:
+                    on_stage("generation_retry")
+                answer, retry_gen_details, citations, chunks = await run_generation_step(
+                    "generation_retry",
+                    context,
+                    citations,
+                    conflict_instruction,
+                    chunks,
+                    allow_flare=False,
+                    extra_details={"retry": True},
+                )
+                if retry_gen_details.get("status") == "error":
+                    # The model stopped answering. Keep the draft; it is checked again below.
+                    answer, context, citations, chunks, conflict_result = checked_draft
+                else:
+                    no_generator_reason = _no_generator_reason(retry_gen_details)
 
             # Re-verify the replacement answer so stale check results from the
             # discarded draft are never attached to confidence or metrics.
