@@ -181,15 +181,18 @@ def add_table_units(
         if start < 0 or end > len(text) or text[start:end] != original:
             continue
         body = passage["body"]
+        safe = redact(original)
+        whole = safe.startswith(body.removesuffix("..."))
         for left, right, note in reversed(tables):
             if start >= right or end <= left:
                 continue
             # A merged passage may include two different tables. Put each note at its own rows.
             at = max(0, left - start)
-            if at and not body.startswith(original[:at]):
-                anchor = text[left:min(right, end)].split("\n")[0]
-                at = body.find(anchor)
-                if at < 0 or body.count(anchor) != 1:
+            if not whole or safe[:at] != original[:at]:
+                # Compression can drop a table. Only a row found nowhere else shows that this one is still here.
+                rows = [redact(row) for row in text[max(left, start):min(right, end)].split("\n") if row.strip()]
+                at = next((body.find(row) for row in rows if safe.count(row) == 1 and body.count(row) == 1), -1)
+                if at < 0:
                     continue
             if at >= len(body):
                 continue

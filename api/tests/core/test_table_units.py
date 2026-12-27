@@ -115,6 +115,27 @@ def test_a_merged_passage_keeps_units_next_to_their_rows(tmp_path):
     store.close()
 
 
+@pytest.mark.parametrize(("kept", "unit"), [
+    ("Fleet | Price\nRed | 3", "thousands"), ("Blue | 72", "millions"),
+])
+def test_a_table_that_compression_dropped_leaves_no_unit_behind(tmp_path, kept, unit):
+    from app.core.documents import DocumentStore
+    from app.core.gatherer import EvidenceChunk
+    from app.core.source_screening import SourceScreener
+    from app.core.table_units import add_table_units
+
+    text = ("Amounts in millions\nFleet | Price\nBlue | 72\n\n"
+            "Amounts in thousands\nFleet | Price\nRed | 3")
+    store = DocumentStore(tmp_path / "docs.db")
+    doc = store.add("Costs", text)
+    start = text.index("Fleet")
+    chunk = EvidenceChunk("row", doc.title, text[start:], 1, doc_id=doc.id, start_char=start, end_char=len(text))
+    passage = {"chunk_id": chunk.id, "body": kept}
+    add_table_units([passage], [chunk], SourceScreener(store))
+    assert [u for u in ("millions", "thousands") if u in passage["body"]] == [unit]
+    store.close()
+
+
 def test_data_cells_do_not_set_a_column_scale():
     from app.core.table_units import table_units
 
