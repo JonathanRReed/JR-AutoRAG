@@ -26,6 +26,8 @@ _UNIT = re.compile(
     rf"{_CURRENCY}(?:\s*(?:(?:in\s+)?{_SCALE}|(?:bn|[mk])\b))?|\b(?:in\s+)?{_SCALE}(?:\s+of\s+{_CURRENCY})?|%|\bpercent(?:age)?\b",
     re.I,
 )
+_HAS_SCALE = re.compile(rf"{_SCALE}|(?<![a-z])(?:bn|[mk])\b", re.I)
+_NUMBERED = re.compile(r"(?i:table|exhibit|figure|schedule)\s+(?:\d|[A-Z]\b)")
 _ROW = re.compile(r"^[^\n]*[|\t][^\n]*", re.M)
 _NUMBER = re.compile(r"^[(+\-−$€£¥₹ ]*\d")
 _YEAR_LABEL = re.compile(r"\s*\d{4}\s*[(\[]")
@@ -124,7 +126,8 @@ def _unit_below(text: str, start: int, end: int, *, last: bool, redact: Callable
     lines = [line for line in lines if line]
     if not last and end <= start + 1024:
         lines = lines[:-1]
-    units = {unit for line in lines if len(line) <= 512 and (unit := _unit(redact(line), header=False)[0])}
+    # "Table 2 (in millions)" introduces a table of its own, even one that was only a picture.
+    units = {unit for line in lines if len(line) <= 512 and not _NUMBERED.match(line) and (unit := _unit(redact(line), header=False)[0])}
     return units.pop() if len(units) == 1 else ""
 
 
@@ -146,13 +149,15 @@ def table_units(
                 caption, _ = _unit(redact(above), header=False)
             headers = _header_units([redact(row) for row in rows])
             note = ", ".join(dict.fromkeys(filter(None, [caption, *headers])))
-            if not note:
+            if not _HAS_SCALE.search(note):
                 # Later parts of the same long table stand between it and the text below.
                 after = index + 1
                 while after < len(blocks) and continuations and blocks[after][0] in continuations:
                     after += 1
                 last = after == len(blocks)
-                note = _unit_below(text, blocks[after - 1][1], len(text) if last else blocks[after][0], last=last, redact=redact)
+                below = _unit_below(text, blocks[after - 1][1], len(text) if last else blocks[after][0], last=last, redact=redact)
+                if not note or _HAS_SCALE.search(below):
+                    note = ", ".join(filter(None, [below, note]))
         if note:
             tables.append((start, end, note))
     return tables
@@ -184,15 +189,18 @@ def add_table_units(
         if start < 0 or end > len(text) or text[start:end] != original:
             continue
         body = passage["body"]
+        safe = redact(original)
+        whole = safe.startswith(body.removesuffix("..."))
         for left, right, note in reversed(tables):
             if start >= right or end <= left:
                 continue
             # A merged passage may include two different tables. Put each note at its own rows.
             at = max(0, left - start)
-            if at and not body.startswith(original[:at]):
-                anchor = text[left:min(right, end)].split("\n")[0]
-                at = body.find(anchor)
-                if at < 0 or body.count(anchor) != 1:
+            if not whole or safe[:at] != original[:at]:
+                # Compression can drop a table. Only a row found nowhere else shows that this one is still here.
+                rows = [redact(row) for row in text[max(left, start):min(right, end)].split("\n") if row.strip()]
+                at = next((body.find(row) for row in rows if safe.count(row) == 1 and body.count(row) == 1), -1)
+                if at < 0:
                     continue
             if at >= len(body):
                 continue

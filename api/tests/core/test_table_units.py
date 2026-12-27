@@ -115,6 +115,27 @@ def test_a_merged_passage_keeps_units_next_to_their_rows(tmp_path):
     store.close()
 
 
+@pytest.mark.parametrize(("kept", "unit"), [
+    ("Fleet | Price\nRed | 3", "thousands"), ("Blue | 72", "millions"),
+])
+def test_a_table_that_compression_dropped_leaves_no_unit_behind(tmp_path, kept, unit):
+    from app.core.documents import DocumentStore
+    from app.core.gatherer import EvidenceChunk
+    from app.core.source_screening import SourceScreener
+    from app.core.table_units import add_table_units
+
+    text = ("Amounts in millions\nFleet | Price\nBlue | 72\n\n"
+            "Amounts in thousands\nFleet | Price\nRed | 3")
+    store = DocumentStore(tmp_path / "docs.db")
+    doc = store.add("Costs", text)
+    start = text.index("Fleet")
+    chunk = EvidenceChunk("row", doc.title, text[start:], 1, doc_id=doc.id, start_char=start, end_char=len(text))
+    passage = {"chunk_id": chunk.id, "body": kept}
+    add_table_units([passage], [chunk], SourceScreener(store))
+    assert [u for u in ("millions", "thousands") if u in passage["body"]] == [unit]
+    store.close()
+
+
 def test_data_cells_do_not_set_a_column_scale():
     from app.core.table_units import table_units
 
@@ -204,7 +225,7 @@ def test_ambiguous_caption_gives_no_scale(above):
     assert not table_units(above + "\nFleet | Price\nBlue | 72")
 
 
-@pytest.mark.parametrize("below", ["Table 2 (in millions)", "Note: Sales in millions.", "Amounts in thousands"])
+@pytest.mark.parametrize("below", ["Table 2 (in millions)", "Schedule B: Rents (in millions)", "Note: Sales in millions."])
 def test_no_units_from_below(below):
     from app.core.table_units import table_units
 
@@ -259,7 +280,7 @@ async def test_only_the_redacted_header_can_supply_a_unit(tmp_path, monkeypatch,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tables", [True, False])
-async def test_table_growth_uses_only_the_room_left_after_all_previews(tmp_path, monkeypatch, tables):
+async def test_longer_passages_use_only_the_room_left_after_all_previews(tmp_path, monkeypatch, tables):
     from app.core.gatherer import EvidenceChunk
 
     pipeline, provider, store = build_pipeline(tmp_path, monkeypatch, [("d", "Leases", "Rent for the harbour is set yearly.")],
@@ -278,10 +299,7 @@ async def test_table_growth_uses_only_the_room_left_after_all_previews(tmp_path,
         assert len(evidence) <= 12_000
         assert all(f"chunk: part-{i} " in evidence for i in range(20))
         expanded = [i for i in range(20) if f"End of passage {i:02d}." in evidence]
-        if tables:
-            assert 0 < len(expanded) < 20 and expanded == list(range(len(expanded)))
-        else:
-            assert not expanded
+        assert 0 < len(expanded) < 20 and expanded == list(range(len(expanded)))
 
 
 def test_incomplete_exceptions_cannot_supply_a_scale():

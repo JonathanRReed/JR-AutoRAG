@@ -87,6 +87,7 @@ ROWS = "Item | 2019 | 2018\nLand | 40 | 35\nShips | 12 | 9"
     "Reconciliation of net income (amounts in thousands):",
     "NOTES TO THE STATEMENTS (continued) (in thousands, except per share amounts)",
     "Amounts in thousands",
+    "Schedule of rents (in thousands)",
 ])
 def test_a_unit_below_the_table_counts_when_no_other_table_follows(below):
     [(_, _, note)] = table_units(f"{ROWS}\n\n{below}")
@@ -111,3 +112,15 @@ def test_a_caption_between_two_tables_belongs_to_the_second():
 def test_a_unit_above_the_table_wins():
     [(_, _, note)] = table_units(f"Assets (in millions):\n{ROWS}\n\nProperty consists of the following (in thousands):")
     assert "millions" in note and "thousands" not in note
+
+
+@pytest.mark.parametrize(("head", "below", "expected"), [
+    ("Item | Amount ($)", "Amounts in thousands", "in thousands, column 2 only: $"),
+    ("Item | Change (%)", "Property consists of the following (in millions):", "in millions, column 2 only: %"),
+    ("Item | Amount ($m)", "Amounts in thousands", "column 2 only: $m"),
+    ("Item | Amount ($ thousands)", "Rents (in millions)", "column 2 only: $ thousands"),
+    ("Item | Change (%)", "Rents (EUR)", "column 2 only: %"),
+])
+def test_a_scale_below_the_table_joins_the_units_of_its_columns(head, below, expected):
+    [(_, _, note)] = table_units(f"{head}\nLand | 40\nShips | 12\n\n{below}")
+    assert note == expected
