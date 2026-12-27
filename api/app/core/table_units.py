@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING
 
 from .document_parser import _is_table_header_pair
 from .documents import content_sha256
+from .evidence_framing import render_evidence_block
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -15,24 +17,53 @@ if TYPE_CHECKING:
 _CURRENCY = r"(?:[$€£¥₹]|\b(?:USD|EUR|GBP|CAD|AUD|JPY|CNY|INR|CHF|dollars?|euros?|pounds?))"
 _SCALE = r"(?:thousands?|millions?|billions?|trillions?)\b"
 _UNIT = re.compile(
-    rf"(?:{_CURRENCY}\s*(?:(?:in\s+)?{_SCALE}|(?:bn|[mk])\b)?|\b(?:in\s+)?{_SCALE}(?:\s+of\s+{_CURRENCY})?|%|\bpercent(?:age)?\b)"
-    r"(?:,?\s+except\s+(?:for\s+)?(?:shares? and )?per[ -]share(?:\s+(?:data|amounts|information))?)?",
+    rf"{_CURRENCY}(?:\s*(?:(?:in\s+)?{_SCALE}|(?:bn|[mk])\b))?|\b(?:in\s+)?{_SCALE}(?:\s+of\s+{_CURRENCY})?|%|\bpercent(?:age)?\b",
     re.I,
 )
 _ROW = re.compile(r"^[^\n]*[|\t][^\n]*", re.M)
 _NUMBER = re.compile(r"^[(+\-−$€£¥₹ ]*\d")
+_YEAR_LABEL = re.compile(r"\s*\d{4}\s*[(\[]")
+_DECLARATION = re.compile(r"(?:(?:all|tabular)\s+)?(?:amounts|figures|values|units)(?:\s+are)?(?:\s+in)?\s*:?", re.I)
 
 
-def _caption(line: str) -> str:
-    """Require a declaration. A prose amount such as '$7 million' is not a unit."""
-    for match in _UNIT.finditer(line):
-        before, after = line[:match.start()].rstrip(), line[match.end():].lstrip()
-        if before[-1:].isdigit() or (after and after[0] not in ")]*.,:"):
-            continue
-        if (not before or before.endswith(("(", "[", ":")) or match.group().lower().startswith("in ")
-                or re.search(r"\b(?:in|units?|amounts?)$", before, re.I)):
-            return match.group().strip()
-    return ""
+def _unit(label: str, *, header: bool) -> tuple[str, bool]:
+    """Return a complete declaration and whether it applies to the whole table."""
+    label = label.strip(" *\r")
+    if label.endswith(("...", "…")):
+        return "", False
+    label = label.removesuffix(":").removesuffix(".").strip()
+    match = _UNIT.search(label)
+    if not match or len(label) > 512 or "@" in label or "_REDACTED]" in label:
+        return "", False
+    before = label[:match.start()].rstrip()
+    after = label[match.end():].rstrip()
+    if before.endswith(("(", "[")):
+        closer = ")" if before.endswith("(") else "]"
+        if not after.endswith(closer):
+            return "", False
+        before, after = before[:-1].rstrip(), after[:-1].rstrip()
+    elif not header and before and not _DECLARATION.fullmatch(before):
+        return "", False
+
+    # Retain every word of an exception. An incomplete or ambiguous tail invalidates the scale.
+    if after:
+        exception = after.lstrip(" ,")
+        if exception.startswith("(") and exception.endswith(")"):
+            exception = exception[1:-1].strip()
+        if (not re.fullmatch(r"except\s+.+", exception, re.I)
+                or re.search(r"(?:[,;:]|\.\.\.|…|\b(?:and|or|for))$", exception, re.I)
+                or exception.count("(") != exception.count(")")):
+            return "", False
+    unit = match.group() + after
+    return unit, not before or bool(_DECLARATION.fullmatch(before))
+
+
+def _cells(row: str) -> list[str]:
+    row = row.strip(" \r")
+    if "|" in row:
+        # Only the outer border is optional. Empty cells still occupy a column.
+        return row.removeprefix("|").removesuffix("|").split("|")
+    return row.split("\t")
 
 
 def _header_units(rows: list[str]) -> list[str]:
@@ -40,79 +71,84 @@ def _header_units(rows: list[str]) -> list[str]:
     for index, row in enumerate(rows):
         if index and _is_table_header_pair(rows[index - 1], row):
             break
-        cells = row.strip(" \r|").split("|" if "|" in row else "\t")
-        if index and any(re.search(r"\d", cell) and not re.match(r"\s*\d{4}\s*[(\[]", cell) for cell in cells):
+        cells = _cells(row)
+        if index and cells[0].strip() and not _unit(cells[0], header=False)[0]:
+            break
+        if index and any(re.search(r"\d", cell) and not _YEAR_LABEL.match(cell) for cell in cells):
             break
         for col, cell in enumerate(cells, 1):
-            cell = cell.strip()
-            if _NUMBER.match(cell) and not re.match(r"\d{4}\s*[(\[]", cell):
+            if _NUMBER.match(cell) and not _YEAR_LABEL.match(cell):
                 continue
-            unit = _UNIT.search(cell)
-            if not unit:
-                continue
-            value = unit.group().strip()
-            if col == 1 and (cell.strip("() ") == value or re.match(r"(?:all )?(?:amounts|figures) ", cell, re.I)):
-                notes.append(value)
-            else:
-                notes.append(f"column {col} only: {value}")
+            value, general = _unit(cell, header=True)
+            if value:
+                notes.append(value if col == 1 and general else f"column {col} only: {value}")
     return notes
 
 
-def table_units(text: str, continuations: set[int] | None = None) -> list[tuple[int, int, str]]:
-    """Ranges of pipe or tab tables and the units declared for each."""
-    tables = []
-    previous_head = ""
-    caption = ""
-    notes = []
-    parts: list[tuple[int, int]] = []
-
-    def finish_table() -> None:
-        note = ", ".join(dict.fromkeys(filter(None, [caption, *notes])))
-        if note:
-            tables.extend((a, b, note) for a, b in parts)
-        parts.clear()
-
+def _blocks(text: str) -> Iterator[tuple[int, int, list[str]]]:
+    """Read contiguous rows, keeping only the first few for header detection."""
     lines = iter(_ROW.finditer(text))
     line = next(lines, None)
+    following = next(lines, None)
     while line:
         start = line.start()
         rows = []
-        count = 0
         while line:
-            if count < 3:
+            if len(rows) < 3:
                 rows.append(line.group())
-            count += 1
             end = line.end()
-            line = next(lines, None)
+            line, following = following, next(lines, None)
             if not line or line.start() != end + 1:
                 break
-        continued = continuations is not None and start in continuations
-        if count < 2 and not continued:
-            previous_head = ""
-            continue
+            if following and following.start() == line.end() + 1 and _is_table_header_pair(line.group(), following.group()):
+                break
+        yield start, end, rows
 
-        above = text[max(0, start - 512):start].rstrip().split("\n")[-1]
-        head = rows[0] if count >= 2 and _is_table_header_pair(*rows[:2]) else ""
-        # Older uploads did not record split positions. Only follow an identical repeated Markdown head.
-        if continuations is None:
-            continued = bool(head and head == previous_head and "|" in above)
-        if not continued:
-            finish_table()
-            notes = _header_units(rows)
-            caption = _caption(above) if "|" not in above and "\t" not in above else ""
-        previous_head = head
-        if not caption and not line:
-            # Some readers emit the table before its caption.
-            for below in text[end:end + 1800].strip().splitlines()[:5]:
-                if (declared := _caption(below)) and "in " in declared.lower():
-                    caption = declared
-                    break
-        parts.append((start, end))
-    finish_table()
+
+def contains_table(text: str) -> bool:
+    """Two aligned rows, or a Markdown header and its rule."""
+    if "|" not in text and "\t" not in text:
+        return False
+    for _, _, rows in _blocks(text):
+        if len(rows) < 2:
+            continue
+        if _is_table_header_pair(*rows[:2]):
+            return True
+        head, data = map(_cells, rows[:2])
+        if len(head) < 2 or len(head) != len(data):
+            continue
+        if all(row.strip().startswith("|") and row.strip().endswith("|") for row in rows[:2]):
+            return True
+        if any(_NUMBER.match(cell.strip()) for cell in data):
+            return True
+    return False
+
+
+def table_units(
+    text: str, continuations: set[int] | None = None, *, redact: Callable[[str], str] = str,
+) -> list[tuple[int, int, str]]:
+    """Ranges in the original text, with units read only from redacted headings."""
+    tables = []
+    note = ""
+    for start, end, rows in _blocks(text):
+        if not continuations or start not in continuations:
+            note = ""
+            if len(rows) < 2:
+                continue
+            above = text[max(0, start - 1024):start].rstrip().split("\n")[-1]
+            caption = ""
+            if "|" not in above and "\t" not in above and len(above) <= 512:
+                caption, _ = _unit(redact(above), header=False)
+            headers = _header_units([redact(row) for row in rows])
+            note = ", ".join(dict.fromkeys(filter(None, [caption, *headers])))
+        if note:
+            tables.append((start, end, note))
     return tables
 
 
-def add_table_units(passages: list[dict], chunks: list[EvidenceChunk], screener: SourceScreener) -> None:
+def add_table_units(
+    passages: list[dict], chunks: list[EvidenceChunk], screener: SourceScreener, *, redact: Callable[[str], str] = str,
+) -> None:
     """Annotate only the prompt copies of screened passages, including isolated row hits."""
     by_id = {chunk.id: chunk for chunk in chunks}
     documents: dict[str, tuple[str, list[tuple[int, int, str]]]] = {}
@@ -129,14 +165,9 @@ def add_table_units(passages: list[dict], chunks: list[EvidenceChunk], screener:
             assessment = screener.assess(chunk.doc_id)
             if not doc or assessment.withheld or assessment.content_sha256 != content_sha256(doc.text):
                 continue
-            positions = doc.metadata.get("table_continuations")
-            if positions is not None:
-                continuations = {int(s) for s in str(positions).split(",") if s.isdecimal() and len(s) <= 12}
-            elif doc.metadata.get("content_hash") == assessment.content_sha256:
-                continuations = set()  # The stored text is identical to the input.
-            else:
-                continuations = None
-            documents[chunk.doc_id] = (doc.text, table_units(doc.text, continuations))
+            positions = str(doc.metadata.get("table_continuations", ""))
+            continuations = {int(s) for s in positions.split(",") if s.isdecimal() and len(s) <= 12}
+            documents[chunk.doc_id] = (doc.text, table_units(doc.text, continuations, redact=redact))
         text, tables = documents[chunk.doc_id]
         if start < 0 or end > len(text) or text[start:end] != original:
             continue
@@ -155,3 +186,40 @@ def add_table_units(passages: list[dict], chunks: list[EvidenceChunk], screener:
                 continue
             body = f"{body[:at]}[Table units, context only: {note}]\n{body[at:]}"
         passage["body"] = body
+
+
+def render_table_passages(
+    passages: list[dict], longer: dict[int, dict], chunks: list[EvidenceChunk], screener: SourceScreener | None,
+    boundary: str, *, datamark_unverified: bool, redact: Callable[[str], str],
+) -> str:
+    """Reserve every preview and its label, then add units and expand tables in rank order."""
+    def render(block: list[dict]) -> str:
+        return render_evidence_block(block, boundary, datamark_unverified=datamark_unverified)
+
+    for passage in passages:
+        if "|" in passage["body"] or "\t" in passage["body"]:
+            passage["body"] = redact(passage["body"])
+    base = render(passages)
+    room = 12_000 - len(base)
+    if room <= 0:
+        return base
+
+    chosen = list(passages)
+    if screener is not None:
+        previews = [p.copy() for p in passages]
+        add_table_units([*previews, *longer.values()], chunks, screener, redact=redact)
+        for index, preview in enumerate(previews):
+            if preview == passages[index]:
+                continue
+            cost = len(render([preview])) - len(render([passages[index]]))
+            if cost <= room:
+                chosen[index] = preview
+                room -= cost
+
+    for index, full in longer.items():
+        cost = len(render([full])) - len(render([chosen[index]]))
+        if cost > room:
+            break
+        chosen[index] = full
+        room -= cost
+    return render(chosen) if chosen != passages else base

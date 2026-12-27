@@ -31,7 +31,7 @@ from ..schemas.config import RETRIEVAL_PRESETS, AppConfig, ClientDataPolicy
 from .abstention import AbstentionResult, get_abstention_rules
 from . import semantic_evidence
 from .table_evidence import table_evidence
-from .table_units import add_table_units
+from .table_units import add_table_units, contains_table, render_table_passages
 from .research import follow_references, follow_up_query
 from .adaptive_gate import AdaptiveGate, GateDecision
 from .answer_confidence import build_confidence_block, recap_cached_result
@@ -1615,7 +1615,7 @@ class Orchestrator:
         report = current_screening_report()
         payload = {
             "comparison_refill_version": 3,
-            "passage_selection_version": 2,
+            "passage_selection_version": 3,
             "check_completed_claim": _CHECK_COMPLETED_CLAIM,
             "nli": semantic_evidence.model_revision(),
             "document_ids": document_ids or [],
@@ -3508,9 +3508,9 @@ class Orchestrator:
                     "chunk_id": chunk.id,
                     "title": chunk.title,
                     "trust_level": chunk.trust_level,
-                    "body": chunk.snippet[:shown],
+                    "body": redactor.clip(chunk.snippet, shown),
                 })
-            add_table_units(passages, added, self._source_screener)
+            add_table_units(passages, added, self._source_screener, redact=redactor.text)
             return render_evidence_block(
                 passages,
                 evidence_boundary,
@@ -3553,6 +3553,7 @@ class Orchestrator:
             # Last guard before any model sees context text, then verified first.
             chunk_list = order_by_trust(self._source_screener.screen_chunks(chunk_list))
             chunk_by_id = {chunk.id: chunk for chunk in chunk_list}
+            longer: dict[int, dict] = {}
             if compression_enabled and chunk_list:
                 compressed = self._compressor.compress(
                     chunk_list,
@@ -3573,13 +3574,16 @@ class Orchestrator:
                 passages, citation_payload = self._compressor.format_passages(
                     chunk_list, redact=redactor.text
                 )
-                # A 200-character preview can stop before the relevant table row.
-                for passage in passages:
+                for index, passage in enumerate(passages):
                     chunk = chunk_by_id.get(passage["chunk_id"])
-                    if chunk and chunk.id in merged_chunk_ids:
+                    if not chunk:
+                        continue
+                    merged = chunk.id in merged_chunk_ids
+                    if len(chunk.snippet) > 200 and contains_table(chunk.snippet):
+                        limit = max_merged_chars if merged else self._shown_letters()
+                        longer[index] = {**passage, "body": redactor.clip(chunk.snippet, limit, "...")}
+                    elif merged:
                         passage["body"] = redactor.clip(chunk.snippet, max_merged_chars, "...")
-                    elif chunk and ("|" in chunk.snippet or "\t" in chunk.snippet):
-                        passage["body"] = redactor.clip(chunk.snippet, self._shown_letters(), "...")
                 compression_details = {
                     "enabled": False,
                     "chunks_used": len(chunk_list),
@@ -3589,12 +3593,9 @@ class Orchestrator:
             numbered = [chunk_by_id[passage["chunk_id"]] for passage in passages if passage["chunk_id"] in chunk_by_id]
             numbered_ids = {chunk.id for chunk in numbered}
             ordered_chunks = numbered + [chunk for chunk in chunk_list if chunk.id not in numbered_ids]
-            if self._provider is not None:
-                add_table_units(passages, numbered, self._source_screener)
-            context_text = render_evidence_block(
-                passages,
-                evidence_boundary,
-                datamark_unverified=datamark_unverified,
+            context_text = render_table_passages(
+                passages, longer, numbered, self._source_screener if self._provider is not None else None,
+                evidence_boundary, datamark_unverified=datamark_unverified, redact=redactor.text,
             )
             trust_by_chunk = {chunk.id: chunk.trust_level for chunk in chunk_list}
             for citation in citation_payload:

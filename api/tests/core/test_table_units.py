@@ -14,9 +14,13 @@ HEAD = "| Pier | Rent | Change (%) |\n|---|---|---|\n"
 @pytest.mark.asyncio
 @pytest.mark.parametrize("compression", [False, True])
 async def test_units_reach_the_answer_but_stay_out_of_quotes(tmp_path, monkeypatch, compression):
-    text = repeat_table_heads("Lease schedule (USD in thousands, except per share)\n\n" + HEAD + ROWS, 400)
-    pipeline, provider, _ = build_pipeline(tmp_path, monkeypatch, [("d", "Lease schedule", text)],
+    positions = []
+    text = repeat_table_heads("Lease schedule (USD in thousands, except per share)\n\n" + HEAD + ROWS, 400, continuations=positions)
+    pipeline, provider, store = build_pipeline(tmp_path, monkeypatch, [("d", "Lease schedule", text)],
                                             chunk_size=200, compression=compression, merge_adjacent_chunks=False)
+    doc = store.get("d")
+    doc.metadata["table_continuations"] = ",".join(map(str, positions))
+    store.upsert(doc)
     result = await ask(pipeline, "What is the rent at Pier 69?")
     calls = provider.generator_calls()
     assert calls
@@ -33,10 +37,11 @@ async def test_units_reach_the_answer_but_stay_out_of_quotes(tmp_path, monkeypat
 def test_each_piece_keeps_its_scope_and_exact_text():
     from app.core.table_units import table_units
 
-    text = repeat_table_heads("Amounts in millions\n\n" + HEAD + ROWS, 400)
+    positions = []
+    text = repeat_table_heads("Amounts in millions\n\n" + HEAD + ROWS, 400, continuations=positions)
     doc = Document("d", "Rents", text, {})
     parts = cut_passages(doc, get_chunker("fixed", target_size=200), 200)
-    tables = table_units(text)
+    tables = table_units(text, set(positions))
     assert len(parts) > 3
     for part in parts:
         assert part.text == text[part.start_char:part.end_char]
@@ -50,7 +55,6 @@ def test_each_piece_keeps_its_scope_and_exact_text():
     ("Amounts in thousands, except per share data\nFleet\tPrice\nBlue\t72", "in thousands, except per share"),
     ("| ($ in millions) | 2025 |\n|---|---|\n| Blue | 72 |", "$ in millions"),
     (" | 2025 | 2024\n(in thousands) | |\nBlue | 72 | 80", "in thousands"),
-    ("Fleet | Price\nBlue | 72\n\nTotal fleet costs (in thousands):", "in thousands"),
     ("Fleet | Price (€m) | Weight (kg)\nBlue | 72 | 12", "column 2"),
 ])
 def test_unit_declarations(text, expected):
@@ -65,7 +69,7 @@ def test_columns_and_unrelated_tables_do_not_share_units():
     from app.core.table_units import table_units
 
     text = ("Fleet | Rent (USD millions) | Discount (%)\nBlue | 72 | 2\n\n"
-            "Other costs in thousands\nFleet | Price\nRed | 3\n\n"
+            "Other costs (in thousands)\nFleet | Price\nRed | 3\n\n"
             "A sale brought $7 million last month.\nFleet | Price\nGreen | 6")
     first, second = table_units(text)
     assert "Blue" in text[first[0]:first[1]]
@@ -158,7 +162,7 @@ def test_new_upload_records_only_real_splits(tmp_path, monkeypatch):
     from app.core.table_units import table_units
 
     pipeline, _, store = build_pipeline(tmp_path, monkeypatch, [], chunk_size=200)
-    source = f"Rent in millions\n{HEAD}{ROWS}\n\nRent in thousands\n{HEAD}{ROWS}"
+    source = f"Rent (in millions)\n{HEAD}{ROWS}\n\nRent (in thousands)\n{HEAD}{ROWS}"
     result = IngestPipeline(store, pipeline._retrieval).ingest_text("Piers", source, sync=True)
     doc = store.get(result.document_id)
     splits = {int(x) for x in doc.metadata["table_continuations"].split(",")}
@@ -166,14 +170,174 @@ def test_new_upload_records_only_real_splits(tmp_path, monkeypatch):
     tables = table_units(doc.text, splits)
     assert len(tables) == 2 + len(splits)
     for start, _, note in tables:
-        assert ("millions" if start < doc.text.index("Rent in thousands") else "thousands") in note
+        assert ("millions" if start < doc.text.index("Rent (in thousands)") else "thousands") in note
     store.close()
 
 
-def test_trailing_caption_applies_to_the_whole_split_table():
+def test_trailing_caption_is_not_a_unit_declaration():
     from app.core.table_units import table_units
 
     positions = []
     text = repeat_table_heads(HEAD + ROWS + "\n\nTable 7 (in millions)", 400, continuations=positions)
     tables = table_units(text, set(positions))
-    assert len(tables) > 2 and all("millions" in note for _, _, note in tables)
+    assert len(tables) > 2 and all("millions" not in note for _, _, note in tables)
+
+
+@pytest.mark.parametrize("exception", ["earnings per share", "number of employees and per share amounts", "ratios"])
+@pytest.mark.parametrize("in_header", [True, False])
+def test_the_whole_exception_travels_with_the_scale(exception, in_header):
+    from app.core.table_units import table_units
+
+    label = f"USD in millions, except {exception}"
+    header = f"| ({label}) | Value |" if in_header else f"Table 1 ({label})\n| Metric | Value |"
+    text = header + "\n|---|---|\n| EPS | 1.22 |"
+    assert table_units(text)[0][2] == label
+
+
+@pytest.mark.parametrize("above", [
+    "USD in millions, except", "USD in millions, except earnings and", "Average sales in millions.",
+    "Average sales in millions", "Note: Sales in millions.", "USD in millions, except " + "items " * 100,
+])
+def test_ambiguous_caption_gives_no_scale(above):
+    from app.core.table_units import table_units
+
+    assert not table_units(above + "\nFleet | Price\nBlue | 72")
+
+
+@pytest.mark.parametrize("below", ["Table 2 (in millions)", "Note: Sales in millions.", "Amounts in thousands"])
+def test_no_units_from_below(below):
+    from app.core.table_units import table_units
+
+    assert not table_units("Fleet | Price\nBlue | 72\n\n" + below)
+
+
+@pytest.mark.parametrize("separator", ["\n", "\n\n", "\n\nFleet | Overview\n\n"])
+def test_same_markdown_head_does_not_continue_a_table_without_a_recorded_split(separator):
+    from app.core.table_units import table_units
+
+    head = "| Fleet | Price |\n|---|---|\n"
+    first = "Amounts in millions\n" + head + "| Blue | 72 |"
+    text = first + separator + head + "| Red | 3 |"
+    (start, end, note), = table_units(text)
+    assert text[start:end] == first.split("\n", 1)[1] and note == "in millions"
+
+
+def test_adjacent_tables_stay_separate_when_ingested():
+    from app.core.passages import table_spans
+    from app.core.table_units import table_units
+
+    first = "| Cost ($) | Count |\n|---|---|\n| 9 | 1 |"
+    second = "| Growth (%) | Year |\n|---|---|\n| 3 | 2022 |"
+    text = f"{first}\n{second}"
+    assert [text[a:b] for a, b in table_spans(text, 0, len(text))] == [first, second]
+    assert [note for _, _, note in table_units(text)] == ["column 1 only: $", "column 1 only: %"]
+
+
+@pytest.mark.parametrize("head", ["| | Rent ($) | Growth (%) |", "| | Rent ($) | Growth (%)", "|| Rent ($) | Growth (%) |"])
+def test_empty_first_header_cell_counts(head):
+    from app.core.table_units import table_units
+
+    assert table_units(head + "\n|---|---|---|\n| Pier | 12 | 7 |")[0][2] == "column 2 only: $, column 3 only: %"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compression", [False, True])
+async def test_only_the_redacted_header_can_supply_a_unit(tmp_path, monkeypatch, compression):
+    pipeline, provider, _ = build_pipeline(tmp_path, monkeypatch, [
+        ("d", "Leases", "| Pier | percent@example.org |\n|---|---|\n| Cove | 91 |")
+    ], chunk_size=400, compression=compression)
+    pipeline._config.data_policy.pii_redaction_required = True
+    await ask(pipeline, "How much is the Cove lease?")
+    assert provider.generator_calls()
+    for call in provider.generator_calls():
+        prompt = call[-1]["content"]
+        assert "Cove | 91" in prompt and "percent@example.org" not in prompt
+        assert "Table units" not in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tables", [True, False])
+async def test_table_growth_uses_only_the_room_left_after_all_previews(tmp_path, monkeypatch, tables):
+    from app.core.gatherer import EvidenceChunk
+
+    pipeline, provider, store = build_pipeline(tmp_path, monkeypatch, [("d", "Leases", "Rent for the harbour is set yearly.")],
+                                                chunk_size=400, merge_adjacent_chunks=False)
+    chunks = []
+    for i in range(20):
+        body = HEAD + ROWS[:610] if tables else "Option 1 | Option 2. " + "Read the lease. " * 38
+        body += f" End of passage {i:02d}."
+        doc = store.add(f"Schedule {i}", body)
+        chunks.append(EvidenceChunk(f"part-{i}", doc.title, body, 1, doc_id=doc.id, start_char=0, end_char=len(body)))
+    monkeypatch.setattr("app.core.orchestrator.table_evidence", lambda *_: chunks)
+    await ask(pipeline, "What is the rent for the harbour?")
+    assert provider.generator_calls()
+    for call in provider.generator_calls():
+        evidence = call[-1]["content"].split("### USER QUESTION:")[0].split("information):\n", 1)[-1].strip()
+        assert len(evidence) <= 12_000
+        assert all(f"chunk: part-{i} " in evidence for i in range(20))
+        expanded = [i for i in range(20) if f"End of passage {i:02d}." in evidence]
+        if tables:
+            assert 0 < len(expanded) < 20 and expanded == list(range(len(expanded)))
+        else:
+            assert not expanded
+
+
+def test_incomplete_exceptions_cannot_supply_a_scale():
+    from app.core.table_units import table_units
+
+    for exception in ("except employees...", "except ratios and", "except ratios…", "except (share data"):
+        assert not table_units(f"USD in thousands, {exception}\nFleet | Price\nBlue | 72")
+
+
+def test_redaction_precedes_unit_recognition_and_preserves_source_offsets():
+    from app.core.table_units import table_units
+
+    text = "Amounts in thousands\n| Pier | Fee (USD) | Growth (%) |\n|---|---|---|\n| Cove | 12 | 3 |"
+
+    def redact(line):
+        return line.replace("thousands", "removed").replace("USD", "removed")
+
+    (start, end, note), = table_units(text, redact=redact)
+    assert text[start:end] == text.split("\n", 1)[1]
+    assert note == "column 3 only: %"
+
+
+def test_incidental_separators_are_not_tables():
+    from app.core.table_units import contains_table
+
+    assert not contains_table("I used A | B in the search.\nThe example was C | D in the help text.")
+    assert not contains_table("\tFirst paragraph.\n\tSecond paragraph.")
+    assert contains_table("Dock | Fee\nMain | 80")
+    assert contains_table("Dock\tFee\nMain\t80")
+
+
+def test_parenthesized_exception():
+    from app.core.table_units import table_units
+
+    label = "USD in millions (except earnings per share)"
+    assert table_units(label + "\nItem | Amount\nEPS | 1.22")[0][2] == label
+
+
+def test_currency_data_rows_do_not_define_units():
+    from app.core.table_units import table_units
+
+    assert not table_units("Office | Currency\nLondon | GBP\nParis | EUR")
+
+
+def test_a_long_exception_is_skipped_instead_of_cut_short_to_fit_the_prompt(tmp_path):
+    from app.core.documents import DocumentStore
+    from app.core.gatherer import EvidenceChunk
+    from app.core.source_screening import SourceScreener
+    from app.core.table_units import render_table_passages
+
+    store = DocumentStore(tmp_path / "tables.db")
+    text = "Amounts in millions, except employee counts and earnings per share\nItem | Amount\nEPS | 1.22"
+    doc = store.add("Estimates", text)
+    start = text.index("EPS")
+    chunk = EvidenceChunk("row", doc.title, text[start:], 1, doc_id=doc.id, start_char=start, end_char=len(text))
+    passages = [{"number": 1, "chunk_id": "row", "body": chunk.snippet},
+                {"number": 2, "chunk_id": "other", "body": "a" * 11770}]
+    result = render_table_passages(passages, {}, [chunk], SourceScreener(store), "mark", datamark_unverified=False, redact=str)
+    assert 11920 < len(result) <= 12000
+    assert "EPS | 1.22" in result and "millions" not in result
+    store.close()

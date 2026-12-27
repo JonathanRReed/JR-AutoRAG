@@ -125,10 +125,13 @@ def table_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
             i += 1
             continue
         last = i + 1
-        # The first row may be a piece of a very long cell, without a border.
-        if last + 1 < len(lines) and text[slice(*lines[last + 1])].strip():
-            last += 1
-        while last + 1 < len(lines) and "|" in text[slice(*lines[last + 1])]:
+        while last + 1 < len(lines):
+            row = text[slice(*lines[last + 1])]
+            # The first row may be a piece of a very long cell, without a border.
+            if not row.strip() or (last > i + 1 and "|" not in row):
+                break
+            if last + 2 < len(lines) and _is_table_header_pair(row, text[slice(*lines[last + 2])]):
+                break
             last += 1
         found.append((lines[i][0], lines[last][1]))
         i = last + 1
