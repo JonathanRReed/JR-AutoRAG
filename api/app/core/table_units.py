@@ -32,6 +32,12 @@ _YEAR_LABEL = re.compile(r"\s*\d{4}\s*[(\[]")
 _DECLARATION = re.compile(r"(?:(?:all|tabular)\s+)?(?:amounts|figures|values|units)(?:\s+are)?(?:\s+in)?\s*:?", re.I)
 
 
+# How far above a passage the heading of its table is looked for, and how much text one question may read for that.
+_REACH = 50_000
+_BUDGET = 1_000_000
+_MAX_ROW = 10_000
+
+
 def _unit(label: str, *, header: bool) -> tuple[str, bool]:
     """Return a complete declaration and whether it applies to the whole table."""
     label = label.strip(" *\r")
@@ -94,9 +100,9 @@ def _header_units(rows: list[str]) -> list[str]:
     return notes
 
 
-def _blocks(text: str) -> Iterator[tuple[int, int, list[str]]]:
+def _blocks(text: str, start: int, end: int) -> Iterator[tuple[int, int, list[str]]]:
     """Read contiguous rows, keeping only the first few for header detection."""
-    lines = iter(_ROW.finditer(text))
+    lines = iter(_ROW.finditer(text, start, end))
     line = next(lines, None)
     following = next(lines, None)
     while line:
@@ -118,7 +124,7 @@ def contains_table(text: str) -> bool:
     """Two aligned rows, or a Markdown header and its rule."""
     if "|" not in text and "\t" not in text:
         return False
-    for _, _, rows in _blocks(text):
+    for _, _, rows in _blocks(text, 0, len(text)):
         if len(rows) < 2:
             continue
         if _is_table_header_pair(*rows[:2]):
@@ -133,23 +139,44 @@ def contains_table(text: str) -> bool:
     return False
 
 
+def _note(text: str, start: int, rows: list[str], redact: Callable[[str], str]) -> str:
+    if len(rows) < 2 or max(map(len, rows)) > _MAX_ROW:
+        return ""
+    above = text[max(0, start - 1024):start].rstrip().split("\n")[-1]
+    caption = ""
+    if "|" not in above and "\t" not in above and len(above) <= 512:
+        caption, _ = _unit(redact(above), header=False)
+    headers = _header_units([redact(row) for row in rows])
+    return ", ".join(dict.fromkeys(filter(None, [caption, *headers])))
+
+
 def table_units(
     text: str, continuations: set[int] | None = None, *, redact: Callable[[str], str] = str,
+    around: tuple[int, int] | None = None,
 ) -> list[tuple[int, int, str]]:
-    """Ranges in the original text, with units read only from redacted headings."""
+    """Ranges in the original text, with units read only from redacted headings.
+
+    ``around`` keeps to the tables that touch one passage and reads no more than ``_REACH`` above it.
+    """
+    first, last = around or (0, len(text))
+    low = max(0, first - _REACH)
+    if low:
+        low = text.find("\n", low, first) + 1 or first
+    high = last
+    for _ in range(3):  # a heading row at the end of the passage needs the rows below it
+        line_end = text.find("\n", high, last + _REACH)
+        high = line_end + 1 if line_end >= 0 else min(len(text), last + _REACH)
     tables = []
-    note = ""
-    for start, end, rows in _blocks(text):
+    head: tuple[int, list[str]] | None = None
+    note: str | None = None
+    for start, end, rows in _blocks(text, low, high):
         if not continuations or start not in continuations:
-            note = ""
-            if len(rows) < 2:
-                continue
-            above = text[max(0, start - 1024):start].rstrip().split("\n")[-1]
-            caption = ""
-            if "|" not in above and "\t" not in above and len(above) <= 512:
-                caption, _ = _unit(redact(above), header=False)
-            headers = _header_units([redact(row) for row in rows])
-            note = ", ".join(dict.fromkeys(filter(None, [caption, *headers])))
+            # A table that is already running where the reading begins has its heading further up.
+            head, note = (None if low and start == low else (start, rows)), None
+        if head is None or start >= last or end <= first:
+            continue
+        if note is None:
+            note = _note(text, *head, redact)
         if note:
             tables.append((start, end, note))
     return tables
@@ -160,7 +187,8 @@ def add_table_units(
 ) -> None:
     """Annotate only the prompt copies of screened passages, including isolated row hits."""
     by_id = {chunk.id: chunk for chunk in chunks}
-    documents: dict[str, tuple[str, list[tuple[int, int, str]]]] = {}
+    documents: dict[str, tuple[str, set[int]]] = {}
+    budget = _BUDGET
     for passage in passages:
         chunk = by_id.get(passage["chunk_id"])
         if not chunk or not chunk.doc_id or chunk.source_document_ids:
@@ -176,9 +204,15 @@ def add_table_units(
                 continue
             positions = str(doc.metadata.get("table_continuations", ""))
             continuations = {int(s) for s in positions.split(",") if s.isdecimal() and len(s) <= 12}
-            documents[chunk.doc_id] = (doc.text, table_units(doc.text, continuations, redact=redact))
-        text, tables = documents[chunk.doc_id]
+            documents[chunk.doc_id] = (doc.text, continuations)
+        text, continuations = documents[chunk.doc_id]
         if start < 0 or end > len(text) or text[start:end] != original:
+            continue
+        budget -= min(start, _REACH) + end - start
+        if budget < 0:
+            break
+        tables = table_units(text, continuations, redact=redact, around=(start, end))
+        if not tables:
             continue
         body = passage["body"]
         safe = redact(original)
@@ -190,7 +224,7 @@ def add_table_units(
             at = max(0, left - start)
             if not whole or safe[:at] != original[:at]:
                 # Compression can drop a table. Only a row found nowhere else shows that this one is still here.
-                rows = [redact(row) for row in text[max(left, start):min(right, end)].split("\n") if row.strip()]
+                rows = (redact(row) for row in text[max(left, start):min(right, end)].split("\n") if row.strip())
                 at = next((body.find(row) for row in rows if safe.count(row) == 1 and body.count(row) == 1), -1)
                 if at < 0:
                     continue
