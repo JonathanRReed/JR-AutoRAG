@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Units in table answers
+
+When a table splits across passages, the assistant now sees the units listed above the table or in its headings. The answer prompt asks it to include those units with the numbers. This also works on existing documents when the stored text still has the units.
+
 ### Finding names and dates in a selected document
 
 When you search one document with Bekko and Ettin, the reranker now also reads the document's opening passage, even if it lacks the search terms. It takes the last spot in a full list of candidates.
