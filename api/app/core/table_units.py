@@ -35,6 +35,12 @@ _AMOUNTS_IN = re.compile(r"([(\[])\s*(?:all\s+)?(?:amounts|figures|values)(?:\s+
 _DECLARATION = re.compile(r"(?:(?:all|tabular)\s+)?(?:amounts|figures|values|units)(?:\s+are)?(?:\s+in)?\s*:?", re.I)
 
 
+# How far above and below a passage the unit of its table is looked for, and how much text one question may read for that.
+_REACH = 50_000
+_BUDGET = 1_000_000
+_MAX_ROW = 10_000
+
+
 def _unit(label: str, *, header: bool) -> tuple[str, bool]:
     """Return a complete declaration and whether it applies to the whole table."""
     label = label.strip(" *\r")
@@ -98,9 +104,9 @@ def _header_units(rows: list[str]) -> list[str]:
     return notes
 
 
-def _blocks(text: str) -> Iterator[tuple[int, int, list[str]]]:
+def _blocks(text: str, start: int, end: int) -> Iterator[tuple[int, int, list[str]]]:
     """Read contiguous rows, keeping only the first few for header detection."""
-    lines = iter(_ROW.finditer(text))
+    lines = iter(_ROW.finditer(text, start, end))
     line = next(lines, None)
     following = next(lines, None)
     while line:
@@ -131,33 +137,52 @@ def _unit_below(text: str, start: int, end: int, *, last: bool, redact: Callable
     return units.pop() if len(units) == 1 else ""
 
 
+def _note(text: str, start: int, rows: list[str], redact: Callable[[str], str]) -> str:
+    above = text[max(0, start - 1024):start].rstrip().split("\n")[-1]
+    caption = ""
+    if "|" not in above and "\t" not in above and len(above) <= 512:
+        caption, _ = _unit(redact(above), header=False)
+    headers = _header_units([redact(row) for row in rows])
+    return ", ".join(dict.fromkeys(filter(None, [caption, *headers])))
+
+
 def table_units(
     text: str, continuations: set[int] | None = None, *, redact: Callable[[str], str] = str,
+    around: tuple[int, int] | None = None,
 ) -> list[tuple[int, int, str]]:
-    """Ranges in the original text, with units read only from redacted headings."""
+    """Ranges in the original text, with units read only from redacted headings.
+
+    ``around`` keeps to the tables that touch one passage and reads no more than ``_REACH`` above and below it.
+    """
+    first, last = around or (0, len(text))
+    low = max(0, first - _REACH)
+    if low:
+        low = text.find("\n", low, first) + 1 or first
+    high = min(len(text), last + _REACH)
     tables = []
-    note = ""
-    blocks = list(_blocks(text))
+    head: tuple[int, list[str]] | None = None
+    note: str | None = None
+    blocks = list(_blocks(text, low, high))
     for index, (start, end, rows) in enumerate(blocks):
         if not continuations or start not in continuations:
+            # A table that is already running where the reading begins has its heading further up.
+            head, note = (None if low and start == low else (start, rows)), None
+        if head is None or start >= last or end <= first:
+            continue
+        if note is None:
             note = ""
-            if len(rows) < 2:
-                continue
-            above = text[max(0, start - 1024):start].rstrip().split("\n")[-1]
-            caption = ""
-            if "|" not in above and "\t" not in above and len(above) <= 512:
-                caption, _ = _unit(redact(above), header=False)
-            headers = _header_units([redact(row) for row in rows])
-            note = ", ".join(dict.fromkeys(filter(None, [caption, *headers])))
-            if not _HAS_SCALE.search(note):
-                # Later parts of the same long table stand between it and the text below.
-                after = index + 1
-                while after < len(blocks) and continuations and blocks[after][0] in continuations:
-                    after += 1
-                last = after == len(blocks)
-                below = _unit_below(text, blocks[after - 1][1], len(text) if last else blocks[after][0], last=last, redact=redact)
-                if not note or _HAS_SCALE.search(below):
-                    note = ", ".join(filter(None, [below, note]))
+            if len(head[1]) > 1 and max(map(len, head[1])) <= _MAX_ROW:
+                note = _note(text, *head, redact)
+                if not _HAS_SCALE.search(note):
+                    # Later parts of the same long table stand between it and the text below.
+                    after = index + 1
+                    while after < len(blocks) and continuations and blocks[after][0] in continuations:
+                        after += 1
+                    final = after == len(blocks)
+                    below = _unit_below(text, blocks[after - 1][1], high if final else blocks[after][0],
+                                        last=final and high == len(text), redact=redact)
+                    if not note or _HAS_SCALE.search(below):
+                        note = ", ".join(filter(None, [below, note]))
         if note:
             tables.append((start, end, note))
     return tables
@@ -168,7 +193,8 @@ def add_table_units(
 ) -> None:
     """Annotate only the prompt copies of screened passages, including isolated row hits."""
     by_id = {chunk.id: chunk for chunk in chunks}
-    documents: dict[str, tuple[str, list[tuple[int, int, str]]]] = {}
+    documents: dict[str, tuple[str, set[int]]] = {}
+    budget = _BUDGET
     for passage in passages:
         chunk = by_id.get(passage["chunk_id"])
         if not chunk or not chunk.doc_id or chunk.source_document_ids:
@@ -184,9 +210,15 @@ def add_table_units(
                 continue
             positions = str(doc.metadata.get("table_continuations", ""))
             continuations = {int(s) for s in positions.split(",") if s.isdecimal() and len(s) <= 12}
-            documents[chunk.doc_id] = (doc.text, table_units(doc.text, continuations, redact=redact))
-        text, tables = documents[chunk.doc_id]
+            documents[chunk.doc_id] = (doc.text, continuations)
+        text, continuations = documents[chunk.doc_id]
         if start < 0 or end > len(text) or text[start:end] != original:
+            continue
+        budget -= min(start, _REACH) + min(len(text), end + _REACH) - start
+        if budget < 0:
+            break
+        tables = table_units(text, continuations, redact=redact, around=(start, end))
+        if not tables:
             continue
         body = passage["body"]
         safe = redact(original)
@@ -198,7 +230,7 @@ def add_table_units(
             at = max(0, left - start)
             if not whole or safe[:at] != original[:at]:
                 # Compression can drop a table. Only a row found nowhere else shows that this one is still here.
-                rows = [redact(row) for row in text[max(left, start):min(right, end)].split("\n") if row.strip()]
+                rows = (redact(row) for row in text[max(left, start):min(right, end)].split("\n") if row.strip())
                 at = next((body.find(row) for row in rows if safe.count(row) == 1 and body.count(row) == 1), -1)
                 if at < 0:
                     continue

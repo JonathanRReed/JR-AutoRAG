@@ -406,3 +406,64 @@ def test_prose_with_a_parenthesized_amount_is_not_a_caption(sentence):
     rows = "\nItem | Value\nLease | 72"
     assert not table_units(sentence + rows)
     assert table_units("Balance sheet (in thousands)" + rows)[0][2] == "in thousands"
+
+
+def test_a_passage_reads_only_the_text_around_it(monkeypatch):
+    from app.core import table_units as units
+
+    monkeypatch.setattr(units, "_REACH", 200)
+    block = "Amounts in thousands\nFleet | Price\nBlue | 72\n\n"
+    text = block * 2000
+    seen = []
+
+    def redact(line):
+        seen.append(line)
+        return line
+
+    start = len(block) * 1000 + block.index("Blue")
+    assert [note for *_, note in units.table_units(text, redact=redact, around=(start, start + 9))] == ["in thousands"]
+    assert len(seen) == 3
+
+
+def test_the_text_around_a_passage_gives_the_same_units_as_the_whole_document():
+    from app.core.table_units import table_units
+
+    positions = []
+    rent = repeat_table_heads("Rent (in millions)\n" + HEAD + ROWS, 400, continuations=positions)
+    text = rent + "\n\nSome words.\n\nCosts (in thousands)\nFleet | Price\nBlue | 72"
+    everything = table_units(text, set(positions))
+    assert len(everything) > 3
+    for start in range(0, len(text) - 80, 37):
+        touched = [table for table in everything if table[0] < start + 80 and table[1] > start]
+        assert [t[2] for t in table_units(text, set(positions), around=(start, start + 80))] == [t[2] for t in touched]
+
+
+def test_a_table_whose_heading_is_out_of_reach_gets_no_unit(monkeypatch):
+    from app.core import table_units as units
+
+    monkeypatch.setattr(units, "_REACH", 100)
+    text = "Rent (in millions)\n" + HEAD + ROWS
+    start = text.index("| Pier 60")
+    assert units.table_units(text, around=(start, start + 20)) == []
+    assert units.table_units(HEAD + "| Pier 1 | " + "9" * 20_000 + " | 4 |\n") == []
+
+
+def test_one_question_reads_a_limited_amount_of_text(tmp_path, monkeypatch):
+    from app.core import table_units as units
+    from app.core.documents import DocumentStore
+    from app.core.gatherer import EvidenceChunk
+    from app.core.source_screening import SourceScreener
+
+    text = "Rent (in millions)\nFleet | Price\n" + "\n".join(f"Ship {i} | {i}" for i in range(40))
+    store = DocumentStore(tmp_path / "docs.db")
+    doc = store.add("Costs", text)
+    chunks, passages = [], []
+    for i in range(20, 24):
+        start = text.index(f"Ship {i}")
+        end = text.index("\n", start)
+        chunks.append(EvidenceChunk(str(i), doc.title, text[start:end], 1, doc_id=doc.id, start_char=start, end_char=end))
+        passages.append({"chunk_id": str(i), "body": text[start:end]})
+    monkeypatch.setattr(units, "_BUDGET", 2 * len(text))
+    units.add_table_units(passages, chunks, SourceScreener(store))
+    assert ["millions" in passage["body"] for passage in passages] == [True, True, False, False]
+    store.close()
