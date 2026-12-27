@@ -109,6 +109,10 @@ def test_a_caption_between_two_tables_belongs_to_the_second():
     assert start > len(ROWS) and "millions" in note
 
 
+def test_a_caption_of_several_lines_gives_the_table_above_it_no_unit():
+    assert table_units(f"{ROWS}\n\nLiabilities (in millions):\nAs of December 31, 2019\nItem | 2019\nLoans | 7") == []
+
+
 def test_a_unit_above_the_table_wins():
     [(_, _, note)] = table_units(f"Assets (in millions):\n{ROWS}\n\nProperty consists of the following (in thousands):")
     assert "millions" in note and "thousands" not in note
@@ -129,8 +133,8 @@ def test_a_scale_below_the_table_joins_the_units_of_its_columns(head, below, exp
 def test_the_text_below_is_read_only_within_reach(monkeypatch):
     from app.core import table_units as units
 
-    monkeypatch.setattr(units, "_REACH", 300)
-    near = f"{ROWS}\n\nAmounts in thousands\n" + "Words. " * 100
-    far = ROWS + "\n" + "Boats | 1 | 1\n" * 40 + "\nAmounts in thousands"
+    monkeypatch.setattr(units, "_REACH", 1500)
+    near = f"{ROWS}\n\nAmounts in thousands\n" + "Words. " * 400
+    far = ROWS + "\n" + "Boats | 1 | 1\n" * 200 + "\nAmounts in thousands"
     assert [note for *_, note in units.table_units(near, around=(0, 20))] == ["in thousands"]
     assert units.table_units(far, around=(0, 20)) == []
