@@ -3657,7 +3657,7 @@ class Orchestrator:
             strict_instruction = (
                 "Answer using only the knowledge base passages. Put the bracketed number of its source "
                 "after every factual claim, for example [1]. Quote only text that supports a claim you are "
-                "making. Never invent dates or numbers. Check that the evidence answers this exact question."
+                "making. Never invent dates, numbers or quotes. Check that the evidence answers this exact question."
             )
             continue_instruction = (
                 "Provide just the next sentence of the answer, grounded in the knowledge base passages, "
@@ -3694,9 +3694,10 @@ Check who did what to whom. Match the place, time and quantity being measured. K
 Match the meaning across languages. Allow harmless typos, synonyms and rounding.
 You may combine passages or calculate an answer from their figures. A threshold in the question need not appear in the text.
 If the passages settle a yes or no question, give that answer, even when it is no.
-If a required detail is missing or a premise is unsupported, do not answer a different question.
-Start with "I cannot answer" in the user's language and name the missing detail or mistaken premise.
-Then briefly cite what the passages do say. If unrelated, say what they cover. Answer any supported parts.
+If the passages support only part of the question, answer that part first, then say which detail is missing.
+If they support no part of it, or a premise is unsupported, do not answer a different question.
+Then start with "I cannot answer" in the user's language and name the missing detail or mistaken premise.
+Briefly cite what the passages do say. If unrelated, say what they cover.
 Give each table amount and calculated result with its stated unit and scale. Spell out any scale such as thousands or millions.
 Follow column units and exceptions such as per share. Never guess a unit. Do not quote table unit notes.
 
