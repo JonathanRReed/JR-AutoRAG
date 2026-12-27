@@ -393,3 +393,41 @@ def test_reply_larger_than_pinned_is_refused_and_leaves_no_part_file(site, tmp_p
     monkeypatch.setitem(site.files, "onnx/model.onnx", NETWORK)
     model_store.fetch(MODEL.model_id)
     assert model_store.installed(MODEL.model_id)
+
+
+@pytest.mark.parametrize(("device", "together"), [("mps:0", 1), ("cpu", 4)])
+def test_models_on_an_apple_gpu_take_turns(device: str, together: int):
+    """PyTorch ends the whole app when several threads use an Apple GPU at once."""
+    running, most, count = 0, 0, threading.Lock()
+    all_in = threading.Barrier(4)
+
+    class Model:
+        def __init__(self) -> None:
+            self.device = device
+
+        def encode(self, texts, **_options):
+            nonlocal running, most
+            with count:
+                running += 1
+                most = max(most, running)
+            try:
+                all_in.wait(timeout=0.05)  # Everybody meets here, unless they take turns.
+            except threading.BrokenBarrierError:
+                pass
+            with count:
+                running -= 1
+            return texts
+
+        predict = encode
+
+    models = [model_store.shared_model((device, kind), Model) for kind in ("embedder", "reranker")]
+    calls = [call for model in models for call in (model.encode, model.predict)]
+    answers: list = []
+    threads = [threading.Thread(target=lambda call=call: answers.append(call(["a"]))) for call in calls]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert answers == [["a"]] * 4
+    assert most == together
