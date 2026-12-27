@@ -44,10 +44,10 @@ async def test_the_second_step_finds_the_passage_that_lacks_every_word_of_the_qu
     app._retrieval._docs.add("Orla Vint", "The sailor Orla Vint died in Quarrowby in 1902.", on_duplicate="replace")
     app._retrieval._docs.add("Fairs", "Quarrowby holds the oldest wool fair of Marlshire.", on_duplicate="replace")
     for i in range(60):
-        app._retrieval._docs.add(f"Sailor {i}", f"The sailor number {i} died in a town of the county, says Orla Vint {i}.", on_duplicate="replace")
+        app._retrieval._docs.add(f"Sailor {i}", f"The sailor number {i} came home in spring.", on_duplicate="replace")
     app._retrieval.build()
     app._provider = model = TwoSteps()
     result = await app.answer(QUESTION)
-    assert "Marlshire" not in model.prompts[0]
+    assert "died in Quarrowby" in model.prompts[0] and "Marlshire" not in model.prompts[0]
     assert "Marlshire" in model.prompts[1]
     assert "Marlshire" in result["answer"]
