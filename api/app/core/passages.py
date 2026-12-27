@@ -155,13 +155,20 @@ def _rows_together(text: str, start: int, end: int, target: int) -> list[tuple[i
     return spans
 
 
-def repeat_table_heads(text: str, target: int) -> str:
+def repeat_table_heads(text: str, target: int, *, continuations: list[int] | None = None) -> str:
     """The text, with every long table as several, each with the head: a passage from the middle still names its columns."""
-    pieces, at = [], 0
+    pieces, at, added = [], 0, 0
     for start, end in table_spans(text, 0, len(text)):
         parts = _split_markdown_table(text[start:end], target)
         if len(parts) > 1:
-            pieces += [text[at:start], "\n\n".join(parts)]
+            if continuations is not None:
+                offset = start + added
+                for part in parts[:-1]:
+                    offset += len(part) + 2
+                    continuations.append(offset)
+            joined = "\n\n".join(parts)
+            pieces += [text[at:start], joined]
+            added += len(joined) - (end - start)
             at = end
     return "".join([*pieces, text[at:]])
 
