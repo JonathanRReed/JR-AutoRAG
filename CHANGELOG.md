@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### When a passage answers a different question
+
+The app now asks the model to check who did what, where and when before answering. If the documents cover a different case, the model should say which detail is missing and cite what it found.
+
 ### Finding names and dates in a selected document
 
 When you search one document with Bekko and Ettin, the reranker now also reads the document's opening passage, even if it lacks the search terms. It takes the last spot in a full list of candidates.
