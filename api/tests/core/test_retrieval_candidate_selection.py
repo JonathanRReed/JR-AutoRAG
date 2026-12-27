@@ -453,3 +453,45 @@ async def test_question_stopwords_cannot_vote_twice_against_semantic_hits(make_e
     assert {idx for idx, _ in engine._sparse_search(query, 5)} == set()
     assert engine._literal_search("the", 5)[0]
     assert engine._literal_search("the results are on the desk", 5)[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pool, light, exact", [
+    (5, True, False), (20, True, False), (30, True, False),
+    (20, False, False), (20, True, True),
+])
+async def test_rerank_pool_keeps_both_searches_and_protected_match(make_engine, monkeypatch, pool, light, exact):
+    engine, _ = make_engine([(str(i), f"Passage {i}", {}) for i in range(61)], rerank_top_k=pool)
+    config = engine._config
+    config.embedding_model = HybridConfig().embedding_model
+    if light:
+        config.embedding_model = "hotchpotch/bekko-embedding-v1-a8m"
+        config.reranker_model = "cross-encoder/ettin-reranker-32m-v1"
+    config.use_reranking = True
+    engine._reranker = object()
+    dense = [(i, 1.0) for i in range(pool)]
+    sparse = [(30 + i, 1.0) for i in range(pool)]
+    monkeypatch.setattr(engine, "_dense_search", lambda *_: dense)
+    monkeypatch.setattr(engine, "_sparse_search", lambda *_: sparse)
+    monkeypatch.setattr(engine, "_reciprocal_rank_fusion", lambda *a, **kw: dense + sparse)
+
+    def literal(*_):
+        engine._last_literal_phrase_indices = {60} if exact else set()
+        return ([(60, 8.0)] if exact else []), {}
+
+    monkeypatch.setattr(engine, "_literal_search", literal)
+    seen = []
+
+    def record(query, candidates, *_):
+        seen.extend(i for i, _ in candidates)
+        return candidates
+
+    monkeypatch.setattr(engine, "_rerank", record)
+    results = await engine.query("needle", top_k=3)
+    expected = list(range(pool))
+    if light and pool >= 20:
+        expected = [*range(10), *range(30, 40), *range(10, pool)]
+    if exact:
+        expected.insert(0, 60)
+    assert seen == expected[:pool]
+    assert len(results) == 3

@@ -4087,7 +4087,6 @@ class HybridRetrievalEngine:
             )
         else:
             fused = result_lists[0]
-        fused = fused[:rerank_k]
 
         use_reranking = (
             bool(params_with_query["use_reranking"])
@@ -4099,6 +4098,21 @@ class HybridRetrievalEngine:
             if params_with_query.get("use_colbert") is not None
             else self._config.use_colbert
         )
+
+        if (
+            use_reranking and self._reranker
+            and self._config.embedding_model.startswith("hotchpotch/bekko-")
+            and self._config.reranker_model.startswith("cross-encoder/ettin-reranker-")
+        ):
+            # Keep fusion order within each group, including the protected literal at the front.
+            first = {i for seq in (dense_results, sparse_results) for i, _ in seq[:10]}
+            if (
+                literal_results and overrides["literal_weight"] > 0
+                and exact_phrase_indices == {literal_results[0][0]}
+            ):
+                first.add(literal_results[0][0])
+            fused = sorted(fused, key=lambda pair: pair[0] not in first)
+        fused = fused[:rerank_k]
 
         # Rerank if enabled (Slowest step, run in executor)
         if use_reranking and self._reranker:

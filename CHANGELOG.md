@@ -10,6 +10,10 @@ On an Apple silicon Mac, peak memory for the a8m encoder fell from 522 to 197 MB
 
 Loading a8m took 111 ms longer. The first question and the reports took less time. Across 40 follow-up questions per run, the median time per question rose from 1.14 to 1.22 ms.
 
+### Which passages Ettin reads
+
+With Bekko and Ettin, the reranker now gets the first ten matches by meaning and the first ten by keyword before the rest of the merged list. The pool size stays the same. A unique exact match still takes priority.
+
 ### Darkline reads single-page PDFs faster
 
 Darkline now reads a single page in one process. On 422 one-page PDFs from the olmOCR practice set, the median time over three runs fell from 40.5 to 24.8 seconds. Long files gained less. One 600-page PDF took 15.3 seconds instead of 18.1. The text stayed the same.
