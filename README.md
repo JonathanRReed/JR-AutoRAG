@@ -22,7 +22,7 @@ bun run doctor
 bun run dev:all
 ```
 
-**Light engine.** Choose Bekko a8m with Ettin 32M to run without PyTorch. Bekko a25m remains available. [See how the two setups compared](#light-engine-results).
+**Light engine.** It runs without PyTorch, needs far less memory and finds the right passage slightly less often. With Bekko a25m, the small model we recommended before, it took under 0.8 GB for the same files. The right passage was among the first ten results for 94 of 100 public test questions, against 96 with the full engine. The texts were placed straight in the library for that test, not uploaded as files. We now recommend Bekko a8m, which [tied with a25m on search quality and used less memory](#light-engine-results).
 
 ```bash
 bun install
@@ -71,7 +71,7 @@ PORT=3001 BUN_PUBLIC_BROWSER_API_BASE_URL=http://127.0.0.1:8000 bun --hot src/in
 
 On Linux with two processors, the new light setup took about a third of the time to add 5,658 files, down from 6,408 to 1,937 seconds. In three runs with 200 SciFact abstracts, median peak memory while adding files fell about 38%, from 704 to 435 MB.
 
-Search quality was a tie across 1,551 fresh questions. The table shows nDCG@10, which gives more credit when the right passage appears earlier. The score fell on TAT-QA and QASPER and rose on the other three sets. Each 95% confidence interval for the change included zero.
+Search quality was a tie across 1,551 fresh questions, with every file added through the app's upload code. The table shows nDCG@10, which gives more credit when the right passage appears earlier. The score fell on TAT-QA and QASPER and rose on the other three sets. Each 95% confidence interval for the change included zero.
 
 | Confirmation set | Questions | Previous setup | New setup |
 | --- | ---: | ---: | ---: |
