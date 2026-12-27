@@ -23,7 +23,7 @@ import numpy as np
 from .bekko import BekkoTokenizer
 
 # The most tokens (padding included) and the most memory of one batch.
-BATCH_TOKENS = 2048
+BATCH_TOKENS = 1024
 BATCH_BYTES = 120_000_000
 # Longer texts are embedded in windows of this many tokens and averaged, so no
 # text is cut off and attention memory, which grows with the square, stays small.
