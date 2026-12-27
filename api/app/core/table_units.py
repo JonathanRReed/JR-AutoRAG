@@ -133,15 +133,14 @@ def _blocks(text: str, start: int, end: int) -> Iterator[tuple[int, int, list[st
 
 
 def _unit_below(text: str, start: int, end: int, *, last: bool, redact: Callable[[str], str]) -> str:
-    """A unit declared under a table. The last line before another table is that table's caption."""
+    """A unit declared under a table. Right before another table it may belong to that one, so nothing is taken."""
+    if not last and end <= start + 1024:
+        return ""
     lines = [line.strip() for line in text[start:min(end, start + 1024)].split("\n")]
     if start + 1024 < end:
         lines = lines[:-1]  # cut in the middle
-    lines = [line for line in lines if line]
-    if not last and end <= start + 1024:
-        lines = lines[:-1]
     # "Table 2 (in millions)" introduces a table of its own, even one that was only a picture.
-    units = {unit for line in lines if len(line) <= 512 and not _NUMBERED.match(line) and (unit := _unit(redact(line), header=False)[0])}
+    units = {unit for line in lines if line and len(line) <= 512 and not _NUMBERED.match(line) and (unit := _unit(redact(line), header=False)[0])}
     return units.pop() if len(units) == 1 else ""
 
 
