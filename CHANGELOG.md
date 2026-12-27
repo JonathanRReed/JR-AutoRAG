@@ -8,6 +8,10 @@ The assistant now looks for units above a table and in its headings. The answer 
 
 New uploads record where a long table splits. On older uploads, a repeated heading alone won't carry a scale over to the next part.
 
+### No more sudden end on Apple computers
+
+One question can start several searches at the same time. On a Mac, their use of the graphics chip could end the whole app without a message. The search models now take turns there. Other computers work as before.
+
 ### Finding names and dates in a selected document
 
 When you search one document with Bekko and Ettin, the reranker now also reads the document's opening passage, even if it lacks the search terms. It takes the last spot in a full list of candidates.
