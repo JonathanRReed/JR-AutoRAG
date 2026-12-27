@@ -31,7 +31,7 @@ from ..schemas.config import RETRIEVAL_PRESETS, AppConfig, ClientDataPolicy
 from .abstention import AbstentionResult, get_abstention_rules
 from . import semantic_evidence
 from .table_evidence import table_evidence
-from .table_units import add_table_units, contains_table, render_table_passages
+from .table_units import add_table_units, render_table_passages
 from .research import follow_references, follow_up_query
 from .adaptive_gate import AdaptiveGate, GateDecision
 from .answer_confidence import build_confidence_block, recap_cached_result
@@ -2878,11 +2878,13 @@ class Orchestrator:
             retrieval_verdict = eval_result.verdict
             iteration_details["verdict"] = eval_result.verdict.value
             iteration_details["verdict_confidence"] = eval_result.confidence
-            relevance_stats = self._retrieval_evaluator.filter_relevant_sentences(
-                current_query, iteration_chunks
-            )
-            if relevance_stats.get("trimmed_chunks"):
-                iteration_details["relevance_filter"] = relevance_stats
+            # The answer often shares no word with the question. Only leave sentences out when asked to save room.
+            if getattr(cfg_retrieval, "compression", False):
+                relevance_stats = self._retrieval_evaluator.filter_relevant_sentences(
+                    current_query, iteration_chunks
+                )
+                if relevance_stats.get("trimmed_chunks"):
+                    iteration_details["relevance_filter"] = relevance_stats
 
             coverage_verdict, coverage_ratio, missing_aspects = self._retrieval_evaluator.evaluate_coverage(
                 current_query, iteration_chunks
@@ -3578,12 +3580,10 @@ class Orchestrator:
                     chunk = chunk_by_id.get(passage["chunk_id"])
                     if not chunk:
                         continue
-                    merged = chunk.id in merged_chunk_ids
-                    if len(chunk.snippet) > 200 and contains_table(chunk.snippet):
-                        limit = max_merged_chars if merged else self._shown_letters()
-                        longer[index] = {**passage, "body": redactor.clip(chunk.snippet, limit, "...")}
-                    elif merged:
-                        passage["body"] = redactor.clip(chunk.snippet, max_merged_chars, "...")
+                    # A preview can stop right before the sentence or row that was looked for.
+                    body = redactor.clip(chunk.snippet, max(max_merged_chars, 1800), "...")
+                    if len(body) > len(passage["body"]):
+                        longer[index] = {**passage, "body": body}
                 compression_details = {
                     "enabled": False,
                     "chunks_used": len(chunk_list),

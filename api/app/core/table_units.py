@@ -29,6 +29,7 @@ _UNIT = re.compile(
 _ROW = re.compile(r"^[^\n]*[|\t][^\n]*", re.M)
 _NUMBER = re.compile(r"^[(+\-−$€£¥₹ ]*\d")
 _YEAR_LABEL = re.compile(r"\s*\d{4}\s*[(\[]")
+_AMOUNTS_IN = re.compile(r"([(\[])\s*(?:all\s+)?(?:amounts|figures|values)(?:\s+are)?(?:\s+in)?$", re.I)
 _DECLARATION = re.compile(r"(?:(?:all|tabular)\s+)?(?:amounts|figures|values|units)(?:\s+are)?(?:\s+in)?\s*:?", re.I)
 
 
@@ -44,6 +45,7 @@ def _unit(label: str, *, header: bool) -> tuple[str, bool]:
         return "", False
     before = label[:match.start()].rstrip()
     after = label[match.end():].rstrip()
+    before = _AMOUNTS_IN.sub(r"\1", before)
     if before.endswith(("(", "[")):
         closer = ")" if before.endswith("(") else "]"
         if not after.endswith(closer):
@@ -133,13 +135,26 @@ def contains_table(text: str) -> bool:
     return False
 
 
+def _unit_below(text: str, start: int, end: int, *, last: bool, redact: Callable[[str], str]) -> str:
+    """A unit declared under a table. The last line before another table is that table's caption."""
+    lines = [line.strip() for line in text[start:min(end, start + 1024)].split("\n")]
+    if start + 1024 < end:
+        lines = lines[:-1]  # cut in the middle
+    lines = [line for line in lines if line]
+    if not last and end <= start + 1024:
+        lines = lines[:-1]
+    units = {unit for line in lines if len(line) <= 512 and (unit := _unit(redact(line), header=False)[0])}
+    return units.pop() if len(units) == 1 else ""
+
+
 def table_units(
     text: str, continuations: set[int] | None = None, *, redact: Callable[[str], str] = str,
 ) -> list[tuple[int, int, str]]:
     """Ranges in the original text, with units read only from redacted headings."""
     tables = []
     note = ""
-    for start, end, rows in _blocks(text):
+    blocks = list(_blocks(text))
+    for index, (start, end, rows) in enumerate(blocks):
         if not continuations or start not in continuations:
             note = ""
             if len(rows) < 2:
@@ -150,6 +165,13 @@ def table_units(
                 caption, _ = _unit(redact(above), header=False)
             headers = _header_units([redact(row) for row in rows])
             note = ", ".join(dict.fromkeys(filter(None, [caption, *headers])))
+            if not note:
+                # Later parts of the same long table stand between it and the text below.
+                after = index + 1
+                while after < len(blocks) and continuations and blocks[after][0] in continuations:
+                    after += 1
+                last = after == len(blocks)
+                note = _unit_below(text, blocks[after - 1][1], len(text) if last else blocks[after][0], last=last, redact=redact)
         if note:
             tables.append((start, end, note))
     return tables

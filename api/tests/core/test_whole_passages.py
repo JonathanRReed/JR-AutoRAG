@@ -1,0 +1,113 @@
+"""The model is shown what the search found, not only how each passage begins."""
+
+import pytest
+from test_answer_confidence import answer_pipeline
+
+from app.core.table_units import table_units
+
+FILLER = "The harbour office keeps a record of every berth, crane and storage hall it lets to visiting ships. "
+
+
+class FirstPrompt:
+    """A stand-in model that keeps the first prompt it gets for an answer."""
+
+    prompt = ""
+
+    async def chat(self, messages, **_):
+        system, user = messages[0]["content"], messages[-1]["content"]
+        if "optimal retrieval strategy" in system:
+            return "DECISION: SINGLE\nCONFIDENCE: 0.9\nREASONING: single\nCLARIFICATION: none"
+        if "verdict" in user.lower() and "evaluate" in system.lower():
+            return "VERDICT: CORRECT\nCONFIDENCE: 0.9\nREASONING: ok\nSUGGESTED_QUERY: none"
+        if "### KNOWLEDGE BASE" in user:
+            self.prompt = self.prompt or user
+            return "See the passage [1]."
+        return "OK"
+
+
+async def prompt_for(tmp_path, monkeypatch, documents, question, compression=False):
+    app = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=False)
+    app._config.retrieval.compression = compression
+    for title, text in documents:
+        app._retrieval._docs.add(title, text, on_duplicate="replace")
+    app._retrieval.build()
+    app._provider = FirstPrompt()
+    await app.answer(question)
+    return app._provider.prompt
+
+
+@pytest.mark.asyncio
+async def test_the_end_of_a_found_passage_reaches_the_model(tmp_path, monkeypatch):
+    others = " ".join(f"The berth fee for {kind} boats is {fee} euros a night." for kind, fee in [
+        ("fishing", 31), ("cargo", 310), ("pilot", 12), ("police", 9), ("ferry", 120), ("rowing", 5),
+    ])
+    text = f"{others} The berth fee for sailing boats is 47 euros a night."
+    prompt = await prompt_for(tmp_path, monkeypatch, [("Harbour rules", text)], "What is the berth fee for sailing boats?")
+    assert "47 euros a night" in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compression", [False, True])
+async def test_a_sentence_without_the_words_of_the_question_reaches_the_model(tmp_path, monkeypatch, compression):
+    """The answer to a question about weather may only speak of snow. Compression may still leave it out."""
+    text = "Houston has mild weather in winter. The weather in Houston is humid. Snowfall is rare. " + FILLER * 2
+    prompt = await prompt_for(tmp_path, monkeypatch, [("Houston", text)], "What weather is a rarity in Houston?", compression)
+    assert "Houston has mild weather" in prompt
+    assert compression or "Snowfall is rare" in prompt
+
+
+@pytest.mark.asyncio
+async def test_the_last_row_of_a_table_without_rules_reaches_the_model(tmp_path, monkeypatch):
+    text = (
+        " | December 31, 2019 | December 31, 2018\nWages and benefits owed to staff | $12,227 | $15,283\nTaxes owed | 4,354 | 4,455\n"
+        "Lease liabilities | 5,109 | —\nOther amounts owed | 6,066 | 5,553\nTotal accrued liabilities | $27,756 | $25,291\n\n"
+        "Accrued Liabilities\n\nAccrued liabilities consisted of the following (in thousands):"
+    )
+    prompt = await prompt_for(tmp_path, monkeypatch, [("Annual report", text)], "What are the total accrued liabilities at 31 December 2019?")
+    assert "$27,756" in prompt
+    assert "[Table units, context only: in thousands]" in prompt
+
+
+@pytest.mark.asyncio
+async def test_many_long_passages_stay_within_the_limit_and_keep_their_beginnings(tmp_path, monkeypatch):
+    documents = [(f"Berth {i}", f"Berth {i} fee note. " + FILLER * 7 + f"The fee of berth {i} is {i} euros.") for i in range(40)]
+    prompt = await prompt_for(tmp_path, monkeypatch, documents, "What is the berth fee?")
+    knowledge = prompt[:prompt.index("### USER QUESTION")]
+    assert len(knowledge) < 12_500
+    assert knowledge.count("SOURCE [") == knowledge.count("fee note")
+    assert "euros." in knowledge
+
+
+ROWS = "Item | 2019 | 2018\nLand | 40 | 35\nShips | 12 | 9"
+
+
+@pytest.mark.parametrize("below", [
+    "Property consists of the following (in thousands):",
+    "4. Property\n\nProperty consists of the following (in thousands):\n\nDepreciation was $0.9 million.",
+    "Reconciliation of net income (amounts in thousands):",
+    "NOTES TO THE STATEMENTS (continued) (in thousands, except per share amounts)",
+    "Amounts in thousands",
+])
+def test_a_unit_below_the_table_counts_when_no_other_table_follows(below):
+    [(_, _, note)] = table_units(f"{ROWS}\n\n{below}")
+    assert "thousands" in note
+
+
+@pytest.mark.parametrize("below", [
+    "Sales rose (in thousands).",
+    "Revenue grew by $128.4 million to $570.4 million.",
+    "Land (in thousands):\n\nShips (in millions):",
+    "x" * 1100 + "\nProperty consists of the following (in thousands):",
+])
+def test_text_below_a_table_that_settles_no_unit(below):
+    assert table_units(f"{ROWS}\n\n{below}") == []
+
+
+def test_a_caption_between_two_tables_belongs_to_the_second():
+    [(start, _, note)] = table_units(f"{ROWS}\n\nLiabilities (in millions):\n\nItem | 2019\nLoans | 7")
+    assert start > len(ROWS) and "millions" in note
+
+
+def test_a_unit_above_the_table_wins():
+    [(_, _, note)] = table_units(f"Assets (in millions):\n{ROWS}\n\nProperty consists of the following (in thousands):")
+    assert "millions" in note and "thousands" not in note
