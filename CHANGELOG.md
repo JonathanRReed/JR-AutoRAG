@@ -8,6 +8,10 @@ The assistant now looks for units above a table and in its headings. The answer 
 
 New uploads record where a long table splits. On older uploads, a repeated heading alone won't carry a scale over to the next part.
 
+### When a passage answers a different question
+
+The app now asks the model to check who did what, where and when before answering. If the documents cover a different case, the model should say which detail is missing and cite what it found.
+
 ### No more sudden end on Apple computers
 
 One question can start several searches at the same time. On a Mac, their use of the graphics chip could end the whole app without a message. The search models now take turns there. Other computers work as before.
