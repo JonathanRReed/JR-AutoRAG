@@ -27,7 +27,12 @@ _UNIT = re.compile(
     re.I,
 )
 _HAS_SCALE = re.compile(rf"{_SCALE}|(?<![a-z])(?:bn|[mk])\b", re.I)
-_NUMBERED = re.compile(r"(?i:table|exhibit|figure|schedule)\s+(?:\d|[A-Z]\b|[IVXLC]+\b|[ivx]+\b)")
+_COLUMN = re.compile(r"\b(?:cols?|columns?|only)\b", re.I)
+# A numbered caption can introduce a picture, with no rows to mark the new table.
+_CAPTION = re.compile(
+    r"""[>#"‘“'«「]|(?i:table|exhibit|figure)\b|"""
+    r"(?!column\b)[^\W\d_]+(?:[\s.:#№-]*\d|\s+(?:[A-Z]|[IVXLC]+|[ivx]+)\b)", re.I,
+)
 _ROW = re.compile(r"^[^\n]*[|\t][^\n]*", re.M)
 _NUMBER = re.compile(r"^[(+\-−$€£¥₹ ]*\d")
 _YEAR_LABEL = re.compile(r"\s*\d{4}\s*[(\[]")
@@ -132,23 +137,43 @@ def _blocks(text: str, start: int, end: int) -> Iterator[tuple[int, int, list[st
         yield start, end, rows
 
 
-def _unit_below(text: str, start: int, end: int, *, last: bool, redact: Callable[[str], str]) -> str:
+def _caption_unit(line: str, headings: list[str]) -> str:
+    """A unit outside the grid must not lose a restriction to one column."""
+    unit, general = _unit(line, header=False)
+    if not unit or general:
+        return unit
+    subject = re.split(r"[([]", line, maxsplit=1)[0].strip(" *:").casefold()
+    if match := re.fullmatch(r"column\s+(\d+)(?:\s+only)?", subject):
+        column = int(match[1])
+        return f"column {column} only: {unit}" if 1 <= column <= len(headings) else ""
+    if subject and subject in headings:
+        return f"column {headings.index(subject) + 1} only: {unit}" if headings.count(subject) == 1 else ""
+    if _COLUMN.search(line):
+        return ""
+    return unit
+
+
+def _unit_below(text: str, start: int, end: int, headings: list[str], *, last: bool, redact: Callable[[str], str]) -> str:
     """A unit declared under a table. Right before another table it may belong to that one, so nothing is taken."""
     if not last and end <= start + 1024:
         return ""
     lines = [line.strip() for line in text[start:min(end, start + 1024)].split("\n")]
     if start + 1024 < end:
         lines = lines[:-1]  # cut in the middle
-    # "Table 2 (in millions)" introduces a table of its own, even one that was only a picture.
-    units = {unit for line in lines if line and len(line) <= 512 and not _NUMBERED.match(line) and (unit := _unit(redact(line), header=False)[0])}
+    units = set()
+    for line in lines:
+        if _CAPTION.match(line.lstrip("*_")) or len(line) > 512:
+            break
+        if line and (unit := _caption_unit(redact(line), headings)):
+            units.add(unit)
     return units.pop() if len(units) == 1 else ""
 
 
-def _note(text: str, start: int, rows: list[str], redact: Callable[[str], str]) -> str:
+def _note(text: str, start: int, rows: list[str], headings: list[str], redact: Callable[[str], str]) -> str:
     above = text[max(0, start - 1024):start].rstrip().split("\n")[-1]
     caption = ""
     if "|" not in above and "\t" not in above and len(above) <= 512:
-        caption, _ = _unit(redact(above), header=False)
+        caption = _caption_unit(redact(above), headings)
     headers = _header_units([redact(row) for row in rows])
     return ", ".join(dict.fromkeys(filter(None, [caption, *headers])))
 
@@ -179,14 +204,15 @@ def table_units(
         if note is None:
             note = ""
             if len(head[1]) > 1 and max(map(len, head[1])) <= _MAX_ROW:
-                note = _note(text, *head, redact)
+                headings = [cell.strip().casefold() for cell in _cells(head[1][0])]
+                note = _note(text, *head, headings, redact)
                 if not _HAS_SCALE.search(note):
                     # Later parts of the same long table stand between it and the text below.
                     after = index + 1
                     while after < len(blocks) and continuations and blocks[after][0] in continuations:
                         after += 1
                     final = after == len(blocks)
-                    below = _unit_below(text, blocks[after - 1][1], high if final else blocks[after][0],
+                    below = _unit_below(text, blocks[after - 1][1], high if final else blocks[after][0], headings,
                                         last=final and high == len(text), redact=redact)
                     if not note or _HAS_SCALE.search(below):
                         note = ", ".join(filter(None, [below, note]))

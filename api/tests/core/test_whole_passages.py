@@ -138,3 +138,32 @@ def test_the_text_below_is_read_only_within_reach(monkeypatch):
     far = ROWS + "\n" + "Boats | 1 | 1\n" * 200 + "\nAmounts in thousands"
     assert [note for *_, note in units.table_units(near, around=(0, 20))] == ["in thousands"]
     assert units.table_units(far, around=(0, 20)) == []
+
+
+@pytest.mark.parametrize("above", [True, False])
+def test_a_column_note_does_not_change_the_unit_of_staff(above):
+    rows = "Port | Revenue | Staff\nLake | 4 | 12"
+    note = "Column 2 only (in millions)"
+    [(_, _, unit)] = table_units(f"{note}\n{rows}" if above else f"{rows}\n{note}")
+    assert unit == "column 2 only: in millions"
+    assert not table_units(f"{rows}\nColumn 8 only (in millions)")
+
+
+@pytest.mark.parametrize("caption", [
+    "Table 2. Expenses\nAmounts in millions of euros",
+    "> Table 2. Expenses (in millions of euros)",
+    "Tabla 2. Ventas (EUR millions)",
+    "「表2 支出」\nAmounts in millions of euros",
+])
+def test_a_new_caption_ends_the_notes_for_the_previous_table(caption):
+    [(_, _, note)] = table_units(f"Port | Revenue (USD)\nLake | 4\n\n{caption}")
+    assert note == "column 2 only: USD"
+
+
+def test_a_translated_caption_does_not_supply_a_currency():
+    assert not table_units("Port | Revenue\nLake | 4\n\nTabla 2. Ventas (EUR)")
+
+
+def test_a_note_naming_a_heading_does_not_apply_to_other_columns():
+    [(_, _, note)] = table_units("Port | Revenue | Staff\nLake | 4 | 12\nRevenue (in millions)")
+    assert note == "column 2 only: in millions"
