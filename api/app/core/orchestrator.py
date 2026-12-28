@@ -286,6 +286,12 @@ class _RequestRedactor:
             texts.append(getattr(chunk, "title", None))
         self.memory.register(*texts)
 
+    def prompt_chunks(self, chunks: list[EvidenceChunk]) -> list[EvidenceChunk]:
+        if not self.active:
+            return chunks
+        return [dataclasses.replace(c, id=self.text(c.id), title=self.text(c.title), snippet=self.text(c.snippet))
+                for c in chunks]
+
     def retriever(self, retriever: Any) -> Any:
         """Wrap a retriever so the text it returns is registered (FLARE additions)."""
         if not self.active or retriever is None:
@@ -1615,7 +1621,7 @@ class Orchestrator:
         report = current_screening_report()
         payload = {
             "comparison_refill_version": 3,
-            "passage_selection_version": 5,
+            "passage_selection_version": 6,
             "check_completed_claim": _CHECK_COMPLETED_CLAIM,
             "nli": semantic_evidence.model_revision(),
             "document_ids": document_ids or [],
@@ -2873,7 +2879,7 @@ class Orchestrator:
             redactor.register_chunks(iteration_chunks)
 
             eval_result = await self._retrieval_evaluator.evaluate(
-                current_query, iteration_chunks, self._provider, shown_letters=self._shown_letters()
+                current_query, redactor.prompt_chunks(iteration_chunks), self._provider, shown_letters=self._shown_letters()
             )
             retrieval_verdict = eval_result.verdict
             iteration_details["verdict"] = eval_result.verdict.value
@@ -2881,7 +2887,7 @@ class Orchestrator:
             # The answer often shares no word with the question. Only leave sentences out when asked to save room.
             if getattr(cfg_retrieval, "compression", False):
                 relevance_stats = self._retrieval_evaluator.filter_relevant_sentences(
-                    current_query, iteration_chunks
+                    current_query, iteration_chunks, redact=redactor.text
                 )
                 if relevance_stats.get("trimmed_chunks"):
                     iteration_details["relevance_filter"] = relevance_stats
@@ -3509,6 +3515,9 @@ class Orchestrator:
                     "body": redactor.clip(chunk.snippet, shown),
                 })
             add_table_units(passages, added, self._source_screener, redact=redactor.text)
+            for passage in passages:
+                passage["chunk_id"] = redactor.text(passage["chunk_id"])
+                passage["title"] = redactor.text(passage["title"])
             return render_evidence_block(
                 passages,
                 evidence_boundary,
@@ -3575,7 +3584,7 @@ class Orchestrator:
                 # Reserve a question-matched excerpt for each hit. Filtering edits the
                 # snippet, so keep the originals for expansion and verification.
                 excerpts = [dataclasses.replace(c) for c in chunk_list if len(c.snippet) > 200]
-                self._retrieval_evaluator.filter_relevant_sentences(query, excerpts)
+                self._retrieval_evaluator.filter_relevant_sentences(query, excerpts, redact=redactor.text)
                 previews = {c.id: redactor.clip(c.snippet, 200, "...") for c in excerpts}
                 for index, passage in enumerate(passages):
                     chunk = chunk_by_id[passage["chunk_id"]]
@@ -4181,7 +4190,8 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                     repair_kwargs["datamark_unverified"] = datamark_unverified
                 citation_result = await asyncio.wait_for(
                     self._citation_verifier.verify_and_repair(
-                        answer, context_chunks, self._provider, shown_letters=self._shown_letters(), **repair_kwargs
+                        answer, redactor.prompt_chunks(context_chunks), self._provider,
+                        shown_letters=self._shown_letters(), **repair_kwargs
                     ),
                     timeout=45.0,  # Overall timeout for citation repair
                 )
@@ -4245,7 +4255,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                 critic_result = await self._self_rag_critic.critique(
                     query=query,
                     response=answer,
-                    chunks=chunks,
+                    chunks=redactor.prompt_chunks(chunks),
                     provider=self._provider,
                     shown_letters=self._shown_letters(),
                 )

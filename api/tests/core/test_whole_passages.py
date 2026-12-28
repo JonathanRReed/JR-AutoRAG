@@ -187,11 +187,11 @@ async def port_evidence(tmp_path, monkeypatch, count, question, size=1614):
     docs = []
     for i in range(count):
         fee = f"The annual harbour lease fee at port {i} is {1000 + i} euros."
-        text = (FILLER * 24)[:size - len(fee) - 2] + ". " + fee
+        text = fee if size is None else (FILLER * 24)[:size - len(fee) - 2] + ". " + fee
         docs.append(app._retrieval._docs.add(f"Port {i:02d}", text))
 
     async def gather(*args, **kwargs):
-        chunks = [EvidenceChunk(f"port-{i:02d}", doc.title, doc.text, 1, doc_id=doc.id,
+        chunks = [EvidenceChunk(doc.id, doc.title, doc.text, 1, doc_id=doc.id,
                                 start_char=0, end_char=len(doc.text)) for i, doc in enumerate(docs)]
         return EvidenceBundle(chunks, 1, 0, {})
 
@@ -253,3 +253,40 @@ def test_when_even_the_labels_do_not_fit_only_number_the_sources_shown():
     assert 0 < len(passages) == evidence.count(" SOURCE [")
     assert f"SOURCE [{len(passages)}]" in evidence
     assert evidence.endswith("<<<mark END>>>")
+
+
+@pytest.mark.parametrize("compression", [False, True])
+@pytest.mark.parametrize("count", [80, 1])
+@pytest.mark.asyncio
+async def test_respects_the_redaction_setting(tmp_path, monkeypatch, compression, count):
+    from app.core.gatherer import EvidenceBundle, EvidenceChunk
+    from test_screening_enforcement import RecordingProvider
+
+    app = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=False)
+    app._config.data_policy.pii_redaction_required = True
+    app._config.retrieval.compression = compression
+    app._config.retrieval.merge_adjacent_chunks = False
+    app._provider = provider = RecordingProvider("See the passage [1].")
+    prefix = "Contact " if count == 80 else (FILLER * 12)[:app._shown_letters() - 10] + " "
+    docs = [app._retrieval._docs.add(f"Port {i} desk{i}@example.org",
+                                    f"{prefix}office{i}@example.org for the annual harbour lease fee at port {i}.")
+            for i in range(count)]
+
+    async def gather(*args, **kwargs):
+        return EvidenceBundle([EvidenceChunk(doc.id, doc.title, doc.text, 1, doc_id=doc.id) for doc in docs], 1, 0, {})
+
+    monkeypatch.setattr(app._gatherer, "gather", gather)
+    await app.answer("What is the annual harbour lease fee?")
+    assert provider.generator_calls() and "retrieval quality evaluator" in provider.all_text()
+    assert all("office0" not in str(call) and "desk0" not in str(call) for call in provider.generator_calls())
+    assert "office0" not in provider.all_text() and "desk0" not in provider.all_text()
+
+
+@pytest.mark.asyncio
+async def test_all_eighty_fees_fit_with_shorter_chunk_ids(tmp_path, monkeypatch):
+    evidence = await port_evidence(tmp_path, monkeypatch, 80, "What is the annual harbour lease fee?", size=None)
+    assert len(evidence) <= 12_000
+    assert evidence.count(" euros.") == 80
+    for i, source in enumerate(evidence.split(" SOURCE [")[1:]):
+        assert f"{i + 1}] | title: Port {i:02d}" in source
+        assert f"port {i} is {1000 + i} euros." in source

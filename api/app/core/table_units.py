@@ -304,20 +304,25 @@ def _fit_previews(passages: list[dict], render: Callable[[list[dict]], str]) -> 
         return bisect_right(range(stop + 1), _EVIDENCE_LIMIT, key=lambda n: len(render(candidate(n)))) - 1
 
     block = passages
-    field = "title"
-    short = capped(block, field, 0)
-    if len(render(short)) > _EVIDENCE_LIMIT:
-        block, field = short, "body"
-        # Keep chunk IDs unless the labels alone would crowd out the previews.
-        if len(render(capped(block, field, 1))) > _EVIDENCE_LIMIT:
-            block = capped(block, "chunk_id", 0)
-            minimum = capped(block, field, 1)
-            count = largest(len(block), lambda n: minimum[:n])
-            del passages[count:]
-            block = block[:count]
+    for field in ("chunk_id", "title"):
+        shortest = capped(block, field, 0)
+        if len(render(shortest)) <= _EVIDENCE_LIMIT:
+            limit = largest(_EVIDENCE_LIMIT, lambda n: capped(block, field, n))
+            return render(capped(block, field, limit))
+        block = shortest
 
-    limit = largest(_EVIDENCE_LIMIT, lambda n: capped(block, field, n))
-    return render(capped(block, field, limit))
+    # Keep short identifiers if the previews need trimming either way.
+    compact = [{**short, "chunk_id": p["chunk_id"]} if 0 < len(p.get("chunk_id", "")) <= 8 else short
+               for short, p in zip(block, passages, strict=True)]
+    if len(render(capped(compact, "body", 1))) <= _EVIDENCE_LIMIT:
+        block = compact
+    else:
+        minimum = capped(block, "body", 1)
+        count = largest(len(block), lambda n: minimum[:n])
+        del passages[count:]
+        block = block[:count]
+    limit = largest(_EVIDENCE_LIMIT, lambda n: capped(block, "body", n))
+    return render(capped(block, "body", limit))
 
 
 def render_table_passages(
@@ -332,29 +337,34 @@ def render_table_passages(
     def render(block: list[dict]) -> str:
         return render_evidence_block(block, boundary, datamark_unverified=datamark_unverified)
 
-    for passage in passages:
-        if "|" in passage["body"] or "\t" in passage["body"]:
-            passage["body"] = redact(passage["body"])
-    base = render(passages)
+    def prompt(passage: dict) -> dict:
+        return {**passage, "body": redact(passage["body"]), "title": redact(passage.get("title", "")),
+                "chunk_id": redact(passage.get("chunk_id", ""))}
+
+    chosen = [prompt(p) for p in passages]
+    base = render(chosen)
     room = _EVIDENCE_LIMIT - len(base)
     if room < 0:
-        return _fit_previews(passages, render)
+        result = _fit_previews(chosen, render)
+        del passages[len(chosen):]
+        return result
     if room == 0:
         return base
 
-    chosen = list(passages)
     if screener is not None:
         previews = [p.copy() for p in passages]
         add_table_units([*previews, *longer.values()], chunks, screener, redact=redact)
         for index, preview in enumerate(previews):
             if preview == passages[index]:
                 continue
-            cost = len(render([preview])) - len(render([passages[index]]))
+            preview = prompt(preview)
+            cost = len(render([preview])) - len(render([chosen[index]]))
             if cost <= room:
                 chosen[index] = preview
                 room -= cost
 
     for index, full in longer.items():
+        full = prompt(full)
         cost = len(render([full])) - len(render([chosen[index]]))
         if cost > room:
             continue
