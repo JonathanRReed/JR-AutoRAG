@@ -7,7 +7,7 @@ authors = [
   { name = "Jonathan R. Reed" },
 ]
 dependencies = [
-  "fastapi==0.168.4",
+  "fastapi==0.168.5",
   "uvicorn[standard]==0.58.0",
   "pydantic==2.14.4",
   "cryptography==51.0.1",
