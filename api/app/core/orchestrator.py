@@ -2437,13 +2437,16 @@ class Orchestrator:
         stage_start_time = plan_start
         planner_mode = "heuristic"
         corpus_size = len(getattr(self._retrieval, "_chunks", []) or [])
+        control_no_think = not getattr(cfg_retrieval, "think_in_control_calls", True)
         try:
             if hasattr(self._planner, "plan_async"):
                 plan_async_fn = self._planner.plan_async
+                plan_kwargs: dict[str, Any] = {}
                 if _accepts_kwarg(plan_async_fn, "corpus_size"):
-                    plan = await plan_async_fn(query, corpus_size=corpus_size)
-                else:
-                    plan = await plan_async_fn(query)
+                    plan_kwargs["corpus_size"] = corpus_size
+                if control_no_think:
+                    plan_kwargs["prefer_no_think"] = True
+                plan = await plan_async_fn(query, **plan_kwargs)
                 planner_mode = getattr(self._planner, "_last_planner_mode", "llm")
             else:
                 plan_fn = self._planner.plan
@@ -2506,7 +2509,10 @@ class Orchestrator:
         stage_start_time = gating_start
 
         gate_provider = self._provider if getattr(cfg_retrieval, "use_llm_gate", True) else None
-        gate_result = await self._adaptive_gate.should_retrieve(query, gate_provider)
+        if control_no_think:
+            gate_result = await self._adaptive_gate.should_retrieve(query, gate_provider, prefer_no_think=True)
+        else:
+            gate_result = await self._adaptive_gate.should_retrieve(query, gate_provider)
 
         gating_details = {
             "decision": gate_result.decision.value,
@@ -2874,9 +2880,18 @@ class Orchestrator:
             redactor.register_chunks(iteration_chunks)
 
             evaluator_provider = self._provider if getattr(cfg_retrieval, "use_llm_evaluator", True) else None
-            eval_result = await self._retrieval_evaluator.evaluate(
-                current_query, iteration_chunks, evaluator_provider, shown_letters=self._shown_letters()
-            )
+            if control_no_think:
+                eval_result = await self._retrieval_evaluator.evaluate(
+                    current_query,
+                    iteration_chunks,
+                    evaluator_provider,
+                    shown_letters=self._shown_letters(),
+                    prefer_no_think=True,
+                )
+            else:
+                eval_result = await self._retrieval_evaluator.evaluate(
+                    current_query, iteration_chunks, evaluator_provider, shown_letters=self._shown_letters()
+                )
             retrieval_verdict = eval_result.verdict
             iteration_details["verdict"] = eval_result.verdict.value
             iteration_details["verdict_confidence"] = eval_result.confidence

@@ -162,15 +162,21 @@ CLARIFICATION: [question to ask user, only if CLARIFY, else "none"]"""
         self,
         query: str,
         provider: LLMProvider,
+        *,
+        prefer_no_think: bool = False,
     ) -> GateResult:
         """Make gating decision using LLM for higher accuracy."""
         prompt = self.GATING_PROMPT.format(query=query)
 
         try:
-            response = await provider.chat([
+            messages = [
                 {"role": "system", "content": "You are a query analyzer that determines optimal retrieval strategy."},
                 {"role": "user", "content": prompt},
-            ])
+            ]
+            if prefer_no_think:
+                response = await provider.chat(messages, prefer_no_think=True)
+            else:
+                response = await provider.chat(messages)
             result = self._parse_llm_response(response)
             if (result.decision == GateDecision.NO_RETRIEVAL
                     and not any(p.fullmatch(query.strip()) for p in self._no_retrieval_re)):
@@ -232,12 +238,16 @@ CLARIFICATION: [question to ask user, only if CLARIFY, else "none"]"""
         self,
         query: str,
         provider: LLMProvider | None = None,
+        *,
+        prefer_no_think: bool = False,
     ) -> GateResult:
         """Assess if retrieval is needed and what type.
 
         Uses LLM if available, otherwise falls back to heuristics.
         """
         if provider is not None:
+            if prefer_no_think:
+                return await self.gate_llm(query, provider, prefer_no_think=True)
             return await self.gate_llm(query, provider)
         return self.gate_heuristic(query)
 

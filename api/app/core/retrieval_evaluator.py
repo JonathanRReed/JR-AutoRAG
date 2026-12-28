@@ -246,6 +246,8 @@ INCORRECT means the context is irrelevant to the query."""
         chunks: list[EvidenceChunk],
         provider: LLMProvider,
         shown_letters: int = SHOWN_LETTERS,
+        *,
+        prefer_no_think: bool = False,
     ) -> EvaluationResult:
         """Evaluate context using LLM for higher accuracy."""
         if not chunks:
@@ -263,10 +265,14 @@ INCORRECT means the context is irrelevant to the query."""
         prompt = self.LLM_EVALUATION_PROMPT.format(query=query, context=context)
 
         try:
-            response = await provider.chat([
+            messages = [
                 {"role": "system", "content": "You are a retrieval quality evaluator. " + evidence_rule(boundary)},
                 {"role": "user", "content": prompt},
-            ])
+            ]
+            if prefer_no_think:
+                response = await provider.chat(messages, prefer_no_think=True)
+            else:
+                response = await provider.chat(messages)
             return self._parse_llm_response(response, query, chunks)
         except Exception:
             return self.evaluate_heuristic(query, chunks)
@@ -320,9 +326,13 @@ INCORRECT means the context is irrelevant to the query."""
         chunks: list[EvidenceChunk],
         provider: LLMProvider | None = None,
         shown_letters: int = SHOWN_LETTERS,
+        *,
+        prefer_no_think: bool = False,
     ) -> EvaluationResult:
         """Evaluate retrieval quality using LLM if available, else heuristics."""
         if provider is not None:
+            if prefer_no_think:
+                return await self.evaluate_llm(query, chunks, provider, shown_letters, prefer_no_think=True)
             return await self.evaluate_llm(query, chunks, provider, shown_letters)
         return self.evaluate_heuristic(query, chunks)
 

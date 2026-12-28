@@ -573,7 +573,7 @@ class SmartPlanner:
 
         return params
 
-    async def analyze_query_llm(self, query: str) -> QueryAnalysis | None:
+    async def analyze_query_llm(self, query: str, *, prefer_no_think: bool = False) -> QueryAnalysis | None:
         """Use LLM to analyze the query (async)."""
         if not self._provider:
             return None
@@ -597,7 +597,7 @@ Example of the format only. Replace every <...> with terms from the query; never
 {example_block}"""
 
         try:
-            response = await self._provider.chat([
+            messages = [
                 {
                     "role": "system",
                     "content": """You are a Strategic Query Planner for an enterprise RAG system with strict citation requirements.
@@ -628,7 +628,11 @@ For each query:
 Be concise, deterministic, and follow the format exactly.""",
                 },
                 {"role": "user", "content": prompt}
-            ])
+            ]
+            if prefer_no_think:
+                response = await self._provider.chat(messages, prefer_no_think=True)
+            else:
+                response = await self._provider.chat(messages)
             self._last_planner_mode = "llm"
             return self._parse_llm_analysis(response, query)
         except Exception as e:
@@ -695,9 +699,12 @@ Be concise, deterministic, and follow the format exactly.""",
         analysis = self.analyze_query(query)
         return self._build_plan(query, analysis, corpus_size=corpus_size)
 
-    async def plan_async(self, query: str, corpus_size: int = 0) -> RetrievalPlan:
+    async def plan_async(self, query: str, corpus_size: int = 0, *, prefer_no_think: bool = False) -> RetrievalPlan:
         """Create a retrieval plan using LLM if available (async)."""
-        analysis = await self.analyze_query_llm(query)
+        if prefer_no_think:
+            analysis = await self.analyze_query_llm(query, prefer_no_think=True)
+        else:
+            analysis = await self.analyze_query_llm(query)
         if not analysis:
             analysis = self.analyze_query(query)
 

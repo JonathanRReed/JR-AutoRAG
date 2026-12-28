@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
+import httpx
 import pytest
+import respx
 
 from app.core import retrieval_evaluator
+from app.core.autotune.job import Job
+from app.core.autotune.model import LocalModel, NoReply, Passage
 from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
 from app.core.documents import DocumentStore
@@ -14,7 +19,14 @@ from app.core.gatherer import Gatherer
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
-from app.core.providers import ProviderFactory
+from app.core.providers import (
+    CloudProvider,
+    LMStudioProvider,
+    OllamaProvider,
+    OpenRouterProvider,
+    ProviderError,
+    ProviderFactory,
+)
 from app.core.retrieval_evaluator import EvaluationResult, RetrievalVerdict
 from app.core.smart_planner import Planner
 from app.core.telemetry import TelemetryStore
@@ -202,3 +214,140 @@ async def test_use_llm_evaluator_switch_uses_rules_and_drops_evaluator_call(tmp_
     assert stub_rules.roles == ["planner", "gate", "generation"]
     assert len(stub_rules.calls) == len(stub_default.calls) - 1
     assert heuristic_calls["n"] == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_think_in_control_calls_switch_non_thinking_ollama_and_other_providers(tmp_path, monkeypatch):
+    assert RetrievalDefaults().think_in_control_calls is True
+
+    orch_off, stub_off, _ = _build_pipeline(tmp_path / "off", monkeypatch, think_in_control_calls=False)
+    await orch_off.answer("When does Alpha service start on Monday?")
+    assert stub_off.roles == ["planner", "gate", "evaluator", "generation"]
+    for call in stub_off.calls:
+        if call["role"] in ("planner", "gate", "evaluator"):
+            assert call["kwargs"] == {"prefer_no_think": True}
+        else:
+            assert call["kwargs"] == {}
+
+    # OllamaProvider turns prefer_no_think=True into wire "think": false only on control calls.
+    ollama_payloads: list[dict[str, Any]] = []
+
+    def ollama_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        ollama_payloads.append(body)
+        text = _CountingStubProvider()._reply(_classify_call(body["messages"]))
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": text}})
+
+    respx.post("http://127.0.0.1:19101/api/chat").mock(side_effect=ollama_handler)
+    ollama = OllamaProvider("http://127.0.0.1:19101", "qwen3.5:4b")
+    orch_ollama, _, _ = _build_pipeline(
+        tmp_path / "ollama", monkeypatch, provider=ollama, think_in_control_calls=False
+    )
+    await orch_ollama.answer("When does Alpha service start on Monday?")
+    assert len(ollama_payloads) == 4
+    assert [p.get("think") for p in ollama_payloads] == [False, False, False, None]
+    assert all("prefer_no_think" not in p and "keep_alive" not in p for p in ollama_payloads)
+
+    # Non-thinking Ollama model: repeats once without "think" and remembers that model.
+    no_think_payloads: list[dict[str, Any]] = []
+
+    def no_think_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        no_think_payloads.append(body)
+        if "think" in body:
+            return httpx.Response(400, json={"error": '"llama3" does not support thinking'})
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": "ok"}})
+
+    respx.post("http://127.0.0.1:19102/api/chat").mock(side_effect=no_think_handler)
+    no_think_ollama = OllamaProvider("http://127.0.0.1:19102", "llama3")
+    assert await no_think_ollama.chat([{"role": "user", "content": "hi"}], prefer_no_think=True) == "ok"
+    assert await no_think_ollama.chat([{"role": "user", "content": "hi"}], prefer_no_think=True) == "ok"
+    assert len(no_think_payloads) == 3
+    assert no_think_payloads[0].get("think") is False
+    assert "think" not in no_think_payloads[1]
+    assert "think" not in no_think_payloads[2]
+
+    # Stream fallback on a fresh non-thinking model.
+    stream_payloads: list[dict[str, Any]] = []
+
+    def stream_no_think_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        stream_payloads.append(body)
+        if "think" in body:
+            return httpx.Response(400, json={"error": '"llama3" does not support thinking'})
+        line = json.dumps({"message": {"role": "assistant", "content": "stream-ok"}, "done": True}) + "\n"
+        return httpx.Response(200, text=line)
+
+    respx.post("http://127.0.0.1:19103/api/chat").mock(side_effect=stream_no_think_handler)
+    no_think_stream = OllamaProvider("http://127.0.0.1:19103", "llama3")
+    tokens = [t async for t in no_think_stream.chat_stream([{"role": "user", "content": "hi"}], prefer_no_think=True)]
+    assert "".join(tokens) == "stream-ok"
+    assert len(stream_payloads) == 2
+    assert stream_payloads[0].get("think") is False and "think" not in stream_payloads[1]
+
+    # Unrelated 400 error still raises without retrying.
+    unrelated_count = {"n": 0}
+
+    def unrelated_400(request: httpx.Request) -> httpx.Response:
+        unrelated_count["n"] += 1
+        return httpx.Response(400, json={"error": "model not found"})
+
+    respx.post("http://127.0.0.1:19104/api/chat").mock(side_effect=unrelated_400)
+    with pytest.raises(ProviderError):
+        await OllamaProvider("http://127.0.0.1:19104", "missing").chat(
+            [{"role": "user", "content": "hi"}], prefer_no_think=True
+        )
+    assert unrelated_count["n"] == 1
+
+    # Other providers ignore prefer_no_think and never forward it or "think".
+    other_payloads: list[dict[str, Any]] = []
+
+    def other_handler(request: httpx.Request) -> httpx.Response:
+        other_payloads.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+
+    respx.post("http://127.0.0.1:19105/v1/chat/completions").mock(side_effect=other_handler)
+    respx.post("https://example.invalid/v1/chat/completions").mock(side_effect=other_handler)
+    respx.post("https://openrouter.ai/api/v1/chat/completions").mock(side_effect=other_handler)
+
+    await LMStudioProvider("http://127.0.0.1:19105", "m").chat([{"role": "user", "content": "hi"}], prefer_no_think=True)
+    await CloudProvider("https://example.invalid", "m").chat([{"role": "user", "content": "hi"}], prefer_no_think=True)
+    await OpenRouterProvider(api_key="k", default_model="m", base_url="https://openrouter.ai/api/v1").chat(
+        [{"role": "user", "content": "hi"}], prefer_no_think=True
+    )
+    assert len(other_payloads) == 3
+    assert all("think" not in p and "prefer_no_think" not in p for p in other_payloads)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_autotune_explicit_think_is_unchanged_and_does_not_retry():
+    payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        payloads.append(body)
+        if "think" in body:
+            return httpx.Response(400, json={"error": '"llama3" does not support thinking'})
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": "ok"}})
+
+    respx.post("http://127.0.0.1:19106/api/chat").mock(side_effect=handler)
+    provider = OllamaProvider("http://127.0.0.1:19106", "llama3")
+
+    # Even after prefer_no_think learns llama3 lacks thinking, explicit think=False (autotune) still sends think=False
+    # and never makes a second request on 400.
+    assert await provider.chat([{"role": "user", "content": "hi"}], prefer_no_think=True) == "ok"
+    assert len(payloads) == 2
+
+    model = LocalModel(provider, "llama3")
+    with pytest.raises(NoReply):
+        await model.ask(
+            Job("test", 60),
+            "Answer.",
+            [Passage("d1", "Doc", 0, 5, "hello")],
+            "Question?",
+            {"type": "object", "properties": {"a": {"type": "string"}}},
+        )
+    assert len(payloads) == 3
+    assert payloads[2].get("think") is False

@@ -528,12 +528,24 @@ def _select_local_chat_model(models: list[str]) -> str | None:
     return candidates[0] if candidates else None
 
 
+def _is_unsupported_think_error(status_code: int, body: str) -> bool:
+    return status_code == 400 and "does not support thinking" in (body or "").lower()
+
+
+def _is_unsupported_think_provider_error(exc: ProviderError) -> bool:
+    cause = exc.__cause__
+    if not isinstance(cause, httpx.HTTPStatusError):
+        return False
+    return _is_unsupported_think_error(cause.response.status_code, cause.response.text)
+
+
 class OllamaProvider(_HTTPProvider):
     """Provider for local Ollama instances."""
 
     def __init__(self, base_url: str, default_model: str | None = None, api_key: str | None = None) -> None:
         super().__init__(base_url, default_model)
         self.api_key = api_key
+        self._no_think_models: set[str] = set()
 
     def _get_headers(self) -> dict[str, str] | None:
         if self.api_key:
@@ -562,47 +574,76 @@ class OllamaProvider(_HTTPProvider):
 
     async def chat(self, messages: Iterable[dict[str, Any]], **kwargs: Any) -> str:
         model = kwargs.get("model") or self.default_model or "qwen3.5:4b"
+        prefer_no_think = bool(kwargs.get("prefer_no_think"))
+        controls = _ollama_generation_controls(kwargs)
+        auto_no_think = False
+        if prefer_no_think and "think" not in controls and model not in self._no_think_models:
+            controls["think"] = False
+            auto_no_think = True
         payload = {
             "model": model,
             "messages": list(messages),
             "stream": False,
-            **_ollama_generation_controls(kwargs),
+            **controls,
         }
-        data = await self._post("/api/chat", payload)
+        try:
+            data = await self._post("/api/chat", payload)
+        except ProviderError as exc:
+            if auto_no_think and _is_unsupported_think_provider_error(exc):
+                self._no_think_models.add(model)
+                payload.pop("think", None)
+                data = await self._post("/api/chat", payload)
+            else:
+                raise
         return _extract_ollama_chat_content(data)
 
     async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any):
         model = kwargs.get("model") or self.default_model or "qwen3.5:4b"
+        prefer_no_think = bool(kwargs.get("prefer_no_think"))
+        controls = _ollama_generation_controls(kwargs)
+        auto_no_think = False
+        if prefer_no_think and "think" not in controls and model not in self._no_think_models:
+            controls["think"] = False
+            auto_no_think = True
         payload = {
             "model": model,
             "messages": list(messages),
             "stream": True,
-            **_ollama_generation_controls(kwargs),
+            **controls,
         }
         url = f"{self.base_url}/api/chat"
         headers = self._get_headers()
         try:
             timeout = _build_timeout(_get_timeout("JR_PROVIDER_STREAM_TIMEOUT", DEFAULT_STREAM_TIMEOUT))
-            async with get_client() as client, client.stream(
-                "POST", url, json=payload, headers=headers, timeout=timeout
-            ) as response:
-                response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if not line:
-                        continue
-                    try:
-                        data = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    err_msg = _extract_stream_error(data)
-                    if err_msg:
-                        raise ProviderError(f"Ollama stream error: {err_msg}")
-                    message = data.get("message") or {}
-                    content = message.get("content") or ""
-                    if content:
-                        yield content
-                    if data.get("done") is True:
-                        break
+            for _attempt in range(2):
+                async with get_client() as client, client.stream(
+                    "POST", url, json=payload, headers=headers, timeout=timeout
+                ) as response:
+                    if auto_no_think and response.status_code == 400 and "think" in payload:
+                        body = (await response.aread()).decode("utf-8", errors="replace")
+                        if _is_unsupported_think_error(response.status_code, body):
+                            self._no_think_models.add(model)
+                            payload.pop("think", None)
+                            auto_no_think = False
+                            continue
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        if not line:
+                            continue
+                        try:
+                            data = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        err_msg = _extract_stream_error(data)
+                        if err_msg:
+                            raise ProviderError(f"Ollama stream error: {err_msg}")
+                        message = data.get("message") or {}
+                        content = message.get("content") or ""
+                        if content:
+                            yield content
+                        if data.get("done") is True:
+                            break
+                    return
         except httpx.HTTPStatusError as exc:
             raise ProviderError(f"Provider error {exc.response.status_code}: {exc}") from exc
         except httpx.HTTPError as exc:
