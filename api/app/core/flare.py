@@ -156,6 +156,7 @@ class FLAREGenerator:
         context_formatter: Callable[[list], str] | None = None,
         on_token: Callable[[str], None] | None = None,
         cancel_event: asyncio.Event | None = None,
+        prefer_no_think: bool = False,
         rewrite_prefer_no_think: bool = False,
     ) -> FLAREResult:
         """Generate answer with active retrieval on uncertainty.
@@ -220,7 +221,10 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
             ]
 
             try:
-                full_response = await provider.chat(messages)
+                if prefer_no_think:
+                    full_response = await provider.chat(messages, prefer_no_think=True)
+                else:
+                    full_response = await provider.chat(messages)
             except Exception as exc:
                 logger.warning("FLARE generation failed: %s", type(exc).__name__)
                 raise ProviderError(PUBLIC_PROVIDER_ERROR_MESSAGE) from exc
@@ -345,10 +349,13 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
         result_filter: Callable[[list], list] | None = None,
         context_formatter: Callable[[list], str] | None = None,
         cancel_event: asyncio.Event | None = None,
+        prefer_no_think: bool = False,
         rewrite_prefer_no_think: bool = False,
     ) -> FLAREResult:
         """Generate with FLARE and sentence-by-sentence streaming output."""
         extra: dict[str, Any] = {}
+        if prefer_no_think:
+            extra["prefer_no_think"] = True
         if rewrite_prefer_no_think:
             extra["rewrite_prefer_no_think"] = True
         return await self.generate_with_flare(

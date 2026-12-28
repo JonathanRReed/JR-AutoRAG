@@ -412,3 +412,76 @@ async def test_think_in_rewrites_only_affects_flare_sentence_rewrites(tmp_path, 
             assert payload.get("think") is False
         else:
             assert "think" not in payload
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_think_in_answer_switch_covers_draft_direct_and_flare_full_not_rewrites(tmp_path, monkeypatch):
+    assert RetrievalDefaults().think_in_answer is True
+
+    # Standard draft (chat and chat_stream).
+    orch_chat, stub_chat, _ = _build_pipeline(tmp_path / "chat", monkeypatch, think_in_answer=False)
+    await orch_chat.answer("When does Alpha service start on Monday?")
+    for call in stub_chat.calls:
+        assert call["kwargs"] == ({"prefer_no_think": True} if call["role"] == "generation" else {})
+
+    orch_stream, stub_stream, _ = _build_pipeline(tmp_path / "stream", monkeypatch, think_in_answer=False)
+    tokens: list[str] = []
+    await orch_stream.answer("When does Alpha service start on Monday?", on_token=tokens.append)
+    assert tokens
+    gen_call = next(c for c in stub_stream.calls if c["role"] == "generation")
+    assert gen_call["method"] == "chat_stream"
+    assert gen_call["kwargs"] == {"prefer_no_think": True}
+    assert all(c["kwargs"] == {} for c in stub_stream.calls if c["role"] != "generation")
+
+    # Direct no-retrieval answer.
+    orch_direct, stub_direct, _ = _build_pipeline(
+        tmp_path / "direct", monkeypatch, use_llm_gate=False, think_in_answer=False
+    )
+    await orch_direct.answer("hello")
+    assert all(c["kwargs"] == {"prefer_no_think": True} for c in stub_direct.calls if c["role"] == "generation")
+    assert all(c["kwargs"] == {} for c in stub_direct.calls if c["role"] == "planner")
+
+    # FLARE full response gets prefer_no_think=True, while FLARE one-sentence rewrite stays unaffected!
+    uncertain_draft = (
+        "Alpha service starts at 08:00 every Monday [1]. "
+        "Neptune orbital habitats exported titanium alloys during winter expeditions."
+    )
+    stub_flare = _CountingStubProvider(
+        answer_text=uncertain_draft,
+        rewrite_text="Alpha service maintenance runs on Sunday night [2].",
+    )
+    orch_flare, _, _ = _build_pipeline(
+        tmp_path / "flare",
+        monkeypatch,
+        provider=stub_flare,
+        flare_generation=True,
+        think_in_answer=False,
+        think_in_rewrites=True,
+    )
+    await orch_flare.answer("When does Alpha service start on Monday?")
+    assert "rewrite" in stub_flare.roles
+    for call in stub_flare.calls:
+        if call["role"] == "generation":
+            assert call["kwargs"] == {"prefer_no_think": True}
+        else:
+            assert call["kwargs"] == {}
+
+    # Ollama wire check: only final answer carries think: false when only think_in_answer=False.
+    wire_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        wire_payloads.append(body)
+        text = _CountingStubProvider()._reply(_classify_call(body["messages"]))
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": text}})
+
+    respx.post("http://127.0.0.1:19108/api/chat").mock(side_effect=handler)
+    orch_ollama, _, _ = _build_pipeline(
+        tmp_path / "ollama_answer",
+        monkeypatch,
+        provider=OllamaProvider("http://127.0.0.1:19108", "qwen3.5:4b"),
+        think_in_answer=False,
+    )
+    await orch_ollama.answer("When does Alpha service start on Monday?")
+    assert [p.get("think") for p in wire_payloads] == [None, None, None, False]

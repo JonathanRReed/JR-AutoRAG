@@ -1387,6 +1387,7 @@ class Orchestrator:
         gen_details: dict[str, Any],
         context_formatter: Callable[[list], str] | None = None,
         clip: Callable[[str, int], str] | None = None,
+        prefer_no_think: bool = False,
         rewrite_prefer_no_think: bool = False,
     ) -> str:
         """Generate once, then inspect confidence; if low, trigger FLARE refinement.
@@ -1399,7 +1400,10 @@ class Orchestrator:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
-        base_answer = await provider.chat(messages)
+        if prefer_no_think:
+            base_answer = await provider.chat(messages, prefer_no_think=True)
+        else:
+            base_answer = await provider.chat(messages)
 
         sentences = [
             s.strip()
@@ -1454,6 +1458,8 @@ class Orchestrator:
 
         try:
             flare_extra: dict[str, Any] = {}
+            if prefer_no_think:
+                flare_extra["prefer_no_think"] = True
             if rewrite_prefer_no_think:
                 flare_extra["rewrite_prefer_no_think"] = True
             flare_result = await self._flare_generator.generate_with_flare(
@@ -3642,6 +3648,7 @@ class Orchestrator:
             self._config and getattr(self._config.retrieval, "enforce_evidence_contract", False)
         )
         rewrite_no_think = not getattr(cfg_retrieval, "think_in_rewrites", True)
+        answer_no_think = not getattr(cfg_retrieval, "think_in_answer", True)
         max_evidence_contract_retries = 2
 
         async def run_generation_step(
@@ -3760,6 +3767,8 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                             "result_filter": self._source_screener.screen_results,
                             "context_formatter": frame_flare_results,
                         }
+                        if answer_no_think:
+                            flare_kwargs["prefer_no_think"] = True
                         if rewrite_no_think:
                             flare_kwargs["rewrite_prefer_no_think"] = True
                         if on_token is not None:
@@ -3778,6 +3787,8 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                     else:
                         if enable_flare and retriever_for_flare is not None:
                             monitored_extra: dict[str, Any] = {}
+                            if answer_no_think:
+                                monitored_extra["prefer_no_think"] = True
                             if rewrite_no_think:
                                 monitored_extra["rewrite_prefer_no_think"] = True
                             answer = await self._run_uncertainty_monitored_generation(
@@ -3832,18 +3843,31 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                             if on_token is not None:
                                 answer_chunks: list[str] = []
                                 try:
-                                    async for chunk in provider.chat_stream(messages):
+                                    stream_iter = (
+                                        provider.chat_stream(messages, prefer_no_think=True)
+                                        if answer_no_think
+                                        else provider.chat_stream(messages)
+                                    )
+                                    async for chunk in stream_iter:
                                         answer_chunks.append(chunk)
                                         on_token(chunk)
                                 except NotImplementedError:
-                                    answer = await provider.chat(messages)
+                                    answer = (
+                                        await provider.chat(messages, prefer_no_think=True)
+                                        if answer_no_think
+                                        else await provider.chat(messages)
+                                    )
                                     on_token(answer)
                                     gen_details["streaming"] = False
                                 else:
                                     answer = "".join(answer_chunks)
                                     gen_details["streaming"] = True
                             else:
-                                answer = await provider.chat(messages)
+                                answer = (
+                                    await provider.chat(messages, prefer_no_think=True)
+                                    if answer_no_think
+                                    else await provider.chat(messages)
+                                )
                         gen_details["status"] = "success"
                 except ProviderError:
                     answer = PUBLIC_PROVIDER_ERROR_MESSAGE
@@ -4823,22 +4847,36 @@ Be helpful, accurate, and concise."""
             gen_details["provider"] = "configured"
             gen_details["model"] = "configured"
 
+            answer_no_think = not getattr(cfg_retrieval, "think_in_answer", True)
             try:
                 if on_token is not None:
                     answer_chunks: list[str] = []
                     try:
-                        async for chunk in provider.chat_stream(messages):
+                        stream_iter = (
+                            provider.chat_stream(messages, prefer_no_think=True)
+                            if answer_no_think
+                            else provider.chat_stream(messages)
+                        )
+                        async for chunk in stream_iter:
                             answer_chunks.append(chunk)
                             on_token(chunk)
                     except NotImplementedError:
-                        answer = await provider.chat(messages)
+                        answer = (
+                            await provider.chat(messages, prefer_no_think=True)
+                            if answer_no_think
+                            else await provider.chat(messages)
+                        )
                         on_token(answer)
                         gen_details["streaming"] = False
                     else:
                         answer = "".join(answer_chunks)
                         gen_details["streaming"] = True
                 else:
-                    answer = await provider.chat(messages)
+                    answer = (
+                        await provider.chat(messages, prefer_no_think=True)
+                        if answer_no_think
+                        else await provider.chat(messages)
+                    )
                 gen_details["status"] = "success"
             except ProviderError:
                 answer = PUBLIC_PROVIDER_ERROR_MESSAGE
