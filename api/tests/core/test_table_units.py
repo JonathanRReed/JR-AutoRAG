@@ -15,7 +15,7 @@ HEAD = "| Pier | Rent | Change (%) |\n|---|---|---|\n"
 @pytest.mark.parametrize("compression", [False, True])
 async def test_units_reach_the_answer_but_stay_out_of_quotes(tmp_path, monkeypatch, compression):
     positions = []
-    text = repeat_table_heads("Lease schedule (USD in thousands, except per share)\n\n" + HEAD + ROWS, 400, continuations=positions)
+    text = repeat_table_heads("(USD in thousands, except per share)\n\n" + HEAD + ROWS, 400, continuations=positions)
     pipeline, provider, store = build_pipeline(tmp_path, monkeypatch, [("d", "Lease schedule", text)],
                                             chunk_size=200, compression=compression, merge_adjacent_chunks=False)
     doc = store.get("d")
@@ -51,7 +51,7 @@ def test_each_piece_keeps_its_scope_and_exact_text():
 
 
 @pytest.mark.parametrize(("text", "expected"), [
-    ("Table 3. Fleet costs (£ millions)\n\nFleet | Price\nBlue | 72", "£ millions"),
+    ("(£ millions)\n\nFleet | Price\nBlue | 72", "£ millions"),
     ("Amounts in thousands, except per share data\nFleet\tPrice\nBlue\t72", "in thousands, except per share"),
     ("| ($ in millions) | 2025 |\n|---|---|\n| Blue | 72 |", "$ in millions"),
     (" | 2025 | 2024\n(in thousands) | |\nBlue | 72 | 80", "in thousands"),
@@ -69,7 +69,7 @@ def test_columns_and_unrelated_tables_do_not_share_units():
     from app.core.table_units import table_units
 
     text = ("Fleet | Rent (USD millions) | Discount (%)\nBlue | 72 | 2\n\n"
-            "Other costs (in thousands)\nFleet | Price\nRed | 3\n\n"
+            "Price (in thousands)\nFleet | Price\nRed | 3\n\n"
             "A sale brought $7 million last month.\nFleet | Price\nGreen | 6")
     first, second = table_units(text)
     assert "Blue" in text[first[0]:first[1]]
@@ -149,7 +149,8 @@ def test_unit_cell_before_the_years_and_currency_in_a_caption():
 
     table = " | 2026 | 2025\n($ in thousands) | |\nBlue | 72 | 61"
     assert table_units(table)[0][2] == "$ in thousands"
-    assert table_units("Fleet costs (EUR)\nFleet | Price\nBlue | 72")[0][2] == "EUR"
+    assert not table_units("Fleet costs (EUR)\nFleet | Price\nBlue | 72")
+    assert table_units("(EUR)\nFleet | Price\nBlue | 72")[0][2] == "EUR"
     assert table_units("Figures in millions of dollars\nFleet | Price\nBlue | 72")[0][2] == "in millions of dollars"
 
 
@@ -210,7 +211,7 @@ def test_the_whole_exception_travels_with_the_scale(exception, in_header):
     from app.core.table_units import table_units
 
     label = f"USD in millions, except {exception}"
-    header = f"| ({label}) | Value |" if in_header else f"Table 1 ({label})\n| Metric | Value |"
+    header = f"| ({label}) | Value |" if in_header else f"({label})\n| Metric | Value |"
     text = header + "\n|---|---|\n| EPS | 1.22 |"
     assert table_units(text)[0][2] == label
 
@@ -405,7 +406,8 @@ def test_prose_with_a_parenthesized_amount_is_not_a_caption(sentence):
 
     rows = "\nItem | Value\nLease | 72"
     assert not table_units(sentence + rows)
-    assert table_units("Balance sheet (in thousands)" + rows)[0][2] == "in thousands"
+    assert not table_units("Balance sheet (in thousands)" + rows)
+    assert table_units("Value (in thousands)" + rows)[0][2] == "column 2 only: in thousands"
 
 
 def test_a_passage_reads_only_the_text_around_it(monkeypatch):
@@ -430,7 +432,7 @@ def test_the_text_around_a_passage_gives_the_same_units_as_the_whole_document():
 
     positions = []
     rent = repeat_table_heads("Rent (in millions)\n" + HEAD + ROWS, 400, continuations=positions)
-    text = rent + "\n\nSome words.\n\nCosts (in thousands)\nFleet | Price\nBlue | 72"
+    text = rent + "\n\nSome words.\n\nPrice (in thousands)\nFleet | Price\nBlue | 72"
     everything = table_units(text, set(positions))
     assert len(everything) > 3
     for start in range(0, len(text) - 80, 37):
@@ -454,7 +456,7 @@ def test_one_question_reads_a_limited_amount_of_text(tmp_path, monkeypatch):
     from app.core.gatherer import EvidenceChunk
     from app.core.source_screening import SourceScreener
 
-    text = "Rent (in millions)\nFleet | Price\n" + "\n".join(f"Ship {i} | {i}" for i in range(40))
+    text = "Price (in millions)\nFleet | Price\n" + "\n".join(f"Ship {i} | {i}" for i in range(40))
     store = DocumentStore(tmp_path / "docs.db")
     doc = store.add("Costs", text)
     chunks, passages = [], []
@@ -490,7 +492,7 @@ def test_the_longer_copy_of_a_passage_keeps_its_unit_when_the_limit_is_reached(t
     from app.core.gatherer import EvidenceChunk
     from app.core.source_screening import SourceScreener
 
-    text = "Rent (in millions)\nFleet | Price\n" + "\n".join(f"Ship {i} | {i}" for i in range(40))
+    text = "Price (in millions)\nFleet | Price\n" + "\n".join(f"Ship {i} | {i}" for i in range(40))
     store = DocumentStore(tmp_path / "docs.db")
     doc = store.add("Costs", text)
     start = text.index("Ship 20")

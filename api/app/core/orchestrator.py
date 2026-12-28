@@ -31,7 +31,7 @@ from ..schemas.config import RETRIEVAL_PRESETS, AppConfig, ClientDataPolicy
 from .abstention import AbstentionResult, get_abstention_rules
 from . import semantic_evidence
 from .table_evidence import table_evidence
-from .table_units import add_table_units, render_table_passages
+from .table_units import add_table_units, contains_table, render_table_passages
 from .research import follow_references, follow_up_query
 from .adaptive_gate import AdaptiveGate, GateDecision
 from .answer_confidence import build_confidence_block, recap_cached_result
@@ -49,6 +49,7 @@ from .decision_logger import get_decision_logger
 from .evidence_contract import EvidenceContract
 from .evidence_framing import (
     SHOWN_LETTERS,
+    FramedEvidence,
     evidence_rule,
     new_boundary,
     order_by_trust,
@@ -285,6 +286,12 @@ class _RequestRedactor:
             texts.append(original if original is not None else getattr(chunk, "snippet", None))
             texts.append(getattr(chunk, "title", None))
         self.memory.register(*texts)
+
+    def prompt_chunks(self, chunks: list[EvidenceChunk]) -> list[EvidenceChunk]:
+        if not self.active:
+            return chunks
+        return [dataclasses.replace(c, id=self.text(c.id), title=self.text(c.title), snippet=self.text(c.snippet))
+                for c in chunks]
 
     def retriever(self, retriever: Any) -> Any:
         """Wrap a retriever so the text it returns is registered (FLARE additions)."""
@@ -583,7 +590,7 @@ class Orchestrator:
         self._derived_generation = 0
 
     def _shown_letters(self) -> int:
-        """How much of a passage the steps after the first answer show the model.
+        """How much to show when evaluating search results or adding passages during generation.
 
         A part of a table is the longest passage. Shown in half, it could lack the very row that was looked for.
         """
@@ -1615,7 +1622,7 @@ class Orchestrator:
         report = current_screening_report()
         payload = {
             "comparison_refill_version": 3,
-            "passage_selection_version": 4,
+            "passage_selection_version": 7,
             "check_completed_claim": _CHECK_COMPLETED_CLAIM,
             "nli": semantic_evidence.model_revision(),
             "document_ids": document_ids or [],
@@ -2873,7 +2880,7 @@ class Orchestrator:
             redactor.register_chunks(iteration_chunks)
 
             eval_result = await self._retrieval_evaluator.evaluate(
-                current_query, iteration_chunks, self._provider, shown_letters=self._shown_letters()
+                current_query, redactor.prompt_chunks(iteration_chunks), self._provider, shown_letters=self._shown_letters()
             )
             retrieval_verdict = eval_result.verdict
             iteration_details["verdict"] = eval_result.verdict.value
@@ -2881,7 +2888,7 @@ class Orchestrator:
             # The answer often shares no word with the question. Only leave sentences out when asked to save room.
             if getattr(cfg_retrieval, "compression", False):
                 relevance_stats = self._retrieval_evaluator.filter_relevant_sentences(
-                    current_query, iteration_chunks
+                    current_query, iteration_chunks, redact=redactor.text
                 )
                 if relevance_stats.get("trimmed_chunks"):
                     iteration_details["relevance_filter"] = relevance_stats
@@ -3277,6 +3284,7 @@ class Orchestrator:
 
         # Adjacent-span auto-merge right before cohort poisoning guard and compression.
         adjacent_chunks_merged = 0
+        merged_chunk_ids: set[str] = set()
         max_merged_chars = int(getattr(cfg_retrieval, "max_merged_chars", 1800))
         if chunks and bool(getattr(cfg_retrieval, "merge_adjacent_chunks", True)):
             merge_fn = merge_adjacent_evidence_chunks
@@ -3288,6 +3296,7 @@ class Orchestrator:
                 except ImportError:
                     merge_fn = None
             if merge_fn is not None:
+                before_spans = {c.id: (c.start_char, c.end_char) for c in chunks}
                 max_merge_gap_chars = int(getattr(cfg_retrieval, "max_merge_gap_chars", 80))
                 merge_kwargs: dict[str, Any] = {}
                 if _accepts_kwarg(merge_fn, "max_merged_chars"):
@@ -3310,6 +3319,9 @@ class Orchestrator:
                         adjacent_chunks_merged = max(0, len(chunks) - len(merged_chunks))
                     chunks = order_by_trust(list(merged_chunks))
                     if adjacent_chunks_merged > 0:
+                        merged_chunk_ids = {
+                            c.id for c in chunks if before_spans.get(c.id) != (c.start_char, c.end_char)
+                        }
                         redactor.register_chunks(chunks)
         retrieval_details["adjacent_chunks_merged"] = adjacent_chunks_merged
 
@@ -3487,6 +3499,7 @@ class Orchestrator:
 
         def frame_flare_results(results: list) -> str:
             """Frame FLARE's added passages with the same boundary and numbering as the main context."""
+            nonlocal context
             shown = self._shown_letters()
             passages = []
             added = self._source_screener.screen_chunks(Gatherer._to_chunks(list(results)))
@@ -3504,11 +3517,13 @@ class Orchestrator:
                     "body": redactor.clip(chunk.snippet, shown),
                 })
             add_table_units(passages, added, self._source_screener, redact=redactor.text)
-            return render_evidence_block(
-                passages,
-                evidence_boundary,
-                datamark_unverified=datamark_unverified,
-            )
+            for passage in passages:
+                passage["chunk_id"] = redactor.text(passage["chunk_id"])
+                passage["title"] = redactor.text(passage["title"])
+            block = render_evidence_block(passages, evidence_boundary, datamark_unverified=datamark_unverified)
+            # The draft and its context are saved and restored together on retry.
+            context += "\n\n" + block
+            return block
 
         def with_flare_passages(
             citation_payload: list[dict], chunk_list: list[EvidenceChunk]
@@ -3567,13 +3582,28 @@ class Orchestrator:
                 passages, citation_payload = self._compressor.format_passages(
                     chunk_list, redact=redactor.text
                 )
+                # Reserve a question-matched excerpt for each hit. Filtering edits the
+                # snippet, so keep the originals for expansion and verification.
+                excerpts = [dataclasses.replace(c) for c in chunk_list if len(c.snippet) > 200]
+                self._retrieval_evaluator.filter_relevant_sentences(query, excerpts, redact=redactor.text)
+                previews = {c.id: redactor.clip(c.snippet, 200, "...") for c in excerpts}
+                table_limit = self._shown_letters()
                 for index, passage in enumerate(passages):
-                    chunk = chunk_by_id.get(passage["chunk_id"])
-                    if not chunk:
-                        continue
-                    # A preview can stop right before the sentence or row that was looked for.
-                    body = redactor.clip(chunk.snippet, max(max_merged_chars, 1800), "...")
-                    if len(body) > len(passage["body"]):
+                    chunk = chunk_by_id[passage["chunk_id"]]
+                    if chunk.id in previews:
+                        passage["body"] = previews[chunk.id]
+                        limit = 1800
+                        if chunk.id in merged_chunk_ids:
+                            limit = max_merged_chars
+                        elif table_limit > limit and contains_table(chunk.snippet):
+                            limit = table_limit
+                        body = redactor.clip(chunk.snippet, limit, "...")
+                        if len(body) > limit:
+                            # A clipped prefix can omit the very sentence in the preview.
+                            prefix = " ".join(body[:limit].split())
+                            parts = previews[chunk.id].removesuffix("...").split(" … ")
+                            if any(" ".join(part.split()) not in prefix for part in parts):
+                                continue
                         longer[index] = {**passage, "body": body}
                 compression_details = {
                     "enabled": False,
@@ -3588,6 +3618,9 @@ class Orchestrator:
                 passages, longer, numbered, self._source_screener if self._provider is not None else None,
                 evidence_boundary, datamark_unverified=datamark_unverified, redact=redactor.text,
             )
+            if len(passages) < len(citation_payload):
+                del citation_payload[len(passages):]
+                compression_details["chunks_used"] = len(passages)
             trust_by_chunk = {chunk.id: chunk.trust_level for chunk in chunk_list}
             for citation in citation_payload:
                 citation["trust_level"] = trust_by_chunk.get(str(citation.get("id")), "unverified")
@@ -4168,18 +4201,16 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
         citation_start_time = datetime.now(UTC)
         citation_start = time.perf_counter()
 
+        draft_evidence = FramedEvidence(context, evidence_rule(evidence_boundary, datamark_unverified=datamark_unverified))
         context_chunks = chunks[:len(citations)] if citations else chunks
         citation_result = self._citation_verifier.verify(answer, context_chunks)
         citation_details = citation_result.to_trace_dict()
 
         if not citation_result.all_valid and self._provider is not None and not generation_failed:
             try:
-                repair_kwargs: dict[str, Any] = {}
-                if _accepts_kwarg(self._citation_verifier.verify_and_repair, "datamark_unverified"):
-                    repair_kwargs["datamark_unverified"] = datamark_unverified
                 citation_result = await asyncio.wait_for(
                     self._citation_verifier.verify_and_repair(
-                        answer, context_chunks, self._provider, shown_letters=self._shown_letters(), **repair_kwargs
+                        answer, redactor.prompt_chunks(context_chunks), self._provider, evidence=draft_evidence,
                     ),
                     timeout=45.0,  # Overall timeout for citation repair
                 )
@@ -4243,9 +4274,9 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                 critic_result = await self._self_rag_critic.critique(
                     query=query,
                     response=answer,
-                    chunks=chunks,
+                    chunks=redactor.prompt_chunks(chunks),
                     provider=self._provider,
-                    shown_letters=self._shown_letters(),
+                    evidence=draft_evidence,
                 )
                 reflection_details["self_rag"] = {
                     "relevance": critic_result.relevance.value,

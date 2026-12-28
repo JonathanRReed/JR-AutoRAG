@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING
 
@@ -27,7 +28,8 @@ _UNIT = re.compile(
     re.I,
 )
 _HAS_SCALE = re.compile(rf"{_SCALE}|(?<![a-z])(?:bn|[mk])\b", re.I)
-_NUMBERED = re.compile(r"(?i:table|exhibit|figure|schedule)\s+(?:\d|[A-Z]\b|[IVXLC]+\b|[ivx]+\b)")
+_HAS_CURRENCY = re.compile(_CURRENCY, re.I)
+_HEADING_CURRENCY = re.compile(rf"(?:\({_CURRENCY}\)|\[{_CURRENCY}\]|\s+{_CURRENCY})$", re.I)
 _ROW = re.compile(r"^[^\n]*[|\t][^\n]*", re.M)
 _NUMBER = re.compile(r"^[(+\-−$€£¥₹ ]*\d")
 _YEAR_LABEL = re.compile(r"\s*\d{4}\s*[(\[]")
@@ -40,6 +42,7 @@ _DECLARATION = re.compile(r"(?:(?:all|tabular)\s+)?(?:amounts|figures|values|uni
 _REACH = 50_000
 _BUDGET = 1_000_000
 _MAX_ROW = 10_000
+_EVIDENCE_LIMIT = 12_000
 
 
 def _starts_table(row: str, rule: str) -> bool:
@@ -47,30 +50,30 @@ def _starts_table(row: str, rule: str) -> bool:
     return _is_table_header_pair(row, rule) and all(cell.count("-") >= 3 for cell in _cells(rule))
 
 
-def _unit(label: str, *, header: bool) -> tuple[str, bool]:
-    """Return a complete declaration and whether it applies to the whole table."""
+def _unit(label: str, *, header: bool) -> tuple[str, str]:
+    """Return the unit and its subject. Only a general declaration has no subject."""
     label = label.strip(" *\r")
     if label.endswith(("...", "…")):
-        return "", False
+        return "", ""
     sentence_end = label.endswith((".", "?", "!"))
     label = label.removesuffix(":").removesuffix(".").strip()
     match = _UNIT.search(label)
     if not match or len(label) > 512 or "@" in label or "_REDACTED]" in label:
-        return "", False
+        return "", ""
     before = label[:match.start()].rstrip()
     if _PER.search(before):
-        return "", False  # "Cost per thousand" is a rate
+        return "", ""  # "Cost per thousand" is a rate
     after = label[match.end():].rstrip()
     before = _AMOUNTS_IN.sub(r"\1", before)
     if before.endswith(("(", "[")):
         closer = ")" if before.endswith("(") else "]"
         if not after.endswith(closer):
-            return "", False
+            return "", ""
         before, after = before[:-1].rstrip(), after[:-1].rstrip()
         if not header and before and sentence_end:
-            return "", False
+            return "", ""
     elif not header and before and not _DECLARATION.fullmatch(before):
-        return "", False
+        return "", ""
 
     # Retain every word of an exception. An incomplete or ambiguous tail invalidates the scale.
     if after:
@@ -80,35 +83,46 @@ def _unit(label: str, *, header: bool) -> tuple[str, bool]:
         if (not re.fullmatch(r"except\s+.+", exception, re.I)
                 or re.search(r"(?:[,;:]|\.\.\.|…|\b(?:and|or|for))$", exception, re.I)
                 or exception.count("(") != exception.count(")")):
-            return "", False
+            return "", ""
     unit = match.group() + after
-    return unit, not before or bool(_DECLARATION.fullmatch(before))
+    return unit, "" if _DECLARATION.fullmatch(before) else before.casefold()
 
 
-def _cells(row: str) -> list[str]:
-    row = row.strip(" \r")
-    if "|" in row:
-        # Only the outer border is optional. Empty cells still occupy a column.
-        return row.removeprefix("|").removesuffix("|").split("|")
-    return row.split("\t")
+def _cells(row: str, width: int = 1) -> list[str]:
+    if "|" not in row:
+        return row.split("\t")
+    # Remove borders only when there are more cells than the table has columns.
+    cells = row.strip(" \r").split("|")
+    if not cells[-1] and len(cells) > width:
+        cells.pop()
+    if not cells[0] and len(cells) > width:
+        cells.pop(0)
+    return cells
 
 
-def _header_units(rows: list[str]) -> list[str]:
+def _spans_columns(cells: list[str]) -> bool:
+    """A scale alone on a row may span several columns, even when aligned right."""
+    return len(cells) > 2 and not cells[0].strip() and sum(bool(c.strip()) for c in cells) == 1
+
+
+def _header_units(rows: list[str], first: list[str]) -> list[str]:
     notes = []
     for index, row in enumerate(rows):
         if index and _is_table_header_pair(rows[index - 1], row) and (index == 1 or _starts_table(rows[index - 1], row)):
             break
-        cells = _cells(row)
+        cells = _cells(row, len(first)) if index else first
         if index and cells[0].strip() and not _unit(cells[0], header=False)[0]:
             break
         if index and any(re.search(r"\d", cell) and not _YEAR_LABEL.match(cell) for cell in cells):
             break
+        if _spans_columns(cells):
+            continue
         for col, cell in enumerate(cells, 1):
             if _NUMBER.match(cell) and not _YEAR_LABEL.match(cell):
                 continue
-            value, general = _unit(cell, header=True)
+            value, subject = _unit(cell, header=True)
             if value:
-                notes.append(value if col == 1 and general else f"column {col} only: {value}")
+                notes.append(value if col == 1 and not subject else f"column {col} only: {value}")
     return notes
 
 
@@ -132,25 +146,80 @@ def _blocks(text: str, start: int, end: int) -> Iterator[tuple[int, int, list[st
         yield start, end, rows
 
 
-def _unit_below(text: str, start: int, end: int, *, last: bool, redact: Callable[[str], str]) -> str:
+def contains_table(text: str) -> bool:
+    """Two aligned rows, or a Markdown header and its rule."""
+    if "|" not in text and "\t" not in text:
+        return False
+    for _, _, rows in _blocks(text, 0, len(text)):
+        if len(rows) < 2:
+            continue
+        if _is_table_header_pair(*rows[:2]):
+            return True
+        head, data = map(_cells, rows[:2])
+        if len(head) < 2 or len(head) != len(data):
+            continue
+        if all(row.strip().startswith("|") and row.strip().endswith("|") for row in rows[:2]):
+            return True
+        if any(_NUMBER.match(cell.strip()) for cell in data):
+            return True
+    return False
+
+
+def _caption_unit(line: str, headings: list[str] | None) -> str:
+    """Apply a named scale only when every name identifies one column."""
+    unit, subject = _unit(line, header=False)
+    if not unit or not subject:
+        return unit
+    if not headings:
+        return ""
+    if match := re.fullmatch(r"column\s+(\d+)(?:\s+only)?", subject):
+        column = int(match[1])
+        return f"column {column} only: {unit}" if 1 <= column <= len(headings) else ""
+    names = [subject] if subject in headings else re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", subject)
+    if any(not name or headings.count(name) != 1 for name in names):
+        return ""
+    return ", ".join(f"column {headings.index(name) + 1} only: {unit}" for name in names)
+
+
+def _unit_below(text: str, start: int, end: int, headings: list[str] | None, *, last: bool, redact: Callable[[str], str]) -> str:
     """A unit declared under a table. Right before another table it may belong to that one, so nothing is taken."""
     if not last and end <= start + 1024:
         return ""
-    lines = [line.strip() for line in text[start:min(end, start + 1024)].split("\n")]
+    lines = text[start:min(end, start + 1024)].split("\n")
     if start + 1024 < end:
         lines = lines[:-1]  # cut in the middle
-    # "Table 2 (in millions)" introduces a table of its own, even one that was only a picture.
-    units = {unit for line in lines if line and len(line) <= 512 and not _NUMBERED.match(line) and (unit := _unit(redact(line), header=False)[0])}
+    units = set()
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        # Read only consecutive declarations. Never search past a heading for a scale.
+        if len(line) > 512 or line[0].isdigit() or not (unit := _caption_unit(redact(line), headings)):
+            break
+        units.add(unit)
     return units.pop() if len(units) == 1 else ""
 
 
-def _note(text: str, start: int, rows: list[str], redact: Callable[[str], str]) -> str:
+def _note(text: str, start: int, rows: list[str], redact: Callable[[str], str]) -> tuple[str, list[str] | None]:
+    rows = [redact(row) for row in rows]
+    pipes = rows[0].count("|")
+    if pipes and all(row.count("|") == pipes for row in rows):
+        left = all(row.lstrip().startswith("|") for row in rows)
+        right = all(row.rstrip().endswith("|") for row in rows)
+        width = max(1, pipes + 1 - left - right)
+    else:
+        width = max(len(_cells(row)) for row in rows)
+    first = _cells(rows[0], width)
+    headings = None
+    headers = []
+    if len(first) == width:
+        headings = [_HEADING_CURRENCY.sub("", cell.strip(" *:")).strip().casefold() for cell in first]
+        headers = _header_units(rows, first)
     above = text[max(0, start - 1024):start].rstrip().split("\n")[-1]
     caption = ""
     if "|" not in above and "\t" not in above and len(above) <= 512:
-        caption, _ = _unit(redact(above), header=False)
-    headers = _header_units([redact(row) for row in rows])
-    return ", ".join(dict.fromkeys(filter(None, [caption, *headers])))
+        caption = _caption_unit(redact(above), headings)
+    return ", ".join(dict.fromkeys(filter(None, [caption, *headers]))), headings
 
 
 def table_units(
@@ -179,16 +248,19 @@ def table_units(
         if note is None:
             note = ""
             if len(head[1]) > 1 and max(map(len, head[1])) <= _MAX_ROW:
-                note = _note(text, *head, redact)
+                note, headings = _note(text, *head, redact)
                 if not _HAS_SCALE.search(note):
                     # Later parts of the same long table stand between it and the text below.
                     after = index + 1
                     while after < len(blocks) and continuations and blocks[after][0] in continuations:
                         after += 1
                     final = after == len(blocks)
-                    below = _unit_below(text, blocks[after - 1][1], high if final else blocks[after][0],
+                    below = _unit_below(text, blocks[after - 1][1], high if final else blocks[after][0], headings,
                                         last=final and high == len(text), redact=redact)
-                    if not note or _HAS_SCALE.search(below):
+                    currency = _HAS_CURRENCY.search(note)
+                    other = _HAS_CURRENCY.search(below)
+                    conflict = currency and other and currency[0].casefold() != other[0].casefold()
+                    if not note or (_HAS_SCALE.search(below) and not conflict):
                         note = ", ".join(filter(None, [below, note]))
         if note:
             tables.append((start, end, note))
@@ -253,38 +325,83 @@ def add_table_units(
         passage["body"] = body
 
 
+def _fit_previews(passages: list[dict], render: Callable[[list[dict]], str]) -> str:
+    """Shorten labels before evidence. Give every long preview the same allowance."""
+    def capped(block: list[dict], field: str, limit: int) -> list[dict]:
+        def shorten(text: str) -> str:
+            return text if len(text) <= limit else text[:limit] + "…"
+
+        return [{**p, field: shorten(p.get(field, ""))} for p in block]
+
+    def largest(stop: int, candidate: Callable[[int], list[dict]]) -> int:
+        # Escaping and datamarking change the cost. Measure the framed text.
+        return bisect_right(range(stop + 1), _EVIDENCE_LIMIT, key=lambda n: len(render(candidate(n)))) - 1
+
+    block = passages
+    for field in ("chunk_id", "title"):
+        shortest = capped(block, field, 0)
+        if len(render(shortest)) <= _EVIDENCE_LIMIT:
+            limit = largest(_EVIDENCE_LIMIT, lambda n: capped(block, field, n))
+            return render(capped(block, field, limit))
+        block = shortest
+
+    # Keep short identifiers if the previews need trimming either way.
+    compact = [{**short, "chunk_id": p["chunk_id"]} if 0 < len(p.get("chunk_id", "")) <= 8 else short
+               for short, p in zip(block, passages, strict=True)]
+    if len(render(capped(compact, "body", 1))) <= _EVIDENCE_LIMIT:
+        block = compact
+    else:
+        minimum = capped(block, "body", 1)
+        count = largest(len(block), lambda n: minimum[:n])
+        del passages[count:]
+        block = block[:count]
+    limit = largest(_EVIDENCE_LIMIT, lambda n: capped(block, "body", n))
+    return render(capped(block, "body", limit))
+
+
 def render_table_passages(
     passages: list[dict], longer: dict[int, dict], chunks: list[EvidenceChunk], screener: SourceScreener | None,
     boundary: str, *, datamark_unverified: bool, redact: Callable[[str], str],
 ) -> str:
-    """Reserve every preview and its label, then add units and expand tables in rank order."""
+    """Reserve previews and labels, then add units and expand passages in rank order.
+
+    If even the shortest labels and previews cannot fit, remove the unshown
+    tail from passages so the caller can keep citations in sync.
+    """
     def render(block: list[dict]) -> str:
         return render_evidence_block(block, boundary, datamark_unverified=datamark_unverified)
 
-    for passage in passages:
-        if "|" in passage["body"] or "\t" in passage["body"]:
-            passage["body"] = redact(passage["body"])
-    base = render(passages)
-    room = 12_000 - len(base)
-    if room <= 0:
+    def prompt(passage: dict) -> dict:
+        return {**passage, "body": redact(passage["body"]), "title": redact(passage.get("title", "")),
+                "chunk_id": redact(passage.get("chunk_id", ""))}
+
+    chosen = [prompt(p) for p in passages]
+    base = render(chosen)
+    room = _EVIDENCE_LIMIT - len(base)
+    if room < 0:
+        result = _fit_previews(chosen, render)
+        del passages[len(chosen):]
+        return result
+    if room == 0:
         return base
 
-    chosen = list(passages)
     if screener is not None:
         previews = [p.copy() for p in passages]
         add_table_units([*previews, *longer.values()], chunks, screener, redact=redact)
         for index, preview in enumerate(previews):
             if preview == passages[index]:
                 continue
-            cost = len(render([preview])) - len(render([passages[index]]))
+            preview = prompt(preview)
+            cost = len(render([preview])) - len(render([chosen[index]]))
             if cost <= room:
                 chosen[index] = preview
                 room -= cost
 
     for index, full in longer.items():
+        full = prompt(full)
         cost = len(render([full])) - len(render([chosen[index]]))
         if cost > room:
-            break
+            continue
         chosen[index] = full
         room -= cost
     return render(chosen) if chosen != passages else base
