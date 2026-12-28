@@ -392,7 +392,6 @@ class RetrievalDefaults(BaseModel):
     think_in_rewrites: bool = True
     think_in_answer: bool = True
     skip_contract_retry_on_refusal: bool = False
-    skip_contract_retry_without_new_passages: bool = False
     multi_resolution: bool = True
     recency_weight: float = 0.1
     recency_half_life_days: float = 90.0

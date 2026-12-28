@@ -15,7 +15,7 @@ from app.core.autotune.model import LocalModel, NoReply, Passage
 from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
 from app.core.documents import DocumentStore
-from app.core.gatherer import EvidenceBundle, EvidenceChunk, Gatherer
+from app.core.gatherer import Gatherer
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
@@ -563,105 +563,6 @@ async def test_skip_contract_retry_on_refusal_whole_refusal_and_finding_2_counte
 
 
 @pytest.mark.asyncio
-async def test_skip_contract_retry_without_new_passages_and_finding_4_counterexample(tmp_path, monkeypatch):
-    assert RetrievalDefaults().skip_contract_retry_without_new_passages is False
-
-    unsupported_answer = (
-        "Alpha service costs 999 dollars per year and runs on Mars every weekend according to unsupported notes [1]."
-    )
-
-    # Default (False): identical passages still run both contract retries (6 calls total).
-    orch_default, stub_default, _ = _build_pipeline(
-        tmp_path / "default",
-        monkeypatch,
-        provider=_CountingStubProvider(answer_text=unsupported_answer),
-        enforce_evidence_contract=True,
-    )
-    await orch_default.answer("When does Alpha service start on Monday?")
-    assert stub_default.roles == ["planner", "gate", "evaluator", "generation", "generation", "generation"]
-
-    # Switch ON (True) with identical (id, text): stops retry and keeps draft's cohort report untouched.
-    orch_skip, stub_skip, _ = _build_pipeline(
-        tmp_path / "skip",
-        monkeypatch,
-        provider=_CountingStubProvider(answer_text=unsupported_answer),
-        enforce_evidence_contract=True,
-        skip_contract_retry_without_new_passages=True,
-    )
-    cohort_calls = {"n": 0}
-
-    def fake_cohort_guard(guarded, policy="flag", embeddings=None):
-        cohort_calls["n"] += 1
-        marker = "draft_report" if cohort_calls["n"] == 1 else "abandoned_retry_report"
-        report = type("Rep", (), {"to_dict": lambda self, m=marker: {"marker": m, "suspect_clusters": 0 if m == "draft_report" else 7}})()
-        return guarded, report
-
-    monkeypatch.setattr("app.core.orchestrator.apply_cohort_guard", fake_cohort_guard)
-    res_skip = await orch_skip.answer("When does Alpha service start on Monday?")
-    assert stub_skip.roles == ["planner", "gate", "evaluator", "generation"]
-    assert cohort_calls["n"] == 2
-    step_names = [s["name"] for s in res_skip["steps"]]
-    assert not any("contract_retry" in name for name in step_names)
-    screening_step = next(s for s in res_skip["steps"] if s["name"] == "source_screening")
-    assert screening_step["details"]["cohort_security"]["marker"] == "draft_report"
-
-    # Finding 4 counterexample: a better-ranked fuller passage under the SAME chunk ID IS new and MUST retry.
-    orch_fuller, stub_fuller, doc_ids = _build_pipeline(
-        tmp_path / "finding4",
-        monkeypatch,
-        enforce_evidence_contract=True,
-        skip_contract_retry_without_new_passages=True,
-    )
-    replies = iter(
-        [
-            "Alpha service operates on Tuesday at 09:30 according to short notes [1].",
-            "Alpha service starts at 08:00 every Monday and operates through Friday evening [1].",
-        ]
-    )
-
-    class _Finding4Provider(_CountingStubProvider):
-        def _reply(self, role: str) -> str:
-            if role == "generation":
-                return next(replies)
-            return super()._reply(role)
-
-    stub_f4 = _Finding4Provider()
-    orch_fuller._provider = stub_f4
-    orch_fuller._planner.set_provider(stub_f4)
-
-    same_id = f"{doc_ids[0]}-0"
-    gather_calls = {"n": 0}
-
-    async def fuller_same_id_gather(query, top_k, document_ids=None, routing_params=None, on_progress=None):
-        gather_calls["n"] += 1
-        if gather_calls["n"] == 1:
-            chunk = EvidenceChunk(
-                id=same_id,
-                title="Alpha Guide",
-                snippet="Alpha service operates on weekdays.",
-                score=0.5,
-                doc_id=doc_ids[0],
-                retrieval_rank=2,
-            )
-        else:
-            chunk = EvidenceChunk(
-                id=same_id,
-                title="Alpha Guide",
-                snippet="Alpha service starts at 08:00 every Monday and operates through Friday evening.",
-                score=0.95,
-                doc_id=doc_ids[0],
-                retrieval_rank=1,
-            )
-        return EvidenceBundle(chunks=[chunk], coverage=1.0, token_estimate=12, cache_info={})
-
-    monkeypatch.setattr(orch_fuller._gatherer, "gather", fuller_same_id_gather)
-    res_f4 = await orch_fuller.answer("When does Alpha service start on Monday?")
-    assert stub_f4.roles.count("generation") == 2
-    assert "08:00" in res_f4["answer"]
-    assert "08:00 every Monday" in stub_f4.calls[-1]["messages"][-1]["content"]
-
-
-@pytest.mark.asyncio
 @respx.mock
 async def test_all_defaults_equal_main_request_bodies_prompts_and_calls(tmp_path, monkeypatch):
     defaults = RetrievalDefaults()
@@ -670,7 +571,6 @@ async def test_all_defaults_equal_main_request_bodies_prompts_and_calls(tmp_path
     assert defaults.think_in_rewrites is True
     assert defaults.think_in_answer is True
     assert defaults.skip_contract_retry_on_refusal is False
-    assert defaults.skip_contract_retry_without_new_passages is False
 
     wire_payloads: list[dict[str, Any]] = []
 
