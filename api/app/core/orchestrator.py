@@ -1648,7 +1648,7 @@ class Orchestrator:
         report = current_screening_report()
         payload = {
             "comparison_refill_version": 3,
-            "passage_selection_version": 7,
+            "passage_selection_version": 8,
             "contract_retry_version": _CONTRACT_RETRY_VERSION,
             "check_completed_claim": _CHECK_COMPLETED_CLAIM,
             "nli": semantic_evidence.model_revision(),
@@ -3652,9 +3652,6 @@ class Orchestrator:
                 passages, longer, numbered, self._source_screener if self._provider is not None else None,
                 evidence_boundary, datamark_unverified=datamark_unverified, redact=redactor.text,
             )
-            if len(passages) < len(citation_payload):
-                del citation_payload[len(passages):]
-                compression_details["chunks_used"] = len(passages)
             trust_by_chunk = {chunk.id: chunk.trust_level for chunk in chunk_list}
             for citation in citation_payload:
                 citation["trust_level"] = trust_by_chunk.get(str(citation.get("id")), "unverified")
