@@ -3400,17 +3400,23 @@ class Orchestrator:
 
         poisoning_guard = getattr(cfg_retrieval, "corpus_poisoning_guard", "flag")
 
-        def apply_cohort_guard_and_record(chunk_list: list[EvidenceChunk]) -> list[EvidenceChunk]:
+        def _evaluate_cohort_guard(chunk_list: list[EvidenceChunk]) -> tuple[list[EvidenceChunk], Any]:
             guarded = order_by_trust(self._source_screener.screen_chunks(chunk_list))
             emb = self._cohort_embeddings_for_chunks(guarded) if guarded and poisoning_guard != "off" else None
-            guarded, updated_cohort_report = apply_cohort_guard(
+            return apply_cohort_guard(
                 guarded,
                 policy=poisoning_guard,
                 embeddings=emb,
             )
+
+        def _publish_cohort_report(updated_cohort_report: Any) -> None:
             active_report = current_screening_report()
             if updated_cohort_report is not None and active_report is not None:
                 active_report.cohort_security = updated_cohort_report.to_dict()
+
+        def apply_cohort_guard_and_record(chunk_list: list[EvidenceChunk]) -> list[EvidenceChunk]:
+            guarded, updated_cohort_report = _evaluate_cohort_guard(chunk_list)
+            _publish_cohort_report(updated_cohort_report)
             return guarded
 
         chunks = apply_cohort_guard_and_record(chunks)
@@ -3703,6 +3709,9 @@ class Orchestrator:
         )
         skip_contract_retry_on_refusal = bool(
             self._config and getattr(self._config.retrieval, "skip_contract_retry_on_refusal", False)
+        )
+        skip_contract_retry_without_new_passages = bool(
+            self._config and getattr(self._config.retrieval, "skip_contract_retry_without_new_passages", False)
         )
         rewrite_no_think = not getattr(cfg_retrieval, "think_in_rewrites", True)
         answer_no_think = not getattr(cfg_retrieval, "think_in_answer", True)
@@ -4201,11 +4210,22 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                         continue
                 if not targeted_chunks:
                     break
-                redactor.register_chunks(targeted_chunks)
-                checked_draft = (answer, context, citations, list(chunks), conflict_result)
-                chunks.extend(targeted_chunks)
-                chunks = aggregate_evidence(chunks)
-                chunks = apply_cohort_guard_and_record(chunks)
+                if skip_contract_retry_without_new_passages:
+                    previous_passages = [(c.id, c.snippet) for c in chunks]
+                    merged_chunks = aggregate_evidence([*chunks, *targeted_chunks])
+                    guarded_chunks, updated_cohort_report = _evaluate_cohort_guard(merged_chunks)
+                    if [(c.id, c.snippet) for c in guarded_chunks] == previous_passages:
+                        break
+                    redactor.register_chunks(targeted_chunks)
+                    checked_draft = (answer, context, citations, list(chunks), conflict_result)
+                    chunks = guarded_chunks
+                    _publish_cohort_report(updated_cohort_report)
+                else:
+                    redactor.register_chunks(targeted_chunks)
+                    checked_draft = (answer, context, citations, list(chunks), conflict_result)
+                    chunks.extend(targeted_chunks)
+                    chunks = aggregate_evidence(chunks)
+                    chunks = apply_cohort_guard_and_record(chunks)
                 contract_retries += 1
                 emit_progress(
                     contract_step_name,
