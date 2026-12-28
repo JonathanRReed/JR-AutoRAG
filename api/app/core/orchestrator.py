@@ -626,7 +626,9 @@ class Orchestrator:
     ) -> tuple[dict[int, dict], dict[int, str]]:
         """Keep merged prose in the base. Only the text before each tail can supply table notes."""
         longer, previews = {}, {}
-        for index, (passage, chunk) in enumerate(zip(passages, chunks, strict=True)):
+        by_id = {chunk.id: chunk for chunk in chunks}
+        for index, passage in enumerate(passages):
+            chunk = by_id[passage["chunk_id"]]
             joined = chunk.id in merged
             if len(chunk.snippet) > 200 and contains_table(chunk.snippet):
                 limit = max_merged_chars if joined else self._shown_letters()
@@ -1682,7 +1684,7 @@ class Orchestrator:
         report = current_screening_report()
         payload = {
             "comparison_refill_version": 3,
-            "passage_selection_version": 11,
+            "passage_selection_version": 12,
             "contract_retry_version": _CONTRACT_RETRY_VERSION,
             "check_completed_claim": _CHECK_COMPLETED_CLAIM,
             "nli": semantic_evidence.model_revision(),
