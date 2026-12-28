@@ -54,6 +54,7 @@ from .evidence_framing import (
     new_boundary,
     order_by_trust,
     plain_evidence_text,
+    RenderedEvidence,
     render_evidence_block,
 )
 
@@ -3518,12 +3519,14 @@ class Orchestrator:
             shown = self._shown_letters()
             passages = []
             added = self._source_screener.screen_chunks(Gatherer._to_chunks(list(results)))
+            new = []
             for chunk in added:
                 number = flare_numbers.get(chunk.id)
                 if number is None:
                     number = len(flare_numbers) + 1
                     flare_numbers[chunk.id] = number
                     flare_added.append(chunk)
+                    new.append(len(passages))
                 passages.append({
                     "number": number,
                     "chunk_id": chunk.id,
@@ -3537,7 +3540,8 @@ class Orchestrator:
                 passage["title"] = redactor.text(passage["title"])
             block = render_evidence_block(passages, evidence_boundary, datamark_unverified=datamark_unverified)
             # The draft and its context are saved and restored together on retry.
-            context += "\n\n" + block
+            bodies = cast(RenderedEvidence, context).bodies + tuple(block.bodies[i] for i in new)
+            context = RenderedEvidence(context + "\n\n" + block, bodies)
             return block
 
         def with_flare_passages(
@@ -4088,11 +4092,17 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
         # No corrective retry after a low firewall pass rate: it caused 20+ minute
         # delays. The answer is returned with its pass rate and capped confidence.
 
+        def search_with_names(draft: str, block: str, evidence: list[EvidenceChunk]) -> str:
+            bodies = cast(RenderedEvidence, block).bodies
+            shown = [dataclasses.replace(c, snippet=b) for c, b in zip(evidence, bodies, strict=False)]
+            return self._evidence_contract.follow_up_query(redactor.text(query), redactor.text(draft), shown)
+
         contract_result = None
         contract_checks = 0
         contract_retries = 0
         contract_passed: bool | None = None
         if enforce_evidence_contract and not generation_failed:
+            searched: set[str] = set()
             while True:
                 contract_checks += 1
                 contract_step_name = (
@@ -4111,14 +4121,19 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                     "verified_claims": len(contract_result.verified_claims),
                     "unsupported_claims": len(contract_result.unsupported_claims),
                 }
-                follow_up = "" if contract_result.pass_threshold else self._evidence_contract.follow_up_query(query, answer, chunks)
-                suggestions = [s for s in (follow_up, *contract_result.suggested_retrievals) if s][:3]
+                follow_up = "" if contract_result.pass_threshold or self._provider is None else search_with_names(answer, context, chunks)
+                suggestions = [follow_up] if follow_up else [s for s in contract_result.suggested_retrievals if s][:3]
                 redactor.words(contract_details, "suggested_retrievals", suggestions)
                 record_step(self._make_step(contract_step_name, contract_start, contract_start_time, contract_details))
                 if contract_result.pass_threshold or contract_retries >= max_evidence_contract_retries:
                     break
-                if not suggestions:
+                if not suggestions or (searched and not follow_up):
                     break
+                if follow_up:
+                    key = " ".join(follow_up.casefold().split())
+                    if key in searched or len(searched) >= 2:
+                        break
+                    searched.add(key)
                 targeted_chunks: list = []
 
                 for suggestion in suggestions:

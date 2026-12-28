@@ -277,6 +277,7 @@ class EvidenceContract:
         """
         for _, marker in self._citation_verifier.extract_citations(answer):
             answer = answer.replace(marker, " ")
+        answer = re.sub(r"\[[A-Z_]+_REDACTED\]", " ", answer)
         known = {word.casefold() for word in original_words(question)} | self.STOPWORDS
         shown = {word for chunk in chunks for word in original_words(chunk.snippet)}
         names = [word for word in dict.fromkeys(original_words(answer))

@@ -1,9 +1,11 @@
 """A follow-up answer needs a citation to something new in its prompt."""
 
+from types import SimpleNamespace
 
 import pytest
 from test_answer_confidence import answer_pipeline
-from test_follow_up_search import QUESTION, chunk
+from test_follow_up_search import DRAFT, QUESTION, TwoSteps, chunk
+from test_screening_enforcement import build_pipeline
 
 from app.core import orchestrator
 from app.core.evidence_contract import EvidenceContract
@@ -35,6 +37,64 @@ def test_follow_up_keeps_the_whole_name(name):
     assert EvidenceContract().follow_up_query(QUESTION, text, [chunk(text)]) == QUESTION + " " + name
 
 
+class Scripted(TwoSteps):
+    def __init__(self, *answers):
+        super().__init__()
+        self.answers = answers
+
+    async def chat(self, messages, **kwargs):
+        if "### KNOWLEDGE BASE" not in messages[-1]["content"]:
+            return await super().chat(messages, **kwargs)
+        self.prompts.append(messages[-1]["content"])
+        reply = self.answers[min(len(self.prompts), len(self.answers)) - 1]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    async def chat_stream(self, messages, **kwargs):
+        yield await self.chat(messages, **kwargs)
+
+
+def scripted(tmp_path, monkeypatch, *answers, additions=(COUNTY,), passage=SAILOR, offset=None):
+    app, _, _ = build_pipeline(tmp_path, monkeypatch, [("sailor", "Orla Vint", " ".join([passage, *additions]))],
+                               enforce_evidence_contract=True, compression=False, chunk_size=200)
+    app._provider = model = Scripted(*answers)
+    searches = []
+    gather = app._gatherer.gather
+    initial = []
+
+    async def search(query, **kwargs):
+        if not model.prompts:
+            bundle = await gather(query, **kwargs)
+            for shown in bundle.chunks:
+                shown.snippet = passage
+                shown.start_char = shown.end_char = offset
+            initial[:] = bundle.chunks
+            return bundle
+        searches.append(query)
+        hits = list(initial)
+        if len(searches) <= len(additions):
+            hits.append(EvidenceChunk(f"part-{len(searches)}", "Orla Vint", additions[len(searches) - 1],
+                                      1, doc_id="sailor", start_char=offset, end_char=offset))
+        return SimpleNamespace(chunks=hits)
+
+    monkeypatch.setattr(app._gatherer, "gather", search)
+    # The existing reflection retry has its own tests and may regenerate even on unchanged sources.
+    app._reflector.min_confidence_threshold = 0
+    return app, model, searches
+
+
+@pytest.mark.asyncio
+async def test_names_outside_the_rendered_evidence_stay_out_of_follow_ups(tmp_path, monkeypatch):
+    passage = "The sailor Orla Vint died in a coastal town. Orla died in Quarrowby."
+    app, model, searches = scripted(tmp_path, monkeypatch, "Quarrowby [1].", passage=passage)
+    app._config.retrieval.compression = True
+    app._compressor.max_tokens = 14
+    await app.answer(QUESTION)
+    assert "Quarrowby" not in model.prompts[0]
+    assert not searches
+
+
 @pytest.mark.parametrize("offset", [None, 0, -1])
 def test_compare_id_and_text_when_positions_are_missing(offset):
     old = EvidenceChunk("a", "sailor", SAILOR, 1, doc_id="d", start_char=offset, end_char=offset)
@@ -44,3 +104,13 @@ def test_compare_id_and_text_when_positions_are_missing(offset):
     assert orchestrator._already_shown(fresh, [old])
     fresh.id, fresh.snippet = "a", COUNTY
     assert orchestrator._already_shown(fresh, [old])
+
+
+@pytest.mark.asyncio
+async def test_no_repeat_search_or_email_in_follow_up(tmp_path, monkeypatch):
+    address = "Mariner@example.org"
+    passage = f"{SAILOR} Orla Vint wrote to {address}."
+    draft = DRAFT + f" Orla Vint wrote to {address}."
+    app, _, searches = scripted(tmp_path, monkeypatch, draft, draft, passage=passage)
+    await app.answer(QUESTION)
+    assert searches == [QUESTION + " Quarrowby"]
