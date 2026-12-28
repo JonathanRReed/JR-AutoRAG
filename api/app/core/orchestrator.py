@@ -1674,7 +1674,7 @@ class Orchestrator:
         report = current_screening_report()
         payload = {
             "comparison_refill_version": 3,
-            "passage_selection_version": 16,
+            "passage_selection_version": 17,
             "contract_retry_version": _CONTRACT_RETRY_VERSION,
             "check_completed_claim": _CHECK_COMPLETED_CLAIM,
             "nli": semantic_evidence.model_revision(),
