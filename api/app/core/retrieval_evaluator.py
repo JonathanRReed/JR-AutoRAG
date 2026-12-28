@@ -45,14 +45,6 @@ class EvaluationResult:
     should_fallback_web: bool = False
 
 
-@dataclass
-class KnowledgeStrip:
-    """A relevant portion extracted from a chunk."""
-    text: str
-    chunk_id: str
-    relevance_score: float
-
-
 class RetrievalEvaluator:
     """Evaluate retrieved context quality before generation.
 
@@ -334,57 +326,6 @@ INCORRECT means the context is irrelevant to the query."""
             return await self.evaluate_llm(query, chunks, provider, shown_letters)
         return self.evaluate_heuristic(query, chunks)
 
-    def extract_knowledge_strips(
-        self,
-        chunks: list[EvidenceChunk],
-        query: str,
-    ) -> list[KnowledgeStrip]:
-        """Extract only relevant portions from each chunk.
-
-        This is the "knowledge refinement" step from CRAG that filters
-        out irrelevant parts of partially-relevant chunks.
-        """
-        query_terms = set(content_words(query))
-        strips: list[KnowledgeStrip] = []
-
-        for chunk in chunks:
-            chunk_id = getattr(chunk, 'id', str(id(chunk)))
-            text = chunk.snippet if hasattr(chunk, 'snippet') else str(chunk)
-
-            sentences = split_sentences(text)
-
-            for sentence in sentences:
-                sentence = sentence.strip()
-                if len(sentence) < 30:
-                    continue
-
-                sent_terms = set(content_words(sentence))
-                if not query_terms:
-                    continue
-
-                overlap = len(query_terms & sent_terms) / len(query_terms)
-                relevance_boost = 0.1 * self._count_relevance_signals(sentence)
-                score = min(1.0, overlap + relevance_boost)
-
-                if score >= 0.3:  # Minimum relevance threshold
-                    strips.append(KnowledgeStrip(
-                        text=sentence,
-                        chunk_id=chunk_id,
-                        relevance_score=score,
-                    ))
-
-        strips.sort(key=lambda s: s.relevance_score, reverse=True)
-        seen_texts: set[str] = set()
-        unique_strips: list[KnowledgeStrip] = []
-
-        for strip in strips:
-            normalized = strip.text.lower()[:50]
-            if normalized not in seen_texts:
-                seen_texts.add(normalized)
-                unique_strips.append(strip)
-
-        return unique_strips[:15]  # Limit to top 15
-
     def _extract_query_slots(self, query: str) -> list[str]:
         """Extract information slots/entities from query."""
         slots = []
@@ -633,6 +574,5 @@ INCORRECT means the context is irrelevant to the query."""
 __all__ = [
     "RetrievalVerdict",
     "EvaluationResult",
-    "KnowledgeStrip",
     "RetrievalEvaluator",
 ]

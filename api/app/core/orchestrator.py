@@ -2981,10 +2981,6 @@ class Orchestrator:
                     iteration_details["slot_fill_chunks_added"] = iteration_details.get("slot_fill_chunks_added", 0) + len(sub_evidence.chunks)
 
             if eval_result.verdict == RetrievalVerdict.AMBIGUOUS:
-                knowledge_strips = self._retrieval_evaluator.extract_knowledge_strips(
-                    iteration_chunks, current_query
-                )
-                iteration_details["knowledge_strips_extracted"] = len(knowledge_strips)
                 clarification_queries = self._retrieval_evaluator.generate_clarification_queries(
                     current_query, iteration_chunks
                 )
