@@ -35,14 +35,14 @@ class TwoSteps:
         if "### KNOWLEDGE BASE" not in user:
             return "OK"
         self.prompts.append(user)
-        return "Quarrowby lies in Marlshire [1]." if "Marlshire" in user else DRAFT
+        return "Quarrowby is in Marlshire [2]." if "Marlshire" in user else DRAFT
 
 
 @pytest.mark.asyncio
 async def test_the_second_step_finds_the_passage_that_lacks_every_word_of_the_question(tmp_path, monkeypatch):
     app = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=True)
     app._retrieval._docs.add("Orla Vint", "The sailor Orla Vint died in Quarrowby in 1902.", on_duplicate="replace")
-    app._retrieval._docs.add("Fairs", "Quarrowby holds an old wool fair, once known all over Marlshire.", on_duplicate="replace")
+    app._retrieval._docs.add("Gazetteer", "Quarrowby is in Marlshire.", on_duplicate="replace")
     for i in range(60):
         app._retrieval._docs.add(f"Sailor {i}", f"The sailor number {i} came home in spring.", on_duplicate="replace")
     app._retrieval.build()
@@ -50,4 +50,5 @@ async def test_the_second_step_finds_the_passage_that_lacks_every_word_of_the_qu
     result = await app.answer(QUESTION)
     assert "died in Quarrowby" in model.prompts[0] and "Marlshire" not in model.prompts[0]
     assert "Marlshire" in model.prompts[1]
-    assert "Marlshire" in result["answer"]
+    assert result["answer"] == "Quarrowby is in Marlshire [2]."
+    assert "Quarrowby is in Marlshire." in result["sources"][1]["snippet_preview"]

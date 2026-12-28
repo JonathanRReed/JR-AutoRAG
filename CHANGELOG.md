@@ -20,7 +20,7 @@ The assistant also looks for units below a table. A note like "Revenue (in milli
 
 ### Questions that need two steps
 
-"Which county is the town where someone died in?" needs two searches, and only the first one can start from the question. When the first answer lacks support, the app now searches again with the names it just found and leaves out passages the model has already read. Before, it searched for loose words from its own answer.
+Suppose you ask which county a sailor was born in and the first search finds only the town. The app can search again with the town name. It keeps the first draft if the model declines to answer or fails to cite a new passage. The model can still misread the passage.
 
 ### When a passage answers a different question
 

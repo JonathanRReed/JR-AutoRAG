@@ -159,6 +159,17 @@ def _already_shown(found: EvidenceChunk, shown: list[EvidenceChunk]) -> bool:
     return False
 
 
+def _answers_from_new_passage(
+    answer: str, numbers: set[str], verifier: CitationVerifier, reflector: SelfReflector,
+) -> bool:
+    markers = verifier.extract_citations(answer)
+    if not any(value in numbers for value, _ in markers):
+        return False
+    for _, marker in markers:
+        answer = answer.replace(marker, " ")
+    return bool(re.search(r"\w", answer)) and not reflector._count_refusals(answer)
+
+
 def _has_missing_identifiers(query: str, chunks: list[EvidenceChunk]) -> bool:
     """Return True if the query names an exact identifier or quoted phrase absent from chunks."""
     probes: list[str] = []
@@ -1757,7 +1768,8 @@ class Orchestrator:
         see. Redaction wraps the outside and decides what leaves the service or
         is stored, so screening fields are redacted like any other text.
 
-        When redaction is active, tokens still stream: each generation's
+        With evidence checks, only the selected answer is streamed. Otherwise,
+        when redaction is active, tokens still stream: each generation's
         text is redacted as it arrives and only the last few dozen characters
         are held back until it is safe to emit them (see StreamingRedactor).
         As without redaction, the final ``result`` is the source of truth for
@@ -1786,13 +1798,16 @@ class Orchestrator:
         history_note: dict[str, bool] = {}
         delete_generation = _REQUEST_DELETE_GENERATION.set(self._derived_generation)
         search = QuestionSearch(allow_keyword_fallback)
+        semantic_check = semantic_evidence.model_path()
+        defer = bool(on_token and self._config and getattr(self._config.retrieval, "enforce_evidence_contract", False))
+        sink = (lambda _: None) if defer else redactor.token_sink(on_token)
         search_token = question_search.set(search)
         try:
             result = await self._answer_screened(
                 query,
                 document_ids=document_ids,
                 on_step=on_step,
-                on_token=None if semantic_evidence.model_path() else redactor.token_sink(on_token),
+                on_token=None if semantic_check else sink,
                 on_stage=redactor.stage_sink(on_stage),
                 on_progress=redactor.progress_sink(on_progress),
                 history=history,
@@ -1817,7 +1832,7 @@ class Orchestrator:
             _REQUEST_DELETE_GENERATION.reset(delete_generation)
         redactor.end_token_stream()
         result = redactor.result(result)
-        if on_token and semantic_evidence.model_path():
+        if on_token and (semantic_check or defer):
             on_token(result["answer"])
         if history_note.get("left_out"):
             # Screening changed after the history was accepted, and the
@@ -4102,7 +4117,10 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
         contract_retries = 0
         contract_passed: bool | None = None
         if enforce_evidence_contract and not generation_failed:
+            # The existing retries on unsupported claims run as before when no name was found.
             searched: set[str] = set()
+            pending = ""
+            additions: list[EvidenceChunk] = []
             while True:
                 contract_checks += 1
                 contract_step_name = (
@@ -4121,7 +4139,9 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                     "verified_claims": len(contract_result.verified_claims),
                     "unsupported_claims": len(contract_result.unsupported_claims),
                 }
-                follow_up = "" if contract_result.pass_threshold or self._provider is None else search_with_names(answer, context, chunks)
+                follow_up = pending
+                if not follow_up and not contract_result.pass_threshold and self._provider is not None:
+                    follow_up = search_with_names(answer, context, chunks)
                 suggestions = [follow_up] if follow_up else [s for s in contract_result.suggested_retrievals if s][:3]
                 redactor.words(contract_details, "suggested_retrievals", suggestions)
                 record_step(self._make_step(contract_step_name, contract_start, contract_start_time, contract_details))
@@ -4130,36 +4150,35 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                 if not suggestions or (searched and not follow_up):
                     break
                 if follow_up:
-                    key = " ".join(follow_up.casefold().split())
-                    if key in searched or len(searched) >= 2:
+                    key = " ".join(sorted(follow_up.casefold().split()))
+                    if key in searched:
                         break
                     searched.add(key)
-                targeted_chunks: list = []
-
+                targeted_chunks: list[EvidenceChunk] = []
                 for suggestion in suggestions:
                     try:
                         bundle = await self._gatherer.gather(
                             suggestion,
-                            top_k=4 + len(chunks) if suggestion == follow_up else 4,
+                            top_k=4 + len(citations) + len(additions) if follow_up else 4,
                             document_ids=document_ids,
                             routing_params=routing_params,
                         )
                     except Exception:
                         continue
-                    if suggestion != follow_up:
+                    if not follow_up:
                         targeted_chunks.extend(bundle.chunks)
                         continue
                     # The passages that gave the names come up again. Only others can hold the next step.
-                    found = [chunk for chunk in bundle.chunks if not _already_shown(chunk, chunks[:len(citations)])][:4]
+                    seen = chunks[:len(citations)] + additions
+                    found = [chunk for chunk in bundle.chunks if not _already_shown(chunk, seen)][:4]
                     if found:
                         targeted_chunks = [dataclasses.replace(chunk, retrieval_rank=rank) for rank, chunk in enumerate(found, 1)]
                         break
                 if not targeted_chunks:
                     break
                 redactor.register_chunks(targeted_chunks)
-                checked_draft = (answer, context, citations, list(chunks), conflict_result)
-                chunks.extend(targeted_chunks)
-                chunks = aggregate_evidence(chunks)
+                checked_draft = (answer, context, citations, chunks, conflict_result)
+                chunks = aggregate_evidence(chunks + additions + targeted_chunks)
                 chunks = apply_cohort_guard_and_record(chunks)
                 contract_retries += 1
                 emit_progress(
@@ -4174,20 +4193,40 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                 )
                 if not chunks and effective_query_mode == QueryMode.GROUNDED:
                     return index_rebuilding()
+                if follow_up:
+                    visible = chunks[:len(citations)]
+                    fresh_ids = {c.id for c in targeted_chunks}
+                    if not any(c.id in fresh_ids for c in visible):
+                        answer, context, citations, chunks, conflict_result = checked_draft
+                        break
+                    additions.extend(c for c in visible if c.id in fresh_ids)
+                    new_ids = {c.id for c in additions}
+                    numbers = {str(i) for i, c in enumerate(visible, 1) if c.id in new_ids}
                 conflict_result = self._conflict_detector.detect(chunks)
                 conflict_instruction = _build_conflict_instruction(conflict_result)
-                answer, retry_gen_details, citations, chunks = await run_generation_step(
-                    f"generation_contract_retry_{contract_retries}",
-                    context,
-                    citations,
-                    conflict_instruction,
-                    chunks,
-                    allow_flare=False,
-                )
-                if retry_gen_details.get("status") == "error":
-                    # The model stopped answering. Keep the draft and its check results.
+                try:
+                    answer, retry_gen_details, citations, chunks = await run_generation_step(
+                        f"generation_contract_retry_{contract_retries}",
+                        context, citations, conflict_instruction, chunks, allow_flare=False,
+                    )
+                except TimeoutError:
+                    if not follow_up:
+                        raise
                     answer, context, citations, chunks, conflict_result = checked_draft
                     break
+                if retry_gen_details.get("status") == "error":
+                    answer, context, citations, chunks, conflict_result = checked_draft
+                    break
+                if follow_up:
+                    pending = ""
+                    if not _answers_from_new_passage(answer, numbers, self._citation_verifier, self._reflector):
+                        # A rejected draft may still name the next passage to look for.
+                        pending = search_with_names(answer, context, chunks)
+                        answer, context, citations, chunks, conflict_result = checked_draft
+                        if pending and contract_retries < max_evidence_contract_retries:
+                            continue
+                        break
+                    additions.clear()
                 no_generator_reason = _no_generator_reason(retry_gen_details)
                 emit_progress(
                     f"generation_contract_retry_{contract_retries}",
@@ -4213,7 +4252,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                     firewall_passed = retry_firewall_details.get("meets_threshold", True)
                     firewall_errored = False
                     latest_firewall_result = retry_firewall_result
-                if contract_retries >= max_evidence_contract_retries:
+                if not follow_up and contract_retries >= max_evidence_contract_retries:
                     break
             contract_passed = contract_result.pass_threshold if contract_result else None
 
