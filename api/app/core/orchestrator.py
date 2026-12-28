@@ -145,6 +145,19 @@ _QUOTED_PHRASE_RE = re.compile(r'"[^"]+"|\'[^\']+\'')
 _BOUNDARY_HEADER_RE = re.compile(r"^<<<(EVIDENCE-[0-9a-fA-F]+) BEGIN>>>")
 
 
+def _already_shown(found: EvidenceChunk, shown: list[EvidenceChunk]) -> bool:
+    for old in shown:
+        if found.id and found.id == old.id:
+            return True
+        if (old.start_char is not None and old.end_char is not None and 0 <= old.start_char < old.end_char
+                and found.start_char is not None and found.end_char is not None and 0 <= found.start_char < found.end_char):
+            if found.doc_id and found.doc_id == old.doc_id and old.start_char <= found.start_char and found.end_char <= old.end_char:
+                return True
+        elif found.snippet.strip() == old.snippet.strip():
+            return True
+    return False
+
+
 def _has_missing_identifiers(query: str, chunks: list[EvidenceChunk]) -> bool:
     """Return True if the query names an exact identifier or quoted phrase absent from chunks."""
     probes: list[str] = []
@@ -4108,13 +4121,6 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                     break
                 targeted_chunks: list = []
 
-                def is_shown(found: EvidenceChunk, shown: list[EvidenceChunk] = chunks) -> bool:
-                    return any(
-                        chunk.id == found.id or (
-                            chunk.doc_id == found.doc_id and None not in (chunk.start_char, chunk.end_char, found.start_char, found.end_char)
-                            and chunk.start_char <= found.start_char and found.end_char <= chunk.end_char)
-                        for chunk in shown)
-
                 for suggestion in suggestions:
                     try:
                         bundle = await self._gatherer.gather(
@@ -4129,7 +4135,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                         targeted_chunks.extend(bundle.chunks)
                         continue
                     # The passages that gave the names come up again. Only others can hold the next step.
-                    found = [chunk for chunk in bundle.chunks if not is_shown(chunk)][:4]
+                    found = [chunk for chunk in bundle.chunks if not _already_shown(chunk, chunks[:len(citations)])][:4]
                     if found:
                         targeted_chunks = [dataclasses.replace(chunk, retrieval_rank=rank) for rank, chunk in enumerate(found, 1)]
                         break
