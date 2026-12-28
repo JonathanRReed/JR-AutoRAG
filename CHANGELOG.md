@@ -10,9 +10,9 @@ New uploads record where a long table splits. On older uploads, a repeated headi
 
 ### The model reads whole passages
 
-With compression off, the assistant could already read longer tables. It now sees up to 1,800 characters of ordinary text per passage too. The merge setting applies only when the app joins adjacent passages.
+With compression off, the app looks for sentences that match the question. It keeps those previews, source labels and merged text passages even if they take up more than 12,000 characters. Within that limit, table notes and rows get space first.
 
-The app keeps every source label, passage preview and merged text passage, even if they take up more than 12,000 characters. Within that limit, table notes and rows get space first. The app uses any room left for longer passages. When ordinary text won't fit, the app looks for sentences that match the question to use in the preview. The app respects the redaction setting.
+If there's room left, the app can show the model more of each passage. The longer text has to keep every excerpt and unit note the model would have seen. The usual limit is 1,800 characters per passage. A larger table limit also applies to ordinary text. The merge setting applies only to joined passages. The app respects the redaction setting.
 
 ### When a passage answers a different question
 
