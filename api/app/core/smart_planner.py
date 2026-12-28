@@ -35,6 +35,7 @@ PLANNER_FORMAT: dict[str, str] = {
     "KEY_TERMS": "[comma-separated list of 3-5 key terms]",
     "COMPLEXITY": "[low|medium|high]",
 }
+_EXPECTED_FIELD_PREFIXES = tuple(f"{key}:" for key in PLANNER_FORMAT)
 # Worked example of the format only. Its content is symbolic so a model that
 # copies it produces text the filter recognises instead of a real search.
 PLANNER_FORMAT_EXAMPLE: dict[str, str] = {
@@ -631,6 +632,8 @@ Be concise, deterministic, and follow the format exactly.""",
             ]
             if prefer_no_think:
                 response = await self._provider.chat(messages, prefer_no_think=True)
+                if not any(line.strip().startswith(_EXPECTED_FIELD_PREFIXES) for line in response.splitlines()):
+                    return None
             else:
                 response = await self._provider.chat(messages)
             self._last_planner_mode = "llm"

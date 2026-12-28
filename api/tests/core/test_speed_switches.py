@@ -333,6 +333,28 @@ async def test_think_in_control_calls_switch_non_thinking_ollama_and_other_provi
 
 
 @pytest.mark.asyncio
+async def test_planner_free_prose_falls_back_to_heuristics_only_with_prefer_no_think():
+    from app.core.smart_planner import QueryType
+
+    class _ProseProvider:
+        async def chat(self, messages, **kwargs):
+            return "Sure, I would search for both Alpha and Beta and compare their schedules."
+
+    planner = Planner(AppConfig(), _ProseProvider())
+    query = "Compare Alpha service vs Beta service"
+
+    default_plan = await planner.plan_async(query)
+    assert planner._last_planner_mode == "llm"
+    assert default_plan.query_type == QueryType.FACTUAL
+    assert [step.query for step in default_plan.steps] == [query]
+
+    no_think_plan = await planner.plan_async(query, prefer_no_think=True)
+    assert planner._last_planner_mode == "heuristic"
+    assert no_think_plan.query_type == QueryType.COMPARATIVE
+    assert len(no_think_plan.steps) > 1
+
+
+@pytest.mark.asyncio
 @respx.mock
 async def test_autotune_explicit_think_is_unchanged_and_does_not_retry():
     payloads: list[dict[str, Any]] = []
