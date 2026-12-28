@@ -54,6 +54,11 @@ class AdaptiveGate:
         r"(?:(?:what is|what's|calculate|compute)\s+)?[+-]?\d+(?:\.\d+)?\s*[+*/-]\s*[+-]?\d+(?:\.\d+)?[?.!]*",
     ]
 
+    CLEAR_ARITHMETIC_PATTERN = (
+        r"(?:(?:what is|what['’]s|calculate|compute)\s+)?"
+        r"[+-]?\d+(?:\.\d+)?(?:(?:\s*[+*×÷]\s*|\s+[/-]\s+)[+-]?\d+(?:\.\d+)?)+[?.!]*"
+    )
+
     SIMPLE_PATTERNS = [
         r'^(what is|what are|who is|who are|define)\b',
         r'^(when did|where is|where was)\b',
@@ -101,6 +106,7 @@ CLARIFICATION: [question to ask user, only if CLARIFY, else "none"]"""
 
     def __init__(self) -> None:
         self._no_retrieval_re = [re.compile(p, re.IGNORECASE) for p in self.NO_RETRIEVAL_PATTERNS]
+        self._clear_arithmetic_re = re.compile(self.CLEAR_ARITHMETIC_PATTERN, re.IGNORECASE)
         self._simple_re = [re.compile(p, re.IGNORECASE) for p in self.SIMPLE_PATTERNS]
         self._complex_re = [re.compile(p, re.IGNORECASE) for p in self.COMPLEX_PATTERNS]
         self._ambiguous_re = [re.compile(p, re.IGNORECASE) for p in self.AMBIGUOUS_PATTERNS]
@@ -123,16 +129,21 @@ CLARIFICATION: [question to ask user, only if CLARIFY, else "none"]"""
 
         return max(0.0, min(1.0, score))
 
-    def gate_heuristic(self, query: str) -> GateResult:
+    def gate_heuristic(self, query: str, *, search_first: bool = False) -> GateResult:
         """Make gating decision using heuristics (no LLM)."""
-        if any(p.fullmatch(query.strip()) for p in self._no_retrieval_re):
+        no_retrieval_re = (
+            (*self._no_retrieval_re[:2], self._clear_arithmetic_re)
+            if search_first
+            else self._no_retrieval_re
+        )
+        if any(p.fullmatch(query.strip()) for p in no_retrieval_re):
             return GateResult(
                 decision=GateDecision.NO_RETRIEVAL,
                 confidence=0.9,
                 reasoning="Query matches no-retrieval pattern (greeting, calculation, etc.)",
             )
 
-        if any(p.match(query) for p in self._ambiguous_re):
+        if not search_first and any(p.match(query) for p in self._ambiguous_re):
             return GateResult(
                 decision=GateDecision.CLARIFY_FIRST,
                 confidence=0.7,

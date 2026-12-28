@@ -191,6 +191,42 @@ async def test_use_llm_gate_switch_uses_rules_and_drops_gate_call(tmp_path, monk
     assert "gate" not in stub_hi.roles
     assert res_hi["metrics"]["mode"] == "direct_no_retrieval"
 
+    # Search-first gate rules: identifiers, dates, and short/pronoun phrases search; greetings and clear arithmetic skip.
+    from app.core.adaptive_gate import AdaptiveGate, GateDecision
+
+    gate = AdaptiveGate()
+    for must_search in (
+        "IT policy for travel?",
+        "VAT rate",
+        "退款期限",
+        "What is 401-1?",
+        "401-1",
+        "9/11",
+        "10-12",
+        "24/7",
+    ):
+        result = gate.gate_heuristic(must_search, search_first=True)
+        assert result.decision in (GateDecision.SINGLE_RETRIEVAL, GateDecision.ITERATIVE_RETRIEVAL), must_search
+
+    for may_skip in ("hello", "2 + 2", "2+2", "3 × 4", "8 ÷ 2", "10 - 3", "12 / 4", "what can you do"):
+        assert gate.gate_heuristic(may_skip, search_first=True).decision == GateDecision.NO_RETRIEVAL, may_skip
+
+    # Main's default gate_heuristic (model error / no provider) stays unchanged.
+    assert gate.gate_heuristic("VAT rate").decision == GateDecision.CLARIFY_FIRST
+    assert gate.gate_heuristic("401-1").decision == GateDecision.NO_RETRIEVAL
+
+    # End-to-end: "What is 401-1?" searches instead of answering directly as subtraction.
+    orch_id, stub_id, _ = _build_pipeline(
+        tmp_path / "id_401",
+        monkeypatch,
+        docs=[("Handbook", "Section 401-1 covers travel reimbursement limits for Alpha staff.")],
+        use_llm_gate=False,
+    )
+    res_id = await orch_id.answer("What is 401-1?")
+    assert "gate" not in stub_id.roles
+    assert res_id["metrics"].get("mode") != "direct_no_retrieval"
+    assert res_id["chunks"]
+
 
 @pytest.mark.asyncio
 @respx.mock
