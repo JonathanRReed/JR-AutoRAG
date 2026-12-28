@@ -122,7 +122,7 @@ def test_a_unit_above_the_table_wins():
 
 
 @pytest.mark.parametrize(("head", "below", "expected"), [
-    ("Item | Amount ($)", "Amounts in thousands", "in thousands, column 2 only: $"),
+    ("Item | Amount ($)", "Amounts in thousands", "column 2 only: in thousands, column 2 only: $"),
     ("Item | Change (%)", "Amounts in millions", "in millions, column 2 only: %"),
     ("Item | Amount ($m)", "Amounts in thousands", "column 2 only: $m"),
     ("Item | Amount ($ thousands)", "Rents (in millions)", "column 2 only: $ thousands"),
@@ -152,6 +152,22 @@ CURRENCIES = "column 2 only: USD, column 3 only: USD"
 
 
 @pytest.mark.parametrize(("text", "expected"), [
+    ("Region | Units | Net sales (USD) | Employees\nNorth | 350 | 700000 | 8\nUnits (in thousands)",
+     "column 2 only: in thousands, column 3 only: USD"),
+    ("Region | Values | Count\nNorth | 350 | 8\nValues (in millions)", "column 2 only: in millions"),
+    ("Units (in thousands)\nRegion | Units | Employees\nNorth | 350 | 8", "column 2 only: in thousands"),
+    ("Figures in thousands\nRegion | Figure USD | Count\nNorth | 350 | 8", "column 2 only: in thousands, column 2 only: USD"),
+    ("Amounts in thousands\nRegion | Amount | Amounts | Count\nNorth | 350 | 20 | 8", ""),
+    ("Units (in thousands) | Employees\n350 | 8", "column 1 only: in thousands"),
+    ("Values (in millions) | Value | Count\n350 | 20 | 8", ""),
+    ("Region | Amount | Count\nAmounts in thousands | |\nNorth | 350 | 8", "column 2 only: in thousands"),
+    ("All amounts in thousands\nRegion | Amount | Count\nNorth | 350 | 8", "in thousands"),
+    ("Region | Units | Employees\nNorth | 350 | 8\n(in thousands)", "in thousands"),
+    ("(Amounts in thousands)\nRegion | Amount | Count\nNorth | 350 | 8", "column 2 only: in thousands"),
+    ("Region | Units (USD) | Unit (EUR)\nNorth | 350 | 20\nUnits (in thousands)", "column 2 only: USD, column 3 only: EUR"),
+    ("All amounts in thousands | Amount | Count\nNorth | 350 | 8", "in thousands"),
+    ("Region | Units | Count\nNorth | 350 | 8 | 7\nUnits (in thousands)", ""),
+    ("Amounts in thousands | Count\n350 | 8", "column 1 only: in thousands"),
     (f"{PORT}\nColumn 2 only (in millions)", "column 2 only: in millions"),
     (f"Column 2 only (in millions)\n{PORT}", "column 2 only: in millions"),
     (f"{PORT}\nColumn 8 only (in millions)", ""),
@@ -215,25 +231,32 @@ async def port_evidence(tmp_path, monkeypatch, count, question, size=1614):
 
     monkeypatch.setattr(app._gatherer, "gather", gather)
     await app.answer(question)
-    return app._provider.prompt.split("information):\n", 1)[1].split("\n\n### USER QUESTION:", 1)[0]
+    evidence = app._provider.prompt.split("information):\n", 1)[1].split("\n\n### USER QUESTION:", 1)[0]
+    for doc in docs:
+        assert f"title: {doc.title} | chunk: {doc.id} |" in evidence
+    return evidence
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("count", [8, 40])
+@pytest.mark.parametrize("count", [8, 40, 100])
 async def test_every_port_keeps_the_sentence_about_its_fee(tmp_path, monkeypatch, count):
     evidence = await port_evidence(tmp_path, monkeypatch, count, "What is the annual harbour lease fee?")
+    assert evidence.count(" SOURCE [") == count
     assert evidence.count(" euros.") == count
     for i, source in enumerate(evidence.split(" SOURCE [")[1:]):
         assert f"{i + 1}] | title: Port {i:02d}" in source
         assert f"port {i} is {1000 + i} euros." in source
-    assert len(evidence) <= 12_000
+    if count == 100:
+        assert len(evidence) > 12_000 and FILLER * 3 not in evidence
+    else:
+        assert len(evidence) <= 12_000
 
 
 @pytest.mark.asyncio
-async def test_the_evidence_limit_includes_all_previews_and_labels(tmp_path, monkeypatch):
+async def test_previews_and_labels_can_exceed_the_expansion_limit(tmp_path, monkeypatch):
     evidence = await port_evidence(tmp_path, monkeypatch, 40, "What does the harbour office record about each berth?")
     assert evidence.count(" SOURCE [") == 40
-    assert len(evidence) <= 12_000
+    assert len(evidence) > 12_000
     assert evidence.endswith(" END>>>")
 
 
@@ -251,24 +274,26 @@ async def test_a_clipped_passage_keeps_a_match_beyond_the_cut(tmp_path, monkeypa
     assert len(evidence) <= 12_000
 
 
-def test_long_labels_and_datamarking_leave_room_for_each_preview():
+def test_long_labels_and_datamarked_previews_stay_whole():
+    from app.core.evidence_framing import render_evidence_block
     from app.core.table_units import render_table_passages
 
     passages = [{"number": i, "title": "Annual report " * 30, "chunk_id": f"part-{i}", "body": f"Fee {i} " + "^" * 190}
                 for i in range(1, 41)]
     evidence = render_table_passages(passages, {}, [], None, "mark", datamark_unverified=True, redact=str)
-    assert len(evidence) <= 12_000
+
+    assert evidence == render_evidence_block(passages, "mark", datamark_unverified=True)
     for i in range(1, 41):
         assert f"chunk: part-{i} " in evidence and f"Fee^{i}^" in evidence
 
 
-def test_when_even_the_labels_do_not_fit_only_number_the_sources_shown():
+def test_every_source_keeps_its_number_even_when_the_labels_alone_exceed_the_limit():
     from app.core.table_units import render_table_passages
 
     passages = [{"number": i, "chunk_id": f"part-{i}", "body": "Annual fee"} for i in range(1, 201)]
     evidence = render_table_passages(passages, {}, [], None, "mark", datamark_unverified=False, redact=str)
-    assert len(evidence) <= 12_000
-    assert 0 < len(passages) == evidence.count(" SOURCE [")
+    assert len(evidence) > 12_000
+    assert 200 == len(passages) == evidence.count(" SOURCE [") == evidence.count("Annual fee")
     assert f"SOURCE [{len(passages)}]" in evidence
     assert evidence.endswith("<<<mark END>>>")
 
@@ -301,9 +326,9 @@ async def test_respects_the_redaction_setting(tmp_path, monkeypatch, compression
 
 
 @pytest.mark.asyncio
-async def test_all_eighty_fees_fit_with_shorter_chunk_ids(tmp_path, monkeypatch):
+async def test_all_eighty_fees_keep_their_chunk_ids(tmp_path, monkeypatch):
     evidence = await port_evidence(tmp_path, monkeypatch, 80, "What is the annual harbour lease fee?", size=None)
-    assert len(evidence) <= 12_000
+    assert len(evidence) > 12_000 and "…" not in evidence
     assert evidence.count(" euros.") == 80
     for i, source in enumerate(evidence.split(" SOURCE [")[1:]):
         assert f"{i + 1}] | title: Port {i:02d}" in source
