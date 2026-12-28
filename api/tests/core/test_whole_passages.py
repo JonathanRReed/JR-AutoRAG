@@ -300,6 +300,93 @@ async def test_a_separator_in_a_heading_keeps_the_matching_sentence(tmp_path, mo
     assert fee in provider.generator_calls()[0][-1]["content"]
 
 
+@pytest.mark.asyncio
+async def test_a_second_price_is_not_taken_for_the_first(tmp_path, monkeypatch):
+    from test_screening_enforcement import ask, build_pipeline
+
+    text = "Annual rent at Lake is €913.50 for a warehouse. " + FILLER * 19 + "Small boats. Annual rent at Lake is €913."
+    app, provider, _ = build_pipeline(tmp_path, monkeypatch, [("rent", "Rent", text)], chunk_size=600, compression=False)
+    app._config.retrieval.chunk_size = 600
+    await ask(app, "What is the annual rent at Lake?")
+    prompt = provider.generator_calls()[0][-1]["content"]
+    assert "€913.50 for a warehouse." in prompt
+    assert "Annual rent at Lake is €913." in prompt.replace("€913.50", "")
+
+
+def test_table_rows_that_only_the_longer_text_shows_get_their_unit(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from app.core.documents import Document
+    from app.core.gatherer import EvidenceChunk
+    from app.core.orchestrator import _RequestRedactor
+    from app.core.source_screening import SourceScreener
+    from app.core.table_units import render_table_passages
+
+    head = "| Region | Sales (EUR millions) |\n|---|---|\n| West | 7 |\n"
+    part = "| North | 8 |\n| South | 9 |\n\n" + FILLER * 2 + "The harbour district sold best in spring."
+    text = head + part
+    chunk = EvidenceChunk("sales-1", "Sales", part, 1, doc_id="sales", start_char=len(head), end_char=len(text),
+                          novelty_text=part, preview_query="When did the harbour district sell best?")
+    app = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=False)
+    copies = [replace(chunk)]
+    passages, _, longer, candidates = app._format_uncompressed(copies, {chunk.id: chunk}, set(), 1800, _RequestRedactor(False))
+    assert "| North" not in passages[0]["body"] and not longer
+    shown = render_table_passages(passages, longer, copies, SourceScreener({"sales": Document("sales", "Sales", text, {})}),
+                                  "mark", datamark_unverified=False, redact=str, candidates=candidates)
+    assert "| North | 8 |" in shown
+    assert "millions" in shown
+
+
+@pytest.mark.asyncio
+async def test_a_retry_keeps_the_start_of_a_new_passage(tmp_path, monkeypatch):
+    from test_screening_enforcement import ask, build_pipeline
+
+    documents = [(f"port-{i}", f"Port {i}", f"Annual rent at Lake in year {2000+i}. " + FILLER * 15) for i in range(7)]
+    documents.append(("lease", "Lease", "The lease costs 847 euros per year. " + FILLER * 15
+                      + "Annual rent at Lake is payable in May."))
+    app, provider, _ = build_pipeline(tmp_path, monkeypatch, documents, chunk_size=400, compression=False)
+    chat = provider.chat
+
+    async def refuse(messages, *args, **kwargs):
+        await chat(messages, *args, **kwargs)
+        return "I cannot answer the question."
+
+    monkeypatch.setattr(provider, "chat", refuse)
+    await ask(app, "What is the annual rent at Lake?")
+    prompts = [call[-1]["content"] for call in provider.generator_calls()]
+    assert len(prompts) > 1
+    assert "847 euros" in prompts[-1]
+
+
+@pytest.mark.parametrize("first", ["12 500", "12\u202f500", "12’500", "12٬500", "12.5", "112", "12", "12a"])
+def test_a_number_beyond_the_cut_is_missed_even_when_an_earlier_one_looks_like_it(first):
+    from app.core.table_units import _keeps
+
+    source = f"Passengers: {first}. {FILLER * 19}Passengers: 12"
+    assert not _keeps(source[:1800], source, "Passengers: 12")
+    assert _keeps(source, source, "Passengers: 12")
+
+
+def test_an_excerpt_joined_with_spaces_is_found_in_text_without_them():
+    from app.core.table_units import _keeps
+
+    source = "港の家賃です。年間913ユーロです。五月に払います。" + "倉庫は北にあります。" * 9
+    assert _keeps(source[:60], source, "港の家賃です。 年間913ユーロです。 … 五月に払います。")
+    assert not _keeps(source[:20], source, "五月に払います。")
+
+
+@pytest.mark.asyncio
+async def test_the_count_after_a_forecast_with_a_spaced_number_stays(tmp_path, monkeypatch):
+    from test_screening_enforcement import ask, build_pipeline
+
+    text = ("Lake airstrip. Opening day. The airport expects the following traffic in its first year:\nPassengers: 12 500. "
+            + FILLER * 19 + "Passengers: 12")
+    app, provider, _ = build_pipeline(tmp_path, monkeypatch, [("air", "Airstrip", text)], chunk_size=600, compression=False)
+    app._config.retrieval.chunk_size = 600
+    await ask(app, "How many passengers used Lake airstrip on opening day?")
+    assert "Passengers: 12" in provider.generator_calls()[0][-1]["content"].replace("12 500", "")
+
+
 def main_passages(app, query, chunks, merged, screener, render):
     """Reserve the old base, add notes that fit, then stop at the first table that won't fit."""
     from dataclasses import replace
@@ -307,7 +394,7 @@ def main_passages(app, query, chunks, merged, screener, render):
     from app.core.table_units import add_table_units, contains_table
 
     chunks = [replace(c) for c in chunks]
-    app._retrieval_evaluator.filter_relevant_sentences(query, [c for c in chunks if c.id not in merged])
+    app._retrieval_evaluator.filter_relevant_sentences(query, [c for c in chunks if c.preview_query and c.id not in merged])
     chosen, _ = app._compressor.format_passages(chunks)
     longer = {}
     for i, chunk in enumerate(chunks):
@@ -375,14 +462,15 @@ def test_preserves_main_table_rows_and_merged_text(tmp_path, monkeypatch):
                 heading = rng.choice(["Guide | Lake District.", "Lake\tDistrict.", "Annual rent."])
                 text = f"{name} {heading} " + FILLER * rng.randint(1, 17) + f"The annual rent is {i} euros."
             docs[name] = Document(name, title, text, {})
-            chunks.append(EvidenceChunk(name, title, text, 1, doc_id=name, start_char=0, end_char=len(text), novelty_text=text))
+            chunks.append(EvidenceChunk(name, title, text, 1, doc_id=name, start_char=0, end_char=len(text), novelty_text=text,
+                                        preview_query=rng.choice([query, query, query, ""])))
 
         screener = SourceScreener(docs)
         expected = main_passages(app, query, chunks, merged, screener, render)
         bases.clear()
         copies = [replace(c) for c in chunks]
         passages, _, longer, candidates = app._format_uncompressed(
-            query, copies, {c.id: c for c in chunks}, merged, 1800, _RequestRedactor(False)
+            copies, {c.id: c for c in chunks}, merged, 1800, _RequestRedactor(False)
         )
         actual = table_units.render_table_passages(passages, longer, copies, screener, "mark", datamark_unverified=marked,
                                                    redact=str, candidates=candidates)

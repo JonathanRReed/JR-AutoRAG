@@ -621,11 +621,13 @@ class Orchestrator:
         return max(SHOWN_LETTERS, table_length(self._config.retrieval.chunk_size)) if self._config else SHOWN_LETTERS
 
     def _format_uncompressed(
-        self, query: str, copies: list[EvidenceChunk], originals: dict[str, EvidenceChunk],
+        self, copies: list[EvidenceChunk], originals: dict[str, EvidenceChunk],
         merged: set[str], max_merged_chars: int, redactor: _RequestRedactor,
     ) -> tuple[list[dict], list[dict], dict[int, dict], dict[int, dict]]:
         """Filter copies for the usual previews. Keep the originals for expansion and verification."""
-        self._retrieval_evaluator.filter_relevant_sentences(query, [c for c in copies if c.id not in merged], redact=redactor.text)
+        for chunk in copies:
+            if chunk.preview_query and chunk.id not in merged:
+                self._retrieval_evaluator.filter_relevant_sentences(chunk.preview_query, [chunk], redact=redactor.text)
         passages, citations = self._compressor.format_passages(copies, redact=redactor.text)
         by_id = {c.id: c for c in copies}
         longer, candidates = {}, {}
@@ -640,7 +642,8 @@ class Orchestrator:
             elif joined:
                 passage["body"] = redactor.clip(chunk.snippet, max_merged_chars, "...")
             size = limit if joined else max(1800, limit)
-            candidates[index] = {**passage, "body": redactor.clip(originals[chunk.id].snippet, size, "...")}
+            source = originals[chunk.id].snippet
+            candidates[index] = {**passage, "body": redactor.clip(source, size, "..."), "source": redactor.text(source)}
         return passages, citations, longer, candidates
 
     def _untrusted_directive_policy(self) -> str:
@@ -1671,7 +1674,7 @@ class Orchestrator:
         report = current_screening_report()
         payload = {
             "comparison_refill_version": 3,
-            "passage_selection_version": 13,
+            "passage_selection_version": 15,
             "contract_retry_version": _CONTRACT_RETRY_VERSION,
             "check_completed_claim": _CHECK_COMPLETED_CLAIM,
             "nli": semantic_evidence.model_revision(),
@@ -2942,6 +2945,9 @@ class Orchestrator:
                 )
                 if relevance_stats.get("trimmed_chunks"):
                     iteration_details["relevance_filter"] = relevance_stats
+            else:
+                for chunk in iteration_chunks:
+                    chunk.preview_query = current_query
 
             coverage_verdict, coverage_ratio, missing_aspects = self._retrieval_evaluator.evaluate_coverage(
                 current_query, iteration_chunks
@@ -3634,7 +3640,7 @@ class Orchestrator:
             else:
                 prompt_chunks = [dataclasses.replace(c) for c in chunk_list]
                 passages, citation_payload, longer, candidates = self._format_uncompressed(
-                    query, prompt_chunks, chunk_by_id, merged_chunk_ids, max_merged_chars, redactor
+                    prompt_chunks, chunk_by_id, merged_chunk_ids, max_merged_chars, redactor
                 )
                 compression_details = {
                     "enabled": False,
