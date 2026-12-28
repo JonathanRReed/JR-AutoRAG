@@ -11,6 +11,7 @@ This module implements the "evidence-first contract" from SOTA RAG research:
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -269,17 +270,13 @@ class EvidenceContract:
             suggested_retrievals=suggestions,
         )
 
-    def follow_up_query(self, question: str, answer: str, chunks: list[EvidenceChunk]) -> str:
-        """The question with the names the draft took from the passages, or nothing without a new name.
-
-        The first search can only know the words of the question. "Which county is the town where X died in?"
-        needs the name of the town, and the draft has just found it.
-        """
+    def follow_up_query(self, question: str, answer: str, passages: Iterable[str | EvidenceChunk]) -> str:
+        """Add names from the draft only when they appear in the rendered passages."""
         for _, marker in self._citation_verifier.extract_citations(answer):
             answer = answer.replace(marker, " ")
         answer = re.sub(r"\[[A-Z_]+_REDACTED\]", " ", answer)
         known = {word.casefold() for word in original_words(question)} | self.STOPWORDS
-        shown = {word for chunk in chunks for word in original_words(chunk.snippet)}
+        shown = {word for p in passages for word in original_words(p if isinstance(p, str) else p.snippet)}
         names = [word for word in dict.fromkeys(original_words(answer))
                  if len(word) >= 2 and word in shown and word.casefold() not in known
                  and (word[0].isupper() or (word[0].isalpha() and word.lower() == word.upper()))]

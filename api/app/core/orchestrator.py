@@ -138,7 +138,7 @@ logger = logging.getLogger("autorag.pipeline")
 
 _MAX_CANCELLED_TRACES = 1000
 _CHECK_COMPLETED_CLAIM = True
-_CONTRACT_RETRY_VERSION = 3
+_CONTRACT_RETRY_VERSION = 4
 _EXACT_IDENTIFIER_RE = re.compile(
     r"\b[A-Z]{2,}[-_]\d+\b|\b[A-Za-z]+\d+[-_A-Za-z0-9]*\b|\b\d+(?:\.\d+)+\b|\b\d{3,}\b"
 )
@@ -162,6 +162,8 @@ def _already_shown(found: EvidenceChunk, shown: list[EvidenceChunk]) -> bool:
 def _answers_from_new_passage(
     answer: str, numbers: set[str], verifier: CitationVerifier, reflector: SelfReflector,
 ) -> bool:
+    if re.search(r"\bi can['’]t (?:answer|determine|provide)\b|\bno puedo (?:responder|contestar)\b|(?:答え|回答)(?:られ|でき)ません", answer, re.I):
+        return False
     markers = verifier.extract_citations(answer)
     if not any(value in numbers for value, _ in markers):
         return False
@@ -1420,6 +1422,7 @@ class Orchestrator:
         gen_details: dict[str, Any],
         context_formatter: Callable[[list], str] | None = None,
         clip: Callable[[str, int], str] | None = None,
+        redact: Callable[[str], str] = str,
     ) -> str:
         """Generate once, then inspect confidence; if low, trigger FLARE refinement.
 
@@ -1496,6 +1499,7 @@ class Orchestrator:
                 continue_instruction=continue_instruction,
                 result_filter=self._source_screener.screen_results,
                 context_formatter=context_formatter,
+                redact=redact,
             )
         except Exception as exc:
             gen_details["uncertainty_fallback_error"] = str(exc)
@@ -3530,14 +3534,12 @@ class Orchestrator:
             shown = self._shown_letters()
             passages = []
             added = self._source_screener.screen_chunks(Gatherer._to_chunks(list(results)))
-            new = []
             for chunk in added:
                 number = flare_numbers.get(chunk.id)
                 if number is None:
                     number = len(flare_numbers) + 1
                     flare_numbers[chunk.id] = number
                     flare_added.append(chunk)
-                    new.append(len(passages))
                 passages.append({
                     "number": number,
                     "chunk_id": chunk.id,
@@ -3551,7 +3553,7 @@ class Orchestrator:
                 passage["title"] = redactor.text(passage["title"])
             block = render_evidence_block(passages, evidence_boundary, datamark_unverified=datamark_unverified)
             # The draft and its context are saved and restored together on retry.
-            bodies = cast(RenderedEvidence, context).bodies + tuple(block.bodies[i] for i in new)
+            bodies = cast(RenderedEvidence, context).bodies + block.bodies
             context = RenderedEvidence(context + "\n\n" + block, bodies)
             return block
 
@@ -3683,6 +3685,7 @@ class Orchestrator:
             conflict_text: str,
             chunk_list: list[EvidenceChunk],
             allow_flare: bool = True,
+            named_follow_up: bool = False,
             extra_details: dict[str, Any] | None = None,
         ) -> tuple[str, dict, list[dict], list[EvidenceChunk]]:
             """Generate, then return the sources and chunks including any FLARE added."""
@@ -3733,6 +3736,13 @@ class Orchestrator:
                     if _CHECK_COMPLETED_CLAIM
                     else "Do the passages answer this exact question and support what it assumes?"
                 )
+                refusal_instruction = """If the passages support only part of the question, answer that part first, then say which detail is missing.
+If they support no part of it, or a premise is unsupported, do not answer a different question.
+Then start with "I cannot answer" in the user's language and name the missing detail or mistaken premise.
+Briefly cite what the passages do say. If unrelated, say what they cover."""
+                if named_follow_up:
+                    refusal_instruction = """If the passages do not settle the question, begin your reply with the exact word NO_ANSWER.
+Then say in one sentence what the passages do show."""
                 system_prompt = f"""You are JR AutoRAG Assistant, a precise enterprise RAG generator.
 
 ## CRITICAL CONSTRAINT
@@ -3745,10 +3755,7 @@ Check who did what to whom. Match the place, time and quantity being measured. K
 Match the meaning across languages. Allow harmless typos, synonyms and rounding.
 You may combine passages or calculate an answer from their figures. A threshold in the question need not appear in the text.
 If the passages settle a yes or no question, give that answer, even when it is no.
-If the passages support only part of the question, answer that part first, then say which detail is missing.
-If they support no part of it, or a premise is unsupported, do not answer a different question.
-Then start with "I cannot answer" in the user's language and name the missing detail or mistaken premise.
-Briefly cite what the passages do say. If unrelated, say what they cover.
+{refusal_instruction}
 Give each table amount and calculated result with its stated unit and scale. Spell out any scale such as thousands or millions.
 Follow column units and exceptions such as per share. Never guess a unit. Do not quote table unit notes.
 
@@ -3773,13 +3780,14 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                     f"### INSTRUCTIONS:\n{strict_instruction}"
                 )
 
+                use_flare = retriever_for_flare is not None and not named_follow_up
                 try:
-                    if enable_flare and retriever_for_flare is not None and history:
+                    if use_flare and history:
                         # Neither FLARE path takes the history; the response says so.
                         flare_report = current_screening_report()
                         if flare_report is not None:
                             flare_report.history_skipped_by_flare = True
-                    if allow_flare and enable_flare and retriever_for_flare is not None:
+                    if allow_flare and use_flare:
                         flare_kwargs = {
                             "query": query,
                             "initial_context": context_text,
@@ -3791,6 +3799,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                             "continue_instruction": continue_instruction,
                             "result_filter": self._source_screener.screen_results,
                             "context_formatter": frame_flare_results,
+                            "redact": redactor.text,
                         }
                         if on_token is not None:
                             flare_result = await self._flare_generator.generate_streaming_with_flare(
@@ -3806,7 +3815,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                         gen_details["flare_chunks_used"] = flare_result.total_chunks_used
                         gen_details["flare_steps"] = len(flare_result.steps)
                     else:
-                        if enable_flare and retriever_for_flare is not None:
+                        if use_flare:
                             answer = await self._run_uncertainty_monitored_generation(
                                 provider=provider,
                                 system_prompt=system_prompt,
@@ -3820,6 +3829,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                                 gen_details=gen_details,
                                 context_formatter=frame_flare_results,
                                 clip=redactor.clip,
+                                redact=redactor.text,
                             )
                         else:
                             messages = [
@@ -3855,7 +3865,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                                         messages.append({"role": role, "content": content})
 
                             messages.append({"role": "user", "content": user_prompt})
-                            if on_token is not None:
+                            if on_token is not None and not named_follow_up:
                                 answer_chunks: list[str] = []
                                 try:
                                     async for chunk in provider.chat_stream(messages):
@@ -3871,7 +3881,9 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                             else:
                                 answer = await provider.chat(messages)
                         gen_details["status"] = "success"
-                except ProviderError:
+                except (ProviderError, TimeoutError) as exc:
+                    if isinstance(exc, TimeoutError) and not named_follow_up:
+                        raise
                     answer = PUBLIC_PROVIDER_ERROR_MESSAGE
                     gen_details["status"] = "error"
                     gen_details["error"] = PUBLIC_PROVIDER_ERROR_MESSAGE
@@ -4100,17 +4112,15 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
         # No corrective retry after a low firewall pass rate: it caused 20+ minute
         # delays. The answer is returned with its pass rate and capped confidence.
 
-        def search_with_names(draft: str, block: str, evidence: list[EvidenceChunk]) -> str:
+        def search_with_names(draft: str, block: str) -> str:
             bodies = cast(RenderedEvidence, block).bodies
-            shown = [dataclasses.replace(c, snippet=b) for c, b in zip(evidence, bodies, strict=False)]
-            return self._evidence_contract.follow_up_query(redactor.text(query), redactor.text(draft), shown)
+            return self._evidence_contract.follow_up_query(redactor.text(query), redactor.text(draft), bodies)
 
         contract_result = None
         contract_checks = 0
         contract_retries = 0
         contract_passed: bool | None = None
         if enforce_evidence_contract and not generation_failed:
-            # The existing retries on unsupported claims run as before when no name was found.
             searched: set[str] = set()
             pending = ""
             additions: list[EvidenceChunk] = []
@@ -4134,8 +4144,11 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                 }
                 follow_up = pending
                 if not follow_up and not contract_result.pass_threshold and self._provider is not None:
-                    follow_up = search_with_names(answer, context, chunks)
+                    follow_up = search_with_names(answer, context)
                 suggestions = [follow_up] if follow_up else [s for s in contract_result.suggested_retrievals if s][:3]
+                if not follow_up and redactor.text(answer) != answer:
+                    suggestions = self._evidence_contract._generate_retrieval_suggestions(
+                        [redactor.text(claim) for claim in contract_result.unsupported_claims])
                 redactor.words(contract_details, "suggested_retrievals", suggestions)
                 record_step(self._make_step(contract_step_name, contract_start, contract_start_time, contract_details))
                 if contract_result.pass_threshold or contract_retries >= max_evidence_contract_retries:
@@ -4164,9 +4177,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                     # The passages that gave the names come up again. Only others can hold the next step.
                     seen = chunks[:len(citations)] + additions
                     found = [chunk for chunk in bundle.chunks if not _already_shown(chunk, seen)][:4]
-                    if found:
-                        targeted_chunks = [dataclasses.replace(chunk, retrieval_rank=rank) for rank, chunk in enumerate(found, 1)]
-                        break
+                    targeted_chunks = [dataclasses.replace(c, retrieval_rank=i) for i, c in enumerate(found, 1)]
                 if not targeted_chunks:
                     break
                 redactor.register_chunks(targeted_chunks)
@@ -4197,24 +4208,23 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                     numbers = {str(i) for i, c in enumerate(visible, 1) if c.id in new_ids}
                 conflict_result = self._conflict_detector.detect(chunks)
                 conflict_instruction = _build_conflict_instruction(conflict_result)
-                try:
-                    answer, retry_gen_details, citations, chunks = await run_generation_step(
-                        f"generation_contract_retry_{contract_retries}",
-                        context, citations, conflict_instruction, chunks, allow_flare=False,
-                    )
-                except TimeoutError:
-                    if not follow_up:
-                        raise
-                    answer, context, citations, chunks, conflict_result = checked_draft
-                    break
-                if retry_gen_details.get("status") == "error":
+                answer, retry_gen_details, citations, chunks = await run_generation_step(
+                    f"generation_contract_retry_{contract_retries}",
+                    context,
+                    citations,
+                    conflict_instruction,
+                    chunks,
+                    allow_flare=False,
+                    named_follow_up=bool(follow_up),
+                )
+                if retry_gen_details.get("status") == "error" or (follow_up and "NO_ANSWER" in answer.upper()):
                     answer, context, citations, chunks, conflict_result = checked_draft
                     break
                 if follow_up:
                     pending = ""
                     if not _answers_from_new_passage(answer, numbers, self._citation_verifier, self._reflector):
                         # A rejected draft may still name the next passage to look for.
-                        pending = search_with_names(answer, context, chunks)
+                        pending = search_with_names(answer, context)
                         answer, context, citations, chunks, conflict_result = checked_draft
                         if pending and contract_retries < max_evidence_contract_retries:
                             continue

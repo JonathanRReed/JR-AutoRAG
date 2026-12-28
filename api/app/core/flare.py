@@ -156,6 +156,7 @@ class FLAREGenerator:
         context_formatter: Callable[[list], str] | None = None,
         on_token: Callable[[str], None] | None = None,
         cancel_event: asyncio.Event | None = None,
+        redact: Callable[[str], str] = str,
     ) -> FLAREResult:
         """Generate answer with active retrieval on uncertainty.
 
@@ -246,7 +247,7 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                     len(sentence) >= self.config.min_sentence_length
                 ):
 
-                    retrieval_query = self._extract_retrieval_query(sentence, query)
+                    retrieval_query = self._extract_retrieval_query(redact(sentence), redact(query))
 
                     try:
                         results = await retriever.query(
@@ -341,6 +342,7 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
         result_filter: Callable[[list], list] | None = None,
         context_formatter: Callable[[list], str] | None = None,
         cancel_event: asyncio.Event | None = None,
+        redact: Callable[[str], str] = str,
     ) -> FLAREResult:
         """Generate with FLARE and sentence-by-sentence streaming output."""
         return await self.generate_with_flare(
@@ -356,6 +358,7 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
             context_formatter=context_formatter,
             on_token=on_token,
             cancel_event=cancel_event,
+            redact=redact,
         )
 
     async def stop(self) -> None:

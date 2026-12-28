@@ -11,6 +11,7 @@ from app.core import orchestrator
 from app.core.evidence_contract import EvidenceContract
 from app.core.evidence_framing import render_evidence_block
 from app.core.gatherer import EvidenceChunk
+from app.core.memory import ConversationMemory
 from app.core.providers import ProviderError
 
 SAILOR = "The sailor Orla Vint died in Quarrowby in 1902."
@@ -42,10 +43,12 @@ class Scripted(TwoSteps):
     def __init__(self, *answers):
         super().__init__()
         self.answers = answers
+        self.systems = []
 
     async def chat(self, messages, **kwargs):
-        if "### KNOWLEDGE BASE" not in messages[-1]["content"]:
+        if not messages[0]["content"].startswith("You are JR AutoRAG Assistant"):
             return await super().chat(messages, **kwargs)
+        self.systems.append(messages[0]["content"])
         self.prompts.append(messages[-1]["content"])
         reply = self.answers[min(len(self.prompts), len(self.answers)) - 1]
         if isinstance(reply, Exception):
@@ -117,8 +120,7 @@ async def test_selection(tmp_path, monkeypatch, question, draft, more, reply, ke
     assert model.prompts[1].count(SAILOR) == 1 and more in model.prompts[1]
     assert result["answer"] == (draft if keep else reply)
     assert not any(step["name"] == "generation_retry" for step in result["steps"])
-    streamed = draft + (reply if isinstance(reply, str) else "")
-    assert "".join(tokens) == (streamed if stream else "")
+    assert "".join(tokens) == (draft if stream else "")
     assert len(result["sources"]) == (2 if keep else 3)
     if not keep:
         assert more in result["sources"][1]["snippet_preview"]
@@ -206,7 +208,7 @@ async def test_pier_refusal_needs_a_new_citation(tmp_path, monkeypatch, stream, 
     assert len(model.prompts) == 2
     assert searches[0] == question + " Greenwich"
     assert result["answer"] == (reply if corrected else draft)
-    assert "".join(tokens) == (draft + reply if stream else "")
+    assert "".join(tokens) == (draft if stream else "")
     assert len(result["sources"]) == (2 if corrected else 1)
 
 
@@ -256,7 +258,10 @@ async def test_original_retry_can_correct_the_pier_date_on_unchanged_evidence(tm
             return result
 
         monkeypatch.setattr(app._reflector, "reflect", request_retry)
-    result = await app.answer("When did the north pier open?")
+    tokens = []
+    result = await app.answer("When did the north pier open?", on_token=tokens.append)
+    assert "".join(tokens) == draft + corrected * (len(model.prompts) - 1)
+    assert all("NO_ANSWER" not in system for system in model.systems)
     assert len(model.prompts) >= 2 and result["answer"] == corrected
     assert all(prompt.count(text) == 1 for prompt in model.prompts)
 
@@ -278,7 +283,91 @@ async def test_draft_streams_before_the_follow_up_starts(tmp_path, monkeypatch):
 
     monkeypatch.setattr(model, "chat_stream", stream)
     result = await app.answer(QUESTION, on_token=tokens.append)
-    assert "".join(tokens) == DRAFT + "Marlshire [1]."
+    assert "".join(tokens) == DRAFT
+    assert len(model.prompts) == 2
     assert result["answer"] == DRAFT
     assert [source["citation_number"] for source in result["sources"]] == [1]
     assert result["sources"][0]["snippet_preview"] == SAILOR
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("marker", ["", "NO_ANSWER "])
+@pytest.mark.parametrize("refusal", ["I can't answer.", "No puedo responder.", "この質問には答えられません。"])
+async def test_refusal_retains_the_first_draft(tmp_path, monkeypatch, stream, marker, refusal):
+    first = "Quarrowby [1]."
+    app, model, _ = scripted(tmp_path, monkeypatch, first, marker + refusal + " See [2].", second=True)
+    tokens = []
+    result = await app.answer(QUESTION, on_token=tokens.append if stream else None)
+    assert result["answer"] == first
+    assert "".join(tokens) == (first if stream else "")
+    assert len(model.prompts) == 2
+    assert "NO_ANSWER" not in model.systems[0] and "NO_ANSWER" in model.systems[1]
+    assert "NO_ANSWER" not in str(result)
+    assert (await app.answer(QUESTION))["answer"] == first
+    assert len(model.prompts) == 2
+
+
+@pytest.mark.asyncio
+async def test_marker_in_the_middle_is_private(tmp_path, monkeypatch):
+    app, _, _ = scripted(tmp_path, monkeypatch, DRAFT, "The reply is NO_ANSWER here [2].")
+    tokens = []
+    app._memory = ConversationMemory()
+    result = await app.answer(QUESTION, on_token=tokens.append, conversation_id="sailor")
+    assert "".join(tokens) == result["answer"] == DRAFT
+    assert "NO_ANSWER" not in str(result)
+    assert app._memory.get_turns("sailor")[-1].content == DRAFT
+    assert "NO_ANSWER" not in str(app._telemetry.list())
+
+
+@pytest.mark.asyncio
+async def test_follow_up_timeout_leaves_only_the_first_stream(tmp_path, monkeypatch):
+    app, model, _ = scripted(tmp_path, monkeypatch, DRAFT, TimeoutError())
+
+    async def stream(messages, **kwargs):
+        if model.prompts:
+            yield "Mariner@exam"
+            raise TimeoutError
+        yield await model.chat(messages, **kwargs)
+
+    monkeypatch.setattr(model, "chat_stream", stream)
+    tokens = []
+    result = await app.answer(QUESTION, on_token=tokens.append)
+    assert result["answer"] == "".join(tokens) == DRAFT
+    assert len(model.prompts) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_flare_searches_only_the_first_draft_and_uses_redacted_words(tmp_path, monkeypatch, stream):
+    address = "Mariner@example.org"
+    first = f"I cannot answer. {address} reported that Orla Vint died in Quarrowby [1]."
+    app, model, searches = scripted(tmp_path, monkeypatch, first, FINAL)
+    app._config.retrieval.flare_generation = True
+    monkeypatch.setattr(app._flare_generator._monitor, "should_trigger", lambda _: True)
+    monkeypatch.setattr(app._uncertainty_monitor, "threshold", 1.1)
+    engine_query = app._retrieval.query
+    active = []
+
+    async def observe(text, *args, **kwargs):
+        if model.prompts:
+            active.append(text)
+            return []
+        return await engine_query(text, *args, **kwargs)
+
+    monkeypatch.setattr(app._retrieval, "query", observe)
+    tokens = []
+    result = await app.answer(QUESTION, on_token=tokens.append if stream else None)
+    assert len(active) == 1 and "reported" in active[0]
+    assert all(term not in str(active + searches) for term in ("Mariner", "example", "org"))
+    assert searches == [QUESTION + " Quarrowby"]
+    assert len(model.prompts) == 2 and result["answer"] == FINAL
+    assert "".join(tokens) == (first.replace(address, "[EMAIL_REDACTED]") if stream else "")
+
+
+@pytest.mark.asyncio
+async def test_search_terms_from_an_unsupported_claim_respect_redaction(tmp_path, monkeypatch):
+    draft = "Mariner@example.org was the owner of the unidentified vessel [1]."
+    app, _, searches = scripted(tmp_path, monkeypatch, draft, additions=())
+    await app.answer(QUESTION)
+    assert searches and all(term not in str(searches) for term in ("Mariner", "example", "org"))
