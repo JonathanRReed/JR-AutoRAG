@@ -290,3 +290,47 @@ async def test_all_eighty_fees_fit_with_shorter_chunk_ids(tmp_path, monkeypatch)
     for i, source in enumerate(evidence.split(" SOURCE [")[1:]):
         assert f"{i + 1}] | title: Port {i:02d}" in source
         assert f"port {i} is {1000 + i} euros." in source
+
+
+def test_a_heading_can_stand_between_a_table_and_its_unit():
+    [(_, _, note)] = table_units(f"{ROWS}\n\nBALANCE SHEET DATA\n\n(In thousands)")
+    assert note == "In thousands"
+
+
+@pytest.mark.parametrize(("header", "expected"), [
+    ("Port | Revenue (USD) | Staff", "column 2 only: in millions, column 2 only: USD"),
+    (" | Revenue | Staff", "column 2 only: in millions"),
+    (" | Revenue | Staff |", "column 2 only: in millions"),
+    ("Port | Revenue (USD) | Revenue (EUR)", "column 2 only: USD, column 3 only: EUR"),
+    ("Port | Revenue USD | Staff", "column 2 only: in millions, column 2 only: USD"),
+])
+def test_a_named_column_keeps_its_position(header, expected):
+    [(_, _, note)] = table_units(f"{header}\nLake | 4 | 12\nRevenue (in millions)")
+    assert note == expected
+
+
+@pytest.mark.parametrize("headers", [
+    " |  | Payments by period (in thousands) | \nLease | First year | Later years | Total",
+    "Lease | First year | Later years | Total\n |  | (in thousands) | ",
+])
+def test_a_heading_spanning_several_periods_has_no_single_column(headers):
+    assert not table_units(f"{headers}\nLake | 4 | 8 | 12")
+
+
+def test_a_ragged_header_does_not_identify_a_column():
+    assert not table_units(" | Revenue | Staff\nLake | 4 | 12 | 9\nRevenue (in millions)")
+
+
+def test_the_second_header_row_keeps_empty_cells_too():
+    [(_, _, note)] = table_units("Port | Revenue | Growth\n | USD | %\nLake | 4 | 12")
+    assert note == "column 2 only: USD, column 3 only: %"
+
+
+@pytest.mark.parametrize("section", [
+    "2. Expenses (in millions of euros)",
+    "2. Expenses\nAmounts in millions of euros",
+    "2. Expenses\nExpenses (in millions of euros)",
+])
+def test_a_numbered_section_starts_after_the_table(section):
+    [(_, _, note)] = table_units(f"Port | Revenue (USD)\nLake | 4\n{section}")
+    assert note == "column 2 only: USD"

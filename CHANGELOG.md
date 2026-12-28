@@ -14,7 +14,9 @@ With compression off, the assistant could already read longer tables. It now see
 
 The app saves room for an excerpt from each passage before expanding any of them. If a whole passage won't fit, the assistant sees the sentences that match the question when available. The 12,000-character limit covers the evidence, including source labels and previews. The question and instructions are separate.
 
-The assistant also looks for units below a table. A note like "Column 2 only (in millions)" applies to that column alone. The app stops at the next table caption.
+When space runs short, the app shortens passage IDs before cutting excerpts. It respects the redaction setting.
+
+The assistant also looks for units below a table. A note like "Revenue (in millions)" applies only to the revenue column. The app skips the note if it can't tell which column you mean. It stops at the next table caption or numbered section.
 
 ### When a passage answers a different question
 

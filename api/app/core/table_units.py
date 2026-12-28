@@ -28,12 +28,14 @@ _UNIT = re.compile(
     re.I,
 )
 _HAS_SCALE = re.compile(rf"{_SCALE}|(?<![a-z])(?:bn|[mk])\b", re.I)
+_HAS_CURRENCY = re.compile(_CURRENCY, re.I)
 _COLUMN = re.compile(r"\b(?:cols?|columns?|only)\b", re.I)
 # A numbered caption can introduce a picture, with no rows to mark the new table.
 _CAPTION = re.compile(
     r"""[>#"‘“'«「]|(?:table|exhibit|figure)\b|"""
     r"(?!column\b)[^\W\d_]+(?:[\s.:#№-]*\d|\s+(?:[a-z]|[ivxlc]+)\b)", re.I,
 )
+_SECTION = re.compile(r"\d+(?:\.\d+)*[.):]\s+(.+)")
 _ROW = re.compile(r"^[^\n]*[|\t][^\n]*", re.M)
 _NUMBER = re.compile(r"^[(+\-−$€£¥₹ ]*\d")
 _YEAR_LABEL = re.compile(r"\s*\d{4}\s*[(\[]")
@@ -92,24 +94,35 @@ def _unit(label: str, *, header: bool) -> tuple[str, bool]:
     return unit, not before or bool(_DECLARATION.fullmatch(before))
 
 
-def _cells(row: str) -> list[str]:
-    row = row.strip(" \r")
-    if "|" in row:
-        # Only the outer border is optional. Empty cells still occupy a column.
-        return row.removeprefix("|").removesuffix("|").split("|")
-    return row.split("\t")
+def _cells(row: str, width: int = 1) -> list[str]:
+    if "|" not in row:
+        return row.split("\t")
+    # Remove borders only when there are more cells than the table has columns.
+    cells = row.strip(" \r").split("|")
+    if not cells[-1] and len(cells) > width:
+        cells.pop()
+    if not cells[0] and len(cells) > width:
+        cells.pop(0)
+    return cells
 
 
-def _header_units(rows: list[str]) -> list[str]:
+def _spans_columns(cells: list[str]) -> bool:
+    """A lone label between blank cells may be centred across several columns."""
+    return not cells[0].strip() and not cells[-1].strip() and sum(bool(c.strip()) for c in cells) == 1
+
+
+def _header_units(rows: list[str], first: list[str]) -> list[str]:
     notes = []
     for index, row in enumerate(rows):
         if index and _is_table_header_pair(rows[index - 1], row) and (index == 1 or _starts_table(rows[index - 1], row)):
             break
-        cells = _cells(row)
+        cells = _cells(row, len(first)) if index else first
         if index and cells[0].strip() and not _unit(cells[0], header=False)[0]:
             break
         if index and any(re.search(r"\d", cell) and not _YEAR_LABEL.match(cell) for cell in cells):
             break
+        if _spans_columns(cells):
+            continue
         for col, cell in enumerate(cells, 1):
             if _NUMBER.match(cell) and not _YEAR_LABEL.match(cell):
                 continue
@@ -139,11 +152,13 @@ def _blocks(text: str, start: int, end: int) -> Iterator[tuple[int, int, list[st
         yield start, end, rows
 
 
-def _caption_unit(line: str, headings: list[str]) -> str:
+def _caption_unit(line: str, headings: list[str] | None) -> str:
     """A unit outside the grid must not lose a restriction to one column."""
     unit, general = _unit(line, header=False)
     if not unit or general:
         return unit
+    if headings is None:
+        return ""
     subject = re.split(r"[([]", line, maxsplit=1)[0].strip(" *:").casefold()
     if match := re.fullmatch(r"column\s+(\d+)(?:\s+only)?", subject):
         column = int(match[1])
@@ -155,39 +170,53 @@ def _caption_unit(line: str, headings: list[str]) -> str:
     return unit
 
 
-def _unit_below(text: str, start: int, end: int, headings: list[str], *, last: bool, redact: Callable[[str], str]) -> str:
+def _unit_below(text: str, start: int, end: int, headings: list[str] | None, *, last: bool, redact: Callable[[str], str]) -> str:
     """A unit declared under a table. Right before another table it may belong to that one, so nothing is taken."""
     if not last and end <= start + 1024:
         return ""
-    lines = [line.strip() for line in text[start:min(end, start + 1024)].split("\n")]
+    lines = text[start:min(end, start + 1024)].split("\n")
     if start + 1024 < end:
         lines = lines[:-1]  # cut in the middle
     units = set()
-    heading = ""
-    for line in lines:
-        if not line:
-            continue
-        if _CAPTION.match(line.lstrip("*_")) or len(line) > 512:
+    lines = [line.strip() for line in lines if line.strip()]
+    for index, line in enumerate(lines):
+        label = line.lstrip("*_")
+        if _CAPTION.match(label):
             break
-        # A separate heading can start an unrelated section in any language.
-        # Only read on when the declaration itself repeats that heading.
-        if heading and not line.casefold().startswith(heading):
+        if section := _SECTION.match(label):
+            # A numbered list item may introduce its own explicit declaration.
+            following = lines[index + 1].casefold() if index + 1 < len(lines) else ""
+            if following.startswith(section[1].casefold() + " ") and following.endswith(":"):
+                if unit := _caption_unit(redact(lines[index + 1]), headings):
+                    units.add(unit)
             break
-        if unit := _caption_unit(redact(line), headings):
+        if len(line) <= 512 and (unit := _caption_unit(redact(line), headings)):
             units.add(unit)
-            heading = ""
-        else:
-            heading = re.sub(r"^\d+\.\s+", "", line).casefold()
+        elif _COLUMN.match(line):
+            break
     return units.pop() if len(units) == 1 else ""
 
 
-def _note(text: str, start: int, rows: list[str], headings: list[str], redact: Callable[[str], str]) -> str:
+def _note(text: str, start: int, rows: list[str], redact: Callable[[str], str]) -> tuple[str, list[str] | None]:
+    rows = [redact(row) for row in rows]
+    pipes = rows[0].count("|")
+    if pipes and all(row.count("|") == pipes for row in rows):
+        left = all(row.lstrip().startswith("|") for row in rows)
+        right = all(row.rstrip().endswith("|") for row in rows)
+        width = max(1, pipes + 1 - left - right)
+    else:
+        width = max(len(_cells(row)) for row in rows)
+    first = _cells(rows[0], width)
+    headings = None
+    headers = []
+    if len(first) == width:
+        headings = [_UNIT.sub("", cell).strip(" *:()[]").casefold() for cell in first]
+        headers = _header_units(rows, first)
     above = text[max(0, start - 1024):start].rstrip().split("\n")[-1]
     caption = ""
     if "|" not in above and "\t" not in above and len(above) <= 512:
         caption = _caption_unit(redact(above), headings)
-    headers = _header_units([redact(row) for row in rows])
-    return ", ".join(dict.fromkeys(filter(None, [caption, *headers])))
+    return ", ".join(dict.fromkeys(filter(None, [caption, *headers]))), headings
 
 
 def table_units(
@@ -216,8 +245,7 @@ def table_units(
         if note is None:
             note = ""
             if len(head[1]) > 1 and max(map(len, head[1])) <= _MAX_ROW:
-                headings = [cell.strip().casefold() for cell in _cells(head[1][0])]
-                note = _note(text, *head, headings, redact)
+                note, headings = _note(text, *head, redact)
                 if not _HAS_SCALE.search(note):
                     # Later parts of the same long table stand between it and the text below.
                     after = index + 1
@@ -226,7 +254,10 @@ def table_units(
                     final = after == len(blocks)
                     below = _unit_below(text, blocks[after - 1][1], high if final else blocks[after][0], headings,
                                         last=final and high == len(text), redact=redact)
-                    if not note or _HAS_SCALE.search(below):
+                    currency = _HAS_CURRENCY.search(note)
+                    other = _HAS_CURRENCY.search(below)
+                    conflict = currency and other and currency[0].casefold() != other[0].casefold()
+                    if not note or (_HAS_SCALE.search(below) and not conflict):
                         note = ", ".join(filter(None, [below, note]))
         if note:
             tables.append((start, end, note))
