@@ -263,12 +263,12 @@ async def test_an_unmerged_table_keeps_twice_the_chunk_size(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("monthly", [False, True])
-async def test_long_reports_leave_room_for_the_last_rate(tmp_path, monkeypatch, monthly):
+@pytest.mark.parametrize(("monthly", "count", "merge"), [(False, 8, True), (True, 8, True), (False, 40, True), (False, 40, False)])
+async def test_long_reports_leave_room_for_the_last_rate(tmp_path, monkeypatch, monthly, count, merge):
     from test_screening_enforcement import ask, build_pipeline
 
     documents = []
-    for i in range(7):
+    for i in range(count - 1):
         report = f"Annual rent at Lake in year {2000+i}. "
         if monthly:
             report += "".join(f"Month {n}: {FILLER}" for n in range(1, 13)) + FILLER * 2
@@ -279,23 +279,39 @@ async def test_long_reports_leave_room_for_the_last_rate(tmp_path, monkeypatch, 
     rates = rows + "| Lake | 913 |"
     documents.append(("rates", "Rates", rates))
     app, provider, _ = build_pipeline(tmp_path, monkeypatch, documents, chunk_size=400, compression=False,
-                                      top_n=8, dense_k=8, sparse_k=8)
+                                      top_n=count, dense_k=count, sparse_k=count, merge_adjacent_chunks=merge)
     await ask(app, "What is the annual rent at Lake?")
     evidence = provider.generator_calls()[0][-1]["content"].split("information):\n")[1].split("\n\n### USER QUESTION")[0]
-    assert evidence.count(" SOURCE [") == 8
+    assert evidence.count(" SOURCE [") == count
     assert "column 2 only: USD" in evidence
     assert rates in evidence
     assert len(evidence) <= 12_000
 
 
-def main_passages(passages, chunks, merged, tables, screener, render):
-    """Reserve the old base, add notes that fit, then stop at the first table that won't fit."""
-    from app.core.table_units import add_table_units
+@pytest.mark.asyncio
+async def test_a_separator_in_a_heading_keeps_the_matching_sentence(tmp_path, monkeypatch):
+    from test_screening_enforcement import ask, build_pipeline
 
-    chosen = [p.copy() for p in passages]
+    fee = "The annual rent at Lake is 913 euros."
+    text = "Visitor guide | Lake District. " + FILLER * 19 + fee
+    app, provider, _ = build_pipeline(tmp_path, monkeypatch, [("guide", "Guide", text)], chunk_size=600, compression=False)
+    app._config.retrieval.chunk_size = 600
+    await ask(app, "What is the annual rent at Lake?")
+    assert fee in provider.generator_calls()[0][-1]["content"]
+
+
+def main_passages(app, query, chunks, merged, screener, render):
+    """Reserve the old base, add notes that fit, then stop at the first table that won't fit."""
+    from dataclasses import replace
+
+    from app.core.table_units import add_table_units, contains_table
+
+    chunks = [replace(c) for c in chunks]
+    app._retrieval_evaluator.filter_relevant_sentences(query, [c for c in chunks if c.id not in merged])
+    chosen, _ = app._compressor.format_passages(chunks)
     longer = {}
     for i, chunk in enumerate(chunks):
-        if i in tables and len(chunk.snippet) > 200:
+        if len(chunk.snippet) > 200 and contains_table(chunk.snippet):
             limit = 1800 if chunk.id in merged else 800
             body = chunk.snippet[:limit] + ("..." if len(chunk.snippet) > limit else "")
             longer[i] = {**chosen[i], "body": body}
@@ -318,14 +334,25 @@ def main_passages(passages, chunks, merged, tables, screener, render):
 
 def test_preserves_main_table_rows_and_merged_text(tmp_path, monkeypatch):
     import random
+    import re
+    from dataclasses import replace
 
+    from app.core import table_units
     from app.core.documents import Document
-    from app.core.evidence_framing import render_evidence_block
+    from app.core.evidence_framing import render_evidence_block, undatamark_text
     from app.core.gatherer import EvidenceChunk
     from app.core.orchestrator import _RequestRedactor
     from app.core.source_screening import SourceScreener
-    from app.core.table_units import render_table_passages
 
+    expand = table_units._expand_passages
+    bases = []
+
+    def record(chosen, candidates, room, render):
+        bases.append(render(chosen))
+        expand(chosen, candidates, room, render)
+
+    monkeypatch.setattr(table_units, "_expand_passages", record)
+    query = "What is the annual rent?"
     rng = random.Random(310)
     app = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=False)
     for trial in range(320):
@@ -337,7 +364,7 @@ def test_preserves_main_table_rows_and_merged_text(tmp_path, monkeypatch):
         chunks, docs, merged, tables = [], {}, set(), set()
         for i in range(1 + trial % 40):
             name = f"port-{i}"
-            title = name + " Harbour" * rng.choice([0, 1, 2, 60])
+            title = name + " | Harbour" * rng.choice([0, 1, 2, 60])
             if rng.randrange(4) == 0:
                 merged.add(name)
             if rng.choice([True, False]):
@@ -345,20 +372,38 @@ def test_preserves_main_table_rows_and_merged_text(tmp_path, monkeypatch):
                 text = "| Pier | Fee (USD) |\n|---|---|\n" + "\n".join(
                     f"| {name} dock {j} | {i+j} |" for j in range(rng.randint(1, 65)))
             else:
-                text = f"{name} " + FILLER * rng.randint(1, 17) + f"The annual rent is {i} euros."
+                heading = rng.choice(["Guide | Lake District.", "Lake\tDistrict.", "Annual rent."])
+                text = f"{name} {heading} " + FILLER * rng.randint(1, 17) + f"The annual rent is {i} euros."
             docs[name] = Document(name, title, text, {})
-            chunks.append(EvidenceChunk(name, title, text, 1, doc_id=name, start_char=0, end_char=len(text)))
+            chunks.append(EvidenceChunk(name, title, text, 1, doc_id=name, start_char=0, end_char=len(text), novelty_text=text))
 
         screener = SourceScreener(docs)
-        passages, _ = app._compressor.format_passages(chunks)
-        expected = main_passages(passages, chunks, merged, tables, screener, render)
-        longer, matches = app._passage_options("What is the annual rent?", passages, chunks, merged, 1800, _RequestRedactor(False))
-        actual = render_table_passages(passages, longer, chunks, screener, "mark", datamark_unverified=marked,
-                                       redact=str, prose_previews=matches)
-        assert len(actual) <= max(12_000, len(render(expected)))
+        expected = main_passages(app, query, chunks, merged, screener, render)
+        bases.clear()
+        copies = [replace(c) for c in chunks]
+        passages, _, longer, candidates = app._format_uncompressed(
+            query, copies, {c.id: c for c in chunks}, merged, 1800, _RequestRedactor(False)
+        )
+        actual = table_units.render_table_passages(passages, longer, copies, screener, "mark", datamark_unverified=marked,
+                                                   redact=str, candidates=candidates)
+        base = render(expected)
+        if len(base) < 12_000:
+            assert bases == [base]
+        else:
+            assert actual == base and not bases
+        assert len(actual) <= max(12_000, len(base))
         sources = actual.split("<<<mark SOURCE ")[1:]
         assert len(sources) == len(expected)
         for i, passage in enumerate(expected):
+            body = sources[i].split("\n", 1)[1].rsplit("\n<<<mark END>>>", 1)[0]
             if i in tables or passage["chunk_id"] in merged:
                 expected_text = render([passage]).split("\n", 2)[2].rsplit("\n", 1)[0]
-                assert expected_text.removesuffix("...") in sources[i], (trial, i)
+                assert expected_text.removesuffix("...") in body, (trial, i)
+            if marked:
+                body = undatamark_text(body)
+            note = r"\[Table units, context only: [^\n]*\]\n"
+            assert all(n in body for n in re.findall(note, passage["body"]))
+            pieces = re.sub(note, "", passage["body"]).removesuffix("...").split(" … ")
+            text = " ".join(re.sub(note, "", body).split())
+            assert all(" ".join(piece.split()) in text for piece in pieces), (trial, i)
+            assert chunks[i].snippet == docs[chunks[i].id].text
