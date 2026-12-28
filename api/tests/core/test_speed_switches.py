@@ -351,3 +351,64 @@ async def test_autotune_explicit_think_is_unchanged_and_does_not_retry():
         )
     assert len(payloads) == 3
     assert payloads[2].get("think") is False
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_think_in_rewrites_only_affects_flare_sentence_rewrites(tmp_path, monkeypatch):
+    assert RetrievalDefaults().think_in_rewrites is True
+
+    uncertain_draft = (
+        "Alpha service starts at 08:00 every Monday [1]. "
+        "Neptune orbital habitats exported titanium alloys during winter expeditions."
+    )
+    stub = _CountingStubProvider(
+        answer_text=uncertain_draft,
+        rewrite_text="Alpha service maintenance runs on Sunday night [2].",
+    )
+    orch, _, _ = _build_pipeline(
+        tmp_path / "stub",
+        monkeypatch,
+        provider=stub,
+        flare_generation=True,
+        think_in_rewrites=False,
+    )
+    await orch.answer("When does Alpha service start on Monday?")
+
+    assert "rewrite" in stub.roles
+    for call in stub.calls:
+        if call["role"] == "rewrite":
+            assert call["kwargs"] == {"prefer_no_think": True}
+        else:
+            assert call["kwargs"] == {}
+
+    # Ollama wire payload: think: false appears only on FLARE's one-sentence rewrite call.
+    wire_payloads: list[dict[str, Any]] = []
+    wire_roles: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        role = _classify_call(body["messages"])
+        wire_payloads.append(body)
+        wire_roles.append(role)
+        text = _CountingStubProvider(
+            answer_text=uncertain_draft,
+            rewrite_text="Alpha service maintenance runs on Sunday night [2].",
+        )._reply(role)
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": text}})
+
+    respx.post("http://127.0.0.1:19107/api/chat").mock(side_effect=handler)
+    orch_ollama, _, _ = _build_pipeline(
+        tmp_path / "ollama",
+        monkeypatch,
+        provider=OllamaProvider("http://127.0.0.1:19107", "qwen3.5:4b"),
+        flare_generation=True,
+        think_in_rewrites=False,
+    )
+    await orch_ollama.answer("When does Alpha service start on Monday?")
+    assert "rewrite" in wire_roles
+    for role, payload in zip(wire_roles, wire_payloads, strict=True):
+        if role == "rewrite":
+            assert payload.get("think") is False
+        else:
+            assert "think" not in payload

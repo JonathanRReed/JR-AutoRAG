@@ -1387,6 +1387,7 @@ class Orchestrator:
         gen_details: dict[str, Any],
         context_formatter: Callable[[list], str] | None = None,
         clip: Callable[[str, int], str] | None = None,
+        rewrite_prefer_no_think: bool = False,
     ) -> str:
         """Generate once, then inspect confidence; if low, trigger FLARE refinement.
 
@@ -1452,6 +1453,9 @@ class Orchestrator:
         gen_details["uncertainty_triggers"] = triggers
 
         try:
+            flare_extra: dict[str, Any] = {}
+            if rewrite_prefer_no_think:
+                flare_extra["rewrite_prefer_no_think"] = True
             flare_result = await self._flare_generator.generate_with_flare(
                 query=query,
                 initial_context=context_text,
@@ -1463,6 +1467,7 @@ class Orchestrator:
                 continue_instruction=continue_instruction,
                 result_filter=self._source_screener.screen_results,
                 context_formatter=context_formatter,
+                **flare_extra,
             )
         except Exception as exc:
             gen_details["uncertainty_fallback_error"] = str(exc)
@@ -3636,6 +3641,7 @@ class Orchestrator:
         enforce_evidence_contract = bool(
             self._config and getattr(self._config.retrieval, "enforce_evidence_contract", False)
         )
+        rewrite_no_think = not getattr(cfg_retrieval, "think_in_rewrites", True)
         max_evidence_contract_retries = 2
 
         async def run_generation_step(
@@ -3754,6 +3760,8 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                             "result_filter": self._source_screener.screen_results,
                             "context_formatter": frame_flare_results,
                         }
+                        if rewrite_no_think:
+                            flare_kwargs["rewrite_prefer_no_think"] = True
                         if on_token is not None:
                             flare_result = await self._flare_generator.generate_streaming_with_flare(
                                 on_token=on_token,
@@ -3769,6 +3777,9 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                         gen_details["flare_steps"] = len(flare_result.steps)
                     else:
                         if enable_flare and retriever_for_flare is not None:
+                            monitored_extra: dict[str, Any] = {}
+                            if rewrite_no_think:
+                                monitored_extra["rewrite_prefer_no_think"] = True
                             answer = await self._run_uncertainty_monitored_generation(
                                 provider=provider,
                                 system_prompt=system_prompt,
@@ -3782,6 +3793,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                                 gen_details=gen_details,
                                 context_formatter=frame_flare_results,
                                 clip=redactor.clip,
+                                **monitored_extra,
                             )
                         else:
                             messages = [

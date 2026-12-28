@@ -156,6 +156,7 @@ class FLAREGenerator:
         context_formatter: Callable[[list], str] | None = None,
         on_token: Callable[[str], None] | None = None,
         cancel_event: asyncio.Event | None = None,
+        rewrite_prefer_no_think: bool = False,
     ) -> FLAREResult:
         """Generate answer with active retrieval on uncertainty.
 
@@ -288,7 +289,10 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                             updated_context_tokens = context_tokens | tokenize_evidence_terms(new_context)
 
                             try:
-                                regenerated = await provider.chat(regen_messages)
+                                if rewrite_prefer_no_think:
+                                    regenerated = await provider.chat(regen_messages, prefer_no_think=True)
+                                else:
+                                    regenerated = await provider.chat(regen_messages)
                                 regen_sentences = self._split_sentences(regenerated)
                                 if regen_sentences:
                                     sentence = regen_sentences[0]
@@ -341,8 +345,12 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
         result_filter: Callable[[list], list] | None = None,
         context_formatter: Callable[[list], str] | None = None,
         cancel_event: asyncio.Event | None = None,
+        rewrite_prefer_no_think: bool = False,
     ) -> FLAREResult:
         """Generate with FLARE and sentence-by-sentence streaming output."""
+        extra: dict[str, Any] = {}
+        if rewrite_prefer_no_think:
+            extra["rewrite_prefer_no_think"] = True
         return await self.generate_with_flare(
             query,
             initial_context,
@@ -356,6 +364,7 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
             context_formatter=context_formatter,
             on_token=on_token,
             cancel_event=cancel_event,
+            **extra,
         )
 
     async def stop(self) -> None:
