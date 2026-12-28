@@ -193,30 +193,6 @@ async def test_use_llm_gate_switch_uses_rules_and_drops_gate_call(tmp_path, monk
 
 
 @pytest.mark.asyncio
-async def test_use_llm_evaluator_switch_uses_rules_and_drops_evaluator_call(tmp_path, monkeypatch):
-    assert RetrievalDefaults().use_llm_evaluator is True
-
-    orch_default, stub_default, _ = _build_pipeline(tmp_path / "default", monkeypatch)
-    await orch_default.answer("When does Alpha service start on Monday?")
-    assert stub_default.roles == ["planner", "gate", "evaluator", "generation"]
-
-    orch_rules, stub_rules, _ = _build_pipeline(tmp_path / "rules", monkeypatch, use_llm_evaluator=False)
-    heuristic_calls = {"n": 0}
-    orig_heuristic = orch_rules._retrieval_evaluator.evaluate_heuristic
-
-    def spy_heuristic(query, chunks):
-        heuristic_calls["n"] += 1
-        return orig_heuristic(query, chunks)
-
-    monkeypatch.setattr(orch_rules._retrieval_evaluator, "evaluate_heuristic", spy_heuristic)
-
-    await orch_rules.answer("When does Alpha service start on Monday?")
-    assert stub_rules.roles == ["planner", "gate", "generation"]
-    assert len(stub_rules.calls) == len(stub_default.calls) - 1
-    assert heuristic_calls["n"] == 1
-
-
-@pytest.mark.asyncio
 @respx.mock
 async def test_think_in_control_calls_switch_non_thinking_ollama_and_other_providers(tmp_path, monkeypatch):
     assert RetrievalDefaults().think_in_control_calls is True
@@ -690,7 +666,6 @@ async def test_skip_contract_retry_without_new_passages_and_finding_4_counterexa
 async def test_all_defaults_equal_main_request_bodies_prompts_and_calls(tmp_path, monkeypatch):
     defaults = RetrievalDefaults()
     assert defaults.use_llm_gate is True
-    assert defaults.use_llm_evaluator is True
     assert defaults.think_in_control_calls is True
     assert defaults.think_in_rewrites is True
     assert defaults.think_in_answer is True

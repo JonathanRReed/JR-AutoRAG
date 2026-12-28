@@ -388,7 +388,6 @@ class RetrievalDefaults(BaseModel):
     flare_generation: bool = True
     enforce_evidence_contract: bool = True
     use_llm_gate: bool = True
-    use_llm_evaluator: bool = True
     think_in_control_calls: bool = True
     think_in_rewrites: bool = True
     think_in_answer: bool = True

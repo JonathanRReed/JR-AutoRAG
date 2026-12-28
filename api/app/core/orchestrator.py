@@ -2941,18 +2941,17 @@ class Orchestrator:
             # relevant sentences, which can cut a value off from its context.
             redactor.register_chunks(iteration_chunks)
 
-            evaluator_provider = self._provider if getattr(cfg_retrieval, "use_llm_evaluator", True) else None
             if control_no_think:
                 eval_result = await self._retrieval_evaluator.evaluate(
                     current_query,
                     iteration_chunks,
-                    evaluator_provider,
+                    self._provider,
                     shown_letters=self._shown_letters(),
                     prefer_no_think=True,
                 )
             else:
                 eval_result = await self._retrieval_evaluator.evaluate(
-                    current_query, iteration_chunks, evaluator_provider, shown_letters=self._shown_letters()
+                    current_query, iteration_chunks, self._provider, shown_letters=self._shown_letters()
                 )
             retrieval_verdict = eval_result.verdict
             iteration_details["verdict"] = eval_result.verdict.value
