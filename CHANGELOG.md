@@ -12,7 +12,7 @@ New uploads record where a long table splits. On older uploads, a repeated headi
 
 With compression off, the assistant could already read longer tables. It now sees up to 1,800 characters of ordinary text per passage too. The merge setting applies only when the app joins adjacent passages.
 
-The app keeps each passage preview and its source label, even if they take up more than 12,000 characters. It uses any space left within those 12,000 characters for table notes and longer passages. When a whole passage won't fit, the preview includes sentences that match the question when available. The app respects the redaction setting.
+The app keeps every source label, passage preview and merged text passage, even if they take up more than 12,000 characters. Within that limit, table notes and rows get space first. The app uses any room left for longer passages. When ordinary text won't fit, the app looks for sentences that match the question to use in the preview. The app respects the redaction setting.
 
 ### When a passage answers a different question
 

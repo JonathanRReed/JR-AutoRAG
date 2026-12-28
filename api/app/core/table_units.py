@@ -251,39 +251,56 @@ def add_table_units(
 def render_table_passages(
     passages: list[dict], longer: dict[int, dict], chunks: list[EvidenceChunk], screener: SourceScreener | None,
     boundary: str, *, datamark_unverified: bool, redact: Callable[[str], str],
+    prose_previews: dict[int, str] | None = None,
 ) -> str:
-    """Keep every preview and label, then use any space left for units and longer passages."""
+    """Reserve previews, merged prose, unit notes and tables before adding extra text."""
     def render(block: list[dict]) -> str:
         return render_evidence_block(block, boundary, datamark_unverified=datamark_unverified)
 
     def prompt(passage: dict) -> dict:
-        body = passage["body"] + passage.get("tail", "")
-        return {**passage, "body": redact(body), "title": redact(passage.get("title", "")),
+        return {**passage, "body": redact(passage["body"]), "title": redact(passage.get("title", "")),
                 "chunk_id": redact(passage.get("chunk_id", ""))}
 
     chosen = [prompt(p) for p in passages]
-    base = render(chosen)
-    room = 12_000 - len(base)
-    if room <= 0:
-        return base
+    room = 12_000 - len(render(chosen))
+    expand = room > 0
 
-    if screener is not None:
+    def fit(index: int, passage: dict) -> bool:
+        nonlocal room
+        candidate = prompt(passage)
+        if candidate == chosen[index]:
+            return True
+        cost = len(render([candidate])) - len(render([chosen[index]]))
+        if cost > max(room, 0):
+            return False
+        chosen[index] = candidate
+        room -= cost
+        return True
+
+    if expand and screener is not None:
         previews = [p.copy() for p in passages]
         add_table_units([*previews, *longer.values()], chunks, screener, redact=redact)
         for index, preview in enumerate(previews):
-            if preview == passages[index]:
-                continue
-            preview = prompt(preview)
-            cost = len(render([preview])) - len(render([chosen[index]]))
-            if cost <= room:
-                chosen[index] = preview
-                room -= cost
+            if preview != passages[index]:
+                fit(index, preview)
 
-    for index, full in longer.items():
-        full = prompt(full)
-        cost = len(render([full])) - len(render([chosen[index]]))
-        if cost > room:
-            continue
-        chosen[index] = full
-        room -= cost
-    return render(chosen) if chosen != passages else base
+    prose_previews = prose_previews or {}
+    if expand:
+        for index, full in longer.items():
+            if index not in prose_previews and not fit(index, full):
+                break
+
+    # A shorter excerpt can free space, but never trade away a row or its unit.
+    for index, preview in prose_previews.items():
+        passage = passages[index]
+        if chosen[index]["body"] == passage["body"] and "|" not in passage["body"] and "\t" not in passage["body"]:
+            fit(index, {**passage, "body": preview})
+
+    if expand:
+        for index, full in longer.items():
+            if tail := full.get("tail"):
+                if fit(index, {**full, "body": full["body"].removesuffix("...") + tail}):
+                    continue
+            if index not in prose_previews:
+                fit(index, full)
+    return render(chosen)

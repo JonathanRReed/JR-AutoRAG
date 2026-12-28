@@ -260,3 +260,105 @@ async def test_an_unmerged_table_keeps_twice_the_chunk_size(tmp_path, monkeypatc
     app._config.retrieval.chunk_size = 1200
     await ask(app, "What is the annual fee?")
     assert text in provider.generator_calls()[0][-1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("monthly", [False, True])
+async def test_long_reports_leave_room_for_the_last_rate(tmp_path, monkeypatch, monthly):
+    from test_screening_enforcement import ask, build_pipeline
+
+    documents = []
+    for i in range(7):
+        report = f"Annual rent at Lake in year {2000+i}. "
+        if monthly:
+            report += "".join(f"Month {n}: {FILLER}" for n in range(1, 13)) + FILLER * 2
+        else:
+            report += FILLER * 15
+        documents.append((f"port-{i}", f"Port {i}", report))
+    rows = "| Port | Charge (USD) |\n|---|---|\n" + "".join(f"| Harbour {i} | {22+i} |\n" for i in range(24))
+    rates = rows + "| Lake | 913 |"
+    documents.append(("rates", "Rates", rates))
+    app, provider, _ = build_pipeline(tmp_path, monkeypatch, documents, chunk_size=400, compression=False,
+                                      top_n=8, dense_k=8, sparse_k=8)
+    await ask(app, "What is the annual rent at Lake?")
+    evidence = provider.generator_calls()[0][-1]["content"].split("information):\n")[1].split("\n\n### USER QUESTION")[0]
+    assert evidence.count(" SOURCE [") == 8
+    assert "column 2 only: USD" in evidence
+    assert rates in evidence
+    assert len(evidence) <= 12_000
+
+
+def main_passages(passages, chunks, merged, tables, screener, render):
+    """Reserve the old base, add notes that fit, then stop at the first table that won't fit."""
+    from app.core.table_units import add_table_units
+
+    chosen = [p.copy() for p in passages]
+    longer = {}
+    for i, chunk in enumerate(chunks):
+        if i in tables and len(chunk.snippet) > 200:
+            limit = 1800 if chunk.id in merged else 800
+            body = chunk.snippet[:limit] + ("..." if len(chunk.snippet) > limit else "")
+            longer[i] = {**chosen[i], "body": body}
+        elif chunk.id in merged:
+            chosen[i]["body"] = chunk.snippet
+    room = 12_000 - len(render(chosen))
+    if room > 0:
+        notes = [p.copy() for p in chosen]
+        add_table_units([*notes, *longer.values()], chunks, screener)
+        for candidates, stop_on_miss in [(enumerate(notes), False), (longer.items(), True)]:
+            for i, candidate in candidates:
+                cost = len(render([candidate])) - len(render([chosen[i]]))
+                if cost <= room:
+                    chosen[i] = candidate
+                    room -= cost
+                elif stop_on_miss:
+                    break
+    return chosen
+
+
+def test_preserves_main_table_rows_and_merged_text(tmp_path, monkeypatch):
+    import random
+
+    from app.core.documents import Document
+    from app.core.evidence_framing import render_evidence_block
+    from app.core.gatherer import EvidenceChunk
+    from app.core.orchestrator import _RequestRedactor
+    from app.core.source_screening import SourceScreener
+    from app.core.table_units import render_table_passages
+
+    rng = random.Random(310)
+    app = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=False)
+    for trial in range(320):
+        marked = rng.choice([False, True])
+
+        def render(block):
+            return render_evidence_block(block, "mark", datamark_unverified=marked)
+
+        chunks, docs, merged, tables = [], {}, set(), set()
+        for i in range(1 + trial % 40):
+            name = f"port-{i}"
+            title = name + " Harbour" * rng.choice([0, 1, 2, 60])
+            if rng.randrange(4) == 0:
+                merged.add(name)
+            if rng.choice([True, False]):
+                tables.add(i)
+                text = "| Pier | Fee (USD) |\n|---|---|\n" + "\n".join(
+                    f"| {name} dock {j} | {i+j} |" for j in range(rng.randint(1, 65)))
+            else:
+                text = f"{name} " + FILLER * rng.randint(1, 17) + f"The annual rent is {i} euros."
+            docs[name] = Document(name, title, text, {})
+            chunks.append(EvidenceChunk(name, title, text, 1, doc_id=name, start_char=0, end_char=len(text)))
+
+        screener = SourceScreener(docs)
+        passages, _ = app._compressor.format_passages(chunks)
+        expected = main_passages(passages, chunks, merged, tables, screener, render)
+        longer, matches = app._passage_options("What is the annual rent?", passages, chunks, merged, 1800, _RequestRedactor(False))
+        actual = render_table_passages(passages, longer, chunks, screener, "mark", datamark_unverified=marked,
+                                       redact=str, prose_previews=matches)
+        assert len(actual) <= max(12_000, len(render(expected)))
+        sources = actual.split("<<<mark SOURCE ")[1:]
+        assert len(sources) == len(expected)
+        for i, passage in enumerate(expected):
+            if i in tables or passage["chunk_id"] in merged:
+                expected_text = render([passage]).split("\n", 2)[2].rsplit("\n", 1)[0]
+                assert expected_text.removesuffix("...") in sources[i], (trial, i)
