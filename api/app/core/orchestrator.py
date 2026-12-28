@@ -209,6 +209,60 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
         param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
     )
 
+
+_CITATION_MARK_RE = re.compile(r"\[\d+\]")
+_REFUSAL_PREAMBLE_RE = re.compile(
+    r"^(?:(?:based on|according to|from)\s+(?:the\s+)?(?:provided|retrieved|available|given)?\s*"
+    r"(?:passages?|context|documents?|sources?|text|knowledge base|excerpts?),?\s+)+",
+    re.IGNORECASE,
+)
+_REFUSAL_PIVOT_RE = re.compile(
+    r"(?:[:;]|,\s+(?:and|so)\b|"
+    r"\b(?:but|however|although|though|yet|instead|whereas|while|except|nevertheless|nonetheless|"
+    r"pero|sin\s+embargo|aunque|mais|cependant|toutefois|aber|jedoch|allerdings|mas|por[eé]m|ma|maar|echter)\b)",
+    re.IGNORECASE,
+)
+_REFUSAL_SENTENCE_RE = re.compile(
+    r"^(?:"
+    r"i\s+(?:cannot|can['’]t|can not)\s+(?:answer|determine|confirm|verify|find|provide|tell|say)\b"
+    r"|i(?:['’]m|\s+am)\s+unable\s+to\s+(?:answer|determine|confirm|verify|find|provide)\b"
+    r"|i\s+(?:do\s+not|don['’]t)\s+(?:know|have\s+(?:enough\s+)?information)\b"
+    r"|(?:the\s+)?(?:provided|retrieved|available|given)?\s*"
+    r"(?:passages?|context|documents?|sources?|text|knowledge base|excerpts?)\s+"
+    r"(?:do|does)\s+not\s+(?:contain|mention|include|provide|state|specify|answer|have|support)\b"
+    r"|there\s+is\s+(?:no|not\s+enough|insufficient)\s+(?:information|mention|data|evidence|record)\b"
+    r"|(?:no|not\s+enough|insufficient)\s+information\b"
+    r"|no\s+(?:puedo\s+responder|s[eé]|hay\s+(?:suficiente\s+)?informaci[oó]n)\b"
+    r"|je\s+ne\s+(?:peux\s+pas\s+r[eé]pondre|sais\s+pas)\b"
+    r"|ich\s+(?:kann\s+(?:diese\s+frage\s+)?nicht\s+beantworten|wei[sß]\s+(?:es\s+)?nicht)\b"
+    r"|n[aã]o\s+(?:posso\s+responder|sei)\b"
+    r"|non\s+(?:posso\s+rispondere|so)\b"
+    r"|ik\s+(?:kan\s+(?:deze\s+vraag\s+)?niet\s+beantwoorden|weet\s+(?:het\s+)?niet)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_whole_refusal(answer: str) -> bool:
+    """True only when every sentence in the reply refuses, with no citations or pivot clauses."""
+    text = (answer or "").strip()
+    if not text or _CITATION_MARK_RE.search(text):
+        return False
+    sentences = [
+        part.strip(" \t\r\n*_#>-'\"“‘”’")
+        for part in re.split(r"(?<=[.!?])\s+|\n+", text)
+        if part.strip(" \t\r\n*_#>-'\"“‘”’")
+    ]
+    if not sentences:
+        return False
+    for sentence in sentences:
+        if _REFUSAL_PIVOT_RE.search(sentence):
+            return False
+        candidate = _REFUSAL_PREAMBLE_RE.sub("", sentence)
+        if not _REFUSAL_SENTENCE_RE.match(candidate):
+            return False
+    return True
+
 # The delete generation (``Orchestrator.derived_generation``) a request started
 # under. When a delete moves it, what the request saves afterwards keeps no answer.
 _REQUEST_DELETE_GENERATION: ContextVar[int | None] = ContextVar("request_delete_generation", default=None)
@@ -3647,6 +3701,9 @@ class Orchestrator:
         enforce_evidence_contract = bool(
             self._config and getattr(self._config.retrieval, "enforce_evidence_contract", False)
         )
+        skip_contract_retry_on_refusal = bool(
+            self._config and getattr(self._config.retrieval, "skip_contract_retry_on_refusal", False)
+        )
         rewrite_no_think = not getattr(cfg_retrieval, "think_in_rewrites", True)
         answer_no_think = not getattr(cfg_retrieval, "think_in_answer", True)
         max_evidence_contract_retries = 2
@@ -4124,6 +4181,8 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                 redactor.words(contract_details, "suggested_retrievals", contract_result.suggested_retrievals[:3])
                 record_step(self._make_step(contract_step_name, contract_start, contract_start_time, contract_details))
                 if contract_result.pass_threshold or contract_retries >= max_evidence_contract_retries:
+                    break
+                if skip_contract_retry_on_refusal and _is_whole_refusal(answer):
                     break
                 suggestions = [s for s in contract_result.suggested_retrievals if s][:3]
                 if not suggestions:

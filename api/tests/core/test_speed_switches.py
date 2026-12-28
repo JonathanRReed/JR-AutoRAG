@@ -485,3 +485,80 @@ async def test_think_in_answer_switch_covers_draft_direct_and_flare_full_not_rew
     )
     await orch_ollama.answer("When does Alpha service start on Monday?")
     assert [p.get("think") for p in wire_payloads] == [None, None, None, False]
+
+
+@pytest.mark.asyncio
+async def test_skip_contract_retry_on_refusal_whole_refusal_and_finding_2_counterexample(tmp_path, monkeypatch):
+    assert RetrievalDefaults().skip_contract_retry_on_refusal is False
+
+    from app.core.orchestrator import _is_whole_refusal
+
+    # Direct unit checks on refusal rule boundaries.
+    assert _is_whole_refusal("I don't know.") is True
+    assert _is_whole_refusal("I do not know based on the provided passages.") is True
+    assert _is_whole_refusal("I cannot answer that. The provided passages do not mention it.") is True
+    assert _is_whole_refusal("No puedo responder porque los pasajes no mencionan el precio.") is True
+    # Finding 2 counterexample and other non-whole-refusal cases must NOT be skipped.
+    assert _is_whole_refusal("The passages do not state the price, but Alpha service starts at 09:30.") is False
+    assert _is_whole_refusal("The passages do not state the price. Alpha service starts at 09:30.") is False
+    assert _is_whole_refusal("The passages do not state the price [1].") is False
+    assert _is_whole_refusal("No puedo responder el precio, pero Alpha abre a las 09:30.") is False
+
+    # End-to-end: whole refusal skips retries when switch is True, runs retries by default.
+    refusal_text = (
+        "I cannot answer when Beta service launches because the provided passages do not mention Beta launch dates."
+    )
+    orch_default, stub_default, _ = _build_pipeline(
+        tmp_path / "default",
+        monkeypatch,
+        provider=_CountingStubProvider(answer_text=refusal_text),
+        enforce_evidence_contract=True,
+    )
+    await orch_default.answer("When does Beta service launch?")
+    assert stub_default.roles == ["planner", "gate", "evaluator", "generation", "generation", "generation"]
+
+    for name, text in (
+        ("cannot", refusal_text),
+        ("idk_short", "I don't know."),
+        ("idk_long", "I do not know based on the provided passages."),
+    ):
+        orch_skip, stub_skip, _ = _build_pipeline(
+            tmp_path / name,
+            monkeypatch,
+            provider=_CountingStubProvider(answer_text=text),
+            enforce_evidence_contract=True,
+            skip_contract_retry_on_refusal=True,
+        )
+        # Prevent short refusal from triggering reflection retry so we isolate the contract retry count.
+        monkeypatch.setattr(
+            orch_skip._reflector,
+            "reflect",
+            lambda *a, **kw: type("R", (), {"quality": type("Q", (), {"value": "ok"})(), "confidence": 0.5, "issues": [], "suggestions": [], "should_retry": False})(),
+        )
+        await orch_skip.answer("When does Beta service launch?")
+        assert stub_skip.roles == ["planner", "gate", "evaluator", "generation"], name
+
+    # Finding 2 counterexample end-to-end: mixed refusal + claim MUST continue to retry and correct the draft.
+    counterexample_replies = iter(
+        [
+            "The passages do not state the price, but Alpha service starts at 09:30 every Tuesday in winter.",
+            "Alpha service starts at 08:00 every Monday and operates through Friday evening [1].",
+        ]
+    )
+
+    class _CounterexampleProvider(_CountingStubProvider):
+        def _reply(self, role: str) -> str:
+            if role == "generation":
+                return next(counterexample_replies)
+            return super()._reply(role)
+
+    orch_ce, stub_ce, _ = _build_pipeline(
+        tmp_path / "finding2",
+        monkeypatch,
+        provider=_CounterexampleProvider(),
+        enforce_evidence_contract=True,
+        skip_contract_retry_on_refusal=True,
+    )
+    res_ce = await orch_ce.answer("What is the price and when does Alpha service start?")
+    assert stub_ce.roles.count("generation") == 2
+    assert "08:00" in res_ce["answer"]
