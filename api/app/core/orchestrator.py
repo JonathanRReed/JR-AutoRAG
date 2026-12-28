@@ -225,13 +225,15 @@ _NOT_AVAILABLE_RE = re.compile(
     re.IGNORECASE,
 )
 _ADDS_SOMETHING_RE = re.compile(
-    r"[:;(]|, (?:as|where|which|who)\b|\b(?:and|but|however|although|though|yet|instead|whereas|while|except|because|since|so)\b",
+    r"[:;(]|,\s| [-–]|—|\b(?:and|but|however|although|though|yet|instead|whereas|while|except|because|since|so)\b",
     re.IGNORECASE,
 )
 
 
 def _only_says_nothing_found(claim: str) -> bool:
     """True for a short sentence that refuses or says what the passages lack, and adds nothing else."""
+    if "\n" in claim.strip():  # A list or heading below the sentence, which the splitter leaves attached.
+        return False
     text = " ".join(claim.replace("’", "'").split()).strip("*_ ").rstrip(".!")
     if len(text) > 300:
         return False
