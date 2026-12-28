@@ -1622,7 +1622,7 @@ class Orchestrator:
         report = current_screening_report()
         payload = {
             "comparison_refill_version": 3,
-            "passage_selection_version": 8,
+            "passage_selection_version": 9,
             "check_completed_claim": _CHECK_COMPLETED_CLAIM,
             "nli": semantic_evidence.model_revision(),
             "document_ids": document_ids or [],
@@ -3592,11 +3592,12 @@ class Orchestrator:
                     chunk = chunk_by_id[passage["chunk_id"]]
                     if chunk.id in previews:
                         passage["body"] = previews[chunk.id]
-                        limit = 1800
+                        # Extra text goes to the model without extending the range for table notes.
                         if chunk.id in merged_chunk_ids:
-                            limit = max_merged_chars
-                        elif table_limit > limit and contains_table(chunk.snippet):
-                            limit = table_limit
+                            limit = note_limit = max_merged_chars
+                        else:
+                            note_limit = table_limit if contains_table(chunk.snippet) else 200
+                            limit = max(1800, note_limit)
                         body = redactor.clip(chunk.snippet, limit, "...")
                         if len(body) > limit:
                             # A clipped prefix can omit the very sentence in the preview.
@@ -3604,7 +3605,7 @@ class Orchestrator:
                             parts = previews[chunk.id].removesuffix("...").split(" … ")
                             if any(" ".join(part.split()) not in prefix for part in parts):
                                 continue
-                        longer[index] = {**passage, "body": body}
+                        longer[index] = {**passage, "body": body[:note_limit], "tail": body[note_limit:]}
                 compression_details = {
                     "enabled": False,
                     "chunks_used": len(chunk_list),

@@ -14,8 +14,6 @@ With compression off, the assistant could already read longer tables. It now see
 
 The app keeps each passage preview and its source label, even if they take up more than 12,000 characters. It uses any space left within those 12,000 characters for table notes and longer passages. When a whole passage won't fit, the preview includes sentences that match the question when available. The app respects the redaction setting.
 
-The assistant also looks for units below a table. A note like "Revenue (in millions)" applies only to the revenue column. The app skips the note if it can't tell which column you mean. It stops at the next table caption or numbered section.
-
 ### When a passage answers a different question
 
 The app now asks the model to check who did what, where and when before answering. If the documents cover a different case, the model should say which detail is missing and cite what it found.
