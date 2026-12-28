@@ -1768,8 +1768,7 @@ class Orchestrator:
         see. Redaction wraps the outside and decides what leaves the service or
         is stored, so screening fields are redacted like any other text.
 
-        With evidence checks, only the selected answer is streamed. Otherwise,
-        when redaction is active, tokens still stream: each generation's
+        When redaction is active, tokens still stream: each generation's
         text is redacted as it arrives and only the last few dozen characters
         are held back until it is safe to emit them (see StreamingRedactor).
         As without redaction, the final ``result`` is the source of truth for
@@ -1798,16 +1797,13 @@ class Orchestrator:
         history_note: dict[str, bool] = {}
         delete_generation = _REQUEST_DELETE_GENERATION.set(self._derived_generation)
         search = QuestionSearch(allow_keyword_fallback)
-        semantic_check = semantic_evidence.model_path()
-        defer = bool(on_token and self._config and getattr(self._config.retrieval, "enforce_evidence_contract", False))
-        sink = (lambda _: None) if defer else redactor.token_sink(on_token)
         search_token = question_search.set(search)
         try:
             result = await self._answer_screened(
                 query,
                 document_ids=document_ids,
                 on_step=on_step,
-                on_token=None if semantic_check else sink,
+                on_token=None if semantic_evidence.model_path() else redactor.token_sink(on_token),
                 on_stage=redactor.stage_sink(on_stage),
                 on_progress=redactor.progress_sink(on_progress),
                 history=history,
@@ -1832,7 +1828,7 @@ class Orchestrator:
             _REQUEST_DELETE_GENERATION.reset(delete_generation)
         redactor.end_token_stream()
         result = redactor.result(result)
-        if on_token and (semantic_check or defer):
+        if on_token and semantic_evidence.model_path():
             on_token(result["answer"])
         if history_note.get("left_out"):
             # Screening changed after the history was accepted, and the

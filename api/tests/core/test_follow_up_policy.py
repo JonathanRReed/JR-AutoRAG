@@ -117,7 +117,8 @@ async def test_selection(tmp_path, monkeypatch, question, draft, more, reply, ke
     assert model.prompts[1].count(SAILOR) == 1 and more in model.prompts[1]
     assert result["answer"] == (draft if keep else reply)
     assert not any(step["name"] == "generation_retry" for step in result["steps"])
-    assert tokens == ([result["answer"]] if stream else [])
+    streamed = draft + (reply if isinstance(reply, str) else "")
+    assert "".join(tokens) == (streamed if stream else "")
     assert len(result["sources"]) == (2 if keep else 3)
     if not keep:
         assert more in result["sources"][1]["snippet_preview"]
@@ -139,7 +140,7 @@ async def test_no_follow_up_generation_without_a_new_visible_passage(tmp_path, m
         app._compressor.max_tokens = 14
     tokens = []
     result = await app.answer(QUESTION, document_ids=["sailor"], on_token=tokens.append if stream else None)
-    assert tokens == ([DRAFT] if stream else [])
+    assert "".join(tokens) == (DRAFT if stream else "")
     assert result["answer"] == DRAFT and len(model.prompts) == 1
     assert searches == [QUESTION + " Quarrowby"]
 
@@ -205,7 +206,8 @@ async def test_pier_refusal_needs_a_new_citation(tmp_path, monkeypatch, stream, 
     assert len(model.prompts) == 2
     assert searches[0] == question + " Greenwich"
     assert result["answer"] == (reply if corrected else draft)
-    assert tokens == ([result["answer"]] if stream else [])
+    assert "".join(tokens) == (draft + reply if stream else "")
+    assert len(result["sources"]) == (2 if corrected else 1)
 
 
 @pytest.mark.asyncio
@@ -234,7 +236,7 @@ async def test_search_timeout_keeps_the_draft(tmp_path, monkeypatch, stream):
     tokens = []
     result = await app.answer(QUESTION, on_token=tokens.append if stream else None)
     assert len(model.prompts) == 1 and result["answer"] == DRAFT
-    assert tokens == ([DRAFT] if stream else [])
+    assert "".join(tokens) == (DRAFT if stream else "")
 
 
 @pytest.mark.asyncio
@@ -257,3 +259,26 @@ async def test_original_retry_can_correct_the_pier_date_on_unchanged_evidence(tm
     result = await app.answer("When did the north pier open?")
     assert len(model.prompts) >= 2 and result["answer"] == corrected
     assert all(prompt.count(text) == 1 for prompt in model.prompts)
+
+
+@pytest.mark.asyncio
+async def test_draft_streams_before_the_follow_up_starts(tmp_path, monkeypatch):
+    app, model, _ = scripted(tmp_path, monkeypatch, DRAFT, "Marlshire [1].")
+    tokens = []
+
+    async def stream(messages, **kwargs):
+        reply = await model.chat(messages, **kwargs)
+        if len(model.prompts) == 1:
+            yield reply[:-4]
+            assert tokens and DRAFT.startswith("".join(tokens))
+            yield reply[-4:]
+        else:
+            assert "".join(tokens) == DRAFT
+            yield reply
+
+    monkeypatch.setattr(model, "chat_stream", stream)
+    result = await app.answer(QUESTION, on_token=tokens.append)
+    assert "".join(tokens) == DRAFT + "Marlshire [1]."
+    assert result["answer"] == DRAFT
+    assert [source["citation_number"] for source in result["sources"]] == [1]
+    assert result["sources"][0]["snippet_preview"] == SAILOR
