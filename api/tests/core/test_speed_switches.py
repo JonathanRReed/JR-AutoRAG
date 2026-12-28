@@ -491,18 +491,35 @@ async def test_think_in_answer_switch_covers_draft_direct_and_flare_full_not_rew
 async def test_skip_contract_retry_on_refusal_whole_refusal_and_finding_2_counterexample(tmp_path, monkeypatch):
     assert RetrievalDefaults().skip_contract_retry_on_refusal is False
 
-    from app.core.orchestrator import _is_whole_refusal
+    from app.core.orchestrator import _is_refusal
 
     # Direct unit checks on refusal rule boundaries.
-    assert _is_whole_refusal("I don't know.") is True
-    assert _is_whole_refusal("I do not know based on the provided passages.") is True
-    assert _is_whole_refusal("I cannot answer that. The provided passages do not mention it.") is True
-    assert _is_whole_refusal("No puedo responder porque los pasajes no mencionan el precio.") is True
+    assert _is_refusal("I don't know.") is True
+    assert _is_refusal("I do not know based on the provided passages.") is True
+    assert _is_refusal("I cannot answer that. The provided passages do not mention it.") is True
+    assert _is_refusal("No puedo responder porque los pasajes no mencionan el precio.") is True
+    for whole in (
+        "I'm sorry, I can't answer that question.",
+        "I don't have enough context to answer that question.",
+        "I cannot answer this question because the information is not available in the current knowledge base.",
+        "The passages do not state when the bridge was built.",
+        "I cannot answer. The passages do not state who built it.\n\nThey do say it opened in 1931 [1].",
+    ):
+        assert _is_refusal(whole) is True, whole
+    for informs in (
+        "I cannot confirm the price since Alpha service moved to Tuesday mornings last winter.",
+        "I cannot answer this because Alpha service moved to Tuesday.",
+        "I cannot answer the price, but Alpha service starts at 09:30.",
+        "I cannot confirm the price, which rose to 40 dollars.",
+        "There is no evidence of damage.",
+        "The passages do not state the price [1, 2].",
+    ):
+        assert _is_refusal(informs) is False, informs
     # Finding 2 counterexample and other non-whole-refusal cases must NOT be skipped.
-    assert _is_whole_refusal("The passages do not state the price, but Alpha service starts at 09:30.") is False
-    assert _is_whole_refusal("The passages do not state the price. Alpha service starts at 09:30.") is False
-    assert _is_whole_refusal("The passages do not state the price [1].") is False
-    assert _is_whole_refusal("No puedo responder el precio, pero Alpha abre a las 09:30.") is False
+    assert _is_refusal("The passages do not state the price, but Alpha service starts at 09:30.") is False
+    assert _is_refusal("The passages do not state the price. Alpha service starts at 09:30.") is False
+    assert _is_refusal("The passages do not state the price [1].") is False
+    assert _is_refusal("No puedo responder el precio, pero Alpha abre a las 09:30.") is False
 
     # End-to-end: whole refusal skips retries when switch is True, runs retries by default.
     refusal_text = (

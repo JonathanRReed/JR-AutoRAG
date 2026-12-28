@@ -210,15 +210,31 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
     )
 
 
-_CITATION_MARK_RE = re.compile(r"\[\d+\]")
+_CITATION_MARK_RE = re.compile(r"\[\s*\d[\d\s,;–-]*\]")
 _REFUSAL_PREAMBLE_RE = re.compile(
-    r"^(?:(?:based on|according to|from)\s+(?:the\s+)?(?:provided|retrieved|available|given)?\s*"
-    r"(?:passages?|context|documents?|sources?|text|knowledge base|excerpts?),?\s+)+",
+    r"^(?:(?:i['’]m|i\s+am)\s+sorry,?\s+|sorry,?\s+)?(?:(?:based on|according to|from)\s+(?:the\s+)?(?:provided|retrieved|available|given)?\s*"
+    r"(?:passages?|context|documents?|sources?|text|knowledge base|excerpts?),?\s+)*",
+    re.IGNORECASE,
+)
+# "... because the information is not available": a reason that itself says nothing about the subject.
+_REFUSAL_REASON_RE = re.compile(
+    r",?\s+(?:because|since|as)\s+(?:(?:the\s+)?(?:(?:provided|retrieved|available|given)\s+)?"
+    r"(?:passages?|context|documents?|sources?|text|knowledge base|excerpts?)\s+(?:do|does)\s+not\s+"
+    r"(?:contain|mention|include|provide|state|specify)\b[^,:;]*$|"
+    r"(?:the|this|that|it)\b(?:\s+(?:answer|information|detail|topic))?\s+(?:is|was)\s+not\s+"
+    r"(?:available|mentioned|provided|contained|stated|included|specified|given|present)"
+    r"(?:\s+in\s+the\s+(?:(?:provided|retrieved|available|given|current)\s+)?"
+    r"(?:passages?|context|documents?|sources?|text|knowledge base|excerpts?))?[.!]*$)",
+    re.IGNORECASE,
+)
+# The answer prompt asks for this opening, alone in its sentence. What follows explains the refusal.
+_REFUSAL_OPENING_RE = re.compile(
+    r"^(?:(?:(?:i['’]m|i\s+am)\s+)?sorry,?\s+)?(?:but\s+)?i\s+(?:cannot|can['’]t|can not)\s+answer(?:\s+(?:this|that|the|your))?(?:\s+question)?[.!]*$",
     re.IGNORECASE,
 )
 _REFUSAL_PIVOT_RE = re.compile(
-    r"(?:[:;]|,\s+(?:and|so)\b|"
-    r"\b(?:but|however|although|though|yet|instead|whereas|while|except|nevertheless|nonetheless|"
+    r"(?:[:;]|,\s+(?:and|so|as|which|who|where)\b|"
+    r"\b(?:but|however|although|though|yet|instead|whereas|while|except|because|since|nevertheless|nonetheless|"
     r"pero|sin\s+embargo|aunque|mais|cependant|toutefois|aber|jedoch|allerdings|mas|por[eé]m|ma|maar|echter)\b)",
     re.IGNORECASE,
 )
@@ -226,11 +242,11 @@ _REFUSAL_SENTENCE_RE = re.compile(
     r"^(?:"
     r"i\s+(?:cannot|can['’]t|can not)\s+(?:answer|determine|confirm|verify|find|provide|tell|say)\b"
     r"|i(?:['’]m|\s+am)\s+unable\s+to\s+(?:answer|determine|confirm|verify|find|provide)\b"
-    r"|i\s+(?:do\s+not|don['’]t)\s+(?:know|have\s+(?:enough\s+)?information)\b"
+    r"|i\s+(?:do\s+not|don['’]t)\s+(?:know|have\s+(?:(?:enough|sufficient|any|the)\s+)?(?:information|context|details?))\b"
     r"|(?:the\s+)?(?:provided|retrieved|available|given)?\s*"
     r"(?:passages?|context|documents?|sources?|text|knowledge base|excerpts?)\s+"
     r"(?:do|does)\s+not\s+(?:contain|mention|include|provide|state|specify|answer|have|support)\b"
-    r"|there\s+is\s+(?:no|not\s+enough|insufficient)\s+(?:information|mention|data|evidence|record)\b"
+    r"|there\s+is\s+(?:no|not\s+enough|insufficient)\s+(?:information|mention|context)\b"
     r"|(?:no|not\s+enough|insufficient)\s+information\b"
     r"|no\s+(?:puedo\s+responder|s[eé]|hay\s+(?:suficiente\s+)?informaci[oó]n)\b"
     r"|je\s+ne\s+(?:peux\s+pas\s+r[eé]pondre|sais\s+pas)\b"
@@ -243,11 +259,9 @@ _REFUSAL_SENTENCE_RE = re.compile(
 )
 
 
-def _is_whole_refusal(answer: str) -> bool:
-    """True only when every sentence in the reply refuses, with no citations or pivot clauses."""
+def _is_refusal(answer: str) -> bool:
+    """True when the reply opens with the refusal the prompt asks for, or when every sentence only refuses."""
     text = (answer or "").strip()
-    if not text or _CITATION_MARK_RE.search(text):
-        return False
     sentences = [
         part.strip(" \t\r\n*_#>-'\"“‘”’")
         for part in re.split(r"(?<=[.!?])\s+|\n+", text)
@@ -255,7 +269,12 @@ def _is_whole_refusal(answer: str) -> bool:
     ]
     if not sentences:
         return False
+    if _REFUSAL_OPENING_RE.match(_REFUSAL_REASON_RE.sub("", sentences[0])):
+        return True
+    if _CITATION_MARK_RE.search(text):
+        return False
     for sentence in sentences:
+        sentence = _REFUSAL_REASON_RE.sub("", sentence)
         if _REFUSAL_PIVOT_RE.search(sentence):
             return False
         candidate = _REFUSAL_PREAMBLE_RE.sub("", sentence)
@@ -4191,7 +4210,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                 record_step(self._make_step(contract_step_name, contract_start, contract_start_time, contract_details))
                 if contract_result.pass_threshold or contract_retries >= max_evidence_contract_retries:
                     break
-                if skip_contract_retry_on_refusal and _is_whole_refusal(answer):
+                if skip_contract_retry_on_refusal and _is_refusal(answer):
                     break
                 suggestions = [s for s in contract_result.suggested_retrievals if s][:3]
                 if not suggestions:
