@@ -65,7 +65,7 @@ async def test_the_last_row_of_a_table_without_rules_reaches_the_model(tmp_path,
     )
     prompt = await prompt_for(tmp_path, monkeypatch, [("Annual report", text)], "What are the total accrued liabilities at 31 December 2019?")
     assert "$27,756" in prompt
-    assert "[Table units, context only: in thousands]" in prompt
+    assert "[Table units, context only:" not in prompt
 
 
 @pytest.mark.asyncio
@@ -82,12 +82,10 @@ ROWS = "Item | 2019 | 2018\nLand | 40 | 35\nShips | 12 | 9"
 
 
 @pytest.mark.parametrize("below", [
-    "Property consists of the following (in thousands):",
-    "4. Property\n\nProperty consists of the following (in thousands):\n\nDepreciation was $0.9 million.",
-    "Reconciliation of net income (amounts in thousands):",
-    "NOTES TO THE STATEMENTS (continued) (in thousands, except per share amounts)",
     "Amounts in thousands",
-    "Schedule of rents (in thousands)",
+    "(in thousands)",
+    "All amounts in thousands of dollars",
+    "Amounts in thousands\nDepreciation was $0.9 million.",
 ])
 def test_a_unit_below_the_table_counts_when_no_other_table_follows(below):
     [(_, _, note)] = table_units(f"{ROWS}\n\n{below}")
@@ -95,6 +93,11 @@ def test_a_unit_below_the_table_counts_when_no_other_table_follows(below):
 
 
 @pytest.mark.parametrize("below", [
+    "Property consists of the following (in thousands):",
+    "4. Property\n\nProperty consists of the following (in thousands):\n\nDepreciation was $0.9 million.",
+    "Reconciliation of net income (amounts in thousands):",
+    "NOTES TO THE STATEMENTS (continued) (in thousands, except per share amounts)",
+    "Schedule of rents (in thousands)",
     "Sales rose (in thousands).",
     "Revenue grew by $128.4 million to $570.4 million.",
     "Land (in thousands):\n\nShips (in millions):",
@@ -105,8 +108,8 @@ def test_text_below_a_table_that_settles_no_unit(below):
 
 
 def test_a_caption_between_two_tables_belongs_to_the_second():
-    [(start, _, note)] = table_units(f"{ROWS}\n\nLiabilities (in millions):\n\nItem | 2019\nLoans | 7")
-    assert start > len(ROWS) and "millions" in note
+    [(start, _, note)] = table_units(f"{ROWS}\n\nLiabilities (in millions):\n\nItem | Liabilities\nLoans | 7")
+    assert start > len(ROWS) and note == "column 2 only: in millions"
 
 
 def test_a_caption_of_several_lines_gives_the_table_above_it_no_unit():
@@ -114,13 +117,13 @@ def test_a_caption_of_several_lines_gives_the_table_above_it_no_unit():
 
 
 def test_a_unit_above_the_table_wins():
-    [(_, _, note)] = table_units(f"Assets (in millions):\n{ROWS}\n\nProperty consists of the following (in thousands):")
+    [(_, _, note)] = table_units(f"Amounts in millions:\n{ROWS}\n\nAmounts in thousands")
     assert "millions" in note and "thousands" not in note
 
 
 @pytest.mark.parametrize(("head", "below", "expected"), [
     ("Item | Amount ($)", "Amounts in thousands", "in thousands, column 2 only: $"),
-    ("Item | Change (%)", "Property consists of the following (in millions):", "in millions, column 2 only: %"),
+    ("Item | Change (%)", "Amounts in millions", "in millions, column 2 only: %"),
     ("Item | Amount ($m)", "Amounts in thousands", "column 2 only: $m"),
     ("Item | Amount ($ thousands)", "Rents (in millions)", "column 2 only: $ thousands"),
     ("Item | Change (%)", "Rents (EUR)", "column 2 only: %"),
@@ -140,40 +143,55 @@ def test_the_text_below_is_read_only_within_reach(monkeypatch):
     assert units.table_units(far, around=(0, 20)) == []
 
 
-@pytest.mark.parametrize("above", [True, False])
-def test_a_column_note_does_not_change_the_unit_of_staff(above):
-    rows = "Port | Revenue | Staff\nLake | 4 | 12"
-    note = "Column 2 only (in millions)"
-    [(_, _, unit)] = table_units(f"{note}\n{rows}" if above else f"{rows}\n{note}")
-    assert unit == "column 2 only: in millions"
-    assert not table_units(f"{rows}\nColumn 8 only (in millions)")
+PORT = "Port | Revenue | Staff\nLake | 4 | 12"
+USD = "Port | Revenue (USD)\nLake | 4"
+FINANCES = "Port | Revenue (USD) | Profit (USD) | Staff\nLake | 4 | 1 | 12"
+DOLLARS = "column 2 only: USD"
+BOTH = "column 2 only: in millions, column 3 only: in millions"
+CURRENCIES = "column 2 only: USD, column 3 only: USD"
 
 
-@pytest.mark.parametrize("caption", [
-    "Table 2. Expenses\nAmounts in millions of euros",
-    "> Table 2. Expenses (in millions of euros)",
-    "Tabla 2. Ventas (EUR millions)",
-    "「表2 支出」\nAmounts in millions of euros",
-    "Gastos previstos\nAmounts in millions of euros",
-    "Column 2 only\nAmounts in millions of euros",
+@pytest.mark.parametrize(("text", "expected"), [
+    (f"{PORT}\nColumn 2 only (in millions)", "column 2 only: in millions"),
+    (f"Column 2 only (in millions)\n{PORT}", "column 2 only: in millions"),
+    (f"{PORT}\nColumn 8 only (in millions)", ""),
+    (f"{PORT}\nRevenue (in millions)", "column 2 only: in millions"),
+    (f"{USD}\nTable 2. Expenses\nAmounts in millions of euros", DOLLARS),
+    (f"{USD}\n> Table 2. Expenses (in millions of euros)", DOLLARS),
+    (f"{USD}\nTabla 2. Ventas (EUR millions)", DOLLARS),
+    ("Port | Revenue\nLake | 4\nTabla 2. Ventas (EUR)", ""),
+    (f"{USD}\n「表2 支出」\nAmounts in millions of euros", DOLLARS),
+    (f"{USD}\nGastos previstos\nAmounts in millions of euros", DOLLARS),
+    (f"{USD}\nColumn 2 only\nAmounts in millions of euros", DOLLARS),
+    (f"{ROWS}\nAmounts in thousands\nTable 2. Costs\nAmounts in millions", "in thousands"),
+    (f"{ROWS}\n\nBALANCE SHEET DATA\n\n(In thousands)", ""),
+    ("Port | Revenue (USD) | Staff\nLake | 4 | 12\nRevenue (in millions)", f"column 2 only: in millions, {DOLLARS}"),
+    (" | Revenue | Staff\nLake | 4 | 12\nRevenue (in millions)", "column 2 only: in millions"),
+    (f"{USD}\n2. Expenses (in millions of euros)", DOLLARS),
+    (f"{USD}\n2. Expenses\nAmounts in millions of euros", DOLLARS),
+    (f"{USD}\n2. Expenses\nExpenses (in millions of euros)", DOLLARS),
+    (f"{USD}\n2. Expenses\nExpenses (in millions):", DOLLARS),
+    (f"{FINANCES}\nRevenue and profit (in millions)", f"{BOTH}, {CURRENCIES}"),
+    (f"Revenue, profit (in millions)\n{FINANCES}", f"{BOTH}, {CURRENCIES}"),
+    (f"{FINANCES}\nRevenue and costs (in millions)", CURRENCIES),
+    (f"{FINANCES}\nExpenses (in millions):", CURRENCIES),
+    (f"Expenses (in millions):\n{FINANCES}", CURRENCIES),
+    (f"{FINANCES}\n2. Expenses\nExpenses (in millions):", CURRENCIES),
+    (f"{PORT}\n2. Revenue\nRevenue (in millions):", ""),
+    (f"{PORT}\nRevenue (net) (in millions)", ""),
+    (f"{PORT}\nRevenue, profit and rent (in millions)", ""),
+    ("Port | Revenue | Profit | Rent | Staff\nLake | 4 | 2 | 1 | 12\nRevenue, profit and rent (in millions)",
+     f"{BOTH}, column 4 only: in millions"),
+    ("Table 3. Fleet costs (£ millions)\nFleet | Price\nBlue | 72", ""),
+    ("Lease schedule (USD in thousands, except per share)\nPier | Rent | Change (%)\nLake | 4 | 9", "column 3 only: %"),
+    ("Table 1 (USD in millions, except ratios)\n| Metric | Value |\n|---|---|\n| EPS | 1.22 |", ""),
+    ("Rent (in millions)\nFleet | Price\nBlue | 72", ""),
+    ("Other costs (in thousands)\nFleet | Price\nRed | 3", ""),
+    (f"{PORT}\nRevenue (in millions)\nOther expenses\nAmounts in thousands", "column 2 only: in millions"),
+    ("Item | Date 1 | Date 2\n |  | (in thousands)\nRent | 3 | 4", ""),
 ])
-def test_a_new_caption_ends_the_notes_for_the_previous_table(caption):
-    [(_, _, note)] = table_units(f"Port | Revenue (USD)\nLake | 4\n\n{caption}")
-    assert note == "column 2 only: USD"
-
-
-def test_a_translated_caption_does_not_supply_a_currency():
-    assert not table_units("Port | Revenue\nLake | 4\n\nTabla 2. Ventas (EUR)")
-
-
-def test_a_caption_ends_the_previous_notes_without_discarding_them():
-    [(_, _, note)] = table_units(f"{ROWS}\nAmounts in thousands\nTable 2. Costs\nAmounts in millions")
-    assert note == "in thousands"
-
-
-def test_a_note_naming_a_heading_does_not_apply_to_other_columns():
-    [(_, _, note)] = table_units("Port | Revenue | Staff\nLake | 4 | 12\nRevenue (in millions)")
-    assert note == "column 2 only: in millions"
+def test_scope_of_table_notes(text, expected):
+    assert [note for _, _, note in table_units(text)] == ([expected] if expected else [])
 
 
 async def port_evidence(tmp_path, monkeypatch, count, question, size=1614):
@@ -292,11 +310,6 @@ async def test_all_eighty_fees_fit_with_shorter_chunk_ids(tmp_path, monkeypatch)
         assert f"port {i} is {1000 + i} euros." in source
 
 
-def test_a_heading_can_stand_between_a_table_and_its_unit():
-    [(_, _, note)] = table_units(f"{ROWS}\n\nBALANCE SHEET DATA\n\n(In thousands)")
-    assert note == "In thousands"
-
-
 @pytest.mark.parametrize(("header", "expected"), [
     ("Port | Revenue (USD) | Staff", "column 2 only: in millions, column 2 only: USD"),
     (" | Revenue | Staff", "column 2 only: in millions"),
@@ -326,19 +339,9 @@ def test_the_second_header_row_keeps_empty_cells_too():
     assert note == "column 2 only: USD, column 3 only: %"
 
 
-@pytest.mark.parametrize("section", [
-    "2. Expenses (in millions of euros)",
-    "2. Expenses\nAmounts in millions of euros",
-    "2. Expenses\nExpenses (in millions of euros)",
-])
-def test_a_numbered_section_starts_after_the_table(section):
-    [(_, _, note)] = table_units(f"Port | Revenue (USD)\nLake | 4\n{section}")
-    assert note == "column 2 only: USD"
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retry", [None, "success", "restore"])
-async def test_later_checks_see_the_passages_of_the_kept_draft(tmp_path, monkeypatch, retry):
+@pytest.mark.parametrize(("retry", "size"), [(None, 1053), (None, 1973), ("success", 1053), ("restore", 1053)])
+async def test_later_checks_see_the_passages_of_the_kept_draft(tmp_path, monkeypatch, retry, size):
     from app.core.evidence_contract import EvidenceContractResult
     from app.core.gatherer import EvidenceBundle, EvidenceChunk
     from app.core.providers import ProviderError
@@ -349,7 +352,7 @@ async def test_later_checks_see_the_passages_of_the_kept_draft(tmp_path, monkeyp
     app._config.retrieval.merge_adjacent_chunks = False
     app._config.retrieval.self_rag_critic = True
     fee = "The annual harbour lease fee is 1500 euros."
-    text = (FILLER * 12)[:1053 - len(fee) - 2] + ". " + fee
+    text = (FILLER * 24)[:size - len(fee) - 2] + ". " + fee
     first = app._retrieval._docs.add("Lease", text)
     extra = app._retrieval._docs.add("Renewal", "The renewal costs 470 euros.")
 
@@ -373,7 +376,7 @@ async def test_later_checks_see_the_passages_of_the_kept_draft(tmp_path, monkeyp
     app._provider = provider = Provider("The annual harbour lease fee is 1500 euros [99].")
     await app.answer("What is the annual harbour lease fee?")
     prompts = [call[-1]["content"] for call in provider.generator_calls()]
-    assert text in prompts[0]
+    assert fee in prompts[0] and (text in prompts[0]) == (size <= 1800)
     if retry:
         assert extra.text in prompts[1]
     kept = prompts[1 if retry == "success" else 0].split("information):\n")[1].split("\n\n### USER QUESTION")[0]

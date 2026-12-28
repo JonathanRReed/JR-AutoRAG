@@ -29,13 +29,7 @@ _UNIT = re.compile(
 )
 _HAS_SCALE = re.compile(rf"{_SCALE}|(?<![a-z])(?:bn|[mk])\b", re.I)
 _HAS_CURRENCY = re.compile(_CURRENCY, re.I)
-_COLUMN = re.compile(r"\b(?:cols?|columns?|only)\b", re.I)
-# A numbered caption can introduce a picture, with no rows to mark the new table.
-_CAPTION = re.compile(
-    r"""[>#"‘“'«「]|(?:table|exhibit|figure)\b|"""
-    r"(?!column\b)[^\W\d_]+(?:[\s.:#№-]*\d|\s+(?:[a-z]|[ivxlc]+)\b)", re.I,
-)
-_SECTION = re.compile(r"\d+(?:\.\d+)*[.):]\s+(.+)")
+_HEADING_CURRENCY = re.compile(rf"(?:\({_CURRENCY}\)|\[{_CURRENCY}\]|\s+{_CURRENCY})$", re.I)
 _ROW = re.compile(r"^[^\n]*[|\t][^\n]*", re.M)
 _NUMBER = re.compile(r"^[(+\-−$€£¥₹ ]*\d")
 _YEAR_LABEL = re.compile(r"\s*\d{4}\s*[(\[]")
@@ -56,30 +50,30 @@ def _starts_table(row: str, rule: str) -> bool:
     return _is_table_header_pair(row, rule) and all(cell.count("-") >= 3 for cell in _cells(rule))
 
 
-def _unit(label: str, *, header: bool) -> tuple[str, bool]:
-    """Return a complete declaration and whether it applies to the whole table."""
+def _unit(label: str, *, header: bool) -> tuple[str, str]:
+    """Return the unit and its subject. Only a general declaration has no subject."""
     label = label.strip(" *\r")
     if label.endswith(("...", "…")):
-        return "", False
+        return "", ""
     sentence_end = label.endswith((".", "?", "!"))
     label = label.removesuffix(":").removesuffix(".").strip()
     match = _UNIT.search(label)
     if not match or len(label) > 512 or "@" in label or "_REDACTED]" in label:
-        return "", False
+        return "", ""
     before = label[:match.start()].rstrip()
     if _PER.search(before):
-        return "", False  # "Cost per thousand" is a rate
+        return "", ""  # "Cost per thousand" is a rate
     after = label[match.end():].rstrip()
     before = _AMOUNTS_IN.sub(r"\1", before)
     if before.endswith(("(", "[")):
         closer = ")" if before.endswith("(") else "]"
         if not after.endswith(closer):
-            return "", False
+            return "", ""
         before, after = before[:-1].rstrip(), after[:-1].rstrip()
         if not header and before and sentence_end:
-            return "", False
+            return "", ""
     elif not header and before and not _DECLARATION.fullmatch(before):
-        return "", False
+        return "", ""
 
     # Retain every word of an exception. An incomplete or ambiguous tail invalidates the scale.
     if after:
@@ -89,9 +83,9 @@ def _unit(label: str, *, header: bool) -> tuple[str, bool]:
         if (not re.fullmatch(r"except\s+.+", exception, re.I)
                 or re.search(r"(?:[,;:]|\.\.\.|…|\b(?:and|or|for))$", exception, re.I)
                 or exception.count("(") != exception.count(")")):
-            return "", False
+            return "", ""
     unit = match.group() + after
-    return unit, not before or bool(_DECLARATION.fullmatch(before))
+    return unit, "" if _DECLARATION.fullmatch(before) else before.casefold()
 
 
 def _cells(row: str, width: int = 1) -> list[str]:
@@ -107,8 +101,8 @@ def _cells(row: str, width: int = 1) -> list[str]:
 
 
 def _spans_columns(cells: list[str]) -> bool:
-    """A lone label between blank cells may be centred across several columns."""
-    return not cells[0].strip() and not cells[-1].strip() and sum(bool(c.strip()) for c in cells) == 1
+    """A scale alone on a row may span several columns, even when aligned right."""
+    return len(cells) > 2 and not cells[0].strip() and sum(bool(c.strip()) for c in cells) == 1
 
 
 def _header_units(rows: list[str], first: list[str]) -> list[str]:
@@ -126,9 +120,9 @@ def _header_units(rows: list[str], first: list[str]) -> list[str]:
         for col, cell in enumerate(cells, 1):
             if _NUMBER.match(cell) and not _YEAR_LABEL.match(cell):
                 continue
-            value, general = _unit(cell, header=True)
+            value, subject = _unit(cell, header=True)
             if value:
-                notes.append(value if col == 1 and general else f"column {col} only: {value}")
+                notes.append(value if col == 1 and not subject else f"column {col} only: {value}")
     return notes
 
 
@@ -172,21 +166,19 @@ def contains_table(text: str) -> bool:
 
 
 def _caption_unit(line: str, headings: list[str] | None) -> str:
-    """A unit outside the grid must not lose a restriction to one column."""
-    unit, general = _unit(line, header=False)
-    if not unit or general:
+    """Apply a named scale only when every name identifies one column."""
+    unit, subject = _unit(line, header=False)
+    if not unit or not subject:
         return unit
-    if headings is None:
+    if not headings:
         return ""
-    subject = re.split(r"[([]", line, maxsplit=1)[0].strip(" *:").casefold()
     if match := re.fullmatch(r"column\s+(\d+)(?:\s+only)?", subject):
         column = int(match[1])
         return f"column {column} only: {unit}" if 1 <= column <= len(headings) else ""
-    if subject and subject in headings:
-        return f"column {headings.index(subject) + 1} only: {unit}" if headings.count(subject) == 1 else ""
-    if _COLUMN.search(line):
+    names = [subject] if subject in headings else re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", subject)
+    if any(not name or headings.count(name) != 1 for name in names):
         return ""
-    return unit
+    return ", ".join(f"column {headings.index(name) + 1} only: {unit}" for name in names)
 
 
 def _unit_below(text: str, start: int, end: int, headings: list[str] | None, *, last: bool, redact: Callable[[str], str]) -> str:
@@ -197,22 +189,14 @@ def _unit_below(text: str, start: int, end: int, headings: list[str] | None, *, 
     if start + 1024 < end:
         lines = lines[:-1]  # cut in the middle
     units = set()
-    lines = [line.strip() for line in lines if line.strip()]
-    for index, line in enumerate(lines):
-        label = line.lstrip("*_")
-        if _CAPTION.match(label):
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        # Read only consecutive declarations. Never search past a heading for a scale.
+        if len(line) > 512 or line[0].isdigit() or not (unit := _caption_unit(redact(line), headings)):
             break
-        if section := _SECTION.match(label):
-            # A numbered list item may introduce its own explicit declaration.
-            following = lines[index + 1].casefold() if index + 1 < len(lines) else ""
-            if following.startswith(section[1].casefold() + " ") and following.endswith(":"):
-                if unit := _caption_unit(redact(lines[index + 1]), headings):
-                    units.add(unit)
-            break
-        if len(line) <= 512 and (unit := _caption_unit(redact(line), headings)):
-            units.add(unit)
-        elif _COLUMN.match(line):
-            break
+        units.add(unit)
     return units.pop() if len(units) == 1 else ""
 
 
@@ -229,7 +213,7 @@ def _note(text: str, start: int, rows: list[str], redact: Callable[[str], str]) 
     headings = None
     headers = []
     if len(first) == width:
-        headings = [_UNIT.sub("", cell).strip(" *:()[]").casefold() for cell in first]
+        headings = [_HEADING_CURRENCY.sub("", cell.strip(" *:")).strip().casefold() for cell in first]
         headers = _header_units(rows, first)
     above = text[max(0, start - 1024):start].rstrip().split("\n")[-1]
     caption = ""
