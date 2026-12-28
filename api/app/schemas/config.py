@@ -388,6 +388,7 @@ class RetrievalDefaults(BaseModel):
     flare_generation: bool = True
     enforce_evidence_contract: bool = True
     use_llm_gate: bool = True
+    use_llm_evaluator: bool = True
     multi_resolution: bool = True
     recency_weight: float = 0.1
     recency_half_life_days: float = 90.0

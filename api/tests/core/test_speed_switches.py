@@ -178,3 +178,27 @@ async def test_use_llm_gate_switch_uses_rules_and_drops_gate_call(tmp_path, monk
     res_hi = await orch_hi.answer("hello")
     assert "gate" not in stub_hi.roles
     assert res_hi["metrics"]["mode"] == "direct_no_retrieval"
+
+
+@pytest.mark.asyncio
+async def test_use_llm_evaluator_switch_uses_rules_and_drops_evaluator_call(tmp_path, monkeypatch):
+    assert RetrievalDefaults().use_llm_evaluator is True
+
+    orch_default, stub_default, _ = _build_pipeline(tmp_path / "default", monkeypatch)
+    await orch_default.answer("When does Alpha service start on Monday?")
+    assert stub_default.roles == ["planner", "gate", "evaluator", "generation"]
+
+    orch_rules, stub_rules, _ = _build_pipeline(tmp_path / "rules", monkeypatch, use_llm_evaluator=False)
+    heuristic_calls = {"n": 0}
+    orig_heuristic = orch_rules._retrieval_evaluator.evaluate_heuristic
+
+    def spy_heuristic(query, chunks):
+        heuristic_calls["n"] += 1
+        return orig_heuristic(query, chunks)
+
+    monkeypatch.setattr(orch_rules._retrieval_evaluator, "evaluate_heuristic", spy_heuristic)
+
+    await orch_rules.answer("When does Alpha service start on Monday?")
+    assert stub_rules.roles == ["planner", "gate", "generation"]
+    assert len(stub_rules.calls) == len(stub_default.calls) - 1
+    assert heuristic_calls["n"] == 1
