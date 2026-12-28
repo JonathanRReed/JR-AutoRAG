@@ -313,6 +313,30 @@ async def test_a_second_price_is_not_taken_for_the_first(tmp_path, monkeypatch):
     assert "Annual rent at Lake is €913." in prompt.replace("€913.50", "")
 
 
+def test_table_rows_that_only_the_longer_text_shows_get_their_unit(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from app.core.documents import Document
+    from app.core.gatherer import EvidenceChunk
+    from app.core.orchestrator import _RequestRedactor
+    from app.core.source_screening import SourceScreener
+    from app.core.table_units import render_table_passages
+
+    head = "| Region | Sales (EUR millions) |\n|---|---|\n| West | 7 |\n"
+    part = "| North | 8 |\n| South | 9 |\n\n" + FILLER * 2 + "The harbour district sold best in spring."
+    text = head + part
+    chunk = EvidenceChunk("sales-1", "Sales", part, 1, doc_id="sales", start_char=len(head), end_char=len(text),
+                          novelty_text=part, preview_query="When did the harbour district sell best?")
+    app = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=False)
+    copies = [replace(chunk)]
+    passages, _, longer, candidates = app._format_uncompressed(copies, {chunk.id: chunk}, set(), 1800, _RequestRedactor(False))
+    assert "| North" not in passages[0]["body"] and not longer
+    shown = render_table_passages(passages, longer, copies, SourceScreener({"sales": Document("sales", "Sales", text, {})}),
+                                  "mark", datamark_unverified=False, redact=str, candidates=candidates)
+    assert "| North | 8 |" in shown
+    assert "millions" in shown
+
+
 @pytest.mark.asyncio
 async def test_a_retry_keeps_the_start_of_a_new_passage(tmp_path, monkeypatch):
     from test_screening_enforcement import ask, build_pipeline
@@ -334,19 +358,33 @@ async def test_a_retry_keeps_the_start_of_a_new_passage(tmp_path, monkeypatch):
     assert "847 euros" in prompts[-1]
 
 
-@pytest.mark.parametrize(("text", "excerpt", "found"), [
-    ("Rent is 913.50. Boats. Rent is 913.", "Rent is 913.", True),
-    ("Rent is 913.50. Boats.", "Rent is 913.", False),
-    ("Rent is 1,913 euros.", "913 euros.", False),
-    ("Rent is 913,500 euros.", "Rent is 913", False),
-    ("Rent is 913.50 a year.", "Rent is 913...", True),
-    ("B is here. A is here.", "A is here. … B is here.", False),
-    ("港の家賃です。年間913ユーロです。五月に払います。", "港の家賃です。 年間913ユーロです。", True),
-])
-def test_an_excerpt_counts_only_in_order_and_with_whole_numbers(text, excerpt, found):
-    from app.core.table_units import _contains
+@pytest.mark.parametrize("first", ["12 500", "12\u202f500", "12’500", "12٬500", "12.5", "112", "12", "12a"])
+def test_a_number_beyond_the_cut_is_missed_even_when_an_earlier_one_looks_like_it(first):
+    from app.core.table_units import _keeps
 
-    assert _contains(text, excerpt) is found
+    source = f"Passengers: {first}. {FILLER * 19}Passengers: 12"
+    assert not _keeps(source[:1800], source, "Passengers: 12")
+    assert _keeps(source, source, "Passengers: 12")
+
+
+def test_an_excerpt_joined_with_spaces_is_found_in_text_without_them():
+    from app.core.table_units import _keeps
+
+    source = "港の家賃です。年間913ユーロです。五月に払います。" + "倉庫は北にあります。" * 9
+    assert _keeps(source[:60], source, "港の家賃です。 年間913ユーロです。 … 五月に払います。")
+    assert not _keeps(source[:20], source, "五月に払います。")
+
+
+@pytest.mark.asyncio
+async def test_the_count_after_a_forecast_with_a_spaced_number_stays(tmp_path, monkeypatch):
+    from test_screening_enforcement import ask, build_pipeline
+
+    text = ("Lake airstrip. Opening day. The airport expects the following traffic in its first year:\nPassengers: 12 500. "
+            + FILLER * 19 + "Passengers: 12")
+    app, provider, _ = build_pipeline(tmp_path, monkeypatch, [("air", "Airstrip", text)], chunk_size=600, compression=False)
+    app._config.retrieval.chunk_size = 600
+    await ask(app, "How many passengers used Lake airstrip on opening day?")
+    assert "Passengers: 12" in provider.generator_calls()[0][-1]["content"].replace("12 500", "")
 
 
 def main_passages(app, query, chunks, merged, screener, render):

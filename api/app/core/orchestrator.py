@@ -618,7 +618,8 @@ class Orchestrator:
             elif joined:
                 passage["body"] = redactor.clip(chunk.snippet, max_merged_chars, "...")
             size = limit if joined else max(1800, limit)
-            candidates[index] = {**passage, "body": redactor.clip(originals[chunk.id].snippet, size, "...")}
+            source = originals[chunk.id].snippet
+            candidates[index] = {**passage, "body": redactor.clip(source, size, "..."), "source": redactor.text(source)}
         return passages, citations, longer, candidates
 
     def _untrusted_directive_policy(self) -> str:
@@ -1647,7 +1648,7 @@ class Orchestrator:
         report = current_screening_report()
         payload = {
             "comparison_refill_version": 3,
-            "passage_selection_version": 14,
+            "passage_selection_version": 15,
             "check_completed_claim": _CHECK_COMPLETED_CLAIM,
             "nli": semantic_evidence.model_revision(),
             "document_ids": document_ids or [],

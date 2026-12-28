@@ -252,25 +252,14 @@ def add_table_units(
 _NOTE = re.compile(r"\[Table units, context only: [^\n]*\]\n")
 
 
-def _contains(text: str, excerpt: str) -> bool:
-    """Find the excerpt's parts in order, as whole words and numbers. Only a cut end may stop inside one."""
-    at = 0
-    parts = [part.split() for part in excerpt.removesuffix("...").split(" … ")]
-    for number, words in enumerate(parts, 1):
-        if not words:
-            continue
-        pattern = r"(?<!\w)(?<!\d[.,])" if re.match(r"\w", words[0]) else ""
-        pattern += re.escape(words[0])
-        for left, right in zip(words, words[1:], strict=False):
-            # Chinese and Japanese put no space between sentences; the preview does.
-            pattern += (r"\s+" if re.search(r"\w$", left) and re.match(r"\w", right) else r"\s*") + re.escape(right)
-        if number < len(parts) or not excerpt.endswith("..."):
-            pattern += r"(?!(?<=\w)\w|(?<=[.,])\d|(?<=\d)[.,]\d)"
-        match = re.compile(pattern).search(text, at)
-        if match is None:
-            return False
-        at = match.end()
-    return True
+def _keeps(shown: str, source: str, excerpt: str) -> bool:
+    """Whether ``shown``, the start of ``source``, holds each part of the excerpt wherever the source has it.
+
+    A part may also occur inside another number or word. Counting every place means none of them can be the one lost.
+    """
+    shown, source = "".join(shown.split()), "".join(source.split())
+    parts = ("".join(part.split()) for part in excerpt.removesuffix("...").split(" … "))
+    return all(0 < source.count(part) == shown.count(part) for part in parts if part)
 
 
 def _expand_passages(chosen: list[dict], candidates: dict[int, dict], room: int, render: Callable[[list[dict]], str]) -> None:
@@ -285,7 +274,7 @@ def _expand_passages(chosen: list[dict], candidates: dict[int, dict], room: int,
         before, after = current["body"], candidate["body"]
         if not all(note in after for note in _NOTE.findall(before)):
             continue
-        if _contains(_NOTE.sub("", after), _NOTE.sub("", before)):
+        if _keeps(_NOTE.sub("", after).removesuffix("..."), candidate["source"], _NOTE.sub("", before)):
             chosen[index] = candidate
             room -= cost
 
@@ -311,9 +300,9 @@ def render_table_passages(
 
     if screener is not None:
         previews = [p.copy() for p in passages]
-        # Read the candidate in the same pass, only if its preview or longer copy supplied units.
-        annotated = (p for i, p in (candidates or {}).items() if _NOTE.search(longer.get(i, previews[i])["body"])
-                     or _NOTE.search(previews[i]["body"]))
+        # Read last, so the budget goes to the previews first. A longer text needs a table or a note already shown.
+        annotated = (p for i, p in (candidates or {}).items() if contains_table(p["body"])
+                     or _NOTE.search(longer.get(i, previews[i])["body"]) or _NOTE.search(previews[i]["body"]))
         add_table_units(chain(previews, longer.values(), annotated), chunks, screener, redact=redact)
         for index, preview in enumerate(previews):
             if preview == passages[index]:
