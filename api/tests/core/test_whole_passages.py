@@ -334,3 +334,65 @@ def test_the_second_header_row_keeps_empty_cells_too():
 def test_a_numbered_section_starts_after_the_table(section):
     [(_, _, note)] = table_units(f"Port | Revenue (USD)\nLake | 4\n{section}")
     assert note == "column 2 only: USD"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [None, "success", "restore"])
+async def test_later_checks_see_the_passages_of_the_kept_draft(tmp_path, monkeypatch, retry):
+    from app.core.evidence_contract import EvidenceContractResult
+    from app.core.gatherer import EvidenceBundle, EvidenceChunk
+    from app.core.providers import ProviderError
+    from test_screening_enforcement import RecordingProvider
+
+    app = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=bool(retry))
+    app._config.retrieval.compression = False
+    app._config.retrieval.merge_adjacent_chunks = False
+    app._config.retrieval.self_rag_critic = True
+    fee = "The annual harbour lease fee is 1500 euros."
+    text = (FILLER * 12)[:1053 - len(fee) - 2] + ". " + fee
+    first = app._retrieval._docs.add("Lease", text)
+    extra = app._retrieval._docs.add("Renewal", "The renewal costs 470 euros.")
+
+    async def gather(query, *args, **kwargs):
+        doc = extra if query == "renewal" else first
+        return EvidenceBundle([EvidenceChunk(doc.id, doc.title, doc.text, 1, doc_id=doc.id)], 1, 0, {})
+
+    def contract(answer, chunks):
+        return EvidenceContractResult([], [], 0.0, len(chunks) > 1, ["renewal"])
+
+    class Provider(RecordingProvider):
+        def _reply(self, messages):
+            if "### KNOWLEDGE BASE" in messages[-1]["content"] and retry == "restore" and len(self.generator_calls()) == 2:
+                raise ProviderError("Stopped")
+            if "citation repair" in messages[0]["content"]:
+                return "The annual harbour lease fee is 1500 euros [1]."
+            return super()._reply(messages)
+
+    monkeypatch.setattr(app._gatherer, "gather", gather)
+    monkeypatch.setattr(app._evidence_contract, "verify_answer", contract)
+    app._provider = provider = Provider("The annual harbour lease fee is 1500 euros [99].")
+    await app.answer("What is the annual harbour lease fee?")
+    prompts = [call[-1]["content"] for call in provider.generator_calls()]
+    assert text in prompts[0]
+    if retry:
+        assert extra.text in prompts[1]
+    kept = prompts[1 if retry == "success" else 0].split("information):\n")[1].split("\n\n### USER QUESTION")[0]
+    assert (extra.text in kept) == (retry == "success")
+    for role in ("citation repair", "precise quality evaluator"):
+        checks = [call[-1]["content"] for call in provider.calls if role in call[0]["content"]]
+        assert checks and kept in checks[0]
+
+
+@pytest.mark.asyncio
+async def test_an_unmerged_table_keeps_twice_the_chunk_size(tmp_path, monkeypatch):
+    from test_screening_enforcement import ask, build_pipeline
+
+    rows = "| Port | Annual fee |\n|---|---|\n" + "".join(f"| Pier {i} | {i} euros |\n" for i in range(85))
+    last = " | 815 euros |"
+    text = rows + "| " + "Lake".ljust(1998 - len(rows) - len(last) - 2) + last
+    assert len(text) == 1998
+    app, provider, _ = build_pipeline(tmp_path, monkeypatch, [("fees", "Fees", text)], chunk_size=1200,
+                                      compression=False, merge_adjacent_chunks=False)
+    app._config.retrieval.chunk_size = 1200
+    await ask(app, "What is the annual fee?")
+    assert text in provider.generator_calls()[0][-1]["content"]

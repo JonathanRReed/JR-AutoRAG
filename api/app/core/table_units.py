@@ -152,6 +152,25 @@ def _blocks(text: str, start: int, end: int) -> Iterator[tuple[int, int, list[st
         yield start, end, rows
 
 
+def contains_table(text: str) -> bool:
+    """Two aligned rows, or a Markdown header and its rule."""
+    if "|" not in text and "\t" not in text:
+        return False
+    for _, _, rows in _blocks(text, 0, len(text)):
+        if len(rows) < 2:
+            continue
+        if _is_table_header_pair(*rows[:2]):
+            return True
+        head, data = map(_cells, rows[:2])
+        if len(head) < 2 or len(head) != len(data):
+            continue
+        if all(row.strip().startswith("|") and row.strip().endswith("|") for row in rows[:2]):
+            return True
+        if any(_NUMBER.match(cell.strip()) for cell in data):
+            return True
+    return False
+
+
 def _caption_unit(line: str, headings: list[str] | None) -> str:
     """A unit outside the grid must not lose a restriction to one column."""
     unit, general = _unit(line, header=False)
