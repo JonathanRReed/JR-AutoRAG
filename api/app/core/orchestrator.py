@@ -131,6 +131,7 @@ from .uncertainty_monitor import (
     compute_evidence_coverage,
     tokenize_evidence_terms,
 )
+from .words import split_sentences
 
 logger = logging.getLogger("autorag.pipeline")
 
@@ -210,77 +211,52 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
     )
 
 
-_CITATION_MARK_RE = re.compile(r"\[\s*\d[\d\s,;–-]*\]")
-_REFUSAL_PREAMBLE_RE = re.compile(
-    r"^(?:(?:i['’]m|i\s+am)\s+sorry,?\s+|sorry,?\s+)?(?:(?:based on|according to|from)\s+(?:the\s+)?(?:provided|retrieved|available|given)?\s*"
-    r"(?:passages?|context|documents?|sources?|text|knowledge base|excerpts?),?\s+)*",
+# The answer prompt asks a refusal to start with "I cannot answer" and to name what is missing.
+_APOLOGY_RE = re.compile(r"^(?:i'm |i am )?sorry, (?:but )?", re.IGNORECASE)
+_REFUSAL_OPENING_RE = re.compile(r"i (?:cannot|can't|can not) answer\b", re.IGNORECASE)
+_NOTHING_FOUND_RE = re.compile(
+    r"(?:the )?(?:(?:provided|retrieved|available|given) )?(?:passages?|context|documents?|sources?|text|excerpts?) (?:do|does) not "
+    r"(?:contain|mention|include|provide|state|specify|say|give|list|name|describe|explain|identify)\b",
     re.IGNORECASE,
 )
-# "... because the information is not available": a reason that itself says nothing about the subject.
-_REFUSAL_REASON_RE = re.compile(
-    r",?\s+(?:because|since|as)\s+(?:(?:the\s+)?(?:(?:provided|retrieved|available|given)\s+)?"
-    r"(?:passages?|context|documents?|sources?|text|knowledge base|excerpts?)\s+(?:do|does)\s+not\s+"
-    r"(?:contain|mention|include|provide|state|specify)\b[^,:;]*$|"
-    r"(?:the|this|that|it)\b(?:\s+(?:answer|information|detail|topic))?\s+(?:is|was)\s+not\s+"
-    r"(?:available|mentioned|provided|contained|stated|included|specified|given|present)"
-    r"(?:\s+in\s+the\s+(?:(?:provided|retrieved|available|given|current)\s+)?"
-    r"(?:passages?|context|documents?|sources?|text|knowledge base|excerpts?))?[.!]*$)",
+_NOT_AVAILABLE_RE = re.compile(
+    r" because (?:the|this|that) (?:answer|information|detail) is not "
+    r"(?:available|mentioned|provided|contained|stated|included)(?: in the (?:[a-z]+ ){0,3}[a-z]+)?$",
     re.IGNORECASE,
 )
-# The answer prompt asks for this opening, alone in its sentence. What follows explains the refusal.
-_REFUSAL_OPENING_RE = re.compile(
-    r"^(?:(?:(?:i['’]m|i\s+am)\s+)?sorry,?\s+)?(?:but\s+)?i\s+(?:cannot|can['’]t|can not)\s+answer(?:\s+(?:this|that|the|your))?(?:\s+question)?[.!]*$",
-    re.IGNORECASE,
-)
-_REFUSAL_PIVOT_RE = re.compile(
-    r"(?:[:;]|,\s+(?:and|so|as|which|who|where)\b|"
-    r"\b(?:but|however|although|though|yet|instead|whereas|while|except|because|since|nevertheless|nonetheless|"
-    r"pero|sin\s+embargo|aunque|mais|cependant|toutefois|aber|jedoch|allerdings|mas|por[eé]m|ma|maar|echter)\b)",
-    re.IGNORECASE,
-)
-_REFUSAL_SENTENCE_RE = re.compile(
-    r"^(?:"
-    r"i\s+(?:cannot|can['’]t|can not)\s+(?:answer|determine|confirm|verify|find|provide|tell|say)\b"
-    r"|i(?:['’]m|\s+am)\s+unable\s+to\s+(?:answer|determine|confirm|verify|find|provide)\b"
-    r"|i\s+(?:do\s+not|don['’]t)\s+(?:know|have\s+(?:(?:enough|sufficient|any|the)\s+)?(?:information|context|details?))\b"
-    r"|(?:the\s+)?(?:provided|retrieved|available|given)?\s*"
-    r"(?:passages?|context|documents?|sources?|text|knowledge base|excerpts?)\s+"
-    r"(?:do|does)\s+not\s+(?:contain|mention|include|provide|state|specify|answer|have|support)\b"
-    r"|there\s+is\s+(?:no|not\s+enough|insufficient)\s+(?:information|mention|context)\b"
-    r"|(?:no|not\s+enough|insufficient)\s+information\b"
-    r"|no\s+(?:puedo\s+responder|s[eé]|hay\s+(?:suficiente\s+)?informaci[oó]n)\b"
-    r"|je\s+ne\s+(?:peux\s+pas\s+r[eé]pondre|sais\s+pas)\b"
-    r"|ich\s+(?:kann\s+(?:diese\s+frage\s+)?nicht\s+beantworten|wei[sß]\s+(?:es\s+)?nicht)\b"
-    r"|n[aã]o\s+(?:posso\s+responder|sei)\b"
-    r"|non\s+(?:posso\s+rispondere|so)\b"
-    r"|ik\s+(?:kan\s+(?:deze\s+vraag\s+)?niet\s+beantwoorden|weet\s+(?:het\s+)?niet)\b"
-    r")",
+_ADDS_SOMETHING_RE = re.compile(
+    r"[:;(]|, (?:as|where|which|who)\b|\b(?:and|but|however|although|though|yet|instead|whereas|while|except|because|since|so)\b",
     re.IGNORECASE,
 )
 
 
-def _is_refusal(answer: str) -> bool:
-    """True when the reply opens with the refusal the prompt asks for, or when every sentence only refuses."""
-    text = (answer or "").strip()
-    sentences = [
-        part.strip(" \t\r\n*_#>-'\"“‘”’")
-        for part in re.split(r"(?<=[.!?])\s+|\n+", text)
-        if part.strip(" \t\r\n*_#>-'\"“‘”’")
-    ]
-    if not sentences:
+def _only_says_nothing_found(claim: str) -> bool:
+    """True for a short sentence that refuses or says what the passages lack, and adds nothing else."""
+    text = " ".join(claim.replace("’", "'").split()).strip("*_ ").rstrip(".!")
+    if len(text) > 300:
         return False
-    if _REFUSAL_OPENING_RE.match(_REFUSAL_REASON_RE.sub("", sentences[0])):
-        return True
-    if _CITATION_MARK_RE.search(text):
-        return False
-    for sentence in sentences:
-        sentence = _REFUSAL_REASON_RE.sub("", sentence)
-        if _REFUSAL_PIVOT_RE.search(sentence):
-            return False
-        candidate = _REFUSAL_PREAMBLE_RE.sub("", sentence)
-        if not _REFUSAL_SENTENCE_RE.match(candidate):
-            return False
-    return True
+    text = _APOLOGY_RE.sub("", text, count=1)
+    refusal, _, reason = _NOT_AVAILABLE_RE.sub("", text).partition(" because ")
+    return (
+        bool(_REFUSAL_OPENING_RE.match(refusal) or _NOTHING_FOUND_RE.match(refusal))
+        and (not reason or bool(_NOTHING_FOUND_RE.match(reason)))
+        and not _ADDS_SOMETHING_RE.search(f"{refusal} {reason}")
+    )
+
+
+def _refusal_fails_only_as_refusal(answer: str, supported_claims: set[str]) -> bool:
+    """True when the reply opens with the refusal the prompt asks for and nothing but the refusal lacks support.
+
+    "I cannot answer" and "the passages do not state X" never have a supporting passage, so the check
+    always fails them. Any other sentence without support is about the subject and still needs the retry.
+    """
+    start = " ".join(answer[:200].replace("’", "'").split()).lstrip("*_ ")
+    return bool(_REFUSAL_OPENING_RE.match(_APOLOGY_RE.sub("", start, count=1))) and all(
+        sentence.strip() in supported_claims or _only_says_nothing_found(sentence)
+        for sentence in split_sentences(answer)
+        if sentence.strip()
+    )
+
 
 # The delete generation (``Orchestrator.derived_generation``) a request started
 # under. When a delete moves it, what the request saves afterwards keeps no answer.
@@ -4210,7 +4186,9 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                 record_step(self._make_step(contract_step_name, contract_start, contract_start_time, contract_details))
                 if contract_result.pass_threshold or contract_retries >= max_evidence_contract_retries:
                     break
-                if skip_contract_retry_on_refusal and _is_refusal(answer):
+                if skip_contract_retry_on_refusal and _refusal_fails_only_as_refusal(
+                    answer, {check.claim for check in contract_result.verified_claims if check.supported}
+                ):
                     break
                 suggestions = [s for s in contract_result.suggested_retrievals if s][:3]
                 if not suggestions:

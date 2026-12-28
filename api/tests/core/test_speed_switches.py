@@ -491,35 +491,38 @@ async def test_think_in_answer_switch_covers_draft_direct_and_flare_full_not_rew
 async def test_skip_contract_retry_on_refusal_whole_refusal_and_finding_2_counterexample(tmp_path, monkeypatch):
     assert RetrievalDefaults().skip_contract_retry_on_refusal is False
 
-    from app.core.orchestrator import _is_refusal
+    from app.core.orchestrator import _refusal_fails_only_as_refusal
 
-    # Direct unit checks on refusal rule boundaries.
-    assert _is_refusal("I don't know.") is True
-    assert _is_refusal("I do not know based on the provided passages.") is True
-    assert _is_refusal("I cannot answer that. The provided passages do not mention it.") is True
-    assert _is_refusal("No puedo responder porque los pasajes no mencionan el precio.") is True
-    for whole in (
-        "I'm sorry, I can't answer that question.",
-        "I don't have enough context to answer that question.",
+    fact = "The passages say the bridge opened in 1931 [1]."
+    for refusal in (
+        "I cannot answer.",
+        "I can’t answer that question.",
+        "I'm sorry, but I cannot answer this question.",
         "I cannot answer this question because the information is not available in the current knowledge base.",
-        "The passages do not state when the bridge was built.",
-        "I cannot answer. The passages do not state who built it.\n\nThey do say it opened in 1931 [1].",
+        "I cannot answer because the provided passages do not mention the price.",
+        "**I cannot answer.** The passages do not state when the bridge was built.",
+        f"I cannot answer. The passages do not state who built it. {fact}",
     ):
-        assert _is_refusal(whole) is True, whole
-    for informs in (
-        "I cannot confirm the price since Alpha service moved to Tuesday mornings last winter.",
+        assert _refusal_fails_only_as_refusal(refusal, {fact}) is True, refusal
+    for needs_retry in (
+        "",
+        fact,
+        f"I cannot answer. The passages do not state who built it. {fact.replace('1931', '1950')}",
+        "I cannot answer. Alpha costs 999 dollars.",
+        "I cannot answer. The passages do not state the price and Alpha costs 999 dollars.",
+        "I cannot answer because the passages do not mention the price and Alpha costs 999 dollars.",
         "I cannot answer this because Alpha service moved to Tuesday.",
+        "I cannot answer this since Alpha service moved to Tuesday.",
         "I cannot answer the price, but Alpha service starts at 09:30.",
+        "I cannot answer the price; it is 999 dollars.",
         "I cannot confirm the price, which rose to 40 dollars.",
         "There is no evidence of damage.",
-        "The passages do not state the price [1, 2].",
+        "The source does not support HTTP/3.",
+        '"I cannot answer." That was the reply of the witness.',
+        "No puedo responder porque Alpha cuesta 999 dólares.",
+        "I cannot answer. The passages do not state " + "x " * 50_000,
     ):
-        assert _is_refusal(informs) is False, informs
-    # Finding 2 counterexample and other non-whole-refusal cases must NOT be skipped.
-    assert _is_refusal("The passages do not state the price, but Alpha service starts at 09:30.") is False
-    assert _is_refusal("The passages do not state the price. Alpha service starts at 09:30.") is False
-    assert _is_refusal("The passages do not state the price [1].") is False
-    assert _is_refusal("No puedo responder el precio, pero Alpha abre a las 09:30.") is False
+        assert _refusal_fails_only_as_refusal(needs_retry, {fact}) is False, needs_retry[:80]
 
     # End-to-end: whole refusal skips retries when switch is True, runs retries by default.
     refusal_text = (
@@ -536,8 +539,7 @@ async def test_skip_contract_retry_on_refusal_whole_refusal_and_finding_2_counte
 
     for name, text in (
         ("cannot", refusal_text),
-        ("idk_short", "I don't know."),
-        ("idk_long", "I do not know based on the provided passages."),
+        ("short", "I cannot answer that question."),
     ):
         orch_skip, stub_skip, _ = _build_pipeline(
             tmp_path / name,
