@@ -136,6 +136,11 @@ def _compound(inside: str, after: str) -> re.Pattern[str]:
     return re.compile(rf"(?<!\w){letter}(?:[{re.escape(inside)}]{letter})*" + (f"{re.escape(after)}?" if after else ""))
 
 
+def original_words(text: str) -> list[str]:
+    """Keep case, vowel signs and punctuation inside names."""
+    return _compound("'’‐‑-", "").findall(text)
+
+
 def words_and_values(text: str, inside: str, after: str = "", shortest: int = 3) -> set[str]:
     """The words, and whole values such as "2024-05-01", "v2.1" and "50%", with the signs that may stand in or after one."""
     found: set[str] = set()

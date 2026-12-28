@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .citation_verifier import CitationVerifier
-from .words import Nots, content_words, count_words, find_nots, is_other_alphabet, plain_numbers, split_sentences
+from .words import Nots, content_words, count_words, find_nots, is_other_alphabet, original_words, plain_numbers, split_sentences
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -82,8 +82,6 @@ class EvidenceContract:
         r"\b(?:not|no|never|without|cannot|can't|won't|isn't|aren't|doesn't|didn't)\b",
         re.IGNORECASE,
     )
-
-    _NAME_RE = re.compile(r"[^\W_]+")
 
     def __init__(self, min_coverage: float = 0.7, min_overlap: float = 0.3):
         """Initialize evidence contract.
@@ -279,10 +277,11 @@ class EvidenceContract:
         """
         for _, marker in self._citation_verifier.extract_citations(answer):
             answer = answer.replace(marker, " ")
-        known = {word.casefold() for word in self._NAME_RE.findall(question)} | self.STOPWORDS
-        shown = {word for chunk in chunks for word in self._NAME_RE.findall(chunk.snippet)}
-        names = [word for word in dict.fromkeys(self._NAME_RE.findall(answer))
-                 if len(word) > 2 and word[0].isupper() and word in shown and word.casefold() not in known]
+        known = {word.casefold() for word in original_words(question)} | self.STOPWORDS
+        shown = {word for chunk in chunks for word in original_words(chunk.snippet)}
+        names = [word for word in dict.fromkeys(original_words(answer))
+                 if len(word) >= 2 and word in shown and word.casefold() not in known
+                 and (word[0].isupper() or (word[0].isalpha() and word.lower() == word.upper()))]
         return f"{question} {' '.join(names[:8])}" if names else ""
 
     def _generate_retrieval_suggestions(
