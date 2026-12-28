@@ -26,22 +26,17 @@ _UNIT = re.compile(
     rf"{_CURRENCY}(?:\s*(?:(?:in\s+)?{_SCALE}|(?:bn|[mk])\b))?|\b(?:in\s+)?{_SCALE}(?:\s+of\s+{_CURRENCY})?|%|\bpercent(?:age)?\b",
     re.I,
 )
-_HAS_SCALE = re.compile(rf"{_SCALE}|(?<![a-z])(?:bn|[mk])\b", re.I)
-_HAS_CURRENCY = re.compile(_CURRENCY, re.I)
-_HEADING_CURRENCY = re.compile(rf"(?:\({_CURRENCY}\)|\[{_CURRENCY}\]|\s+{_CURRENCY})$", re.I)
 _ROW = re.compile(r"^[^\n]*[|\t][^\n]*", re.M)
 _NUMBER = re.compile(r"^[(+\-−$€£¥₹ ]*\d")
 _YEAR_LABEL = re.compile(r"\s*\d{4}\s*[(\[]")
 _PER = re.compile(r"(?:\b(?:per|each|every)|/)\s*(?:an?\b|one\b|[\d.,]+)?$", re.I)
-_DECLARATION = re.compile(r"(?:(all|tabular)\s+)?((?:amount|figure|value|unit)s?)(?:\s+are)?(?:\s+in)?\s*:?", re.I)
-_AMOUNTS_IN = re.compile(rf"[(\[]\s*({_DECLARATION.pattern})$", re.I)
+_DECLARATION = re.compile(r"(?:(?:all|tabular)\s+)?(?:amounts|figures|values|units)(?:\s+are)?(?:\s+in)?\s*:?", re.I)
 
 
-# How far above and below a passage the unit of its table is looked for, and how much text one question may read for that.
+# How far above a passage the heading of its table is looked for, and how much text one question may read for that.
 _REACH = 50_000
 _BUDGET = 1_000_000
 _MAX_ROW = 10_000
-_EVIDENCE_LIMIT = 12_000
 
 
 def _starts_table(row: str, rule: str) -> bool:
@@ -49,32 +44,29 @@ def _starts_table(row: str, rule: str) -> bool:
     return _is_table_header_pair(row, rule) and all(cell.count("-") >= 3 for cell in _cells(rule))
 
 
-def _unit(label: str, *, header: bool) -> tuple[str, str]:
-    """Keep the subject until we know which column headings it matches."""
+def _unit(label: str, *, header: bool) -> tuple[str, bool]:
+    """Return a complete declaration and whether it applies to the whole table."""
     label = label.strip(" *\r")
     if label.endswith(("...", "…")):
-        return "", ""
+        return "", False
     sentence_end = label.endswith((".", "?", "!"))
     label = label.removesuffix(":").removesuffix(".").strip()
     match = _UNIT.search(label)
     if not match or len(label) > 512 or "@" in label or "_REDACTED]" in label:
-        return "", ""
+        return "", False
     before = label[:match.start()].rstrip()
     if _PER.search(before):
-        return "", ""  # "Cost per thousand" is a rate
+        return "", False  # "Cost per thousand" is a rate
     after = label[match.end():].rstrip()
-    declaration = _AMOUNTS_IN.search(before)
-    if declaration:
-        before = before[:declaration.start(1)].rstrip()
     if before.endswith(("(", "[")):
         closer = ")" if before.endswith("(") else "]"
         if not after.endswith(closer):
-            return "", ""
+            return "", False
         before, after = before[:-1].rstrip(), after[:-1].rstrip()
         if not header and before and sentence_end:
-            return "", ""
+            return "", False
     elif not header and before and not _DECLARATION.fullmatch(before):
-        return "", ""
+        return "", False
 
     # Retain every word of an exception. An incomplete or ambiguous tail invalidates the scale.
     if after:
@@ -84,52 +76,36 @@ def _unit(label: str, *, header: bool) -> tuple[str, str]:
         if (not re.fullmatch(r"except\s+.+", exception, re.I)
                 or re.search(r"(?:[,;:]|\.\.\.|…|\b(?:and|or|for))$", exception, re.I)
                 or exception.count("(") != exception.count(")")):
-            return "", ""
+            return "", False
     unit = match.group() + after
-    if declaration and not before:
-        before = declaration[1]
-    return unit, before.casefold()
+    return unit, not before or bool(_DECLARATION.fullmatch(before))
 
 
-def _cells(row: str, width: int = 1) -> list[str]:
-    if "|" not in row:
-        return row.split("\t")
-    # Remove borders only when there are more cells than the table has columns.
-    cells = row.strip(" \r").split("|")
-    if not cells[-1] and len(cells) > width:
-        cells.pop()
-    if not cells[0] and len(cells) > width:
-        cells.pop(0)
-    return cells
+def _cells(row: str) -> list[str]:
+    row = row.strip(" \r")
+    if "|" in row:
+        # Only the outer border is optional. Empty cells still occupy a column.
+        return row.removeprefix("|").removesuffix("|").split("|")
+    return row.split("\t")
 
 
-def _spans_columns(cells: list[str]) -> bool:
-    """A scale alone on a row may span several columns, even when aligned right."""
-    return len(cells) > 2 and not cells[0].strip() and sum(bool(c.strip()) for c in cells) == 1
-
-
-def _header_units(rows: list[str], first: list[str]) -> tuple[list[str], list[str]]:
-    headings = [_HEADING_CURRENCY.sub("", cell.strip(" *:")).strip().casefold() for cell in first]
+def _header_units(rows: list[str]) -> list[str]:
     notes = []
     for index, row in enumerate(rows):
         if index and _is_table_header_pair(rows[index - 1], row) and (index == 1 or _starts_table(rows[index - 1], row)):
             break
-        cells = _cells(row, len(first)) if index else first
+        cells = _cells(row)
         if index and cells[0].strip() and not _unit(cells[0], header=False)[0]:
             break
         if index and any(re.search(r"\d", cell) and not _YEAR_LABEL.match(cell) for cell in cells):
             break
-        if _spans_columns(cells):
-            continue
         for col, cell in enumerate(cells, 1):
             if _NUMBER.match(cell) and not _YEAR_LABEL.match(cell):
                 continue
-            value, subject = _unit(cell, header=True)
+            value, general = _unit(cell, header=True)
             if value:
-                if not index and (match := _DECLARATION.fullmatch(subject)) and not match[1]:
-                    headings[col - 1] = match[2]
-                notes.append((value, subject, col))
-    return [_scoped_unit(value, subject, headings, col) for value, subject, col in notes], headings
+                notes.append(value if col == 1 and general else f"column {col} only: {value}")
+    return notes
 
 
 def _blocks(text: str, start: int, end: int) -> Iterator[tuple[int, int, list[str]]]:
@@ -171,77 +147,15 @@ def contains_table(text: str) -> bool:
     return False
 
 
-def _caption_unit(line: str, headings: list[str] | None) -> str:
-    return _scoped_unit(*_unit(line, header=False), headings)
-
-
-def _scoped_unit(unit: str, subject: str, headings: list[str] | None, col: int | None = None) -> str:
-    """Apply a named scale only when every name identifies one column."""
-    if match := _DECLARATION.fullmatch(subject):
-        if not match[1]:
-            if not headings:
-                return ""
-            if col and not _HAS_SCALE.search(unit):
-                return f"column {col} only: {unit}"
-            singular = match[2].removesuffix("s")
-            columns = [i for i, name in enumerate(headings, 1) if name in (singular, singular + "s")]
-            if columns:
-                return f"column {columns[0]} only: {unit}" if len(columns) == 1 else ""
-        if match[1] or match[2].endswith("s"):
-            subject = ""
-    if col is not None:
-        return unit if col == 1 and not subject else f"column {col} only: {unit}"
-    if not unit or not subject:
-        return unit
-    if not headings:
+def _note(text: str, start: int, rows: list[str], redact: Callable[[str], str]) -> str:
+    if len(rows) < 2 or max(map(len, rows)) > _MAX_ROW:
         return ""
-    if match := re.fullmatch(r"column\s+(\d+)(?:\s+only)?", subject):
-        column = int(match[1])
-        return f"column {column} only: {unit}" if 1 <= column <= len(headings) else ""
-    names = [subject] if subject in headings else re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", subject)
-    if any(not name or headings.count(name) != 1 for name in names):
-        return ""
-    return ", ".join(f"column {headings.index(name) + 1} only: {unit}" for name in names)
-
-
-def _unit_below(text: str, start: int, end: int, headings: list[str] | None, *, last: bool, redact: Callable[[str], str]) -> str:
-    """A unit declared under a table. Right before another table it may belong to that one, so nothing is taken."""
-    if not last and end <= start + 1024:
-        return ""
-    lines = text[start:min(end, start + 1024)].split("\n")
-    if start + 1024 < end:
-        lines = lines[:-1]  # cut in the middle
-    units = set()
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        # Read only consecutive declarations. Never search past a heading for a scale.
-        if len(line) > 512 or line[0].isdigit() or not (unit := _caption_unit(redact(line), headings)):
-            break
-        units.add(unit)
-    return units.pop() if len(units) == 1 else ""
-
-
-def _note(text: str, start: int, rows: list[str], redact: Callable[[str], str]) -> tuple[str, list[str] | None]:
-    rows = [redact(row) for row in rows]
-    pipes = rows[0].count("|")
-    if pipes and all(row.count("|") == pipes for row in rows):
-        left = all(row.lstrip().startswith("|") for row in rows)
-        right = all(row.rstrip().endswith("|") for row in rows)
-        width = max(1, pipes + 1 - left - right)
-    else:
-        width = max(len(_cells(row)) for row in rows)
-    first = _cells(rows[0], width)
-    headings = None
-    headers = []
-    if len(first) == width:
-        headers, headings = _header_units(rows, first)
     above = text[max(0, start - 1024):start].rstrip().split("\n")[-1]
     caption = ""
     if "|" not in above and "\t" not in above and len(above) <= 512:
-        caption = _caption_unit(redact(above), headings)
-    return ", ".join(dict.fromkeys(filter(None, [caption, *headers]))), headings
+        caption, _ = _unit(redact(above), header=False)
+    headers = _header_units([redact(row) for row in rows])
+    return ", ".join(dict.fromkeys(filter(None, [caption, *headers])))
 
 
 def table_units(
@@ -250,40 +164,27 @@ def table_units(
 ) -> list[tuple[int, int, str]]:
     """Ranges in the original text, with units read only from redacted headings.
 
-    ``around`` keeps to the tables that touch one passage and reads no more than ``_REACH`` above and below it.
+    ``around`` keeps to the tables that touch one passage and reads no more than ``_REACH`` above it.
     """
     first, last = around or (0, len(text))
     low = max(0, first - _REACH)
     if low:
         low = text.find("\n", low, first) + 1 or first
-    high = min(len(text), last + _REACH)
+    high = last
+    for _ in range(3):  # a heading row at the end of the passage needs the rows below it
+        line_end = text.find("\n", high, last + _REACH)
+        high = line_end + 1 if line_end >= 0 else min(len(text), last + _REACH)
     tables = []
     head: tuple[int, list[str]] | None = None
     note: str | None = None
-    blocks = list(_blocks(text, low, high))
-    for index, (start, end, rows) in enumerate(blocks):
+    for start, end, rows in _blocks(text, low, high):
         if not continuations or start not in continuations:
             # A table that is already running where the reading begins has its heading further up.
             head, note = (None if low and start == low else (start, rows)), None
         if head is None or start >= last or end <= first:
             continue
         if note is None:
-            note = ""
-            if len(head[1]) > 1 and max(map(len, head[1])) <= _MAX_ROW:
-                note, headings = _note(text, *head, redact)
-                if not _HAS_SCALE.search(note):
-                    # Later parts of the same long table stand between it and the text below.
-                    after = index + 1
-                    while after < len(blocks) and continuations and blocks[after][0] in continuations:
-                        after += 1
-                    final = after == len(blocks)
-                    below = _unit_below(text, blocks[after - 1][1], high if final else blocks[after][0], headings,
-                                        last=final and high == len(text), redact=redact)
-                    currency = _HAS_CURRENCY.search(note)
-                    other = _HAS_CURRENCY.search(below)
-                    conflict = currency and other and currency[0].casefold() != other[0].casefold()
-                    if not note or (_HAS_SCALE.search(below) and not conflict):
-                        note = ", ".join(filter(None, [below, note]))
+            note = _note(text, *head, redact)
         if note:
             tables.append((start, end, note))
     return tables
@@ -319,7 +220,7 @@ def add_table_units(
         # A preview and its longer copy share one reading.
         place = (chunk.doc_id, start, end)
         if place not in found:
-            cost = min(start, _REACH) + min(len(text), end + _REACH) - start
+            cost = min(start, _REACH) + end - start
             if cost > budget:
                 continue
             budget -= cost
@@ -350,8 +251,9 @@ def add_table_units(
 def render_table_passages(
     passages: list[dict], longer: dict[int, dict], chunks: list[EvidenceChunk], screener: SourceScreener | None,
     boundary: str, *, datamark_unverified: bool, redact: Callable[[str], str],
+    prose_previews: dict[int, str] | None = None,
 ) -> str:
-    """Keep every preview and label, then use any space left for units and longer passages."""
+    """Reserve previews, merged prose, unit notes and tables before adding extra text."""
     def render(block: list[dict]) -> str:
         return render_evidence_block(block, boundary, datamark_unverified=datamark_unverified)
 
@@ -360,28 +262,45 @@ def render_table_passages(
                 "chunk_id": redact(passage.get("chunk_id", ""))}
 
     chosen = [prompt(p) for p in passages]
-    base = render(chosen)
-    room = _EVIDENCE_LIMIT - len(base)
-    if room <= 0:
-        return base
+    room = 12_000 - len(render(chosen))
+    expand = room > 0
 
-    if screener is not None:
+    def fit(index: int, passage: dict) -> bool:
+        nonlocal room
+        candidate = prompt(passage)
+        if candidate == chosen[index]:
+            return True
+        cost = len(render([candidate])) - len(render([chosen[index]]))
+        if cost > max(room, 0):
+            return False
+        chosen[index] = candidate
+        room -= cost
+        return True
+
+    if expand and screener is not None:
         previews = [p.copy() for p in passages]
         add_table_units([*previews, *longer.values()], chunks, screener, redact=redact)
         for index, preview in enumerate(previews):
-            if preview == passages[index]:
-                continue
-            preview = prompt(preview)
-            cost = len(render([preview])) - len(render([chosen[index]]))
-            if cost <= room:
-                chosen[index] = preview
-                room -= cost
+            if preview != passages[index]:
+                fit(index, preview)
 
-    for index, full in longer.items():
-        full = prompt(full)
-        cost = len(render([full])) - len(render([chosen[index]]))
-        if cost > room:
-            continue
-        chosen[index] = full
-        room -= cost
-    return render(chosen) if chosen != passages else base
+    prose_previews = prose_previews or {}
+    if expand:
+        for index, full in longer.items():
+            if index not in prose_previews and not fit(index, full):
+                break
+
+    # A shorter excerpt can free space, but never trade away a row or its unit.
+    for index, preview in prose_previews.items():
+        passage = passages[index]
+        if chosen[index]["body"] == passage["body"] and "|" not in passage["body"] and "\t" not in passage["body"]:
+            fit(index, {**passage, "body": preview})
+
+    if expand:
+        for index, full in longer.items():
+            if tail := full.get("tail"):
+                if fit(index, {**full, "body": full["body"].removesuffix("...") + tail}):
+                    continue
+            if index not in prose_previews:
+                fit(index, full)
+    return render(chosen)

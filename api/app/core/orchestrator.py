@@ -624,6 +624,40 @@ class Orchestrator:
         """
         return max(SHOWN_LETTERS, table_length(self._config.retrieval.chunk_size)) if self._config else SHOWN_LETTERS
 
+    def _passage_options(
+        self, query: str, passages: list[dict], chunks: list[EvidenceChunk], merged: set[str],
+        max_merged_chars: int, redactor: _RequestRedactor,
+    ) -> tuple[dict[int, dict], dict[int, str]]:
+        """Keep merged prose in the base. Only the text before each tail can supply table notes."""
+        longer, previews = {}, {}
+        for index, (passage, chunk) in enumerate(zip(passages, chunks, strict=True)):
+            joined = chunk.id in merged
+            if len(chunk.snippet) > 200 and contains_table(chunk.snippet):
+                limit = max_merged_chars if joined else self._shown_letters()
+            elif joined:
+                passage["body"] = redactor.clip(chunk.snippet, max_merged_chars, "...")
+                continue
+            elif len(chunk.snippet) > 200:
+                limit = 200
+                # Filtering edits the snippet. Keep the original for expansion and verification.
+                excerpt = dataclasses.replace(chunk)
+                self._retrieval_evaluator.filter_relevant_sentences(query, [excerpt], redact=redactor.text)
+                previews[index] = redactor.clip(excerpt.snippet, limit, "...")
+            else:
+                continue
+
+            size = limit if joined else max(1800, limit)
+            body = redactor.clip(chunk.snippet, size, "...")
+            if index in previews and len(body) > size:
+                # A clipped prefix can omit the very sentence in the preview.
+                prefix = " ".join(body[:size].split())
+                parts = previews[index].removesuffix("...").split(" … ")
+                if any(" ".join(part.split()) not in prefix for part in parts):
+                    continue
+            full = body[:limit] + "..." if len(body) > limit else body
+            longer[index] = {**passage, "body": full, "tail": body[limit:] if size > limit else ""}
+        return longer, previews
+
     def _untrusted_directive_policy(self) -> str:
         retrieval_config = getattr(self._config, "retrieval", None)
         return getattr(retrieval_config, "untrusted_directive_policy", POLICY_WITHHOLD)
@@ -1652,7 +1686,7 @@ class Orchestrator:
         report = current_screening_report()
         payload = {
             "comparison_refill_version": 3,
-            "passage_selection_version": 8,
+            "passage_selection_version": 11,
             "contract_retry_version": _CONTRACT_RETRY_VERSION,
             "check_completed_claim": _CHECK_COMPLETED_CLAIM,
             "nli": semantic_evidence.model_revision(),
@@ -3594,6 +3628,7 @@ class Orchestrator:
             chunk_list = order_by_trust(self._source_screener.screen_chunks(chunk_list))
             chunk_by_id = {chunk.id: chunk for chunk in chunk_list}
             longer: dict[int, dict] = {}
+            previews: dict[int, str] = {}
             if compression_enabled and chunk_list:
                 compressed = self._compressor.compress(
                     chunk_list,
@@ -3614,29 +3649,9 @@ class Orchestrator:
                 passages, citation_payload = self._compressor.format_passages(
                     chunk_list, redact=redactor.text
                 )
-                # Reserve a question-matched excerpt for each hit. Filtering edits the
-                # snippet, so keep the originals for expansion and verification.
-                excerpts = [dataclasses.replace(c) for c in chunk_list if len(c.snippet) > 200]
-                self._retrieval_evaluator.filter_relevant_sentences(query, excerpts, redact=redactor.text)
-                previews = {c.id: redactor.clip(c.snippet, 200, "...") for c in excerpts}
-                table_limit = self._shown_letters()
-                for index, passage in enumerate(passages):
-                    chunk = chunk_by_id[passage["chunk_id"]]
-                    if chunk.id in previews:
-                        passage["body"] = previews[chunk.id]
-                        limit = 1800
-                        if chunk.id in merged_chunk_ids:
-                            limit = max_merged_chars
-                        elif table_limit > limit and contains_table(chunk.snippet):
-                            limit = table_limit
-                        body = redactor.clip(chunk.snippet, limit, "...")
-                        if len(body) > limit:
-                            # A clipped prefix can omit the very sentence in the preview.
-                            prefix = " ".join(body[:limit].split())
-                            parts = previews[chunk.id].removesuffix("...").split(" … ")
-                            if any(" ".join(part.split()) not in prefix for part in parts):
-                                continue
-                        longer[index] = {**passage, "body": body}
+                longer, previews = self._passage_options(
+                    query, passages, chunk_list, merged_chunk_ids, max_merged_chars, redactor
+                )
                 compression_details = {
                     "enabled": False,
                     "chunks_used": len(chunk_list),
@@ -3648,7 +3663,7 @@ class Orchestrator:
             ordered_chunks = numbered + [chunk for chunk in chunk_list if chunk.id not in numbered_ids]
             context_text = render_table_passages(
                 passages, longer, numbered, self._source_screener if self._provider is not None else None,
-                evidence_boundary, datamark_unverified=datamark_unverified, redact=redactor.text,
+                evidence_boundary, datamark_unverified=datamark_unverified, redact=redactor.text, prose_previews=previews,
             )
             trust_by_chunk = {chunk.id: chunk.trust_level for chunk in chunk_list}
             for citation in citation_payload:

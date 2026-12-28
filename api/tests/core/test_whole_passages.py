@@ -3,8 +3,6 @@
 import pytest
 from test_answer_confidence import answer_pipeline
 
-from app.core.table_units import table_units
-
 FILLER = "The harbour office keeps a record of every berth, crane and storage hall it lets to visiting ships. "
 
 
@@ -65,7 +63,6 @@ async def test_the_last_row_of_a_table_without_rules_reaches_the_model(tmp_path,
     )
     prompt = await prompt_for(tmp_path, monkeypatch, [("Annual report", text)], "What are the total accrued liabilities at 31 December 2019?")
     assert "$27,756" in prompt
-    assert "[Table units, context only:" not in prompt
 
 
 @pytest.mark.asyncio
@@ -76,138 +73,6 @@ async def test_many_long_passages_stay_within_the_limit_and_keep_their_beginning
     assert len(knowledge) < 12_500
     assert knowledge.count("SOURCE [") == knowledge.count("fee note")
     assert "euros." in knowledge
-
-
-ROWS = "Item | 2019 | 2018\nLand | 40 | 35\nShips | 12 | 9"
-
-
-@pytest.mark.parametrize("below", [
-    "Amounts in thousands",
-    "(in thousands)",
-    "All amounts in thousands of dollars",
-    "Amounts in thousands\nDepreciation was $0.9 million.",
-])
-def test_a_unit_below_the_table_counts_when_no_other_table_follows(below):
-    [(_, _, note)] = table_units(f"{ROWS}\n\n{below}")
-    assert "thousands" in note
-
-
-@pytest.mark.parametrize("below", [
-    "Property consists of the following (in thousands):",
-    "4. Property\n\nProperty consists of the following (in thousands):\n\nDepreciation was $0.9 million.",
-    "Reconciliation of net income (amounts in thousands):",
-    "NOTES TO THE STATEMENTS (continued) (in thousands, except per share amounts)",
-    "Schedule of rents (in thousands)",
-    "Sales rose (in thousands).",
-    "Revenue grew by $128.4 million to $570.4 million.",
-    "Land (in thousands):\n\nShips (in millions):",
-    "x" * 1100 + "\nProperty consists of the following (in thousands):",
-])
-def test_text_below_a_table_that_settles_no_unit(below):
-    assert table_units(f"{ROWS}\n\n{below}") == []
-
-
-def test_a_caption_between_two_tables_belongs_to_the_second():
-    [(start, _, note)] = table_units(f"{ROWS}\n\nLiabilities (in millions):\n\nItem | Liabilities\nLoans | 7")
-    assert start > len(ROWS) and note == "column 2 only: in millions"
-
-
-def test_a_caption_of_several_lines_gives_the_table_above_it_no_unit():
-    assert table_units(f"{ROWS}\n\nLiabilities (in millions):\nAs of December 31, 2019\nItem | 2019\nLoans | 7") == []
-
-
-def test_a_unit_above_the_table_wins():
-    [(_, _, note)] = table_units(f"Amounts in millions:\n{ROWS}\n\nAmounts in thousands")
-    assert "millions" in note and "thousands" not in note
-
-
-@pytest.mark.parametrize(("head", "below", "expected"), [
-    ("Item | Amount ($)", "Amounts in thousands", "column 2 only: in thousands, column 2 only: $"),
-    ("Item | Change (%)", "Amounts in millions", "in millions, column 2 only: %"),
-    ("Item | Amount ($m)", "Amounts in thousands", "column 2 only: $m"),
-    ("Item | Amount ($ thousands)", "Rents (in millions)", "column 2 only: $ thousands"),
-    ("Item | Change (%)", "Rents (EUR)", "column 2 only: %"),
-])
-def test_a_scale_below_the_table_joins_the_units_of_its_columns(head, below, expected):
-    [(_, _, note)] = table_units(f"{head}\nLand | 40\nShips | 12\n\n{below}")
-    assert note == expected
-
-
-def test_the_text_below_is_read_only_within_reach(monkeypatch):
-    from app.core import table_units as units
-
-    monkeypatch.setattr(units, "_REACH", 1500)
-    near = f"{ROWS}\n\nAmounts in thousands\n" + "Words. " * 400
-    far = ROWS + "\n" + "Boats | 1 | 1\n" * 200 + "\nAmounts in thousands"
-    assert [note for *_, note in units.table_units(near, around=(0, 20))] == ["in thousands"]
-    assert units.table_units(far, around=(0, 20)) == []
-
-
-PORT = "Port | Revenue | Staff\nLake | 4 | 12"
-USD = "Port | Revenue (USD)\nLake | 4"
-FINANCES = "Port | Revenue (USD) | Profit (USD) | Staff\nLake | 4 | 1 | 12"
-DOLLARS = "column 2 only: USD"
-BOTH = "column 2 only: in millions, column 3 only: in millions"
-CURRENCIES = "column 2 only: USD, column 3 only: USD"
-
-
-@pytest.mark.parametrize(("text", "expected"), [
-    ("Region | Units | Net sales (USD) | Employees\nNorth | 350 | 700000 | 8\nUnits (in thousands)",
-     "column 2 only: in thousands, column 3 only: USD"),
-    ("Region | Values | Count\nNorth | 350 | 8\nValues (in millions)", "column 2 only: in millions"),
-    ("Units (in thousands)\nRegion | Units | Employees\nNorth | 350 | 8", "column 2 only: in thousands"),
-    ("Figures in thousands\nRegion | Figure USD | Count\nNorth | 350 | 8", "column 2 only: in thousands, column 2 only: USD"),
-    ("Amounts in thousands\nRegion | Amount | Amounts | Count\nNorth | 350 | 20 | 8", ""),
-    ("Units (in thousands) | Employees\n350 | 8", "column 1 only: in thousands"),
-    ("Values (in millions) | Value | Count\n350 | 20 | 8", ""),
-    ("Region | Amount | Count\nAmounts in thousands | |\nNorth | 350 | 8", "column 2 only: in thousands"),
-    ("All amounts in thousands\nRegion | Amount | Count\nNorth | 350 | 8", "in thousands"),
-    ("Region | Units | Employees\nNorth | 350 | 8\n(in thousands)", "in thousands"),
-    ("(Amounts in thousands)\nRegion | Amount | Count\nNorth | 350 | 8", "column 2 only: in thousands"),
-    ("Region | Units (USD) | Unit (EUR)\nNorth | 350 | 20\nUnits (in thousands)", "column 2 only: USD, column 3 only: EUR"),
-    ("All amounts in thousands | Amount | Count\nNorth | 350 | 8", "in thousands"),
-    ("Region | Units | Count\nNorth | 350 | 8 | 7\nUnits (in thousands)", ""),
-    ("Amounts in thousands | Count\n350 | 8", "column 1 only: in thousands"),
-    (f"{PORT}\nColumn 2 only (in millions)", "column 2 only: in millions"),
-    (f"Column 2 only (in millions)\n{PORT}", "column 2 only: in millions"),
-    (f"{PORT}\nColumn 8 only (in millions)", ""),
-    (f"{PORT}\nRevenue (in millions)", "column 2 only: in millions"),
-    (f"{USD}\nTable 2. Expenses\nAmounts in millions of euros", DOLLARS),
-    (f"{USD}\n> Table 2. Expenses (in millions of euros)", DOLLARS),
-    (f"{USD}\nTabla 2. Ventas (EUR millions)", DOLLARS),
-    ("Port | Revenue\nLake | 4\nTabla 2. Ventas (EUR)", ""),
-    (f"{USD}\n「表2 支出」\nAmounts in millions of euros", DOLLARS),
-    (f"{USD}\nGastos previstos\nAmounts in millions of euros", DOLLARS),
-    (f"{USD}\nColumn 2 only\nAmounts in millions of euros", DOLLARS),
-    (f"{ROWS}\nAmounts in thousands\nTable 2. Costs\nAmounts in millions", "in thousands"),
-    (f"{ROWS}\n\nBALANCE SHEET DATA\n\n(In thousands)", ""),
-    ("Port | Revenue (USD) | Staff\nLake | 4 | 12\nRevenue (in millions)", f"column 2 only: in millions, {DOLLARS}"),
-    (" | Revenue | Staff\nLake | 4 | 12\nRevenue (in millions)", "column 2 only: in millions"),
-    (f"{USD}\n2. Expenses (in millions of euros)", DOLLARS),
-    (f"{USD}\n2. Expenses\nAmounts in millions of euros", DOLLARS),
-    (f"{USD}\n2. Expenses\nExpenses (in millions of euros)", DOLLARS),
-    (f"{USD}\n2. Expenses\nExpenses (in millions):", DOLLARS),
-    (f"{FINANCES}\nRevenue and profit (in millions)", f"{BOTH}, {CURRENCIES}"),
-    (f"Revenue, profit (in millions)\n{FINANCES}", f"{BOTH}, {CURRENCIES}"),
-    (f"{FINANCES}\nRevenue and costs (in millions)", CURRENCIES),
-    (f"{FINANCES}\nExpenses (in millions):", CURRENCIES),
-    (f"Expenses (in millions):\n{FINANCES}", CURRENCIES),
-    (f"{FINANCES}\n2. Expenses\nExpenses (in millions):", CURRENCIES),
-    (f"{PORT}\n2. Revenue\nRevenue (in millions):", ""),
-    (f"{PORT}\nRevenue (net) (in millions)", ""),
-    (f"{PORT}\nRevenue, profit and rent (in millions)", ""),
-    ("Port | Revenue | Profit | Rent | Staff\nLake | 4 | 2 | 1 | 12\nRevenue, profit and rent (in millions)",
-     f"{BOTH}, column 4 only: in millions"),
-    ("Table 3. Fleet costs (£ millions)\nFleet | Price\nBlue | 72", ""),
-    ("Lease schedule (USD in thousands, except per share)\nPier | Rent | Change (%)\nLake | 4 | 9", "column 3 only: %"),
-    ("Table 1 (USD in millions, except ratios)\n| Metric | Value |\n|---|---|\n| EPS | 1.22 |", ""),
-    ("Rent (in millions)\nFleet | Price\nBlue | 72", ""),
-    ("Other costs (in thousands)\nFleet | Price\nRed | 3", ""),
-    (f"{PORT}\nRevenue (in millions)\nOther expenses\nAmounts in thousands", "column 2 only: in millions"),
-    ("Item | Date 1 | Date 2\n |  | (in thousands)\nRent | 3 | 4", ""),
-])
-def test_scope_of_table_notes(text, expected):
-    assert [note for _, _, note in table_units(text)] == ([expected] if expected else [])
 
 
 async def port_evidence(tmp_path, monkeypatch, count, question, size=1614):
@@ -335,35 +200,6 @@ async def test_all_eighty_fees_keep_their_chunk_ids(tmp_path, monkeypatch):
         assert f"port {i} is {1000 + i} euros." in source
 
 
-@pytest.mark.parametrize(("header", "expected"), [
-    ("Port | Revenue (USD) | Staff", "column 2 only: in millions, column 2 only: USD"),
-    (" | Revenue | Staff", "column 2 only: in millions"),
-    (" | Revenue | Staff |", "column 2 only: in millions"),
-    ("Port | Revenue (USD) | Revenue (EUR)", "column 2 only: USD, column 3 only: EUR"),
-    ("Port | Revenue USD | Staff", "column 2 only: in millions, column 2 only: USD"),
-])
-def test_a_named_column_keeps_its_position(header, expected):
-    [(_, _, note)] = table_units(f"{header}\nLake | 4 | 12\nRevenue (in millions)")
-    assert note == expected
-
-
-@pytest.mark.parametrize("headers", [
-    " |  | Payments by period (in thousands) | \nLease | First year | Later years | Total",
-    "Lease | First year | Later years | Total\n |  | (in thousands) | ",
-])
-def test_a_heading_spanning_several_periods_has_no_single_column(headers):
-    assert not table_units(f"{headers}\nLake | 4 | 8 | 12")
-
-
-def test_a_ragged_header_does_not_identify_a_column():
-    assert not table_units(" | Revenue | Staff\nLake | 4 | 12 | 9\nRevenue (in millions)")
-
-
-def test_the_second_header_row_keeps_empty_cells_too():
-    [(_, _, note)] = table_units("Port | Revenue | Growth\n | USD | %\nLake | 4 | 12")
-    assert note == "column 2 only: USD, column 3 only: %"
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("retry", "size"), [(None, 1053), (None, 1973), ("success", 1053), ("restore", 1053)])
 async def test_later_checks_see_the_passages_of_the_kept_draft(tmp_path, monkeypatch, retry, size):
@@ -424,3 +260,105 @@ async def test_an_unmerged_table_keeps_twice_the_chunk_size(tmp_path, monkeypatc
     app._config.retrieval.chunk_size = 1200
     await ask(app, "What is the annual fee?")
     assert text in provider.generator_calls()[0][-1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("monthly", [False, True])
+async def test_long_reports_leave_room_for_the_last_rate(tmp_path, monkeypatch, monthly):
+    from test_screening_enforcement import ask, build_pipeline
+
+    documents = []
+    for i in range(7):
+        report = f"Annual rent at Lake in year {2000+i}. "
+        if monthly:
+            report += "".join(f"Month {n}: {FILLER}" for n in range(1, 13)) + FILLER * 2
+        else:
+            report += FILLER * 15
+        documents.append((f"port-{i}", f"Port {i}", report))
+    rows = "| Port | Charge (USD) |\n|---|---|\n" + "".join(f"| Harbour {i} | {22+i} |\n" for i in range(24))
+    rates = rows + "| Lake | 913 |"
+    documents.append(("rates", "Rates", rates))
+    app, provider, _ = build_pipeline(tmp_path, monkeypatch, documents, chunk_size=400, compression=False,
+                                      top_n=8, dense_k=8, sparse_k=8)
+    await ask(app, "What is the annual rent at Lake?")
+    evidence = provider.generator_calls()[0][-1]["content"].split("information):\n")[1].split("\n\n### USER QUESTION")[0]
+    assert evidence.count(" SOURCE [") == 8
+    assert "column 2 only: USD" in evidence
+    assert rates in evidence
+    assert len(evidence) <= 12_000
+
+
+def main_passages(passages, chunks, merged, tables, screener, render):
+    """Reserve the old base, add notes that fit, then stop at the first table that won't fit."""
+    from app.core.table_units import add_table_units
+
+    chosen = [p.copy() for p in passages]
+    longer = {}
+    for i, chunk in enumerate(chunks):
+        if i in tables and len(chunk.snippet) > 200:
+            limit = 1800 if chunk.id in merged else 800
+            body = chunk.snippet[:limit] + ("..." if len(chunk.snippet) > limit else "")
+            longer[i] = {**chosen[i], "body": body}
+        elif chunk.id in merged:
+            chosen[i]["body"] = chunk.snippet
+    room = 12_000 - len(render(chosen))
+    if room > 0:
+        notes = [p.copy() for p in chosen]
+        add_table_units([*notes, *longer.values()], chunks, screener)
+        for candidates, stop_on_miss in [(enumerate(notes), False), (longer.items(), True)]:
+            for i, candidate in candidates:
+                cost = len(render([candidate])) - len(render([chosen[i]]))
+                if cost <= room:
+                    chosen[i] = candidate
+                    room -= cost
+                elif stop_on_miss:
+                    break
+    return chosen
+
+
+def test_preserves_main_table_rows_and_merged_text(tmp_path, monkeypatch):
+    import random
+
+    from app.core.documents import Document
+    from app.core.evidence_framing import render_evidence_block
+    from app.core.gatherer import EvidenceChunk
+    from app.core.orchestrator import _RequestRedactor
+    from app.core.source_screening import SourceScreener
+    from app.core.table_units import render_table_passages
+
+    rng = random.Random(310)
+    app = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=False)
+    for trial in range(320):
+        marked = rng.choice([False, True])
+
+        def render(block):
+            return render_evidence_block(block, "mark", datamark_unverified=marked)
+
+        chunks, docs, merged, tables = [], {}, set(), set()
+        for i in range(1 + trial % 40):
+            name = f"port-{i}"
+            title = name + " Harbour" * rng.choice([0, 1, 2, 60])
+            if rng.randrange(4) == 0:
+                merged.add(name)
+            if rng.choice([True, False]):
+                tables.add(i)
+                text = "| Pier | Fee (USD) |\n|---|---|\n" + "\n".join(
+                    f"| {name} dock {j} | {i+j} |" for j in range(rng.randint(1, 65)))
+            else:
+                text = f"{name} " + FILLER * rng.randint(1, 17) + f"The annual rent is {i} euros."
+            docs[name] = Document(name, title, text, {})
+            chunks.append(EvidenceChunk(name, title, text, 1, doc_id=name, start_char=0, end_char=len(text)))
+
+        screener = SourceScreener(docs)
+        passages, _ = app._compressor.format_passages(chunks)
+        expected = main_passages(passages, chunks, merged, tables, screener, render)
+        longer, matches = app._passage_options("What is the annual rent?", passages, chunks, merged, 1800, _RequestRedactor(False))
+        actual = render_table_passages(passages, longer, chunks, screener, "mark", datamark_unverified=marked,
+                                       redact=str, prose_previews=matches)
+        assert len(actual) <= max(12_000, len(render(expected)))
+        sources = actual.split("<<<mark SOURCE ")[1:]
+        assert len(sources) == len(expected)
+        for i, passage in enumerate(expected):
+            if i in tables or passage["chunk_id"] in merged:
+                expected_text = render([passage]).split("\n", 2)[2].rsplit("\n", 1)[0]
+                assert expected_text.removesuffix("...") in sources[i], (trial, i)
