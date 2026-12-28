@@ -300,6 +300,55 @@ async def test_a_separator_in_a_heading_keeps_the_matching_sentence(tmp_path, mo
     assert fee in provider.generator_calls()[0][-1]["content"]
 
 
+@pytest.mark.asyncio
+async def test_a_second_price_is_not_taken_for_the_first(tmp_path, monkeypatch):
+    from test_screening_enforcement import ask, build_pipeline
+
+    text = "Annual rent at Lake is €913.50 for a warehouse. " + FILLER * 19 + "Small boats. Annual rent at Lake is €913."
+    app, provider, _ = build_pipeline(tmp_path, monkeypatch, [("rent", "Rent", text)], chunk_size=600, compression=False)
+    app._config.retrieval.chunk_size = 600
+    await ask(app, "What is the annual rent at Lake?")
+    prompt = provider.generator_calls()[0][-1]["content"]
+    assert "€913.50 for a warehouse." in prompt
+    assert "Annual rent at Lake is €913." in prompt.replace("€913.50", "")
+
+
+@pytest.mark.asyncio
+async def test_a_retry_keeps_the_start_of_a_new_passage(tmp_path, monkeypatch):
+    from test_screening_enforcement import ask, build_pipeline
+
+    documents = [(f"port-{i}", f"Port {i}", f"Annual rent at Lake in year {2000+i}. " + FILLER * 15) for i in range(7)]
+    documents.append(("lease", "Lease", "The lease costs 847 euros per year. " + FILLER * 15
+                      + "Annual rent at Lake is payable in May."))
+    app, provider, _ = build_pipeline(tmp_path, monkeypatch, documents, chunk_size=400, compression=False)
+    chat = provider.chat
+
+    async def refuse(messages, *args, **kwargs):
+        await chat(messages, *args, **kwargs)
+        return "I cannot answer the question."
+
+    monkeypatch.setattr(provider, "chat", refuse)
+    await ask(app, "What is the annual rent at Lake?")
+    prompts = [call[-1]["content"] for call in provider.generator_calls()]
+    assert len(prompts) > 1
+    assert "847 euros" in prompts[-1]
+
+
+@pytest.mark.parametrize(("text", "excerpt", "found"), [
+    ("Rent is 913.50. Boats. Rent is 913.", "Rent is 913.", True),
+    ("Rent is 913.50. Boats.", "Rent is 913.", False),
+    ("Rent is 1,913 euros.", "913 euros.", False),
+    ("Rent is 913,500 euros.", "Rent is 913", False),
+    ("Rent is 913.50 a year.", "Rent is 913...", True),
+    ("B is here. A is here.", "A is here. … B is here.", False),
+    ("港の家賃です。年間913ユーロです。五月に払います。", "港の家賃です。 年間913ユーロです。", True),
+])
+def test_an_excerpt_counts_only_in_order_and_with_whole_numbers(text, excerpt, found):
+    from app.core.table_units import _contains
+
+    assert _contains(text, excerpt) is found
+
+
 def main_passages(app, query, chunks, merged, screener, render):
     """Reserve the old base, add notes that fit, then stop at the first table that won't fit."""
     from dataclasses import replace
@@ -307,7 +356,7 @@ def main_passages(app, query, chunks, merged, screener, render):
     from app.core.table_units import add_table_units, contains_table
 
     chunks = [replace(c) for c in chunks]
-    app._retrieval_evaluator.filter_relevant_sentences(query, [c for c in chunks if c.id not in merged])
+    app._retrieval_evaluator.filter_relevant_sentences(query, [c for c in chunks if c.preview_query and c.id not in merged])
     chosen, _ = app._compressor.format_passages(chunks)
     longer = {}
     for i, chunk in enumerate(chunks):
@@ -375,14 +424,15 @@ def test_preserves_main_table_rows_and_merged_text(tmp_path, monkeypatch):
                 heading = rng.choice(["Guide | Lake District.", "Lake\tDistrict.", "Annual rent."])
                 text = f"{name} {heading} " + FILLER * rng.randint(1, 17) + f"The annual rent is {i} euros."
             docs[name] = Document(name, title, text, {})
-            chunks.append(EvidenceChunk(name, title, text, 1, doc_id=name, start_char=0, end_char=len(text), novelty_text=text))
+            chunks.append(EvidenceChunk(name, title, text, 1, doc_id=name, start_char=0, end_char=len(text), novelty_text=text,
+                                        preview_query=rng.choice([query, query, query, ""])))
 
         screener = SourceScreener(docs)
         expected = main_passages(app, query, chunks, merged, screener, render)
         bases.clear()
         copies = [replace(c) for c in chunks]
         passages, _, longer, candidates = app._format_uncompressed(
-            query, copies, {c.id: c for c in chunks}, merged, 1800, _RequestRedactor(False)
+            copies, {c.id: c for c in chunks}, merged, 1800, _RequestRedactor(False)
         )
         actual = table_units.render_table_passages(passages, longer, copies, screener, "mark", datamark_unverified=marked,
                                                    redact=str, candidates=candidates)

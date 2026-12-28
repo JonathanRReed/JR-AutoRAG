@@ -252,6 +252,27 @@ def add_table_units(
 _NOTE = re.compile(r"\[Table units, context only: [^\n]*\]\n")
 
 
+def _contains(text: str, excerpt: str) -> bool:
+    """Find the excerpt's parts in order, as whole words and numbers. Only a cut end may stop inside one."""
+    at = 0
+    parts = [part.split() for part in excerpt.removesuffix("...").split(" … ")]
+    for number, words in enumerate(parts, 1):
+        if not words:
+            continue
+        pattern = r"(?<!\w)(?<!\d[.,])" if re.match(r"\w", words[0]) else ""
+        pattern += re.escape(words[0])
+        for left, right in zip(words, words[1:], strict=False):
+            # Chinese and Japanese put no space between sentences; the preview does.
+            pattern += (r"\s+" if re.search(r"\w$", left) and re.match(r"\w", right) else r"\s*") + re.escape(right)
+        if number < len(parts) or not excerpt.endswith("..."):
+            pattern += r"(?!(?<=\w)\w|(?<=[.,])\d|(?<=\d)[.,]\d)"
+        match = re.compile(pattern).search(text, at)
+        if match is None:
+            return False
+        at = match.end()
+    return True
+
+
 def _expand_passages(chosen: list[dict], candidates: dict[int, dict], room: int, render: Callable[[list[dict]], str]) -> None:
     """Keep every excerpt and unit already shown, even when a match is beyond the cut."""
     for index, candidate in candidates.items():
@@ -264,9 +285,7 @@ def _expand_passages(chosen: list[dict], candidates: dict[int, dict], room: int,
         before, after = current["body"], candidate["body"]
         if not all(note in after for note in _NOTE.findall(before)):
             continue
-        parts = _NOTE.sub("", before).removesuffix("...").split(" … ")
-        text = " ".join(_NOTE.sub("", after).split())
-        if all(" ".join(part.split()) in text for part in parts):
+        if _contains(_NOTE.sub("", after), _NOTE.sub("", before)):
             chosen[index] = candidate
             room -= cost
 
