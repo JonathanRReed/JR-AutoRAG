@@ -137,6 +137,7 @@ logger = logging.getLogger("autorag.pipeline")
 
 _MAX_CANCELLED_TRACES = 1000
 _CHECK_COMPLETED_CLAIM = True
+_CONTRACT_RETRY_VERSION = 3
 _EXACT_IDENTIFIER_RE = re.compile(
     r"\b[A-Z]{2,}[-_]\d+\b|\b[A-Za-z]+\d+[-_A-Za-z0-9]*\b|\b\d+(?:\.\d+)+\b|\b\d{3,}\b"
 )
@@ -1623,6 +1624,7 @@ class Orchestrator:
         payload = {
             "comparison_refill_version": 3,
             "passage_selection_version": 7,
+            "contract_retry_version": _CONTRACT_RETRY_VERSION,
             "check_completed_claim": _CHECK_COMPLETED_CLAIM,
             "nli": semantic_evidence.model_revision(),
             "document_ids": document_ids or [],
