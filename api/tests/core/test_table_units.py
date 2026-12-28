@@ -313,6 +313,16 @@ async def test_expanding_ordinary_text_does_not_add_table_notes(tmp_path, monkey
     assert text in prompt
 
 
+@pytest.mark.asyncio
+async def test_a_formula_with_bars_gets_no_unit(tmp_path, monkeypatch):
+    text = "Absolute value measures distance from zero. Examples:\n$|x|=1$\n$|2x|=2$"
+    pipeline, provider, _ = build_pipeline(tmp_path, monkeypatch, [("d", "Algebra", text)], chunk_size=400, compression=False)
+    await ask(pipeline, "What does absolute value measure?")
+    prompt = provider.generator_calls()[0][-1]["content"]
+    assert "Table units" not in prompt
+    assert "$|2x|=2$" in prompt
+
+
 def test_incomplete_exceptions_cannot_supply_a_scale():
     from app.core.table_units import table_units
 

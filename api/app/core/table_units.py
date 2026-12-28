@@ -250,6 +250,8 @@ def add_table_units(
 
 
 _NOTE = re.compile(r"\[Table units, context only: [^\n]*\]\n")
+# Two rows with a bar at both ends. Bars alone may be mathematics, such as $|x|=1$.
+_DRAWN_TABLE = re.compile(r"^[ \t]*\|.*\|[ \t]*\n[ \t]*\|.*\|[ \t]*$", re.M)
 
 
 def _keeps(shown: str, source: str, excerpt: str) -> bool:
@@ -300,8 +302,8 @@ def render_table_passages(
 
     if screener is not None:
         previews = [p.copy() for p in passages]
-        # Read last, so the budget goes to the previews first. A longer text needs a table or a note already shown.
-        annotated = (p for i, p in (candidates or {}).items() if contains_table(p["body"])
+        # Read last, so the budget goes to the previews first. A longer text needs a drawn table or a note already shown.
+        annotated = (p for i, p in (candidates or {}).items() if _DRAWN_TABLE.search(p["body"])
                      or _NOTE.search(longer.get(i, previews[i])["body"]) or _NOTE.search(previews[i]["body"]))
         add_table_units(chain(previews, longer.values(), annotated), chunks, screener, redact=redact)
         for index, preview in enumerate(previews):
