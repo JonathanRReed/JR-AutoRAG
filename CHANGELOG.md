@@ -16,7 +16,7 @@ The app keeps every source label, passage preview and merged text passage, even 
 
 ### Questions that need two steps
 
-Suppose you ask which county a sailor was born in and the first search finds only the town. The app can search again with the town name. It keeps the first draft if the model declines to answer or fails to cite a new passage. The model can still misread the passage.
+Suppose you ask which county a sailor was born in and the first search finds only the town. The app can search again with the town name. It keeps the first draft if the model marks its reply as unanswered or fails to cite a new passage. The model can still misread the passage.
 
 ### When a passage answers a different question
 

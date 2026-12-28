@@ -97,7 +97,6 @@ def scripted(tmp_path, monkeypatch, *answers, additions=(COUNTY,), passage=SAILO
     (QUESTION, DRAFT, "Quarrowby is a fishing village.", "It is in Dunshire.", True),
     (QUESTION, DRAFT, COUNTY, "Marlshire [72].", True),
     (QUESTION, DRAFT, COUNTY, "Marlshire [3].", True),
-    (QUESTION, DRAFT, COUNTY, "I cannot answer. See [2].", True),
     (QUESTION, DRAFT, COUNTY, "[2]", True),
     (QUESTION, DRAFT, COUNTY, "", True),
     (QUESTION, DRAFT, COUNTY, ProviderError("busy"), True),
@@ -163,7 +162,7 @@ async def test_names_outside_the_rendered_evidence_stay_out_of_follow_ups(tmp_pa
 async def test_two_distinct_searches_can_use_either_new_source(tmp_path, monkeypatch, number):
     first = "Quarrowby is near Eastport in Marlshire."
     second = "Eastport is a port in Marlshire."
-    retry = "I cannot answer. Quarrowby is near Eastport [2]."
+    retry = "Quarrowby is near Eastport."
     final = f"Marlshire [{number}]."
     app, model, searches = scripted(tmp_path, monkeypatch, DRAFT, retry, final, additions=[first, second])
     result = await app.answer(QUESTION)
@@ -214,7 +213,7 @@ async def test_pier_refusal_needs_a_new_citation(tmp_path, monkeypatch, stream, 
 
 @pytest.mark.asyncio
 async def test_last_follow_up_is_scored(tmp_path, monkeypatch):
-    retry = "I cannot answer. Quarrowby is near Eastport [2]."
+    retry = "Quarrowby is near Eastport."
     final = "Quarrowby is in Marlshire [3]."
     app, model, _ = scripted(tmp_path, monkeypatch, DRAFT, retry, final,
                              additions=["Quarrowby lies near Eastport.", COUNTY])
@@ -292,11 +291,9 @@ async def test_draft_streams_before_the_follow_up_starts(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("marker", ["", "NO_ANSWER "])
-@pytest.mark.parametrize("refusal", ["I can't answer.", "No puedo responder.", "この質問には答えられません。"])
-async def test_refusal_retains_the_first_draft(tmp_path, monkeypatch, stream, marker, refusal):
+async def test_marked_refusal_retains_the_first_draft(tmp_path, monkeypatch, stream):
     first = "Quarrowby [1]."
-    app, model, _ = scripted(tmp_path, monkeypatch, first, marker + refusal + " See [2].", second=True)
+    app, model, _ = scripted(tmp_path, monkeypatch, first, "NO_ANSWER Quarrowby is a village [2].", second=True)
     tokens = []
     result = await app.answer(QUESTION, on_token=tokens.append if stream else None)
     assert result["answer"] == first
@@ -306,6 +303,20 @@ async def test_refusal_retains_the_first_draft(tmp_path, monkeypatch, stream, ma
     assert "NO_ANSWER" not in str(result)
     assert (await app.answer(QUESTION))["answer"] == first
     assert len(model.prompts) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_cited_quote_is_not_a_refusal_marker(tmp_path, monkeypatch, stream):
+    passage = 'The final entry in Quarrowby reads "I cannot answer."'
+    reply = 'The final entry in Quarrowby reads "I cannot answer" [2].'
+    app, _, _ = scripted(tmp_path, monkeypatch, DRAFT, reply, additions=[passage])
+    tokens = []
+    question = "What did the final entry say in the town where Orla Vint died?"
+    result = await app.answer(question, on_token=tokens.append if stream else None)
+    assert result["answer"] == reply
+    assert result["sources"][1]["snippet_preview"] == passage
+    assert "".join(tokens) == (DRAFT if stream else "")
 
 
 @pytest.mark.asyncio

@@ -138,7 +138,7 @@ logger = logging.getLogger("autorag.pipeline")
 
 _MAX_CANCELLED_TRACES = 1000
 _CHECK_COMPLETED_CLAIM = True
-_CONTRACT_RETRY_VERSION = 4
+_CONTRACT_RETRY_VERSION = 5
 _EXACT_IDENTIFIER_RE = re.compile(
     r"\b[A-Z]{2,}[-_]\d+\b|\b[A-Za-z]+\d+[-_A-Za-z0-9]*\b|\b\d+(?:\.\d+)+\b|\b\d{3,}\b"
 )
@@ -159,17 +159,13 @@ def _already_shown(found: EvidenceChunk, shown: list[EvidenceChunk]) -> bool:
     return False
 
 
-def _answers_from_new_passage(
-    answer: str, numbers: set[str], verifier: CitationVerifier, reflector: SelfReflector,
-) -> bool:
-    if re.search(r"\bi can['’]t (?:answer|determine|provide)\b|\bno puedo (?:responder|contestar)\b|(?:答え|回答)(?:られ|でき)ません", answer, re.I):
-        return False
+def _answers_from_new_passage(answer: str, numbers: set[str], verifier: CitationVerifier) -> bool:
     markers = verifier.extract_citations(answer)
     if not any(value in numbers for value, _ in markers):
         return False
     for _, marker in markers:
         answer = answer.replace(marker, " ")
-    return bool(re.search(r"\w", answer)) and not reflector._count_refusals(answer)
+    return bool(re.search(r"\w", answer))
 
 
 def _has_missing_identifiers(query: str, chunks: list[EvidenceChunk]) -> bool:
@@ -4237,7 +4233,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                     break
                 if follow_up:
                     pending = ""
-                    if not _answers_from_new_passage(answer, numbers, self._citation_verifier, self._reflector):
+                    if not _answers_from_new_passage(answer, numbers, self._citation_verifier):
                         # A rejected draft may still name the next passage to look for.
                         pending = search_with_names(answer, context)
                         answer, context, citations, chunks, conflict_result = checked_draft
