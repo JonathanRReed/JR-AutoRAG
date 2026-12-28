@@ -602,7 +602,9 @@ class Orchestrator:
     ) -> tuple[dict[int, dict], dict[int, str]]:
         """Keep merged prose in the base. Only the text before each tail can supply table notes."""
         longer, previews = {}, {}
-        for index, (passage, chunk) in enumerate(zip(passages, chunks, strict=True)):
+        by_id = {chunk.id: chunk for chunk in chunks}
+        for index, passage in enumerate(passages):
+            chunk = by_id[passage["chunk_id"]]
             joined = chunk.id in merged
             if len(chunk.snippet) > 200 and contains_table(chunk.snippet):
                 limit = max_merged_chars if joined else self._shown_letters()
