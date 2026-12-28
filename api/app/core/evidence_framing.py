@@ -115,22 +115,35 @@ def order_by_trust(items: Iterable[Any], trust_of=lambda item: getattr(item, "tr
     return [i for i in items if trust_of(i) == "verified"] + [i for i in items if trust_of(i) != "verified"]
 
 
+class RenderedEvidence(str):
+    """Prompt text with the selected bodies in citation order, before datamarking."""
+
+    bodies: tuple[str, ...]
+
+    def __new__(cls, text: str, bodies: tuple[str, ...] = ()) -> RenderedEvidence:
+        block = super().__new__(cls, text)
+        block.bodies = bodies
+        return block
+
+
 def render_evidence_block(
     passages: list[dict[str, Any]],
     boundary: str,
     *,
     datamark_unverified: bool = False,
     marker: str = DATAMARK_CHAR,
-) -> str:
+) -> RenderedEvidence:
     """Render passages ({number, chunk_id, title, trust_level, body}) as one block."""
     if not passages:
-        return ""
+        return RenderedEvidence("")
+    bodies = []
     lines = [f"<<<{boundary} BEGIN>>>"]
     for passage in passages:
         title = _escape_title(str(passage.get("title", "")), boundary)
         chunk_id = _escape_title(str(passage.get("chunk_id", "")), boundary)
         trust = "verified" if passage.get("trust_level") == "verified" else "unverified"
         body = escape_evidence_text(str(passage.get("body", "")), boundary)
+        bodies.append(body)
         if datamark_unverified and trust != "verified":
             body = datamark_text(body, marker=marker)
         lines.append(
@@ -138,7 +151,7 @@ def render_evidence_block(
         )
         lines.append(body)
     lines.append(f"<<<{boundary} END>>>")
-    return "\n".join(lines)
+    return RenderedEvidence("\n".join(lines), tuple(bodies))
 
 
 def render_chunk_block(
