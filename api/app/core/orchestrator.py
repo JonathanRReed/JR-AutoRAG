@@ -1615,7 +1615,7 @@ class Orchestrator:
         report = current_screening_report()
         payload = {
             "comparison_refill_version": 3,
-            "passage_selection_version": 4,
+            "passage_selection_version": 5,
             "check_completed_claim": _CHECK_COMPLETED_CLAIM,
             "nli": semantic_evidence.model_revision(),
             "document_ids": document_ids or [],
@@ -3277,6 +3277,7 @@ class Orchestrator:
 
         # Adjacent-span auto-merge right before cohort poisoning guard and compression.
         adjacent_chunks_merged = 0
+        merged_chunk_ids: set[str] = set()
         max_merged_chars = int(getattr(cfg_retrieval, "max_merged_chars", 1800))
         if chunks and bool(getattr(cfg_retrieval, "merge_adjacent_chunks", True)):
             merge_fn = merge_adjacent_evidence_chunks
@@ -3288,6 +3289,7 @@ class Orchestrator:
                 except ImportError:
                     merge_fn = None
             if merge_fn is not None:
+                before_spans = {c.id: (c.start_char, c.end_char) for c in chunks}
                 max_merge_gap_chars = int(getattr(cfg_retrieval, "max_merge_gap_chars", 80))
                 merge_kwargs: dict[str, Any] = {}
                 if _accepts_kwarg(merge_fn, "max_merged_chars"):
@@ -3310,6 +3312,9 @@ class Orchestrator:
                         adjacent_chunks_merged = max(0, len(chunks) - len(merged_chunks))
                     chunks = order_by_trust(list(merged_chunks))
                     if adjacent_chunks_merged > 0:
+                        merged_chunk_ids = {
+                            c.id for c in chunks if before_spans.get(c.id) != (c.start_char, c.end_char)
+                        }
                         redactor.register_chunks(chunks)
         retrieval_details["adjacent_chunks_merged"] = adjacent_chunks_merged
 
@@ -3567,13 +3572,23 @@ class Orchestrator:
                 passages, citation_payload = self._compressor.format_passages(
                     chunk_list, redact=redactor.text
                 )
+                # Reserve a question-matched excerpt for each hit. Filtering edits the
+                # snippet, so keep the originals for expansion and verification.
+                excerpts = [dataclasses.replace(c) for c in chunk_list if len(c.snippet) > 200]
+                self._retrieval_evaluator.filter_relevant_sentences(query, excerpts)
+                previews = {c.id: redactor.clip(c.snippet, 200, "...") for c in excerpts}
                 for index, passage in enumerate(passages):
-                    chunk = chunk_by_id.get(passage["chunk_id"])
-                    if not chunk:
-                        continue
-                    # A preview can stop right before the sentence or row that was looked for.
-                    body = redactor.clip(chunk.snippet, max(max_merged_chars, 1800), "...")
-                    if len(body) > len(passage["body"]):
+                    chunk = chunk_by_id[passage["chunk_id"]]
+                    if chunk.id in previews:
+                        passage["body"] = previews[chunk.id]
+                        limit = max_merged_chars if chunk.id in merged_chunk_ids else 1800
+                        body = redactor.clip(chunk.snippet, limit, "...")
+                        if len(body) > limit:
+                            # A clipped prefix can omit the very sentence in the preview.
+                            prefix = " ".join(body[:limit].split())
+                            parts = previews[chunk.id].removesuffix("...").split(" … ")
+                            if any(" ".join(part.split()) not in prefix for part in parts):
+                                continue
                         longer[index] = {**passage, "body": body}
                 compression_details = {
                     "enabled": False,
@@ -3588,6 +3603,9 @@ class Orchestrator:
                 passages, longer, numbered, self._source_screener if self._provider is not None else None,
                 evidence_boundary, datamark_unverified=datamark_unverified, redact=redactor.text,
             )
+            if len(passages) < len(citation_payload):
+                del citation_payload[len(passages):]
+                compression_details["chunks_used"] = len(passages)
             trust_by_chunk = {chunk.id: chunk.trust_level for chunk in chunk_list}
             for citation in citation_payload:
                 citation["trust_level"] = trust_by_chunk.get(str(citation.get("id")), "unverified")

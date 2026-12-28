@@ -10,9 +10,11 @@ New uploads record where a long table splits. On older uploads, a repeated headi
 
 ### The model reads whole passages
 
-With compression off, the assistant only saw up to three sentences from each passage it found, cut at 200 letters. A total or a table row could be missing even though the search had found the right page. It now sees up to 1,800 letters per passage, with the same limit on the whole prompt as before.
+With compression off, the assistant could already read longer tables. It now sees up to 1,800 characters of ordinary text per passage too. The merge setting applies only when the app joins adjacent passages.
 
-Tables that name their unit in a line below, such as "in thousands", now carry that unit too.
+The app saves room for an excerpt from each passage before expanding any of them. If a whole passage won't fit, the assistant sees the sentences that match the question when available. The 12,000-character limit covers the evidence, including source labels and previews. The question and instructions are separate.
+
+The assistant also looks for units below a table. A note like "Column 2 only (in millions)" applies to that column alone. The app stops at the next table caption.
 
 ### When a passage answers a different question
 

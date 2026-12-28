@@ -154,6 +154,8 @@ def test_a_column_note_does_not_change_the_unit_of_staff(above):
     "> Table 2. Expenses (in millions of euros)",
     "Tabla 2. Ventas (EUR millions)",
     "「表2 支出」\nAmounts in millions of euros",
+    "Gastos previstos\nAmounts in millions of euros",
+    "Column 2 only\nAmounts in millions of euros",
 ])
 def test_a_new_caption_ends_the_notes_for_the_previous_table(caption):
     [(_, _, note)] = table_units(f"Port | Revenue (USD)\nLake | 4\n\n{caption}")
@@ -164,6 +166,90 @@ def test_a_translated_caption_does_not_supply_a_currency():
     assert not table_units("Port | Revenue\nLake | 4\n\nTabla 2. Ventas (EUR)")
 
 
+def test_a_caption_ends_the_previous_notes_without_discarding_them():
+    [(_, _, note)] = table_units(f"{ROWS}\nAmounts in thousands\nTable 2. Costs\nAmounts in millions")
+    assert note == "in thousands"
+
+
 def test_a_note_naming_a_heading_does_not_apply_to_other_columns():
     [(_, _, note)] = table_units("Port | Revenue | Staff\nLake | 4 | 12\nRevenue (in millions)")
     assert note == "column 2 only: in millions"
+
+
+async def port_evidence(tmp_path, monkeypatch, count, question, size=1614):
+    from app.core.gatherer import EvidenceBundle, EvidenceChunk
+
+    app = answer_pipeline(tmp_path, monkeypatch, enforce_evidence_contract=False)
+    app._config.retrieval.compression = False
+    app._config.retrieval.merge_adjacent_chunks = False
+    app._config.retrieval.max_merged_chars = 2800
+    app._provider = FirstPrompt()
+    docs = []
+    for i in range(count):
+        fee = f"The annual harbour lease fee at port {i} is {1000 + i} euros."
+        text = (FILLER * 24)[:size - len(fee) - 2] + ". " + fee
+        docs.append(app._retrieval._docs.add(f"Port {i:02d}", text))
+
+    async def gather(*args, **kwargs):
+        chunks = [EvidenceChunk(f"port-{i:02d}", doc.title, doc.text, 1, doc_id=doc.id,
+                                start_char=0, end_char=len(doc.text)) for i, doc in enumerate(docs)]
+        return EvidenceBundle(chunks, 1, 0, {})
+
+    monkeypatch.setattr(app._gatherer, "gather", gather)
+    await app.answer(question)
+    return app._provider.prompt.split("information):\n", 1)[1].split("\n\n### USER QUESTION:", 1)[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [8, 40])
+async def test_every_port_keeps_the_sentence_about_its_fee(tmp_path, monkeypatch, count):
+    evidence = await port_evidence(tmp_path, monkeypatch, count, "What is the annual harbour lease fee?")
+    assert evidence.count(" euros.") == count
+    for i, source in enumerate(evidence.split(" SOURCE [")[1:]):
+        assert f"{i + 1}] | title: Port {i:02d}" in source
+        assert f"port {i} is {1000 + i} euros." in source
+    assert len(evidence) <= 12_000
+
+
+@pytest.mark.asyncio
+async def test_the_evidence_limit_includes_all_previews_and_labels(tmp_path, monkeypatch):
+    evidence = await port_evidence(tmp_path, monkeypatch, 40, "What does the harbour office record about each berth?")
+    assert evidence.count(" SOURCE [") == 40
+    assert len(evidence) <= 12_000
+    assert evidence.endswith(" END>>>")
+
+
+@pytest.mark.asyncio
+async def test_the_merge_setting_does_not_lengthen_an_ordinary_passage(tmp_path, monkeypatch):
+    evidence = await port_evidence(tmp_path, monkeypatch, 1, "What does the harbour office record about each berth?", size=1973)
+    body = evidence.split("trust: unverified>>>\n")[1].split("\n<<<")[0]
+    assert body == (FILLER * 24)[:1800] + "..."
+
+
+@pytest.mark.asyncio
+async def test_a_clipped_passage_keeps_a_match_beyond_the_cut(tmp_path, monkeypatch):
+    evidence = await port_evidence(tmp_path, monkeypatch, 8, "What is the annual harbour lease fee?", size=1973)
+    assert evidence.count(" euros.") == 8
+    assert len(evidence) <= 12_000
+
+
+def test_long_labels_and_datamarking_leave_room_for_each_preview():
+    from app.core.table_units import render_table_passages
+
+    passages = [{"number": i, "title": "Annual report " * 30, "chunk_id": f"part-{i}", "body": f"Fee {i} " + "^" * 190}
+                for i in range(1, 41)]
+    evidence = render_table_passages(passages, {}, [], None, "mark", datamark_unverified=True, redact=str)
+    assert len(evidence) <= 12_000
+    for i in range(1, 41):
+        assert f"chunk: part-{i} " in evidence and f"Fee^{i}^" in evidence
+
+
+def test_when_even_the_labels_do_not_fit_only_number_the_sources_shown():
+    from app.core.table_units import render_table_passages
+
+    passages = [{"number": i, "chunk_id": f"part-{i}", "body": "Annual fee"} for i in range(1, 201)]
+    evidence = render_table_passages(passages, {}, [], None, "mark", datamark_unverified=False, redact=str)
+    assert len(evidence) <= 12_000
+    assert 0 < len(passages) == evidence.count(" SOURCE [")
+    assert f"SOURCE [{len(passages)}]" in evidence
+    assert evidence.endswith("<<<mark END>>>")

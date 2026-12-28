@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING
 
@@ -30,8 +31,8 @@ _HAS_SCALE = re.compile(rf"{_SCALE}|(?<![a-z])(?:bn|[mk])\b", re.I)
 _COLUMN = re.compile(r"\b(?:cols?|columns?|only)\b", re.I)
 # A numbered caption can introduce a picture, with no rows to mark the new table.
 _CAPTION = re.compile(
-    r"""[>#"‘“'«「]|(?i:table|exhibit|figure)\b|"""
-    r"(?!column\b)[^\W\d_]+(?:[\s.:#№-]*\d|\s+(?:[A-Z]|[IVXLC]+|[ivx]+)\b)", re.I,
+    r"""[>#"‘“'«「]|(?:table|exhibit|figure)\b|"""
+    r"(?!column\b)[^\W\d_]+(?:[\s.:#№-]*\d|\s+(?:[a-z]|[ivxlc]+)\b)", re.I,
 )
 _ROW = re.compile(r"^[^\n]*[|\t][^\n]*", re.M)
 _NUMBER = re.compile(r"^[(+\-−$€£¥₹ ]*\d")
@@ -45,6 +46,7 @@ _DECLARATION = re.compile(r"(?:(?:all|tabular)\s+)?(?:amounts|figures|values|uni
 _REACH = 50_000
 _BUDGET = 1_000_000
 _MAX_ROW = 10_000
+_EVIDENCE_LIMIT = 12_000
 
 
 def _starts_table(row: str, rule: str) -> bool:
@@ -161,11 +163,21 @@ def _unit_below(text: str, start: int, end: int, headings: list[str], *, last: b
     if start + 1024 < end:
         lines = lines[:-1]  # cut in the middle
     units = set()
+    heading = ""
     for line in lines:
+        if not line:
+            continue
         if _CAPTION.match(line.lstrip("*_")) or len(line) > 512:
             break
-        if line and (unit := _caption_unit(redact(line), headings)):
+        # A separate heading can start an unrelated section in any language.
+        # Only read on when the declaration itself repeats that heading.
+        if heading and not line.casefold().startswith(heading):
+            break
+        if unit := _caption_unit(redact(line), headings):
             units.add(unit)
+            heading = ""
+        else:
+            heading = re.sub(r"^\d+\.\s+", "", line).casefold()
     return units.pop() if len(units) == 1 else ""
 
 
@@ -279,11 +291,44 @@ def add_table_units(
         passage["body"] = body
 
 
+def _fit_previews(passages: list[dict], render: Callable[[list[dict]], str]) -> str:
+    """Shorten labels before evidence. Give every long preview the same allowance."""
+    def capped(block: list[dict], field: str, limit: int) -> list[dict]:
+        def shorten(text: str) -> str:
+            return text if len(text) <= limit else text[:limit] + "…"
+
+        return [{**p, field: shorten(p.get(field, ""))} for p in block]
+
+    def largest(stop: int, candidate: Callable[[int], list[dict]]) -> int:
+        # Escaping and datamarking change the cost. Measure the framed text.
+        return bisect_right(range(stop + 1), _EVIDENCE_LIMIT, key=lambda n: len(render(candidate(n)))) - 1
+
+    block = passages
+    field = "title"
+    short = capped(block, field, 0)
+    if len(render(short)) > _EVIDENCE_LIMIT:
+        block, field = short, "body"
+        # Keep chunk IDs unless the labels alone would crowd out the previews.
+        if len(render(capped(block, field, 1))) > _EVIDENCE_LIMIT:
+            block = capped(block, "chunk_id", 0)
+            minimum = capped(block, field, 1)
+            count = largest(len(block), lambda n: minimum[:n])
+            del passages[count:]
+            block = block[:count]
+
+    limit = largest(_EVIDENCE_LIMIT, lambda n: capped(block, field, n))
+    return render(capped(block, field, limit))
+
+
 def render_table_passages(
     passages: list[dict], longer: dict[int, dict], chunks: list[EvidenceChunk], screener: SourceScreener | None,
     boundary: str, *, datamark_unverified: bool, redact: Callable[[str], str],
 ) -> str:
-    """Reserve every preview and its label, then add units and expand tables in rank order."""
+    """Reserve previews and labels, then add units and expand passages in rank order.
+
+    If even the shortest labels and previews cannot fit, remove the unshown
+    tail from passages so the caller can keep citations in sync.
+    """
     def render(block: list[dict]) -> str:
         return render_evidence_block(block, boundary, datamark_unverified=datamark_unverified)
 
@@ -291,8 +336,10 @@ def render_table_passages(
         if "|" in passage["body"] or "\t" in passage["body"]:
             passage["body"] = redact(passage["body"])
     base = render(passages)
-    room = 12_000 - len(base)
-    if room <= 0:
+    room = _EVIDENCE_LIMIT - len(base)
+    if room < 0:
+        return _fit_previews(passages, render)
+    if room == 0:
         return base
 
     chosen = list(passages)
@@ -310,7 +357,7 @@ def render_table_passages(
     for index, full in longer.items():
         cost = len(render([full])) - len(render([chosen[index]]))
         if cost > room:
-            break
+            continue
         chosen[index] = full
         room -= cost
     return render(chosen) if chosen != passages else base
