@@ -387,6 +387,7 @@ class RetrievalDefaults(BaseModel):
     planner_mode: str = "smart"
     flare_generation: bool = True
     enforce_evidence_contract: bool = True
+    use_llm_gate: bool = True
     multi_resolution: bool = True
     recency_weight: float = 0.1
     recency_half_life_days: float = 90.0

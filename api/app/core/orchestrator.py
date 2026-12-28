@@ -2505,7 +2505,8 @@ class Orchestrator:
         gating_start = time.perf_counter()
         stage_start_time = gating_start
 
-        gate_result = await self._adaptive_gate.should_retrieve(query, self._provider)
+        gate_provider = self._provider if getattr(cfg_retrieval, "use_llm_gate", True) else None
+        gate_result = await self._adaptive_gate.should_retrieve(query, gate_provider)
 
         gating_details = {
             "decision": gate_result.decision.value,

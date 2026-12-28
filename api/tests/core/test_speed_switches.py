@@ -159,3 +159,22 @@ async def test_unused_extract_knowledge_strips_and_dataclass_removed(tmp_path, m
     gatherer_step = next(s for s in result["steps"] if s["name"] == "gatherer")
     for iteration in gatherer_step["details"]["iterations"]:
         assert "knowledge_strips_extracted" not in iteration
+
+
+@pytest.mark.asyncio
+async def test_use_llm_gate_switch_uses_rules_and_drops_gate_call(tmp_path, monkeypatch):
+    assert RetrievalDefaults().use_llm_gate is True
+
+    orch_default, stub_default, _ = _build_pipeline(tmp_path / "default", monkeypatch)
+    await orch_default.answer("When does Alpha service start on Monday?")
+    assert stub_default.roles == ["planner", "gate", "evaluator", "generation"]
+
+    orch_rules, stub_rules, _ = _build_pipeline(tmp_path / "rules", monkeypatch, use_llm_gate=False)
+    await orch_rules.answer("When does Alpha service start on Monday?")
+    assert stub_rules.roles == ["planner", "evaluator", "generation"]
+    assert len(stub_rules.calls) == len(stub_default.calls) - 1
+
+    orch_hi, stub_hi, _ = _build_pipeline(tmp_path / "hi", monkeypatch, use_llm_gate=False)
+    res_hi = await orch_hi.answer("hello")
+    assert "gate" not in stub_hi.roles
+    assert res_hi["metrics"]["mode"] == "direct_no_retrieval"
