@@ -2260,6 +2260,9 @@ class HybridRetrievalEngine:
                     # Built aside and published only if the snapshot is still
                     # current when the build ends.
                     graph = GraphRAG()
+                    # A first search can be waiting for this build's index write lock.
+                    search = question_search.get()
+                    graph.index_needed = lambda: search is not None or self._preparing > 0
                     max_graph_chunks = 100  # Safety limit for build phase
                     evidence = [
                         EvidenceChunk(
@@ -2282,6 +2285,7 @@ class HybridRetrievalEngine:
                         graph.detect_communities()
                         await graph.summarize_communities(provider, should_continue=snapshot_is_current)
                         if snapshot_is_current():
+                            graph.index_needed = None
                             self._graph_rag = graph
                             self._graph_ready = True
                         else:
