@@ -17,6 +17,7 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -2311,11 +2312,13 @@ class Orchestrator:
             cache_scope=cache_scope,
             query_mode=effective_query_mode,
         )
-        window = None
-        if isinstance(self._provider, OllamaProvider) and not isinstance(self._provider, OllamaCloudProvider):
-            window = await self._provider.context_window()
+        is_local_ollama = isinstance(self._provider, OllamaProvider) and not isinstance(
+            self._provider, OllamaCloudProvider
+        )
+        if is_local_ollama:
             reply = self._config.stage_budgets.answer_token_budget if self._config else DEFAULT_REPLY
-            query_cache_scope = f"{query_cache_scope}:ollama:{window.tokens}:{reply}"
+            env_ctx = os.getenv("OLLAMA_CONTEXT_LENGTH", "").strip()
+            query_cache_scope = f"{query_cache_scope}:ollama:{reply}:{env_ctx}"
         cache_hash = self._cache_config_hash(document_ids, query_cache_scope)
         # Disk keys need the same retrieval/provider configuration identity as
         # memory keys, including across process restarts.
@@ -2427,6 +2430,8 @@ class Orchestrator:
             cache_step_details,
         )
         record_step(cache_step)
+
+        window = await self._provider.context_window() if is_local_ollama else None
 
         policy_step_start = datetime.now(UTC)
         policy_step = self._make_step(
@@ -3536,6 +3541,9 @@ class Orchestrator:
                     trace.events.append({"passage_chars_removed": len(block) - len(fitted)})
                 block = fitted
                 added = [shown_chunk(chunk, match[2]) for chunk, match in zip(added, sources(block, evidence_boundary))]
+                added = [chunk for chunk in added if chunk.snippet]
+                if not added:
+                    block = ""
             for chunk in added:
                 if chunk.id not in flare_numbers:
                     flare_numbers[chunk.id] = numbers[chunk.id]
@@ -3623,14 +3631,18 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
             """Quote only the displayed words. A discontinuous excerpt has no single exact span."""
             if datamark_unverified and chunk.trust_level != "verified":
                 body = undatamark_text(body)
-            body = re.sub(r"(?m)^\[Table units, context only: [^\n]*\]\n", "", body)
+            body = re.sub(r"(?m)^\[Table units, context only: [^\n]*\]\n?", "", body).strip("\n")
             original = chunk.novelty_text or chunk.snippet
             if body.endswith("...") and body not in original:
                 body = body[:-3]
             start = end = None
-            if chunk.start_char is not None and body and original.count(body) == 1:
-                start = chunk.start_char + original.index(body)
-                end = start + len(body)
+            if chunk.start_char is not None and body:
+                if original.startswith(body):
+                    start = chunk.start_char
+                    end = start + len(body)
+                elif original.count(body) == 1:
+                    start = chunk.start_char + original.index(body)
+                    end = start + len(body)
             return dataclasses.replace(chunk, snippet=body, novelty_text=body, start_char=start, end_char=end)
 
         def passage_room() -> int:
@@ -3719,6 +3731,9 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                 context_text = fitted
                 ordered_chunks = [shown_chunk(numbered[int(m[1]) - 1], m[2])
                                   for m in sources(context_text, evidence_boundary)]
+                ordered_chunks = [chunk for chunk in ordered_chunks if chunk.snippet]
+                if not ordered_chunks:
+                    context_text = ""
                 citation_payload = citation_payload[:len(ordered_chunks)]
                 for citation, chunk in zip(citation_payload, ordered_chunks, strict=True):
                     citation["snippet_preview"] = redactor.clip(chunk.snippet, 100)
@@ -3726,8 +3741,11 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                         citation["key_quote"] = redactor.clip(chunk.snippet.split(".")[0], 100)
                 compression_details.update(
                     chunks_used=len(ordered_chunks), passage_budget=max(0, room), passage_chars_removed=removed_chars,
-                    num_ctx=window.tokens, context_limit=window.limit,
+                    num_ctx=window.tokens if window.send else None, planned_tokens=window.tokens,
+                    context_limit=window.limit,
                 )
+                if not context_text and (removed_chars or room <= 0):
+                    compression_details["no_room"] = True
             trust_by_chunk = {chunk.id: chunk.trust_level for chunk in chunk_list}
             for citation in citation_payload:
                 citation["trust_level"] = trust_by_chunk.get(str(citation.get("id")), "unverified")
@@ -3910,7 +3928,11 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                 gen_details["flare_sources_added"] = len(flare_added)
             if window and removed_chars and (trace := context_trace.get()):
                 if not trace.events:
-                    trace.events.append({"num_ctx": window.tokens, "limit": window.limit})
+                    trace.events.append({
+                        "num_ctx": window.tokens if window.send else None,
+                        "planned_tokens": window.tokens,
+                        "limit": window.limit,
+                    })
                 trace.events[0]["passage_chars_removed"] = removed_chars
             record_step(self._make_step(step_name, gen_start, gen_start_time, gen_details))
             return answer, gen_details, citation_payload, chunk_list
