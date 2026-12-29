@@ -468,3 +468,69 @@ def test_config_write_failure_restores_keys_before_rebuilding_search(tmp_path, m
             assert used_keys == ["sk-first"]
     finally:
         container.close()
+
+
+@pytest.mark.parametrize("action", ["replace", "remove"])
+def test_double_failure_aligns_search_planner_and_answers_with_vault(tmp_path, monkeypatch, action):
+    for name in SecretsVault.KNOWN_SECRETS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("AUTORAG_VAULT_KEY", raising=False)
+    vault = SecretsVault(prefer_keychain=False, vault_path=tmp_path / "secrets.vault")
+    monkeypatch.setattr(secrets_vault, "get_secrets_vault", lambda: vault)
+    monkeypatch.setattr("app.core.providers.get_secrets_vault", lambda: vault)
+    monkeypatch.setattr("app.core.hybrid_retrieval.get_secrets_vault", lambda: vault)
+    monkeypatch.setattr("app.core.hybrid_retrieval._get_sentence_transformer", lambda: None)
+    monkeypatch.setattr("app.core.hybrid_retrieval._get_cross_encoder", lambda: None)
+    monkeypatch.setattr(
+        RemoteEmbeddingClient,
+        "encode",
+        lambda self, texts, **kwargs: np.ones((len(texts), 4), dtype=np.float32),
+    )
+
+    container = ServiceContainer(base_path=tmp_path)
+    try:
+        assert container.retrieval_engine.wait_for_models(10)
+        app = FastAPI()
+        app.include_router(config_routes.router, prefix="/config")
+        app.dependency_overrides[get_container] = lambda: container
+        with TestClient(app) as client:
+            initial = {
+                "deployment_profile": "cloud_accelerated",
+                "provider": {**OPENAI, "api_key": "sk-first"},
+                "retrieval": {"embedding_model": "text-embedding-3-large", "use_reranking": False},
+            }
+            assert client.put("/config", json=initial).status_code == 200
+            assert container.orchestrator._provider.api_key == "sk-first"
+            assert container.smart_planner._provider.api_key == "sk-first"
+            assert container.retrieval_engine._embedder.api_key == "sk-first"
+
+            # First failure: config write fails. Second failure: restoring the vault fails too.
+            def disk_full(_cfg):
+                break_storage(monkeypatch)
+                raise OSError("No space left on device")
+
+            monkeypatch.setattr(container.config_store, "write", disk_full)
+            if action == "remove":
+                response = client.delete("/config/provider-keys/OPENAI_API_KEY")
+                assert response.status_code == 500
+                expected = None
+            else:
+                replaced = {
+                    **initial,
+                    "provider": {**OPENAI, "api_key": "sk-second"},
+                }
+                response = client.put("/config", json=replaced)
+                assert response.status_code == 400
+                expected = "sk-second"
+
+            assert "keys could not be restored" in response.json()["detail"].lower()
+            assert vault.get("OPENAI_API_KEY") == expected
+            assert container.orchestrator._provider.api_key == expected
+            assert container.smart_planner._provider.api_key == expected
+            if expected is None:
+                assert container.retrieval_engine._embedder is None
+            else:
+                assert container.retrieval_engine._embedder is not None
+                assert container.retrieval_engine._embedder.api_key == expected
+    finally:
+        container.close()
