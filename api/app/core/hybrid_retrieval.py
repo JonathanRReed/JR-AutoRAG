@@ -62,7 +62,7 @@ from .passages import cut_passages, searched_text
 from .paths import data_path
 from .postings import WordIndex, best, with_all
 from .secrets_vault import get_secrets_vault
-from .words import says_something, words
+from .words import QUESTION_WORDS, question_words, says_something, words
 
 if TYPE_CHECKING:
     from sentence_transformers import CrossEncoder, SentenceTransformer
@@ -427,23 +427,7 @@ class AutoHybridWeights:
     """
 
     # Question words indicate semantic/conceptual intent
-    QUESTION_WORDS = frozenset(
-        {
-            "what",
-            "why",
-            "how",
-            "when",
-            "where",
-            "who",
-            "which",
-            "explain",
-            "describe",
-            "compare",
-            "difference",
-            "summarize",
-            "overview",
-        }
-    )
+    QUESTION_WORDS = QUESTION_WORDS
 
     @classmethod
     def compute_weights(
@@ -1509,19 +1493,8 @@ class HybridRetrievalEngine:
         """
         return words(text)
 
-    _QUESTION_FILLERS = frozenset(
-        "a an the is are was were do does did what when where how which who why of on in to for and".split()
-    )
-
     def _lexical_query_tokens(self, query: str) -> list[str]:
-        # BM25 and literal overlap each get a vote. Avoid rewarding the same
-        # function words twice, but preserve short and quoted lookups.
-        tokens = self._tokenize(query)
-        if len(tokens) < 4 or '"' in query or not (
-            query.rstrip().endswith("?") or tokens[0] in AutoHybridWeights.QUESTION_WORDS
-        ):
-            return tokens
-        return [token for token in tokens if token not in self._QUESTION_FILLERS] or tokens
+        return question_words(query)
 
     def _tokenize_terms(self, text: str) -> list[str]:
         """Tokenize text into alphanumeric terms for scoring boosts."""

@@ -114,6 +114,22 @@ def words(text: str) -> list[str]:
     return [word for run in found.findall(_plain(text)) for part in parts.findall(run) for word in _pairs(part)]
 
 
+QUESTION_WORDS = frozenset("what why how when where who which explain describe compare difference summarize overview".split())
+_QUESTION_FILLERS = frozenset(
+    "a an the is are was were do does did what when where how which who why of on in to for and".split()
+)
+
+
+def question_words(question: str) -> list[str]:
+    """The words of a question that search looks for."""
+    # BM25 and literal overlap each get a vote. Avoid rewarding the same
+    # function words twice, but preserve short and quoted lookups.
+    found = words(question)
+    if len(found) < 4 or '"' in question or not (question.rstrip().endswith("?") or found[0] in QUESTION_WORDS):
+        return found
+    return [word for word in found if word not in _QUESTION_FILLERS] or found
+
+
 def _pairs(part: str) -> list[str]:
     if len(part) < 3 or not re.match(f"[{_JOINED}]", part):
         return [part]

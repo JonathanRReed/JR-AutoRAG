@@ -14,7 +14,6 @@ import json
 import logging
 import mimetypes
 import tempfile
-import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -56,6 +55,7 @@ from .ocr import OCRRouter, PAGE_TIMEOUT_SECONDS, _count_pages, active_pdf_sessi
 from .places import Places, moved_spans, spans_in_order, spans_of_items, to_metadata
 from .office_text import (
     _finalize_notes,
+    extract_docx_text,
     extract_eml_text,
     extract_html_text,
     extract_pptx_text,
@@ -1376,42 +1376,7 @@ class IngestPipeline:
             return ""
 
     def _extract_docx_text(self, content: bytes) -> str:
-        """Extract text from a .docx using python-docx or a zip/XML fallback."""
-        docx_mod = _get_docx()
-        if docx_mod:
-            try:
-                doc = docx_mod.Document(io.BytesIO(content))
-                parts = [para.text for para in doc.paragraphs if para.text and para.text.strip()]
-                for table in doc.tables:
-                    for row in table.rows:
-                        row_text = " | ".join(cell.text.strip() for cell in row.cells)
-                        if row_text.strip(" |"):
-                            parts.append(row_text)
-                combined = "\n".join(parts)
-                if combined.strip():
-                    return combined
-            except Exception as exc:
-                print(f"Error extracting Word text: {exc}")
-
-        try:
-            with zipfile.ZipFile(io.BytesIO(content)) as archive:
-                xml_data = archive.read("word/document.xml")
-            root = ET.fromstring(xml_data)
-            namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-            lines: list[str] = []
-            buffer: list[str] = []
-            for elem in root.iter():
-                if elem.tag == f"{namespace}t" and elem.text:
-                    buffer.append(elem.text)
-                elif elem.tag == f"{namespace}p" and buffer:
-                    lines.append("".join(buffer).strip())
-                    buffer = []
-            if buffer:
-                lines.append("".join(buffer).strip())
-            return "\n".join([line for line in lines if line])
-        except Exception as exc:
-            print(f"Error parsing DOCX fallback: {exc}")
-            return ""
+        return extract_docx_text(content, _get_docx())
 
     def _chunker(self) -> tuple[int, Any]:
         """The passage length, and what cuts prose into passages, as set in Settings."""

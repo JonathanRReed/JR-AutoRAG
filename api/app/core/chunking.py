@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
 
-import numpy as np
 
 from ..embedding_profiles import fits
 
@@ -176,6 +175,7 @@ class SemanticChunker:
             or not all(fits(self._embedder, sentence) for sentence in sentences)
         ):
             return []
+        import numpy as np  # Only needed here, and slow to load.
 
         try:
             embeddings = np.asarray(
