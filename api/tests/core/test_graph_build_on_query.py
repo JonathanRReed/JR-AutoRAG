@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pytest
 
+from app.core.artifact_builder import ArtifactBuilder, ArtifactState
 from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
 from app.core.documents import Document, DocumentStore
@@ -99,13 +100,24 @@ async def test_query_builds_the_graph_on_demand_and_reports_extraction_progress(
     assert not orchestrator._graph_ready
     events: list[dict] = []
 
-    result = await orchestrator.answer(QUESTION, on_progress=events.append)
+    orchestrator._artifact_builder = ArtifactBuilder(tmp_path / "artifacts")
+    advance = ArtifactState.advance
+
+    def record(self, stage, done, total, detail=None):
+        events.append({"stage": stage, "detail": detail or ""})
+        advance(self, stage, done, total, detail)
+
+    monkeypatch.setattr(ArtifactState, "advance", record)
+    result = await orchestrator.answer(QUESTION)
     QueryResponse(**result)
 
     step = _step(result, "graph_build")
-    assert step["status"] == "completed", step
-    assert step["details"]["graph_ready"] is True
-    assert step["details"]["entity_count"] >= 2
+    assert step["status"] == "skipped" and step["details"]["reason"] == "background", step
+    await orchestrator._graph_task
+    status = orchestrator.get_artifact_build_status()["graph_rag"]
+    assert status["status"] == "ready"
+    assert status["item_count"] >= 2
+    assert status["passages_done"] == status["passages_total"] > 0
     assert orchestrator._graph_ready
     assert {"lending desk", "book renewal"} <= set(orchestrator._graph_rag.entities)
 

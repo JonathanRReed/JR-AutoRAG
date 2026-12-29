@@ -614,6 +614,7 @@ def test_monitoring_health_cache_clear_audit_and_traces_redaction(
     assert client.post("/api/cache/rebuild").status_code == 200
     assert client.delete("/api/metrics/presets/clear").status_code == 200
     assert client.post("/api/artifacts/build").status_code == 200
+    assert client.post("/api/artifacts/stop").json() == {"status": "stopped"}
 
     system_entries = audit.query(action=AuditAction.SYSTEM, limit=50)
     actions = {e.details.get("action") for e in system_entries}

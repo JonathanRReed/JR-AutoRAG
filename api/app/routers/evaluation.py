@@ -104,7 +104,9 @@ async def run_evaluation(
             average_tokens=0.0,
         )
 
-    tasks = [container.orchestrator.answer(q) for q in payload.questions]
+    from ..core.model_queue import evaluation
+
+    tasks = [evaluation(container.orchestrator.answer(q)) for q in payload.questions]
     responses = await asyncio.gather(*tasks)
 
     avg_coverage = sum(r["metrics"].get("coverage", 0.0) for r in responses) / len(responses)

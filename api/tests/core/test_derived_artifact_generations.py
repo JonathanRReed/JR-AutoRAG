@@ -400,6 +400,8 @@ def test_an_index_time_graph_build_overtaken_by_a_delete_sends_no_more_text_and_
     engine._cache_manager = CacheManager()
 
     engine.build()
+    engine._graph_thread.join(5)
+    assert not engine._graph_thread.is_alive()
 
     assert len(provider.calls) == 1
     assert "desk 6" not in provider.calls[0]
@@ -408,6 +410,8 @@ def test_an_index_time_graph_build_overtaken_by_a_delete_sends_no_more_text_and_
 
     # The rebuild that the second delete runs builds the graph from what is left.
     engine.build()
+    engine._graph_thread.join(5)
+    assert not engine._graph_thread.is_alive()
 
     assert engine._graph_ready is True
     assert "desk-6" not in set(engine._graph_rag.chunk_documents.values())

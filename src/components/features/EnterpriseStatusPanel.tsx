@@ -30,6 +30,9 @@ type ArtifactStage = "not_built" | "building" | "ready" | "failed";
 interface ArtifactState {
     status: ArtifactStage;
     progress?: number;
+    passages_done?: number;
+    passages_total?: number;
+    remaining_seconds?: number | null;
     item_count?: number;
     error?: string;
     corpus_version?: string;
@@ -156,7 +159,9 @@ export function EnterpriseStatusPanel({
         artifactStatus.graph_rag.status === "building" ? artifactStatus.graph_rag.progress : undefined,
         artifactStatus.raptor.status === "building" ? artifactStatus.raptor.progress : undefined,
     ].filter((value): value is number => typeof value === "number");
-    const activeProgress = activeProgresses.length ? Math.max(...activeProgresses) : null;
+    const graph = artifactStatus.graph_rag;
+    const buildingGraph = graph.status === "building";
+    const activeProgress = buildingGraph ? graph.progress ?? null : activeProgresses[0] ?? null;
 
     const normalizeState = (
         state: ArtifactState | undefined,
@@ -167,6 +172,9 @@ export function EnterpriseStatusPanel({
         status: state?.status ?? fallbackStatus ?? "not_built",
         progress: state?.progress ?? fallbackProgress,
         item_count: state?.item_count,
+        passages_done: state?.passages_done,
+        passages_total: state?.passages_total,
+        remaining_seconds: state?.remaining_seconds,
         error: state?.error,
         corpus_version: state?.corpus_version ?? fallbackVersion,
         started_at: state?.started_at,
@@ -351,6 +359,21 @@ export function EnterpriseStatusPanel({
         }
     };
 
+    const stopGraph = async () => {
+        const operation = requests.start("stop-graph", { timeoutMs: 5000 });
+        try {
+            const response = await operation.fetch(buildApiUrl(baseUrl, "/api/artifacts/stop"), {
+                method: "POST", headers: buildAuthHeaders(),
+            });
+            if (!response.ok) throw new Error();
+            if (operation.current()) void fetchStatus();
+        } catch {
+            if (operation.current()) toast({ title: "Could not stop the graph build", variant: "error" });
+        } finally {
+            operation.finish();
+        }
+    };
+
     const handleBuild = async (type?: string) => {
         const operation = requests.start();
         toast({
@@ -360,7 +383,8 @@ export function EnterpriseStatusPanel({
 
         const headers: Record<string, string> = { "Content-Type": "application/json", ...buildAuthHeaders() };
         try {
-            const res = await operation.fetch(buildApiUrl(baseUrl, "/api/artifacts/build?force=true"), {
+            const path = "/api/artifacts/build?force=true" + (type === "RAPTOR" ? "&hierarchy_only=true" : "");
+            const res = await operation.fetch(buildApiUrl(baseUrl, path), {
                 method: "POST",
                 headers,
                 body: JSON.stringify({}),
@@ -495,7 +519,10 @@ export function EnterpriseStatusPanel({
                                 </div>
                                 <div className="flex items-center gap-2">
                                     <StatusBadge status={artifactStatus.graph_rag.status} />
-                                    {artifactStatus.graph_rag.status === "not_built" && (
+                                    {buildingGraph && (
+                                        <Button variant="ghost" size="sm" onClick={stopGraph}>Stop</Button>
+                                    )}
+                                    {(graph.status === "not_built" || graph.status === "failed") && (
                                         <Button
                                             variant="ghost"
                                             size="icon"
@@ -535,15 +562,23 @@ export function EnterpriseStatusPanel({
                             </div>
                         </div>
 
+                        {graph.status === "failed" && (
+                            <p className="text-xs" role="alert">The graph is incomplete. Try again.</p>
+                        )}
                         {isBuilding && (
                             <div className="mt-3 space-y-1.5">
                                 <div className="flex justify-between text-xs text-muted-foreground">
                                     <span className="flex items-center gap-1.5">
                                         <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                                        Building index...
+                                        {buildingGraph && graph.passages_total
+                                            ? `${graph.passages_done ?? 0} of ${graph.passages_total} passages`
+                                            : "Building index..."}
+                                        {buildingGraph && graph.remaining_seconds != null && graph.remaining_seconds > 0
+                                            ? ` · about ${Math.ceil(graph.remaining_seconds / 60)} min left`
+                                            : null}
                                     </span>
                                     {activeProgress !== null && (
-                                        <span className="font-mono tabular-nums">{activeProgress}%</span>
+                                        <span className="font-mono tabular-nums">{Math.floor(activeProgress)}%</span>
                                     )}
                                 </div>
                                 {activeProgress !== null && (

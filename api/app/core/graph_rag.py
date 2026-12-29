@@ -13,16 +13,18 @@ Paper: https://arxiv.org/abs/2404.16130
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from .evidence_framing import evidence_rule, new_boundary, render_evidence_block
+from . import model_queue
 from .pii_detector import clip_text
 
 if TYPE_CHECKING:
@@ -121,6 +123,36 @@ class Community:
     level: int = 0  # Hierarchy level (for Leiden algorithm)
 
 
+async def background_chat(provider, messages, limit, should_continue=None):
+    """Recheck the snapshot after waiting and before a compatibility retry."""
+    import httpx
+
+    from .providers import LLMProvider, OllamaProvider, ProviderError
+
+    controls = {}
+    if isinstance(provider, OllamaProvider):
+        controls["num_predict"] = limit
+        if not getattr(provider, "_graph_without_think_flag", False):
+            controls["think"] = False
+    elif isinstance(provider, LLMProvider):
+        controls["max_tokens"] = limit
+
+    while True:
+        async with model_queue.background(model_queue.local(provider)):
+            if should_continue and not should_continue():
+                return None
+            try:
+                return await provider.chat(messages, **controls)
+            except ProviderError as exc:
+                cause = exc.__cause__
+                if ("think" not in controls or not isinstance(cause, httpx.HTTPStatusError)
+                        or cause.response.status_code != 400
+                        or "does not support thinking" not in cause.response.text.lower()):
+                    raise
+                provider._graph_without_think_flag = True
+                del controls["think"]
+
+
 class GraphRAG:
     """Knowledge graph construction and graph-guided retrieval.
 
@@ -162,6 +194,7 @@ STRICT FORMATTING RULES:
         self.relationships: list[Relationship] = []
         self.communities: list[Community] = []
         self.chunk_documents: dict[str, str] = {}
+        self.failures = 0
         self._graph: Any = None  # NetworkX graph
 
     @property
@@ -179,13 +212,13 @@ STRICT FORMATTING RULES:
         chunk_id: str,
         provider: LLMProvider,
         should_continue: Callable[[], bool] | None = None,
+        *, single_attempt: bool = False,
     ) -> tuple[list[Entity], list[Relationship]]:
         """Extract both entities and relationships in a single pass with retries.
 
         ``should_continue`` is checked before every attempt, so a retry does
         not send the chunk again once it returns False.
         """
-        import asyncio
         import re
 
         boundary = new_boundary()
@@ -201,14 +234,16 @@ STRICT FORMATTING RULES:
             if should_continue is not None and not should_continue():
                 return [], []
             try:
-                response = await provider.chat([
+                response = await background_chat(provider, [
                     {
                         "role": "system",
                         "content": "You are a precise knowledge graph extractor. Always respond in valid JSON. "
                         "No Markdown. " + evidence_rule(boundary),
                     },
                     {"role": "user", "content": prompt},
-                ])
+                ], 1024, should_continue)
+                if response is None:
+                    return [], []
 
                 clean_response = response.strip()
 
@@ -224,7 +259,7 @@ STRICT FORMATTING RULES:
 
                 data = _parse_llm_json(clean_response)
                 if data is None:
-                    if attempt < 2:
+                    if not single_attempt and attempt < 2:
                         continue
                     raise ValueError(f"Failed to parse JSON: {clean_response[:100]}...")
 
@@ -266,6 +301,8 @@ STRICT FORMATTING RULES:
                 return entities, relationships
 
             except Exception as e:
+                if single_attempt:
+                    raise
                 await asyncio.sleep(0.5 * (attempt + 1))
                 if attempt == 2:
                     # Provide more descriptive error details for debugging
@@ -307,6 +344,7 @@ STRICT FORMATTING RULES:
         provider: LLMProvider,
         on_progress: Callable[[str, int, int, str | None], None] | None = None,
         should_continue: Callable[[], bool] | None = None,
+        checkpoint: tuple[dict, Callable[[], None]] | None = None,
     ) -> None:
         """Build knowledge graph from document chunks.
 
@@ -315,44 +353,65 @@ STRICT FORMATTING RULES:
         ``should_continue`` is checked before each chunk is sent to the
         model; once it returns False no further chunk is sent.
         """
-        import asyncio
 
-        # Limit concurrent LLM calls to prevent local provider overload (e.g. Ollama queue full)
-        semaphore = asyncio.Semaphore(3)
+        semaphore = asyncio.Semaphore(1 if model_queue.local(provider) else 3)
         total_chunks = len(chunks)
         processed_chunks = 0
+        results = [([], []) for _ in chunks]
+        saved, save = checkpoint or ({}, None)
 
-        async def process_chunk(chunk: EvidenceChunk) -> tuple[list[Entity], list[Relationship]]:
+        async def process_chunk(index: int) -> int | None:
             nonlocal processed_chunks
-            chunk_id = getattr(chunk, 'id', str(id(chunk)))
-            chunk_doc_id = getattr(chunk, 'doc_id', None)
-            if chunk_doc_id is not None:
-                self.chunk_documents[chunk_id] = chunk_doc_id
-            chunk_text = getattr(chunk, 'snippet', '') or getattr(chunk, 'text', '')
-
-            if not chunk_text:
-                processed_chunks += 1
-                return [], []
-
+            chunk = chunks[index]
+            chunk_id = getattr(chunk, "id", str(id(chunk)))
+            if (doc_id := getattr(chunk, "doc_id", None)) is not None:
+                self.chunk_documents[chunk_id] = doc_id
+            text = getattr(chunk, "snippet", "") or getattr(chunk, "text", "")
             async with semaphore:
-                if should_continue is not None and not should_continue():
-                    return [], []
-                # Optimized: Extract both in one call
-                chunk_entities, chunk_relationships = await self.extract_knowledge_from_chunk(
-                    chunk_text, chunk_id, provider, should_continue=should_continue,
-                )
-
-            processed_chunks += 1
-            if on_progress:
-                detail = f"Found {len(chunk_entities)} entities, {len(chunk_relationships)} relations"
-                on_progress("extracting_graph", processed_chunks, total_chunks, detail)
-            return chunk_entities, chunk_relationships
+                if should_continue and not should_continue():
+                    return None
+                if chunk_id in saved:
+                    try:
+                        entities, relations = saved[chunk_id]
+                        results[index] = (
+                            [Entity(**{**e, "type": EntityType(e["type"])}) for e in entities],
+                            [Relationship(**r) for r in relations],
+                        )
+                        text = ""
+                    except (TypeError, KeyError, ValueError):
+                        pass
+                if text:
+                    try:
+                        results[index] = await self.extract_knowledge_from_chunk(
+                            text, chunk_id, provider, should_continue, single_attempt=True,
+                        )
+                    except Exception:
+                        return index
+                if should_continue and not should_continue():
+                    return None
+                if text and save:
+                    saved[chunk_id] = [[asdict(item) for item in group] for group in results[index]]
+                    save()
+                processed_chunks += 1
+                if on_progress:
+                    entities, relations = results[index]
+                    detail = f"Found {len(entities)} entities, {len(relations)} relations"
+                    on_progress("extracting_graph", processed_chunks, total_chunks, detail)
+                return None
 
         if on_progress:
             on_progress("extracting_graph", 0, total_chunks)
 
-        # Merge in passage order, independent of which model call finished first.
-        results = await asyncio.gather(*(process_chunk(c) for c in chunks))
+        # Put failed calls at the back. Merge in passage order even when a retry finishes last.
+        pending = list(range(total_chunks))
+        for attempt in range(2):
+            if not pending or (should_continue and not should_continue()):
+                break
+            if attempt:
+                await asyncio.sleep(0.5)
+            outcomes = await asyncio.gather(*(process_chunk(i) for i in pending))
+            pending = [i for i in outcomes if i is not None]
+        self.failures += len(pending)
         all_entities = [entity for entities, _ in results for entity in entities]
         all_relationships = [rel for _, relationships in results for rel in relationships]
 
@@ -440,14 +499,13 @@ STRICT FORMATTING RULES:
 
         ``should_continue`` is checked before each summary is requested.
         """
-        import asyncio
         summaries = {}
 
         total_communities = len(self.communities)
         processed_communities = 0
-        semaphore = asyncio.Semaphore(5)  # Limit concurrent summaries
+        semaphore = asyncio.Semaphore(1 if model_queue.local(provider) else 5)
 
-        async def summarize_community(community: Community) -> None:
+        async def summarize_community(community: Community, retry=False) -> None:
             nonlocal processed_communities
 
             if not community.entities:
@@ -497,15 +555,23 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
                 async with semaphore:
                     if should_continue is not None and not should_continue():
                         return
-                    response = await provider.chat([
+                    response = await background_chat(provider, [
                         {"role": "system", "content": "You are a knowledge graph summarizer."},
                         {"role": "user", "content": prompt},
-                    ])
+                    ], 192, should_continue)
+                    if response is None:
+                        return
+                    if not response.strip():
+                        raise ValueError("Empty summary")
                 # A cut inside an email address or phone number would leave a
                 # piece that redaction no longer recognises.
                 community.summary = clip_text(response.strip(), 300)
                 summaries[community.id] = community.summary
             except Exception:
+                if not retry:
+                    failed.append(community)
+                    return
+                self.failures += 1
                 community.summary = f"Cluster of {len(community.entities)} related entities"
                 summaries[community.id] = community.summary
 
@@ -516,7 +582,11 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
         if on_progress:
             on_progress("summarizing_communities", 0, total_communities)
 
+        failed = []
         await asyncio.gather(*(summarize_community(c) for c in self.communities))
+        if failed and (not should_continue or should_continue()):
+            await asyncio.sleep(0.5)
+            await asyncio.gather(*(summarize_community(c, retry=True) for c in failed))
         return summaries
 
     def query_entities(self, query: str, top_k: int = 5) -> list[Entity]:

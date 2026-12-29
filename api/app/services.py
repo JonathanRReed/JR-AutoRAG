@@ -162,6 +162,7 @@ class ServiceContainer:
         )
         # Reading a saved index is quick. Everything slow (models, and a new index if
         # there is none) runs in the background, started below.
+        self.retrieval_engine.managed_graph = True
         index_loaded = self.retrieval_engine.load_index()
 
         self.provider_factory = ProviderFactory()

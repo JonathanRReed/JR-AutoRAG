@@ -533,10 +533,12 @@ class TraceReplayer:
 
             config_snapshot_applied, config_snapshot_error = self._apply_config_snapshot(config_snapshot)
 
-            result = await self._orchestrator.answer(
+            from .model_queue import evaluation
+
+            result = await evaluation(self._orchestrator.answer(
                 query=query,
                 trace_id=f"replay_{original_trace_id}",
-            )
+            ))
 
             new_trace = result.get("trace_bundle", {})
             replay_trace_id = new_trace.get("trace_id", "unknown")

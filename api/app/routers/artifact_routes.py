@@ -33,15 +33,25 @@ async def get_raptor_data() -> dict:
 
 
 @router.post("/build")
-async def trigger_build(request: Request, force: bool = False) -> dict:
+async def trigger_build(request: Request, force: bool = False, hierarchy_only: bool = False) -> dict:
     """Manually trigger background artifact build (G4)."""
     orchestrator = get_orchestrator()
     if orchestrator is None:
         raise HTTPException(status_code=503, detail="Orchestrator not initialized")
 
-    result = orchestrator.trigger_artifact_build(force=force)
+    result = orchestrator.trigger_artifact_build(force=force, hierarchy_only=hierarchy_only)
     audit_trail.record(request, AuditAction.SYSTEM, {
         "action": "artifact_build",
         "force": force,
     })
     return result
+
+
+@router.post("/stop")
+async def stop_build(request: Request) -> dict:
+    orchestrator = get_orchestrator()
+    if orchestrator is None:
+        raise HTTPException(status_code=503, detail="Orchestrator not initialized")
+    orchestrator.stop_graph()
+    audit_trail.record(request, AuditAction.SYSTEM, {"action": "artifact_stop"})
+    return {"status": "stopped"}

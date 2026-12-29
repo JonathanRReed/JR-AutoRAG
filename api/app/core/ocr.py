@@ -32,6 +32,7 @@ from .pdf_pages import (
     readable_characters,
     text_score,
 )
+from .model_queue import background_sync
 from .providers import bearer, resolve_provider_api_key
 
 logger = logging.getLogger(__name__)
@@ -360,15 +361,16 @@ class VisionModelOCRProvider(BaseOCRProvider):
             timeout=client_timeout, headers=headers, trust_env=not self.is_local(), follow_redirects=False
         )
         try:
-            response = client.post(
-                self._resolve_chat_endpoint(str(provider.base_url)),
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": content}],
-                    "stream": False,
-                    "temperature": 0,
-                },
-            )
+            with background_sync(self.is_local(), deadline=time.monotonic() + client_timeout):
+                response = client.post(
+                    self._resolve_chat_endpoint(str(provider.base_url)),
+                    json={
+                        "model": model,
+                        "messages": [{"role": "user", "content": content}],
+                        "stream": False,
+                        "temperature": 0,
+                    },
+                )
             response.raise_for_status()
             body = response.json()
         except (httpx.ConnectError, httpx.HTTPStatusError) as exc:

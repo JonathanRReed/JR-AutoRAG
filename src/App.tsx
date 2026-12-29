@@ -2519,6 +2519,7 @@ export function App() {
 
                     <Suspense fallback={<LoadingSpinner message="Loading RAG settings..." />}>
                       <AdvancedRAGSettings
+                        passageCount={documents.reduce((sum, doc) => sum + (doc.chunk_count ?? 0), 0)}
                         key={currentScope().generation}
                         retrieval={config?.retrieval}
                         backends={config?.backends}

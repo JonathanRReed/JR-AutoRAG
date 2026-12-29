@@ -513,14 +513,17 @@ Sections:
 Summary:"""
 
         try:
-            response = await provider.chat(
+            from .graph_rag import background_chat
+
+            response = await background_chat(
+                provider,
                 [
                     {
                         "role": "system",
                         "content": "You are a precise document summarizer.",
                     },
                     {"role": "user", "content": prompt},
-                ]
+                ], 192,
             )
             return clip_text(response.strip(), self.summary_max_length)
         except Exception:

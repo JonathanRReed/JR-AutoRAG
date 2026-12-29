@@ -50,6 +50,7 @@ DOCS_PATHS = {"/docs", "/openapi.json", "/redoc"}
 
 ROUTE_SCOPES = {
     "/api/artifacts/build": "admin",
+    "/api/artifacts/stop": "admin",
     "/api/cache/clear": "admin",
     "/api/cache/older-index": "admin",  # Only who may rebuild is offered it.
     "/api/cache/rebuild": "admin",

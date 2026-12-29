@@ -9,6 +9,7 @@ import { Boxes, ChevronDown, GitMerge, Layers3, Package, Sliders, ShieldCheck, L
 import type { FallbackConfig, ModelState, ModelStatus, RetrievalDefaults, SubsystemBackendConfig } from "@/types";
 
 interface AdvancedRAGSettingsProps {
+    passageCount?: number;
     retrieval: RetrievalDefaults | undefined;
     backends: Record<string, SubsystemBackendConfig> | undefined;
     fallbacks: Record<string, FallbackConfig> | undefined;
@@ -39,7 +40,13 @@ const MODEL_STATES: Record<ModelState, string> = {
 
 const modelState = (status: ModelState) => MODEL_STATES[status] ?? "not checked yet";
 
+export function graphEstimate(count: number) {
+    const passages = Math.min(100, count || 100);
+    return `${passages} passages · about ${Math.ceil(passages * 1.5)} min at 90 s each`;
+}
+
 export function AdvancedRAGSettings({
+    passageCount = 0,
     retrieval,
     backends,
     fallbacks,
@@ -637,6 +644,9 @@ export function AdvancedRAGSettings({
                                                 <SelectItem value="off">Disabled</SelectItem>
                                             </SelectContent>
                                         </Select>
+                                        {feature.id === "graph" && passageCount >= 10 && (
+                                            <span className="block text-xs tabular-nums">{graphEstimate(passageCount)}</span>
+                                        )}
                                     </div>
                                 ))}
                             </div>

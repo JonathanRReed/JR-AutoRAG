@@ -27,6 +27,7 @@ from ..schemas.config import (
     is_local_provider_url,
     is_public_provider_url,
 )
+from . import model_queue
 from .secrets_vault import get_secrets_vault
 
 DEFAULT_PROVIDER_TIMEOUT = 300.0
@@ -435,6 +436,7 @@ class _HTTPProvider(LLMProvider):
 
     endpoint: str = ""
 
+    @model_queue.evaluation_call
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         try:
@@ -544,6 +546,7 @@ class OllamaProvider(_HTTPProvider):
             }
         return None
 
+    @model_queue.evaluation_call
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         headers = self._get_headers()
@@ -709,6 +712,7 @@ class CloudProvider(_HTTPProvider):
     def _get_headers(self) -> dict[str, str] | None:
         return {"Authorization": bearer(self.api_key)} if self.api_key else None
 
+    @model_queue.evaluation_call
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         headers = self._get_headers()
@@ -789,6 +793,7 @@ class OpenRouterProvider(_HTTPProvider):
             headers["Authorization"] = bearer(self.api_key)
         return headers
 
+    @model_queue.evaluation_call
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         headers = self._get_headers()

@@ -659,6 +659,8 @@ class HybridRetrievalEngine:
         self._graph_rag: Any | None = None
         self._graph_ready: bool = False
         self._graph_failed: bool = False
+        self.managed_graph = False
+        self._graph_thread: threading.Thread | None = None
 
         if load_models:
             self._init_models()
@@ -1430,7 +1432,7 @@ class HybridRetrievalEngine:
                 self.build()
             return True
 
-        if graph_enabled:
+        if graph_enabled and not self.managed_graph:
             self.build()
             return True
 
@@ -2188,88 +2190,10 @@ class HybridRetrievalEngine:
                 return
             self._rebuild_trees_parallel(on_progress=on_progress, docs=docs)
 
-        # Build GraphRAG if enabled (restricted to max chunks for build time)
-        if self._config.graph:
-            if snapshot_stopped():
-                return
-            emit("building_knowledge_graph", 0, 1)
-            try:
-                # Use a background loop for async GraphRAG building if we're in a sync context
-                from .gatherer import EvidenceChunk
-                from .graph_rag import GraphRAG
-                from .providers import ProviderFactory
-
-                # We need a provider for building. Default to OpenAI if not fixed.
-                # In JR-AutoRAG, Orchestrator usually provides this, but here we try factory.
-                factory = ProviderFactory()
-                provider = factory.get_default_provider()  # Simplified for build phase
-
-                if provider:
-                    # Built aside and published only if the snapshot is still
-                    # current when the build ends.
-                    graph = GraphRAG()
-                    max_graph_chunks = 100  # Safety limit for build phase
-                    evidence = [
-                        EvidenceChunk(
-                            id=f"{did}-{c.index}", title=did, snippet=c.text, score=1.0, doc_id=did
-                        )
-                        for did, c in self._chunks
-                    ]
-                    # Withheld documents never reach graph extraction.
-                    from .source_screening import outside_request_report
-
-                    with outside_request_report():
-                        evidence = graph_screener.screen_chunks(evidence)[:max_graph_chunks]
-
-                    async def build_g():
-                        # Checked before every model call: a document deleted
-                        # while this build runs is in its snapshot.
-                        await graph.build_from_chunks(evidence, provider, should_continue=snapshot_is_current)
-                        if not snapshot_is_current():
-                            return
-                        graph.detect_communities()
-                        await graph.summarize_communities(provider, should_continue=snapshot_is_current)
-                        if snapshot_is_current():
-                            self._graph_rag = graph
-                            self._graph_ready = True
-                        else:
-                            print("HybridRetrievalEngine: documents or screening changed during the graph build; "
-                                  "the graph was not kept")
-
-                    try:
-                        try:
-                            asyncio.get_running_loop()
-                        except RuntimeError:
-                            asyncio.run(build_g())
-                        else:
-                            error: Exception | None = None
-                            done = threading.Event()
-
-                            def runner():
-                                nonlocal error
-                                try:
-                                    asyncio.run(build_g())
-                                except Exception as exc:
-                                    error = exc
-                                finally:
-                                    done.set()
-
-                            thread = threading.Thread(
-                                target=runner,
-                                name="autorag-graph-build",
-                                daemon=True,
-                            )
-                            thread.start()
-                            done.wait()
-                            if error:
-                                raise error
-                    except Exception as e:
-                        print(f"Warning: GraphRAG building async execution failed: {e}")
-                        self._graph_failed = True
-            except Exception as e:
-                print(f"Warning: GraphRAG indexing failed: {e}")
-                self._graph_failed = True
-            emit("building_knowledge_graph", 1, 1)
+        # The service schedules its screened graph after committing the new settings
+        # or publishing the passages. Standalone indexes own their worker.
+        if self._config.graph and not self.managed_graph and not snapshot_stopped():
+            self._start_graph(snapshot_is_current, graph_screener)
 
         emit("building_metadata_cache", 0, 1)
 
@@ -2283,6 +2207,52 @@ class HybridRetrievalEngine:
             emit("saving_index", 0, 1)
             self.save_index()
             emit("saving_index", 1, 1)
+
+    def _start_graph(self, current, screener) -> None:
+        from .gatherer import EvidenceChunk
+        from .graph_rag import GraphRAG
+        from .providers import ProviderFactory
+        from .source_screening import outside_request_report
+
+        chunks = list(self._chunks)
+
+        def active():
+            return self._graph_thread is threading.current_thread() and self._config.graph and not self.closed and current()
+
+        async def build():
+            provider = ProviderFactory().get_default_provider()
+            if not provider or not active():
+                return
+            graph = GraphRAG()
+            with outside_request_report():
+                evidence = screener.screen_chunks([
+                    EvidenceChunk(id=f"{did}-{c.index}", title=did, snippet=c.text, score=1.0, doc_id=did)
+                    for did, c in chunks
+                ])[:100]
+            await graph.build_from_chunks(evidence, provider, should_continue=active)
+            if not active():
+                return
+            graph.detect_communities()
+            await graph.summarize_communities(provider, should_continue=active)
+            with self._index_lock:
+                if active():
+                    self._graph_failed = bool(graph.failures)
+                    if not graph.failures:
+                        self._graph_rag = graph
+                        self._graph_ready = True
+                        if self._persist_path:
+                            self._save_soon()
+
+        def run():
+            try:
+                asyncio.run(build())
+            except Exception as exc:
+                if active():
+                    self._graph_failed = True
+                    logging.getLogger(__name__).warning("Graph build failed: %s", type(exc).__name__)
+
+        self._graph_thread = threading.Thread(target=run, name="autorag-graph-build", daemon=True)
+        self._graph_thread.start()
 
     @property
     def can_publish_words(self) -> bool:
@@ -3029,6 +2999,7 @@ class HybridRetrievalEngine:
         self._bm25 = None
         self._tokenized_corpus = []
         self._trees = {}
+        self._graph_thread = None
         self._graph_rag = None
         self._graph_ready = False
         self._graph_failed = False

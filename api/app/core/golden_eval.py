@@ -574,7 +574,9 @@ class GoldenSetEvaluator:
             nonlocal completed_count
             case_start = time.perf_counter()
 
-            response = await orchestrator.answer(case.question)
+            from .model_queue import evaluation
+
+            response = await evaluation(orchestrator.answer(case.question))
 
             case_duration = (time.perf_counter() - case_start) * 1000
 

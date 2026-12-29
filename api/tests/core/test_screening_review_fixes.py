@@ -489,6 +489,9 @@ async def test_graph_build_during_a_query_does_not_report_unrelated_documents(tm
         [("rules", "Lending rules", ORDINARY_TEXT), ("parking", "Parking note", unrelated)],
         graph=True,
     )
+    from app.core.artifact_builder import ArtifactBuilder
+
+    orchestrator._artifact_builder = ArtifactBuilder(tmp_path / "artifacts")
     built: list[bool] = []
     real_ensure = orchestrator._ensure_graph_context
 
@@ -499,6 +502,7 @@ async def test_graph_build_during_a_query_does_not_report_unrelated_documents(tm
     monkeypatch.setattr(orchestrator, "_ensure_graph_context", ensure)
     result = await ask(orchestrator)
 
+    await orchestrator._graph_task
     assert built, "the query triggered a graph build"
     assert result["withheld_sources"] == []
     assert "withheld" not in result["answer"]

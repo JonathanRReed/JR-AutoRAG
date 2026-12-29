@@ -12,6 +12,7 @@ from typing import Any
 
 from ...schemas.config import AppConfig, is_client_owned_provider_url
 from ..evidence_framing import evidence_rule, new_boundary, render_evidence_block
+from ..model_queue import background
 from ..providers import LLMProvider, ProviderError
 from .job import ExamError, Job
 
@@ -71,30 +72,31 @@ class LocalModel:
             {"role": "system", "content": f"{task}\n\n{evidence_rule(boundary)}\n\nReply with one JSON object only."},
             {"role": "user", "content": f"{block}\n\n{request}".strip()},
         ]
-        started = time.monotonic()
-        job.model_calls += 1
-        try:
-            reply = await asyncio.wait_for(
-                self._provider.chat(
-                    messages,
-                    model=self.name,
-                    temperature=0,
-                    seed=0,
-                    num_ctx=CONTEXT_TOKENS,
-                    num_predict=max_tokens,
-                    max_tokens=max_tokens,
-                    format=schema,
-                    think=False,
-                ),
-                timeout=min(CALL_SECONDS, max(0.1, job.remaining())),
-            )
-        except TimeoutError:
-            job.check()
-            return None
-        except ProviderError as exc:
-            raise NoReply(f"The local model {self.name} did not answer. Check that it is running, then continue.") from exc
-        finally:
-            job.model_seconds += time.monotonic() - started
+        async with background(check=job.check):
+            started = time.monotonic()
+            job.model_calls += 1
+            try:
+                reply = await asyncio.wait_for(
+                    self._provider.chat(
+                        messages,
+                        model=self.name,
+                        temperature=0,
+                        seed=0,
+                        num_ctx=CONTEXT_TOKENS,
+                        num_predict=max_tokens,
+                        max_tokens=max_tokens,
+                        format=schema,
+                        think=False,
+                    ),
+                    timeout=min(CALL_SECONDS, max(0.1, job.remaining())),
+                )
+            except TimeoutError:
+                job.check()
+                return None
+            except ProviderError as exc:
+                raise NoReply(f"The local model {self.name} did not answer. Check that it is running, then continue.") from exc
+            finally:
+                job.model_seconds += time.monotonic() - started
         return _json_object(reply)
 
 

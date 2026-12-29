@@ -1256,6 +1256,7 @@ describe("Product feel & trust-first citation inspection", () => {
         };
 
         await render(createElement(AdvancedRAGSettings, {
+            passageCount: 150,
             retrieval: baseRetrieval,
             backends: {},
             fallbacks: {},
@@ -1290,6 +1291,7 @@ describe("Product feel & trust-first citation inspection", () => {
         });
         await settle();
 
+        expect(container.textContent).toContain("100 passages · about 150 min at 90 s each");
         expect(container.textContent).toContain("Ranking, outline, and evidence guards");
         expect(container.textContent).toContain("Bekko a8m with Ettin 32M");
         expect(container.querySelector("#fusionMode")).not.toBeNull();

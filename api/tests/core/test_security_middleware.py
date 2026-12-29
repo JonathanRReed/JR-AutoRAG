@@ -23,6 +23,7 @@ from app.core.security_middleware import _resolve_required_scope, verify_api_key
         ("/api/metrics/presets/estimates", "GET", "read"),
         ("/providers/local", "GET", "admin"),
         ("/api/artifacts/build", "POST", "admin"),
+        ("/api/artifacts/stop", "POST", "admin"),
         ("/api/cache/clear", "DELETE", "admin"),
         ("/api/cache/rebuild", "POST", "admin"),
         ("/api/metrics/presets/clear", "DELETE", "admin"),

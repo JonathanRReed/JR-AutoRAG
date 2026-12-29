@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import tempfile
@@ -69,6 +70,21 @@ class ArtifactState:
     error: str | None = None
     corpus_version: str = ""
     item_count: int = 0  # entities/nodes count
+    passages_done: int = 0
+    passages_total: int = 0
+    remaining_seconds: int | None = None
+
+    def advance(self, stage, done, total, detail=None):
+        if not total:
+            return
+        if stage == "extracting_graph":
+            self.passages_done, self.passages_total = done, total
+            self.progress = 80 * done / total
+            if self.started_at and done >= 3:
+                self.remaining_seconds = round((time.time() - self.started_at) * (total - done) / done)
+        elif stage == "summarizing_communities":
+            self.remaining_seconds = None
+            self.progress = min(99.9, 80 + 20 * done / total)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +95,9 @@ class ArtifactState:
             "error": self.error,
             "corpus_version": self.corpus_version,
             "item_count": self.item_count,
+            "passages_done": self.passages_done,
+            "passages_total": self.passages_total,
+            "remaining_seconds": self.remaining_seconds,
             "duration_seconds": (
                 self.completed_at - self.started_at
                 if self.started_at and self.completed_at
@@ -232,6 +251,7 @@ class ArtifactBuilder:
         force_rebuild: bool = False,
         generation: int | None = None,
         screening: tuple[int | None, str] | None = None,
+        hierarchy_only: bool = False,
     ) -> None:
         """Trigger background builds for all artifacts.
 
@@ -257,7 +277,8 @@ class ArtifactBuilder:
                 await self._build_task
 
         self._build_task = asyncio.create_task(
-            self._run_builds(chunks, provider, corpus_version, generation, screening)
+            self._build_hierarchy_async(chunks, provider, corpus_version, generation) if hierarchy_only
+            else self._run_builds(chunks, provider, corpus_version, generation, screening)
         )
 
     async def stop(self) -> None:
@@ -287,6 +308,42 @@ class ArtifactBuilder:
     def _is_current(self, generation: int) -> bool:
         return generation == self._generation
 
+    def stop_graph(self):
+        """Invalidate queued calls without waiting for the running one."""
+        with self._lock:
+            self._generation += 1
+            self._progress.graph_rag = ArtifactState()
+            if self._progress.raptor.status == ArtifactStatus.BUILDING:
+                self._progress.raptor = ArtifactState()
+        self._notify_progress()
+
+    def checkpoint(self, chunks, provider, current):
+        """Only the same screened passages and model can resume an extraction."""
+        path = self._persist_path / "graph_passages.json"
+        key = hashlib.sha256(json.dumps([
+            type(provider).__name__, str(getattr(provider, "base_url", "")),
+            str(getattr(provider, "default_model", "")),
+            [(chunk.doc_id, chunk.id, chunk.snippet) for chunk in chunks],
+        ]).encode()).hexdigest()
+        saved = {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if data["key"] == key and isinstance(data["passages"], dict):
+                saved = data["passages"]
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
+
+        def save():
+            with self._lock:
+                if current():
+                    try:
+                        _atomic_write_text(path, json.dumps({"key": key, "passages": saved}))
+                    except OSError:
+                        # The graph remains usable when there is no space for a checkpoint.
+                        pass
+
+        return saved, save
+
     async def _build_graph_async(
         self,
         chunks: list[EvidenceChunk],
@@ -304,36 +361,12 @@ class ArtifactBuilder:
         with self._lock:
             if not self._is_current(generation):
                 return
-            self._progress.graph_rag.status = ArtifactStatus.BUILDING
-            self._progress.graph_rag.started_at = time.time()
-            self._progress.graph_rag.corpus_version = corpus_version
-            self._progress.graph_rag.progress = 0.0
-            self._progress.graph_rag.error = None
+            state = ArtifactState(status=ArtifactStatus.BUILDING, started_at=time.time(), corpus_version=corpus_version)
+            self._progress.graph_rag = state
         self._notify_progress()
 
-        # Progress callback to bridge GraphRAG callbacks to our percentage
-        # GraphRAG stages: extracting_graph (80%), summarizing_communities (20%)
-        def on_graph_progress(stage: str, cur: int, total: int, msg: str | None = None) -> None:
-            if total == 0:
-                return
-
-            nonlocal self
-            base_progress = 0.0
-            scale = 1.0
-
-            if stage == "extracting_graph":
-                base_progress = 0.0
-                scale = 0.8
-            elif stage == "summarizing_communities":
-                base_progress = 80.0
-                scale = 0.2
-
-            ratio = cur / total
-            pct = base_progress + (ratio * scale * 100.0)
-            with self._lock:
-                if not self._is_current(generation):
-                    return
-                self._progress.graph_rag.progress = min(99.9, pct)
+        def on_graph_progress(stage, cur, total, msg=None):
+            state.advance(stage, cur, total, msg)
             self._notify_progress()
 
         # Checked before every model call. The progress callback cannot stop
@@ -361,6 +394,7 @@ class ArtifactBuilder:
 
             await graph.build_from_chunks(
                 chunks, provider, on_progress=on_graph_progress, should_continue=should_continue,
+                checkpoint=self.checkpoint(chunks, provider, should_continue),
             )
             if not should_continue():
                 raise _Superseded
@@ -370,6 +404,8 @@ class ArtifactBuilder:
                 provider, on_progress=on_graph_progress, should_continue=should_continue,
             )
 
+            if graph.failures:
+                raise RuntimeError(f"{graph.failures} graph requests failed twice.")
             graph_path = self._persist_path / f"graph_{corpus_version}.json"
             graph_data = json.dumps(graph.to_dict(), indent=2)
             # Check, persist and publish in one step, so a reset either sees

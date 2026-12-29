@@ -29,13 +29,13 @@ from typing import Any, cast
 
 from ..schemas.config import RETRIEVAL_PRESETS, AppConfig, ClientDataPolicy
 from .abstention import AbstentionResult, get_abstention_rules
-from . import semantic_evidence
+from . import model_queue, semantic_evidence
 from .table_evidence import table_evidence
 from .table_units import add_table_units, contains_table, render_table_passages
 from .research import follow_references, follow_up_query
 from .adaptive_gate import AdaptiveGate, GateDecision
 from .answer_confidence import build_confidence_block, recap_cached_result
-from .artifact_builder import ArtifactStatus, get_artifact_builder
+from .artifact_builder import ArtifactState, ArtifactStatus, get_artifact_builder
 from .budget_planner import BudgetClass, BudgetPlanner
 from .cache import RetrievalMode, get_cache_manager
 
@@ -545,6 +545,10 @@ class Orchestrator:
         self._document_trees: dict[str, DocumentTree] = {}
         self._graph_rag: GraphRAG | None = None
         self._graph_ready = False
+        self._graph_stopped = False
+        self._graph_enabled = False
+        self._graph_job: ArtifactState | None = None
+        self._graph_task: asyncio.Task | None = None
         self._graph_scope_document_ids: tuple[str, ...] | None = None
         self._hierarchy_ready = False
         self._learned_router = LearnedRouter()
@@ -680,6 +684,14 @@ class Orchestrator:
         if previous_policy is not None and previous_policy != self._untrusted_directive_policy():
             self._forget_after_screening_change()
         self._source_screener.note_screening_inputs()
+        enabled = bool(self._config and self._config.retrieval.graph)
+        if getattr(self, "_graph_enabled", False) and not enabled:
+            self.stop_graph()
+        elif enabled and not self._graph_enabled:
+            self._graph_stopped = False
+        self._graph_enabled = enabled
+        if getattr(self._retrieval, "managed_graph", False) is True:
+            self._queue_graph()
 
     # Attributes rebuild() assigns. config_state()/restore_config_state()
     # let a failed config update put all of them back.
@@ -844,6 +856,7 @@ class Orchestrator:
         """
         with self._derived_lock:
             self._derived_generation += 1
+            self._graph_job = None
             # New objects, not clear(): a request may be iterating the old ones.
             self._graph_rag = None
             self._graph_ready = False
@@ -870,6 +883,8 @@ class Orchestrator:
             # The forget set both statuses to not_built; what the rebuild
             # brought back is ready again.
             self._sync_artifact_status()
+        if getattr(self._retrieval, "managed_graph", False) is True:
+            self._queue_graph()
 
     def sync_derived_from_retriever(self) -> bool:
         """Return False if ingest should retry the refresh after the model finishes reading."""
@@ -882,8 +897,11 @@ class Orchestrator:
             ):
                 self._graph_ready = False
                 self._graph_scope_document_ids = None
+                self._graph_job = None
             self._sync_artifact_status()
-            return complete
+        if getattr(self._retrieval, "managed_graph", False) is True:
+            self._queue_graph()
+        return complete
 
     def release_artifact_builder(self) -> None:
         """Cut the link from the process-wide artifact builder back to this orchestrator.
@@ -891,6 +909,7 @@ class Orchestrator:
         The builder keeps a screener with the strictest policy: without one, a build would screen nothing.
         """
         if getattr(self._artifact_builder, "_source_screener", None) is self._source_screener:
+            self.stop_graph()
             self._artifact_builder.set_source_screener(SourceScreener(self._document_store))
 
     def set_planner(self, planner: Planner) -> None:
@@ -1209,11 +1228,46 @@ class Orchestrator:
             sources.add(str(doc_id))
         return tuple(sorted(sources))
 
+    def stop_graph(self) -> None:
+        with self._derived_lock:
+            self._graph_stopped = True
+            self._graph_job = None
+            self._artifact_builder.stop_graph()
+
+    def _queue_graph(self, document_ids=None) -> None:
+        """The question uses the current graph or proceeds without it."""
+        with self._derived_lock:
+            if (not self._graph_enabled or self._graph_stopped or not self._provider or not self._chunk_records
+                    or (self._graph_ready and self._graph_scope_matches(document_ids))
+                    or self._artifact_builder.is_graph_building()
+                    or (self._graph_job and self._graph_job.status in (ArtifactStatus.BUILDING, ArtifactStatus.FAILED))):
+                return
+            job = self._graph_job = ArtifactState(status=ArtifactStatus.BUILDING, started_at=time.time())
+
+        async def build():
+            try:
+                await self._ensure_graph_context(document_ids=document_ids, on_progress=job.advance, job=job)
+            finally:
+                if job.status == ArtifactStatus.BUILDING:
+                    job.status = ArtifactStatus.NOT_BUILT
+                job.completed_at = time.time()
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            threading.Thread(target=lambda: asyncio.run(build()), name="autorag-graph-build", daemon=True).start()
+        else:
+            # Do not inherit the question's screening report, search state or evaluation priority.
+            import contextvars
+
+            self._graph_task = loop.create_task(build(), context=contextvars.Context())
+
     async def _ensure_graph_context(
         self,
         force: bool = False,
         document_ids: list[str] | None = None,
         on_progress: Callable[[str, int, int, str | None], None] | None = None,
+        job: ArtifactState | None = None,
     ) -> None:
         """Build GraphRAG context on demand for the current document scope."""
         target_scope = self._normalize_graph_scope(document_ids)
@@ -1223,7 +1277,8 @@ class Orchestrator:
             or (self._graph_ready and self._graph_scope_document_ids == target_scope)
         ):
             return
-        if self._provider is None or not self._chunk_records:
+        provider = self._provider
+        if provider is None or not self._chunk_records:
             return
         # Read before the chunk records: a delete or a screening change after
         # this point discards the result and stops the build before its next
@@ -1233,11 +1288,15 @@ class Orchestrator:
         screening_policy = self._source_screener.policy()
 
         def should_continue() -> bool:
+            if job and (self._graph_job is not job or self._graph_stopped or not self._config.retrieval.graph):
+                return False
             return self._derived_generation == generation and not self._source_screener.screening_moved(
                 screening_revision, screening_policy
             )
 
         try:
+            if not should_continue():
+                return
             graph_builder = GraphRAG()
             evidence_chunks: list[EvidenceChunk] = []
             scoped_document_ids = set(target_scope) if target_scope is not None else None
@@ -1277,27 +1336,40 @@ class Orchestrator:
 
             await graph_builder.build_from_chunks(
                 evidence_chunks,
-                self._provider,
+                provider,
                 on_progress=on_progress,
                 should_continue=should_continue,
+                checkpoint=self._artifact_builder.checkpoint(evidence_chunks, provider, should_continue)
+                if job and target_scope is None else None,
             )
             if not should_continue():
                 return
             graph_builder.detect_communities()
             await graph_builder.summarize_communities(
-                self._provider,
+                provider,
                 on_progress=on_progress,
                 should_continue=should_continue,
             )
             with self._derived_lock:
                 if should_continue():
+                    if job and graph_builder.failures:
+                        job.status = ArtifactStatus.FAILED
+                        job.error = f"{graph_builder.failures} graph requests failed twice."
+                        return
                     self._graph_rag = graph_builder
                     self._graph_ready = True
+                    if job:
+                        job.status = ArtifactStatus.READY
+                        job.item_count = len(graph_builder.entities)
+                        job.progress = 100
                     self._graph_scope_document_ids = target_scope
         except Exception:
             with self._derived_lock:
                 if should_continue():
                     self._graph_ready = False
+                    if job:
+                        job.status = ArtifactStatus.FAILED
+                        job.error = "The graph could not be built."
 
     async def _ensure_hierarchy_context(
         self,
@@ -1745,6 +1817,7 @@ class Orchestrator:
             return False, "short_exact_identifier"
         return True, None
 
+    @model_queue.question
     async def answer(
         self,
         query: str,
@@ -2679,25 +2752,11 @@ class Orchestrator:
                     status="skipped",
                 ))
             else:
-                if on_stage:
-                    on_stage("graph_build")
-                emit_progress("graph_build", detail="Preparing GraphRAG context")
-                graph_build_start_time = datetime.now(UTC)
-                graph_build_start = time.perf_counter()
-                await self._ensure_graph_context(
-                    force=False,
-                    document_ids=document_ids,
-                    on_progress=lambda s, c, t, d=None: emit_progress(s, detail=d, items_done=c, items_total=t)
-                )
-                graph_build_details["graph_ready"] = self._graph_ready
-                graph_build_details["entity_count"] = len(self._graph_rag.entities) if self._graph_rag else 0
-                status = "completed" if self._graph_ready else "failed"
-                record_step(self._make_step(
-                    "graph_build",
-                    graph_build_start,
-                    graph_build_start_time,
-                    graph_build_details,
-                    status=status,
+                self._queue_graph(document_ids)
+                graph_build_details["reason"] = "stopped" if self._graph_stopped else "background"
+                record_step(PipelineStep(
+                    name="graph_build", started_at=datetime.now(UTC), completed_at=datetime.now(UTC),
+                    duration_ms=0.0, details=graph_build_details, status="skipped",
                 ))
 
         emit_progress("routing", detail="Configuring retrieval engine...")
@@ -5141,7 +5200,7 @@ Be helpful, accurate, and concise."""
             return self._last_trace_bundle.to_json()
         return None
 
-    def trigger_artifact_build(self, force: bool = False) -> dict:
+    def trigger_artifact_build(self, force: bool = False, *, hierarchy_only: bool = False) -> dict:
         """Manually trigger background artifact build (G4)."""
         if not self._chunk_records:
             return {"status": "error", "message": "No documents ingested yet"}
@@ -5150,9 +5209,19 @@ Be helpful, accurate, and concise."""
             # Read before the chunks are taken. A delete or a screening change
             # after this point, even before the build task starts, discards
             # the graph build.
+            if not hierarchy_only and self._graph_enabled and getattr(self._retrieval, "managed_graph", False) is True:
+                with self._derived_lock:
+                    if self._graph_job and self._graph_job.status == ArtifactStatus.BUILDING:
+                        return {"status": "triggered", "chunk_count": len(self._chunk_records)}
+                    self._graph_job = None
+                    self._graph_stopped = False
+                    if force:
+                        self._graph_ready = False
+                self._queue_graph()
+                return {"status": "triggered", "chunk_count": min(100, len(self._chunk_records))}
             generation = self._artifact_builder.generation
             screening = (self._source_screener.screening_revision(), self._source_screener.policy())
-            provider = self._provider or self._providers.get_default_provider()
+            provider = None if hierarchy_only else self._provider or self._providers.get_default_provider()
             corpus_version = ""
             if hasattr(self._retrieval, "get_corpus_version"):
                 corpus_version = self._retrieval.get_corpus_version()
@@ -5175,6 +5244,7 @@ Be helpful, accurate, and concise."""
                 force_rebuild=force,
                 generation=generation,
                 screening=screening,
+                hierarchy_only=hierarchy_only,
             ))
 
             return {
@@ -5193,12 +5263,14 @@ Be helpful, accurate, and concise."""
         """
         progress = self._artifact_builder.progress
         payload = progress.to_dict()
+        graph = self._graph_job or progress.graph_rag
+        payload["graph_rag"] = graph.to_dict()
         payload.update({
-            "graph_rag_status": progress.graph_rag.status.value,
+            "graph_rag_status": graph.status.value,
             "raptor_status": progress.raptor.status.value,
-            "graph_build_progress": progress.graph_rag.progress,
+            "graph_build_progress": graph.progress,
             "raptor_build_progress": progress.raptor.progress,
-            "graph_version": progress.graph_rag.corpus_version,
+            "graph_version": graph.corpus_version,
             "raptor_version": progress.raptor.corpus_version,
         })
         if hasattr(self._retrieval, "get_corpus_version"):
@@ -5323,6 +5395,7 @@ Be helpful, accurate, and concise."""
         self._active_tasks.clear()
         await self._flare_generator.stop()
         if hasattr(self._artifact_builder, "stop"):
+            self.stop_graph()
             await self._artifact_builder.stop()
 
     def get_model_status(self) -> dict[str, Any]:

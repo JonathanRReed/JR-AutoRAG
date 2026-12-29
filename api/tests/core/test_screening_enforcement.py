@@ -677,6 +677,8 @@ def test_index_time_graph_build_skips_withheld_documents(tmp_path, monkeypatch):
     engine._cache_manager = CacheManager()
 
     engine.build()
+    engine._graph_thread.join(5)
+    assert not engine._graph_thread.is_alive()
 
     sent = provider.all_text()
     assert "identity check" in sent

@@ -408,6 +408,23 @@ describe("T06-V1, T06-V2, T06-V6, T06-V14, T07-V1: QualityCockpit timeouts", () 
   });
 });
 
+describe("Graph progress", () => {
+  test("shows passages and time and stops the build", async () => {
+    autoReply = call => {
+      if (call.path === "/api/artifacts/status") return [200, {
+        graph_rag: { status: "building", passages_done: 4, passages_total: 10, remaining_seconds: 117 },
+      }];
+      if (call.path === "/api/artifacts/stop") return [200, { status: "stopped" }];
+      return null;
+    };
+    await mount(createElement(EnterpriseStatusPanel, { baseUrl: API, streamMode: "polling" }));
+    expect(box.textContent).toContain("4 of 10 passages");
+    expect(box.textContent).toContain("about 2 min left");
+    await clickButton("Stop");
+    expect(calls.some(c => c.path === "/api/artifacts/stop" && c.method === "POST")).toBe(true);
+  });
+});
+
 describe("T08-V1: EnterpriseStatusPanel scan timeout", () => {
   test("Scan now timeout frees the button, explains the scan may continue, and re-reads watchers", async () => {
     autoReply = call => {

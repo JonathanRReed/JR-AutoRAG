@@ -2,13 +2,15 @@
 
 
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from typing import Any
 
-from ..schemas.config import AppConfig, ProviderConfig, is_local_provider_url
+from ..schemas.config import AppConfig, ProviderConfig, is_client_owned_provider_url, is_local_provider_url
 from .langextract_profiles import resolve_profile
+from .model_queue import background_sync
 from .paths import get_data_dir
 from .providers import DAMAGED_KEY, key_is_whole, resolve_provider_api_key
 
@@ -180,14 +182,20 @@ class LangExtractEnricher:
             provider_kwargs=resolved_model["provider_kwargs"],
         )
 
+        deadline = time.monotonic() + max(1, int(timeout))
+
+        local = bool(provider and is_client_owned_provider_url(str(provider.base_url)))
+
         def _run_extract() -> Any:
-            return lx.extract(
-                text_or_documents=bounded_text,
-                prompt_description=prompt_description,
-                examples=examples,
-                config=config,
-                show_progress=False,
-            )
+            with background_sync(local, deadline=deadline):
+                return lx.extract(
+                    text_or_documents=bounded_text,
+                    prompt_description=prompt_description,
+                    examples=examples,
+                    config=config,
+                    show_progress=False,
+                    **({"max_workers": 1} if local else {}),
+                )
 
         try:
             raw_result = self._run_with_timeout(_run_extract, timeout=max(1, int(timeout)))
