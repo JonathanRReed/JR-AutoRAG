@@ -1294,6 +1294,9 @@ describe("Product feel & trust-first citation inspection", () => {
         expect(container.textContent).toContain("Bekko a8m with Ettin 32M");
         expect(container.querySelector("#fusionMode")).not.toBeNull();
         expect(container.querySelector("#thinkingOutlineMode")).not.toBeNull();
+        const limit = container.querySelector<HTMLInputElement>("#answerTimeLimit");
+        expect(limit?.valueAsNumber).toBe(120);
+        expect(limit?.min).toBe("1");
         expect(container.querySelector("#datamarkUnverified")).not.toBeNull();
         expect(container.querySelector("#corpusPoisoningGuard")).not.toBeNull();
         expect(container.querySelector("#bqHybridShortlist")).not.toBeNull();

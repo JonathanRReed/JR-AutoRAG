@@ -19,6 +19,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from .answer_budget import optional
+
 if TYPE_CHECKING:
     from .hybrid_retrieval import HybridRetrievalEngine
     from .providers import LLMProvider
@@ -243,7 +245,8 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                 if (
                     self._monitor.should_trigger(signal) and
                     retrieval_count < self.config.max_retrievals and
-                    len(sentence) >= self.config.min_sentence_length
+                    len(sentence) >= self.config.min_sentence_length and
+                    optional("sentence_rewrite")
                 ):
 
                     retrieval_query = self._extract_retrieval_query(sentence, query)
@@ -258,7 +261,7 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                             # Source screening: withheld documents never join the context.
                             results = result_filter(list(results or []))
 
-                        if results:
+                        if results and optional("sentence_rewrite"):
                             step.triggered_retrieval = True
                             step.retrieved_chunks = [r.chunk_id for r in results]
                             all_chunk_ids.update(step.retrieved_chunks)

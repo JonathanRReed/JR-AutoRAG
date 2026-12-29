@@ -78,6 +78,7 @@ export type IngestSettings = {
 };
 
 export type RetrievalDefaults = {
+    answer_time_limit_seconds?: number;
     hybrid: boolean;
     dense_k: number;
     sparse_k: number;

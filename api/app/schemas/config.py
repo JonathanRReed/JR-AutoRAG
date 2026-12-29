@@ -375,6 +375,7 @@ class RetrievalDefaults(BaseModel):
     graph: bool = False
     coverage_target: float = 0.7
     max_context_tokens: int = 4096
+    answer_time_limit_seconds: int = Field(default=120, ge=1)
     chunking_strategy: str = "semantic"
     embedding_model: str = DEFAULT_EMBEDDING_MODEL
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"

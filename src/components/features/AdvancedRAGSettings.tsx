@@ -606,7 +606,24 @@ export function AdvancedRAGSettings({
                                         </SelectContent>
                                     </Select>
                                 </div>
-                                <p className="text-xs text-muted-foreground">
+                                <div className="space-y-1.5">
+                                    <Label htmlFor="answerTimeLimit" className="text-xs">Answer time limit in seconds</Label>
+                                    <Input
+                                        id="answerTimeLimit"
+                                        type="number"
+                                        min={1}
+                                        step={1}
+                                        className="h-9"
+                                        value={retrieval?.answer_time_limit_seconds ?? 120}
+                                        onChange={event => {
+                                            const value = event.currentTarget.valueAsNumber;
+                                            if (Number.isSafeInteger(value) && value > 0) {
+                                                handleRetrievalChange("answer_time_limit_seconds", value);
+                                            }
+                                        }}
+                                    />
+                                </div>
+                                <p className="text-xs text-muted-foreground sm:col-span-2">
                                     Smart planner breaks multi-part questions into sub-queries. Simple planner skips that call for lower latency.
                                 </p>
                             </div>

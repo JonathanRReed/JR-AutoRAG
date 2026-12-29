@@ -34,6 +34,8 @@ from .table_evidence import table_evidence
 from .table_units import add_table_units, contains_table, render_table_passages
 from .research import follow_references, follow_up_query
 from .adaptive_gate import AdaptiveGate, GateDecision
+from .answer_budget import AnswerBudget, optional
+from .answer_budget import current as current_budget
 from .answer_confidence import build_confidence_block, recap_cached_result
 from .artifact_builder import ArtifactStatus, get_artifact_builder
 from .budget_planner import BudgetClass, BudgetPlanner
@@ -1483,6 +1485,8 @@ class Orchestrator:
             return base_answer
 
         gen_details["uncertainty_triggers"] = triggers
+        if not optional("sentence_rewrite"):
+            return base_answer
 
         try:
             flare_result = await self._flare_generator.generate_with_flare(
@@ -1674,6 +1678,8 @@ class Orchestrator:
                 "generator_model": provider.generator_model if provider else "",
             },
         }
+        # Finished answers can use the same keys as before. Limited drafts are never cached.
+        payload["retrieval"].pop("answer_time_limit_seconds", None)
         encoded = json.dumps(payload, sort_keys=True, default=str)
         return hashlib.sha256(encoded.encode()).hexdigest()[:16]
 
@@ -1773,6 +1779,8 @@ class Orchestrator:
         As without redaction, the final ``result`` is the source of truth for
         the answer, since later steps can still change it.
         """
+        seconds = getattr(getattr(self._config, "retrieval", None), "answer_time_limit_seconds", 120)
+        budget = AnswerBudget(time.perf_counter() + seconds)
         redactor = _RequestRedactor(self.pii_redaction_state().active)
         # The question and history are registered in full, before anything
         # trims or splits them.
@@ -1797,6 +1805,7 @@ class Orchestrator:
         delete_generation = _REQUEST_DELETE_GENERATION.set(self._derived_generation)
         search = QuestionSearch(allow_keyword_fallback)
         search_token = question_search.set(search)
+        budget_token = current_budget.set(budget)
         try:
             result = await self._answer_screened(
                 query,
@@ -1823,6 +1832,8 @@ class Orchestrator:
             redactor.exception(exc)
             raise
         finally:
+            budget.report = None
+            current_budget.reset(budget_token)
             question_search.reset(search_token)
             _REQUEST_DELETE_GENERATION.reset(delete_generation)
         redactor.end_token_stream()
@@ -2321,6 +2332,17 @@ class Orchestrator:
             except Exception:
                 logger.info("pipeline_step trace_id=%s name=%s", trace_id, step.name)
 
+        def report_skip(name: str) -> None:
+            now = datetime.now(UTC)
+            record_step(PipelineStep(
+                name=name, started_at=now, completed_at=now, duration_ms=0.0,
+                details={"reason": "answer_time_limit"}, status="skipped",
+            ))
+
+        budget = current_budget.get()
+        if budget:
+            budget.report = report_skip
+
         # P0.1: Resolve query mode from parameter or config before cache lookup so
         # grounded and open-domain answers cannot share a full-answer cache entry.
         effective_query_mode = query_mode
@@ -2471,7 +2493,7 @@ class Orchestrator:
         planner_mode = "heuristic"
         corpus_size = len(getattr(self._retrieval, "_chunks", []) or [])
         try:
-            if hasattr(self._planner, "plan_async"):
+            if hasattr(self._planner, "plan_async") and optional("planner_model"):
                 plan_async_fn = self._planner.plan_async
                 if _accepts_kwarg(plan_async_fn, "corpus_size"):
                     plan = await plan_async_fn(query, corpus_size=corpus_size)
@@ -2741,7 +2763,7 @@ class Orchestrator:
         if cfg_use_hyde and not hyde_allowed:
             hyde_details["gated_off"] = True
             hyde_details["gated_off_reason"] = hyde_gate_reason
-        elif cfg_use_hyde and self._provider is not None:
+        elif cfg_use_hyde and self._provider is not None and optional("hyde"):
             try:
                 hyde_result = await self._hyde_generator.generate(
                     query,
@@ -2787,6 +2809,8 @@ class Orchestrator:
         while iteration < max_iterations and (time.perf_counter() - gatherer_start) < ((budget_plan.estimated_latency_ms / 1000.0) * 2.0):
             if trace_id in self._cancelled_traces:
                 raise asyncio.CancelledError(f"Trace {trace_id} cancelled by user")
+            if iteration and not optional("further_search"):
+                break
             iteration_start = time.perf_counter()
             iteration_chunks = []
             iteration_details: dict[str, Any] = {
@@ -2945,7 +2969,7 @@ class Orchestrator:
             if not coverage_sufficient:
                 iteration_details["coverage_gap"] = round(max(0.0, target_coverage - coverage_ratio), 3)
 
-            if eval_result.verdict == RetrievalVerdict.INCORRECT:
+            if eval_result.verdict == RetrievalVerdict.INCORRECT and optional("further_search"):
                 iteration_details["corrective_action"] = "widen_search"
                 widen_factor = policy_config["incorrect_widen_factor"]
                 for step in plan.steps:
@@ -3000,7 +3024,7 @@ class Orchestrator:
                             iteration_chunks.append(web_chunk)
                     iteration_details["web_duration_ms"] = round((time.perf_counter() - web_start) * 1000, 2)
 
-            if coverage_verdict == RetrievalVerdict.LOW_COVERAGE:
+            if coverage_verdict == RetrievalVerdict.LOW_COVERAGE and optional("further_search"):
                 slot_fill_queries = self._retrieval_evaluator.generate_slot_fill_queries(
                     current_query, iteration_chunks, self._provider
                 )
@@ -3008,6 +3032,8 @@ class Orchestrator:
                 redactor.words(iteration_details, "slot_fill_queries", slot_fill_queries)
 
                 for sq in slot_fill_queries[: policy_config["max_slot_fill_queries"]]:
+                    if not optional("further_search"):
+                        break
                     sub_evidence = await self._gatherer.gather(
                         sq,
                         top_k=policy_config["slot_fill_top_k"],
@@ -3018,7 +3044,7 @@ class Orchestrator:
                     iteration_chunks.extend(sub_evidence.chunks)
                     iteration_details["slot_fill_chunks_added"] = iteration_details.get("slot_fill_chunks_added", 0) + len(sub_evidence.chunks)
 
-            if eval_result.verdict == RetrievalVerdict.AMBIGUOUS:
+            if eval_result.verdict == RetrievalVerdict.AMBIGUOUS and optional("further_search"):
                 knowledge_strips = self._retrieval_evaluator.extract_knowledge_strips(
                     iteration_chunks, current_query
                 )
@@ -3029,6 +3055,8 @@ class Orchestrator:
                 if clarification_queries:
                     redactor.words(iteration_details, "clarification_queries", clarification_queries)
                     for cq in clarification_queries[: policy_config["max_clarification_queries"]]:
+                        if not optional("further_search"):
+                            break
                         clar_evidence = await self._gatherer.gather(
                             cq,
                             top_k=policy_config["clarification_top_k"],
@@ -3040,10 +3068,12 @@ class Orchestrator:
                         iteration_details.setdefault("clarification_chunks_added", 0)
                         iteration_details["clarification_chunks_added"] += len(clar_evidence.chunks)
 
-                if hasattr(self._planner, 'decompose_query'):
+                if hasattr(self._planner, 'decompose_query') and optional("further_search"):
                     try:
                         sub_queries = await self._planner.decompose_query(current_query)
                         for sq in sub_queries[:2]:  # Limit to 2 sub-queries
+                            if not optional("further_search"):
+                                break
                             sub_evidence = await self._gatherer.gather(
                                 sq,
                                 top_k=3,
@@ -3667,6 +3697,8 @@ class Orchestrator:
             """Generate, then return the sources and chunks including any FLARE added."""
             if on_stage:
                 on_stage(step_name)
+            if step_name != "generation" and not optional(step_name):
+                return "", {"status": "time_limit"}, citation_payload, chunk_list
             start_flare_numbering(citation_payload)
             emit_progress(
                 step_name,
@@ -3898,6 +3930,9 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
         if thinking_outline_mode not in ("off", "async", "sync"):
             thinking_outline_mode = "off"
 
+        outline_limited = thinking_outline_mode != "off" and not optional("thinking")
+        if outline_limited:
+            thinking_outline_mode = "off"
         if thinking_outline_mode == "sync":
             if on_stage:
                 on_stage("thinking")
@@ -3993,20 +4028,21 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
             ))
         else:
             thinking_now = datetime.now(UTC)
-            record_step(PipelineStep(
-                name="thinking",
-                started_at=thinking_now,
-                completed_at=thinking_now,
-                duration_ms=0.0,
-                details={
-                    "mode": "outline",
-                    "outline_mode": "off",
-                    "reason": "disabled_by_config",
-                    "sources": len(citations),
-                    "context_tokens": len(context.split()) if context else 0,
-                },
-                status="skipped",
-            ))
+            if not outline_limited:
+                record_step(PipelineStep(
+                    name="thinking",
+                    started_at=thinking_now,
+                    completed_at=thinking_now,
+                    duration_ms=0.0,
+                    details={
+                        "mode": "outline",
+                        "outline_mode": "off",
+                        "reason": "disabled_by_config",
+                        "sources": len(citations),
+                        "context_tokens": len(context.split()) if context else 0,
+                    },
+                    status="skipped",
+                ))
             answer, gen_details, citations, chunks = await run_generation_step(
                 "generation",
                 context,
@@ -4111,6 +4147,8 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                     break
                 targeted_chunks: list = []
                 for suggestion in suggestions:
+                    if not optional("evidence_contract_retry"):
+                        break
                     try:
                         bundle = await self._gatherer.gather(
                             suggestion,
@@ -4121,7 +4159,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                         targeted_chunks.extend(bundle.chunks)
                     except Exception:
                         continue
-                if not targeted_chunks:
+                if not targeted_chunks or not optional("evidence_contract_retry"):
                     break
                 redactor.register_chunks(targeted_chunks)
                 checked_draft = (answer, context, citations, list(chunks), conflict_result)
@@ -4141,6 +4179,10 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                 )
                 if not chunks and effective_query_mode == QueryMode.GROUNDED:
                     return index_rebuilding()
+                if not optional("generation_contract_retry"):
+                    answer, context, citations, chunks, conflict_result = checked_draft
+                    contract_retries -= 1
+                    break
                 conflict_result = self._conflict_detector.detect(chunks)
                 conflict_instruction = _build_conflict_instruction(conflict_result)
                 answer, retry_gen_details, citations, chunks = await run_generation_step(
@@ -4151,7 +4193,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                     chunks,
                     allow_flare=False,
                 )
-                if retry_gen_details.get("status") == "error":
+                if retry_gen_details.get("status") in ("error", "time_limit"):
                     # The model stopped answering. Keep the draft and its check results.
                     answer, context, citations, chunks, conflict_result = checked_draft
                     break
@@ -4196,7 +4238,11 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
         citation_result = self._citation_verifier.verify(answer, context_chunks)
         citation_details = citation_result.to_trace_dict()
 
-        if not citation_result.all_valid and self._provider is not None and not generation_failed:
+        needs_repair = not citation_result.all_valid and self._provider is not None and not generation_failed
+        if needs_repair and not optional("citation_repair"):
+            answer = self._citation_verifier.mark_unverified(answer, citation_result.citation_checks)
+            citation_details["repair_applied"] = False
+        elif needs_repair:
             try:
                 citation_result = await asyncio.wait_for(
                     self._citation_verifier.verify_and_repair(
@@ -4235,7 +4281,9 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
             citation_start,
             citation_start_time,
             citation_details,
-            status="passed" if citation_result.final_pass else "repaired",
+            status="passed" if citation_result.final_pass else (
+                "failed" if budget and "citation_repair" in budget.skipped else "repaired"
+            ),
         ))
 
         if on_stage:
@@ -4259,7 +4307,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
 
         cfg_self_rag = getattr(cfg_retrieval, "self_rag_critic", False) if cfg_retrieval and not generation_failed else False
         critic_result = None
-        if cfg_self_rag and self._provider is not None:
+        if cfg_self_rag and self._provider is not None and optional("self_rag"):
             try:
                 critic_result = await self._self_rag_critic.critique(
                     query=query,
@@ -4282,7 +4330,8 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
 
         record_step(self._make_step("reflection", reflection_start, reflection_start_time, reflection_details))
 
-        if reflection_result.should_retry and self._provider is not None and not generation_failed:
+        if (reflection_result.should_retry and self._provider is not None and not generation_failed
+                and optional("retrieval_retry")):
             checked_draft = (answer, context, citations, chunks, conflict_result)
             retry_top_k = max(6, int(plan.steps[0].dense_k * 1.5)) if plan.steps else 6
             if on_stage:
@@ -4310,11 +4359,12 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                 )
             )
 
-            if on_stage:
-                on_stage("compression_retry")
-            context, citations, chunks = run_compression_step("compression_retry", chunks)
-            if not chunks and effective_query_mode == QueryMode.GROUNDED:
-                # The second search found nothing. The first passages still count, unless their documents changed.
+            if optional("compression_retry"):
+                if on_stage:
+                    on_stage("compression_retry")
+                context, citations, chunks = run_compression_step("compression_retry", chunks)
+            if not optional("generation_retry") or (not chunks and effective_query_mode == QueryMode.GROUNDED):
+                # Keep the first passages only if their documents still match.
                 first = checked_draft[3]
                 if len(self._source_screener.screen_chunks(first)) < len(first):
                     return index_rebuilding()
@@ -4334,7 +4384,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                     allow_flare=False,
                     extra_details={"retry": True},
                 )
-                if retry_gen_details.get("status") == "error":
+                if retry_gen_details.get("status") in ("error", "time_limit"):
                     # The model stopped answering. Keep the draft; it is checked again below.
                     answer, context, citations, chunks, conflict_result = checked_draft
                 else:
@@ -4719,6 +4769,9 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
         if semantic_status == "unavailable":
             result["metrics"]["cache_write_skipped"] = "verification_unavailable"
             return result
+        if budget and budget.skipped:
+            result["metrics"]["cache_write_skipped"] = "answer_time_limit"
+            return result
         cacheable = {**result, "steps": [s for s in result["steps"] if s["name"] != "cache"]}
 
         # P0.3: Store to disk cache for persistence across sessions
@@ -4755,6 +4808,9 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
         thinking_outline_mode = str(
             getattr(cfg_retrieval, "thinking_outline_mode", "off") or "off"
         ).strip().lower()
+        outline_limited = thinking_outline_mode != "off" and not optional("thinking")
+        if outline_limited:
+            thinking_outline_mode = "off"
         if thinking_outline_mode == "sync":
             if on_stage:
                 on_stage("thinking")
@@ -4778,20 +4834,21 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
             ))
         else:
             thinking_now = datetime.now(UTC)
-            record_step(PipelineStep(
-                name="thinking",
-                started_at=thinking_now,
-                completed_at=thinking_now,
-                duration_ms=0.0,
-                details={
-                    "mode": "outline",
-                    "outline_mode": thinking_outline_mode,
-                    "reason": "disabled_by_config",
-                    "sources": 0,
-                    "context_tokens": 0,
-                },
-                status="skipped",
-            ))
+            if not outline_limited:
+                record_step(PipelineStep(
+                    name="thinking",
+                    started_at=thinking_now,
+                    completed_at=thinking_now,
+                    duration_ms=0.0,
+                    details={
+                        "mode": "outline",
+                        "outline_mode": thinking_outline_mode,
+                        "reason": "disabled_by_config",
+                        "sources": 0,
+                        "context_tokens": 0,
+                    },
+                    status="skipped",
+                ))
 
         if on_stage:
             on_stage("generation")
