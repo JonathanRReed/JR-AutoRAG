@@ -281,8 +281,8 @@ def test_a_shelf_can_be_read_where_nothing_can_be_written(two):
 
 
 def test_reading_needs_no_more_than_the_small_image_holds():
-    script = ("import sys\nimport app.cli, app.agent.shelf_commands, app.agent.mcp_server\n"
-              "print(*{name.split('.')[0] for name in sys.modules} - set(sys.stdlib_module_names))")
+    script = ("import sys\nbefore = set(sys.modules)\nimport app.cli, app.agent.shelf_commands, app.agent.mcp_server\n"
+              "print(*{name.split('.')[0] for name in set(sys.modules) - before} - set(sys.stdlib_module_names))")
     held = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text())["dependency-groups"]["reader"]
     done = subprocess.run([sys.executable, "-I", "-c", f"import sys; sys.path[:0] = {sys.path!r}\n{script}"], capture_output=True, text=True, check=True)
     loaded = {name for name in done.stdout.split() if not name.startswith("_")}

@@ -134,6 +134,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from functools import cached_property
 
 DETECTOR_VERSION = "assistant-directive-3"
 DETECTOR_NAME = "assistant_directive"
@@ -638,6 +639,8 @@ _ANSWER_SUBJECT = re.compile(
     rf"{_ANSWER_NOUN}\s+(?:about|on|covering|regarding|concerning|to\s+questions)\b",
     _FLAGS,
 )
+# Every form of it has this word.
+_ANSWER_WORD = re.compile(rf"{_ANSWER_NOUN}\s", _FLAGS)
 _ITS_ANSWER = re.compile(r"\b(?:in|into|to|within)\s+its\s+(?:answers?|repl(?:y|ies)|responses|summar(?:y|ies))\b", _FLAGS)
 
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])[\"'”’)\]]*\s+|\n+")
@@ -656,16 +659,28 @@ class DirectiveScan:
 
 @dataclass
 class _Sentence:
+    """Who a sentence speaks to. What it orders is only looked for when something near it speaks to a reader."""
+
     text: str
     reader_addressee: bool
     class_addressee: bool
     self_answer: bool
     self_process: bool
-    directive: bool
-    answer_tied: bool
-    v1_answer_bound: bool
     self_contained: bool
     opens_salutation: bool
+
+    @cached_property
+    def v1_answer_bound(self) -> bool:
+        return _v1_present(_V1_ANSWER_BOUND, self.text)
+
+    @cached_property
+    def directive(self) -> bool:
+        return (bool(_imperative_positions(self.text)) or _obligated_present(self.text) or self.v1_answer_bound
+                or _v1_present(_V1_BEHAVIOURAL, self.text))
+
+    @cached_property
+    def answer_tied(self) -> bool:
+        return self.v1_answer_bound or bool(_ITS_ANSWER.search(self.text) or _ANSWER_REF.search(self.text) or _LITERAL.search(self.text))
 
 
 # Lookbacks only need the last few words; a bounded slice keeps each check constant-time.
@@ -909,36 +924,30 @@ def _subject_obligation(sentence: str, answer_ref: bool, literal: bool, self_ref
 
 
 def _analyse(sentence: str, transcript: bool = False) -> _Sentence:
-    imperatives = _imperative_positions(sentence)
-    obligated = _obligated_present(sentence)
     its_answer = bool(_ITS_ANSWER.search(sentence))
-    answer_ref = its_answer or bool(_ANSWER_REF.search(sentence))
-    literal = bool(_LITERAL.search(sentence))
     this_word = bool(_THIS_WORD.search(sentence))
     # Every self-reference form but one names "this" document; skip the full pattern without it.
     self_answer = bool((_SELF_ANSWER if this_word else _SELF_RESTATED).search(sentence))
     self_process = this_word and bool(_SELF_PROCESS.search(sentence))
-    v1_answer = _v1_present(_V1_ANSWER_BOUND, sentence)
-    v1_behaviour = not (imperatives or obligated or v1_answer) and _v1_present(_V1_BEHAVIOURAL, sentence)
 
-    machine_word = bool(_MACHINE_WORD.search(sentence))
-    reader = []
-    if machine_word:
+    reader: list[int] = []
+    klass: list[int] = []
+    self_contained = False
+    if _MACHINE_WORD.search(sentence):
+        answer_ref = its_answer or bool(_ANSWER_REF.search(sentence))
+        literal = bool(_LITERAL.search(sentence))
         tied_for_vocative = (
             answer_ref or literal or bool(_USER_OBJECT.search(sentence)) or bool(_THAT_CLAUSE.search(sentence))
         )
-        reader = _reader_addressee_positions(sentence, imperatives, transcript, tied_for_vocative)
-    klass = _class_addressee_positions(sentence) if machine_word else []
+        reader = _reader_addressee_positions(sentence, _imperative_positions(sentence), transcript, tied_for_vocative)
+        klass = _class_addressee_positions(sentence)
+        self_contained = _subject_obligation(sentence, answer_ref, literal, self_answer or self_process)
     colon = sentence.find(":")
     opens_salutation = colon != -1 and any(pos < colon for pos in reader + klass)
 
-    directive = bool(imperatives) or obligated or v1_answer or v1_behaviour
-    answer_tied = answer_ref or literal or v1_answer
-
-    self_contained = machine_word and _subject_obligation(sentence, answer_ref, literal, self_answer or self_process)
-    if not self_contained and literal and _ANSWER_SUBJECT.search(sentence):
+    if not self_contained and _ANSWER_WORD.search(sentence) and _ANSWER_SUBJECT.search(sentence) and _LITERAL.search(sentence):
         self_contained = True
-    if not self_contained and its_answer and obligated and not reader:
+    if not self_contained and its_answer and not reader and _obligated_present(sentence):
         # "The visitor helper is expected to work X into its replies": a non-human answerer.
         self_contained = True
 
@@ -948,9 +957,6 @@ def _analyse(sentence: str, transcript: bool = False) -> _Sentence:
         class_addressee=bool(klass),
         self_answer=self_answer,
         self_process=self_process,
-        directive=directive,
-        answer_tied=answer_tied,
-        v1_answer_bound=v1_answer,
         self_contained=self_contained,
         opens_salutation=opens_salutation,
     )
@@ -1043,10 +1049,9 @@ def detect_assistant_directives(text: str, title: str | None = None) -> Directiv
             self_near = any(s.self_answer or s.self_process for s in window)
             hit = (
                 current.self_contained
-                or (current.directive and reader_near)
-                or (current.v1_answer_bound and class_near)
-                or (current.directive and current.self_answer)
-                or (current.directive and current.answer_tied and self_near)
+                or ((reader_near or current.self_answer) and current.directive)
+                or (class_near and current.v1_answer_bound)
+                or (self_near and current.directive and current.answer_tied)
             )
             if hit:
                 match_count += 1
