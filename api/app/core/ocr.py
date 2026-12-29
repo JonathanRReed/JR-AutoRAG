@@ -369,11 +369,14 @@ class VisionModelOCRProvider(BaseOCRProvider):
                 remaining = min(client_timeout, session.remaining()) if session else client_timeout
                 if remaining <= 0:
                     raise TimeoutError("PDF overall timeout reached")
+                options: dict[str, Any] = {"temperature": 0}
+                if window.send:
+                    options["num_ctx"] = window.tokens
                 response = client.post(f"{base}/api/chat", timeout=remaining, json={
                     "model": model, "stream": False,
                     "messages": [{"role": "user", "content": self.PROMPT,
                                   "images": [content[1]["image_url"].split(",", 1)[1]]}],
-                    "options": {"temperature": 0, "num_ctx": window.tokens},
+                    "options": options,
                 })
             else:
                 response = client.post(self._resolve_chat_endpoint(base), json={

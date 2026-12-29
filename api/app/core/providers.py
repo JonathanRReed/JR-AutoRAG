@@ -545,15 +545,19 @@ class OllamaProvider(_HTTPProvider):
         if isinstance(self, OllamaCloudProvider):
             return
         model = payload["model"]
-        options = payload.setdefault("options", {})
-        window = (Window(options["num_ctx"], "request") if "num_ctx" in options
-                  else await self.context_window(model))
-        options["num_ctx"] = window.tokens
+        options = payload.get("options")
+        if isinstance(options, dict) and "num_ctx" in options:
+            window = Window(options["num_ctx"], "request", send=True)
+        else:
+            window = await self.context_window(model)
+        if window.send:
+            payload.setdefault("options", {})["num_ctx"] = window.tokens
         # Ask servers that support this flag to reject any remaining overflow.
         payload["truncate"] = False
         messages = payload.get("messages", [{"role": "user", "content": payload.get("prompt", "")}])
+        predict = (payload.get("options") or {}).get("num_predict")
         try:
-            fitted = fit_messages(messages, window.tokens, options.get("num_predict"), window.limit)
+            fitted = fit_messages(messages, window.tokens, predict, window.limit, send=window.send)
         except ValueError as exc:
             raise ProviderError(str(exc)) from exc
         if "messages" in payload:
