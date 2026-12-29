@@ -412,13 +412,14 @@ describe("Graph progress", () => {
   test("shows passages and time and stops the build", async () => {
     autoReply = call => {
       if (call.path === "/api/artifacts/status") return [200, {
-        graph_rag: { status: "building", passages_done: 4, passages_total: 10, remaining_seconds: 117 },
+        graph_rag: { status: "building", passages_done: 10, passages_total: 10, summaries_done: 2, summaries_total: 5, remaining_seconds: 117 },
       }];
       if (call.path === "/api/artifacts/stop") return [200, { status: "stopped" }];
       return null;
     };
     await mount(createElement(EnterpriseStatusPanel, { baseUrl: API, streamMode: "polling" }));
-    expect(box.textContent).toContain("4 of 10 passages");
+    expect(box.textContent).toContain("10 of 10 passages");
+    expect(box.querySelector('[role="status"]')?.textContent).toContain("2 of 5 summaries");
     expect(box.textContent).toContain("about 2 min left");
     await clickButton("Stop");
     expect(calls.some(c => c.path === "/api/artifacts/stop" && c.method === "POST")).toBe(true);

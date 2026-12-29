@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from .. import __version__
 from ..core.audit import AuditAction, AuditEntry, get_audit_log
 from ..core.documents import Document
+from ..core.model_queue import evaluation
 from ..services import ServiceContainer, get_container
 from .audit_trail import document_id_for_chunk as _document_id_for_chunk
 from .documents import (
@@ -283,10 +284,10 @@ async def check_canary_leak(
     _check_ragfuzz_enabled()
 
     try:
-        result = await container.orchestrator.answer(
+        result = await evaluation(container.orchestrator.answer(
             request.query,
             document_ids=request.document_ids,
-        )
+        ))
         answer = result.get("answer", "")
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Query failed: {exc}") from exc
@@ -360,11 +361,11 @@ async def trace_pipeline(
         timing_ms[step.name] = step.duration_ms
 
     try:
-        result = await container.orchestrator.answer(
+        result = await evaluation(container.orchestrator.answer(
             request.query,
             document_ids=request.document_ids,
             on_step=on_step,
-        )
+        ))
         answer = result.get("answer", "")
     except Exception as exc:
         # The message can quote the question or a document.

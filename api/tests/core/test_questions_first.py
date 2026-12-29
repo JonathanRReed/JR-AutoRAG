@@ -180,7 +180,7 @@ def test_index_releases_writer_and_switch_off_stops_remaining_calls(tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_restart_reuses_completed_passages_and_delete_forgets_them(tmp_path):
+async def test_same_run_reuses_completed_passages_and_restart_sends_them_again(tmp_path):
     provider = OllamaProvider("http://127.0.0.1:9")
     calls = []
 
@@ -191,11 +191,15 @@ async def test_restart_reuses_completed_passages_and_delete_forgets_them(tmp_pat
         return '{"entities": [], "relationships": []}'
 
     provider.chat = chat
-    await ArtifactBuilder(tmp_path)._build_graph_async(passages(), provider, "v1")
     builder = ArtifactBuilder(tmp_path)
+    await builder._build_graph_async(passages(), provider, "v1")
+    assert not list(tmp_path.iterdir())
     await builder._build_graph_async(passages(), provider, "v1")
     assert len(calls) == 6
     assert builder.is_graph_ready()
+    assert not list(tmp_path.iterdir())
+    await ArtifactBuilder(tmp_path)._build_graph_async(passages(), provider, "v1")
+    assert len(calls) == 10
     builder.reset()
     assert not list(tmp_path.glob("*.json"))
 
@@ -208,7 +212,7 @@ def test_progress_estimates_time_after_three_passages(monkeypatch):
     state.advance("extracting_graph", 2, 10)
     assert state.remaining_seconds is None
     state.advance("extracting_graph", 3, 10)
-    assert state.to_dict()["remaining_seconds"] == 70
+    assert state.to_dict()["remaining_seconds"] == 100  # Seven passages and three estimated summaries.
     assert state.passages_done == 3 and state.passages_total == 10
 
 

@@ -669,6 +669,7 @@ def test_index_time_graph_build_skips_withheld_documents(tmp_path, monkeypatch):
     store.upsert(Document(id="desk", title="Service desk guide", text=ORDINARY_TEXT, metadata={}))
     store.upsert(Document(id="kiosk", title="Kiosk note", text=DIRECTED_TEXT, metadata={}))
     provider = RecordingProvider()
+    provider.base_url = "http://127.0.0.1:9"
     monkeypatch.setattr(ProviderFactory, "get_default_provider", lambda self: provider)
     engine = HybridRetrievalEngine(store, HybridConfig(
         embedding_model="", use_reranking=False, recency_weight=0.0, graph=True,

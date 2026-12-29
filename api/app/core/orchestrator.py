@@ -549,6 +549,9 @@ class Orchestrator:
         self._graph_enabled = False
         self._graph_job: ArtifactState | None = None
         self._graph_task: asyncio.Task | None = None
+        self._graph_inputs = None
+        self._graph_revision = 0
+        self._graph_discarded = False
         self._graph_scope_document_ids: tuple[str, ...] | None = None
         self._hierarchy_ready = False
         self._learned_router = LearnedRouter()
@@ -592,6 +595,8 @@ class Orchestrator:
         # chunk records.
         self._derived_lock = threading.Lock()
         self._derived_generation = 0
+        if hasattr(self._document_store, "register_graph_listener"):
+            self._document_store.register_graph_listener(self)
 
     def _shown_letters(self) -> int:
         """How much to show when evaluating search results or adding passages during generation.
@@ -685,8 +690,13 @@ class Orchestrator:
             self._forget_after_screening_change()
         self._source_screener.note_screening_inputs()
         enabled = bool(self._config and self._config.retrieval.graph)
+        inputs = self._graph_settings()
+        if getattr(self, "_graph_inputs", None) is not None and inputs != self._graph_inputs:
+            self.invalidate_graph()
+        self._graph_inputs = inputs
         if getattr(self, "_graph_enabled", False) and not enabled:
             self.stop_graph()
+            self.invalidate_graph()
         elif enabled and not self._graph_enabled:
             self._graph_stopped = False
         self._graph_enabled = enabled
@@ -895,9 +905,7 @@ class Orchestrator:
                 self._artifact_source_digests != recorded
                 and getattr(self._retrieval, "_graph_rag", None) is None
             ):
-                self._graph_ready = False
-                self._graph_scope_document_ids = None
-                self._graph_job = None
+                self.invalidate_graph(keep_passages=True)
             self._sync_artifact_status()
         if getattr(self._retrieval, "managed_graph", False) is True:
             self._queue_graph()
@@ -910,6 +918,7 @@ class Orchestrator:
         """
         if getattr(self._artifact_builder, "_source_screener", None) is self._source_screener:
             self.stop_graph()
+            self.invalidate_graph()
             self._artifact_builder.set_source_screener(SourceScreener(self._document_store))
 
     def set_planner(self, planner: Planner) -> None:
@@ -1085,7 +1094,7 @@ class Orchestrator:
         # One reference for the whole call: a delete may clear the attribute
         # from another thread while this runs.
         graph = self._graph_rag
-        if not graph or (not graph.graph and not getattr(graph, "entities", None)):
+        if not getattr(self, "_graph_ready", True) or not graph or (not graph.graph and not getattr(graph, "entities", None)):
             return []
         if not self._graph_scope_matches(document_ids):
             return []
@@ -1228,6 +1237,31 @@ class Orchestrator:
             sources.add(str(doc_id))
         return tuple(sorted(sources))
 
+    def _graph_settings(self):
+        return (
+            self._source_screener.policy(), self.pii_redaction_state().active,
+            getattr(getattr(self._config, "data_policy", None), "pii_redaction_required", None),
+            getattr(self._provider, "base_url", None), getattr(self._provider, "default_model", None),
+        )
+
+    def invalidate_graph(self, *, keep_passages=False):
+        # A store notification can run under the document lock. Never take a build lock here.
+        self._graph_revision += 1
+        self._graph_job = None
+        self._graph_ready = False
+        self._graph_scope_document_ids = None
+        if self._graph_rag is not None:
+            self._graph_discarded = True
+            self._graph_rag = None
+        self._artifact_builder.invalidate_graph(keep_passages=keep_passages)
+
+    def _graph_index_current(self):
+        if not hasattr(self._document_store, "list"):
+            return True
+        docs = self._document_store.list()
+        return (set(self._artifact_source_digests) == {d.id for d in docs}
+                and all(self._artifact_is_current(d.id) for d in docs))
+
     def stop_graph(self) -> None:
         with self._derived_lock:
             self._graph_stopped = True
@@ -1238,6 +1272,7 @@ class Orchestrator:
         """The question uses the current graph or proceeds without it."""
         with self._derived_lock:
             if (not self._graph_enabled or self._graph_stopped or not self._provider or not self._chunk_records
+                    or not model_queue.local(self._provider)
                     or (self._graph_ready and self._graph_scope_matches(document_ids))
                     or self._artifact_builder.is_graph_building()
                     or (self._graph_job and self._graph_job.status in (ArtifactStatus.BUILDING, ArtifactStatus.FAILED))):
@@ -1278,6 +1313,8 @@ class Orchestrator:
         ):
             return
         provider = self._provider
+        if job and (job is not self._graph_job or not model_queue.local(provider)):
+            return
         if provider is None or not self._chunk_records:
             return
         # Read before the chunk records: a delete or a screening change after
@@ -1287,7 +1324,12 @@ class Orchestrator:
         screening_revision = self._source_screener.screening_revision()
         screening_policy = self._source_screener.policy()
 
+        revision = getattr(self, "_graph_revision", 0)
+        inputs = self._graph_settings()
+
         def should_continue() -> bool:
+            if revision != getattr(self, "_graph_revision", 0) or inputs != self._graph_settings():
+                return False
             if job and (self._graph_job is not job or self._graph_stopped or not self._config.retrieval.graph):
                 return False
             return self._derived_generation == generation and not self._source_screener.screening_moved(
@@ -1295,7 +1337,7 @@ class Orchestrator:
             )
 
         try:
-            if not should_continue():
+            if not should_continue() or (job and not self._graph_index_current()):
                 return
             graph_builder = GraphRAG()
             evidence_chunks: list[EvidenceChunk] = []
@@ -1309,9 +1351,10 @@ class Orchestrator:
                     if (scoped_document_ids is None or doc_id in scoped_document_ids)
                     and not self._source_screener.is_withheld(doc_id)
                 ]
-            # Tighten limit to 100 for faster builds as requested by user
-            max_chunks = min(len(scoped_records), 100)
-            for doc_id, chunk in scoped_records[:max_chunks]:
+            # Preserve the hosted request's existing scope and ceiling.
+            if not model_queue.local(provider):
+                scoped_records = scoped_records[:100]
+            for doc_id, chunk in scoped_records:
                 tree = self._document_trees.get(doc_id)
                 title = ""
                 if tree:
@@ -1339,8 +1382,7 @@ class Orchestrator:
                 provider,
                 on_progress=on_progress,
                 should_continue=should_continue,
-                checkpoint=self._artifact_builder.checkpoint(evidence_chunks, provider, should_continue)
-                if job and target_scope is None else None,
+                passages=self._artifact_builder.passages if job else None,
             )
             if not should_continue():
                 return
@@ -1352,10 +1394,14 @@ class Orchestrator:
             )
             with self._derived_lock:
                 if should_continue():
-                    if job and graph_builder.failures:
-                        job.status = ArtifactStatus.FAILED
-                        job.error = f"{graph_builder.failures} graph requests failed twice."
+                    if graph_builder.failures:
+                        if job:
+                            job.status = ArtifactStatus.FAILED
+                            job.error = f"{graph_builder.failures} graph requests failed twice."
                         return
+                    if job:
+                        graph_builder.build_id = uuid.uuid4().hex
+                    self._graph_discarded = False
                     self._graph_rag = graph_builder
                     self._graph_ready = True
                     if job:
@@ -1363,6 +1409,9 @@ class Orchestrator:
                         job.item_count = len(graph_builder.entities)
                         job.progress = 100
                     self._graph_scope_document_ids = target_scope
+                    if not should_continue():
+                        self._graph_rag = None
+                        self._graph_ready = False
         except Exception:
             with self._derived_lock:
                 if should_continue():
@@ -1710,6 +1759,11 @@ class Orchestrator:
         encoded = json.dumps(scope_payload, sort_keys=True, default=str)
         return hashlib.sha256(encoded.encode()).hexdigest()[:16]
 
+    def _graph_version(self, document_ids):
+        if getattr(self, "_graph_ready", False) and self._graph_scope_matches(document_ids):
+            return getattr(self._graph_rag, "build_id", None)
+        return None
+
     def _cache_config_hash(
         self,
         document_ids: list[str] | None,
@@ -1746,6 +1800,8 @@ class Orchestrator:
                 "generator_model": provider.generator_model if provider else "",
             },
         }
+        if version := self._graph_version(document_ids):
+            payload["graph"] = version
         encoded = json.dumps(payload, sort_keys=True, default=str)
         return hashlib.sha256(encoded.encode()).hexdigest()[:16]
 
@@ -2408,6 +2464,7 @@ class Orchestrator:
             cache_scope=cache_scope,
             query_mode=effective_query_mode,
         )
+        graph_version = self._graph_version(document_ids)
         cache_hash = self._cache_config_hash(document_ids, query_cache_scope)
         # Disk keys need the same retrieval/provider configuration identity as
         # memory keys, including across process restarts.
@@ -2479,6 +2536,8 @@ class Orchestrator:
             scope_key=disk_cache_scope,
         )
         cache_event = disk_cache.get_last_event()
+        if graph_version != self._graph_version(document_ids):
+            cached_result = None
         # Older versions could cache a retry that lost all its passages.
         if (effective_query_mode == QueryMode.GROUNDED and cached_result is not None
                 and cached_result.get("chunks") == [] and cached_result.get("sources") == []):
@@ -2750,6 +2809,27 @@ class Orchestrator:
                     duration_ms=0.0,
                     details=graph_build_details,
                     status="skipped",
+                ))
+            elif not model_queue.local(self._provider):
+                if on_stage:
+                    on_stage("graph_build")
+                emit_progress("graph_build", detail="Preparing GraphRAG context")
+                graph_build_start_time = datetime.now(UTC)
+                graph_build_start = time.perf_counter()
+                await self._ensure_graph_context(
+                    force=False,
+                    document_ids=document_ids,
+                    on_progress=lambda s, c, t, d=None: emit_progress(s, detail=d, items_done=c, items_total=t)
+                )
+                graph_build_details["graph_ready"] = self._graph_ready
+                graph_build_details["entity_count"] = len(self._graph_rag.entities) if self._graph_rag else 0
+                status = "completed" if self._graph_ready else "failed"
+                record_step(self._make_step(
+                    "graph_build",
+                    graph_build_start,
+                    graph_build_start_time,
+                    graph_build_details,
+                    status=status,
                 ))
             else:
                 self._queue_graph(document_ids)
@@ -4753,6 +4833,9 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
 
         # A result generated from an earlier index must not be stored under
         # the newer version observed at the end of generation.
+        if self._graph_version(document_ids) != graph_version and not self._screening_changed_during_request():
+            result["metrics"]["cache_write_skipped"] = "graph_changed"
+            return result
         if corpus_version != cache_corpus_version or end_base_mode_flags != base_retrieval_mode_flags:
             result["metrics"]["cache_write_skipped"] = "corpus_changed"
             return result
@@ -5209,7 +5292,8 @@ Be helpful, accurate, and concise."""
             # Read before the chunks are taken. A delete or a screening change
             # after this point, even before the build task starts, discards
             # the graph build.
-            if not hierarchy_only and self._graph_enabled and getattr(self._retrieval, "managed_graph", False) is True:
+            if (not hierarchy_only and self._graph_enabled and model_queue.local(self._provider)
+                    and getattr(self._retrieval, "managed_graph", False) is True):
                 with self._derived_lock:
                     if self._graph_job and self._graph_job.status == ArtifactStatus.BUILDING:
                         return {"status": "triggered", "chunk_count": len(self._chunk_records)}
@@ -5265,6 +5349,8 @@ Be helpful, accurate, and concise."""
         payload = progress.to_dict()
         graph = self._graph_job or progress.graph_rag
         payload["graph_rag"] = graph.to_dict()
+        payload["graph_local"] = model_queue.local(self._provider)
+        payload["graph_passages_done"] = len(self._artifact_builder.passages)
         payload.update({
             "graph_rag_status": graph.status.value,
             "raptor_status": progress.raptor.status.value,
@@ -5330,8 +5416,11 @@ Be helpful, accurate, and concise."""
             # a read does not change what queries use.
             graph = self._artifact_builder.get_graph()
         if not graph:
-            return empty
-        if not self._graph_documents_are_current(graph):
+            return {**empty, "stale": True} if getattr(self, "_graph_discarded", False) else empty
+        with outside_request_report():
+            screened = all(not self._source_screener.is_withheld(doc_id)
+                           for doc_id in set(getattr(graph, "chunk_documents", {}).values()))
+        if not screened or not self._graph_documents_are_current(graph):
             if not from_builder:
                 with self._derived_lock:
                     if self._graph_rag is graph:

@@ -661,6 +661,8 @@ class HybridRetrievalEngine:
         self._graph_failed: bool = False
         self.managed_graph = False
         self._graph_thread: threading.Thread | None = None
+        self._graph_passages: dict = {}
+        self._graph_revision = 0
 
         if load_models:
             self._init_models()
@@ -1383,6 +1385,8 @@ class HybridRetrievalEngine:
             if rebuild_needed and rebuild is False and self._chunks:
                 raise _ReconfigurationRejected("Index-affecting changes require rebuilding the index")
             self._config = config
+            if previous.graph and not config.graph:
+                self.invalidate_graph()
 
             # A hosted model holds a copy of the API key, which may have been changed or removed.
             if (
@@ -2220,28 +2224,41 @@ class HybridRetrievalEngine:
             self.save_index()
             emit("saving_index", 1, 1)
 
+    def invalidate_graph(self, *, keep_passages=False):
+        self._graph_revision += 1
+        self._graph_rag = None
+        self._graph_ready = False
+        if not keep_passages:
+            self._graph_passages.clear()
+            self._graph_passages = {}
+
     def _start_graph(self, current, screener) -> None:
         from .gatherer import EvidenceChunk
         from .graph_rag import GraphRAG
+        from .model_queue import local
         from .providers import ProviderFactory
         from .source_screening import outside_request_report
 
+        if hasattr(self._docs, "register_graph_listener"):
+            self._docs.register_graph_listener(self)
+        revision = self._graph_revision
         chunks = list(self._chunks)
 
         def active():
-            return self._graph_thread is threading.current_thread() and self._config.graph and not self.closed and current()
+            return (self._graph_thread is threading.current_thread() and revision == self._graph_revision
+                    and self._config.graph and not self.closed and current())
 
         async def build():
             provider = ProviderFactory().get_default_provider()
-            if not provider or not active():
+            if not provider or not local(provider) or not active():
                 return
             graph = GraphRAG()
             with outside_request_report():
                 evidence = screener.screen_chunks([
                     EvidenceChunk(id=f"{did}-{c.index}", title=did, snippet=c.text, score=1.0, doc_id=did)
                     for did, c in chunks
-                ])[:100]
-            await graph.build_from_chunks(evidence, provider, should_continue=active)
+                ])
+            await graph.build_from_chunks(evidence, provider, should_continue=active, passages=self._graph_passages)
             if not active():
                 return
             graph.detect_communities()
@@ -2250,10 +2267,9 @@ class HybridRetrievalEngine:
                 if active():
                     self._graph_failed = bool(graph.failures)
                     if not graph.failures:
+                        graph.memory_only = True
                         self._graph_rag = graph
                         self._graph_ready = True
-                        if self._persist_path:
-                            self._save_soon()
 
         def run():
             try:
@@ -2727,7 +2743,7 @@ class HybridRetrievalEngine:
             trees = dict(self._trees)
             graph_data = (
                 self._graph_rag.to_dict()
-                if self._graph_rag and self._graph_ready
+                if self._graph_rag and self._graph_ready and not getattr(self._graph_rag, "memory_only", False)
                 else None
             )
 
@@ -2862,7 +2878,7 @@ class HybridRetrievalEngine:
             self._tokenized_corpus = tokenized
             self._bm25 = WordIndex(tokenized)
 
-        if self._config.graph:
+        if self._config.graph and not self.managed_graph:
             try:
                 graph_data, graph_metadata = persistence.load_graph(index_name)
                 if graph_data and graph_metadata.corpus_version == metadata.corpus_version:

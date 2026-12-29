@@ -10,6 +10,7 @@ import secrets
 import sqlite3
 import time
 import uuid
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -90,6 +91,7 @@ class DocumentStore:
         self.index_files = RLock()
         self._checkpoint_timer: Timer | None = None
         self._saved_indexes: dict[str, Callable[[str], None]] = {}
+        self._graph_listeners = weakref.WeakSet()
         self._text_change = 0
         self._changed_id: str | None = None
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -344,9 +346,19 @@ class DocumentStore:
             if row["title_normalized"]:
                 self._title_index[row["title_normalized"]] = doc.id
 
+    def register_graph_listener(self, listener) -> None:
+        with self._lock:
+            self._graph_listeners.add(listener)
+
+    def _invalidate_graphs(self, *, keep_passages=False) -> None:
+        # Called under the store lock. Listeners only drop references.
+        for listener in list(self._graph_listeners):
+            listener.invalidate_graph(keep_passages=keep_passages)
+
     def _changed(self, doc_id: str | None) -> None:
         self._text_change += 1
         self._changed_id = doc_id
+        self._invalidate_graphs(keep_passages=doc_id is not None and doc_id not in self._docs)
 
     def last_text_change(self) -> tuple[int, str | None]:
         """A local sequence number and the one document changed, or None after a reload or clear.
@@ -748,6 +760,7 @@ class DocumentStore:
 
     def _advance_screening_revision_in_transaction(self) -> None:
         """Advance the screening revision inside the caller's open transaction."""
+        self._invalidate_graphs()
         self._conn.execute(
             """
             INSERT INTO screening_state (key, value) VALUES ('revision', '1')

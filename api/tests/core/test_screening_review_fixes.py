@@ -492,6 +492,7 @@ async def test_graph_build_during_a_query_does_not_report_unrelated_documents(tm
     from app.core.artifact_builder import ArtifactBuilder
 
     orchestrator._artifact_builder = ArtifactBuilder(tmp_path / "artifacts")
+    orchestrator._provider.base_url = "http://127.0.0.1:9"
     built: list[bool] = []
     real_ensure = orchestrator._ensure_graph_context
 

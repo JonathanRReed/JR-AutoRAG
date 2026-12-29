@@ -392,6 +392,7 @@ def test_an_index_time_graph_build_overtaken_by_a_delete_sends_no_more_text_and_
             return "The lending desk handles book renewals."
 
     provider = DeletingProvider()
+    provider.base_url = "http://127.0.0.1:9"
     monkeypatch.setattr(ProviderFactory, "get_default_provider", lambda self: provider)
     engine = HybridRetrievalEngine(store, HybridConfig(
         embedding_model="", use_reranking=False, recency_weight=0.0, graph=True,

@@ -22,7 +22,7 @@ import httpx
 
 from ..schemas.config import OCRPolicy, OCRSettings, ProviderConfig, is_local_provider_url
 from .darkline import read_scan_with_darkline, scan_reader_installed
-from .model_queue import background_sync
+from .model_queue import background_sync, unsupported_thinking
 from .pdf_pages import (
     RELIABLE_CONFIDENCE,
     RELIABLE_OCR_CONFIDENCE,
@@ -341,10 +341,15 @@ class VisionModelOCRProvider(BaseOCRProvider):
     def read_page(self, image: Any) -> OCRPage:
         session = _ACTIVE_PDF_SESSION.get()
         wait = min(MODEL_TIMEOUT_SECONDS, session.remaining()) if session else MODEL_TIMEOUT_SECONDS
-        with background_sync(self.is_local(), deadline=time.monotonic() + wait):
-            return self._read_page(image)
+        deadline = time.monotonic() + wait
+        for think in (False, None):
+            with background_sync(self.is_local(), deadline=deadline):
+                page = self._read_page(image, think=think)
+                if page is not None:
+                    return page
+        raise OCRUnavailable("The model did not take the page.")
 
-    def _read_page(self, image: Any) -> OCRPage:
+    def _read_page(self, image: Any, *, think: bool | None) -> OCRPage | None:
         provider = self._provider_config
         model = self._resolved_model()
         if provider is None or not model:
@@ -367,15 +372,25 @@ class VisionModelOCRProvider(BaseOCRProvider):
             timeout=client_timeout, headers=headers, trust_env=not self.is_local(), follow_redirects=False
         )
         try:
-            response = client.post(
-                self._resolve_chat_endpoint(str(provider.base_url)),
-                json={
-                    "model": model,
+            base = str(provider.base_url).rstrip("/")
+            native = self.is_local() and "ollama" in provider.name.lower()
+            if native:
+                payload = {
+                    "model": model, "stream": False,
+                    "messages": [{"role": "user", "content": self.PROMPT,
+                                  "images": [content[1]["image_url"].split(",", 1)[1]]}],
+                    "options": {"temperature": 0},
+                }
+                if think is not None:
+                    payload["think"] = think
+                response = client.post(base.removesuffix("/v1") + "/api/chat", json=payload)
+                if think is not None and unsupported_thinking(response):
+                    return None
+            else:
+                response = client.post(self._resolve_chat_endpoint(base), json={
+                    "model": model, "stream": False, "temperature": 0,
                     "messages": [{"role": "user", "content": content}],
-                    "stream": False,
-                    "temperature": 0,
-                },
-            )
+                })
             response.raise_for_status()
             body = response.json()
         except (httpx.ConnectError, httpx.HTTPStatusError) as exc:
@@ -383,7 +398,8 @@ class VisionModelOCRProvider(BaseOCRProvider):
             raise OCRUnavailable(f"The model did not take the page: {type(exc).__name__}") from exc
         finally:
             client.close()
-        message = ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        reply = body if native else (body.get("choices") or [{}])[0]
+        message = (reply.get("message") or {}).get("content") or ""
         if isinstance(message, list):
             message = "\n".join(str(item.get("text", "")) if isinstance(item, dict) else str(item) for item in message)
         text = str(message).strip()

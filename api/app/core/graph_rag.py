@@ -14,17 +14,19 @@ Paper: https://arxiv.org/abs/2404.16130
 from __future__ import annotations
 
 import asyncio
+import copy
+import hashlib
 import json
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .evidence_framing import evidence_rule, new_boundary, render_evidence_block
 from . import model_queue
+from .evidence_framing import evidence_rule, new_boundary, render_evidence_block
 from .pii_detector import clip_text
 
 if TYPE_CHECKING:
@@ -123,36 +125,6 @@ class Community:
     level: int = 0  # Hierarchy level (for Leiden algorithm)
 
 
-async def background_chat(provider, messages, limit, should_continue=None):
-    """Recheck the snapshot after waiting and before a compatibility retry."""
-    import httpx
-
-    from .providers import LLMProvider, OllamaProvider, ProviderError
-
-    controls = {}
-    if isinstance(provider, OllamaProvider):
-        controls["num_predict"] = limit
-        if not getattr(provider, "_graph_without_think_flag", False):
-            controls["think"] = False
-    elif isinstance(provider, LLMProvider):
-        controls["max_tokens"] = limit
-
-    while True:
-        async with model_queue.background(model_queue.local(provider)):
-            if should_continue and not should_continue():
-                return None
-            try:
-                return await provider.chat(messages, **controls)
-            except ProviderError as exc:
-                cause = exc.__cause__
-                if ("think" not in controls or not isinstance(cause, httpx.HTTPStatusError)
-                        or cause.response.status_code != 400
-                        or "does not support thinking" not in cause.response.text.lower()):
-                    raise
-                provider._graph_without_think_flag = True
-                del controls["think"]
-
-
 class GraphRAG:
     """Knowledge graph construction and graph-guided retrieval.
 
@@ -194,7 +166,10 @@ STRICT FORMATTING RULES:
         self.relationships: list[Relationship] = []
         self.communities: list[Community] = []
         self.chunk_documents: dict[str, str] = {}
+        self.build_id: str | None = None
+        self.memory_only = False
         self.failures = 0
+        self._incomplete: set[str] = set()
         self._graph: Any = None  # NetworkX graph
 
     @property
@@ -234,7 +209,7 @@ STRICT FORMATTING RULES:
             if should_continue is not None and not should_continue():
                 return [], []
             try:
-                response = await background_chat(provider, [
+                response = await model_queue.background_chat(provider, [
                     {
                         "role": "system",
                         "content": "You are a precise knowledge graph extractor. Always respond in valid JSON. "
@@ -263,6 +238,13 @@ STRICT FORMATTING RULES:
                         continue
                     raise ValueError(f"Failed to parse JSON: {clean_response[:100]}...")
 
+                if not all(isinstance(data.get(key), list) for key in ("entities", "relationships")):
+                    if not single_attempt:
+                        # Hosted providers used to accept this reply. Do not send another request.
+                        self._incomplete.add(chunk_id)
+                        self.failures += 1
+                        return [], []
+                    raise ValueError("Incomplete extraction")
                 entities = []
                 for e_data in data.get("entities", []):
                     name = e_data.get("name", "").strip()
@@ -344,7 +326,7 @@ STRICT FORMATTING RULES:
         provider: LLMProvider,
         on_progress: Callable[[str, int, int, str | None], None] | None = None,
         should_continue: Callable[[], bool] | None = None,
-        checkpoint: tuple[dict, Callable[[], None]] | None = None,
+        passages: dict | None = None,
     ) -> None:
         """Build knowledge graph from document chunks.
 
@@ -354,11 +336,17 @@ STRICT FORMATTING RULES:
         model; once it returns False no further chunk is sent.
         """
 
-        semaphore = asyncio.Semaphore(1 if model_queue.local(provider) else 3)
+        local = model_queue.local(provider)
+        semaphore = asyncio.Semaphore(1 if local else 3)
         total_chunks = len(chunks)
         processed_chunks = 0
         results = [([], []) for _ in chunks]
-        saved, save = checkpoint or ({}, None)
+        if not local:
+            passages = None
+        model = (type(provider), getattr(provider, "base_url", None), getattr(provider, "default_model", None))
+        keys = [
+            (model, c.doc_id, c.id, hashlib.sha256(c.snippet.encode()).digest()) for c in chunks
+        ] if passages is not None else []
 
         async def process_chunk(index: int) -> int | None:
             nonlocal processed_chunks
@@ -370,33 +358,27 @@ STRICT FORMATTING RULES:
             async with semaphore:
                 if should_continue and not should_continue():
                     return None
-                if chunk_id in saved:
-                    try:
-                        entities, relations = saved[chunk_id]
-                        results[index] = (
-                            [Entity(**{**e, "type": EntityType(e["type"])}) for e in entities],
-                            [Relationship(**r) for r in relations],
-                        )
-                        text = ""
-                    except (TypeError, KeyError, ValueError):
-                        pass
-                if text:
+                saved = passages.get(keys[index]) if passages is not None else None
+                if saved is not None:
+                    results[index] = copy.deepcopy(saved)
+                elif text:
                     try:
                         results[index] = await self.extract_knowledge_from_chunk(
-                            text, chunk_id, provider, should_continue, single_attempt=True,
+                            text, chunk_id, provider, should_continue, single_attempt=local,
                         )
                     except Exception:
                         return index
                 if should_continue and not should_continue():
                     return None
-                if text and save:
-                    saved[chunk_id] = [[asdict(item) for item in group] for group in results[index]]
-                    save()
+                if chunk_id in self._incomplete:
+                    return None
+                if saved is None and passages is not None:
+                    passages[keys[index]] = copy.deepcopy(results[index])
                 processed_chunks += 1
                 if on_progress:
                     entities, relations = results[index]
                     detail = f"Found {len(entities)} entities, {len(relations)} relations"
-                    on_progress("extracting_graph", processed_chunks, total_chunks, detail)
+                    on_progress("extracting_graph", processed_chunks, total_chunks, "reused" if saved else detail)
                 return None
 
         if on_progress:
@@ -404,12 +386,21 @@ STRICT FORMATTING RULES:
 
         # Put failed calls at the back. Merge in passage order even when a retry finishes last.
         pending = list(range(total_chunks))
+        if passages is not None:
+            pending.sort(key=lambda i: keys[i] not in passages)
         for attempt in range(2):
             if not pending or (should_continue and not should_continue()):
                 break
             if attempt:
                 await asyncio.sleep(0.5)
-            outcomes = await asyncio.gather(*(process_chunk(i) for i in pending))
+            if local:
+                outcomes = []
+                for i in pending:
+                    if should_continue and not should_continue():
+                        return
+                    outcomes.append(await process_chunk(i))
+            else:
+                outcomes = await asyncio.gather(*(process_chunk(i) for i in pending))
             pending = [i for i in outcomes if i is not None]
         self.failures += len(pending)
         all_entities = [entity for entities, _ in results for entity in entities]
@@ -555,7 +546,7 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
                 async with semaphore:
                     if should_continue is not None and not should_continue():
                         return
-                    response = await background_chat(provider, [
+                    response = await model_queue.background_chat(provider, [
                         {"role": "system", "content": "You are a knowledge graph summarizer."},
                         {"role": "user", "content": prompt},
                     ], 192, should_continue)
@@ -568,10 +559,11 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
                 community.summary = clip_text(response.strip(), 300)
                 summaries[community.id] = community.summary
             except Exception:
-                if not retry:
+                if not retry and model_queue.local(provider):
                     failed.append(community)
                     return
-                self.failures += 1
+                if retry:
+                    self.failures += 1
                 community.summary = f"Cluster of {len(community.entities)} related entities"
                 summaries[community.id] = community.summary
 
@@ -583,10 +575,19 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
             on_progress("summarizing_communities", 0, total_communities)
 
         failed = []
-        await asyncio.gather(*(summarize_community(c) for c in self.communities))
+        if model_queue.local(provider):
+            for community in self.communities:
+                if should_continue and not should_continue():
+                    return summaries
+                await summarize_community(community)
+        else:
+            await asyncio.gather(*(summarize_community(c) for c in self.communities))
         if failed and (not should_continue or should_continue()):
             await asyncio.sleep(0.5)
-            await asyncio.gather(*(summarize_community(c, retry=True) for c in failed))
+            for community in failed:
+                if should_continue and not should_continue():
+                    return summaries
+                await summarize_community(community, retry=True)
         return summaries
 
     def query_entities(self, query: str, top_k: int = 5) -> list[Entity]:

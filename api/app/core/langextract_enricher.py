@@ -8,9 +8,9 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from typing import Any
 
-from ..schemas.config import AppConfig, ProviderConfig, is_client_owned_provider_url, is_local_provider_url
+from ..schemas.config import AppConfig, ProviderConfig, is_local_provider_url
 from .langextract_profiles import resolve_profile
-from .model_queue import background_sync
+from .model_queue import background_sync, local
 from .paths import get_data_dir
 from .providers import DAMAGED_KEY, key_is_whole, resolve_provider_api_key
 
@@ -87,6 +87,7 @@ class LangExtractEnricher:
             kwargs: dict[str, Any] = {
                 "base_url": base_url,
                 "model_url": base_url,
+                **({"think": False} if local(provider, model_id) else {}),
                 "timeout": 60,
                 "api_key": resolved_key,  # Also when there is none: left out, the library looks for one itself.
             }
@@ -184,18 +185,31 @@ class LangExtractEnricher:
 
         deadline = time.monotonic() + max(1, int(timeout))
 
-        local = bool(provider and is_client_owned_provider_url(str(provider.base_url)))
-
         def _run_extract() -> Any:
-            with background_sync(local, deadline=deadline):
-                return lx.extract(
-                    text_or_documents=bounded_text,
-                    prompt_description=prompt_description,
-                    examples=examples,
-                    config=config,
-                    show_progress=False,
-                    **({"max_workers": 1} if local else {}),
-                )
+            options = {"config": config}
+            if local(provider, resolved_model["model_id"]):
+                from langextract.factory import create_model
+
+                model = create_model(config=config, examples=examples)
+                infer = model.infer
+
+                # One document can become many prompts. Return the turn before
+                # yielding each reply so a question can run between prompts.
+                def queued_infer(batch_prompts, **kwargs):
+                    for prompt in batch_prompts:
+                        with background_sync(True, deadline=deadline):
+                            replies = list(infer([prompt], **kwargs))
+                        yield from replies
+
+                model.infer = queued_infer
+                options = {"model": model, "max_workers": 1, "use_schema_constraints": False}
+            return lx.extract(
+                text_or_documents=bounded_text,
+                prompt_description=prompt_description,
+                examples=examples,
+                show_progress=False,
+                **options,
+            )
 
         try:
             raw_result = self._run_with_timeout(_run_extract, timeout=max(1, int(timeout)))

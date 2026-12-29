@@ -6,10 +6,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Button } from "@/components/ui/button";
 import { InlineHint } from "@/components/ui/shared";
 import { Boxes, ChevronDown, GitMerge, Layers3, Package, Sliders, ShieldCheck, Loader2, Binary } from "lucide-react";
-import type { FallbackConfig, ModelState, ModelStatus, RetrievalDefaults, SubsystemBackendConfig } from "@/types";
+import type { MonitoringSnapshot, FallbackConfig, ModelState, ModelStatus, RetrievalDefaults, SubsystemBackendConfig } from "@/types";
 
 interface AdvancedRAGSettingsProps {
     passageCount?: number;
+    graphStatus?: MonitoringSnapshot["artifacts"];
     retrieval: RetrievalDefaults | undefined;
     backends: Record<string, SubsystemBackendConfig> | undefined;
     fallbacks: Record<string, FallbackConfig> | undefined;
@@ -40,13 +41,21 @@ const MODEL_STATES: Record<ModelState, string> = {
 
 const modelState = (status: ModelState) => MODEL_STATES[status] ?? "not checked yet";
 
-export function graphEstimate(count: number) {
-    const passages = Math.min(100, count || 100);
-    return `${passages} passages · about ${Math.ceil(passages * 1.5)} min at 90 s each`;
+function graphEstimate(count: number, status?: MonitoringSnapshot["artifacts"]) {
+    if (status?.graph_local === false || status?.graph_rag_status === "ready") return "";
+    const remaining = Math.max(0, count - (status?.graph_passages_done ?? 0));
+    const seconds = status?.graph_rag?.remaining_seconds;
+    if (status?.graph_rag_status === "building" && typeof seconds === "number" && seconds > 0) {
+        return `About ${Math.ceil(seconds / 60)} min left, including summaries`;
+    }
+    if (count < 10) return "";
+    const summaries = Math.ceil(count / 4);
+    return `${remaining} passages left · about ${Math.ceil(1.5 * (remaining + summaries))} min including summaries at 90 s each`;
 }
 
 export function AdvancedRAGSettings({
     passageCount = 0,
+    graphStatus,
     retrieval,
     backends,
     fallbacks,
@@ -65,6 +74,7 @@ export function AdvancedRAGSettings({
     isDownloadingEmbedding,
     isDownloadingReranker,
 }: AdvancedRAGSettingsProps) {
+    const estimate = graphEstimate(passageCount, graphStatus);
     const [isExpanded, setIsExpanded] = useState(false);
     const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
 
@@ -636,6 +646,7 @@ export function AdvancedRAGSettings({
                                             <SelectTrigger
                                                 className="h-8 text-xs"
                                                 aria-label={`${feature.label} setting`}
+                                                aria-describedby={feature.id === "graph" && estimate ? "graph-estimate" : undefined}
                                             >
                                                 <SelectValue placeholder="Select mode" />
                                             </SelectTrigger>
@@ -644,8 +655,8 @@ export function AdvancedRAGSettings({
                                                 <SelectItem value="off">Disabled</SelectItem>
                                             </SelectContent>
                                         </Select>
-                                        {feature.id === "graph" && passageCount >= 10 && (
-                                            <span className="block text-xs tabular-nums">{graphEstimate(passageCount)}</span>
+                                        {feature.id === "graph" && estimate && (
+                                            <span id="graph-estimate" className="block text-xs tabular-nums">{estimate}</span>
                                         )}
                                     </div>
                                 ))}

@@ -12,7 +12,7 @@ from typing import Any
 
 from ...schemas.config import AppConfig, is_client_owned_provider_url
 from ..evidence_framing import evidence_rule, new_boundary, render_evidence_block
-from ..model_queue import background
+from ..model_queue import background_chat
 from ..providers import LLMProvider, ProviderError
 from .job import ExamError, Job
 
@@ -72,15 +72,12 @@ class LocalModel:
             {"role": "system", "content": f"{task}\n\n{evidence_rule(boundary)}\n\nReply with one JSON object only."},
             {"role": "user", "content": f"{block}\n\n{request}".strip()},
         ]
-        async with background(check=job.check):
-            return await self._send(job, messages, schema, max_tokens)
-
-    async def _send(self, job, messages, schema, max_tokens):
         started = time.monotonic()
         job.model_calls += 1
         try:
             reply = await asyncio.wait_for(
-                self._provider.chat(
+                background_chat(
+                    self._provider,
                     messages,
                     model=self.name,
                     temperature=0,
@@ -89,7 +86,7 @@ class LocalModel:
                     num_predict=max_tokens,
                     max_tokens=max_tokens,
                     format=schema,
-                    think=False,
+                    check=job.check,
                 ),
                 timeout=min(CALL_SECONDS, max(0.1, job.remaining())),
             )

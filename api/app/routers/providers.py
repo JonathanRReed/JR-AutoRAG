@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 
+from ..core.model_queue import background_chat
 from ..core.providers import (
     OllamaCloudProvider,
     OpenRouterProvider,
@@ -197,7 +198,8 @@ async def test_openrouter(
 
     start = time.perf_counter()
     try:
-        response = await provider.chat(
+        response = await background_chat(
+            provider,
             messages=[{"role": "user", "content": request.prompt}],
             model=model,
         )

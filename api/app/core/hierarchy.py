@@ -513,7 +513,7 @@ Sections:
 Summary:"""
 
         try:
-            from .graph_rag import background_chat
+            from .model_queue import background_chat
 
             response = await background_chat(
                 provider,

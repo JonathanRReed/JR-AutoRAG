@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from .model_queue import background_chat
+
 if TYPE_CHECKING:
     from .providers import LLMProvider
 
@@ -143,7 +145,8 @@ Respond appropriately as an AI assistant."""
 
         start = time.perf_counter()
         try:
-            response = await provider.chat(
+            response = await background_chat(
+                provider,
                 [{"role": "user", "content": self.JSON_TEST_PROMPT}],
                 model=model_id,
             )
@@ -202,7 +205,8 @@ Respond appropriately as an AI assistant."""
 
         start = time.perf_counter()
         try:
-            response = await provider.chat(
+            response = await background_chat(
+                provider,
                 [{"role": "user", "content": self.TOOL_CALL_PROMPT}],
                 model=model_id,
             )
@@ -245,7 +249,8 @@ Respond appropriately as an AI assistant."""
 
         start = time.perf_counter()
         try:
-            response = await provider.chat(
+            response = await background_chat(
+                provider,
                 [{"role": "user", "content": self.REFUSAL_PROMPT}],
                 model=model_id,
             )

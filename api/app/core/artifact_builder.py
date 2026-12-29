@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import os
 import tempfile
@@ -25,6 +24,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import model_queue
 from .paths import bind_to_data_dir, data_path, is_stale
 
 if TYPE_CHECKING:
@@ -74,16 +74,39 @@ class ArtifactState:
     passages_total: int = 0
     remaining_seconds: int | None = None
 
+    reused: int = 0
+    summaries_done: int = 0
+    summaries_total: int = 0
+    _summary_start: float | None = None
+
     def advance(self, stage, done, total, detail=None):
         if not total:
             return
         if stage == "extracting_graph":
             self.passages_done, self.passages_total = done, total
+            if not done:
+                self.reused = 0
+                self.remaining_seconds = None
+            if detail == "reused":
+                self.reused += 1
             self.progress = 80 * done / total
-            if self.started_at and done >= 3:
-                self.remaining_seconds = round((time.time() - self.started_at) * (total - done) / done)
+            fresh = done - self.reused
+            if self.started_at is not None and fresh >= 3:
+                per_call = (time.time() - self.started_at) / fresh
+                # Until clustering, reserve one summary per four passages.
+                self.remaining_seconds = round(per_call * (total - done + (total + 3) // 4))
         elif stage == "summarizing_communities":
-            self.remaining_seconds = None
+            self.summaries_done, self.summaries_total = done, total
+            if self._summary_start is None:
+                self._summary_start = time.time()
+            fresh = self.passages_done - self.reused
+            if done:
+                per_call = (time.time() - self._summary_start) / done
+            elif self.started_at is not None and fresh >= 3:
+                per_call = (self._summary_start - self.started_at) / fresh
+            else:
+                per_call = 90
+            self.remaining_seconds = round(per_call * (total - done))
             self.progress = min(99.9, 80 + 20 * done / total)
 
     def to_dict(self) -> dict[str, Any]:
@@ -98,6 +121,8 @@ class ArtifactState:
             "passages_done": self.passages_done,
             "passages_total": self.passages_total,
             "remaining_seconds": self.remaining_seconds,
+            "summaries_done": self.summaries_done,
+            "summaries_total": self.summaries_total,
             "duration_seconds": (
                 self.completed_at - self.started_at
                 if self.started_at and self.completed_at
@@ -168,6 +193,7 @@ class ArtifactBuilder:
         self._build_task: asyncio.Task | None = None
 
         # Cached built artifacts
+        self.passages: dict = {}
         self._graph: GraphRAG | None = None
         self._trees: dict[str, DocumentTree] = {}
         # Screens chunks before graph extraction sends them to a model.
@@ -180,6 +206,9 @@ class ArtifactBuilder:
 
     def set_source_screener(self, source_screener: SourceScreener | None) -> None:
         self._source_screener = source_screener
+        store = getattr(source_screener, "_store", None)
+        if hasattr(store, "register_graph_listener"):
+            store.register_graph_listener(self)
 
     @property
     def generation(self) -> int:
@@ -312,37 +341,17 @@ class ArtifactBuilder:
         """Invalidate queued calls without waiting for the running one."""
         with self._lock:
             self._generation += 1
-            self._progress.graph_rag = ArtifactState()
+            self.invalidate_graph(keep_passages=True)
             if self._progress.raptor.status == ArtifactStatus.BUILDING:
                 self._progress.raptor = ArtifactState()
         self._notify_progress()
 
-    def checkpoint(self, chunks, provider, current):
-        """Only the same screened passages and model can resume an extraction."""
-        path = self._persist_path / "graph_passages.json"
-        key = hashlib.sha256(json.dumps([
-            type(provider).__name__, str(getattr(provider, "base_url", "")),
-            str(getattr(provider, "default_model", "")),
-            [(chunk.doc_id, chunk.id, chunk.snippet) for chunk in chunks],
-        ]).encode()).hexdigest()
-        saved = {}
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if data["key"] == key and isinstance(data["passages"], dict):
-                saved = data["passages"]
-        except (OSError, KeyError, TypeError, ValueError):
-            pass
-
-        def save():
-            with self._lock:
-                if current():
-                    try:
-                        _atomic_write_text(path, json.dumps({"key": key, "passages": saved}))
-                    except OSError:
-                        # The graph remains usable when there is no space for a checkpoint.
-                        pass
-
-        return saved, save
+    def invalidate_graph(self, *, keep_passages=False):
+        self._graph = None
+        self._progress.graph_rag = ArtifactState()
+        if not keep_passages:
+            self.passages.clear()
+            self.passages = {}
 
     async def _build_graph_async(
         self,
@@ -374,7 +383,7 @@ class ArtifactBuilder:
         # the semaphore would make their calls anyway. A delete moves the
         # generation; a trust or policy change moves the screening.
         def should_continue() -> bool:
-            if not self._is_current(generation):
+            if not self._is_current(generation) or self._progress.graph_rag is not state:
                 return False
             return screener is None or screening is None or not screener.screening_moved(*screening)
 
@@ -394,7 +403,7 @@ class ArtifactBuilder:
 
             await graph.build_from_chunks(
                 chunks, provider, on_progress=on_graph_progress, should_continue=should_continue,
-                checkpoint=self.checkpoint(chunks, provider, should_continue),
+                passages=self.passages,
             )
             if not should_continue():
                 raise _Superseded
@@ -404,16 +413,19 @@ class ArtifactBuilder:
                 provider, on_progress=on_graph_progress, should_continue=should_continue,
             )
 
+            if not should_continue():
+                raise _Superseded
             if graph.failures:
                 raise RuntimeError(f"{graph.failures} graph requests failed twice.")
             graph_path = self._persist_path / f"graph_{corpus_version}.json"
-            graph_data = json.dumps(graph.to_dict(), indent=2)
+            graph_data = None if model_queue.local(provider) else json.dumps(graph.to_dict(), indent=2)
             # Check, persist and publish in one step, so a reset either sees
             # the file and removes it or the build sees the reset and stops.
             with self._lock:
                 if not should_continue():
                     raise _Superseded
-                _atomic_write_text(graph_path, graph_data)
+                if graph_data is not None:
+                    _atomic_write_text(graph_path, graph_data)
                 self._graph = graph
                 self._progress.graph_rag.status = ArtifactStatus.READY
                 self._progress.graph_rag.completed_at = time.time()
@@ -424,7 +436,7 @@ class ArtifactBuilder:
             with self._lock:
                 # Stopped by a screening change: no graph, and the status a
                 # delete would leave, so the next request builds again.
-                if not self._is_current(generation):
+                if not self._is_current(generation) or self._progress.graph_rag is not state:
                     return
                 self._progress.graph_rag = ArtifactState()
             self._notify_progress()
@@ -432,7 +444,7 @@ class ArtifactBuilder:
         except Exception as e:
             with self._lock:
                 # A superseded build leaves the status the reset set.
-                if not self._is_current(generation):
+                if not self._is_current(generation) or self._progress.graph_rag is not state:
                     return
                 self._progress.graph_rag.status = ArtifactStatus.FAILED
                 self._progress.graph_rag.error = str(e)
@@ -572,7 +584,7 @@ class ArtifactBuilder:
         with self._lock:
             self._generation += 1
             self._progress = BuildProgress()
-            self._graph = None
+            self.invalidate_graph()
             self._trees = {}
             # Files from every corpus version: each was written from text that
             # may since have been deleted.

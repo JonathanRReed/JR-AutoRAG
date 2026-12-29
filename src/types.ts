@@ -637,6 +637,8 @@ export type MonitoringSnapshot = {
         graph_rag?: Record<string, unknown>;
         raptor?: Record<string, unknown>;
         graph_rag_status?: string;
+        graph_local?: boolean;
+        graph_passages_done?: number;
         raptor_status?: string;
         graph_build_progress?: number;
         raptor_build_progress?: number;

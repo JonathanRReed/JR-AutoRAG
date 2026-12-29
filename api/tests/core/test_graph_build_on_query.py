@@ -40,6 +40,8 @@ EXTRACTION = (
 
 
 class FakeProvider:
+    base_url = "http://127.0.0.1:9"
+
     def _reply(self, messages: list[dict]) -> str:
         system = str(messages[0].get("content", "")) if messages else ""
         if "knowledge graph extractor" in system:

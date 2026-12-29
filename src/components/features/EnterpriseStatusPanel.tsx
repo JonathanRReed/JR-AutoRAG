@@ -32,6 +32,8 @@ interface ArtifactState {
     progress?: number;
     passages_done?: number;
     passages_total?: number;
+    summaries_done?: number;
+    summaries_total?: number;
     remaining_seconds?: number | null;
     item_count?: number;
     error?: string;
@@ -174,6 +176,8 @@ export function EnterpriseStatusPanel({
         item_count: state?.item_count,
         passages_done: state?.passages_done,
         passages_total: state?.passages_total,
+        summaries_done: state?.summaries_done,
+        summaries_total: state?.summaries_total,
         remaining_seconds: state?.remaining_seconds,
         error: state?.error,
         corpus_version: state?.corpus_version ?? fallbackVersion,
@@ -566,13 +570,16 @@ export function EnterpriseStatusPanel({
                             <p className="text-xs" role="alert">The graph is incomplete. Try again.</p>
                         )}
                         {isBuilding && (
-                            <div className="mt-3 space-y-1.5">
+                            <div className="mt-3 space-y-1.5" role="status" aria-atomic="true">
                                 <div className="flex justify-between text-xs text-muted-foreground">
                                     <span className="flex items-center gap-1.5">
                                         <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
                                         {buildingGraph && graph.passages_total
                                             ? `${graph.passages_done ?? 0} of ${graph.passages_total} passages`
                                             : "Building index..."}
+                                        {buildingGraph && graph.summaries_total
+                                            ? ` · ${graph.summaries_done ?? 0} of ${graph.summaries_total} summaries`
+                                            : null}
                                         {buildingGraph && graph.remaining_seconds != null && graph.remaining_seconds > 0
                                             ? ` · about ${Math.ceil(graph.remaining_seconds / 60)} min left`
                                             : null}

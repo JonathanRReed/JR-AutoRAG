@@ -1256,7 +1256,8 @@ describe("Product feel & trust-first citation inspection", () => {
         };
 
         await render(createElement(AdvancedRAGSettings, {
-            passageCount: 150,
+            passageCount: 100,
+            graphStatus: { graph_passages_done: 90 },
             retrieval: baseRetrieval,
             backends: {},
             fallbacks: {},
@@ -1291,7 +1292,9 @@ describe("Product feel & trust-first citation inspection", () => {
         });
         await settle();
 
-        expect(container.textContent).toContain("100 passages · about 150 min at 90 s each");
+        const graph = container.querySelector('[aria-label="Knowledge Graph setting"]');
+        expect(graph?.getAttribute("aria-describedby")).toBe("graph-estimate");
+        expect(container.querySelector("#graph-estimate")?.textContent).toContain("10 passages left · about 53 min including summaries");
         expect(container.textContent).toContain("Ranking, outline, and evidence guards");
         expect(container.textContent).toContain("Bekko a8m with Ettin 32M");
         expect(container.querySelector("#fusionMode")).not.toBeNull();
