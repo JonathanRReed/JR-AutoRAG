@@ -3044,7 +3044,7 @@ class Orchestrator:
                     iteration_chunks.extend(sub_evidence.chunks)
                     iteration_details["slot_fill_chunks_added"] = iteration_details.get("slot_fill_chunks_added", 0) + len(sub_evidence.chunks)
 
-            if eval_result.verdict == RetrievalVerdict.AMBIGUOUS and optional("further_search"):
+            if eval_result.verdict == RetrievalVerdict.AMBIGUOUS:
                 knowledge_strips = self._retrieval_evaluator.extract_knowledge_strips(
                     iteration_chunks, current_query
                 )
@@ -3052,7 +3052,7 @@ class Orchestrator:
                 clarification_queries = self._retrieval_evaluator.generate_clarification_queries(
                     current_query, iteration_chunks
                 )
-                if clarification_queries:
+                if clarification_queries and optional("further_search"):
                     redactor.words(iteration_details, "clarification_queries", clarification_queries)
                     for cq in clarification_queries[: policy_config["max_clarification_queries"]]:
                         if not optional("further_search"):

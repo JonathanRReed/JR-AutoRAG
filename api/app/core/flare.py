@@ -260,8 +260,10 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                         if result_filter is not None:
                             # Source screening: withheld documents never join the context.
                             results = result_filter(list(results or []))
+                        if results and not optional("sentence_rewrite"):
+                            results = []
 
-                        if results and optional("sentence_rewrite"):
+                        if results:
                             step.triggered_retrieval = True
                             step.retrieved_chunks = [r.chunk_id for r in results]
                             all_chunk_ids.update(step.retrieved_chunks)
