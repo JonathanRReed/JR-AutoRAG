@@ -313,6 +313,13 @@ def rollback_key_changes():
             _undo_keys.reset(token)
 
 
+def restore_key_changes() -> None:
+    """Undo recorded key changes now, before restoring anything that reads the vault."""
+    undo = _undo_keys.get()
+    if undo is not None:
+        undo.close()
+
+
 class SecretsVault:
     """Unified secrets vault with fallback between backends.
 

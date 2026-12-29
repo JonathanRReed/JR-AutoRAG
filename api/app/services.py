@@ -34,6 +34,7 @@ from .core import (
 from .core.autotune.exam import Exam
 from .core.orchestrator import planner_config_state, restore_planner_config_state
 from .core.paths import configured_data_dir, migrate_legacy_files, set_active_data_dir
+from .core.secrets_vault import restore_key_changes
 from .schemas.config import AppConfig, ProviderConfig
 
 logger = logging.getLogger(__name__)
@@ -487,6 +488,11 @@ class ServiceContainer:
                 self.retrieval_engine.set_bq_config(bq_config, enabled=bq_enabled, rebuild=True)
             stored = persist() if persist is not None else None
         except BaseException:
+            # Restore keys before rebuilding search so the restored embedder reads the old key.
+            try:
+                restore_key_changes()
+            except Exception as exc:  # pragma: no cover - best effort
+                logger.error("Could not restore the saved provider keys: %s", type(exc).__name__)
             self._restore_config_snapshot(snapshot)
             raise
         # Clearing conversation memory and advancing the screening revision
