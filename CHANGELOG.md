@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Agents can search your documents
+
+Claude Code, Codex and other agents can now search the index from the command line with `jr-autorag`, or over MCP with `jr-autorag mcp`. They get exact quotes with the page, slide or sheet, and they can check a quote before they use it. No language model runs on JR AutoRAG's side, and the same question on the same index gives the same result.
+
+A citation can also be a link. It opens the document in the console and marks the place.
+
+[Search for agents](docs/agents.md) has an example and says what an agent can see. The rule that calls evidence strong or weak hasn't been measured yet.
+
+New PDFs keep the page numbers printed on them, and new PowerPoint and Excel files keep their slides and sheets. For documents you already have, delete them and add them again.
+
 ### Units in table answers
 
 The assistant now looks for units above a table and in its headings. The answer prompt asks it to include the scale with each amount and respect exceptions such as earnings per share.

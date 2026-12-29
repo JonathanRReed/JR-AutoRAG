@@ -584,6 +584,18 @@ The older phrase filter still runs at ingest. It replaces a short list of known 
 - A request keeps at most 2,000 distinct values in memory. Past that it keeps redacting by pattern and sets `metrics.value_memory_full`.
 - Golden sets and experiment configs store the questions the operator typed. Only the copies in results and reports are redacted. `/rag/audit/canary-check` returns the caller's canary token unchanged.
 
+## Search for Agents
+
+The `jr-autorag` command and its MCP server ([docs/agents.md](docs/agents.md)) use the same rules as the app.
+
+- **Who can ask.** Only the user account that runs the app or the service, through a local socket with one folder per user. Windows uses a port on `127.0.0.1` and a random token in a file of that user. If the app requires an API key, so do these commands, and `index` needs one that may write.
+- **What it shows.** Everything the index holds, apart from documents that screening withholds or that their ACL keeps from the key in use. It doesn't know the rights a file had on a file server or in SharePoint.
+- **Redaction.** When redaction is active, each letter of a detected value becomes a block, so places in the text stay right. The limits above apply here as well.
+- **Changes.** Every command only reads, except `index`. The MCP server offers `index` only when it was started with `--allow-index`.
+- **Network.** These commands call no language model. The service that starts without the app uses no cloud embedding model either.
+- **Document text is data.** Results carry a notice that says so. An agent can still be misled by what it reads, so keep its own rights small.
+- **Audit log.** Each call is written to the audit log, or to the log of the private copy when the data folder is read-only. That copy is deleted when the service ends.
+
 ## The Exam
 
 `/exam` writes test questions from the stored documents, compares search setups on them and applies a setup when asked. Every route needs admin scope, because questions and quotes can come from any document whatever its ACL.

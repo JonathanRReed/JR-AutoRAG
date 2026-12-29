@@ -1,0 +1,130 @@
+# Search for agents
+
+An agent such as Claude Code or Codex can search the documents in JR AutoRAG, quote them word for word and check its own quotes. There are two ways in, a command line called `jr-autorag` and an MCP server, and both give the same results. No language model is involved, so the agent does the thinking and JR AutoRAG only finds and quotes.
+
+## Set it up
+
+`bun run api:sync` installs the command at `api/.venv/bin/jr-autorag`. It uses the same data folder as the app, unless you name another one with `--data-dir` or `JR_DATA_DIR`.
+
+The app doesn't have to run. If it does, it answers. If it doesn't, the first call starts a small service on your computer, which ends after ten minutes without a question.
+
+For an MCP client, add this server with the full path on your computer:
+
+```json
+{
+  "mcpServers": {
+    "jr-autorag": { "command": "/path/to/JR-AutoRAG/api/.venv/bin/jr-autorag", "args": ["mcp"] }
+  }
+}
+```
+
+The agent gets `search`, `find`, `read`, `verify`, `cite` and `status`. All of them only read. With `"args": ["mcp", "--allow-index"]` it can also add files.
+
+## What it can see
+
+**The tool shows an agent everything that the local user's index holds.** It doesn't know which rights a file had on a file server or in SharePoint. If somebody shouldn't see a document, keep it out of the index they use.
+
+Documents that the app holds back stay held back here, and personal data is masked when redaction is on. If the app asks for a key, put it in `JR_AUTORAG_API_KEY`.
+
+JR AutoRAG sends nothing to another computer for these commands. The agent itself may well do that with what it reads, so check which model your agent uses.
+
+## An example
+
+Let's say the index holds a lease, and you want to know how much notice the tenant has to give.
+
+```bash
+jr-autorag search "How much notice does the tenant give to end the lease?" -n 1
+```
+
+When the output goes to a program, it's one line of JSON. Here it is with line breaks and fewer fields:
+
+```json
+{
+  "schema_version": 1, "command": "search", "ok": true, "exit_code": 0,
+  "index": {"id": "16k9", "version": "3c28ff55e435", "documents": 6, "waiting": 0, "complete": true},
+  "ranking": {"profile": "best", "used": "words"},
+  "evidence": {"label": "weak", "calibrated": false},
+  "results": [{
+    "rank": 1, "evidence": "weak", "title": "Büro Süd/Mietvertrag Müller.pdf",
+    "page": 1, "page_end": 3, "page_label": "i", "page_label_end": "12", "start": 0, "end": 149,
+    "citation": "16k9grrkw122p6ykew0y-0-45",
+    "quote": "The lease begins in March.\nThe tenant may end the lease with a notice period of three months. ..."
+  }],
+  "warnings": ["The profile best was asked for, but words was used: a model is missing or not ready. See status."]
+}
+```
+
+The agent now checks the words it wants to quote.
+
+```bash
+jr-autorag verify 16k9grrkw122p6ykew0y-0-45 --quote "notice period of three months"
+```
+
+The answer says `"status": "exact"`, and `actual` gives the exact place, which is page 2 of the file with the number 11 printed on it. If the agent had written `two months`, the status would be `not_found` with exit code 1, and `nearest` would show the real words next to the wrong ones:
+
+```json
+"nearest": {"page": 2, "text": "notice period of three months", "differences": [{"yours": "two", "original": "three"}]}
+```
+
+`verify --answer -` reads a whole answer from stdin and checks each quote against the citation id behind it. A quote that's found stands in the document. Whether it supports the claim is for the reader to judge.
+
+`cite` then makes a line for people, with a link that opens the document in the console and marks the place:
+
+```bash
+jr-autorag cite 16k9grrkw122p6ykew9b-1r-t --style markdown
+```
+
+## The commands
+
+| Command | Use |
+| --- | --- |
+| `search` | The passages that answer a question, best first |
+| `find` | Every place with these exact words, with a total count |
+| `read` | The text around a citation id, or a page, slide or sheet of a document |
+| `verify` | Whether quotes stand in the documents they name |
+| `cite` | A line for people, as plain text, Markdown or a footnote |
+| `status` | What is ready, waiting, failed or held back |
+| `index` | Add files or folders. Files that didn't change are skipped |
+| `schema` | All commands, fields and error forms as JSON |
+
+`search` has three profiles. `words` looks for the words only and needs no model. `fast` also searches by meaning, and `best` lets a second model put the results in order. If a model is missing, `ranking.used` names the profile that was used and a warning says so.
+
+`search --batch` reads one question per line, which saves the start of the program for each one.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Found, or done |
+| 1 | Nothing good enough was found, or a quote didn't hold |
+| 2 | The request is wrong |
+| 3 | The index or the service isn't ready |
+| 4 | This document or command is held back |
+
+Every error has a `hint` with the next step and an `example` that works. New versions may add fields, so ignore the ones you don't know. `schema_version` goes up when an old field changes its meaning.
+
+## Same question, same answer
+
+The same question on the same index with the same settings gives the same bytes, also after a restart. `index.version` names the state of the index and `ranking` the models and settings. While `complete` is `false`, documents are still being read and results can change.
+
+That holds for one computer. Another type of processor can round a model's scores differently.
+
+## Citation ids
+
+An id such as `16k9grrkw122p6ykew0y-0-45` names the index, the document, the version of its text and the place, and it has two letters against typing errors. It stays valid as long as that version exists. After the file is replaced, `verify` answers `changed_document` and says whether the quote is still there.
+
+PDFs give the page in the file and, if there is one, the number printed on it. PowerPoint gives the slide and Excel the sheet. Word has no fixed pages, so you get the section and the characters. Documents added before this version have no slides, sheets or printed numbers until you delete them and add them again.
+
+## How evidence is judged
+
+Each result is `strong`, `weak` or `none`. The tool counts how many of the question's words stand in the passage, its title and its section, and rare words count more.
+
+- `strong` means 70% or more.
+- `weak` means 25% or more, or a score above 0 from the reranking model.
+- `none` is anything else. Those passages are left out and counted in `left_out`.
+
+**These limits are a rule of thumb that nobody has measured yet**, so the output says `"calibrated": false`. A good passage that uses other words than the question can end up as `weak`, like the lease above.
+
+To calibrate them, we'd need questions with passages that people have judged, including questions that the documents can't answer. For each profile, one part of the questions would set the limits, and other files would test them. We'd report how often `strong` is wrong and how often `none` hides a good passage. `calibrated` turns `true` for a profile only after that.
+
+## A folder that can't be written to
+
+The index can lie in a folder that is read-only, on a computer without a network. The service then works on a private copy in its own folder and deletes it when it ends. `JR_AGENT_RUN_DIR` chooses that folder, and `JR_AGENT_IDLE_SECONDS` how long the service waits for the next question.
