@@ -185,7 +185,8 @@ class PromptGuard:
                         f"level={level.value}, source={source}"
                     )
 
-            sanitized = compiled.sub(replacement, sanitized)
+            if matches:
+                sanitized = compiled.sub(replacement, sanitized)
 
         sanitized_preview = sanitized[:200]
         for attempt in attempts:
