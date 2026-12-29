@@ -16,6 +16,7 @@ import json
 import os
 import tempfile
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -297,6 +298,28 @@ class EncryptedVaultBackend:
         return self._metadata.get(key)
 
 
+_undo_keys: ContextVar[contextlib.ExitStack | None] = ContextVar("undo_keys", default=None)
+
+
+@contextlib.contextmanager
+def rollback_key_changes():
+    """Undo only successful writes, in reverse order, if the settings change fails."""
+    with contextlib.ExitStack() as undo:
+        token = _undo_keys.set(undo)
+        try:
+            yield
+            undo.pop_all()
+        finally:
+            _undo_keys.reset(token)
+
+
+def restore_key_changes() -> None:
+    """Undo recorded key changes now, before restoring anything that reads the vault."""
+    undo = _undo_keys.get()
+    if undo is not None:
+        undo.close()
+
+
 class SecretsVault:
     """Unified secrets vault with fallback between backends.
 
@@ -383,23 +406,30 @@ class SecretsVault:
 
         Stores in keychain if available, otherwise vault.
         """
-        if self._keychain:
-            self._keychain.set(key, value)
-        elif self._vault:
-            self._vault.set(key, value)
-        else:
+        store = self._keychain or self._vault
+        if not store:
             raise RuntimeError("No secure storage backend available")
+        undo = _undo_keys.get()
+        # Restore the stored value, even when an environment setting masks it.
+        previous = store.get(key) if undo else None
+        store.set(key, value)
+        if undo:
+            if previous is None:
+                undo.callback(store.delete, key)
+            else:
+                undo.callback(store.set, key, previous)
 
     def delete(self, key: str) -> bool:
         """Delete a secret value."""
         deleted = False
-
-        if self._keychain:
-            deleted = self._keychain.delete(key) or deleted
-
-        if self._vault:
-            deleted = self._vault.delete(key) or deleted
-
+        undo = _undo_keys.get()
+        for store in (self._keychain, self._vault):
+            if store:
+                previous = store.get(key) if undo else None
+                if store.delete(key):
+                    deleted = True
+                    if undo and previous is not None:
+                        undo.callback(store.set, key, previous)
         return deleted
 
     def list_keys(self) -> list[str]:

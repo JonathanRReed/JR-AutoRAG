@@ -8,17 +8,23 @@ on-demand graph build failed.
 
 from __future__ import annotations
 
+import asyncio
+import threading
+from types import SimpleNamespace
+
+import httpx
 import pytest
 
 from app.core.cache import CacheManager
 from app.core.chunking import ChunkingStrategy
 from app.core.documents import Document, DocumentStore
 from app.core.gatherer import Gatherer
+from app.core.graph_rag import Community, GraphRAG
 from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine
 from app.core.orchestrator import Orchestrator
 from app.core.persistence import DiskQueryCache, QueryCacheConfig
 from app.core.planner import Planner
-from app.core.providers import ProviderFactory
+from app.core.providers import LMStudioProvider, OllamaCloudProvider, OllamaProvider, ProviderFactory
 from app.core.telemetry import TelemetryStore
 from app.schemas.config import AppConfig, RetrievalDefaults
 from app.schemas.query import QueryResponse
@@ -127,3 +133,183 @@ async def test_query_builds_the_hierarchy_on_demand(tmp_path, monkeypatch):
     assert orchestrator._hierarchy_ready
     assert set(orchestrator._document_trees) == {"lending", "desk"}
     assert any(e["stage"] == "building_hierarchy" for e in events)
+
+
+LOCAL = "http://127.0.0.1:9"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider,limits", [
+    (OllamaProvider(LOCAL), (1, 1)),
+    (OllamaProvider("http://localhost:9"), (1, 1)),
+    (OllamaProvider("http://[::1]:9"), (1, 1)),
+    (OllamaProvider("http://192.168.1.20:9"), (3, 5)),
+    (OllamaProvider("http://0.0.0.0:9"), (3, 5)),
+    (OllamaProvider(LOCAL, "model:cloud"), (3, 5)),
+    (OllamaCloudProvider(base_url=LOCAL, api_key="test"), (3, 5)),
+    (LMStudioProvider(LOCAL), (3, 5)),
+])
+async def test_graph_request_limits_and_options(provider, limits, monkeypatch):
+    active = peak = 0
+    options = []
+
+    async def chat(messages, **kwargs):
+        nonlocal active, peak
+        options.append(kwargs)
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return EXTRACTION
+
+    monkeypatch.setattr(provider, "chat", chat)
+    graph = GraphRAG()
+    await graph.build_from_chunks([SimpleNamespace(id=str(i), text="book") for i in range(5)], provider)
+    assert peak == limits[0]
+    peak = 0
+    graph.communities = [Community(i, ["book", "desk"]) for i in range(5)]
+    await graph.summarize_communities(provider)
+    assert peak == limits[1]
+    assert options == ([{"think": False}] if limits == (1, 1) else [{}]) * 10
+
+
+@pytest.mark.asyncio
+async def test_graph_retries_without_think_only_when_unsupported(monkeypatch):
+    payloads = []
+
+    async def post(self, url, *, json, **kwargs):
+        payloads.append(json)
+        request = httpx.Request("POST", url)
+        if "think" in json:
+            return httpx.Response(400, request=request, json={"error": "model does not support thinking"})
+        return httpx.Response(200, request=request, json={"message": {"content": EXTRACTION}})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    graph = GraphRAG()
+    await graph.build_from_chunks([SimpleNamespace(text="book")], OllamaProvider(LOCAL))
+    assert "book renewal" in graph.entities
+    assert len(payloads) == 2
+    assert payloads[0] == {**payloads[1], "think": False}
+    assert "think" not in payloads[1]
+
+
+@pytest.mark.asyncio
+async def test_question_gets_the_next_call_even_before_a_graph_retry(tmp_path, monkeypatch):
+    orchestrator = build_orchestrator(tmp_path, monkeypatch)
+    provider = OllamaProvider(LOCAL)
+    running, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def chat(messages, **kwargs):
+        calls.append(messages[0]["role"])
+        if len(calls) == 1:
+            running.set()
+            await release.wait()
+            finished.set()
+            return "{bad"
+        return EXTRACTION
+
+    async def answer(*args, **kwargs):
+        release.set()
+        await finished.wait()
+        await provider.chat([{"role": "user", "content": QUESTION}])
+        return {}
+
+    monkeypatch.setattr(provider, "chat", chat)
+    monkeypatch.setattr(orchestrator, "_answer_screened", answer)
+    build = asyncio.create_task(GraphRAG().build_from_chunks([SimpleNamespace(text="book")], provider))
+    await asyncio.wait_for(running.wait(), 2)
+    await asyncio.wait_for(orchestrator.answer(QUESTION), 2)
+    await asyncio.wait_for(build, 2)
+    assert calls == ["system", "user", "system"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_releases_graph_summaries_after_last_question(tmp_path, monkeypatch):
+    orchestrator = build_orchestrator(tmp_path, monkeypatch)
+    provider = OllamaProvider(LOCAL)
+    started = asyncio.Queue()
+    sent = asyncio.Event()
+
+    async def answer(*args, **kwargs):
+        started.put_nowait(True)
+        await asyncio.Event().wait()
+
+    async def chat(messages, **kwargs):
+        sent.set()
+        return "Summary"
+
+    monkeypatch.setattr(orchestrator, "_answer_screened", answer)
+    monkeypatch.setattr(provider, "chat", chat)
+    tasks = [asyncio.create_task(orchestrator.answer(QUESTION)) for _ in range(2)]
+    graph = GraphRAG()
+    graph.communities = [Community(1, ["book", "desk"])]
+    for _ in tasks:
+        await asyncio.wait_for(started.get(), 2)
+    tasks[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tasks[0]
+    build = asyncio.create_task(graph.summarize_communities(provider))
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(sent.wait(), 0.1)
+    finally:
+        tasks[1].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[1]
+        assert await asyncio.wait_for(build, 2) == {1: "Summary"}
+
+
+@pytest.mark.asyncio
+async def test_question_can_build_its_own_local_graph(tmp_path, monkeypatch):
+    orchestrator = build_orchestrator(tmp_path, monkeypatch, graph=True)
+    provider = OllamaProvider(LOCAL)
+    options = []
+
+    async def chat(messages, **kwargs):
+        if "knowledge graph" in messages[0]["content"]:
+            options.append(kwargs)
+        return FakeProvider()._reply(messages)
+
+    provider.chat = chat
+    provider.chat_stream = FakeProvider().chat_stream
+    orchestrator._provider = provider
+    await asyncio.wait_for(orchestrator.answer(QUESTION), 5)
+    assert orchestrator._graph_ready
+    assert options and all(kwargs == {"think": False} for kwargs in options)
+
+
+@pytest.mark.asyncio
+async def test_first_search_can_wait_for_the_index_already_being_built(tmp_path, monkeypatch):
+    orchestrator = build_orchestrator(tmp_path, monkeypatch)
+    engine = orchestrator._retrieval
+    engine._config.graph = True
+    provider = OllamaProvider(LOCAL)
+    provider.chat = FakeProvider().chat
+    monkeypatch.setattr(ProviderFactory, "get_default_provider", lambda self: provider)
+    empty, waiting = threading.Event(), threading.Event()
+    build_if_empty = engine._build_if_empty
+
+    def progress(stage, *args):
+        if stage == "loading_documents":
+            empty.set()
+            assert waiting.wait(5)
+
+    def first_search():
+        waiting.set()
+        build_if_empty()
+
+    async def answer(*args, **kwargs):
+        assert await engine.query(QUESTION)
+        return {}
+
+    monkeypatch.setattr(engine, "_build_if_empty", first_search)
+    monkeypatch.setattr(orchestrator, "_answer_screened", answer)
+    build = asyncio.create_task(asyncio.to_thread(engine.build, progress))
+    assert await asyncio.to_thread(empty.wait, 5)
+    try:
+        await asyncio.wait_for(orchestrator.answer(QUESTION), 5)
+    finally:
+        waiting.set()
+        await asyncio.wait_for(build, 5)
+    assert engine._graph_ready and waiting.is_set()

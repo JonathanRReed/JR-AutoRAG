@@ -36,6 +36,7 @@ from ..schemas.exam import (
     SealedState,
 )
 from ..services import ServiceContainer, get_container
+from .settings_write import settings_write
 from . import audit_trail
 
 router = APIRouter(prefix="/exam", tags=["exam"])
@@ -273,9 +274,10 @@ def undo(run_id: str, request: Request, exam: Exam = Depends(get_exam),
 
 
 def _change(run_id: str, request: Request, exam: Exam, container: ServiceContainer, what: Literal["apply", "undo"]) -> RunView:
-    before = container.config_store.read()
-    with _told_plainly():
-        run = exam.apply(run_id) if what == "apply" else exam.undo(run_id)
-    audit_trail.record(request, AuditAction.CONFIG_CHANGE, audit_trail.config_change_details(
-        before, container.config_store.read(), f"exam_{what}:{run_id}"))
+    with settings_write(container):
+        before = container.config_store.read()
+        with _told_plainly():
+            run = exam.apply(run_id) if what == "apply" else exam.undo(run_id)
+        audit_trail.record(request, AuditAction.CONFIG_CHANGE, audit_trail.config_change_details(
+            before, container.config_store.read(), f"exam_{what}:{run_id}"))
     return _run(run, exam, container)

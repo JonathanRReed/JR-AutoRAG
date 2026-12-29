@@ -25,7 +25,7 @@ import weakref
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -1344,6 +1344,18 @@ class HybridRetrievalEngine:
         fields = ("embedding_model", "chunking_strategy", "chunk_size", "chunk_overlap")
         return any(getattr(self._config, f) != getattr(config, f) for f in fields)
 
+    @contextmanager
+    def settings_slot(self) -> Iterator[bool]:
+        """Reserve the writer and model loader through apply and rollback."""
+        with ExitStack() as stack:
+            for lock in (self._vectors_turn, self._index_write_lock, LOAD_LOCK):
+                # Allow a short handoff between batches, never queue behind a build.
+                if not lock.acquire(timeout=0.05):
+                    yield False
+                    return
+                stack.callback(lock.release)
+            yield True
+
     def reconfigure(self, config: HybridConfig, rebuild: bool | None = None) -> bool:
         with self._mutating_index():
             return self._reconfigure(config, rebuild)
@@ -2208,6 +2220,9 @@ class HybridRetrievalEngine:
                     # Built aside and published only if the snapshot is still
                     # current when the build ends.
                     graph = GraphRAG()
+                    # A first search can be waiting for this build's index write lock.
+                    search = question_search.get()
+                    graph.index_needed = lambda: search is not None or self._preparing > 0
                     max_graph_chunks = 100  # Safety limit for build phase
                     evidence = [
                         EvidenceChunk(
@@ -2230,6 +2245,7 @@ class HybridRetrievalEngine:
                         graph.detect_communities()
                         await graph.summarize_communities(provider, should_continue=snapshot_is_current)
                         if snapshot_is_current():
+                            graph.index_needed = None
                             self._graph_rag = graph
                             self._graph_ready = True
                         else:

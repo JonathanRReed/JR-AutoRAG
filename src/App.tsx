@@ -12,7 +12,7 @@ import {
   Trash2,
 } from "lucide-react";
 
-import { WorkspaceNav, destinations, initialView, tools, type WorkspaceView as TabId } from "@/components/features/WorkspaceNav";
+import { WorkspaceNav, destinations, initialView, tools, type ApiStatus, type WorkspaceView as TabId } from "@/components/features/WorkspaceNav";
 import { isSearchable, isUnread } from "@/components/features/DocumentScope";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { Button } from "@/components/ui/button";
@@ -108,7 +108,23 @@ const originOf = (value: string) => {
   }
 };
 
-type ConnectionCheck = { ok: true } | { ok: false; reason: string };
+type ConnectionCheck = { ok: true } | { ok: false; reason: string; failure?: "network" | "delay" };
+
+
+function probeHttpFailure(status: number, path: string): ConnectionCheck {
+  return {
+    ok: false,
+    reason: `returned HTTP ${status} for ${path}`,
+    failure: [429, 503, 504].includes(status) ? "delay" : undefined,
+  };
+}
+
+function nextApiStatus(previous: ApiStatus, result: ConnectionCheck): ApiStatus {
+  if (result.ok) return "API online";
+  if (result.failure === "delay") return "API delayed";
+  if (result.failure !== "network") return "Check API";
+  return previous === "Retrying API" || previous === "API offline" ? "API offline" : "Retrying API";
+}
 
 // Bound each heartbeat/Connect probe so a hung host cannot spin Connect forever.
 // Deadline settles the caller-facing promise even when fetch/body ignore abort.
@@ -180,7 +196,10 @@ const scopedFetch = (scope: ConnectionScope, path: string, init?: RequestInit) =
 const scopedFetchJson = async <T,>(scope: ConnectionScope, path: string, init?: RequestInit): Promise<T> => {
   const response = await scopedFetch(scope, path, init);
   if (!response.ok) {
-    throw new Error(await response.text());
+    const text = await response.text();
+    let detail: unknown;
+    try { detail = JSON.parse(text)?.detail; } catch { /* Plain text response. */ }
+    throw new Error(typeof detail === "string" ? detail : text);
   }
   return response.json();
 };
@@ -229,9 +248,16 @@ const runConnectionProbe = async (
   apiKey: string,
   signal: AbortSignal,
 ): Promise<ConnectionCheck> => {
-  const health = await fetch(buildApiUrl(baseUrl, "/healthz"), { method: "GET", signal });
+  let health: Response;
+  try {
+    health = await fetch(buildApiUrl(baseUrl, "/healthz"), { method: "GET", signal });
+  } catch {
+    // Only a failed health request counts toward an outage. Once it replies,
+    // a problem with the key or the posture check needs a different status.
+    return { ok: false, reason: "is unreachable", failure: "network" };
+  }
   if (!health.ok) {
-    return { ok: false, reason: `returned HTTP ${health.status} for /healthz` };
+    return probeHttpFailure(health.status, "/healthz");
   }
   const key = apiKey.trim();
   const probe = await fetch(buildApiUrl(baseUrl, "/security/posture"), {
@@ -243,7 +269,7 @@ const runConnectionProbe = async (
     return { ok: false, reason: `rejected the API key (HTTP ${probe.status})` };
   }
   if (!probe.ok) {
-    return { ok: false, reason: `returned HTTP ${probe.status} for /security/posture` };
+    return probeHttpFailure(probe.status, "/security/posture");
   }
   const text = await probe.text();
   let body: unknown;
@@ -302,7 +328,7 @@ const checkConnection = (
 
     timer = setTimeout(() => {
       local.abort();
-      finish({ ok: false, reason: "timed out" });
+      finish({ ok: false, reason: "timed out", failure: "delay" });
     }, connectionProbeTimeout.timeoutMs);
 
     runConnectionProbe(baseUrl, apiKey, local.signal).then(
@@ -312,7 +338,7 @@ const checkConnection = (
           return;
         }
         if (local.signal.aborted) {
-          finish({ ok: false, reason: "timed out" });
+          finish({ ok: false, reason: "timed out", failure: "delay" });
           return;
         }
         finish(result);
@@ -323,7 +349,7 @@ const checkConnection = (
           return;
         }
         if (local.signal.aborted) {
-          finish({ ok: false, reason: "timed out" });
+          finish({ ok: false, reason: "timed out", failure: "delay" });
           return;
         }
         finish({ ok: false, reason: "is unreachable" });
@@ -377,7 +403,7 @@ export function App() {
   const [connectAttempt, setConnectAttempt] = useState(0);
   const pendingConnect = useRef<AbortController | null>(null);
   // Numbers each status probe of the applied connection (heartbeat tick or a
-  // Connect retry). Only the latest one started may write isConnected.
+  // Connect retry). Only the latest one started may update the indicator.
   const latestStatusProbe = useRef(0);
   // The applied connection as one immutable value (see ConnectionScope). Connect
   // replaces it when the URL/key change. Operations capture it at their start.
@@ -390,7 +416,8 @@ export function App() {
     statusObserverForTests?.(value);
     setStatusState(value);
   };
-  const [isConnected, setIsConnected] = useState(false); // New state for reliable connection tracking
+  const [apiStatus, setApiStatus] = useState<ApiStatus>("Checking API");
+  const isConnected = apiStatus === "API online";
   const [isTestingConnection, setIsTestingConnection] = useState(false);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [documents, setDocuments] = useState<DocumentOut[]>([]);
@@ -750,7 +777,7 @@ export function App() {
       const probe = ++latestStatusProbe.current;
       const result = await checkConnection(baseUrl, apiKey, controller.signal);
       if (!controller.signal.aborted && probe === latestStatusProbe.current) {
-        setIsConnected(result.ok);
+        setApiStatus(previous => nextApiStatus(previous, result));
       }
     };
 
@@ -1293,7 +1320,7 @@ export function App() {
     if (!result.ok) {
       // The previous connection stays applied and the drafts stay editable.
       if (retriesApplied && ownsStatus()) {
-        setIsConnected(false);
+        setApiStatus(previous => nextApiStatus(previous, result));
       }
       const message = retriesApplied
         ? `${nextBaseUrl} ${result.reason}.`
@@ -1304,7 +1331,7 @@ export function App() {
     }
     setStatus(`Connected to ${nextBaseUrl}`);
     if (ownsStatus()) {
-      setIsConnected(true);
+      setApiStatus("API online");
     }
     toast({ title: "Connected", description: nextBaseUrl, variant: "success" });
     // Data loaded with another URL or key must not be shown under this one,
@@ -2345,7 +2372,7 @@ export function App() {
     <div className="flex h-dvh min-w-0 flex-col overflow-hidden bg-background md:flex-row">
       <div className="sr-only" role="status" aria-live="polite">{status}</div>
       <WorkspaceNav view={activeTab} navigate={setActiveTab} files={documents} read={setReaderDocumentId}
-        connected={apiReady} provider={config?.provider?.name || "No provider selected"} dark={isDarkMode} theme={() => setIsDarkMode(v => !v)}
+        apiStatus={apiStatus} provider={config?.provider?.name || "No provider selected"} dark={isDarkMode} theme={() => setIsDarkMode(v => !v)}
         commands={() => setIsCommandPaletteOpen(true)} shortcuts={() => setIsShortcutsModalOpen(true)} />
       <main className="min-h-0 min-w-0 flex-1">
         <div className="mx-auto flex h-full max-w-[1600px] flex-col">

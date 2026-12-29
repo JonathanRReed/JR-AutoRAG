@@ -62,6 +62,7 @@ type Logged = { method: string; origin: string; path: string; key: string | null
 // `key` has every scope; `readKey` only "read", like api/app/core/security_middleware.py.
 type Server = {
   health: number;
+  unreachable?: boolean;
   key: string | null;
   readKey: string | null;
   provider: string;
@@ -107,6 +108,7 @@ type Server = {
   uploadGates?: Record<string, Promise<unknown>>;
   // Files read in the background: what GET /documents/reading/:name answers, the last one from then on. null is a lost answer.
   uploadReading?: Record<string, Array<Record<string, unknown> | null>>;
+  saveError?: string;
   // Saved data_policy (defaults to the API's). PUT /config bodies are recorded.
   dataPolicy?: Record<string, unknown>;
   configPuts?: Array<Record<string, unknown>>;
@@ -407,6 +409,7 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     }
   }
 
+  if (url.pathname === "/healthz" && server.unreachable) throw new TypeError("Failed to fetch");
   if (url.pathname === "/healthz") return json(server.health, { status: server.health < 400 ? "ok" : "error" });
   if (url.pathname === "/security/posture") {
     if (server.postureBodyRejectsOnAbort) {
@@ -485,6 +488,7 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return new Response(payload, { status: 200, headers: { "Content-Type": "text/event-stream" } });
   }
   if (method === "PUT" && url.pathname === "/config") {
+    if (server.saveError) return json(409, { detail: server.saveError });
     const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
     server.configPuts = [...(server.configPuts ?? []), body];
     if (body.data_policy) server.dataPolicy = body.data_policy as Record<string, unknown>;
@@ -960,6 +964,59 @@ describe("Connect attempts", () => {
 
     expect(connectButton().textContent).toBe("Connect");
     expect(toasts()).toEqual([`Connect failed: ${ORIGIN_A} returned HTTP 503 for /healthz.`]);
+  });
+});
+
+describe("API indicator", () => {
+  const indicator = () => container.querySelector('[aria-label="API connection settings"]')?.textContent;
+
+  test("the first check and a busy API are distinct from an outage", async () => {
+    storeSessionKey(GOOD_KEY);
+    const gate = deferred();
+    serverA.gates["/healthz"] = gate.promise;
+    await mount();
+    expect(indicator()).toBe("Checking API");
+    serverA.health = 503;
+    await release(gate);
+    await tickHeartbeat();
+    expect(indicator()).toBe("API delayed");
+    expect(connectButton().textContent).toBe("Connect");
+    serverA.health = 200;
+    await tickHeartbeat();
+    expect(indicator()).toBe("API online");
+  });
+
+  test("only consecutive failed health connections show offline, and a reply resets them", async () => {
+    storeSessionKey(GOOD_KEY);
+    serverA.unreachable = true;
+    await mount();
+    expect(indicator()).toBe("Retrying API");
+    await tickHeartbeat();
+    expect(indicator()).toBe("API offline");
+    serverA.unreachable = false;
+    await tickHeartbeat();
+    expect(indicator()).toBe("API online");
+    serverA.unreachable = true;
+    await clickConnect();
+    expect(indicator()).toBe("Retrying API");
+    serverA.unreachable = false;
+    serverA.key = WRONG_KEY;
+    await tickHeartbeat();
+    expect(indicator()).toBe("Check API");
+    serverA.unreachable = true;
+    await tickHeartbeat();
+    expect(indicator()).toBe("Retrying API");
+  });
+
+  test("a slow response does not mean the API is offline", async () => {
+    storeSessionKey(GOOD_KEY);
+    await mount();
+    setConnectionCheckTimeoutMsForTests(20);
+    serverA.gates["/healthz"] = new Promise<void>(() => {});
+    await tickHeartbeat();
+    await act(async () => { await Bun.sleep(40); });
+    await settle();
+    expect(indicator()).toBe("API delayed");
   });
 });
 
@@ -2333,6 +2390,14 @@ describe("PII redaction control", () => {
     await mount();
     await openTab("Settings");
   };
+
+  test("a busy settings save shows the retry message", async () => {
+    await open();
+    serverA.saveError = "Search is updating. Try again later.";
+    await act(async () => { saveButton().click(); });
+    await settle();
+    expect(toasts()).toContain("Save failed: Search is updating. Try again later.");
+  });
 
   test("turning redaction off is saved through Save Configuration and the rest of the policy is kept", async () => {
     // Values that differ from the defaults, so a save that reset the policy would show.

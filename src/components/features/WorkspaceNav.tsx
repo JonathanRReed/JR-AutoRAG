@@ -33,12 +33,14 @@ function moveFocus(event: KeyboardEvent<HTMLElement>) {
   buttons[(index + buttons.length) % buttons.length]?.focus();
 }
 
+export type ApiStatus = "Checking API" | "Retrying API" | "API online" | "API offline" | "API delayed" | "Check API";
+
 type Props = {
   view: WorkspaceView;
   navigate: (view: WorkspaceView) => void;
   files: DocumentOut[];
   read: (id: string) => void;
-  connected: boolean;
+  apiStatus: ApiStatus;
   provider: string;
   dark: boolean;
   theme: () => void;
@@ -46,7 +48,7 @@ type Props = {
   shortcuts: () => void;
 };
 
-export function WorkspaceNav({ view, navigate, files, read, connected, provider, dark, theme, commands, shortcuts }: Props) {
+export function WorkspaceNav({ view, navigate, files, read, apiStatus, provider, dark, theme, commands, shortcuts }: Props) {
   const [compact, setCompact] = useState(() => localStorage.getItem("jr-compact") === "1");
   const active = tools.some(item => item.id === view) ? "config" : view;
   const iconButton = "grid size-10 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground";
@@ -87,10 +89,10 @@ export function WorkspaceNav({ view, navigate, files, read, connected, provider,
       </div>
       {!compact && <button onClick={() => navigate("config")} className="mb-2 hidden truncate rounded-md px-3 py-2 text-left text-sm hover:bg-accent md:block" aria-label="Current provider">{provider}</button>}
       <div className={`hidden items-center border-t pt-2 md:flex ${compact ? "flex-col" : ""}`}>
-        <button title="API connection" aria-label="API connection settings" onClick={() => navigate("config")}
+        <button title={apiStatus} aria-label="API connection settings" onClick={() => navigate("config")}
           className="flex min-h-10 items-center gap-2 rounded-md px-2 text-xs hover:bg-muted">
-          <span className={`size-2 rounded-full ${connected ? "bg-success" : "bg-warning"}`} />
-          {!compact && (connected ? "API online" : "API offline")}
+          <span className={`size-2 rounded-full ${apiStatus === "API online" ? "bg-success" : apiStatus === "API offline" ? "bg-warning" : "bg-muted-foreground"}`} />
+          {!compact && apiStatus}
         </button>
         <button className={iconButton + (compact ? "" : " ml-auto")} onClick={shortcuts} aria-label="Keyboard shortcuts" title="Keyboard shortcuts"><Keyboard className="size-4" /></button>
         <button className={iconButton} onClick={theme} aria-label={mode} title={mode}>{dark ? <Sun className="size-4" /> : <Moon className="size-4" />}</button>

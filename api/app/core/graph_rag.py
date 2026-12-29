@@ -15,19 +15,39 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
+from ipaddress import ip_address
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
+import httpx
 import numpy as np
 
 from .evidence_framing import evidence_rule, new_boundary, render_evidence_block
 from .pii_detector import clip_text
+from .providers import LLMProvider, OllamaCloudProvider, OllamaProvider, ProviderError
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
-    from .providers import LLMProvider
+
+# Indexing can run on a different thread and event loop from the answer.
+active_questions: set[int] = set()
+_local_graph_request = threading.Lock()
+
+
+def _local_ollama(provider: LLMProvider) -> bool:
+    if not isinstance(provider, OllamaProvider) or isinstance(provider, OllamaCloudProvider):
+        return False
+    if (provider.default_model or "").lower().endswith(":cloud"):
+        return False
+    try:
+        host = urlsplit(provider.base_url).hostname or ""
+        return host == "localhost" or ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 _JSON_WHITESPACE = " \t\n\r"
@@ -162,6 +182,7 @@ STRICT FORMATTING RULES:
         self.relationships: list[Relationship] = []
         self.communities: list[Community] = []
         self.chunk_documents: dict[str, str] = {}
+        self.index_needed: Callable[[], bool] | None = None
         self._graph: Any = None  # NetworkX graph
 
     @property
@@ -172,6 +193,39 @@ STRICT FORMATTING RULES:
     def _normalize_name(self, name: str) -> str:
         """Normalize entity name for consistent matching."""
         return name.strip().lower()
+
+    async def _graph_chat(
+        self, provider: LLMProvider, messages: list[dict[str, Any]], should_continue: Callable[[], bool] | None,
+    ) -> str | None:
+        if not _local_ollama(provider):
+            return await provider.chat(messages)
+
+        import asyncio
+        from .hybrid_retrieval import question_search
+
+        def paused() -> bool:
+            if not active_questions or id(question_search.get()) in active_questions:
+                return False
+            return not (self.index_needed and self.index_needed())
+
+        options = {"think": False}
+        while True:
+            while paused() or not _local_graph_request.acquire(blocking=False):
+                await asyncio.sleep(0.05)
+            try:
+                if should_continue is not None and not should_continue():
+                    return None
+                if paused():  # A question may have started during the source check.
+                    continue
+                return await provider.chat(messages, **options)
+            except ProviderError as exc:
+                cause = exc.__cause__
+                detail = cause.response.text if isinstance(cause, httpx.HTTPStatusError) else str(exc)
+                if not options or not re.search(r"does(?: not|n't) support thinking|think(?:ing)? is not supported", detail, re.I):
+                    raise
+                options = {}
+            finally:
+                _local_graph_request.release()
 
     async def extract_knowledge_from_chunk(
         self,
@@ -201,14 +255,16 @@ STRICT FORMATTING RULES:
             if should_continue is not None and not should_continue():
                 return [], []
             try:
-                response = await provider.chat([
+                response = await self._graph_chat(provider, [
                     {
                         "role": "system",
                         "content": "You are a precise knowledge graph extractor. Always respond in valid JSON. "
                         "No Markdown. " + evidence_rule(boundary),
                     },
                     {"role": "user", "content": prompt},
-                ])
+                ], should_continue)
+                if response is None:
+                    return [], []
 
                 clean_response = response.strip()
 
@@ -318,7 +374,7 @@ STRICT FORMATTING RULES:
         import asyncio
 
         # Limit concurrent LLM calls to prevent local provider overload (e.g. Ollama queue full)
-        semaphore = asyncio.Semaphore(3)
+        semaphore = asyncio.Semaphore(1 if _local_ollama(provider) else 3)
         total_chunks = len(chunks)
         processed_chunks = 0
 
@@ -445,7 +501,7 @@ STRICT FORMATTING RULES:
 
         total_communities = len(self.communities)
         processed_communities = 0
-        semaphore = asyncio.Semaphore(5)  # Limit concurrent summaries
+        semaphore = asyncio.Semaphore(1 if _local_ollama(provider) else 5)
 
         async def summarize_community(community: Community) -> None:
             nonlocal processed_communities
@@ -497,10 +553,12 @@ Write a 1-2 sentence summary describing the main theme or topic of this cluster.
                 async with semaphore:
                     if should_continue is not None and not should_continue():
                         return
-                    response = await provider.chat([
+                    response = await self._graph_chat(provider, [
                         {"role": "system", "content": "You are a knowledge graph summarizer."},
                         {"role": "user", "content": prompt},
-                    ])
+                    ], should_continue)
+                    if response is None:
+                        return
                 # A cut inside an email address or phone number would leave a
                 # piece that redaction no longer recognises.
                 community.summary = clip_text(response.strip(), 300)

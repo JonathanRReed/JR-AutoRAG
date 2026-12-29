@@ -593,6 +593,7 @@ class TestThinkingOutlineAndPresetMetrics:
 
     def test_apply_preset_sets_preset_id(self, tmp_path, monkeypatch):
         container = ServiceContainer(base_path=tmp_path)
+        assert container.retrieval_engine.wait_for_models(30)
         monkeypatch.setattr(config_router.audit_trail, "record", lambda *a, **kw: None)
         stored = config_router.apply_preset("thorough", request=None, container=container)
         assert stored.retrieval.preset_id == "thorough"

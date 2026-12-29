@@ -65,7 +65,7 @@ try:
     from .gatherer import merge_adjacent_evidence_chunks
 except ImportError:  # pragma: no cover - optional helper
     merge_adjacent_evidence_chunks = None  # type: ignore[assignment]
-from .graph_rag import GraphRAG
+from .graph_rag import GraphRAG, active_questions
 from .hallucination_firewall import FirewallResult, HallucinationFirewall
 try:
     from .span_bridge import find_bridge_spans
@@ -1800,6 +1800,7 @@ class Orchestrator:
         delete_generation = _REQUEST_DELETE_GENERATION.set(self._derived_generation)
         search = QuestionSearch(allow_keyword_fallback)
         search_token = question_search.set(search)
+        active_questions.add(id(search))
         try:
             result = await self._answer_screened(
                 query,
@@ -1826,6 +1827,7 @@ class Orchestrator:
             redactor.exception(exc)
             raise
         finally:
+            active_questions.discard(id(search))
             question_search.reset(search_token)
             _REQUEST_DELETE_GENERATION.reset(delete_generation)
         redactor.end_token_stream()
