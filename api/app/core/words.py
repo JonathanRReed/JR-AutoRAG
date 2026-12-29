@@ -111,7 +111,12 @@ def words(text: str) -> list[str]:
     if "\u00ad" in text:
         # It shows where a word may break, but many PDFs use it as a real hyphen. So the word counts whole and in parts.
         text = broken.sub(lambda word: f"{word[0].replace(chr(0xad), '')} {word[0]}", text)
-    return [word for run in found.findall(_plain(text)) for part in parts.findall(run) for word in _pairs(part)]
+    plain = _plain(text)
+    if plain.isascii():
+        return _ASCII_WORDS.findall(plain)
+    if _JOINED_LETTER.search(plain) is None:
+        return found.findall(plain)
+    return [word for run in found.findall(plain) for part in parts.findall(run) for word in _pairs(part)]
 
 
 QUESTION_WORDS = frozenset("what why how when where who which explain describe compare difference summarize overview".split())
