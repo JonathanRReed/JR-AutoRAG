@@ -108,6 +108,7 @@ type Server = {
   uploadGates?: Record<string, Promise<unknown>>;
   // Files read in the background: what GET /documents/reading/:name answers, the last one from then on. null is a lost answer.
   uploadReading?: Record<string, Array<Record<string, unknown> | null>>;
+  saveError?: string;
   // Saved data_policy (defaults to the API's). PUT /config bodies are recorded.
   dataPolicy?: Record<string, unknown>;
   configPuts?: Array<Record<string, unknown>>;
@@ -487,6 +488,7 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return new Response(payload, { status: 200, headers: { "Content-Type": "text/event-stream" } });
   }
   if (method === "PUT" && url.pathname === "/config") {
+    if (server.saveError) return json(409, { detail: server.saveError });
     const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
     server.configPuts = [...(server.configPuts ?? []), body];
     if (body.data_policy) server.dataPolicy = body.data_policy as Record<string, unknown>;
@@ -2388,6 +2390,14 @@ describe("PII redaction control", () => {
     await mount();
     await openTab("Settings");
   };
+
+  test("a busy settings save shows the retry message", async () => {
+    await open();
+    serverA.saveError = "Search is updating. Try again later.";
+    await act(async () => { saveButton().click(); });
+    await settle();
+    expect(toasts()).toContain("Save failed: Search is updating. Try again later.");
+  });
 
   test("turning redaction off is saved through Save Configuration and the rest of the policy is kept", async () => {
     // Values that differ from the defaults, so a save that reset the policy would show.

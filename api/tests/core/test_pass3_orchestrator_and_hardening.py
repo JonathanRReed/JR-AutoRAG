@@ -161,6 +161,7 @@ class TestConfigAndServiceWiring:
 
     def test_apply_preset_applies_before_persisting_config_json(self, tmp_path, monkeypatch):
         container = ServiceContainer(base_path=tmp_path)
+        assert container.retrieval_engine.wait_for_models(30)
         before = container.config_store.read()
         monkeypatch.setattr(config_router.audit_trail, "record", lambda *a, **kw: None)
         monkeypatch.setattr(config_router.audit_trail, "record_config_failure", lambda *a, **kw: None)

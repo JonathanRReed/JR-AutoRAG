@@ -34,6 +34,7 @@ from .core import (
 from .core.autotune.exam import Exam
 from .core.orchestrator import planner_config_state, restore_planner_config_state
 from .core.paths import configured_data_dir, migrate_legacy_files, set_active_data_dir
+from .core.secrets_vault import restore_key_changes
 from .schemas.config import AppConfig, ProviderConfig
 
 logger = logging.getLogger(__name__)
@@ -487,8 +488,17 @@ class ServiceContainer:
                 bq_config, bq_enabled = bq_settings
                 self.retrieval_engine.set_bq_config(bq_config, enabled=bq_enabled, rebuild=True)
             stored = persist() if persist is not None else None
-        except BaseException:
-            self._restore_config_snapshot(snapshot)
+        except BaseException as exc:
+            # Restore keys before rebuilding search so the restored embedder reads the old key.
+            key_restore_failed = False
+            try:
+                restore_key_changes()
+            except Exception as key_exc:
+                key_restore_failed = True
+                logger.error("Could not restore the saved provider keys: %s", type(key_exc).__name__)
+            self._restore_config_snapshot(snapshot, rebuild_provider=key_restore_failed)
+            if key_restore_failed and isinstance(exc, Exception):
+                raise RuntimeError(f"{exc}. The saved provider keys could not be restored.") from exc
             raise
         # Clearing conversation memory and advancing the screening revision
         # cannot be undone, so they wait until every step has succeeded.
@@ -514,15 +524,27 @@ class ServiceContainer:
             ),
         }
 
-    def _restore_config_snapshot(self, snapshot: dict) -> None:
+    def _restore_config_snapshot(self, snapshot: dict, *, rebuild_provider: bool = False) -> None:
         """Put back what apply_config changed. Each step is tried on its own."""
         self.planner = snapshot["planner"]
         for planner, state in snapshot["planners"]:
             restore_planner_config_state(planner, state)
         self.orchestrator.restore_config_state(snapshot["orchestrator"])
+        if rebuild_provider:
+            # When keys could not be restored, align answers and planners with the vault too.
+            restored_cfg = getattr(self.orchestrator, "_config", None)
+            if restored_cfg is not None:
+                try:
+                    rebuilt = self.orchestrator.build_provider(restored_cfg)
+                    self.orchestrator._provider = rebuilt
+                    for planner in (self.simple_planner, self.smart_planner, self.planner):
+                        if hasattr(planner, "set_provider"):
+                            planner.set_provider(rebuilt)
+                except Exception as exc:  # pragma: no cover - best effort
+                    logger.error("Could not rebuild the provider from the vault: %s", type(exc).__name__)
         engine = self.retrieval_engine
         previous = snapshot["retrieval"]
-        if previous is not None and getattr(engine, "_config", None) is not previous:
+        if previous is not None and (rebuild_provider or getattr(engine, "_config", None) is not previous):
             try:
                 engine.reconfigure(previous)
             except Exception as exc:  # pragma: no cover - best effort
