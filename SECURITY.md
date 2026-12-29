@@ -584,6 +584,23 @@ The older phrase filter still runs at ingest. It replaces a short list of known 
 - A request keeps at most 2,000 distinct values in memory. Past that it keeps redacting by pattern and sets `metrics.value_memory_full`.
 - Golden sets and experiment configs store the questions the operator typed. Only the copies in results and reports are redacted. `/rag/audit/canary-check` returns the caller's canary token unchanged.
 
+## The Data Folder
+
+At every start, the app and the agent service set the data folder to `700` and `documents.db` to `600`, so only the account that owns them can read them. That includes folders from older versions. It is skipped on Windows, on a read-only disk and when another account owns the folder. There, set the rights yourself.
+
+## Search for Agents
+
+The `jr-autorag` command and its MCP server ([docs/agents.md](docs/agents.md)) use the same rules as the app.
+
+- **Who can ask.** Only the user account that runs the app or the service, through a local socket with one folder per user. Windows uses a port on `127.0.0.1` and a random token in a file of that user. If the app requires an API key, so do these commands. `index` needs one that may write, and it replaces a document only if that key could do so with an upload.
+- **What it shows.** Everything the index holds, apart from documents that screening withholds or that their ACL keeps from the key in use. Counts and scores leave those out too. It doesn't know the rights a file had on a file server or in SharePoint.
+- **Redaction.** When redaction is active, each letter of a detected value becomes a block, so places in the text stay right. Names of files, sheets and sections are masked in the same way. Searches use the masked text, and passages with a masked value are not searched by meaning. The limits above apply here as well.
+- **Citation ids and versions.** They are made with a random secret (HMAC-SHA256), so nobody can compare them with the hash of a guessed text. Each index has its own secret in `documents.db`, and it is never shown or logged. A copy of the data folder holds it too, so protect copies and backups like the documents themselves.
+- **Changes.** Every command only reads, except `index`. The MCP server offers `index` only when it was started with `--allow-index`.
+- **Network.** These commands call no language model. The service that starts without the app uses no cloud embedding model either.
+- **Document text is data.** Results carry a notice that says so, as JSON and as text. Control characters are replaced before anything is printed. An agent can still be misled by what it reads, so keep its own rights small.
+- **Audit log.** Each call is written to the audit log, or to the log of the private copy when the data folder is read-only. That copy is deleted when the service ends.
+
 ## The Exam
 
 `/exam` writes test questions from the stored documents, compares search setups on them and applies a setup when asked. Every route needs admin scope, because questions and quotes can come from any document whatever its ACL.

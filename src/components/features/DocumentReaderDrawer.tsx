@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, FileText, Loader2, MessageSquare, ShieldCheck, X } from "lucide-react";
 
+import { OriginalPage, type ReadPage } from "./OriginalPage";
 import { PageSearch } from "./PageSearch";
 import { Button } from "@/components/ui/button";
 import { TrustLabel } from "@/components/features/TrustLabel";
 import { buildApiUrl } from "@/lib/api-url";
+import { splitAtPlace, type CitedPlace } from "@/lib/cited-place";
 import { isRequestTimeoutError } from "@/lib/request-owner";
 import { useRequestOwner } from "@/lib/use-request-owner";
 import type { DocumentOut, DocumentPreview } from "@/types";
@@ -19,6 +21,9 @@ export interface DocumentReaderDrawerProps {
     isTrustPending?: boolean;
     trustNotice?: string | null;
     showOriginalPages?: boolean;
+    /** Where a citation link points to. */
+    citedPlace?: CitedPlace | null;
+    readPage?: ReadPage;
 }
 
 const FOCUSABLE_SELECTOR =
@@ -47,6 +52,8 @@ export function DocumentReaderDrawer({
     isTrustPending = false,
     trustNotice = null,
     showOriginalPages = false,
+    citedPlace = null,
+    readPage,
 }: DocumentReaderDrawerProps) {
     const requests = useRequestOwner(baseUrl, apiKey);
     const [preview, setPreview] = useState<DocumentPreview | null>(null);
@@ -62,6 +69,13 @@ export function DocumentReaderDrawer({
     const isOpen = doc !== null;
     const docId = doc?.id ?? null;
     const docDigest = doc?.content_sha256 ?? "";
+
+    const cited = useMemo(
+        () => (doc && citedPlace ? splitAtPlace(doc.text, doc.citation_version, citedPlace) : null),
+        [doc?.text, doc?.citation_version, citedPlace],
+    );
+    const citedRef = useRef<HTMLElement>(null);
+    useEffect(() => citedRef.current?.scrollIntoView({ block: "center" }), [cited]);
 
     // Capture trigger focus on open and restore it on close/unmount unless handing focus to Query composer.
     useEffect(() => {
@@ -175,6 +189,8 @@ export function DocumentReaderDrawer({
             : null;
     const readNotes = parseReadNotes(doc.metadata?.read_notes);
     const visibleReadNotes = showAllNotes ? readNotes : readNotes.slice(0, MAX_COLLAPSED_READ_NOTES);
+
+    const isPdf = /\.pdf$/i.test(doc.metadata?.filename || doc.title) || doc.metadata?.content_type === "application/pdf";
 
     return (
         <div
@@ -305,11 +321,17 @@ export function DocumentReaderDrawer({
                 )}
 
                 <div className="flex-1 overflow-y-auto px-6 py-5">
-                    {showOriginalPages && (/\.pdf$/i.test(doc.metadata?.filename || doc.title) || doc.metadata?.content_type === "application/pdf") &&
-                        <PageSearch key={doc.id} id={doc.id} baseUrl={baseUrl} apiKey={apiKey} />}
+                    {citedPlace && !cited && (
+                        <p role="status" className="mb-4 text-sm text-warning">
+                            This document changed after it was cited, so the cited place is not marked.
+                        </p>
+                    )}
+                    {showOriginalPages && isPdf && cited && citedPlace && readPage &&
+                        <OriginalPage id={doc.id} start={citedPlace.start} end={citedPlace.end} read={readPage} />}
+                    {showOriginalPages && isPdf && <PageSearch key={doc.id} id={doc.id} baseUrl={baseUrl} apiKey={apiKey} />}
                     {doc.text ? (
                         <article className="mx-auto max-w-[68ch] whitespace-pre-wrap break-words font-editorial text-[15px] leading-[1.75] text-foreground/95">
-                            {doc.text}
+                            {cited ? <>{cited[0]}<mark ref={citedRef} className="rounded-sm bg-primary/20 text-inherit">{cited[1]}</mark>{cited[2]}</> : doc.text}
                         </article>
                     ) : (
                         <p className="text-sm text-muted-foreground">

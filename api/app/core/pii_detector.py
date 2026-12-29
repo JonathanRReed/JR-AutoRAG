@@ -809,6 +809,26 @@ def redact_text(
     return detector.redact(text, kept), True
 
 
+def mask_texts(*texts: str) -> list[str]:
+    """The texts with a block for each letter that ``redact_text`` would replace, so every place in them stays where it is.
+
+    A value found in one of them is masked in all.
+    """
+    detector = get_pii_detector()
+    memory = PIIValueMemory(detector)
+    memory.register(*texts)
+    if not len(memory):
+        return list(texts)
+    masked = []
+    for text in texts:
+        parts, at = [], 0
+        for match in _value_matches(text, detector, memory=memory):
+            parts += [text[at:match.start], "\u2588" * (match.end - match.start)]
+            at = match.end
+        masked.append("".join([*parts, text[at:]]))
+    return masked
+
+
 # Text closer than this to the end of a token stream can still change. A
 # value with spaces in it (phone, SSN, card number) can be completed by the
 # next token and needs one more character for its trailing \b or (?!\w)
@@ -1025,6 +1045,7 @@ __all__ = [
     "PIIRedactionState",
     "pii_redaction_state",
     "redact_text",
+    "mask_texts",
     "redact_payload",
     "clip_text",
     "StreamingRedactor",

@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import numpy as np
 
+from ..agent import is_small_service
 from ..embedding_profiles import (
     DEFAULT_EMBEDDING_MODEL,
     EMBEDDING_PROFILES,
@@ -56,6 +57,7 @@ from .chunking import Chunk, ChunkingStrategy, get_chunker
 from .documents import Document, DocumentStore
 from .markdown_text import uses_hash_headings
 from .hierarchy import DocumentTree
+from .masked import Shown
 from .passages import cut_passages, searched_text
 from .paths import data_path
 from .postings import WordIndex, best, with_all
@@ -637,6 +639,8 @@ class HybridRetrievalEngine:
         self._index_lock = threading.RLock()
         self._index_write_lock = threading.RLock()
         self._index_generation = 0
+        self._index_version_key: tuple[int, ...] | None = None
+        self._index_version = ""
         self.passage_revision = 0  # Filling vector rows leaves the passages and their trees unchanged.
         self._embedding_norms_key: tuple[int, int] | None = None
         self._embedding_norms: np.ndarray | None = None
@@ -1064,6 +1068,37 @@ class HybridRetrievalEngine:
             return mapped == len(self._indexed_source_hashes) and (
                 bool(self._doc_slots.get(doc_id)) or doc_id in self._documents_without_passages)
 
+    def documents_with_words(self, text: str) -> set[str] | None:
+        """The indexed documents that hold every word of ``text``, in whatever order. None when it has no word to look up."""
+        with self._index_lock:
+            # A longer run of letters may have been cut in two.
+            terms = {term for term in self._tokenize(text) if len(term) <= 40}
+            if not terms or self._bm25 is None:
+                return None
+            found: set[str] | None = None
+            for term in terms:
+                places = self._bm25.get(term)
+                holds = set() if places is None else {self._chunks[row][0] for row in places[0].tolist()}
+                found = holds if found is None else found & holds
+            return found
+
+    def count_passages(self, doc_ids: set[str]) -> tuple[int, int]:
+        """How many passages these documents have, and how many of them the search model has not read."""
+        with self._index_lock:
+            return (sum(len(self._doc_slots.get(doc_id, ())) for doc_id in doc_ids),
+                    sum(self._chunks[row][0] in doc_ids for row in self._missing()))
+
+    def index_version(self) -> str:
+        """The same for the same texts, cut and read the same way, also after a restart. Never a time or a counter."""
+        with self._index_lock:
+            key = (self._index_generation, self.passage_revision, len(self._chunks), len(self._missing()), id(self._embeddings))
+            if self._index_version_key != key:
+                sources, settings = self._compute_versions(self._indexed_source_hashes)
+                parts = [sources, settings, str(len(self._chunks)), str(len(self._chunks) - len(self._missing()))]
+                self._index_version = hashlib.sha256("|".join(parts).encode()).hexdigest()[:12]
+                self._index_version_key = key
+            return self._index_version
+
     def has_vectors(self, doc_id: str) -> bool:
         """False while this document is not in the index, or some of it can be found by keywords only."""
         with self._index_lock:
@@ -1206,7 +1241,9 @@ class HybridRetrievalEngine:
         loaded: Any = None
         trouble: str | None = None
         model_info = EmbeddingModelPreset.get_info(model_id)
-        if model_info.get("requires_api"):
+        if model_info.get("requires_api") and is_small_service():
+            trouble = "failed"  # The service that agents start sends nothing to another computer.
+        elif model_info.get("requires_api"):
             vault = get_secrets_vault()
             api_key = vault.get("OPENAI_API_KEY") or ""
             base_url = os.environ.get(
@@ -3246,6 +3283,7 @@ class HybridRetrievalEngine:
         proximity_weight: float = 0.0,
         allowed_indices: set[int] | None = None,
         expected_generation: int | None = None,
+        shown: Shown | None = None,
     ) -> list[tuple[int, float]]:
         """BM25 keyword search, with extra points for words in the title, in the headings, and close together."""
         query_tokens = self._lexical_query_tokens(query)
@@ -3256,20 +3294,26 @@ class HybridRetrievalEngine:
             if words is None or top_k <= 0:
                 return []
             # Read under the lock: the next added file extends these numbers in place.
-            found = {term: words.get(term) for term in query_tokens}
-            weights = {term: words.weight(term) for term in found}
+            if shown is None:
+                found = {term: words.get(term) for term in query_tokens}
+                weights = {term: words.weight(term) for term in found}
+            else:
+                found = {term: shown.get(words, term) for term in query_tokens}
+                weights = {term: words.worth(len(rows[0]), shown.passages) if rows else 0.0 for term, rows in found.items()}
             lengths, average_length = words.lengths, words.average_length
             boosts = np.zeros(passages)
             if title_boost > 0:
                 hits = np.zeros(passages, dtype=np.int32)
                 for term in query_terms:
                     for doc_id in self._title_term_doc_ids.get(term, ()):
-                        hits[self._doc_rows(doc_id)] += 1
+                        if shown is None or shown.in_title(doc_id, term):
+                            hits[self._doc_rows(doc_id)] += 1
                 boosts += hits * title_boost
             if heading_boost > 0:
                 hits = np.zeros(passages, dtype=np.int32)
                 for term in query_terms:
-                    hits[words.rows(self._heading_term_chunk_indices.get(term, ()))] += 1
+                    rows = words.rows(self._heading_term_chunk_indices.get(term, ()))
+                    hits[rows if shown is None else [row for row in rows if shown.in_heading(row, term)]] += 1
                 boosts += hits * heading_boost
 
         k1, b = words.k1, words.b
@@ -3285,7 +3329,8 @@ class HybridRetrievalEngine:
             # Only a passage with every query term has a term window.
             for idx in with_all([found[term] for term in query_terms]):
                 if allowed_indices is None or int(idx) in allowed_indices:
-                    scores[idx] += proximity_weight * self._term_proximity(query_terms, tokenized_corpus[idx])
+                    held = tokenized_corpus[idx] if shown is None or idx not in shown.masked else shown.masked[idx][1]
+                    scores[idx] += proximity_weight * self._term_proximity(query_terms, held)
         np.maximum(scores, 0.0, out=scores)
         if allowed_indices is not None:
             inside = np.zeros(passages, dtype=bool)
@@ -3324,7 +3369,7 @@ class HybridRetrievalEngine:
 
     def _literal_search(
         self, query: str, top_k: int, allowed_indices: set[int] | None = None,
-        expected_generation: int | None = None, pairs: bool = False,
+        expected_generation: int | None = None, pairs: bool = False, shown: Shown | None = None,
     ) -> tuple[list[tuple[int, float]], int]:
         """Literal grep-style scoring for exact phrase/token matches. ``pairs`` counts letters written without spaces too."""
         with self._index_lock:
@@ -3333,7 +3378,11 @@ class HybridRetrievalEngine:
             chunks_len = len(chunks)
             cleaned = query.strip().lower()
             all_tokens = self._lexical_query_tokens(cleaned)
-            found = {} if self._bm25 is None else {token: self._bm25.get(token) for token in all_tokens}
+            found = {} if self._bm25 is None else {
+                token: self._bm25.get(token) if shown is None else shown.get(self._bm25, token) for token in all_tokens}
+
+        def text_of(row: int) -> str:
+            return ((shown.text(row) if shown is not None else None) or chunks[row][1].text).lower()
 
         if not chunks or top_k <= 0:
             self._last_literal_phrase_indices = set()
@@ -3360,7 +3409,7 @@ class HybridRetrievalEngine:
                 hits[~inside] = 0
             # The whole phrase needs every token, so only those passages are read.
             for idx in np.flatnonzero(hits == len(tokens)).tolist():
-                text = chunks[idx][1].text.lower()
+                text = text_of(idx)
                 phrase_hits = len(phrase_pattern.findall(text)) if cleaned in text else 0
                 if phrase_hits:
                     exact_phrase_indices.add(idx)
@@ -3372,7 +3421,7 @@ class HybridRetrievalEngine:
             # matches can score, and every such chunk must contain all ASCII tokens.
             for idx in with_all([found.get(token) for token in dict.fromkeys(all_tokens)]).tolist():
                 if allowed_indices is None or idx in allowed_indices:
-                    text = chunks[idx][1].text.lower()
+                    text = text_of(idx)
                     phrase_hits = len(phrase_pattern.findall(text)) if cleaned in text else 0
                     if phrase_hits:
                         exact_phrase_indices.add(idx)
@@ -3385,8 +3434,7 @@ class HybridRetrievalEngine:
                 else sorted(i for i in allowed_indices if 0 <= i < len(chunks))
             )
             for idx in candidate_iter:
-                _, chunk = chunks[idx]
-                text = chunk.text.lower()
+                text = text_of(idx)
                 score = 0.0
                 # A literal substring is required before its word boundaries can match.
                 phrase_hits = len(phrase_pattern.findall(text)) if cleaned in text else 0
@@ -3531,7 +3579,7 @@ class HybridRetrievalEngine:
 
     def _rerank(
         self, query: str, candidates: list[tuple[int, float]], top_k: int,
-        expected_generation: int | None = None, opening: int | None = None,
+        expected_generation: int | None = None, opening: int | None = None, shown: Shown | None = None,
     ) -> list[tuple[int, float]]:
         """Rerank candidates using cross-encoder."""
         if self._reranker is None or not candidates:
@@ -3543,7 +3591,8 @@ class HybridRetrievalEngine:
             # Names and dates in the opening can lack the search terms. Keep the original list for fallback.
             if opening is not None and top_k > 1 and len(pair_indices) == top_k and opening not in pair_indices:
                 pair_indices[-1] = opening
-            pairs = [(query, searched_text(self._chunks[idx][1])) for idx in pair_indices]
+            pairs = [(query, (shown.text(idx) if shown is not None else None) or searched_text(self._chunks[idx][1]))
+                     for idx in pair_indices]
 
         if not pairs:
             return candidates[:top_k]
@@ -4004,14 +4053,37 @@ class HybridRetrievalEngine:
             return []
         if allowed_indices is not None:
             unread.intersection_update(allowed_indices)
+        # Only the layer for agents says what may be shown. The app's own search reads the passages as they are stored.
+        shown = None
+        if (masked := params_with_query.get("_masked")) is not None:
+            with self._index_lock:
+                self._check_index_generation(generation)
+                rows_of = {doc_id: self._doc_rows(doc_id) for doc_id in masked}
+                replaced = {row for doc_id, rows in rows_of.items() for row in rows
+                            if self._indexed_source_hashes.get(doc_id) != masked[doc_id].version}
+                if replaced:  # Their new text is not in the index yet, and what is masked in the old one is not known.
+                    allowed_indices = (set(range(len(self._chunks))) if allowed_indices is None else allowed_indices) - replaced
+                    unread -= replaced
+                shown = Shown(self._chunks, allowed_indices, masked, rows_of)
+                params_with_query["_word_weights"].update(
+                    (term, shown.rarity(shown.get(self._bm25, term) if self._bm25 is not None else None))
+                    for term in dict.fromkeys(self._lexical_query_tokens(text)))
+        read = allowed_indices
+        if shown is not None and shown.masked:  # The search model has read their values. Their words give them their place.
+            read = (set(range(len(self._chunks))) if allowed_indices is None else allowed_indices) - shown.masked.keys()
+            if self._embeddings is not None:
+                unread |= shown.masked.keys()
         loop = asyncio.get_event_loop()
 
         async def run_dense():
             emit("Semantic search (dense)...", 0.1)
 
+            if params_with_query.get("use_dense") is False:  # The caller wants to search by words only.
+                return [], {}
+
             def _dense_in_context():
                 self._last_cache = {}
-                res = self._dense_search(text, rerank_k, allowed_indices, generation)
+                res = self._dense_search(text, rerank_k, read, generation)
                 return res, dict(self._last_cache)
 
             dense_ctx = contextvars.copy_context()
@@ -4029,6 +4101,7 @@ class HybridRetrievalEngine:
                 overrides.get("proximity_weight", 0.0),
                 allowed_indices,
                 generation,
+                shown,
             )
 
         async def run_literal(pairs: bool = False):
@@ -4036,7 +4109,7 @@ class HybridRetrievalEngine:
 
             def _literal_in_context():
                 self._last_literal_phrase_indices = None
-                res, hits = self._literal_search(text, rerank_k, allowed_indices, generation, pairs)
+                res, hits = self._literal_search(text, rerank_k, allowed_indices, generation, pairs, shown)
                 return res, hits, self._last_literal_phrase_indices
 
             literal_ctx = contextvars.copy_context()
@@ -4101,6 +4174,7 @@ class HybridRetrievalEngine:
             )
         else:
             fused = result_lists[0]
+        before_reranking = fused
 
         use_reranking = (
             bool(params_with_query["use_reranking"])
@@ -4135,11 +4209,13 @@ class HybridRetrievalEngine:
             one_document = allowed_indices and allowed_ids and len(allowed_ids) == 1
             opening = min(allowed_indices) if light and one_document else None
             final_results = await loop.run_in_executor(
-                None, self._rerank, text, fused, rerank_k, generation, opening
+                None, self._rerank, text, fused, rerank_k, generation, opening, shown
             )
         else:
             final_results = fused
 
+        # A reranker that failed hands its list back as it was.
+        reranked = final_results if use_reranking and self._reranker and final_results != fused else []
         self._last_colbert_stats = {
             "applied": False,
             "candidates": len(final_results),
@@ -4260,6 +4336,15 @@ class HybridRetrievalEngine:
             ranks = params_with_query.get("_candidate_ranks")
             if isinstance(ranks, dict):
                 candidate_ids = [self._chunks[i][0] for i, _ in candidates if 0 <= i < len(self._chunks)]
+            # What each score is made of: (place in the list, score) by passage.
+            score_parts = params_with_query.get("_score_parts")
+            if isinstance(score_parts, dict):
+                score_parts.clear()
+                for name, ranked in (("words", sparse_results), ("exact", literal_results), ("meaning", dense_results),
+                                     ("fused", before_reranking), ("rerank", reranked)):
+                    for place, (i, value) in enumerate(ranked, 1):
+                        if 0 <= i < len(self._chunks):
+                            score_parts.setdefault(f"{self._chunks[i][0]}-{self._chunks[i][1].index}", {})[name] = (place, value)
 
         if self._sources_changed(results, source_revision):
             raise _IndexChangedDuringQuery("Source documents changed during retrieval")

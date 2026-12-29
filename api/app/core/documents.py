@@ -517,6 +517,21 @@ class DocumentStore:
         with self._lock:
             return list(self._docs.values())
 
+    def index_secret(self) -> bytes:
+        """For the names and versions in citations. Made once and kept in the database, so a copy of the folder has the same.
+
+        It must not be shown or logged anywhere.
+        """
+        with self._lock:
+            query = "SELECT value FROM screening_state WHERE key = 'index_secret'"
+            row = self._ensure_conn().execute(query).fetchone()
+            if row is None:
+                with self._conn:
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO screening_state (key, value) VALUES ('index_secret', ?)", (secrets.token_hex(32),))
+                row = self._conn.execute(query).fetchone()
+            return bytes.fromhex(row["value"])
+
     def get_revision(self) -> str:
         """Return the durable mutation marker for local cache invalidation."""
         with self._lock:

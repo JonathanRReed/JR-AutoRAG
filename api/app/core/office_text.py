@@ -465,19 +465,22 @@ class _XlsxSheets:
         return number
 
 
-def extract_xlsx_text(content: bytes) -> tuple[str, list[str]]:
-    """Extract sheet names and cell rows from an XLSX workbook, sheet by sheet as a stream."""
+def extract_xlsx_text(content: bytes, places: list[tuple[int | str, str]] | None = None) -> tuple[str, list[str]]:
+    """Extract sheet names and cell rows from an XLSX workbook, sheet by sheet as a stream.
+
+    ``places`` gets the name and the text of each sheet.
+    """
     validate_xlsx_archive(content)
     with zipfile.ZipFile(io.BytesIO(content)) as zf:
         try:
-            return _read_xlsx(zf)
+            return _read_xlsx(zf, places)
         except UnsafeArchiveError:
             raise
         except Exception as exc:
             raise UnsafeArchiveError("XLSX archive is malformed or unreadable.") from exc
 
 
-def _read_xlsx(zf: zipfile.ZipFile) -> tuple[str, list[str]]:
+def _read_xlsx(zf: zipfile.ZipFile, places: list[tuple[int | str, str]] | None = None) -> tuple[str, list[str]]:
     from openpyxl.utils.datetime import CALENDAR_MAC_1904, WINDOWS_EPOCH
 
     lookup = _zip_lookup(zf)
@@ -604,6 +607,8 @@ def _read_xlsx(zf: zipfile.ZipFile) -> tuple[str, list[str]]:
         if not (len(sheet_lines) > 1 or missing_formulas or stopped_at or rows_capped or budget.exhausted or has_comments or has_boxes or charts):
             notes.append(f"Sheet {safe_sheet} is empty")
         sections.append("\n".join(sheet_lines))
+        if places is not None:
+            places.append((name, sections[-1]))
         if budget.exhausted:
             break
 
@@ -616,8 +621,11 @@ def _read_xlsx(zf: zipfile.ZipFile) -> tuple[str, list[str]]:
 # ---------------------------------------------------------------------------
 
 
-def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
-    """Extract slide titles, text boxes, group shapes, tables, SmartArt, and speaker notes from PPTX."""
+def extract_pptx_text(content: bytes, places: list[tuple[int | str, str]] | None = None) -> tuple[str, list[str]]:
+    """Extract slide titles, text boxes, group shapes, tables, SmartArt, and speaker notes from PPTX.
+
+    ``places`` gets the number and the text of each slide.
+    """
     validate_pptx_archive(content)
     from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE_TYPE
@@ -790,6 +798,8 @@ def extract_pptx_text(content: bytes) -> tuple[str, list[str]]:
                         notes.append(f"Slide {slide_idx} is empty")
 
                 sections.append("\n".join(slide_lines))
+                if places is not None:
+                    places.append((slide_idx, sections[-1]))
 
             budget.add_notes(notes)
             return "\n\n".join(sections), _finalize_notes(notes)

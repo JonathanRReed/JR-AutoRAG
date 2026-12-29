@@ -1,8 +1,8 @@
 """The API reports one version, and it matches the release files.
 
-The ``api`` project is not installed as a package (``package = false`` in
-pyproject.toml, ``--no-install-project`` in the Dockerfile), so there is no
-package metadata to read at runtime. ``app.__version__`` is the one place the
+The container image runs the ``api`` project without installing it
+(``--no-install-project`` in the Dockerfile), so there may be no package
+metadata to read at runtime. ``app.__version__`` is the one place the
 running service reads its version from, and this test keeps it in step with
 the files a release bumps.
 """

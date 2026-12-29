@@ -155,8 +155,13 @@ def _rows_together(text: str, start: int, end: int, target: int) -> list[tuple[i
     return spans
 
 
-def repeat_table_heads(text: str, target: int, *, continuations: list[int] | None = None) -> str:
-    """The text, with every long table as several, each with the head: a passage from the middle still names its columns."""
+def repeat_table_heads(
+    text: str, target: int, *, continuations: list[int] | None = None, cut_tables: list[tuple[int, int, int]] | None = None,
+) -> str:
+    """The text, with every long table as several, each with the head: a passage from the middle still names its columns.
+
+    ``cut_tables`` gets the start and end of each such table in ``text``, and how many letters were added up to its end.
+    """
     pieces, at, added = [], 0, 0
     for start, end in table_spans(text, 0, len(text)):
         parts = _split_markdown_table(text[start:end], target)
@@ -169,6 +174,8 @@ def repeat_table_heads(text: str, target: int, *, continuations: list[int] | Non
             joined = "\n\n".join(parts)
             pieces += [text[at:start], joined]
             added += len(joined) - (end - start)
+            if cut_tables is not None:
+                cut_tables.append((start, end, added))
             at = end
     return "".join([*pieces, text[at:]])
 

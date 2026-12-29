@@ -31,6 +31,10 @@ if not REAL_MODELS:
     # on this computer. A closed port keeps tests away from both.
     os.environ.update(JR_OLLAMA_URL="http://127.0.0.1:9", JR_LMSTUDIO_URL="http://127.0.0.1:9")
 
+# Each test that starts the app opens a socket for the command line. Its path must stay short.
+_run_dir = tempfile.TemporaryDirectory(prefix="jr-", dir="/tmp" if os.path.isdir("/tmp") else None)
+os.environ["JR_AGENT_RUN_DIR"] = _run_dir.name
+
 import pytest  # noqa: E402
 
 

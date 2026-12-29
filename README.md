@@ -91,6 +91,16 @@ For short follow-ups, retrieval can use the previous user question from accepted
 
 Without a configured provider, the app returns a retrieved-context summary rather than a generated answer, and reports its confidence as 0. Uploading or deleting documents rebuilds retrieval indexes. PDFs are read page by page: a scanned page goes to OCR when Tesseract or a vision model is available, and a page or file that cannot be read is named in the Library and previews; Word files use a temporary parsing path.
 
+## Let an agent search your documents
+
+Claude Code, Codex and other agents can search the same index from the command line or over MCP, without a language model on JR AutoRAG's side. They get exact quotes with a citation id, and they can check a quote against the document before they use it. It works with the app closed, too.
+
+```bash
+api/.venv/bin/jr-autorag search "notice period for the lease"
+```
+
+[Search for agents](docs/agents.md) shows the setup and an example. An agent sees everything your index holds, so read the part about that first.
+
 ## Compare documents
 
 In **Ask**, choose two to four indexed documents using the file selector, then choose **Compare documents**. Review the question before sending it. If the first search misses a selected document, JR AutoRAG searches that document once for up to two passages. Larger selections use the regular retrieval plan.

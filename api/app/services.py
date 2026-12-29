@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from .agent import is_small_service
 from .core import (
     BQConfig,
     BQHybridRetrievalEngine,
@@ -33,7 +34,7 @@ from .core import (
 )
 from .core.autotune.exam import Exam
 from .core.orchestrator import planner_config_state, restore_planner_config_state
-from .core.paths import configured_data_dir, migrate_legacy_files, set_active_data_dir
+from .core.paths import configured_data_dir, keep_private, migrate_legacy_files, set_active_data_dir
 from .core.secrets_vault import restore_key_changes
 from .schemas.config import AppConfig, ProviderConfig
 
@@ -52,7 +53,8 @@ def _build_retrieval_config(cfg: AppConfig) -> HybridConfig:
         dense_weight=cfg.retrieval.dense_weight if cfg.retrieval.hybrid else 0.0,
         sparse_weight=cfg.retrieval.sparse_weight if cfg.retrieval.hybrid else 1.0,
         raptor=getattr(cfg.retrieval, "raptor", False),
-        graph=getattr(cfg.retrieval, "graph", False),
+        # The small service for agents calls no language model, and only one can build the graph.
+        graph=getattr(cfg.retrieval, "graph", False) and not is_small_service(),
         use_colbert=getattr(cfg.retrieval, "use_colbert", False),
         colbert_model=getattr(cfg.retrieval, "colbert_model", "sentence-transformers/all-MiniLM-L6-v2"),
         colbert_top_k=getattr(cfg.retrieval, "colbert_top_k", 12),
@@ -114,6 +116,7 @@ class ServiceContainer:
             data_dir = Path(base_path) if base_path is not None else configured_data_dir()
         data_dir = data_dir.absolute()
         data_dir.mkdir(parents=True, exist_ok=True)
+        keep_private(data_dir)
         self.data_dir = data_dir
         # Every store that resolves its own path (indexes, caches, audit log,
         # ACLs, vault, snapshots, artifacts, logs) follows this directory while
@@ -125,6 +128,8 @@ class ServiceContainer:
             data_dir / "documents.db",
             legacy_json_path=data_dir / "documents.json",
         )
+        for name in ("documents.db", "documents.db-wal", "documents.db-shm"):  # It holds the secret of the citation ids.
+            keep_private(data_dir / name)
         self.telemetry = TelemetryStore(data_dir / "traces.json")
 
         cfg = self.config_store.read()

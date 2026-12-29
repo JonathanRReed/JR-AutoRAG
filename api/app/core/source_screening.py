@@ -55,6 +55,7 @@ from .directive_detector import (
 )
 from .documents import LEGACY_AUTHORITY_METADATA_KEYS, TrustRecord, content_sha256
 from .markdown_text import is_markdown_upload, without_markup_characters
+from .places import PAGE_LABELS_KEY, PLACES_KEY
 from .legacy_filter import LEGACY_FILTER_NAME, LEGACY_FILTER_VERSION, LegacyFilterCheck, check_legacy_document
 
 if TYPE_CHECKING:
@@ -94,6 +95,9 @@ SERVER_OWNED_METADATA_KEYS = frozenset({
     "content_hash",
     "read_notes",
     "stored_as_read",
+    "file_bytes_sha256",
+    PLACES_KEY,
+    PAGE_LABELS_KEY,
 })
 SERVER_OWNED_METADATA_PREFIXES = ("prompt_injection_",)
 

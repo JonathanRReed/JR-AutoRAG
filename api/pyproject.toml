@@ -32,6 +32,9 @@ Homepage = "https://jonathanrreed.com/projects/jr-autorag/"
 Source = "https://github.com/JonathanRReed/JR-AutoRAG"
 Issues = "https://github.com/JonathanRReed/JR-AutoRAG/issues"
 
+[project.scripts]
+jr-autorag = "app.cli:main"
+
 [project.optional-dependencies]
 langextract = [
   "langextract[openai]>=1.1.1",
@@ -45,6 +48,7 @@ ml = [
 [dependency-groups]
 dev = [
   "langextract[openai]>=1.1.1",  # an extra for users, so that its tests run
+  "mcp==2.4.1",  # MIT. The official client, to test the MCP server with
   "pytest==9.2.0",
   "pytest-asyncio==1.5.0",
   "pytest-timeout==2.4.0",
@@ -53,8 +57,13 @@ dev = [
   "ruff==0.17.8",
 ]
 
-[tool.uv]
-package = false
+[build-system]
+requires = ["uv_build>=0.12.5,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "app"
+module-root = ""
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F"]

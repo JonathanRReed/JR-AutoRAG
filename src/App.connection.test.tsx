@@ -2972,6 +2972,36 @@ test("correcting an answer adds a draft in Optimize without running an experimen
   expect(log.some(entry => entry.path === "/experiments" && entry.method === "POST")).toBe(false);
 });
 
+describe("a citation link", () => {
+  const cited = () => container.querySelector('[role="dialog"] mark');
+  const open = async (query: string) => {
+    storeSessionKey(GOOD_KEY);
+    serverA.docs = [{
+      id: "lease", title: "Lease.pdf", text: "Ä 🚢. The rent is 900 euros.", citation_version: "abc123",
+      metadata: { filename: "Lease.pdf", processing_status: "ready" },
+    }];
+    window.history.replaceState(null, "", `/${query}`);
+    await mount();
+    await settle();
+  };
+  afterEach(() => window.history.replaceState(null, "", "/"));
+
+  test("opens the document with the place marked, and is gone once it is closed", async () => {
+    await open("?document=lease&start=5&end=27&version=abc");
+    expect(container.querySelector('[aria-label="Document reader: Lease.pdf"]')).not.toBeNull();
+    expect(cited()?.textContent).toBe("The rent is 900 euros.");
+    await act(async () => { (container.querySelector('button[aria-label="Close document reader"]') as HTMLButtonElement).click(); });
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(window.location.search).toBe("");
+  });
+
+  test("marks nothing in a document that changed", async () => {
+    await open("?document=lease&start=5&end=27&version=fff");
+    expect(cited()).toBeNull();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain("This document changed after it was cited");
+  });
+});
+
 describe("Show original pages control", () => {
   const pagesBox = () => container.querySelector("#showOriginalPages") as HTMLInputElement | null;
   const pagesRow = () => pagesBox()?.closest("[data-show-original-pages]") ?? null;
