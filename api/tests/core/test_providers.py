@@ -130,6 +130,7 @@ def test_get_default_provider_custom_urls(factory, monkeypatch):
 async def test_chat_without_reply_fields_raises_provider_error(provider, url, payload):
     if isinstance(provider, OllamaProvider):
         respx.post("http://localhost:11434/api/show").respond(json={})
+        respx.get("http://localhost:11434/api/ps").respond(json={"models": []})
     respx.post(url).mock(return_value=httpx.Response(200, json=payload))
     with pytest.raises(ProviderError):
         await provider.chat([{"role": "user", "content": "hi"}])
@@ -148,6 +149,7 @@ async def test_chat_without_reply_fields_raises_provider_error(provider, url, pa
 async def test_complete_without_reply_fields_raises_provider_error(provider, url, payload):
     if isinstance(provider, OllamaProvider):
         respx.post("http://localhost:11434/api/show").respond(json={})
+        respx.get("http://localhost:11434/api/ps").respond(json={"models": []})
     respx.post(url).mock(return_value=httpx.Response(200, json=payload))
     with pytest.raises(ProviderError):
         await provider.complete("hi")
@@ -160,6 +162,7 @@ async def test_genuine_empty_reply_returns_empty_string():
         return_value=httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": ""}}]})
     )
     respx.post("http://localhost:11434/api/show").respond(json={})
+    respx.get("http://localhost:11434/api/ps").respond(json={"models": []})
     respx.post("http://localhost:11434/api/chat").mock(
         return_value=httpx.Response(200, json={"message": {"role": "assistant", "content": ""}})
     )

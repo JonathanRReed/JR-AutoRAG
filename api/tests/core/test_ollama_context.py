@@ -1,5 +1,6 @@
 import json
 
+import httpx
 import pytest
 import respx
 
@@ -17,11 +18,14 @@ def independent_server(monkeypatch):
 @pytest.mark.asyncio
 @respx.mock
 async def test_one_window_per_model_for_all_local_calls(monkeypatch):
+    from app.core import ollama_context
+
     monkeypatch.delenv("OLLAMA_CONTEXT_LENGTH", raising=False)
+    monkeypatch.setattr(ollama_context, "total_memory", lambda: 16 << 30, raising=False)
     provider = OllamaProvider(URL, "small")
-    show = respx.post(URL + "/api/show").respond(json={"model_info": {
-        "general.architecture": "llama", "llama.context_length": 8192, "vision.context_length": 512,
-    }})
+    info = _metadata("llama", 32, 8, 128, 4_900_000_000)
+    info["model_info"].update({"llama.context_length": 8192, "vision.context_length": 512})
+    show = respx.post(URL + "/api/show").respond(json=info)
     chat = respx.post(URL + "/api/chat").respond(json={"message": {"content": "ok"}, "done": True})
     generate = respx.post(URL + "/api/generate").respond(json={"response": "ok"})
     assert await provider.chat([{"role": "user", "content": "hi"}]) == "ok"
@@ -37,21 +41,26 @@ async def test_one_window_per_model_for_all_local_calls(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("env", "metadata", "options", "expected"), [
-    ("", {"model_info": {"qwen.context_length": 131072}}, {}, 16384),
+    ("", {"model_info": {"qwen.context_length": 131072}}, {}, None),
     ("6144", {}, {}, 6144),
     ("", {"modelfile": "FROM qwen\nPARAMETER num_ctx 16384"}, {}, 16384),
     ("6144", {"parameters": "temperature 0.7\n num_ctx    10240"}, {}, 10240),
     ("6144", {"parameters": "num_ctx 10240"}, {"num_ctx": 65536}, 65536),
-    ("bad", {"model_info": None}, {}, 16384),
-    ("", None, {}, 16384),
+    ("bad", {"model_info": None}, {}, None),
+    ("", None, {}, None),
 ])
 @respx.mock
 async def test_user_and_model_settings(monkeypatch, env, metadata, options, expected):
     monkeypatch.setenv("OLLAMA_CONTEXT_LENGTH", env)
     respx.post(URL + "/api/show").respond(404 if metadata is None else 200, json=metadata)
+    respx.get(URL + "/api/ps").respond(json={"models": []})
     chat = respx.post(URL + "/api/chat").respond(json={"message": {"content": "ok"}})
     await OllamaProvider(URL, "test").chat([{"role": "user", "content": "test"}], **options)
-    assert json.loads(chat.calls[0].request.content)["options"]["num_ctx"] == expected
+    sent_options = json.loads(chat.calls[0].request.content).get("options") or {}
+    if expected is None:
+        assert "num_ctx" not in sent_options
+    else:
+        assert sent_options["num_ctx"] == expected
 
 
 @pytest.mark.asyncio
@@ -140,46 +149,87 @@ def _metadata(arch, layers, heads, width, size):
     }}
 
 
-@pytest.mark.parametrize(("metadata", "windows"), [
-    (_metadata("gemma4", 42, 2, 512, 6_600_000_000), [8192, 16384, 32768, 32768]),
-    (_metadata("qwen35", 32, 4, 256, 3_300_000_000), [8192, 32768, 32768, 32768]),
-    (_metadata("llama", 32, 8, 128, 4_900_000_000), [8192, 32768, 32768, 32768]),
+def _gemma4_e4b_metadata():
+    return {
+        "size": 6_600_000_000,
+        "model_info": {
+            "general.architecture": "gemma4",
+            "gemma4.context_length": 131072,
+            "gemma4.block_count": 42,
+            "gemma4.attention.head_count_kv": 2,
+            "gemma4.attention.key_length": 512,
+            "gemma4.attention.value_length": 512,
+            "gemma4.attention.key_length_swa": 256,
+            "gemma4.attention.value_length_swa": 256,
+            "gemma4.attention.sliding_window": 512,
+            "gemma4.attention.sliding_window_pattern": [True, True, True, True, True, False] * 7,
+            "gemma4.attention.shared_kv_layers": 18,
+        },
+    }
+
+
+def _qwen35_4b_metadata():
+    return {
+        "size": 3_300_000_000,
+        "model_info": {
+            "general.architecture": "qwen35",
+            "qwen35.context_length": 262144,
+            "qwen35.block_count": 32,
+            "qwen35.full_attention_interval": 4,
+            "qwen35.attention.head_count_kv": 4,
+            "qwen35.attention.key_length": 256,
+            "qwen35.attention.value_length": 256,
+        },
+    }
+
+
+@pytest.mark.parametrize(("metadata", "expected"), [
+    (_gemma4_e4b_metadata(), [(False, 4096, "low_memory"), (True, 32768, "app"), (True, 32768, "app"), (True, 32768, "app")]),
+    (_qwen35_4b_metadata(), [(False, 4096, "low_memory"), (True, 32768, "app"), (True, 32768, "app"), (True, 32768, "app")]),
+    (_metadata("llama", 32, 8, 128, 4_900_000_000), [(False, 4096, "low_memory"), (True, 32768, "app"), (True, 32768, "app"), (True, 32768, "app")]),
+    (_metadata("llama", 32, 8, 128, 7_500_000_000), [(False, 4096, "low_memory"), (True, 24576, "memory"), (True, 32768, "app"), (True, 32768, "app")]),
 ])
-def test_window_by_memory(metadata, windows, monkeypatch):
+def test_window_by_memory(metadata, expected, monkeypatch):
     from app.core.ollama_context import choose_window
 
     monkeypatch.delenv("OLLAMA_CONTEXT_LENGTH", raising=False)
-    for gb, expected in zip((8, 16, 24, 48), windows, strict=True):
+    for gb, want in zip((8, 16, 24, 48), expected, strict=True):
         choice = choose_window(metadata, gb << 30)
-        assert choice.tokens == expected
-        assert choice.limit == ("memory" if expected < 32768 else "app")
-    assert choose_window(metadata, None).tokens == 16384
-    metadata["model_info"]["tiny.context_length"] = 2048
-    metadata["model_info"]["general.architecture"] = "tiny"
-    assert choose_window(metadata, 8 << 30).tokens == 2048
+        assert (choice.send, choice.tokens, choice.limit) == want
+    unknown = choose_window(metadata, None)
+    assert (unknown.send, unknown.tokens, unknown.limit) == (False, 4096, "sizing_failed")
+    tiny = {**metadata, "model_info": {**metadata["model_info"], "tiny.context_length": 2048, "general.architecture": "tiny"}}
+    assert choose_window(tiny, 16 << 30).tokens == 2048
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_failed_lookup_stays_for_one_answer_only(monkeypatch):
-    import httpx
     from app.core.ollama_context import ContextTrace, context_trace
 
     monkeypatch.delenv("OLLAMA_CONTEXT_LENGTH", raising=False)
     show = respx.post(URL + "/api/show").mock(side_effect=[
         httpx.ReadTimeout("busy"), httpx.Response(200, json={"parameters": "num_ctx 8192"}),
     ])
+    ps = respx.get(URL + "/api/ps").respond(json={"models": [{"name": "retry", "context_length": 6144}]})
     chat = respx.post(URL + "/api/chat").respond(json={"message": {"content": "ok"}})
     providers = [OllamaProvider(URL, "retry"), OllamaProvider(URL + "/", "retry")]
+    traces = []
     for _ in range(2):
-        token = context_trace.set(ContextTrace(2000))
+        trace = ContextTrace(2000)
+        traces.append(trace)
+        token = context_trace.set(trace)
         try:
             for provider in providers:
                 await provider.chat([{"role": "user", "content": "test"}])
         finally:
             context_trace.reset(token)
-    assert [json.loads(c.request.content)["options"]["num_ctx"] for c in chat.calls] == [16384]*2 + [8192]*2
+    sent = [(json.loads(c.request.content).get("options") or {}).get("num_ctx") for c in chat.calls]
+    assert sent == [None, None, 8192, 8192]
     assert show.call_count == 2
+    assert ps.call_count == 1
+    assert traces[0].events[0]["planned_tokens"] == 6144
+    assert traces[0].events[0]["limit"] == "sizing_failed_loaded"
 
 
 @pytest.mark.asyncio
@@ -190,7 +240,7 @@ async def test_local_size_from_tags_and_shared_vision_window(monkeypatch):
     from app.schemas.config import ProviderConfig
 
     monkeypatch.delenv("OLLAMA_CONTEXT_LENGTH", raising=False)
-    monkeypatch.setattr(ollama_context, "total_memory", lambda: 8 << 30, raising=False)
+    monkeypatch.setattr(ollama_context, "total_memory", lambda: 16 << 30, raising=False)
     info = _metadata("llama", 32, 8, 128, None)
     del info["model_info"]["llama.attention.key_length"]
     del info["model_info"]["llama.attention.value_length"]
@@ -205,8 +255,15 @@ async def test_local_size_from_tags_and_shared_vision_window(monkeypatch):
     assert tags.call_count == show.call_count == 1
     assert len(chat.calls) == 2
     for call in chat.calls:
-        assert json.loads(call.request.content)["options"]["num_ctx"] == 8192
+        assert json.loads(call.request.content)["options"]["num_ctx"] == 32768
     assert json.loads(chat.calls[-1].request.content)["messages"][0]["images"] == ["YQ=="]
+
+    # On 8 GiB, neither chat nor vision OCR sends num_ctx.
+    monkeypatch.setattr(ollama_context, "_windows", {}, raising=False)
+    monkeypatch.setattr(ollama_context, "total_memory", lambda: 8 << 30, raising=False)
+    respx.get(URL + "/api/ps").respond(json={"models": []})
+    assert ocr.read_page(None).text == "ok"
+    assert "num_ctx" not in json.loads(chat.calls[-1].request.content)["options"]
 
 
 @pytest.mark.asyncio
@@ -270,16 +327,31 @@ def test_keep_whole_higher_ranked_sources_and_sentence_boundaries():
 @respx.mock
 async def test_remote_server_uses_unknown_memory_and_never_local_ram(monkeypatch):
     from app.core import ollama_context
+    from app.core.ollama_context import ContextTrace, context_trace
 
     monkeypatch.delenv("OLLAMA_CONTEXT_LENGTH", raising=False)
     monkeypatch.setattr(ollama_context, "total_memory", lambda: pytest.fail("remote"), raising=False)
     remote = "http://192.0.2.1:11434"
     show = respx.post(remote + "/api/show").respond(json=_metadata("llama", 32, 8, 128, 4_900_000_000))
+    ps = respx.get(remote + "/api/ps").mock(side_effect=[
+        httpx.Response(200, json={"models": []}),
+        httpx.Response(200, json={"models": [{"name": "model:latest", "context_length": 12288}]}),
+    ])
     chat = respx.post(remote + "/api/chat").respond(json={"message": {"content": "ok"}})
+    traces = []
     for _ in range(2):
-        await OllamaProvider(remote, "model").chat([{"role": "user", "content": "Hello"}])
+        trace = ContextTrace(2000)
+        traces.append(trace)
+        token = context_trace.set(trace)
+        try:
+            await OllamaProvider(remote, "model").chat([{"role": "user", "content": "Hello"}])
+        finally:
+            context_trace.reset(token)
     assert show.call_count == 1
-    assert all(json.loads(c.request.content)["options"]["num_ctx"] == 16384 for c in chat.calls)
+    assert ps.call_count == 2
+    assert all("num_ctx" not in (json.loads(c.request.content).get("options") or {}) for c in chat.calls)
+    assert (traces[0].events[0]["planned_tokens"], traces[0].events[0]["limit"]) == (4096, "remote")
+    assert (traces[1].events[0]["planned_tokens"], traces[1].events[0]["limit"]) == (12288, "remote_loaded")
 
 
 @pytest.mark.asyncio
@@ -383,3 +455,160 @@ async def test_follow_up_retrieval_reports_only_the_added_rows_that_fit(tmp_path
     assert 0 < len(bodies[1]) < len(docs[1][2])
     assert [chunk["snippet"] for chunk in result["chunks"]] == bodies
     assert [source["title"] for source in result["sources"]] == ["Guide", "Fees"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_low_memory_sends_no_window_and_uses_ps_or_4096(monkeypatch):
+    from app.core import ollama_context
+    from app.core.ollama_context import ContextTrace, context_trace
+
+    monkeypatch.delenv("OLLAMA_CONTEXT_LENGTH", raising=False)
+    monkeypatch.setattr(ollama_context, "total_memory", lambda: 8 << 30, raising=False)
+    show = respx.post(URL + "/api/show").respond(json=_gemma4_e4b_metadata())
+    ps = respx.get(URL + "/api/ps").mock(side_effect=[
+        httpx.Response(200, json={"models": []}),
+        httpx.Response(200, json={"models": [{"name": "gemma4:e4b", "context_length": 8192}]}),
+    ])
+    chat = respx.post(URL + "/api/chat").respond(json={"message": {"content": "ok"}})
+    provider = OllamaProvider(URL, "gemma4:e4b")
+
+    # Answer 1: not loaded -> no num_ctx sent, planned for 4096, one ps lookup for whole answer.
+    trace1 = ContextTrace(2000)
+    token = context_trace.set(trace1)
+    try:
+        await provider.chat([{"role": "user", "content": "hi"}])
+        await provider.chat([{"role": "user", "content": "again"}])
+    finally:
+        context_trace.reset(token)
+
+    # Answer 2: loaded at 8192 -> still no num_ctx sent, planned for 8192.
+    trace2 = ContextTrace(2000)
+    token = context_trace.set(trace2)
+    try:
+        await provider.chat([{"role": "user", "content": "hi"}])
+    finally:
+        context_trace.reset(token)
+
+    assert show.call_count == 1
+    assert ps.call_count == 2
+    for call in chat.calls:
+        assert "num_ctx" not in (json.loads(call.request.content).get("options") or {})
+    assert trace1.events[0]["num_ctx"] is None
+    assert trace1.events[0]["planned_tokens"] == 4096
+    assert trace1.events[0]["limit"] == "low_memory"
+    assert trace2.events[0]["num_ctx"] is None
+    assert trace2.events[0]["planned_tokens"] == 8192
+    assert trace2.events[0]["limit"] == "low_memory_loaded"
+
+
+def test_corrected_cache_estimate_for_gemma4_qwen35_and_llama(monkeypatch):
+    from app.core.ollama_context import choose_window
+
+    monkeypatch.delenv("OLLAMA_CONTEXT_LENGTH", raising=False)
+    gemma = _gemma4_e4b_metadata()
+    qwen = _qwen35_4b_metadata()
+    llama = _metadata("llama", 32, 8, 128, 4_900_000_000)
+
+    for model_data in (gemma, qwen, llama):
+        at_8 = choose_window(model_data, 8 << 30)
+        assert (at_8.send, at_8.tokens, at_8.limit) == (False, 4096, "low_memory")
+        for gb in (16, 24, 48):
+            choice = choose_window(model_data, gb << 30)
+            assert (choice.send, choice.tokens, choice.limit) == (True, 32768, "app")
+
+    # Hybrid Qwen3.5 uses 1/4 the KV layers of dense 32-layer attention: 32k fits at 12 GiB with a 4.5 GB file.
+    qwen_big = {**qwen, "size": 4_500_000_000}
+    assert choose_window(qwen_big, 12 << 30).tokens == 32768
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_table_units_note_is_only_kept_with_a_row(tmp_path, monkeypatch):
+    from app.core.ollama_context import estimate, fit_block
+    from test_screening_enforcement import ask, build_pipeline
+
+    boundary = new_boundary()
+    note = "[Table units, context only: $ in millions]"
+    first_row = "| Pier | Revenue | Notes | " + "辦理" * 40 + " |"
+    table_body = f"{note}\n{first_row}\n| Pier 69 | 42 | dock |"
+    block = render_evidence_block([{"number": 1, "title": "Port", "chunk_id": "c1", "body": table_body}], boundary)
+    header = block.split(note, 1)[0]
+    end = f"\n<<<{boundary} END>>>"
+    # Room fits the units note plus part of the first row, NOT the whole row -> passage must be dropped.
+    tight_room = estimate(header + note + "\n| Pier" + end)
+    assert fit_block(block, boundary, tight_room) == ""
+    # Room fits the units note plus the whole first row -> both are kept.
+    row_room = estimate(header + note + "\n" + first_row + end)
+    kept = fit_block(block, boundary, row_room)
+    assert note in kept and first_row in kept
+
+    # Datamarked table units note without a row is dropped too; prose before an orphaned note survives.
+    dm_block = render_evidence_block(
+        [{"number": 1, "title": "Port", "chunk_id": "c1", "body": table_body}], boundary, datamark_unverified=True,
+    )
+    dm_note = "[Table^units,^context^only:^$^in^millions]"
+    dm_header = dm_block.split(dm_note, 1)[0]
+    assert fit_block(dm_block, boundary, estimate(dm_header + dm_note + "\n|^Pier" + end)) == ""
+
+    prose_and_table = f"Port summary.\n{table_body}"
+    pblock = render_evidence_block([{"number": 1, "title": "Port", "chunk_id": "c1", "body": prose_and_table}], boundary)
+    pheader = pblock.split("Port summary.", 1)[0]
+    pkept = fit_block(pblock, boundary, estimate(pheader + "Port summary.\n" + note + "\n| Pier" + end))
+    assert "Port summary." in pkept and note not in pkept
+
+    # End-to-end: Pier 69 table with room only for the units note (no row) -> context_full, no citation without location.
+    doc_text = "Amounts in $ millions\n" + first_row + "\n| --- | --- | --- | --- |\n| Pier 69 | 42 | dock | ok |"
+    pipeline, recorder, _ = build_pipeline(
+        tmp_path, monkeypatch, [("port", "Port", doc_text)], compression=False, chunk_size=1200,
+    )
+    monkeypatch.setenv("OLLAMA_CONTEXT_LENGTH", "3584")
+    respx.post(URL + "/api/show").respond(json={})
+    provider = pipeline._provider = OllamaProvider(URL, "table-model")
+
+    async def post(path, payload):
+        return {"message": {"content": await recorder.chat(payload["messages"])}}
+
+    monkeypatch.setattr(provider, "_post", post)
+    # Tune query length so passage room is ~137 tokens (enough for label + units note, not the first row).
+    long_question = "What is Pier 69 revenue? " + ("辦理" * 165)
+    result = await ask(pipeline, long_question)
+    comp = next(s["details"] for s in result["steps"] if s["name"] == "compression")
+    assert result["metrics"]["mode"] == "context_full"
+    assert result["sources"] == []
+    assert comp.get("no_room") is True
+    assert not recorder.generator_calls()
+
+    # With room for the units note + first row, the cited source has an exact place in the document.
+    roomy_result = await ask(pipeline, "What is Pier 69 revenue?")
+    assert roomy_result["sources"]
+    for src, chunk in zip(roomy_result["sources"], roomy_result["chunks"], strict=True):
+        assert src["start_char"] is not None and src["end_char"] is not None
+        assert doc_text[src["start_char"]:src["end_char"]] == chunk["snippet"]
+        assert "[Table units" not in chunk["snippet"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_cached_answer_skips_ollama_window_lookup(tmp_path, monkeypatch):
+    from app.core import ollama_context
+    from test_screening_enforcement import ORDINARY_TEXT, ask, build_pipeline
+
+    pipeline, recorder, _ = build_pipeline(tmp_path, monkeypatch, [("guide", "Guide", ORDINARY_TEXT)])
+    monkeypatch.setenv("OLLAMA_CONTEXT_LENGTH", "8192")
+    show = respx.post(URL + "/api/show").respond(json={})
+    provider = pipeline._provider = OllamaProvider(URL, "cached-model")
+
+    async def post(path, payload):
+        return {"message": {"content": await recorder.chat(payload["messages"])}}
+
+    monkeypatch.setattr(provider, "_post", post)
+    first = await ask(pipeline)
+    assert first.get("from_cache") is not True
+    assert show.call_count == 1
+
+    # Simulate cold process / empty window cache: second identical question must hit cache with zero Ollama lookups.
+    monkeypatch.setattr(ollama_context, "_windows", {}, raising=False)
+    second = await ask(pipeline)
+    assert second["from_cache"] is True
+    assert show.call_count == 1

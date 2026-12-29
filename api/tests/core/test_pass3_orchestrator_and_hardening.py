@@ -837,6 +837,7 @@ class TestProvidersAndDocumentRouterHardening:
             return_value=httpx.Response(200, json={"choices": [{"message": {"content": None}}]})
         )
         respx.post("http://localhost:11434/api/show").respond(json={})
+        respx.get("http://localhost:11434/api/ps").respond(json={"models": []})
         respx.post("http://localhost:11434/api/chat").mock(
             return_value=httpx.Response(200, json={"message": {"content": None}})
         )
