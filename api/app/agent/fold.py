@@ -1,7 +1,8 @@
 """A text in one spelling, to compare by, with the way back to the place of each sign in the original.
 
 Files and people write the same words with other signs: ü as one letter or as u and two dots, “ or ", a ligature, a soft
-hyphen, a line break. None of these changes what is said, so a quote may differ in them. Nothing folded is ever shown.
+hyphen, a line break. None of these changes what is said, so a quote may differ in them. A line break stays a line break, since
+a word can go on behind it. Nothing folded is ever shown.
 """
 
 from __future__ import annotations
@@ -12,7 +13,6 @@ from bisect import bisect_right
 from collections.abc import Callable, Iterator
 from functools import cached_property
 
-from ..core.words import _JOINED
 from .contract import DIFFERENCES
 
 # What a quote may differ in and still have the same words.
@@ -33,8 +33,6 @@ _NOT_LATIN = re.compile("(?s:.?)[^\x00-\u02ff]+")
 _FORMS = re.compile("[\u2f00-\u2fd5\ufb00-\ufb06\ufb13-\ufb17\ufb1d-\ufdff\ufe70-\ufefc\uff01-\uffee]")
 # In Chinese and Japanese a line break or a blank between two letters says nothing.
 _NO_BLANKS = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U0003ffff]")
-_NO_WORD_ENDS = re.compile(f"[{_JOINED}]")
-_NUMERALS = "0123456789〇零一二三四五六七八九十百千万億亿"
 
 Piece = tuple[int, int, str]
 
@@ -69,10 +67,10 @@ class Folded:
 
     @cached_property
     def words(self) -> list[tuple[str, int, int]]:
-        return [(match.group().casefold(), *match.span()) for match in WORD.finditer(self.text)]
+        return [(match.group().casefold().replace("-\n", ""), *match.span()) for match in WORD.finditer(self.text)]
 
 
-WORD = re.compile(r"\w+|[^\w\s\0]")
+WORD = re.compile(r"\w+(?:(?<=[^\W\d_])-\n(?=[^\W\d_])\w+)*|[^\w\s\0]")  # A word can go on in the next line.
 
 
 def _back(starts: list[int], moved: list[tuple[int, int, int, int]], place: int) -> tuple[int, int]:
@@ -128,43 +126,22 @@ def _blank(text: str, match: re.Match[str], without: str) -> str:
         return ""  # A word that was broken at the end of a line.
     if without == "blanks" or not seen:
         return seen
-    return "" if _NO_BLANKS.match(before) and _NO_BLANKS.match(after) else " "
+    if _NO_BLANKS.match(before) and _NO_BLANKS.match(after):
+        return ""
+    return "\n" if "\n" in seen else " "
 
 
 def differences(quote: str, original: str) -> list[str]:
     """The kinds of signs in which two spellings of the same words differ."""
-    return [kind for kind in KINDS if Folded(quote, kind).text != Folded(original, kind).text] or ["other"]
+    broken = "-\n" in Folded(quote).text or "-\n" in Folded(original).text
 
+    def plain(text: str, kind: str = "") -> str:
+        text = Folded(text, kind).text
+        text = re.sub(r"-[ \n]?", "", text) if broken else text
+        text = re.sub(r"(?<=\d,)\n(?=\d{3})", "", text) if kind != "blanks" else text
+        return text if kind == "blanks" else re.sub(r"(?<=\d) (?=[%‰])", "", text.replace("\n", " "))
 
-def cuts(text: str, at: int, *, parts: bool = True) -> bool:
-    """Whether a word or a number goes on across this place of a folded text, so that a quote must not begin or end here.
-
-    "able" is not a quote from "unable", nor "3 months" from "13 months", nor "500,000" from "1,500,000". With ``parts``,
-    neither is "exclusive" from "non-exclusive" nor "can" from "can't".
-    """
-    if not 0 < at < len(text):
-        return False
-    before, after = text[at - 1], text[at]
-    earlier, later = text[at - 2:at - 1] if at > 1 else "", text[at + 1:at + 2]
-    if unicodedata.category(after)[0] == "M":
-        return True
-    if before.isalnum() and after.isalnum():
-        if _NO_WORD_ENDS.match(before) or _NO_WORD_ENDS.match(after):
-            return before in _NUMERALS and after in _NUMERALS
-        return True
-    if after.isdigit():
-        if before in ".,:/'-" and (earlier.isdigit() or before in ".,-" and not earlier.strip()):
-            return True  # 1,500 and 12.5 and 10-20, and also -5 and .5
-        if before == " " and earlier.isdigit():
-            return _in_groups(text, at)
-    if before.isdigit():
-        if after in "%‰" or after in ".,:/'-" and later.isdigit():
-            return True
-        if after == " " and later.isdigit():
-            return _in_groups(text, at + 1)
-    return parts and (after in "'-" and before.isalnum() and later.isalnum() or before in "'-" and earlier.isalnum() and after.isalnum())
-
-
-def _in_groups(text: str, at: int) -> bool:
-    """Whether the blank before this place stands inside a number, as in 1 500 000."""
-    return re.match(r"\d{3}(?!\d)", text[at:at + 4]) is not None and re.search(r"(?<!\d)\d{1,3} $", text[max(0, at - 5):at]) is not None
+    found = [kind for kind in KINDS if plain(quote, kind) != plain(original, kind)]
+    if broken and "hyphens" not in found and re.findall(r"-\s?", quote) != re.findall(r"-\s?", original):
+        found.append("hyphens")
+    return found or ["other"]

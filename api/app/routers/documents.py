@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
+from ..agent.citations import Seal
 from ..core.added_lines import added_lines
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
@@ -244,14 +245,16 @@ def _record_ingest(request: Request, result, existing: Document | None, *, sourc
     })
 
 
-def _document_out(doc: Document, trust: TrustRecord | None, passages: int | None) -> DocumentOut:
+def _document_out(doc: Document, trust: TrustRecord | None, passages: int | None, seal: Seal | None = None) -> DocumentOut:
+    digest = content_sha256(doc.text)
     return DocumentOut(
         id=doc.id,
         title=doc.title,
         text=doc.text,
         metadata=doc.metadata,
         trust_level=effective_trust(doc, trust),
-        content_sha256=content_sha256(doc.text),
+        content_sha256=digest,
+        citation_version=seal.version(seal.document(doc.id), digest) if seal else "",
         chunk_count=passages,
     )
 
@@ -281,13 +284,15 @@ def list_documents(
     trust_records = getattr(container.document_store, "trust_records", None)
     trust = trust_records() if trust_records is not None else {}
     passages = Counter(doc_id for doc_id, _ in container.retrieval_engine.get_chunk_records())
+    index_secret = getattr(container.document_store, "index_secret", None)
+    seal = Seal(index_secret()) if index_secret is not None else None
     auth_enabled = get_auth().require_auth()
     if not auth_enabled:
-        return [_document_out(doc, trust.get(doc.id), passages.get(doc.id)) for doc in docs]
+        return [_document_out(doc, trust.get(doc.id), passages.get(doc.id), seal) for doc in docs]
 
     scopes = getattr(request.state, "scopes", [])
     if "admin" in scopes:
-        return [_document_out(doc, trust.get(doc.id), passages.get(doc.id)) for doc in docs]
+        return [_document_out(doc, trust.get(doc.id), passages.get(doc.id), seal) for doc in docs]
 
     default_public, _ = resolve_acl_defaults(auth_enabled)
     enforcer = get_acl_enforcer(default_public=default_public)
@@ -304,7 +309,7 @@ def list_documents(
             allowed_docs = [
                 doc for doc in allowed_docs if container.document_store.get(doc.id) is not None
             ]
-    return [_document_out(doc, trust.get(doc.id), passages.get(doc.id)) for doc in allowed_docs]
+    return [_document_out(doc, trust.get(doc.id), passages.get(doc.id), seal) for doc in allowed_docs]
 
 
 @router.get("/unread", response_model=list[str])

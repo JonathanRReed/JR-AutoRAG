@@ -84,6 +84,7 @@ def _verify(body: dict[str, Any]) -> list[str]:
         elif actual := check.get("actual") or check.get("now", {}).get("actual"):
             words = [actual["text"]] if actual.get("text") else []
             lines.append(_block("\n".join([f"{place_in_words({**check, **check.get('now', {}), **actual})}  [{actual['citation']}]", *words])))
+        lines += [_block(f"Left out: {gap['text']}" + (" [...]" if gap.get("cut") else "")) for gap in check.get("left_out", [])]
         lines += [_block(f"The same text also stands in {one_line(one['title'])}, which is another document.")
                   for one in check.get("same_text_in", [])]
     return [*lines, "", "All found." if body["all_found"] else "Not all found.", body["meaning"]]

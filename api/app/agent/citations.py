@@ -1,5 +1,7 @@
 """Short citation ids: which index, which document, which version of its text, and from where to where.
 
+All names are made with a secret of the index. Without it nobody can test whether a guessed text gives the same letters.
+
 ``k3fa7q2m9x4t6b8c2d5e-1a4-9c``: four letters name the index, eight the document, six the version of the text, two are a
 check against typing errors. Then the start and the length. Nothing is stored for them, so they need no upkeep.
 """
@@ -7,6 +9,7 @@ check against typing errors. Then the start and the length. Nothing is stored fo
 from __future__ import annotations
 
 import hashlib
+import hmac
 import re
 from typing import NamedTuple
 
@@ -34,16 +37,31 @@ def _short(text: str, letters: int) -> str:
     return "".join(_LETTERS[(number >> 5 * place) & 31] for place in reversed(range(letters)))
 
 
-def index_name(index_id: str) -> str:
-    return _short(index_id, _INDEX)
+def version_name(version: str) -> str:
+    return _short(version, _VERSION)
 
 
-def document_name(document_id: str) -> str:
-    return _short(document_id, _DOCUMENT)
+class Seal:
+    """Gives the names and versions that may be shown. The secret itself never leaves this object."""
 
+    def __init__(self, secret: bytes) -> None:
+        self._secret = secret
+        self.index = _short(self.of("index"), _INDEX)
 
-def version_name(text_sha256: str) -> str:
-    return _short(text_sha256, _VERSION)
+    def __repr__(self) -> str:
+        return "Seal()"
+
+    def of(self, *parts: str) -> str:
+        """64 letters that only this index can make from these parts."""
+        text = "".join(f"{len(part)}:{part}" for part in parts)
+        return hmac.new(self._secret, text.encode("utf-8", "surrogatepass"), hashlib.sha256).hexdigest()
+
+    def document(self, document_id: str) -> str:
+        return _short(self.of("document", document_id), _DOCUMENT)
+
+    def version(self, document: str, text_sha256: str) -> str:
+        """The version of one document, by its name here. The same text in another document has another version."""
+        return self.of("text", document, text_sha256)
 
 
 def _base36(number: int) -> str:

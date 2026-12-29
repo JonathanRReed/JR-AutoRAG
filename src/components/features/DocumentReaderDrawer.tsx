@@ -71,8 +71,8 @@ export function DocumentReaderDrawer({
     const docDigest = doc?.content_sha256 ?? "";
 
     const cited = useMemo(
-        () => (doc && citedPlace ? splitAtPlace(doc.text, doc.content_sha256, citedPlace) : null),
-        [doc?.text, docDigest, citedPlace],
+        () => (doc && citedPlace ? splitAtPlace(doc.text, doc.citation_version, citedPlace) : null),
+        [doc?.text, doc?.citation_version, citedPlace],
     );
     const citedRef = useRef<HTMLElement>(null);
     useEffect(() => citedRef.current?.scrollIntoView({ block: "center" }), [cited]);

@@ -8,6 +8,7 @@ import pytest
 from agent_index import agent, folder, no_network  # noqa: F401
 
 from app.agent.contract import FOUND, NOTHING
+from app.agent.show import as_text
 
 LEASE = "The tenant pays 900 euros. The Tenant shall pay all costs of repair."
 
@@ -88,7 +89,7 @@ def test_marks_inside_a_quote_belong_to_it(agent, put):  # noqa: F811
 ])
 def test_a_quote_does_not_begin_or_end_inside_a_word_or_a_number(agent, put, text, quote):  # noqa: F811
     citation = put("one.txt", text)
-    assert agent.ask("verify", citation=citation, quote=quote)["checks"][0]["status"] == "not_found"
+    assert agent.ask("verify", citation=citation, quote=quote)["checks"][0]["status"] == "cut_short"
     assert agent.ask("verify", citation=citation, quote=text)["checks"][0]["status"] == "exact"
 
 
@@ -113,7 +114,13 @@ def test_every_id_and_every_quote_counts(agent, put):  # noqa: F811
     ('> "a b" [{0}]', [("a b", 0, True)]),
     ('"a b"\n\n[{0}]', [("a b", None, True), (None, 0, True)]),
     ('He said "a b [{0}].', [('"a b', 0, False)]),
-    ("'a b' [{0}]", [(None, 0, True)]),
+    ("'a b' [{0}]", [(None, 0, True), ("'a b'", None, False)]),
+    ('"a b"[^1] and *c*\n\n[^1]: {0}', [("a b", 0, True), ("*c*", None, False)]),
+    ('"a b" [{0}] and `c`', [("a b", 0, True), ("`c`", None, False)]),
+    ('> a b [{0}] c', [("a b", 0, True), ("c", None, False)]),
+    ('> a b [{0}]\nc', [("a b", 0, True), ("c", None, False)]),
+    ('> a b [{0}]\n- c', [("a b", 0, True)]),
+    ('"a b" [{0}] and ″c″', [("a b", 0, True), ("″c″", None, False)]),
 ])
 def test_which_id_belongs_to_which_quote(answer, wanted):
     from app.agent.quotes import pairs_in
@@ -125,7 +132,8 @@ def test_which_id_belongs_to_which_quote(answer, wanted):
 def test_an_answer_of_any_shape_is_answered_soon(agent):  # noqa: F811
     one = "k3fa7q2m9x4t6b8c2d5e-1a4-9c"
     began = time.monotonic()
-    for answer in ('"a ' * 5000 + f"[{one}] " * 1000, f"[{one}]" * 2000 + '"', ">a\n" * 5000 + "1a" * 5000 + "-" * 5000):
+    for answer in ('"a ' * 5000 + f"[{one}] " * 1000, f"[{one}]" * 2000 + '"', ">a\n" * 5000 + "1a" * 5000 + "-" * 5000,
+                   '"' * 20_000 + "`" * 20_000, f'"a"[^1]\n\n[^1]: "b" [{one}]\n' * 3000):
         assert agent.ask("verify", answer=answer).get("all_found") is not True
     assert agent.ask("verify", answer='"a" ' * 3000 + f"[{one}]" * 3000)["error"]["code"] == "answer_too_long"
     assert time.monotonic() - began < 15
@@ -142,15 +150,17 @@ def test_a_quote_has_to_stand_at_the_cited_place(agent):  # noqa: F811
     assert again["all_found"]
 
 
-def test_only_an_ellipsis_stands_for_left_out_words(agent, put):  # noqa: F811
+def test_a_quote_with_an_ellipsis_is_not_found_and_the_left_out_words_are_shown(agent, put):  # noqa: F811
     citation = put("one.txt", "The buyer may withdraw within ten days. After that the price is due in full.")
 
     def status(quote):
         check = agent.ask("verify", citation=citation, quote=quote)["checks"][0]
-        return check["status"], check.get("differences")
+        return check["status"], [gap["text"].strip() for gap in check.get("left_out", [])]
 
-    assert status("The buyer may withdraw … the price is due") == ("same_words", ["left_out_words"])
-    assert status("The buyer may withdraw [...] the price is due") == ("same_words", ["left_out_words"])
+    assert status("The buyer may withdraw … the price is due") == ("with_gap", ["within ten days. After that"])
+    assert status("The buyer may withdraw [...] the price is due") == ("with_gap", ["within ten days. After that"])
+    shown = as_text(json.loads(agent.raw("verify", citation=citation, quote="The buyer may withdraw … the price is due")[1]))
+    assert "with gap: " in shown and "Left out: within ten days. After that" in shown
     assert status("the price is due … The buyer may withdraw")[0] == "not_found"
     assert status("The buyer may withdraw … the price is low")[0] == "not_found"
     assert status("The buyer may withdraw the price is due")[0] == "not_found"
@@ -195,8 +205,6 @@ def test_a_long_quote_on_a_text_that_repeats_itself_is_answered_soon(agent, put)
 
 
 def test_the_text_form_shows_the_same_decision(agent, put):  # noqa: F811
-    from app.agent.show import as_text
-
     citation = put("one.txt", "The parties’ agreement ends.")
     shown = as_text(json.loads(agent.raw("verify", citation=citation, quote="The parties' agreement ends")[1]))
     assert "same words (quotation marks): The parties' agreement ends" in shown and "The parties’ agreement ends" in shown

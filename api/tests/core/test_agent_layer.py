@@ -268,14 +268,15 @@ def test_a_changed_document_is_said_and_the_quote_looked_up_again(agent, folder)
 def test_cite(agent):  # noqa: F811
     citation = agent.ask("find", words="notice period")["results"][0]["citation"]
     plain = agent.ask("cite", citation=citation)
-    assert plain["line"] == "Büro Süd/Mietvertrag Müller.pdf, page 2 (printed 11)"
+    assert plain["line"] == f"Büro Süd/Mietvertrag Müller.pdf, page 2 (printed 11) [{citation}]"
     assert plain["link"].startswith(f"http://localhost:3000/?document={plain['document_id']}&start=")
-    assert agent.ask("cite", citation=citation, style="markdown")["line"] == f"[{plain['line']}]({plain['link']})"
+    assert agent.ask("cite", citation=citation, style="markdown")["line"] == (
+        f"[Büro Süd/Mietvertrag Müller.pdf, page 2 (printed 11)]({plain['link']}) [{citation}]")
     assert "“The tenant may end the lease" in agent.ask("cite", citation=citation, style="footnote")["line"]
     long = search(agent, "notice period lease")["results"][0]["citation"]
-    assert agent.ask("cite", citation=long)["line"] == "Büro Süd/Mietvertrag Müller.pdf, pages 1 to 3 (printed i to 12)"
+    assert agent.ask("cite", citation=long)["line"] == f"Büro Süd/Mietvertrag Müller.pdf, pages 1 to 3 (printed i to 12) [{long}]"
     slide = agent.ask("find", words="Übergabe")["results"][0]["citation"]
-    assert agent.ask("cite", citation=slide)["line"] == "Plan.pptx, slide 2"
+    assert agent.ask("cite", citation=slide)["line"] == f"Plan.pptx, slide 2 [{slide}]"
 
 
 def everything_an_agent_can_get(agent, citation, title):  # noqa: F811
@@ -294,8 +295,9 @@ def test_a_withheld_document_never_appears_not_even_through_a_saved_citation(age
     (desk / "kiosk.txt").write_text(DIRECTED_TEXT)
     agent.ask("index", paths=[str(desk)])
     document = agent.document("kiosk")
-    citation = str(citations.Citation(agent.layer.index, citations.document_name(document.id),
-                                      citations.version_name(agent.container.retrieval_engine.compute_content_hash(document.text)), 0, 40))
+    seal = citations.Seal(agent.container.document_store.index_secret())
+    version = seal.version(seal.document(document.id), agent.container.retrieval_engine.compute_content_hash(document.text))
+    citation = str(citations.Citation(agent.layer.index, seal.document(document.id), citations.version_name(version), 0, 40))
     got = everything_an_agent_can_get(agent, citation, "kiosk.txt")
     assert not any(FLAG_MARKER in text or "kiosk.txt" in text.replace('called \'kiosk.txt\'', "").replace('search \\"kiosk.txt', "")
                    for _, text in got)

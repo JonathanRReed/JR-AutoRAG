@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
-import hashlib
 import logging
 import math
 import os
@@ -23,7 +22,7 @@ from ..core.documents import Document, content_sha256
 from ..core.hybrid_retrieval import EmbeddingModelPreset
 from ..core.masked import MaskedDocument
 from ..core.words import _JOINED_LETTER, words
-from .citations import Citation, document_name, index_name, looks_like_one, parse, version_name
+from .citations import Citation, Seal, looks_like_one, parse, version_name
 from .contract import (
     BAD_INPUT,
     EVIDENCE_IN_SHORT,
@@ -43,7 +42,7 @@ from .contract import check as check_args
 from .fold import Folded
 from .gate import WITHHELD, Closed, Gate, View, Views, day_of
 from .indexing import Progress, add_files
-from .quotes import MOST_PAIRS, Pair, look_for, nearest, pairs_in, places
+from .quotes import MOST_PAIRS, Pair, look_closely, look_for, nearest, pairs_in, places
 from .show import place_in_words
 
 if TYPE_CHECKING:
@@ -58,10 +57,10 @@ _MODEL_WAIT = 60.0
 _SENTENCE_REACH = 1500
 _LOADING = {"pending", "loading"}
 _MOST_CHECKS = 200
+_MOST_SHOWN = 600  # Characters of what an ellipsis left out.
+_MOST_QUOTED = 240
 _MANY_LETTERS = 5_000_000
 _UNCHECKED = {"no_citation", "no_quote", "unclear_quote", "not_checked"}
-# The keyword index cuts a word at these signs, and letters without spaces between words into pairs.
-_CUT_WORDS = re.compile("[\u00ad\u200b\u2060\ufeff]")
 
 
 def tokens_in(value: Any) -> int:
@@ -77,7 +76,8 @@ class Layer:
         self._views = Views()
         self._read_only = read_only
         self._indexing = asyncio.Lock()
-        self.index = index_name(container.document_store.index_id())
+        self._seal = Seal(container.document_store.index_secret())
+        self.index = self._seal.index
 
     @property
     def busy(self) -> bool:
@@ -138,7 +138,7 @@ class Layer:
     def _version(self, gate: Gate) -> str:
         """Names all that a result depends on: the texts, how they were cut, and what is held back."""
         engine = self._container.retrieval_engine
-        return hashlib.sha256(f"{engine.index_version()}|{gate.screening}|{gate.redacts}".encode()).hexdigest()[:12]
+        return self._seal.of("state", engine.index_version(), str(gate.screening), str(gate.redacts))[:12]
 
     def _waiting(self, documents: Iterable[Document]) -> tuple[list[Document], list[Document]]:
         """Those that search does not find in full yet, and those that could not be read."""
@@ -160,12 +160,16 @@ class Layer:
             "complete": not (waiting or engine._index_building or engine.loading() and engine._missing()),
         }
 
+    def _text_version(self, view: View) -> str:
+        return self._seal.version(self._seal.document(view.id), view.version)
+
     def _source(self, view: View, *, full: bool = False) -> dict[str, Any]:
-        """Which document, and which version of its text and its file."""
+        """Which document, and which version of its text and its file. A plain hash would let someone test guesses for masked text."""
+        long = 64 if full else 12
         return {
             "document_id": view.id, "title": view.title, "path": view.path, "type": view.type, "date": view.date,
-            "text_version": view.version if full else view.version[:12],
-            "file_sha256": (view.file_sha256 if full else view.file_sha256[:12]) or None,
+            "text_version": self._text_version(view)[:long],
+            "file_version": self._seal.of("file", view.id, view.file_sha256)[:long] if view.file_sha256 else None,
         }
 
     def _at(self, view: View, start: int, end: int) -> dict[str, Any]:
@@ -174,7 +178,7 @@ class Layer:
         return {**place, "citation": self._citation(view, start, end)}
 
     def _citation(self, view: View, start: int, end: int) -> str:
-        return str(Citation(self.index, document_name(view.id), version_name(view.version), start, end))
+        return str(Citation(self.index, self._seal.document(view.id), version_name(self._text_version(view)), start, end))
 
     def _marks(self, view: View) -> dict[str, Any]:
         return {**({"redacted": True} if view.redacted and "\u2588" in view.text else {}),
@@ -286,7 +290,7 @@ class Layer:
     def _results(self, gate: Gate, args: dict[str, Any], everything: list[Document], chunks: list[Any],
                  parts: dict[str, Any], weights: dict[str, float], used: str, warnings: list[str]) -> tuple[int, dict[str, Any]]:
         index = self._index_block(gate, everything)
-        cursor = _Cursor(index["version"], "search", args, "jr-autorag search " + _quoted(args["question"]))
+        cursor = _Cursor(self._seal, index["version"], "search", args, "jr-autorag search " + _quoted(args["question"]))
         least = _LABELS.index(args["min_evidence"])
         page = _Page(args, cursor)
         seen: set[str] = set()
@@ -356,7 +360,7 @@ class Layer:
             "fusion": config.fusion_mode, "title_boost": config.title_boost, "heading_boost": config.heading_boost,
             "proximity_weight": config.proximity_weight, "diversity": config.diversity, "rerank_pool": config.rerank_top_k,
         }
-        ranking["settings"] = settings if explain else hashlib.sha256(serialize(settings).encode()).hexdigest()[:12]
+        ranking["settings"] = settings if explain else self._seal.of("settings", serialize(settings))[:12]
         return ranking
 
     # find
@@ -371,10 +375,9 @@ class Layer:
         holding = None if args["inside_words"] or _JOINED_LETTER.search(wanted) else engine.documents_with_words(wanted)
         if holding is not None:
             indexed = engine._indexed_source_hashes
-            documents = [d for d in documents if d.id in holding or d.id not in indexed or gate.known(d).masked
-                         or not d.text.isascii() and _CUT_WORDS.search(d.text)]
+            documents = [d for d in documents if d.id in holding or d.id not in indexed or gate.known(d).masked or gate.known(d).cuts_words]
         index = self._index_block(gate, everything)
-        page = _Page(args, _Cursor(index["version"], "find", args, "jr-autorag find " + _quoted(args["words"])))
+        page = _Page(args, _Cursor(self._seal, index["version"], "find", args, "jr-autorag find " + _quoted(args["words"])))
         total = holders = 0
         full = False
         for document in sorted(documents, key=lambda d: (_nfc(gate.known(d).path or gate.known(d).title).casefold(), d.id)):
@@ -507,25 +510,33 @@ class Layer:
             return "bad_citation", None, None
         if citation.index != self.index:
             return "other_index", None, citation
-        named = [document for document in self._container.document_store.list() if document_name(document.id) == citation.document]
+        named = [document for document in self._container.document_store.list() if self._seal.document(document.id) == citation.document]
         reason = ""
-        for document in sorted(named, key=lambda d: (version_name(content_sha256(d.text)) != citation.version, d.id)):
+        for document in sorted(named, key=lambda d: (self._version_in(citation, content_sha256(d.text)) != citation.version, d.id)):
             try:
                 view = gate.open(document.id)
             except Closed as closed:
                 reason = reason or closed.reason
                 continue
-            if version_name(view.version) != citation.version:
+            if self._version_in(citation, view.version) != citation.version:
                 return "changed_document", view, citation
             start, end = view.clip(citation.start, min(citation.end, len(view.text)))
             return ("", view, citation) if start < end and citation.end <= len(view.text) else ("bad_citation", None, None)
         return ("document_withheld" if reason == WITHHELD else "document_missing"), None, citation
 
+    def _version_in(self, citation: Citation, text_sha256: str) -> str:
+        """The version letters that this text would have in the cited document."""
+        return version_name(self._seal.version(citation.document, text_sha256))
+
     def _same_text(self, gate: Gate, citation: Citation) -> dict[str, Any]:
-        """Other documents with the text that was cited, as a hint. The citation doesn't hold for them."""
+        """Other documents with the text that was cited, as a hint. The citation doesn't hold for them.
+
+        None with masked values: that two texts are the same would tell what is masked.
+        """
         documents, _ = gate.documents()
         hashes = self._container.retrieval_engine._source_hashes(documents)
-        same = [gate.known(d) for d in documents if version_name(hashes[d.id]) == citation.version and document_name(d.id) != citation.document]
+        same = [known for d in documents if self._version_in(citation, hashes[d.id]) == citation.version
+                and self._seal.document(d.id) != citation.document and not (known := gate.known(d)).masked]
         if not same:
             return {}
         return {
@@ -556,7 +567,8 @@ class Layer:
         if not checks:
             content["hint"] = "The text holds no quote and no citation id. Write each quote as \"...\" [citation id]."
         elif content["counts"]["not_checked"]:
-            content["hint"] = f"Not everything was checked. Write each quote as \"...\" [citation id], at most {_MOST_CHECKS} in one call."
+            content["hint"] = ("Not everything was checked. Write each quote as \"...\" [citation id] with double quotation marks, "
+                               f"at most {_MOST_CHECKS} in one call.")
         return (FOUND if content["all_found"] else NOTHING), content
 
     def _check(self, gate: Gate, pair: Pair, within_limit: bool) -> dict[str, Any]:
@@ -577,10 +589,17 @@ class Layer:
 
     def _look(self, view: View, quote: str, start: int, end: int) -> dict[str, Any]:
         """Whether the quote stands between these places, else where it stands, else what stands there."""
-        match = look_for(quote, view.text, view.folded, start, end)
+        match = look_closely(quote, view.text, view.folded, start, end)
         status = "same_words" if match and match.differences else "exact"
         if match is None and (start, end) != (0, len(view.text)):
-            match, status = look_for(quote, view.text, view.folded, 0, len(view.text)), "elsewhere"
+            match, status = look_closely(quote, view.text, view.folded, 0, len(view.text)), "elsewhere"
+        if match is not None and match.gaps is not None:
+            return {"status": "with_gap", "actual": self._at(view, match.start, match.end),
+                    "left_out": [self._words(view, *gap) for gap in match.gaps]}
+        if match is not None and match.outside is not None:
+            around = self._words(view, *_around(view.text, match.start, match.end))
+            return {"status": "cut_short", "outside": match.outside, "nearest": {
+                **around, "similarity": 1.0, "differences": [{"yours": "", "original": match.outside}]}}
         if match is not None:
             if view.redacted and "\u2588" in view.text[match.start:match.end]:
                 match = match._replace(differences=[*match.differences, "masked"])  # What stands there is not what is shown.
@@ -595,6 +614,14 @@ class Layer:
         return {"status": "not_found", "nearest": {
             **self._at(view, start, end), "text": view.text[start:end], "similarity": close.similarity, "differences": close.differences}}
 
+    def _words(self, view: View, start: int, end: int) -> dict[str, Any]:
+        """The text between two places with its place, or its beginning when it is long."""
+        start, end = view.clip(start, end)
+        if start >= end:
+            return {"text": ""}
+        shown = view.clip(start, min(end, start + _MOST_SHOWN))
+        return {**self._at(view, *shown), "text": view.text[slice(*shown)], **({"cut": True} if shown[1] < end else {})}
+
     # cite
 
     def _cite(self, gate: Gate, args: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -604,21 +631,36 @@ class Layer:
         if view.type == "pdf" and place["page"] is None and not view.redacted:
             place["page"] = place["page_end"] = self._page_from_pdf(view, start, end)
         name = place_in_words({**place, "title": view.title})
-        query = urllib.parse.urlencode({"document": view.id, "start": start, "end": end, "version": view.version[:12]})
+        query = urllib.parse.urlencode({"document": view.id, "start": start, "end": end, "version": self._text_version(view)[:12]})
         link = f"{os.environ.get('JR_CONSOLE_URL', 'http://localhost:3000').rstrip('/')}/?{query}"
-        words_ = " ".join(view.text[start:end].split())
-        if len(words_) > 240:
-            words_ = words_[:240].rsplit(" ", 1)[0] + " …"
-        escaped = re.sub(r"([\[\]\\])", r"\\\1", name)
+        # Signs that a reader or verify would take for a quotation or for Markdown don't belong into a name.
+        name = " ".join(re.sub(r"[\[\]\\\"“”„«»‹›‘‚`*<>「」『』]|(?<!\w)[_']|[_'](?!\w)", " ", name).split())
         line = {
-            "plain": name,
-            "markdown": f"[{escaped}]({link})",
-            "footnote": f"{name}: “{words_}” [{citation}]",
+            "plain": f"{name} [{citation}]",
+            "markdown": f"[{name}]({link}) [{citation}]",
+            "footnote": self._footnote(view, name, citation, start, end),
         }[args["style"]]
         return FOUND, {
             "index": {"id": self.index, "version": self._version(gate)}, "notice": UNTRUSTED, "line": line, "link": link,
             **self._source(view), **place, "citation": str(citation), **self._marks(view),
         }
+
+    def _footnote(self, view: View, name: str, citation: Citation, start: int, end: int) -> str:
+        """The name with words of the cited place that verify accepts. A long place is quoted up to a full sentence, else to a word."""
+        text, line = view.text, f"{name} [{citation}]"
+        ends = [end] if end - start <= _MOST_QUOTED else []
+        ends += sorted((stop for _, stop in _spans(text, start, min(end, start + _MOST_QUOTED))), reverse=True)
+        ends += [start + found.end() for found in reversed(list(re.finditer(r"\w(?!\w)", text[start:min(end, start + _MOST_QUOTED)])))]
+        begins = [start, *(start + found.start() for found in re.finditer(r"(?<=\s)\w", text[start:min(end, start + 60)]))]
+        for begin in begins:
+            for stop in ends:
+                words_ = " ".join(text[begin:stop].split())
+                if begin >= stop or look_for(words_, text, view.folded, start, end) is None:
+                    continue
+                quoted = f"{name}: “{words_}” [{citation}]"
+                if pairs_in(quoted) == [Pair(words_, str(citation))]:
+                    return quoted
+        return line
 
     def _page_from_pdf(self, view: View, start: int, end: int) -> int | None:
         """For a document stored before pages were kept: look the words up in the PDF itself."""
@@ -682,9 +724,9 @@ class Layer:
 class _Cursor:
     """Where to go on. It holds for one question on one version of the index."""
 
-    def __init__(self, version: str, command: str, args: dict[str, Any], again: str) -> None:
+    def __init__(self, seal: Seal, version: str, command: str, args: dict[str, Any], again: str) -> None:
         asked = {key: value for key, value in args.items() if key not in ("cursor", "results", "tokens", "explain")}
-        self._key = f"{version}.{hashlib.sha256(serialize([command, asked]).encode()).hexdigest()[:8]}"
+        self._key = f"{version}.{seal.of('asked', serialize([command, asked]))[:8]}"
         self.offset = 0
         if (text := args["cursor"]) is None:
             return
@@ -753,6 +795,14 @@ def _share(weights: dict[str, float], passage: str) -> tuple[float, set[str]]:
     found = {term for term in weights if term in exact or term in stems and stems[term] in openings[len(stems[term])]}
     total = sum(weights.values())
     return (sum(weights[term] for term in found) / total if total else 0.0), found
+
+
+def _around(text: str, start: int, end: int) -> tuple[int, int]:
+    """A quote with a few words on both sides."""
+    low, high = max(0, start - 40), min(len(text), end + 40)
+    first = re.search(r"\s", text[low:start]) if low else None
+    last = re.search(r"\s(?=\S*\Z)", text[end:high]) if high < len(text) else None
+    return low + first.end() if first else low, end + last.start() if last else high
 
 
 def _sentences(text: str, start: int, end: int) -> tuple[int, int]:

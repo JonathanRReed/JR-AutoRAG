@@ -11,8 +11,8 @@ export function citedPlaceIn(search: string): CitedPlace | null {
 }
 
 /** The text before, in and after the place, or null when the document has other text by now. */
-export function splitAtPlace(text: string, sha256: string | null | undefined, place: CitedPlace): [string, string, string] | null {
-  if (place.version && sha256 && !sha256.startsWith(place.version)) return null;
+export function splitAtPlace(text: string, version: string | null | undefined, place: CitedPlace): [string, string, string] | null {
+  if (place.version && version && !version.startsWith(place.version)) return null;
   let unit = 0;
   let from = -1;
   for (let character = 0; character < place.end; character++) {

@@ -305,6 +305,7 @@ export type DocumentOut = {
     metadata: Record<string, string>;
     trust_level?: TrustLevel;
     content_sha256?: string;
+    citation_version?: string;
     created_at?: string;
     chunk_count?: number | null;
     processing_status?: string;

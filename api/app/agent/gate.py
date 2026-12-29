@@ -36,6 +36,7 @@ MISSING, WITHHELD = "missing", "withheld"
 # Stands for each letter that is not from the document itself. No quote and no search can match it.
 _NOT_ORIGINAL = "\0"
 _MOST_VIEWS = 512
+_CUT_WORDS = re.compile("[\u00ad\u200b\u2060\ufeff]|[^\\W_][-\u2010\u2011,.]\\s*\n")
 _SAVED = re.compile(r"(?P<path>.*), saved (?P<day>\d{4}-\d{2}-\d{2}) [\d:]+", re.DOTALL)
 
 
@@ -144,6 +145,7 @@ class _Known:
     places: Places | None
     labels: dict[int, str]
     masked: MaskedDocument | None  # Only when some letter is masked, in the text or in the title.
+    cuts_words: bool  # The keyword index holds only the halves of some word or number in it.
 
 
 def _known(document: Document, redact: bool) -> _Known:
@@ -164,7 +166,7 @@ def _known(document: Document, redact: bool) -> _Known:
         if text != document.text or names[0] != document.title:
             masked = MaskedDocument(content_sha256(document.text), names[0], text)
     title, path, kind = (without_controls(name) for name in names)
-    return _Known(document, title, path, kind, places, labels, masked)
+    return _Known(document, title, path, kind, places, labels, masked, _CUT_WORDS.search(document.text) is not None)
 
 
 def _view(known: _Known, trust: str, redact: bool) -> View:

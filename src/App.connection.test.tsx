@@ -2977,7 +2977,7 @@ describe("a citation link", () => {
   const open = async (query: string) => {
     storeSessionKey(GOOD_KEY);
     serverA.docs = [{
-      id: "lease", title: "Lease.pdf", text: "Ä 🚢. The rent is 900 euros.", content_sha256: "abc123",
+      id: "lease", title: "Lease.pdf", text: "Ä 🚢. The rent is 900 euros.", citation_version: "abc123",
       metadata: { filename: "Lease.pdf", processing_status: "ready" },
     }];
     window.history.replaceState(null, "", `/${query}`);
