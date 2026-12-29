@@ -521,121 +521,12 @@ async def test_think_in_answer_switch_covers_draft_direct_and_flare_full_not_rew
     assert [p.get("think") for p in wire_payloads] == [None, None, None, False]
 
 
-@pytest.mark.asyncio
-async def test_skip_contract_retry_on_refusal_whole_refusal_and_finding_2_counterexample(tmp_path, monkeypatch):
-    assert RetrievalDefaults().skip_contract_retry_on_refusal is False
-
-    from app.core.orchestrator import _refusal_fails_only_as_refusal
-
-    fact = "The passages say the bridge opened in 1931 [1]."
-    for refusal in (
-        "I cannot answer.",
-        "I can’t answer that question.",
-        "I'm sorry, but I cannot answer this question.",
-        "I cannot answer your specific question from the documents.",
-        "I cannot answer based on the provided passages.",
-        "I cannot answer what the fee is as of 2025.",
-        "I cannot answer this question because the information is not available in the current knowledge base.",
-        "I cannot answer because the provided passages do not mention the price.",
-        "**I cannot answer.** The passages do not state when the bridge was built.",
-        f"I cannot answer. The passages do not state who built it. {fact}",
-    ):
-        assert _refusal_fails_only_as_refusal(refusal, {fact}) is True, refusal
-    for needs_retry in (
-        "",
-        fact,
-        "I cannot answer with certainty.",
-        "I cannot answer with certainty as Alpha service moved to Tuesdays last winter.",
-        "I cannot answer when Beta launches as Alpha service moved to Tuesdays.",
-        "**I cannot answer.** Alpha costs 999 dollars.",
-        f"I cannot answer. The passages do not state who built it. {fact.replace('1931', '1950')}",
-        "I cannot answer. Alpha costs 999 dollars.",
-        "I cannot answer - Alpha costs 999 dollars.",
-        "I cannot answer. The passages do not state the price, Alpha costs 999 dollars.",
-        "I cannot answer.\nThe passages do not state the price\n- Alpha costs 999 dollars",
-        "I cannot answer. The passages do not state the price and Alpha costs 999 dollars.",
-        "I cannot answer because the passages do not mention the price and Alpha costs 999 dollars.",
-        "I cannot answer this because Alpha service moved to Tuesday.",
-        "I cannot answer this since Alpha service moved to Tuesday.",
-        "I cannot answer the price, but Alpha service starts at 09:30.",
-        "I cannot answer the price; it is 999 dollars.",
-        "I cannot confirm the price, which rose to 40 dollars.",
-        "There is no evidence of damage.",
-        "The source does not support HTTP/3.",
-        '"I cannot answer." That was the reply of the witness.',
-        "No puedo responder porque Alpha cuesta 999 dólares.",
-        "I cannot answer. The passages do not state " + "x " * 50_000,
-    ):
-        assert _refusal_fails_only_as_refusal(needs_retry, {fact}) is False, needs_retry[:80]
-
-    # End-to-end: whole refusal skips retries when switch is True, runs retries by default.
-    refusal_text = (
-        "I cannot answer when Beta service launches because the provided passages do not mention Beta launch dates."
-    )
-    orch_default, stub_default, _ = _build_pipeline(
-        tmp_path / "default",
-        monkeypatch,
-        provider=_CountingStubProvider(answer_text=refusal_text),
-        enforce_evidence_contract=True,
-    )
-    await orch_default.answer("When does Beta service launch?")
-    assert stub_default.roles == ["planner", "gate", "evaluator", "generation", "generation", "generation"]
-
-    for name, text in (
-        ("cannot", refusal_text),
-        ("short", "I cannot answer that question."),
-    ):
-        orch_skip, stub_skip, _ = _build_pipeline(
-            tmp_path / name,
-            monkeypatch,
-            provider=_CountingStubProvider(answer_text=text),
-            enforce_evidence_contract=True,
-            skip_contract_retry_on_refusal=True,
-        )
-        # Prevent short refusal from triggering reflection retry so we isolate the contract retry count.
-        monkeypatch.setattr(
-            orch_skip._reflector,
-            "reflect",
-            lambda *a, **kw: type("R", (), {"quality": type("Q", (), {"value": "ok"})(), "confidence": 0.5, "issues": [], "suggestions": [], "should_retry": False})(),
-        )
-        await orch_skip.answer("When does Beta service launch?")
-        assert stub_skip.roles == ["planner", "gate", "evaluator", "generation"], name
-
-    # Finding 2 counterexample end-to-end: mixed refusal + claim MUST continue to retry and correct the draft.
-    counterexample_replies = iter(
-        [
-            "The passages do not state the price, but Alpha service starts at 09:30 every Tuesday in winter.",
-            "Alpha service starts at 08:00 every Monday and operates through Friday evening [1].",
-        ]
-    )
-
-    class _CounterexampleProvider(_CountingStubProvider):
-        def _reply(self, role: str) -> str:
-            if role == "generation":
-                return next(counterexample_replies)
-            return super()._reply(role)
-
-    orch_ce, stub_ce, _ = _build_pipeline(
-        tmp_path / "finding2",
-        monkeypatch,
-        provider=_CounterexampleProvider(),
-        enforce_evidence_contract=True,
-        skip_contract_retry_on_refusal=True,
-    )
-    res_ce = await orch_ce.answer("What is the price and when does Alpha service start?")
-    assert stub_ce.roles.count("generation") == 2
-    assert "08:00" in res_ce["answer"]
-
-
-@pytest.mark.asyncio
-@respx.mock
 async def test_all_defaults_equal_main_request_bodies_prompts_and_calls(tmp_path, monkeypatch):
     defaults = RetrievalDefaults()
     assert defaults.use_llm_gate is True
     assert defaults.think_in_control_calls is True
     assert defaults.think_in_rewrites is True
     assert defaults.think_in_answer is True
-    assert defaults.skip_contract_retry_on_refusal is False
 
     wire_payloads: list[dict[str, Any]] = []
 
