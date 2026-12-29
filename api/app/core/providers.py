@@ -27,7 +27,7 @@ from ..schemas.config import (
     is_local_provider_url,
     is_public_provider_url,
 )
-from .ollama_context import fit_messages, model_window
+from .ollama_context import Window, fit_messages, model_window
 from .secrets_vault import get_secrets_vault
 
 DEFAULT_PROVIDER_TIMEOUT = 300.0
@@ -535,24 +535,25 @@ class OllamaProvider(_HTTPProvider):
     def __init__(self, base_url: str, default_model: str | None = None, api_key: str | None = None) -> None:
         super().__init__(base_url, default_model)
         self.api_key = api_key
-        self._windows: dict[str, int] = {}
+
+    async def context_window(self, model: str | None = None) -> Window:
+        async with get_client() as client:
+            return await model_window(client, self.base_url, model or self.default_model or "qwen3.5:4b",
+                                      self._get_headers())
 
     async def _prepare(self, payload: dict[str, Any]) -> None:
         if isinstance(self, OllamaCloudProvider):
             return
         model = payload["model"]
         options = payload.setdefault("options", {})
-        if "num_ctx" not in options:
-            if model not in self._windows:
-                async with get_client() as client:
-                    window = await model_window(client, self.base_url, model, self._get_headers())
-                self._windows.setdefault(model, window)
-            options["num_ctx"] = self._windows[model]
+        window = (Window(options["num_ctx"], "request") if "num_ctx" in options
+                  else await self.context_window(model))
+        options["num_ctx"] = window.tokens
         # Ask servers that support this flag to reject any remaining overflow.
         payload["truncate"] = False
         messages = payload.get("messages", [{"role": "user", "content": payload.get("prompt", "")}])
         try:
-            fitted = fit_messages(messages, options["num_ctx"], options.get("num_predict"))
+            fitted = fit_messages(messages, window.tokens, options.get("num_predict"), window.limit)
         except ValueError as exc:
             raise ProviderError(str(exc)) from exc
         if "messages" in payload:

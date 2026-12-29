@@ -32,6 +32,7 @@ from .pdf_pages import (
     readable_characters,
     text_score,
 )
+from .ollama_context import vision_window
 from .providers import bearer, resolve_provider_api_key
 
 logger = logging.getLogger(__name__)
@@ -360,15 +361,25 @@ class VisionModelOCRProvider(BaseOCRProvider):
             timeout=client_timeout, headers=headers, trust_env=not self.is_local(), follow_redirects=False
         )
         try:
-            response = client.post(
-                self._resolve_chat_endpoint(str(provider.base_url)),
-                json={
-                    "model": model,
+            base = str(provider.base_url).rstrip("/")
+            native = "ollama" in provider.name.lower() and "cloud" not in provider.name.lower() and "ollama.com" not in base
+            if native:
+                base = base.removesuffix("/v1")
+                window = vision_window(client, base, model, client_timeout)
+                remaining = min(client_timeout, session.remaining()) if session else client_timeout
+                if remaining <= 0:
+                    raise TimeoutError("PDF overall timeout reached")
+                response = client.post(f"{base}/api/chat", timeout=remaining, json={
+                    "model": model, "stream": False,
+                    "messages": [{"role": "user", "content": self.PROMPT,
+                                  "images": [content[1]["image_url"].split(",", 1)[1]]}],
+                    "options": {"temperature": 0, "num_ctx": window.tokens},
+                })
+            else:
+                response = client.post(self._resolve_chat_endpoint(base), json={
+                    "model": model, "stream": False, "temperature": 0,
                     "messages": [{"role": "user", "content": content}],
-                    "stream": False,
-                    "temperature": 0,
-                },
-            )
+                })
             response.raise_for_status()
             body = response.json()
         except (httpx.ConnectError, httpx.HTTPStatusError) as exc:
@@ -376,7 +387,8 @@ class VisionModelOCRProvider(BaseOCRProvider):
             raise OCRUnavailable(f"The model did not take the page: {type(exc).__name__}") from exc
         finally:
             client.close()
-        message = ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        reply = body if native else (body.get("choices") or [{}])[0]
+        message = (reply.get("message") or {}).get("content") or ""
         if isinstance(message, list):
             message = "\n".join(str(item.get("text", "")) if isinstance(item, dict) else str(item) for item in message)
         text = str(message).strip()

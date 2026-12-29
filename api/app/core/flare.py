@@ -22,7 +22,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .hybrid_retrieval import HybridRetrievalEngine
     from .providers import LLMProvider
-from .providers import ProviderError
+from .ollama_context import available
+from .providers import OllamaCloudProvider, OllamaProvider, ProviderError
 from .telemetry import PUBLIC_PROVIDER_ERROR_MESSAGE
 from .uncertainty_monitor import (
     UNCERTAINTY_PATTERNS,
@@ -153,7 +154,7 @@ class FLAREGenerator:
         answer_instruction: str | None = None,
         continue_instruction: str | None = None,
         result_filter: Callable[[list], list] | None = None,
-        context_formatter: Callable[[list], str] | None = None,
+        context_formatter: Callable[..., str | tuple[str, list[str]]] | None = None,
         on_token: Callable[[str], None] | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> FLAREResult:
@@ -259,50 +260,59 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                             results = result_filter(list(results or []))
 
                         if results:
-                            step.triggered_retrieval = True
-                            step.retrieved_chunks = [r.chunk_id for r in results]
-                            all_chunk_ids.update(step.retrieved_chunks)
                             retrieval_count += 1
+
+                            def continuation(extra: str) -> list[dict]:
+                                return [
+                                    {"role": "system", "content": system_prompt},
+                                    {"role": "user", "content": (
+                                        f"Context:\n{current_context}\n\n{extra}\n\n"
+                                        f"Question: {query}\n\n"
+                                        f"Continue the answer after: {' '.join(final_answer_parts)}\n"
+                                        f"{continue_instruction}"
+                                    )},
+                                ]
 
                             # Add new context, framed like the main context when
                             # the caller supplies a formatter.
+                            retrieved = [r.chunk_id for r in results]
                             if context_formatter is not None:
-                                new_context = context_formatter(list(results))
+                                if isinstance(provider, OllamaProvider) and not isinstance(provider, OllamaCloudProvider):
+                                    window = await provider.context_window()
+                                    room = available(window.tokens, continuation("")) - 1
+                                    new_context, retrieved = context_formatter(list(results), room=room)
+                                else:
+                                    new_context = context_formatter(list(results))
                             else:
                                 new_context = "\n\n".join([
                                     f"[Additional Context {j+1}]: {r.chunk_text[:500]}"
                                     for j, r in enumerate(results)
                                 ])
 
-                            regen_messages = [
-                                {"role": "system", "content": system_prompt},
-                                {"role": "user", "content": (
-                                    f"Context:\n{current_context}\n\n"
-                                    f"{new_context}\n\n"
-                                    f"Question: {query}\n\n"
-                                    f"Continue the answer after: {' '.join(final_answer_parts)}\n"
-                                    f"{continue_instruction}"
-                                )},
-                            ]
+                            if new_context:
+                                regen_messages = continuation(new_context)
+                                step.triggered_retrieval = True
+                                step.retrieved_chunks = retrieved
+                                all_chunk_ids.update(step.retrieved_chunks)
 
-                            updated_context_tokens = context_tokens | tokenize_evidence_terms(new_context)
+                                updated_context_tokens = context_tokens | tokenize_evidence_terms(new_context)
 
-                            try:
-                                regenerated = await provider.chat(regen_messages)
-                                regen_sentences = self._split_sentences(regenerated)
-                                if regen_sentences:
-                                    sentence = regen_sentences[0]
-                                    signal = self._estimate_confidence(
-                                        sentence, context_tokens=updated_context_tokens
-                                    )
-                                    step.text = sentence
-                                    step.confidence = signal.aggregate
-                                    step.confidence_signal = signal
-                            except Exception:
-                                pass  # Keep original sentence
+                                try:
+                                    regenerated = await provider.chat(regen_messages)
+                                    regen_sentences = self._split_sentences(regenerated)
+                                    if regen_sentences:
+                                        sentence = regen_sentences[0]
+                                        signal = self._estimate_confidence(
+                                            sentence, context_tokens=updated_context_tokens
+                                        )
+                                        step.text = sentence
+                                        step.confidence = signal.aggregate
+                                        step.confidence_signal = signal
+                                except Exception:
+                                    pass  # Keep original sentence
 
-                            current_context = f"{current_context}\n\n{new_context}"
-                            context_tokens = updated_context_tokens
+                                current_context = f"{current_context}\n\n{new_context}"
+                                context_tokens = updated_context_tokens
 
                     except Exception:
                         pass  # Continue with original sentence
@@ -339,7 +349,7 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
         answer_instruction: str | None = None,
         continue_instruction: str | None = None,
         result_filter: Callable[[list], list] | None = None,
-        context_formatter: Callable[[list], str] | None = None,
+        context_formatter: Callable[..., str | tuple[str, list[str]]] | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> FLAREResult:
         """Generate with FLARE and sentence-by-sentence streaming output."""
