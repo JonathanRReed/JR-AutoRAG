@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .evidence_framing import SHOWN_LETTERS, evidence_rule, new_boundary, render_chunk_block
+from .evidence_framing import SHOWN_LETTERS, FramedEvidence, evidence_rule, new_boundary, render_chunk_block
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -192,6 +192,7 @@ Output ONLY the corrected answer text, nothing else."""
         *,
         datamark_unverified: bool = False,
         shown_letters: int = SHOWN_LETTERS,
+        evidence: FramedEvidence | None = None,
     ) -> VerificationResult:
         """Verify citations and attempt LLM-based repair if invalid.
 
@@ -200,7 +201,8 @@ Output ONLY the corrected answer text, nothing else."""
             chunks: Source evidence chunks
             provider: LLM provider for repair attempts
             datamark_unverified: Whether to Spotlighting-datamark unverified chunks
-            shown_letters: How much of each passage the model sees
+            shown_letters: Preview length for standalone checks
+            evidence: The generator's framed passages, when available
 
         Returns:
             VerificationResult with repaired answer if needed
@@ -215,21 +217,17 @@ Output ONLY the corrected answer text, nothing else."""
         for attempt in range(self._max_repair_attempts):
             result.repair_attempts = attempt + 1
 
-            # Sources go inside the same delimited evidence block as the
-            # generator's, with the same rule, because the repaired text
-            # replaces the answer.
-            boundary = new_boundary()
-            chunk_list = render_chunk_block(
-                chunks,
-                boundary,
-                max_chars=shown_letters,
-                datamark_unverified=datamark_unverified,
-            )
+            if evidence is None:
+                boundary = new_boundary()
+                evidence = FramedEvidence(
+                    render_chunk_block(chunks, boundary, max_chars=shown_letters, datamark_unverified=datamark_unverified),
+                    evidence_rule(boundary, datamark_unverified=datamark_unverified),
+                )
 
             invalid_ids = [c.citation_id for c in result.citation_checks if not c.valid]
 
             prompt = self.REPAIR_PROMPT.format(
-                chunk_list=chunk_list,
+                chunk_list=evidence.text,
                 answer=current_answer,
                 invalid_ids=", ".join(invalid_ids),
             )
@@ -240,7 +238,7 @@ Output ONLY the corrected answer text, nothing else."""
                         {
                             "role": "system",
                             "content": "You are a citation repair assistant. Fix invalid citations. "
-                            + evidence_rule(boundary, datamark_unverified=datamark_unverified),
+                            + evidence.rule,
                         },
                         {"role": "user", "content": prompt},
                     ]),

@@ -13,6 +13,7 @@ Paper: https://arxiv.org/abs/2401.15884
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -504,6 +505,7 @@ INCORRECT means the context is irrelevant to the query."""
         chunks: list[EvidenceChunk],
         min_overlap: float = 0.2,
         max_sentences: int = 3,
+        *, redact: Callable[[str], str] = str,
     ) -> dict[str, int]:
         """Trim chunk snippets to the most relevant sentences for the query."""
         query_terms = set(content_words(query))
@@ -516,7 +518,7 @@ INCORRECT means the context is irrelevant to the query."""
                 continue
             sentences = [
                 s.strip()
-                for s in split_sentences(snippet)
+                for s in split_sentences(redact(snippet))
                 if s.strip()
             ]
             if not sentences:

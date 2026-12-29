@@ -681,3 +681,79 @@ async def test_earlier_empty_passage_keeps_later_citation_aligned(tmp_path, monk
     assert result["sources"][0]["id"] == result["chunks"][0]["id"]
     assert result["sources"][0]["title"] == result["chunks"][0]["title"]
     assert result["sources"][0]["citation_number"] == 2
+
+
+async def _desk_passages(tmp_path, monkeypatch, tokens=None, *, count=5, repeats=40):
+    from app.core.gatherer import EvidenceBundle, EvidenceChunk
+    from app.core.ollama_context import sources
+    from test_screening_enforcement import ask, build_pipeline
+
+    boundary = "EVIDENCE-0123456789abcdef"
+    monkeypatch.setattr("app.core.orchestrator.new_boundary", lambda: boundary)
+    docs = [
+        (f"desk{i}", f"Desk {i} desk{i}@example.org",
+         "The lobby opens at nine. " * repeats + f"Password reset requests go to desk {i}.")
+        for i in range(count)
+    ]
+    app, recorder, _ = build_pipeline(tmp_path, monkeypatch, docs, compression=False, merge_adjacent_chunks=False)
+    app._config.data_policy.pii_redaction_required = True
+
+    async def gather(*args, **kwargs):
+        chunks = [EvidenceChunk(key, title, text, 1, doc_id=key, start_char=0, end_char=len(text))
+                  for key, title, text in docs]
+        return EvidenceBundle(chunks, 1, 0, {})
+
+    monkeypatch.setattr(app._gatherer, "gather", gather)
+    if tokens:
+        monkeypatch.setenv("OLLAMA_CONTEXT_LENGTH", str(tokens))
+        url = "http://127.0.0.1:9"
+        respx.post(url + "/api/show").respond(json={})
+        provider = app._provider = OllamaProvider(url, "desks")
+
+        async def post(path, payload):
+            return {"message": {"content": await recorder.chat(payload["messages"])}}
+
+        monkeypatch.setattr(provider, "_post", post)
+    result = await ask(app)
+    prompt = recorder.generator_calls()[0]
+    bodies = [m[2] for m in sources(prompt[-1]["content"], boundary)]
+    assert "@example.org" not in str(prompt) + str(result["sources"])
+    assert [chunk["snippet"] for chunk in result["chunks"]] == bodies
+    return prompt, result["sources"], bodies, [text for _, _, text in docs]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_whole_passages_and_sources_match_main_at_32768(tmp_path, monkeypatch):
+    main_prompt, main_sources, _, texts = await _desk_passages(tmp_path / "main", monkeypatch)
+    prompt, citations, bodies, _ = await _desk_passages(tmp_path / "ollama", monkeypatch, 32768)
+    assert bodies == texts
+    assert json.dumps(prompt).encode() == json.dumps(main_prompt).encode()
+    assert json.dumps(citations).encode() == json.dumps(main_sources).encode()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_4096_restores_previews_in_reverse_rank_before_losing_sources(tmp_path, monkeypatch):
+    _, citations, bodies, texts = await _desk_passages(tmp_path, monkeypatch, 4096)
+    assert len(citations) == len(bodies) == len(texts)
+    full = sum(body == text for body, text in zip(bodies, texts, strict=True))
+    assert 0 < full < len(texts)
+    assert bodies == texts[:full] + [text[text.index("Password"):] for text in texts[full:]]
+    for i, (citation, body, text) in enumerate(zip(citations, bodies, texts, strict=True)):
+        assert citation["citation_number"] == i + 1
+        assert citation["id"] == f"desk{i}"
+        assert citation["start_char"] is not None and citation["end_char"] is not None
+        assert text[citation["start_char"]:citation["end_char"]] == body
+        assert citation["snippet_preview"].removesuffix("...") in body
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_dropping_sources_keeps_the_place_of_a_preview_beyond_the_expansion_limit(tmp_path, monkeypatch):
+    _, citations, bodies, texts = await _desk_passages(tmp_path, monkeypatch, 4096, count=25, repeats=80)
+    assert 0 < len(citations) == len(bodies) < len(texts)
+    for i, (citation, body) in enumerate(zip(citations, bodies, strict=True)):
+        assert body == f"Password reset requests go to desk {i}."
+        assert citation["start_char"] == texts[i].index("Password")
+        assert citation["end_char"] == len(texts[i])

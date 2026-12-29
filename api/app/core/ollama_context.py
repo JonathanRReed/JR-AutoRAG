@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 from ..schemas.config import StageBudgetDefaults, is_local_provider_url
+from .evidence_framing import render_evidence_block
 from .words import sentence_parts
 
 AUTO_WINDOW = 32768
@@ -370,6 +371,23 @@ def _drop_orphan_table_notes(kept: str, body: str) -> str:
                 continue
         break
     return kept
+
+
+def restore_previews(
+    block: str, boundary: str, room: int, previews: list[dict], *, datamark_unverified: bool,
+) -> str:
+    """Undo expansions from the end before sacrificing a source."""
+    if not previews or estimate(block) <= room:
+        return block
+    base = render_evidence_block(previews, boundary, datamark_unverified=datamark_unverified)
+    # Replacing later bodies first keeps the earlier offsets valid.
+    for full, preview in zip(reversed(sources(block, boundary)), reversed(sources(base, boundary)), strict=True):
+        if full[2] == preview[2]:
+            continue
+        block = block[:full.start(2)] + preview[2] + block[full.end(2):]
+        if estimate(block) <= room:
+            break
+    return block
 
 
 def fit_block(block: str, boundary: str, room: int) -> str:

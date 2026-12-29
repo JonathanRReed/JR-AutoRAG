@@ -8,6 +8,12 @@ The assistant now looks for units above a table and in its headings. The answer 
 
 New uploads record where a long table splits. On older uploads, a repeated heading alone won't carry a scale over to the next part.
 
+### The model reads whole passages
+
+With compression off, the app looks for sentences that match the question. It keeps those previews, source labels and merged text passages even if they take up more than 12,000 characters. Within that limit, table notes and rows get space first.
+
+If there's room left, the app can show the model more of each passage. The longer text has to keep every excerpt and unit note the model would have seen. The usual limit is 1,800 characters per passage. A larger table limit also applies to ordinary text. The merge setting applies only to joined passages. The app respects the redaction setting.
+
 ### When a passage answers a different question
 
 The app now asks the model to check who did what, where and when before answering. If the documents cover a different case, the model should say which detail is missing and cite what it found.
