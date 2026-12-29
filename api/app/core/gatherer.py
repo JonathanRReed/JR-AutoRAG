@@ -32,6 +32,8 @@ class EvidenceChunk:
     novelty_text: str | None = None
     # The snippet holds only sentences chosen for the question.
     trimmed: bool = False
+    # The question whose matching sentences make up the short preview. Hits of a later retry have none.
+    preview_query: str = ""
     # Trust level of the source document, set by source screening.
     trust_level: str = "unverified"
     # Text derived from several documents (a graph community summary) lists
