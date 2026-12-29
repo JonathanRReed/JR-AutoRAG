@@ -35,9 +35,9 @@ for action in re.findall(r"uses:\s*([^\s#]+)", workflow):
     if not re.fullmatch(r"[^@\s]+@[0-9a-f]{40}", action):
         raise SystemExit(f"workflow action is not pinned to a full commit SHA: {action}")
 
-image_references = re.findall(r"(?:^FROM\s+|COPY\s+--from=)([^\s]+)", api_dockerfile + "\n" + web_dockerfile, re.MULTILINE)
+image_references = re.findall(r"(?:^FROM\s+|COPY\s+--from=)([^\s]+)", "\n".join((api_dockerfile, web_dockerfile, read("api/Dockerfile.reader"))), re.MULTILINE)
 for image in image_references:
-    if not re.search(r"@sha256:[0-9a-f]{64}$", image):
+    if image != "packages" and not re.search(r"@sha256:[0-9a-f]{64}$", image):
         raise SystemExit(f"container image is not pinned to a sha256 digest: {image}")
 
 required_api_patterns = {

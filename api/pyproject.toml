@@ -50,6 +50,11 @@ ml = [
 ]
 
 [dependency-groups]
+reader = [  # All that reading a shelf needs, for Dockerfile.reader. The versions are those above.
+  "filelock>=3.12",
+  "tantivy==0.27.0",
+  "zstandard==0.25.0",
+]
 dev = [
   "langextract[openai]>=1.1.1",  # an extra for users, so that its tests run
   "mcp==2.4.1",  # MIT. The official client, to test the MCP server with

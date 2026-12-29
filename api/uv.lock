@@ -1593,6 +1593,11 @@ dev = [
     { name = "respx" },
     { name = "ruff" },
 ]
+reader = [
+    { name = "filelock" },
+    { name = "tantivy" },
+    { name = "zstandard" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -1635,6 +1640,11 @@ dev = [
     { name = "pytest-timeout", specifier = "==2.4.0" },
     { name = "respx", specifier = "==0.23.1" },
     { name = "ruff", specifier = "==0.17.8" },
+]
+reader = [
+    { name = "filelock", specifier = ">=3.12" },
+    { name = "tantivy", specifier = "==0.27.0" },
+    { name = "zstandard", specifier = "==0.25.0" },
 ]
 
 [[package]]

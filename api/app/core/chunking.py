@@ -17,9 +17,6 @@ if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
 
 
-from ..embedding_profiles import fits
-
-
 class ChunkingStrategy(str, Enum):
     """Available chunking strategies."""
     FIXED = "fixed"           # Paragraph-based (original behavior)
@@ -169,13 +166,16 @@ class SemanticChunker:
 
     def _find_semantic_boundaries(self, sentences: list[str]) -> list[int]:
         """Find indices where semantic shifts occur."""
+        import numpy as np  # Only needed here, and slow to load.
+
+        from ..embedding_profiles import fits
+
         if (
             not self._embedder
             or len(sentences) < 3
             or not all(fits(self._embedder, sentence) for sentence in sentences)
         ):
             return []
-        import numpy as np  # Only needed here, and slow to load.
 
         try:
             embeddings = np.asarray(

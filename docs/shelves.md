@@ -1,0 +1,106 @@
+# Shelves for large collections
+
+A shelf is an index of one folder. It's made for a file server with hundreds of gigabytes, where many people ask and one job keeps the index up to date. The console and its own index stay as they are, and an agent can use both.
+
+Agents search a shelf with the same commands as [the app's index](agents.md), and they get the same citations and the same strict `verify`. A shelf is only searched by words so far. It doesn't use the search models, so a question has to share words with the document.
+
+## Make one and ask it
+
+```bash
+jr-autorag shelf build "/srv/files/Contracts" --name contracts
+jr-autorag --shelf contracts search "notice period for the lease"
+```
+
+`--shelf` works with `search`, `find`, `read`, `verify`, `cite`, `status` and `mcp`. Give it several times to ask several shelves at once, or write `--shelf '*'` for all of them. The results come back in one list, and each one names its shelf.
+
+Building works on Linux and macOS. It reads PDF, Word, Excel, PowerPoint, email, web pages, CSV, JSON, Markdown and text, and it never changes your folder. You can search what's been read while the rest is still being read. If the job is stopped, start it again and it goes on from there.
+
+| Command | Use |
+| --- | --- |
+| `shelf build PATH --name NAME` | Make a shelf from a folder |
+| `shelf update NAME` | Read new and changed files, and drop deleted ones |
+| `shelf status` | How far each shelf is, and what couldn't be read, by cause |
+| `shelf remove-file NAME FILE` | Take a file out of every answer at once |
+| `shelf clean NAME` | Take the text of removed, deleted and replaced files off the disk now |
+
+Shelves lie in the folder `shelves` of the data folder, or in the one that `JR_SHELVES_DIR` names. Only the account that made a shelf can open it. A shelf holds the full text of its files, so back it up and protect it like the files themselves.
+
+## Ask before it's done
+
+With `--as-you-go` you can point at a folder and ask right away:
+
+```bash
+jr-autorag shelf build "/srv/files/Contracts" --name contracts --as-you-go
+```
+
+The names and dates of all files can be searched first, then their first pages, then the whole text. If a question fits the name of a file that hasn't been read yet, that file moves to the front. Until everything has been read, each answer says how many files are waiting and that it can still change.
+
+## What isn't in the answers
+
+`shelf status` counts these files, so nobody takes a missing answer for a "no":
+
+- Scans. A PDF without text is listed as a scan and isn't read. The same goes for single pages without text in other files.
+- Files that couldn't be read, counted by cause, for example a password or a damaged file.
+- Files that hold hidden orders to an AI model. They're held back, just like in the app.
+- Files of other kinds, such as pictures and Outlook `.msg` files.
+
+Email addresses, phone numbers and similar personal data are masked in the text and in names. `--keep-personal-data` at `shelf build` turns that off for this shelf.
+
+Each file is read in a process of its own, without a network and with limits on time and memory. A damaged file can end that process, but the job goes on with the next one.
+
+## Who may read what
+
+**JR AutoRAG doesn't take over the rights from your file server or SharePoint.** You decide them when you make the shelves. Make one shelf for each group of people who may read the same files, and give each person only their own shelves.
+
+A person's answers come from those shelves alone. The names, counts and scores don't depend on what other shelves hold, and they don't say that there are others.
+
+When somebody loses the right to a file, take it out with `shelf remove-file`, or move it to another folder and run `shelf update` on both shelves.
+
+## One server, two people, three shelves
+
+Let's say a law firm has three folders on its server. Everybody may read `office`. Anna works on family law and Ben on tax law, and neither may see the other's files.
+
+One account makes the shelves and keeps them up to date. It's called `shelves` here, and it's the only one with the right to read all three folders. Run these as that account:
+
+```bash
+export JR_SHELVES_DIR=/srv/shelves
+jr-autorag shelf build /srv/files/office --name office
+jr-autorag shelf build /srv/files/family --name family
+jr-autorag shelf build /srv/files/tax --name tax
+```
+
+A nightly job then runs `jr-autorag shelf update` for each of them.
+
+People don't get that account. Each of them gets a container that can only search. Build the image once:
+
+```bash
+docker build -t jr-shelf-reader -f api/Dockerfile.reader api
+```
+
+This starts Anna's container with their two shelves:
+
+```bash
+docker run --rm -i --read-only --network none --tmpfs /tmp \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --user "$(id -u shelves):$(id -g shelves)" \
+  -v /srv/shelves/office:/shelves/office:ro \
+  -v /srv/shelves/family:/shelves/family:ro \
+  jr-shelf-reader
+```
+
+Ben's is the same with `tax` in place of `family`. The container is an MCP server on stdin and stdout, and it's gone when the connection ends. It has no network and can't write to a shelf, and Ben's shelf isn't there at all. `--user` is needed because only the account that made the shelves can open them.
+
+To ask one question from the command line, put it at the end:
+
+```bash
+docker run ... jr-shelf-reader search "notice period for the lease"
+```
+
+A few things to get right on the server:
+
+- Mount single shelves, never the whole folder `/srv/shelves`.
+- Don't let people start containers themselves. Whoever may use Docker can mount any folder. Let a service that knows who is signed in start the container and choose the shelves.
+- Your agent needs a network to reach its model, so it runs outside this container. What it reads here goes to that model.
+- In a container a question can't move files to the front while a shelf is being read with `--as-you-go`, because that would mean writing to the shelf.
+
+An update reaches a running container by itself. The next question sees the new state, and never half of it.

@@ -14,6 +14,12 @@ From the first start on, only your own account can open the data folder and its 
 
 New PDFs keep the page numbers printed on them, and new PowerPoint and Excel files keep their slides and sheets. For documents you already have, delete them and add them again.
 
+### Shelves for large collections
+
+`jr-autorag shelf build` makes a search index of one folder that many people can ask while one job keeps it up to date. You can search it while it's still being read, and with `--as-you-go` the names of all files come first. Give each group of people its own shelf, and each person only the shelves they may read.
+
+Shelves are only searched by words so far, and scans are listed but not read. [Shelves for large collections](docs/shelves.md) has an example for one server with two people and three shelves, each person in a container without a network.
+
 ### Units in table answers
 
 The assistant now looks for units above a table and in its headings. The answer prompt asks it to include the scale with each amount and respect exceptions such as earnings per share.

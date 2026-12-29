@@ -3,21 +3,25 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import time
+import tomllib
+from pathlib import Path
 
 import pytest
 from agent_index import FOLDER, LEASE, ShelfAgent, folder, no_network, shelf_agent  # noqa: F401
 from test_pdf_pages import pdf
 
-from app.agent.contract import FOUND, NO_ACCESS, NOT_READY, NOTHING
+from app.agent.contract import FOUND, NO_ACCESS, NOT_READY, NOTHING, AgentError
+from app.agent.shelf_commands import find
 from app.agent.shelves import ShelfLayer
 from app.cli import main
 from app.shelves import build, reading, search
 from app.shelves.build import Builder, remove_file
-from app.shelves.store import Batch, Shelf, ShelfError, Words, files_of
+from app.shelves.store import Batch, Shelf, ShelfError, Words, files_of, shelves_dir
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Shelves are made on Linux and macOS")
 
@@ -274,6 +278,15 @@ def test_a_shelf_can_be_read_where_nothing_can_be_written(two):
     finally:
         for path in folders:
             path.chmod(0o700)
+
+
+def test_reading_needs_no_more_than_the_small_image_holds():
+    script = ("import sys\nimport app.cli, app.agent.shelf_commands, app.agent.mcp_server\n"
+              "print(*{name.split('.')[0] for name in sys.modules} - set(sys.stdlib_module_names))")
+    held = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text())["dependency-groups"]["reader"]
+    done = subprocess.run([sys.executable, "-I", "-c", f"import sys; sys.path[:0] = {sys.path!r}\n{script}"], capture_output=True, text=True, check=True)
+    loaded = {name for name in done.stdout.split() if not name.startswith("_")}
+    assert loaded - {"app"} == {re.split("[=>]", name)[0] for name in held}
 
 
 def test_the_mcp_server_asks_the_shelves_it_was_started_with(two):
@@ -534,6 +547,20 @@ def test_a_question_brings_the_files_forward_whose_names_fit(slow, shelf, monkey
     slow(looked)
     assert len(order) == 61 and order.index("zebra_plan.txt") < 50
     assert not (shelf._folder / "s" / "wanted").exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root may read everything")
+def test_a_shelf_of_another_account_is_not_called_missing(tmp_path):
+    shut = shelves_dir(tmp_path) / "s"
+    shut.mkdir(parents=True)
+    shut.chmod(0)
+    try:
+        for name in ("s", "*", str(shut)):
+            with pytest.raises(AgentError) as refused:
+                find([name], tmp_path)
+            assert refused.value.error["code"] == "shelf_not_readable"
+    finally:
+        shut.chmod(0o700)
 
 
 def test_the_command_line_makes_and_asks_a_shelf(tmp_path, folder, capsysbinary, monkeypatch):  # noqa: F811

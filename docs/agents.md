@@ -22,7 +22,7 @@ The agent gets `search`, `find`, `read`, `verify`, `cite` and `status`. All of t
 
 ## What it can see
 
-**The tool shows an agent everything that the local user's index holds.** It doesn't know which rights a file had on a file server or in SharePoint. If somebody shouldn't see a document, keep it out of the index they use.
+**The tool shows an agent everything that the local user's index holds.** It doesn't know which rights a file had on a file server or in SharePoint. If somebody shouldn't see a document, keep it out of the index they use. With [shelves](shelves.md) you can make one index for each group of people.
 
 Documents that the app holds back stay held back here. If the app asks for a key, put it in `JR_AUTORAG_API_KEY`. The key then decides what the agent sees and counts, and which documents `index` may replace.
 
@@ -111,6 +111,7 @@ A quote has to stand at the cited place as a whole. It can't begin or end inside
 | `status` | What is ready, waiting, failed or held back |
 | `index` | Add files or folders. Files that didn't change are skipped |
 | `schema` | All commands, fields and error forms as JSON |
+| `shelf` | Make and update [shelves](shelves.md), which are for large collections |
 
 `search` has three profiles. `words` looks for the words only and needs no model. `fast` also searches by meaning, and `best` lets a second model put the results in order. If a model is missing, `ranking.used` names the profile that was used and a warning says so.
 

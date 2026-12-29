@@ -23,9 +23,13 @@ def find(names: list[str], data_dir: Path) -> list[Shelf]:
         for name in names:
             path = Path(name).expanduser()
             places = known if name == "*" else [one for one in known if one.name == name] or ([path] if os.sep in name else [])
+            there = places or [one for one in folder.glob("*") if name in ("*", one.name)]
+            if shut := [one for one in there if os.path.isdir(one) and not os.access(one, os.R_OK | os.X_OK)]:
+                raise AgentError(NOT_READY, "shelf_not_readable", f"This account may not open {shut[0]}.",
+                                 "Only the account that made a shelf can read it. Use that account.", _EXAMPLE, "shelf")
             if not places:
-                there = ", ".join(one.name for one in known) or "none"
-                raise AgentError(BAD_INPUT, "shelf_not_found", f"There is no shelf {name!r}.", f"In {folder} there are: {there}.", _EXAMPLE, "shelf")
+                names_there = ", ".join(one.name for one in known) or "none"
+                raise AgentError(BAD_INPUT, "shelf_not_found", f"There is no shelf {name!r}.", f"In {folder} there are: {names_there}.", _EXAMPLE, "shelf")
             for place in places:
                 found.setdefault(place.resolve(), Shelf(place))
     except ShelfError as error:
