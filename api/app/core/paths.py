@@ -122,6 +122,21 @@ def get_data_dir() -> Path:
     return get_active_data_dir() or configured_data_dir()
 
 
+def keep_private(path: Path) -> None:
+    """Take the rights of all other accounts away from a file or folder of this user.
+
+    Left as it is when it belongs to somebody else, or on a file system that is read-only or knows no such rights.
+    """
+    if not hasattr(os, "getuid"):
+        return  # Windows gives a folder the rights of the one above it.
+    try:
+        info = path.stat()
+        if info.st_uid == os.getuid() and info.st_mode & 0o077:
+            path.chmod(info.st_mode & 0o700)
+    except OSError:
+        logger.debug("The rights of %s stay as they are", path, exc_info=True)
+
+
 def data_path(*parts: str) -> Path:
     """A path inside the resolved data directory."""
     return get_data_dir().joinpath(*parts)

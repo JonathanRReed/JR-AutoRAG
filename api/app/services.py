@@ -34,7 +34,7 @@ from .core import (
 )
 from .core.autotune.exam import Exam
 from .core.orchestrator import planner_config_state, restore_planner_config_state
-from .core.paths import configured_data_dir, migrate_legacy_files, set_active_data_dir
+from .core.paths import configured_data_dir, keep_private, migrate_legacy_files, set_active_data_dir
 from .core.secrets_vault import restore_key_changes
 from .schemas.config import AppConfig, ProviderConfig
 
@@ -116,6 +116,7 @@ class ServiceContainer:
             data_dir = Path(base_path) if base_path is not None else configured_data_dir()
         data_dir = data_dir.absolute()
         data_dir.mkdir(parents=True, exist_ok=True)
+        keep_private(data_dir)
         self.data_dir = data_dir
         # Every store that resolves its own path (indexes, caches, audit log,
         # ACLs, vault, snapshots, artifacts, logs) follows this directory while
@@ -127,6 +128,8 @@ class ServiceContainer:
             data_dir / "documents.db",
             legacy_json_path=data_dir / "documents.json",
         )
+        for name in ("documents.db", "documents.db-wal", "documents.db-shm"):  # It holds the secret of the citation ids.
+            keep_private(data_dir / name)
         self.telemetry = TelemetryStore(data_dir / "traces.json")
 
         cfg = self.config_store.read()
