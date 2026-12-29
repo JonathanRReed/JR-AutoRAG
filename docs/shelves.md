@@ -35,6 +35,22 @@ jr-autorag shelf build "/srv/files/Contracts" --name contracts --as-you-go
 
 The names and dates of all files can be searched first, then their first pages, then the whole text. If a question fits the name of a file that hasn't been read yet, that file moves to the front. Until everything has been read, each answer says how many files are waiting and that it can still change.
 
+## How long it takes
+
+We built a shelf from 38 archives of [GovDocs1](https://digitalcorpora.org/corpora/file-corpora/files/), a public collection of files from US government websites. That's 21.4 GB with 32,005 files that JR AutoRAG can read, among them 4.9 GB of plain text. On a rented Linux server with 4 processors, on December 29, 2026:
+
+| What | Result |
+| --- | --- |
+| Building the shelf | 25 minutes |
+| Size of the shelf | 3.0 GB |
+| Memory of the main process, at most | 2 GB |
+| A search with its answer, for 250 questions | 54 ms for a typical one, up to 129 ms for 95 of 100 |
+| An update when nothing changed | 1 second |
+
+Most of the time goes into looking for hidden orders and personal data, and that depends on how much text the files hold. Your own files can take a lot longer or shorter than these.
+
+With `--as-you-go` on 2.1 GB of the same collection, 63 of 84 questions had their file in the first ten results after 33 seconds. The whole folder took 2 minutes and 18 seconds. The questions were first lines and sentences taken from the PDFs, so they share more words with the files than a person's question would.
+
 ## What isn't in the answers
 
 `shelf status` counts these files, so nobody takes a missing answer for a "no":
