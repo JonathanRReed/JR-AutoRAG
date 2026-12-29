@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 
 import pytest
@@ -10,8 +11,10 @@ from agent_index import FOLDER, LEASE, ShelfAgent, folder, no_network, shelf_age
 from test_pdf_pages import pdf
 
 from app.agent.contract import FOUND, NO_ACCESS, NOT_READY, NOTHING
+from app.agent.shelves import ShelfLayer
 from app.cli import main
 from app.shelves import reading, search
+from app.shelves.store import Shelf
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Shelves are made on Linux and macOS")
 
@@ -162,8 +165,6 @@ def test_the_reading_process_has_no_network_and_ends_a_file_that_needs_too_much(
     script = ("import os, socket, sys\nfrom app.shelves import limits\nprint(limits.without_network())\n"
               "try:\n    socket.create_connection(('127.0.0.1', 9), 1)\nexcept ConnectionRefusedError:\n    print('reached')\n"
               "except OSError:\n    print('closed')\n")
-    import subprocess
-
     done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
     assert done.stdout.split() == ["True", "closed"], done.stderr
 
@@ -176,6 +177,111 @@ def test_a_result_that_can_not_be_is_refused():
                 b"".join(reading.pack(good._replace(passages=[reading.Passage(0, 3, 7, 5)])))):
         with pytest.raises(ValueError):
             reading.unpack(bad)
+
+
+# Many shelves
+
+
+@pytest.fixture
+def two(tmp_path, no_network):  # noqa: F811
+    """One shelf for the harbour and one for the office. ``alone`` asks only one of them."""
+    one = ShelfAgent(tmp_path / "shelves")
+    one.roots = tmp_path / "harbour", tmp_path / "office"
+    write(one.roots[0], crane_txt="The crane stops in a storm. Lease of the crane: 40 euros.", rules__boats_txt="Boats leave the harbour at nine.")
+    write(one.roots[1], lease_txt="The lease of the office ends in May. The lease costs 900 euros.", pay_txt="Eva is paid 5000 euros in the office.")
+    for root in one.roots:
+        one.add(root)
+
+    def alone(place):
+        only = ShelfAgent(one._folder)
+        only.shelves = {one.roots[place].resolve(): one.shelves[one.roots[place].resolve()]}
+        only.layer = ShelfLayer(only.shelves.values())
+        return only
+
+    one.alone = alone
+    return one
+
+
+ASKED = [("search", {"question": "lease euros", "explain": True, "min_evidence": "none"}), ("search", {"question": "Eva pay office", "min_evidence": "none"}),
+         ("find", {"words": "lease"}), ("find", {"words": "eas", "inside_words": True}), ("read", {"place": "lease.txt"}), ("read", {"place": "pay.txt"}),
+         ("status", {})]
+
+
+def test_nothing_shows_what_a_shelf_holds_that_was_not_named(two):
+    harbour = two.alone(0)
+    before = [harbour.raw(command, **args) for command, args in ASKED]
+    assert "office" not in str(before[2:]) and "Eva" not in str(before[2:])
+    write(two.roots[1], **{f"new {number}_txt": "A lease for euros, and Eva again." for number in range(30)})
+    two.add(two.roots[1])
+    assert [two.alone(0).raw(command, **args) for command, args in ASKED] == before
+    foreign = two.alone(1).ask("find", words="lease")["results"][0]
+    for command, args in (("read", {"place": foreign["citation"]}), ("cite", {"citation": foreign["citation"]})):
+        assert harbour.ask(command, **args)["error"]["code"] == "other_index"
+    assert harbour.ask("verify", citation=foreign["citation"], quote="lease")["checks"][0]["status"] == "other_index"
+    assert harbour.ask("read", place=foreign["document_id"])["error"]["code"] == "document_not_found"
+
+
+def test_several_shelves_are_searched_as_one(two, tmp_path):
+    body = two.ask("search", question="lease euros", min_evidence="none")
+    assert titles(body)[0] == "lease.txt" and {result["shelf"] for result in body["results"]} == {"shelf 1", "shelf 2"}
+    assert body["index"]["documents"] == 4 and [one["documents"] for one in body["index"]["shelves"]] == [2, 2]
+    for result in body["results"]:
+        assert two.ask("verify", citation=result["citation"], quote=result["quote"].split(".")[0])["all_found"]
+    found = two.ask("find", words="euros")
+    assert [result["path"] for result in found["results"]] == ["crane.txt", "lease.txt", "pay.txt"]
+    turned = ShelfLayer(reversed(list(two.shelves.values())))
+    assert [turned.ask(command, args) for command, args in ASKED] == [two.raw(command, **args) for command, args in ASKED]
+
+
+def test_a_word_weighs_as_much_as_in_one_collection(shelf, tmp_path):
+    """"crane" is rare in the first shelf and frequent in the second. Together it is frequent, so "pier" decides."""
+    texts = {"a": {"one_txt": "The crane is new.", **{f"p{n}_txt": "Nothing here." for n in range(3)}},
+             "b": {"two_txt": "The pier is new.", **{f"c{n}_txt": "The crane is old." for n in range(20)}}}
+    for name, files in texts.items():
+        write(tmp_path / name, **files)
+        write(tmp_path / "all", **{f"{name}__{file}": text for file, text in files.items()})
+        shelf.add(tmp_path / name)
+    whole = ShelfAgent(tmp_path / "other")
+    whole.add(tmp_path / "all")
+    asked = {"question": "crane pier", "min_evidence": "none", "results": 30, "tokens": 50_000}
+    split, together = shelf.ask("search", **asked), whole.ask("search", **asked)
+    assert titles(split)[0] == titles(together)[0] == "two.txt"
+    assert [round(hit["score"], 1) for hit in split["results"]] == [round(hit["score"], 1) for hit in together["results"]]
+
+
+def test_two_shelves_whose_ids_begin_alike_are_told_apart(two):
+    first, second = two.shelves.values()
+    (second.folder / "secret").write_bytes((first.folder / "secret").read_bytes())
+    layer = two.alone(0)
+    layer.shelves = {root: Shelf(one.folder) for root, one in two.shelves.items()}
+    layer.add(two.roots[1])
+    for words in ("crane stops", "Eva is paid"):
+        hit = layer.ask("find", words=words)["results"][0]
+        assert layer.ask("cite", citation=hit["citation"])["title"] == hit["title"]
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root may write everywhere")
+def test_a_shelf_can_be_read_where_nothing_can_be_written(two):
+    folders = [path for path in two._folder.rglob("*") if path.is_dir()]
+    before = [two.raw(command, **args) for command, args in ASKED]
+    for path in folders:
+        path.chmod(0o500)
+    try:
+        assert [ShelfLayer([Shelf(one.folder) for one in two.shelves.values()]).ask(command, args) for command, args in ASKED] == before
+    finally:
+        for path in folders:
+            path.chmod(0o700)
+
+
+def test_the_mcp_server_asks_the_shelves_it_was_started_with(two):
+    started = subprocess.run(
+        [sys.executable, "-m", "app.cli", "mcp", "--allow-index", "--shelf", str(two.shelves[two.roots[0].resolve()].folder)], capture_output=True,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, timeout=60, input=b"".join(json.dumps(
+            {"jsonrpc": "2.0", "id": number, **message}).encode() + b"\n" for number, message in enumerate((
+                {"method": "tools/list"}, {"method": "tools/call", "params": {"name": "find", "arguments": {"words": "euros"}}}))))
+    tools, found = sorted(map(json.loads, started.stdout.splitlines()), key=lambda answer: answer["id"])
+    assert "index" not in [tool["name"] for tool in tools["result"]["tools"]]
+    assert found["result"]["content"][0]["text"] == two.alone(0).raw("find", words="euros")[1]
 
 
 def test_the_command_line_makes_and_asks_a_shelf(tmp_path, folder, capsysbinary, monkeypatch):  # noqa: F811
