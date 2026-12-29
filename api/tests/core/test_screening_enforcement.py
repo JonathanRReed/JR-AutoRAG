@@ -689,7 +689,7 @@ async def test_flare_added_context_uses_the_evidence_framing(tmp_path, monkeypat
     orchestrator, provider, _ = build_pipeline(
         tmp_path, monkeypatch,
         [("desk-guide", "Service desk guide", ORDINARY_TEXT), ("kiosk-note", "Kiosk note", DIRECTED_TEXT)],
-        flare_generation=True,
+        flare_generation=True, self_rag_critic=True,
     )
     # Every sentence counts as uncertain, so FLARE retrieves mid-generation.
     monkeypatch.setattr(orchestrator._flare_generator._monitor, "should_trigger", lambda signal: True)
@@ -705,6 +705,8 @@ async def test_flare_added_context_uses_the_evidence_framing(tmp_path, monkeypat
     blocks = re.findall(rf"<<<{boundary} BEGIN>>>.*?<<<{boundary} END>>>", added[0], re.DOTALL)
     assert len(blocks) == 2, "the main context and FLARE's added passages, each framed"
     assert re.search(rf"<<<{boundary} SOURCE \[\d+\] \| title: .*? \| chunk: \S+ \| trust: unverified>>>", blocks[1])
+    critic = next(call[-1]["content"] for call in provider.calls if "precise quality evaluator" in call[0]["content"])
+    assert "\n\n".join(blocks) in critic
     assert SIBLING_MARKER not in provider.all_text()
 
 

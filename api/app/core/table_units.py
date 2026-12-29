@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from itertools import chain
 from typing import TYPE_CHECKING
 
 from .document_parser import _is_table_header_pair
@@ -191,7 +192,7 @@ def table_units(
 
 
 def add_table_units(
-    passages: list[dict], chunks: list[EvidenceChunk], screener: SourceScreener, *, redact: Callable[[str], str] = str,
+    passages: Iterable[dict], chunks: list[EvidenceChunk], screener: SourceScreener, *, redact: Callable[[str], str] = str,
 ) -> None:
     """Annotate only the prompt copies of screened passages, including isolated row hits."""
     by_id = {chunk.id: chunk for chunk in chunks}
@@ -234,6 +235,10 @@ def add_table_units(
         for left, right, note in reversed(tables):
             if start >= right or end <= left:
                 continue
+            # A longer text may give a new note only to a drawn table.
+            if (base := passage.get("base")) is not None and f"context only: {note}]" not in base:
+                if not _DRAWN_ROW.match(text, max(left, start)):
+                    continue
             # A merged passage may include two different tables. Put each note at its own rows.
             at = max(0, left - start)
             if not whole or safe[:at] != original[:at]:
@@ -248,38 +253,84 @@ def add_table_units(
         passage["body"] = body
 
 
+_NOTE = re.compile(r"\[Table units, context only: [^\n]*\]\n")
+# A row with a bar at both ends. Bars alone may be mathematics, such as $|x|=1$.
+_DRAWN_ROW = re.compile(r"[ \t]*\|.*\|[ \t]*(?:\n|$)")
+
+
+def _keeps(shown: str, source: str, excerpt: str) -> bool:
+    """Whether ``shown``, the start of ``source``, holds each part of the excerpt wherever the source has it.
+
+    A part may also occur inside another number or word. Counting every place means none of them can be the one lost.
+    """
+    shown, source = "".join(shown.split()), "".join(source.split())
+    parts = ("".join(part.split()) for part in excerpt.removesuffix("...").split(" … "))
+    return all(0 < source.count(part) == shown.count(part) for part in parts if part)
+
+
+def _expand_passages(chosen: list[dict], candidates: dict[int, dict], room: int, render: Callable[[list[dict]], str]) -> None:
+    """Keep every excerpt and unit already shown, even when a match is beyond the cut."""
+    for index, candidate in candidates.items():
+        current = chosen[index]
+        if candidate == current:
+            continue
+        cost = len(render([candidate])) - len(render([current]))
+        if cost > room:
+            continue
+        before, after = current["body"], candidate["body"]
+        if not all(note in after for note in _NOTE.findall(before)):
+            continue
+        if _keeps(_NOTE.sub("", after).removesuffix("..."), candidate["source"], _NOTE.sub("", before)):
+            chosen[index] = candidate
+            room -= cost
+
+
 def render_table_passages(
     passages: list[dict], longer: dict[int, dict], chunks: list[EvidenceChunk], screener: SourceScreener | None,
     boundary: str, *, datamark_unverified: bool, redact: Callable[[str], str],
+    candidates: dict[int, dict] | None = None,
 ) -> str:
     """Reserve every preview and its label, then add units and expand tables in rank order."""
     def render(block: list[dict]) -> str:
         return render_evidence_block(block, boundary, datamark_unverified=datamark_unverified)
 
-    for passage in passages:
-        if "|" in passage["body"] or "\t" in passage["body"]:
-            passage["body"] = redact(passage["body"])
-    base = render(passages)
+    def prompt(passage: dict) -> dict:
+        return {**passage, "body": redact(passage["body"]), "title": redact(passage.get("title", "")),
+                "chunk_id": redact(passage.get("chunk_id", ""))}
+
+    chosen = [prompt(p) for p in passages]
+    base = render(chosen)
     room = 12_000 - len(base)
     if room <= 0:
         return base
 
-    chosen = list(passages)
     if screener is not None:
         previews = [p.copy() for p in passages]
-        add_table_units([*previews, *longer.values()], chunks, screener, redact=redact)
+
+        def texts() -> Iterator[dict]:
+            """Longer texts come last. The budget goes to the previews first, and their notes are known by then."""
+            yield from chain(previews, longer.values())
+            for index, candidate in (candidates or {}).items():
+                candidate["base"] = previews[index]["body"] + longer.get(index, previews[index])["body"]
+                yield candidate
+
+        add_table_units(texts(), chunks, screener, redact=redact)
         for index, preview in enumerate(previews):
             if preview == passages[index]:
                 continue
-            cost = len(render([preview])) - len(render([passages[index]]))
+            preview = prompt(preview)
+            cost = len(render([preview])) - len(render([chosen[index]]))
             if cost <= room:
                 chosen[index] = preview
                 room -= cost
 
     for index, full in longer.items():
+        full = prompt(full)
         cost = len(render([full])) - len(render([chosen[index]]))
         if cost > room:
             break
         chosen[index] = full
         room -= cost
+    if candidates and room > 0:
+        _expand_passages(chosen, {i: prompt(p) for i, p in candidates.items()}, room, render)
     return render(chosen) if chosen != passages else base
