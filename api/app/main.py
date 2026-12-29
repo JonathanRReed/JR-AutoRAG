@@ -28,6 +28,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from . import __version__
+from .agent import is_small_service
+from .agent.door import Door
 from .core import ingest as ingest_module
 from .core import retention
 from .core.artifact_builder import get_artifact_builder
@@ -35,7 +37,7 @@ from .core.async_ingest import get_ingest_manager
 from .core.audit import AuditAction, AuditEntry, get_audit_log
 from .core.decision_logger import get_decision_logger
 from .core.folder_watcher import FolderWatcher, FolderWatcherConfig, set_folder_watcher
-from .core.paths import bind_to_data_dir, warn_about_legacy_leftovers
+from .core.paths import bind_to_data_dir, configured_data_dir, warn_about_legacy_leftovers
 from .core.persistence import SavedFileUnreachableError, close_disk_caches
 from .core.providers import close_shared_client
 from .core.uploads import uploads
@@ -82,7 +84,23 @@ def forget_deleted_in_exam(container: ServiceContainer) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Application lifespan manager for startup and shutdown."""
+    """The app's services, and the door through which the command line for agents reaches them."""
+    door = await Door.reserve(configured_data_dir())
+    try:
+        async with running_services(app):
+            if door is not None and getattr(get_container(), "data_dir", None) == configured_data_dir():
+                await door.open(get_container())
+            yield
+            if door is not None:
+                await door.close()
+    finally:
+        if door is not None:
+            door.release()
+
+
+@asynccontextmanager
+async def running_services(app: FastAPI):
+    """Startup and shutdown."""
     logger.info("=" * 60)
     logger.info("JR AutoRAG API - Starting...")
     logger.info("=" * 60)
@@ -128,7 +146,8 @@ async def lifespan(app: FastAPI):
     )
     bind_to_data_dir(watcher, getattr(container, "data_dir", None))
     set_folder_watcher(watcher)
-    await watcher.start()
+    if not is_small_service():  # It only answers agents. Watched folders are read when the app runs.
+        await watcher.start()
 
     yield
 

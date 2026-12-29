@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import numpy as np
 
+from ..agent import is_small_service
 from ..embedding_profiles import (
     DEFAULT_EMBEDDING_MODEL,
     EMBEDDING_PROFILES,
@@ -637,6 +638,8 @@ class HybridRetrievalEngine:
         self._index_lock = threading.RLock()
         self._index_write_lock = threading.RLock()
         self._index_generation = 0
+        self._index_version_key: tuple[int, ...] | None = None
+        self._index_version = ""
         self.passage_revision = 0  # Filling vector rows leaves the passages and their trees unchanged.
         self._embedding_norms_key: tuple[int, int] | None = None
         self._embedding_norms: np.ndarray | None = None
@@ -1064,6 +1067,41 @@ class HybridRetrievalEngine:
             return mapped == len(self._indexed_source_hashes) and (
                 bool(self._doc_slots.get(doc_id)) or doc_id in self._documents_without_passages)
 
+    def documents_with_words(self, text: str) -> set[str] | None:
+        """The indexed documents that hold every word of ``text``, in whatever order. None when it has no word to look up."""
+        with self._index_lock:
+            # A longer run of letters may have been cut in two.
+            terms = {term for term in self._tokenize(text) if len(term) <= 40}
+            if not terms or self._bm25 is None:
+                return None
+            found: set[str] | None = None
+            for term in terms:
+                places = self._bm25.get(term)
+                holds = set() if places is None else {self._chunks[row][0] for row in places[0].tolist()}
+                found = holds if found is None else found & holds
+            return found
+
+    def word_weights(self, text: str) -> dict[str, float]:
+        """The words of a question that say something, and how rare each is among the passages. An unknown word weighs most."""
+        with self._index_lock:
+            passages = len(self._chunks)
+            weights = {}
+            for term in dict.fromkeys(self._lexical_query_tokens(text)):
+                places = self._bm25.get(term) if self._bm25 is not None else None
+                weights[term] = math.log(1 + passages / (1 + (0 if places is None else len(places[0]))))
+            return weights
+
+    def index_version(self) -> str:
+        """The same for the same texts, cut and read the same way, also after a restart. Never a time or a counter."""
+        with self._index_lock:
+            key = (self._index_generation, self.passage_revision, len(self._chunks), len(self._missing()), id(self._embeddings))
+            if self._index_version_key != key:
+                sources, settings = self._compute_versions(self._indexed_source_hashes)
+                parts = [sources, settings, str(len(self._chunks)), str(len(self._chunks) - len(self._missing()))]
+                self._index_version = hashlib.sha256("|".join(parts).encode()).hexdigest()[:12]
+                self._index_version_key = key
+            return self._index_version
+
     def has_vectors(self, doc_id: str) -> bool:
         """False while this document is not in the index, or some of it can be found by keywords only."""
         with self._index_lock:
@@ -1206,7 +1244,9 @@ class HybridRetrievalEngine:
         loaded: Any = None
         trouble: str | None = None
         model_info = EmbeddingModelPreset.get_info(model_id)
-        if model_info.get("requires_api"):
+        if model_info.get("requires_api") and is_small_service():
+            trouble = "failed"  # The service that agents start sends nothing to another computer.
+        elif model_info.get("requires_api"):
             vault = get_secrets_vault()
             api_key = vault.get("OPENAI_API_KEY") or ""
             base_url = os.environ.get(
@@ -4005,6 +4045,9 @@ class HybridRetrievalEngine:
         async def run_dense():
             emit("Semantic search (dense)...", 0.1)
 
+            if params_with_query.get("use_dense") is False:  # The caller wants to search by words only.
+                return [], {}
+
             def _dense_in_context():
                 self._last_cache = {}
                 res = self._dense_search(text, rerank_k, allowed_indices, generation)
@@ -4097,6 +4140,7 @@ class HybridRetrievalEngine:
             )
         else:
             fused = result_lists[0]
+        before_reranking = fused
 
         use_reranking = (
             bool(params_with_query["use_reranking"])
@@ -4136,6 +4180,8 @@ class HybridRetrievalEngine:
         else:
             final_results = fused
 
+        # A reranker that failed hands its list back as it was.
+        reranked = final_results if use_reranking and self._reranker and final_results != fused else []
         self._last_colbert_stats = {
             "applied": False,
             "candidates": len(final_results),
@@ -4256,6 +4302,15 @@ class HybridRetrievalEngine:
             ranks = params_with_query.get("_candidate_ranks")
             if isinstance(ranks, dict):
                 candidate_ids = [self._chunks[i][0] for i, _ in candidates if 0 <= i < len(self._chunks)]
+            # Only the layer for agents asks what each score is made of: (place in the list, score) by passage.
+            score_parts = params_with_query.get("_score_parts")
+            if isinstance(score_parts, dict):
+                score_parts.clear()
+                for name, ranked in (("words", sparse_results), ("exact", literal_results), ("meaning", dense_results),
+                                     ("fused", before_reranking), ("rerank", reranked)):
+                    for place, (i, value) in enumerate(ranked, 1):
+                        if 0 <= i < len(self._chunks):
+                            score_parts.setdefault(f"{self._chunks[i][0]}-{self._chunks[i][1].index}", {})[name] = (place, value)
 
         if self._sources_changed(results, source_revision):
             raise _IndexChangedDuringQuery("Source documents changed during retrieval")

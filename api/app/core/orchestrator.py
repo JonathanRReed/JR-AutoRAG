@@ -102,6 +102,7 @@ from .self_rag import get_self_rag_critic
 from .source_screening import (
     POLICY_WITHHOLD,
     ScreeningReport,
+    SourceAssessment,
     SourceScreener,
     apply_cohort_guard,
     begin_screening_report,
@@ -665,6 +666,10 @@ class Orchestrator:
             raise
         if update_screening:
             self.apply_screening_inputs(previous_policy)
+
+    def assess_source(self, document_id: str) -> SourceAssessment:
+        """Whether screening holds this document back, and why. For callers that show text outside ``answer()``."""
+        return self._source_screener.assess(document_id)
 
     def screening_policy(self) -> str | None:
         """The running config's untrusted-directive policy, or None with no config."""

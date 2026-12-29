@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from .agent import is_small_service
 from .core import (
     BQConfig,
     BQHybridRetrievalEngine,
@@ -52,7 +53,8 @@ def _build_retrieval_config(cfg: AppConfig) -> HybridConfig:
         dense_weight=cfg.retrieval.dense_weight if cfg.retrieval.hybrid else 0.0,
         sparse_weight=cfg.retrieval.sparse_weight if cfg.retrieval.hybrid else 1.0,
         raptor=getattr(cfg.retrieval, "raptor", False),
-        graph=getattr(cfg.retrieval, "graph", False),
+        # The small service for agents calls no language model, and only one can build the graph.
+        graph=getattr(cfg.retrieval, "graph", False) and not is_small_service(),
         use_colbert=getattr(cfg.retrieval, "use_colbert", False),
         colbert_model=getattr(cfg.retrieval, "colbert_model", "sentence-transformers/all-MiniLM-L6-v2"),
         colbert_top_k=getattr(cfg.retrieval, "colbert_top_k", 12),

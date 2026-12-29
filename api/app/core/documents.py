@@ -517,6 +517,20 @@ class DocumentStore:
         with self._lock:
             return list(self._docs.values())
 
+    def index_id(self) -> str:
+        """The name of this collection in citations. Made once and kept in the database, so a copy of the folder has the same."""
+        with self._lock:
+            query = "SELECT value FROM screening_state WHERE key = 'index_id'"
+            row = self._ensure_conn().execute(query).fetchone()
+            if row is None:
+                # Made from the oldest id there is: a folder that can't be written to gets the same name every time.
+                first = self._conn.execute("SELECT MIN(id) FROM documents").fetchone()[0] or str(uuid.uuid4())
+                with self._conn:
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO screening_state (key, value) VALUES ('index_id', ?)", (content_sha256(first),))
+                row = self._conn.execute(query).fetchone()
+            return str(row["value"])
+
     def get_revision(self) -> str:
         """Return the durable mutation marker for local cache invalidation."""
         with self._lock:
