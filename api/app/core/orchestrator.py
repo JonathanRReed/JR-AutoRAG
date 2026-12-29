@@ -87,6 +87,7 @@ from .pii_detector import (
 )
 from .planner import Planner, PlanStep
 from .prompt_guard import CITATION_POLICY_PROMPT
+from .ollama_context import DEFAULT_REPLY, ContextTrace, context_trace
 from .providers import LLMProvider, ProviderError, ProviderFactory
 
 from .query_mode import QueryMode, build_no_evidence_answer
@@ -1880,6 +1881,8 @@ class Orchestrator:
         report, token = begin_screening_report(
             screening_policy or self._source_screener.policy(), screening_revision, history_turns_withheld
         )
+        reply = self._config.stage_budgets.answer_token_budget if self._config else DEFAULT_REPLY
+        context_token = context_trace.set(ContextTrace(max(1, reply)))
         try:
             result = await self._answer(
                 query,
@@ -1896,6 +1899,7 @@ class Orchestrator:
                 redactor=redactor,
             )
         finally:
+            context_trace.reset(context_token)
             end_screening_report(token)
         if history_note is not None:
             if report.history_left_out:
@@ -2278,6 +2282,10 @@ class Orchestrator:
             on_progress(progress_data)
 
         def record_step(step: PipelineStep) -> None:
+            trace = context_trace.get()
+            if trace and trace.events:
+                step.details["ollama_context"] = trace.events
+                trace.events = []
             # Step details can carry document or model text (outlines, claims).
             step = redactor.step(step)
             pipeline_steps.append(step)

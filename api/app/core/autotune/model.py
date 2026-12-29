@@ -18,7 +18,6 @@ from .job import ExamError, Job
 CALL_SECONDS = 120.0
 # Where a header was blanked out. Quotes are matched whatever the spacing, so closing the gap is safe.
 _GAP = re.compile(r"\s{4,}")
-CONTEXT_TOKENS = 8192
 
 
 @dataclass(frozen=True)
@@ -80,7 +79,6 @@ class LocalModel:
                     model=self.name,
                     temperature=0,
                     seed=0,
-                    num_ctx=CONTEXT_TOKENS,
                     num_predict=max_tokens,
                     max_tokens=max_tokens,
                     format=schema,

@@ -836,6 +836,7 @@ class TestProvidersAndDocumentRouterHardening:
         respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
             return_value=httpx.Response(200, json={"choices": [{"message": {"content": None}}]})
         )
+        respx.post("http://localhost:11434/api/show").respond(json={})
         respx.post("http://localhost:11434/api/chat").mock(
             return_value=httpx.Response(200, json={"message": {"content": None}})
         )

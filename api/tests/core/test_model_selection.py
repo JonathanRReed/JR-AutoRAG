@@ -12,7 +12,10 @@ def test_background_chat_never_chooses_embedding_model(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_ollama_preserves_generation_controls():
+@respx.mock
+async def test_ollama_preserves_generation_controls(monkeypatch):
+    monkeypatch.delenv("OLLAMA_CONTEXT_LENGTH", raising=False)
+    respx.post("http://localhost:11434/api/show").respond(json={})
     provider = OllamaProvider("http://localhost:11434", "qwen3.5:4b")
     payloads = []
     async def post(path, payload):
@@ -21,13 +24,16 @@ async def test_ollama_preserves_generation_controls():
     provider._post = post
     assert await provider.chat([{"role":"user", "content":"test"}], temperature=0.0,
                                num_predict=128, think=False, format="json") == "ok"
-    assert payloads[0]["options"] == {"temperature": 0.0, "num_predict": 128}
+    assert payloads[0]["options"] == {"temperature": 0.0, "num_predict": 128, "num_ctx": 32768}
     assert payloads[0]["think"] is False
     assert payloads[0]["format"] == "json"
 
 
 @pytest.mark.asyncio
-async def test_ollama_completion_preserves_generation_controls():
+@respx.mock
+async def test_ollama_completion_preserves_generation_controls(monkeypatch):
+    monkeypatch.delenv("OLLAMA_CONTEXT_LENGTH", raising=False)
+    respx.post("http://localhost:11434/api/show").respond(json={})
     provider = OllamaProvider("http://localhost:11434", "qwen3.5:4b")
     payloads = []
 
@@ -39,7 +45,7 @@ async def test_ollama_completion_preserves_generation_controls():
     provider._post = post
     assert await provider.complete("test", temperature=0.0, num_predict=128,
                                    think=False, format="json", unknown="ignored") == "ok"
-    assert payloads[0]["options"] == {"temperature": 0.0, "num_predict": 128}
+    assert payloads[0]["options"] == {"temperature": 0.0, "num_predict": 128, "num_ctx": 32768}
     assert payloads[0]["think"] is False
     assert payloads[0]["format"] == "json"
     assert "unknown" not in payloads[0]
