@@ -299,10 +299,29 @@ async def test_table_growth_uses_only_the_room_left_after_all_previews(tmp_path,
         assert len(evidence) <= 12_000
         assert all(f"chunk: part-{i} " in evidence for i in range(20))
         expanded = [i for i in range(20) if f"End of passage {i:02d}." in evidence]
-        if tables:
-            assert 0 < len(expanded) < 20 and expanded == list(range(len(expanded)))
-        else:
-            assert not expanded
+        assert 0 < len(expanded) < 20 and expanded == list(range(len(expanded)))
+
+
+@pytest.mark.asyncio
+async def test_expanding_ordinary_text_does_not_add_table_notes(tmp_path, monkeypatch):
+    text = "Notes on conditional probability. " * 8 + "\n$\ny = f(x)\n$\n\nThe model predicts $p(y | x)$ using $\np(y | x) = f(x)\n$"
+    pipeline, provider, _ = build_pipeline(tmp_path, monkeypatch, [("d", "Probability", text)],
+                                          chunk_size=400, compression=False, merge_adjacent_chunks=False)
+    await ask(pipeline, "What is the conditional probability?")
+    prompt = provider.generator_calls()[0][-1]["content"]
+    assert "Table units" not in prompt
+    assert text in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("table", ["", "\n\n| Input | Distance |\n| -1 | 1 |\n| -2 | 2 |"])
+async def test_a_formula_with_bars_gets_no_unit(tmp_path, monkeypatch, table):
+    text = "Absolute value measures distance from zero. Examples:\n$|x|=1$\n$|2x|=2$" + table
+    pipeline, provider, _ = build_pipeline(tmp_path, monkeypatch, [("d", "Algebra", text)], chunk_size=400, compression=False)
+    await ask(pipeline, "What does absolute value measure?")
+    prompt = provider.generator_calls()[0][-1]["content"]
+    assert "Table units" not in prompt
+    assert "$|2x|=2$" in prompt
 
 
 def test_incomplete_exceptions_cannot_supply_a_scale():

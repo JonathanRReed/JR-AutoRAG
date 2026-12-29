@@ -16,11 +16,11 @@ from __future__ import annotations
 import re
 import secrets
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, NamedTuple
 
 _ANGLE_RUN = re.compile(r"<{3,}|>{3,}")
 DATAMARK_CHAR = "^"
-# How much of a passage the steps after the first answer show the model: a whole part of a table with the usual settings.
+# Default preview length when there is no answer context to reuse.
 SHOWN_LETTERS = 800
 _DATAMARK_WS = re.compile(r"[ \t]+")
 _DATAMARK_SENTINEL = "\u2060"
@@ -80,6 +80,13 @@ def undatamark_text(text: str, marker: str = DATAMARK_CHAR) -> str:
         return " "
 
     return "\n".join(token_re.sub(_decode_match, line) for line in text.split("\n"))
+
+
+class FramedEvidence(NamedTuple):
+    """The passages shown to the generator and the instruction for reading their labels."""
+
+    text: str
+    rule: str
 
 
 def new_boundary() -> str:
