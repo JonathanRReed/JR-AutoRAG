@@ -1773,6 +1773,7 @@ class Orchestrator:
         provider = config.provider if config else None
         report = current_screening_report()
         payload = {
+            **({"graph": version} if (version := self._graph_version(document_ids)) else {}),
             "comparison_refill_version": 3,
             "passage_selection_version": 17,
             "check_completed_claim": _CHECK_COMPLETED_CLAIM,
@@ -1800,8 +1801,6 @@ class Orchestrator:
                 "generator_model": provider.generator_model if provider else "",
             },
         }
-        if version := self._graph_version(document_ids):
-            payload["graph"] = version
         encoded = json.dumps(payload, sort_keys=True, default=str)
         return hashlib.sha256(encoded.encode()).hexdigest()[:16]
 
