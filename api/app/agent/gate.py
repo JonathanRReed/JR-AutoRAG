@@ -21,10 +21,13 @@ from ..core.auth import get_auth
 from ..core.documents import Document, content_sha256
 from ..core.ingest import _LANGEXTRACT_SYNTHETIC_BEGIN, _LANGEXTRACT_SYNTHETIC_END
 from ..core.markdown_text import uses_hash_headings
+from ..core.masked import MaskedDocument
 from ..core.pdf_pages import parse_page_ranges
 from ..core.pii_detector import mask_texts
 from ..core.places import Places, from_metadata, place_of
 from ..core.source_screening import REASON_UNRESOLVED_SOURCE
+from .contract import without_controls
+from .fold import Folded
 
 if TYPE_CHECKING:
     from ..services import ServiceContainer
@@ -63,6 +66,10 @@ class View:
     redacted: bool
     filtered: bool
     hash_headings: bool = field(repr=False, default=True)
+
+    @cached_property
+    def folded(self) -> Folded:
+        return Folded(self.text)
 
     @cached_property
     def headings(self) -> tuple[list[int], list[str]]:
@@ -126,18 +133,50 @@ def _made_by_the_app(document: Document) -> Iterator[tuple[int, int]]:
         yield line.start, line.end
 
 
-def _view(document: Document, trust: str, redact: bool) -> View:
-    text, title, path = document.text, document.title, path_of(document)
+@dataclass(frozen=True)
+class _Known:
+    """What was worked out for a document, with personal data masked in every name when redaction is on."""
+
+    document: Document
+    title: str
+    path: str
+    type: str
+    places: Places | None
+    labels: dict[int, str]
+    masked: MaskedDocument | None  # Only when some letter is masked, in the text or in the title.
+
+
+def _known(document: Document, redact: bool) -> _Known:
+    places, labels = from_metadata(document.metadata)
+    names = [document.title, path_of(document), type_of(document)]
+    masked = None
     if redact:
-        text, title, path = mask_texts(text, title, path)
+        spans = places.spans if places else []
+        inside = [name for name, *_ in spans if isinstance(name, str)]
+        text, *seen = mask_texts(document.text, *names, *inside, *labels.values())
+        names, seen = seen[:3], seen[3:]
+        if places and inside:
+            shown = iter(seen[:len(inside)])
+            places = places._replace(spans=[(next(shown) if isinstance(name, str) else name, a, b) for name, a, b in spans])
+        labels = dict(zip(labels, seen[len(inside):], strict=True))
+        # A file called "anna@firma.example" has no type, and its ending is part of the address.
+        names[2] = "txt" if "\u2588" in names[1][-len(names[2]):] else names[2]
+        if text != document.text or names[0] != document.title:
+            masked = MaskedDocument(content_sha256(document.text), names[0], text)
+    title, path, kind = (without_controls(name) for name in names)
+    return _Known(document, title, path, kind, places, labels, masked)
+
+
+def _view(known: _Known, trust: str, redact: bool) -> View:
+    document = known.document
+    text = without_controls(known.masked.text if known.masked else document.text)
     for start, end in _made_by_the_app(document):
         text = text[:start] + _NOT_ORIGINAL * (end - start) + text[end:]
     metadata = document.metadata
-    places, labels = from_metadata(metadata)
     return View(
-        id=document.id, title=title, path=path, text=text, version=content_sha256(document.text),
-        file_sha256=metadata.get("file_bytes_sha256", ""), type=type_of(document),
-        date=day_of(document), trust=trust, places=places, labels=labels,
+        id=document.id, title=known.title, path=known.path, text=text, version=content_sha256(document.text),
+        file_sha256=metadata.get("file_bytes_sha256", ""), type=known.type,
+        date=day_of(document), trust=trust, places=known.places, labels=known.labels,
         scanned=frozenset(parse_page_ranges(metadata.get("pages_ocr", ""))), redacted=redact,
         filtered="[FILTERED]" in document.text and "prompt_injection_attempts" in metadata,
         hash_headings=uses_hash_headings(metadata),
@@ -148,9 +187,9 @@ class Views:
     """What was worked out for each document. It outlives a request; whether a caller may see it is asked every time."""
 
     def __init__(self) -> None:
-        self._views: OrderedDict[str, tuple[Document, tuple[Any, ...], View]] = OrderedDict()
+        self._views: OrderedDict[str, tuple[_Known, str, View]] = OrderedDict()
         self._screened: dict[str, tuple[str, tuple[Any, ...], Any]] = {}
-        self._names: dict[str, tuple[Document, str, str]] = {}
+        self._known: dict[str, tuple[bool, _Known]] = {}
         self._lock = threading.Lock()
 
     def screened(self, container: ServiceContainer, document: Document, state: tuple[Any, ...]) -> Any:
@@ -163,40 +202,38 @@ class Views:
             seen = self._screened[document.id] = (document.text, state, assessment)
         return seen[2]
 
+    def known(self, document: Document, redact: bool) -> _Known:
+        seen = self._known.get(document.id)
+        if seen is None or seen[0] != redact or seen[1].document is not document:
+            seen = self._known[document.id] = (redact, _known(document, redact))
+        return seen[1]
+
+    def new_letters(self, documents: list[Document]) -> int:
+        """How long the texts are in which nobody has looked for personal data yet."""
+        return sum(len(document.text) for document in documents
+                   if (seen := self._known.get(document.id)) is None or seen[1].document is not document)
+
     def view(self, document: Document, trust: str, redact: bool) -> View:
-        key = (trust, redact)
+        known = self.known(document, redact)
         with self._lock:
             seen = self._views.get(document.id)
-            if seen is not None and seen[0] is document and seen[1] == key:
+            if seen is not None and seen[0] is known and seen[1] == trust:
                 self._views.move_to_end(document.id)
                 return seen[2]
-        view = _view(document, trust, redact)
+        view = _view(known, trust, redact)
         with self._lock:
-            self._views[document.id] = (document, key, view)
-            if redact:
-                self._names[document.id] = (document, view.title, view.path)
+            self._views[document.id] = (known, trust, view)
             self._views.move_to_end(document.id)
             while len(self._views) > _MOST_VIEWS:
                 self._views.popitem(last=False)
         return view
 
 
-    def names(self, document: Document, redact: bool) -> tuple[str, str]:
-        """Title and path as a caller may see them."""
-        if not redact:
-            return document.title, path_of(document)
-        seen = self._names.get(document.id)
-        if seen is None or seen[0] is not document:
-            view = self.view(document, "", True)
-            return view.title, view.path
-        return seen[1], seen[2]
-
-
 class Gate:
     """One caller's way to the documents, for one request."""
 
-    def __init__(self, container: ServiceContainer, views: Views, user_id: str | None) -> None:
-        self._container, self._views, self._user = container, views, user_id
+    def __init__(self, container: ServiceContainer, views: Views, user_id: str | None, admin: bool = False) -> None:
+        self._container, self._views, self.user, self._admin = container, views, user_id, admin
         default_public, _ = resolve_acl_defaults(get_auth().require_auth())
         self._rules = get_acl_enforcer(default_public=default_public)
         orchestrator = container.orchestrator
@@ -205,7 +242,7 @@ class Gate:
 
     def _refuses(self, document: Document) -> str:
         """Why the caller doesn't get this document, or nothing."""
-        if not self._rules.check_access(document.id, self._user, "read")[0]:
+        if not self._rules.check_access(document.id, self.user, "read")[0]:
             return MISSING  # That it exists is not said either.
         assessment = self._views.screened(self._container, document, self.screening)
         return WITHHELD if assessment.withheld else ""
@@ -217,8 +254,16 @@ class Gate:
             raise Closed(reason)
         return self._views.view(document, self._views.screened(self._container, document, self.screening).trust_level, self.redacts)
 
-    def names(self, document: Document) -> tuple[str, str]:
-        return self._views.names(document, self.redacts)
+    def known(self, document: Document) -> _Known:
+        return self._views.known(document, self.redacts)
+
+    def names(self, *names: str) -> list[str]:
+        """Names of files that need not be in the index, masked in the same way."""
+        return mask_texts(*names) if self.redacts else list(names)
+
+    def may_replace(self, document: Document) -> bool:
+        """As for an upload in the app: without keys everyone may, and a key needs the right to this very document."""
+        return self._admin or not get_auth().require_auth() or self._rules.check_access(document.id, self.user, "write")[0]
 
     def documents(self) -> tuple[list[Document], list[tuple[str, str]]]:
         """The documents that this caller may see, and the id and reason of those that screening holds back."""

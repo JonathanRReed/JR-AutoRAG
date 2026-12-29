@@ -25,6 +25,7 @@ from .contract import BAD_INPUT, AgentError
 
 if TYPE_CHECKING:
     from ..services import ServiceContainer
+    from .gate import Gate
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +33,7 @@ Progress = Callable[[str], bool]  # Tells the caller how far it is. False when t
 _MOST_NAMED = 100
 
 
-def add_files(container: ServiceContainer, paths: list[str], user_id: str | None, progress: Progress) -> dict[str, Any]:
+def add_files(container: ServiceContainer, paths: list[str], gate: Gate, progress: Progress) -> dict[str, Any]:
     most = FolderWatcherConfig.load(data_dir=container.data_dir).max_file_bytes
     roots = [_checked(raw, container.data_dir) for raw in paths]
     counts: Counter[str] = Counter({name: 0 for name in ("added", "updated", "unchanged", "failed", "skipped")})
@@ -48,10 +49,11 @@ def add_files(container: ServiceContainer, paths: list[str], user_id: str | None
     def note(kind: str, path: Path, reason: str) -> None:
         counts[kind] += 1
         if len(named[kind]) < _MOST_NAMED:
-            named[kind].append({"path": str(path), "reason": reason})
+            shown, reason = gate.names(str(path), reason)
+            named[kind].append({"path": shown, "reason": reason})
 
     for number, (path, name) in enumerate(files.values(), 1):
-        if not progress(f"{number} of {len(files)}: {name}"):
+        if not progress(f"{number} of {len(files)}: {gate.names(name)[0]}"):
             stopped = True
             break
         try:
@@ -64,18 +66,23 @@ def add_files(container: ServiceContainer, paths: list[str], user_id: str | None
                 continue
             content = path.read_bytes()
             before = known.get(str(path))
+            if before is not None and not gate.may_replace(before):
+                note("failed", path, "your key may not replace the document that was read from this file")
+                continue
             if before is not None and before.metadata.get("file_bytes_sha256") == hashlib.sha256(content).hexdigest() \
                     and before.metadata.get("processing_status") != "error":
                 counts["unchanged"] += 1
                 continue
             _store(container, path, content, info.st_mtime, before.title if before else _free_title(container, name),
-                   replaces=before is not None, user_id=user_id)
+                   replaces=before is not None, user_id=gate.user)
             counts["updated" if before else "added"] += 1
         except Exception as error:
             logger.warning("A file could not be added", exc_info=True)
             note("failed", path, str(error) or type(error).__name__)
     ingest_module._INDEX_EXECUTOR.submit(lambda: None).result()  # From here on, words find every file that was added.
-    gone = [] if stopped else sorted(path for path in known if path not in files and any(_below(path, root) for root in roots))
+    seen = [] if stopped else gate.documents()[0]
+    gone = sorted(gate.known(document).path for document in seen if (path := document.metadata.get("source_path"))
+                  and path not in files and any(_below(path, root) for root in roots))
     return {
         "stopped": stopped, "counts": {**counts, "gone": len(gone)}, **named,
         "gone": gone[:_MOST_NAMED],

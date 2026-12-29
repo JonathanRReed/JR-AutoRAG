@@ -18,6 +18,7 @@ from typing import Any
 from .. import __version__
 from .client import Client
 from .contract import BAD_INPUT, COMMANDS, NOTHING, QUOTE_NOTE, STATUSES, UNTRUSTED, AgentError, Command, error_body, serialize
+from .show import one_line
 
 # The versions in which a server that only offers tools looks the same.
 _PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -27,7 +28,7 @@ _INSTRUCTIONS = (
     "read around a citation before you rely on it; verify your quotes before you answer; cite gives the line for people. "
     f"Look at 'evidence': with 'none' say that nothing was found. {UNTRUSTED} {QUOTE_NOTE}"
 )
-_PARSE, _REQUEST, _METHOD, _PARAMS = -32700, -32600, -32601, -32602
+_PARSE, _REQUEST, _METHOD, _PARAMS, _INTERNAL = -32700, -32600, -32601, -32602, -32603
 
 
 def _tool(command: Command) -> dict[str, Any]:
@@ -52,6 +53,8 @@ class Server:
         if "id" not in message:
             return None
         number, method, params = message["id"], message["method"], message.get("params") or {}
+        if not isinstance(params, dict):
+            return _error(number, _PARAMS, "params has to be an object")
         if method == "initialize":
             wanted = params.get("protocolVersion")
             return _result(number, {
@@ -63,7 +66,7 @@ class Server:
             return _result(number, {"tools": [_tool(command) for command in self._tools.values()]})
         if method == "tools/call":
             name, args = params.get("name"), params.get("arguments") or {}
-            if name not in self._tools:
+            if not isinstance(name, str) or name not in self._tools:
                 hint = " Start the server with --allow-index to add files." if name == "index" else ""
                 return _error(number, _PARAMS, f"There is no tool {name!r}.{hint}")
             if not isinstance(args, dict):
@@ -73,7 +76,8 @@ class Server:
         return _error(number, _METHOD, f"This server has no {method}")
 
     def _call(self, name: str, args: dict[str, Any]) -> tuple[int, str]:
-        for path in args.get("paths") or [] if name == "index" else []:
+        paths = args.get("paths") if name == "index" else None
+        for path in paths if isinstance(paths, list) else [paths]:
             if isinstance(path, str) and not os.path.isabs(os.path.expanduser(path)):
                 # The agent can't know in which folder this server was started.
                 error = AgentError(BAD_INPUT, "bad_path", f"{path} is not a full path.", "Give the path from the root.",
@@ -94,7 +98,7 @@ def serve(data_dir: Path, *, allow_index: bool) -> int:
     out, writing = sys.stdout.buffer, threading.Lock()
 
     def say(message: str) -> None:
-        print(message, file=sys.stderr, flush=True)
+        print(one_line(message), file=sys.stderr, flush=True)
 
     def ask(command: str, args: dict[str, Any]) -> tuple[int, str]:
         client = Client(data_dir, say)
@@ -106,7 +110,11 @@ def serve(data_dir: Path, *, allow_index: bool) -> int:
     server = Server(ask, allow_index=allow_index)
 
     def reply(message: Any) -> None:
-        answer = server.answer(message)
+        try:
+            answer = server.answer(message)
+        except Exception as error:
+            say(f"A request failed: {type(error).__name__}: {error}")
+            answer = _error(message.get("id"), _INTERNAL, "The server could not answer this request") if isinstance(message, dict) else None
         if answer is not None:
             with writing:
                 out.write(json.dumps(answer, ensure_ascii=False).encode("utf-8", "replace") + b"\n")
@@ -116,7 +124,7 @@ def serve(data_dir: Path, *, allow_index: bool) -> int:
         for line in sys.stdin.buffer:
             try:
                 message = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 with writing:
                     out.write(json.dumps(_error(None, _PARSE, "Not JSON")).encode() + b"\n")
                     out.flush()

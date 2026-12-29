@@ -121,9 +121,11 @@ class WordIndex:
     def weight(self, term: str) -> float:
         """How much a term says: the fewer passages hold it, the more."""
         places = self._places.get(term)
-        if places is None:
-            return 0.0
-        weight = self._weight(len(places) // 2)
+        return 0.0 if places is None else self.worth(len(places) // 2, len(self._lengths))
+
+    def worth(self, held: int, passages: int) -> float:
+        """The weight of a term that stands in ``held`` of ``passages`` passages."""
+        weight = math.log(passages - held + 0.5) - math.log(held + 0.5)
         if weight >= 0:
             return weight
         if self._common_weight is None:

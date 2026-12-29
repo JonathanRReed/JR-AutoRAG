@@ -14,6 +14,7 @@ from test_screening_enforcement import DIRECTED_TEXT, FLAG_MARKER
 
 from app.agent import citations
 from app.agent.contract import COMMANDS, FOUND, NO_ACCESS, NOT_READY, NOTHING, BAD_INPUT, describe
+from app.agent.fold import Folded
 from app.agent.quotes import look_for, nearest, pairs_in
 from app.core.document_acl import get_acl_enforcer
 from app.schemas.config import OCRPolicy, ProviderConfig
@@ -82,7 +83,7 @@ def test_index_calls_no_model_whatever_the_settings_say(tmp_path, folder, no_net
 
 
 def test_a_result_names_its_place_exactly(agent, folder):  # noqa: F811
-    body = search(agent, "What is the notice period of the lease?")
+    body = search(agent, "What is the notice period of the lease?", explain=True)
     hit = body["results"][0]
     stored = agent.document("Mietvertrag")
     assert body["exit_code"] == FOUND and body["evidence"]["label"] == "strong" and body["evidence"]["calibrated"] is False
@@ -228,7 +229,7 @@ def test_verify_one_quote(agent):  # noqa: F811
     actual = check["actual"]
     assert agent.document("Mietvertrag").text[actual["start"]:actual["end"]] == "a notice period of three months"
     code, check = verify("a  notice\nperiod of three months")
-    assert (code, check["status"]) == (FOUND, "exact_except_blanks")
+    assert (code, check["status"]) == (FOUND, "same_words")
     code, check = verify("a notice period of six months")
     assert (code, check["status"], check["found"]) == (NOTHING, "not_found", False)
     assert check["nearest"]["text"] == "a notice period of three months"
@@ -385,7 +386,7 @@ def test_the_profiles_use_the_models_they_name_and_say_when_one_is_missing(agent
     assert read == [] and words["ranking"]["search_model"] is None and "warnings" not in words
     fast = agent.ask("search", question="Where may dogs run?", profile="fast", min_evidence="none", explain=True)
     assert read and fast["ranking"]["used"] == "fast" and "meaning" in fast["results"][0]["score_parts"]
-    best = agent.ask("search", question="Where may dogs run?", profile="best")
+    best = agent.ask("search", question="Where may dogs run?", profile="best", explain=True)
     assert best["ranking"]["used"] == "best" and "garden" in best["results"][0]["quote"]
     assert set(best["results"][0]["score_parts"]) >= {"meaning", "fused", "rerank"} and best["results"][0]["score"] == 5.0
 
@@ -454,16 +455,17 @@ def test_citation_ids_catch_typing_errors():
 
 def test_the_nearest_text_and_the_pairs():
     text = "One two. " * 500 + "The fee for a boat is 340 euros per night. " + "Three four. " * 500
-    near = nearest("The fee for a ship is 340 euros a night", text, 0)
+    near = nearest("The fee for a ship is 340 euros a night", text, Folded(text), 0)
     assert text[near.start:near.end] == "The fee for a boat is 340 euros per night"
     assert near.differences == [{"yours": "ship", "original": "boat"}, {"yours": "a", "original": "per"}]
-    assert nearest("the fee for a boat IS 340", text, 0).differences[0] == {"yours": "the", "original": "The"}
+    assert nearest("the fee for a boat IS 340", text, Folded(text), 0).differences[0] == {"yours": "the", "original": "The"}
     twice = "Yes, he said. No. Yes, he said."
-    assert look_for("Yes, he said.", twice, 18, 31)[:2] == (18, 31)
+    assert look_for("Yes, he said.", twice, Folded(twice), 18, 31)[:2] == (18, 31)
     one, two = (str(citations.Citation("k3fa", "7q2m9x4t", "6b8c2d", n, n + 5)) for n in (1, 2))
-    assert pairs_in(f'"a" and "b" [{one}][{two}], then “c” ({two})') == [("a", [one, two]), ("b", [one, two]), ("c", [two])]
-    assert pairs_in(f"> quoted lines\n> go on [{one}]") == [("quoted lines\ngo on", [one])]
-    assert pairs_in(f'[{one}]: "after the id"') == [("after the id", [one])]
+    assert pairs_in(f'"a" and "b" [{one}][{two}], then “c” ({two})') == [
+        ("a", one, True), ("b", one, True), ("a", two, True), ("b", two, True), ("c", two, True)]
+    assert pairs_in(f"> quoted lines\n> go on [{one}]") == [("quoted lines\ngo on", one, True)]
+    assert pairs_in(f'[{one}]: "after the id"') == [(None, one, True), ("after the id", None, True)]
 
 
 def test_schema_tells_everything_and_starts_without_the_app():

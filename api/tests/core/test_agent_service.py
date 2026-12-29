@@ -87,7 +87,7 @@ def test_json_for_programs_text_for_people_and_messages_on_stderr(shared):
     body = shared.ask("search", "notice period of the lease", "--profile", "words")
     assert body["results"][0]["title"] == "Büro Süd/Mietvertrag Müller.pdf"
     code, out, _ = shared.run("--text", "search", "notice period of the lease", "--profile", "words")
-    assert code == 0 and out.startswith("Evidence: strong\n") and "pages 1 to 3 (printed i to 12)" in out
+    assert code == 0 and "\nEvidence: strong\n" in out and "pages 1 to 3 (printed i to 12)" in out
     citation = body["results"][0]["citation"]
     for command in (("find", "force majeure"), ("read", citation), ("cite", citation), ("status",), ("verify", citation, "--quote", "nope nope")):
         assert shared.run(*command, "--text")[1].strip()
@@ -107,7 +107,8 @@ def test_exit_codes(shared, tmp_path):
 def test_the_key_of_an_app_that_asks_for_one(tmp_path):
     with tempfile.TemporaryDirectory(prefix="jr-", dir="/tmp") as run:
         terminal = Terminal(tmp_path, run)
-        terminal.env.update(AUTORAG_AUTH_ENABLED="true", AUTORAG_API_KEYS="all-rights-key-1", AUTORAG_READ_KEYS="reading-key-12")
+        terminal.env.update(AUTORAG_AUTH_ENABLED="true", AUTORAG_API_KEYS="all-rights-key-1", AUTORAG_WRITE_KEYS="writing-key-12",
+                            AUTORAG_READ_KEYS="reading-key-12")
         note = tmp_path / "note.txt"
         note.write_text("The parrot lives in the office.")
         assert terminal.ask("index", str(note))["error"]["code"] == "key_needed"
@@ -115,6 +116,13 @@ def test_the_key_of_an_app_that_asks_for_one(tmp_path):
         assert terminal.ask("index", str(note), JR_AUTORAG_API_KEY="all-rights-key-1")["counts"]["added"] == 1
         assert terminal.ask("find", "parrot", JR_AUTORAG_API_KEY="all-rights-key-1")["total"] == 1
         assert terminal.ask("find", "parrot", JR_AUTORAG_API_KEY="reading-key-12")["error"]["code"] == "no_documents"  # Not theirs.
+        note.write_text("The parrot has moved out.")
+        assert terminal.ask("index", str(note), JR_AUTORAG_API_KEY="writing-key-12")["counts"]["failed"] == 1
+        mine = tmp_path / "mine.txt"
+        mine.write_text("The parrot of another key.")
+        assert terminal.ask("index", str(mine), JR_AUTORAG_API_KEY="writing-key-12")["counts"]["added"] == 1
+        mine.write_text("Replaced by the key with all rights.")
+        assert terminal.ask("index", str(mine), JR_AUTORAG_API_KEY="all-rights-key-1")["counts"]["updated"] == 1
         os.kill(terminal.service(), signal.SIGTERM)
         terminal.wait_until_gone()
 

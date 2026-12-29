@@ -13,7 +13,7 @@ from typing import Any, NoReturn
 from . import __version__
 from .agent.client import Client, default_data_dir
 from .agent.contract import BAD_INPUT, COMMANDS, EXIT_CODES, AgentError, Command, Param, describe, error_body, serialize
-from .agent.show import as_text
+from .agent.show import as_text, one_line
 
 _STOPPED = 130
 
@@ -83,7 +83,7 @@ def _add_shared(parser: argparse.ArgumentParser, *, top: bool = False) -> None:
 
 
 def _say(message: str) -> None:
-    print(message, file=sys.stderr, flush=True)
+    print(one_line(message), file=sys.stderr, flush=True)
 
 
 def _write(body: str, as_json: bool) -> None:

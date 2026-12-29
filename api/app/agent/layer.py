@@ -21,7 +21,8 @@ from ..core.audit import AuditAction, AuditEntry, get_audit_log
 from ..core.chunking import _sentence_spans
 from ..core.documents import Document, content_sha256
 from ..core.hybrid_retrieval import EmbeddingModelPreset
-from ..core.words import words
+from ..core.masked import MaskedDocument
+from ..core.words import _JOINED_LETTER, words
 from .citations import Citation, document_name, index_name, looks_like_one, parse, version_name
 from .contract import (
     BAD_INPUT,
@@ -39,9 +40,10 @@ from .contract import (
     serialize,
 )
 from .contract import check as check_args
-from .gate import WITHHELD, Closed, Gate, View, Views, day_of, type_of
+from .fold import Folded
+from .gate import WITHHELD, Closed, Gate, View, Views, day_of
 from .indexing import Progress, add_files
-from .quotes import Match, look_for, nearest, pairs_in
+from .quotes import MOST_PAIRS, Pair, look_for, nearest, pairs_in, places
 from .show import place_in_words
 
 if TYPE_CHECKING:
@@ -55,6 +57,11 @@ _POOL = 100  # Without the reranking model, this many passages are looked at.
 _MODEL_WAIT = 60.0
 _SENTENCE_REACH = 1500
 _LOADING = {"pending", "loading"}
+_MOST_CHECKS = 200
+_MANY_LETTERS = 5_000_000
+_UNCHECKED = {"no_citation", "no_quote", "unclear_quote", "not_checked"}
+# The keyword index cuts a word at these signs, and letters without spaces between words into pairs.
+_CUT_WORDS = re.compile("[\u00ad\u200b\u2060\ufeff]")
 
 
 def tokens_in(value: Any) -> int:
@@ -83,13 +90,14 @@ class Layer:
         engine = self._container.retrieval_engine
         return set(self._container.ingest.unread()) if engine.has_embedder or engine.loading() else set()
 
-    async def answer(self, command: str, args: dict[str, Any], user_id: str | None, progress: Progress) -> tuple[int, str]:
+    async def answer(self, command: str, args: dict[str, Any], user_id: str | None, progress: Progress, *,
+                     admin: bool = False) -> tuple[int, str]:
         """The exit code and the body, which is the same for every caller."""
         began = time.perf_counter()
         try:
             args = check_args(command, args)
             if command == "index":
-                code, content = await self._index(args, user_id, progress)
+                code, content = await self._index(args, Gate(self._container, self._views, user_id, admin), progress)
             elif command == "search":
                 code, content = await self._search(args, user_id, progress)
             else:
@@ -180,10 +188,10 @@ class Layer:
             documents = [document for document in documents if document.id in ids]
         if path := args["path"]:
             pattern = path if "*" in path else f"*{path}*"
-            documents = [d for d in documents if fnmatch.fnmatchcase(_nfc(gate.names(d)[1]).lower(), pattern.lower())]
+            documents = [d for d in documents if fnmatch.fnmatchcase(_nfc(gate.known(d).path).lower(), pattern.lower())]
         if args["type"]:
             types = {kind.lower().lstrip(".") for kind in args["type"]}
-            documents = [document for document in documents if type_of(document) in types]
+            documents = [document for document in documents if gate.known(document).type in types]
         if args["after"]:
             documents = [document for document in documents if day_of(document) >= args["after"]]
         if args["before"]:
@@ -195,8 +203,8 @@ class Layer:
         wanted = _nfc(name).casefold()
         for fits in (
             lambda d: d.id == name,
-            lambda d: wanted in (_nfc(name_).casefold() for name_ in gate.names(d)),
-            lambda d: PurePath(_nfc(gate.names(d)[1]).casefold()).name == wanted,
+            lambda d: wanted in (_nfc(name_).casefold() for name_ in (gate.known(d).title, gate.known(d).path)),
+            lambda d: PurePath(_nfc(gate.known(d).path).casefold()).name == wanted,
             lambda d: len(name) >= 8 and d.id.startswith(name.lower()),
         ):
             if found := [document for document in documents if fits(document)]:
@@ -215,7 +223,7 @@ class Layer:
     # search
 
     async def _search(self, args: dict[str, Any], user_id: str | None, progress: Progress) -> tuple[int, dict[str, Any]]:
-        gate, everything, documents = await asyncio.to_thread(self._look_at_documents, args, user_id)
+        gate, everything, documents, masked = await asyncio.to_thread(self._look_at_documents, args, user_id, progress)
         engine, config = self._container.retrieval_engine, self._container.retrieval_engine._config
         profile, warnings = args["profile"], []
         dense = profile != "words" and bool(config.embedding_model)
@@ -224,6 +232,7 @@ class Layer:
             dense = False  # It would send the question to another computer.
         await self._until_loaded(dense, rerank, progress)
         parts: dict[str, dict[str, tuple[int, float]]] = {}
+        weights: dict[str, float] = {}
         pool = config.rerank_top_k if rerank and engine._reranker is not None else _POOL
         bundle = None
         if documents:
@@ -233,6 +242,8 @@ class Layer:
                 routing_params={
                     "use_dense": dense, "use_reranking": rerank, "use_colbert": False, "retrieval_mode": "float32",
                     "recency_weight": 0, "_score_parts": parts,  # What counts for being new would change every day.
+                    "_word_weights": weights,
+                    "_masked": masked,
                 },
             )
         meaning, reranked = (any(name in found for found in parts.values()) for name in ("meaning", "rerank"))
@@ -241,12 +252,16 @@ class Layer:
             warnings.append(f"The profile {profile} was asked for, but {used} was used: a model is missing or not ready. See status.")
         elif profile == "best" and not meaning and bundle and bundle.chunks:
             warnings.append("Only words were compared before reranking: the search model is missing or not ready. See status.")
-        return await asyncio.to_thread(self._results, gate, args, everything, bundle.chunks if bundle else [], parts, used, warnings)
+        return await asyncio.to_thread(self._results, gate, args, everything, bundle.chunks if bundle else [], parts, weights, used, warnings)
 
-    def _look_at_documents(self, args: dict[str, Any], user_id: str | None) -> tuple[Gate, list[Document], list[Document]]:
+    def _look_at_documents(self, args: dict[str, Any], user_id: str | None,
+                           progress: Progress) -> tuple[Gate, list[Document], list[Document], dict[str, MaskedDocument]]:
         gate = Gate(self._container, self._views, user_id)
         everything = self._need_documents(gate)
-        return gate, everything, self._filtered(gate, everything, args)
+        if gate.redacts and self._views.new_letters(everything) > _MANY_LETTERS:
+            progress("Looking for personal data to mask. This happens once after a start...")
+        documents = self._filtered(gate, everything, args)
+        return gate, everything, documents, {document.id: masked for document in documents if (masked := gate.known(document).masked)}
 
     async def _until_loaded(self, dense: bool, rerank: bool, progress: Progress) -> None:
         engine = self._container.retrieval_engine
@@ -269,11 +284,9 @@ class Layer:
                              "Ask the status until complete is true, then search again.", "jr-autorag status")
 
     def _results(self, gate: Gate, args: dict[str, Any], everything: list[Document], chunks: list[Any],
-                 parts: dict[str, Any], used: str, warnings: list[str]) -> tuple[int, dict[str, Any]]:
-        engine = self._container.retrieval_engine
+                 parts: dict[str, Any], weights: dict[str, float], used: str, warnings: list[str]) -> tuple[int, dict[str, Any]]:
         index = self._index_block(gate, everything)
         cursor = _Cursor(index["version"], "search", args, "jr-autorag search " + _quoted(args["question"]))
-        weights = engine.word_weights(args["question"])
         least = _LABELS.index(args["min_evidence"])
         page = _Page(args, cursor)
         seen: set[str] = set()
@@ -302,10 +315,10 @@ class Layer:
                 continue
             result = {
                 "rank": 0, "score": _round(chunk.score),
-                "score_parts": {name: {"rank": rank, "score": _round(score)} for name, (rank, score) in made_of.items()},
                 "evidence": _LABELS[label], **self._source(view, full=args["explain"]), **self._at(view, start, end),
                 "quote": quote, **self._marks(view),
-                **({"words_found": sorted(found), "words_missing": sorted(set(weights) - found), "word_share": round(share, 3)}
+                **({"score_parts": {name: {"rank": rank, "score": _round(score)} for name, (rank, score) in made_of.items()},
+                    "words_found": sorted(found), "words_missing": sorted(set(weights) - found), "word_share": round(share, 3)}
                    if args["explain"] else {}),
             }
             if not page.add(number, result):
@@ -352,30 +365,33 @@ class Layer:
         everything = self._need_documents(gate)
         documents = self._filtered(gate, everything, args)
         engine = self._container.retrieval_engine
-        # The index knows which documents hold all the words. Those that it does not know yet are read as well.
-        holding = None if args["inside_words"] else engine.documents_with_words(args["words"])
+        wanted = Folded(args["words"]).text.strip()
+        # The index knows which documents hold all the words. Those that it can't speak for are read as well, and so is each one
+        # with a masked value, whether it holds the words or not.
+        holding = None if args["inside_words"] or _JOINED_LETTER.search(wanted) else engine.documents_with_words(wanted)
         if holding is not None:
             indexed = engine._indexed_source_hashes
-            documents = [document for document in documents if document.id in holding or document.id not in indexed]
-        pattern = _pattern(args["words"], inside=args["inside_words"], match_case=args["match_case"])
+            documents = [d for d in documents if d.id in holding or d.id not in indexed or gate.known(d).masked
+                         or not d.text.isascii() and _CUT_WORDS.search(d.text)]
         index = self._index_block(gate, everything)
         page = _Page(args, _Cursor(index["version"], "find", args, "jr-autorag find " + _quoted(args["words"])))
         total = holders = 0
         full = False
-        for document in sorted(documents, key=lambda d: (_nfc(gate.names(d)[1] or gate.names(d)[0]).casefold(), d.id)):
+        for document in sorted(documents, key=lambda d: (_nfc(gate.known(d).path or gate.known(d).title).casefold(), d.id)):
             try:
                 view = gate.open(document.id)
             except Closed:
                 continue
             before = total
-            for match in pattern.finditer(view.text):
+            for place in places(wanted, view.folded, 0, len(view.text), parts=False, inside=args["inside_words"], match_case=args["match_case"]):
                 total += 1
                 if full or total <= page.cursor.offset:
                     continue
-                start, end = view.clip(*_sentences(view.text, *match.span()))
+                low, high = view.folded.span(*place)
+                start, end = view.clip(*_sentences(view.text, low, high))
                 full = not page.add(total - 1, {
                     **self._source(view), **self._at(view, start, end), "quote": view.text[start:end],
-                    "match": {"text": match.group(), "start": match.start(), "end": match.end()}, **self._marks(view),
+                    "match": {"text": view.text[low:high], "start": low, "end": high}, **self._marks(view),
                 })
             holders += total > before
         content: dict[str, Any] = {
@@ -383,7 +399,8 @@ class Layer:
             "results": page.results, "next_cursor": page.next_cursor,
         }
         if not total:
-            content["hint"] = "These words stand in no document. Try --inside-words, fewer words, or search for the meaning."
+            content["hint"] = ("Not found with this spelling. The words can still stand there in another form, or inside longer ones: "
+                               "try --inside-words, fewer words, or search for the meaning.")
         return (FOUND if total else NOTHING), content
 
     # read
@@ -473,45 +490,48 @@ class Layer:
         if status == "document_withheld":
             raise AgentError(NO_ACCESS, status, "Screening holds this document back.",
                              "A person can look at it in the console and mark it as trusted.", "jr-autorag status")
+        same = self._same_text(gate, citation) if status and citation else {}
         if status == "changed_document" and view is not None:
             raise AgentError(NOTHING, status, "The document was replaced after this citation was made.",
                              "Check the quote with verify, or read the document as it is now.", f"jr-autorag read {view.id}",
-                             document_id=view.id)
+                             document_id=view.id, **same)
         if view is None or citation is None:
             raise AgentError(NOTHING, "document_missing", "There is no document for this citation here.",
-                             "It was deleted, or you may not read it. Search again.", 'jr-autorag search "notice period"')
+                             "It was deleted, or you may not read it. Search again.", 'jr-autorag search "notice period"', **same)
         return view, citation
 
     def _resolve(self, gate: Gate, text: str) -> tuple[str, View | None, Citation | None]:
+        """What is wrong with a citation, or nothing, and its document. An id never leads to any other document."""
         citation = parse(text)
         if citation is None:
             return "bad_citation", None, None
         if citation.index != self.index:
             return "other_index", None, citation
-        store = self._container.document_store
-        named = [document for document in store.list() if document_name(document.id) == citation.document]
-        same_text = [document for document in named if version_name(content_sha256(document.text)) == citation.version]
-        if not same_text:  # The file may have been deleted and added again.
-            hashes = self._container.retrieval_engine._source_hashes(store.list())
-            same_text = [d for d in store.list() if version_name(hashes[d.id]) == citation.version]
-        reasons = set()
-        for document in sorted(same_text, key=lambda d: d.id):
+        named = [document for document in self._container.document_store.list() if document_name(document.id) == citation.document]
+        reason = ""
+        for document in sorted(named, key=lambda d: (version_name(content_sha256(d.text)) != citation.version, d.id)):
             try:
                 view = gate.open(document.id)
             except Closed as closed:
-                reasons.add(closed.reason)
+                reason = reason or closed.reason
                 continue
-            if citation.start < citation.end <= len(view.text):
-                return "", view, citation
-            return "bad_citation", None, None
-        for document in named:
-            if document in same_text:
-                continue
-            try:
-                return "changed_document", gate.open(document.id), citation
-            except Closed as closed:
-                reasons.add(closed.reason)
-        return ("document_withheld" if WITHHELD in reasons else "document_missing"), None, citation
+            if version_name(view.version) != citation.version:
+                return "changed_document", view, citation
+            start, end = view.clip(citation.start, min(citation.end, len(view.text)))
+            return ("", view, citation) if start < end and citation.end <= len(view.text) else ("bad_citation", None, None)
+        return ("document_withheld" if reason == WITHHELD else "document_missing"), None, citation
+
+    def _same_text(self, gate: Gate, citation: Citation) -> dict[str, Any]:
+        """Other documents with the text that was cited, as a hint. The citation doesn't hold for them."""
+        documents, _ = gate.documents()
+        hashes = self._container.retrieval_engine._source_hashes(documents)
+        same = [gate.known(d) for d in documents if version_name(hashes[d.id]) == citation.version and document_name(d.id) != citation.document]
+        if not same:
+            return {}
+        return {
+            "same_text_in": [{"document_id": one.document.id, "title": one.title, "path": one.path} for one in same[:5]],
+            "same_text_note": "The same text also stands in these other documents. This citation does not hold for them.",
+        }
 
     # verify
 
@@ -521,51 +541,54 @@ class Layer:
             raise AgentError(BAD_INPUT, "what_to_check", "Give a citation id with a quote, or an answer.",
                              "The quote goes behind --quote. A whole text goes behind --answer.",
                              'jr-autorag verify k3fa7q2m9x4t6b8c2d5e-1a4-9c --quote "three months\' notice"')
-        if answer is None:
-            checks = [self._check(gate, quote, [citation])]
-        else:
-            checks = [self._check(gate, words_, ids) for words_, ids in pairs_in(answer)]
+        pairs = [Pair(quote, citation)] if answer is None else pairs_in(answer)
+        if len(pairs) > MOST_PAIRS:
+            raise AgentError(BAD_INPUT, "answer_too_long", f"The answer holds more than {MOST_PAIRS} quotes with their ids.",
+                             f"Check it in parts, with at most {_MOST_CHECKS} quotes each.", "jr-autorag verify --answer -", "answer")
+        checks = [self._check(gate, pair, number < _MOST_CHECKS) for number, pair in enumerate(pairs)]
         found = sum(check["found"] for check in checks)
-        unchecked = sum(check["status"] in ("no_citation", "no_quote") for check in checks)
         content: dict[str, Any] = {
             "index": {"id": self.index, "version": self._version(gate)}, "notice": UNTRUSTED,
             "all_found": bool(checks) and found == len(checks),
-            "counts": {"checks": len(checks), "found": found, "not_checked": unchecked}, "meaning": QUOTE_NOTE, "checks": checks,
+            "counts": {"checks": len(checks), "found": found, "not_checked": sum(check["status"] in _UNCHECKED for check in checks)},
+            "meaning": QUOTE_NOTE, "checks": checks,
         }
         if not checks:
             content["hint"] = "The text holds no quote and no citation id. Write each quote as \"...\" [citation id]."
+        elif content["counts"]["not_checked"]:
+            content["hint"] = f"Not everything was checked. Write each quote as \"...\" [citation id], at most {_MOST_CHECKS} in one call."
         return (FOUND if content["all_found"] else NOTHING), content
 
-    def _check(self, gate: Gate, quote: str | None, ids: list[str]) -> dict[str, Any]:
-        if not ids or quote is None:
-            return {"status": "no_quote" if quote is None else "no_citation", "found": False, "quote": quote,
-                    "citation": ids[0] if ids else None}
-        # Several ids may stand behind one quote. One that holds it is enough.
-        checks = []
-        for text in ids:
-            checks.append(self._check_one(gate, quote, text))
-            if checks[-1]["found"]:
-                break
-        return checks[-1] if checks[-1]["found"] else checks[0]
-
-    def _check_one(self, gate: Gate, quote: str, text: str) -> dict[str, Any]:
-        status, view, citation = self._resolve(gate, text)
-        base = {"quote": quote, "citation": text.strip().strip("[]")}
-        if view is None or citation is None:
+    def _check(self, gate: Gate, pair: Pair, within_limit: bool) -> dict[str, Any]:
+        base = {"quote": pair.quote, "citation": pair.citation and pair.citation.strip().strip("[]")}
+        if pair.quote is None or pair.citation is None or not pair.clear or not within_limit:
+            status = ("unclear_quote" if not pair.clear else "no_quote" if pair.quote is None
+                      else "no_citation" if pair.citation is None else "not_checked")
             return {"status": status, "found": False, **base}
-        match = look_for(quote, view.text, citation.start, citation.end)
-        now = {**self._source(view), **self._found(view, quote, match, citation if not status else None)}
+        status, view, citation = self._resolve(gate, pair.citation)
+        same = self._same_text(gate, citation) if status in ("changed_document", "document_missing") and citation else {}
+        if view is None or citation is None:
+            return {"status": status, "found": False, **base, **same}
         if status:
-            return {"status": status, "found": False, **base, "now": now}
-        return {"status": now.pop("status"), "found": match is not None, **base, **now}
+            now = {**self._source(view), **self._look(view, pair.quote, 0, len(view.text))}
+            return {"status": status, "found": False, **base, "now": now, **same}
+        looked = self._look(view, pair.quote, citation.start, citation.end)
+        return {"status": (status := looked.pop("status")), "found": status in ("exact", "same_words"), **base, **self._source(view), **looked}
 
-    def _found(self, view: View, quote: str, match: Match | None, cited: Citation | None) -> dict[str, Any]:
+    def _look(self, view: View, quote: str, start: int, end: int) -> dict[str, Any]:
+        """Whether the quote stands between these places, else where it stands, else what stands there."""
+        match = look_for(quote, view.text, view.folded, start, end)
+        status = "same_words" if match and match.differences else "exact"
+        if match is None and (start, end) != (0, len(view.text)):
+            match, status = look_for(quote, view.text, view.folded, 0, len(view.text)), "elsewhere"
         if match is not None:
-            exact = "exact" if match.exact else "exact_except_blanks"
-            inside = cited is not None and cited.start <= match.start and match.end <= cited.end
-            return {"status": exact, **({"in_cited_place": inside} if cited else {}),
-                    "actual": {**self._at(view, match.start, match.end), **({} if match.exact else {"text": view.text[match.start:match.end]})}}
-        close = nearest(quote, view.text, cited.start if cited else 0)
+            if view.redacted and "\u2588" in view.text[match.start:match.end]:
+                match = match._replace(differences=[*match.differences, "masked"])  # What stands there is not what is shown.
+                status = "same_words" if status == "exact" else status
+            different = {"differences": match.differences} if match.differences else {}
+            text = {"text": view.text[match.start:match.end]} if different else {}
+            return {"status": status, **different, "actual": {**self._at(view, match.start, match.end), **text}}
+        close = nearest(quote, view.text, view.folded, start)
         if close is None:
             return {"status": "not_found", "nearest": None}
         start, end = view.clip(close.start, close.end)
@@ -621,15 +644,16 @@ class Layer:
         models = engine.get_model_status()
 
         def names(found: list[Document]) -> list[dict[str, Any]]:
-            views = sorted((gate.open(document.id) for document in found), key=lambda view: (view.path, view.id))
-            return [{"document_id": view.id, "title": view.title, "path": view.path} for view in views[:100]]
+            known = sorted((gate.known(document) for document in found), key=lambda one: (one.path, one.document.id))
+            return [{"document_id": one.document.id, "title": one.title, "path": one.path} for one in known[:100]]
 
         block = self._index_block(gate, documents)
+        passages, without_vector = engine.count_passages({document.id for document in documents})
         return (FOUND if documents and block["complete"] else NOT_READY), {
             "index": block,
             "documents": {"ready": len(documents) - len(waiting) - len(failed), "waiting": len(waiting),
                           "failed": len(failed), "withheld": len(held)},
-            "passages": len(engine._chunks), "passages_without_vector": len(engine._missing()),
+            "passages": passages, "passages_without_vector": without_vector,
             "waiting": names(waiting), "failed": names(failed),
             "withheld": [{"document_id": document_id, "reason": reason} for document_id, reason in sorted(held)[:100]],
             "models": {
@@ -641,7 +665,7 @@ class Layer:
                        if documents else "This index holds no document yet.",
         }
 
-    async def _index(self, args: dict[str, Any], user_id: str | None, progress: Progress) -> tuple[int, dict[str, Any]]:
+    async def _index(self, args: dict[str, Any], gate: Gate, progress: Progress) -> tuple[int, dict[str, Any]]:
         if self._read_only:
             raise AgentError(NO_ACCESS, "read_only", "This index can't be changed: its folder is read-only.",
                              "Add the files where the index is kept.", "jr-autorag status")
@@ -649,8 +673,7 @@ class Layer:
             raise AgentError(NOT_READY, "already_indexing", "Files are being added right now.",
                              "Wait for that run, then start this one.", "jr-autorag status")
         async with self._indexing:
-            content = await asyncio.to_thread(add_files, self._container, args["paths"], user_id, progress)
-        gate = Gate(self._container, self._views, user_id)
+            content = await asyncio.to_thread(add_files, self._container, args["paths"], gate, progress)
         documents, _ = await asyncio.to_thread(gate.documents)
         content["index"] = self._index_block(gate, documents)
         return (FOUND if content["counts"]["failed"] == 0 and not content["stopped"] else NOTHING), content
@@ -730,18 +753,6 @@ def _share(weights: dict[str, float], passage: str) -> tuple[float, set[str]]:
     found = {term for term in weights if term in exact or term in stems and stems[term] in openings[len(stems[term])]}
     total = sum(weights.values())
     return (sum(weights[term] for term in found) / total if total else 0.0), found
-
-
-def _pattern(text: str, *, inside: bool, match_case: bool) -> re.Pattern[str]:
-    """The words with any blanks between them. Letters with accents are found in both ways they can be written."""
-    forms = []
-    for form in dict.fromkeys((_nfc(text), unicodedata.normalize("NFD", text))):
-        parts = form.split()
-        body = r"\s+".join(re.escape(part) for part in parts)
-        if not inside:
-            body = (r"(?<!\w)" if parts[0][0].isalnum() else "") + body + (r"(?!\w)" if parts[-1][-1].isalnum() else "")
-        forms.append(body)
-    return re.compile("|".join(forms), 0 if match_case else re.IGNORECASE)
 
 
 def _sentences(text: str, start: int, end: int) -> tuple[int, int]:

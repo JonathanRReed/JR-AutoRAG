@@ -2,15 +2,32 @@
 
 from __future__ import annotations
 
+import re
 import textwrap
 from typing import Any
 
+from .contract import without_controls
+
+# Signs that turn the direction of the text around, so that a line reads as something else.
+_TURNING = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def one_line(text: Any) -> str:
+    """A message or a name as one line, with nothing in it that steers a terminal."""
+    return " ".join(_TURNING.sub("", without_controls(str(text))).split())
+
 
 def as_text(body: dict[str, Any]) -> str:
+    return _TURNING.sub("", without_controls(_as_text(body)))
+
+
+def _as_text(body: dict[str, Any]) -> str:
     if error := body.get("error"):
-        lines = [error["message"], error["hint"]]
+        lines = [one_line(error["message"]), one_line(error["hint"])]
+        lines += [f"The same text also stands in {one_line(one['title'])}, which is another document." for one in error.get("same_text_in", [])]
         return "\n".join([*lines, *([f"Example: {error['example']}"] if error.get("example") else [])])
-    lines = _SHOWN[body["command"]](body)
+    lines = [body["notice"], ""] if body.get("notice") else []
+    lines += _SHOWN[body["command"]](body)
     lines += [f"Note: {warning}" for warning in body.get("warnings", [])]
     if body.get("hint"):
         lines.append(body["hint"])
@@ -53,18 +70,23 @@ def _find(body: dict[str, Any]) -> list[str]:
 
 def _read(body: dict[str, Any]) -> list[str]:
     more = [f"Read on: --start {body['next_start']}"] if body["next_start"] is not None else []
-    return [f"{place_in_words(body)}  [{body['citation']}]", "", body["text"], "", *more]
+    return [f"{place_in_words(body)}  [{body['citation']}]", "", _block(body["text"]), "", *more]
 
 
 def _verify(body: dict[str, Any]) -> list[str]:
     lines = []
     for check in body["checks"]:
-        lines.append(f"{check['status'].replace('_', ' ')}: {check['quote'] or check['citation']}")
+        kinds = [kind.replace("_", " ") for kind in check.get("differences", [])]
+        status = check["status"].replace("_", " ") + (f" ({', '.join(kinds)})" if kinds else "")
+        lines.append(f"{status}: {one_line(check['quote'] or check['citation'])}")
         if near := check.get("nearest") or check.get("now", {}).get("nearest"):
             lines.append(_block(f"The text says: {near['text']}  [{near['citation']}]"))
         elif actual := check.get("actual") or check.get("now", {}).get("actual"):
-            lines.append(_block(f"{place_in_words({**check, **check.get('now', {}), **actual})}  [{actual['citation']}]"))
-    return [*lines, "", body["meaning"]]
+            words = [actual["text"]] if actual.get("text") else []
+            lines.append(_block("\n".join([f"{place_in_words({**check, **check.get('now', {}), **actual})}  [{actual['citation']}]", *words])))
+        lines += [_block(f"The same text also stands in {one_line(one['title'])}, which is another document.")
+                  for one in check.get("same_text_in", [])]
+    return [*lines, "", "All found." if body["all_found"] else "Not all found.", body["meaning"]]
 
 
 def _cite(body: dict[str, Any]) -> list[str]:
@@ -75,14 +97,14 @@ def _status(body: dict[str, Any]) -> list[str]:
     counts = body["documents"]
     lines = [f"Ready: {counts['ready']}  Waiting: {counts['waiting']}  Failed: {counts['failed']}  Held back: {counts['withheld']}"]
     lines += [f"{name.capitalize()} model: {model['name'] or 'none'} ({model['status']})" for name, model in body["models"].items()]
-    lines += [f"{kind.capitalize()}: {document['title']}" for kind in ("waiting", "failed") for document in body[kind]]
+    lines += [f"{kind.capitalize()}: {one_line(document['title'])}" for kind in ("waiting", "failed") for document in body[kind]]
     return [*lines, body["meaning"]]
 
 
 def _index(body: dict[str, Any]) -> list[str]:
     lines = ["  ".join(f"{name.capitalize()}: {number}" for name, number in body["counts"].items())]
-    lines += [f"{kind.capitalize()}: {one['path']} ({one['reason']})" for kind in ("failed", "skipped") for one in body[kind]]
-    lines += [f"Gone: {path}" for path in body["gone"]]
+    lines += [f"{kind.capitalize()}: {one_line(one['path'])} ({one_line(one['reason'])})" for kind in ("failed", "skipped") for one in body[kind]]
+    lines += [f"Gone: {one_line(path)}" for path in body["gone"]]
     return [*lines, "Stopped. Run it again to go on." if body["stopped"] else body["meaning"]]
 
 

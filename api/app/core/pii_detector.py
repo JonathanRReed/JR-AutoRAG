@@ -817,6 +817,8 @@ def mask_texts(*texts: str) -> list[str]:
     detector = get_pii_detector()
     memory = PIIValueMemory(detector)
     memory.register(*texts)
+    if not len(memory):
+        return list(texts)
     masked = []
     for text in texts:
         parts, at = [], 0

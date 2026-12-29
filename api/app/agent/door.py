@@ -143,10 +143,11 @@ class Door:
         try:
             command = str(request["command"])
             try:
-                user = self._user(request.get("key"), "write" if command == "index" else "read")
+                user = self._user(key := request.get("key"), "write" if command == "index" else "read")
             except AgentError as error:
                 return {"exit_code": error.exit_code, "body": serialize(error_body(command, error))}
-            code, body = await self._layer.answer(command, request.get("args") or {}, user, progress)
+            code, body = await self._layer.answer(command, request.get("args") or {}, user, progress,
+                                                   admin=bool(user) and "admin" in get_auth().get_scopes(key))
             return {"exit_code": code, "body": body}
         finally:
             self._working -= 1
