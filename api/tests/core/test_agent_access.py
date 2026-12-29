@@ -145,7 +145,7 @@ def test_the_models_get_no_masked_value_and_rank_a_guess_like_any_other_word(age
     for profile in ("fast", "best"):
         got = [agent.raw("search", question=f"garden office {number}", profile=profile, explain=True, min_evidence="none")
                for number in ("6789", "6788")]
-        first, second = (next(hit for hit in json.loads(text.replace(number, "#"))["results"] if hit["title"] == "staff.txt")
+        first, second = (next(hit for hit in json.loads(text.replace(f'"{number}"', '"#"'))["results"] if hit["title"] == "staff.txt")
                          for (_, text), number in zip(got, ("6789", "6788"), strict=True))
         for hit in (first, second):  # Its place comes from its words. The score is that of the passage it was put beside.
             hit["score_parts"]["meaning"].pop("score")

@@ -1,0 +1,559 @@
+"""One file to text, passages and words, in a process of its own.
+
+A file from outside can hang a reader, eat all memory or crash it. So a small worker makes a copy of itself for each file,
+with a cap on memory and time and without a network, and only takes the result. The checks for hidden orders to a model and
+the masking of personal data happen here too, so that nothing else ever sees the unchecked text.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+import zlib
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+from typing import Any, NamedTuple
+
+from ..agent.fold import _NO_BLANKS
+from ..core.contextual_enrichment import ContextualEnricher
+from ..core.pdf_pages import PdfPage, is_garbled, page_ranges, tidy_text_layers
+from ..core.pii_detector import mask_texts
+from ..core.words import words
+
+LARGEST_FILE = 350_000_000
+LONGEST_TEXT = 40_000_000
+MEMORY = 1_500_000_000
+_READ_SECONDS = 25  # Until the text is out of the file.
+_MOST_SECONDS = 300  # With the checks, which take longer the longer the text is.
+_HELPER_SECONDS = 10
+FIRST_PAGES = 3
+_LONGEST_PASSAGE = 900
+_EDGE_WORDS = 12
+
+TEXT_TYPES = frozenset({"txt", "md", "markdown", "csv", "json", "html", "htm", "eml"})
+# Read by small programs that are not part of the app, when they are installed.
+HELPERS = {"doc": "antiword", "ppt": "catppt"}
+TYPES = TEXT_TYPES | {"pdf", "docx", "xlsx", "pptx", "xls", *HELPERS}
+
+# What became of a file. ``part``: only its first pages are read so far.
+READY, PART, WAITING, SCAN, EMPTY, WITHHELD, FAILED = STATES = ("ready", "part", "waiting", "scan", "empty", "withheld", "failed")
+
+
+class CantRead(Exception):
+    """Why a file gave no text, in words that a person can use. Counted by these words, so nothing about the file is in them."""
+
+
+# These can be different the next time, so an update tries again.
+_NO_RIGHT, _DISK, _GONE, _NOT_INSTALLED = "no right to open the file", "the disk or the network gave an error", "gone before it was read", "is not installed"
+
+
+def worth_another_try(reason: str) -> bool:
+    return reason in (_NO_RIGHT, _DISK, _GONE) or reason.endswith(_NOT_INSTALLED)
+
+
+class Passage(NamedTuple):
+    start: int  # In characters of the text.
+    at: int  # In bytes of the text.
+    bytes: int
+    letters: int
+
+
+_PASSAGE = struct.Struct("<IIHH")
+
+
+class Reading(NamedTuple):
+    """What is kept of one file."""
+
+    about: dict[str, Any]
+    text: bytes
+    passages: list[Passage]
+    words: list[str]
+    edges: list[str]  # The words on both sides of the cut behind each passage, for words that stand together across it.
+
+
+# Files to pages
+
+
+class _Pages(NamedTuple):
+    kind: str  # page, slide or sheet, or nothing when the file has none.
+    parts: list[tuple[int | str, str]]
+    title: str = ""
+    labels: dict[int, str] = {}
+    scans: list[int] = []
+    total: int = 0
+    engine: str = ""
+
+
+def _pdf(path: Path, content: bytes | None, first: bool) -> _Pages:
+    import pypdfium2 as pdfium
+
+    pages: list[PdfPage] = []
+    labels: dict[int, str] = {}
+    scans: list[int] = []
+    title, total, problem = "", 0, "damaged PDF"
+    try:
+        with pdfium.PdfDocument(path if content is None else content) as file:
+            title, total = file.get_metadata_value("Title") or "", len(file)
+            for place in range(min(total, FIRST_PAGES) if first else total):
+                page = PdfPage(place + 1, engine="pdfium")
+                pages.append(page)
+                try:
+                    source = file[place]
+                    layer = source.get_textpage()
+                    page.text = _clean(layer.get_text_bounded())
+                    layer.close()
+                    if not page.text.strip() and next(source.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE], max_depth=3), None):
+                        scans.append(page.number)
+                    source.close()
+                    label = (file.get_page_label(place) or "").strip()[:40]
+                    if label and label != str(page.number):
+                        labels[page.number] = label
+                except pdfium.PdfiumError:
+                    page.failed = True
+    except pdfium.PdfiumError as error:
+        pages = []
+        if "assword" in str(error):
+            raise CantRead("PDF protected with a password") from None
+    engine = "pdfium"
+    if not any(page.text.strip() for page in pages) and (tool := shutil.which("pdftotext")):
+        until = ["-l", str(FIRST_PAGES)] if first else []
+        done = _helper([tool, "-enc", "UTF-8", *until, str(path), "-"])
+        texts = done.decode("utf-8", "replace").split("\f")[:-1] if done else []
+        if any(text.strip() for text in texts) or texts and not pages:
+            pages = [PdfPage(number, _clean(text), engine="poppler") for number, text in enumerate(texts, 1)]
+            engine, total = "poppler", max(total, len(texts))
+            scans = [number for number in scans if number > len(texts) or not texts[number - 1].strip()]
+    if not pages:
+        raise CantRead(problem)
+    for page in pages:
+        if page.failed or is_garbled(page.text):  # Signs that nobody can read. The page has to be read as a picture.
+            page.text = ""
+            scans.append(page.number)
+    tidy_text_layers(pages)
+    return _Pages("page", [(page.number, page.text) for page in pages], title, labels, sorted(set(scans)), total, engine)
+
+
+# PDFium puts this sign where a word is broken at the end of a line.
+_BROKEN = re.compile("(?:\x02|\ufffe)(?:\r?\n)?")
+
+
+def _clean(text: str) -> str:
+    return _BROKEN.sub("-\n", text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _helper(command: list[str]) -> bytes:
+    try:
+        done = subprocess.run(command, capture_output=True, timeout=_HELPER_SECONDS, stdin=subprocess.DEVNULL, check=False)
+    except (subprocess.TimeoutExpired, OSError):
+        return b""
+    return done.stdout if done.returncode == 0 else b""
+
+
+def _old_office(path: Path, kind: str) -> _Pages:
+    name = HELPERS[kind]
+    tool = shutil.which(name)
+    if tool is None:
+        raise CantRead(f"old Office file (.{kind}): {name} {_NOT_INSTALLED}")
+    done = _helper([tool, *(["-m", "UTF-8.txt", "-w", "0"] if name == "antiword" else ["-d", "utf-8"]), str(path)])
+    if not done:
+        raise CantRead(f"damaged file (.{kind})")
+    text = done.decode("utf-8", "replace")
+    if kind == "doc":
+        return _Pages("", [(1, _clean(text))], engine=name)
+    return _Pages("slide", list(enumerate(map(_clean, text.split("\f")), 1)), engine=name)
+
+
+def _old_sheets(content: bytes) -> _Pages:
+    from python_calamine import CalamineWorkbook
+
+    parts: list[tuple[int | str, str]] = []
+    with CalamineWorkbook.from_filelike(io.BytesIO(content)) as book:
+        for name in book.sheet_names:
+            sheet = book.get_sheet_by_name(name)
+            if sheet.total_width * sheet.total_height > 5_000_000:
+                raise CantRead("sheet with more than 5 million cells")
+            rows = (" | ".join(" ".join(_cell(value).split()) for value in row).rstrip(" |") for row in sheet.iter_rows())
+            parts.append((name, "\n".join(row for row in rows if row)))
+    return _Pages("sheet", parts, engine="calamine")
+
+
+def _cell(value: Any) -> str:
+    return str(int(value)) if isinstance(value, float) and value.is_integer() and abs(value) < 1e15 else str(value)
+
+
+def _office_title(content: bytes, kind: str) -> str:
+    """The title that is saved inside the file."""
+    try:
+        if kind in ("docx", "pptx", "xlsx"):
+            import zipfile
+
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                found = re.search(rb"<dc:title>([^<]{1,2000})</dc:title>", archive.read("docProps/core.xml")[:100_000])
+            from html import unescape
+
+            return unescape(found[1].decode("utf-8", "replace")) if found else ""
+    except Exception:
+        return ""  # A file without one, or with a damaged one. The text decides whether the file can be read.
+    return ""
+
+
+def _open(path: Path, kind: str, content: bytes | None, first: bool) -> _Pages:
+    from ..core.office_text import _decode_bytes, extract_docx_text, extract_eml_text, extract_html_text, extract_pptx_text, extract_xlsx_text
+
+    if content is not None and content.startswith(b"%PDF-"):
+        kind = "pdf"
+    if kind == "pdf":
+        return _pdf(path, content, first)
+    if kind in HELPERS and not (content or b"").startswith(b"PK"):
+        return _old_office(path, kind)
+    if content is None:
+        raise ValueError("only a PDF can be read in part")
+    if kind == "xls" and not content.startswith(b"PK"):
+        return _old_sheets(content)
+    parts: list[tuple[int | str, str]] = []
+    kind = {"doc": "docx", "ppt": "pptx", "xls": "xlsx"}.get(kind, kind)
+    title = _office_title(content, kind)
+    if kind == "docx":
+        import docx
+
+        from ..core.archive_safety import validate_docx_archive
+
+        validate_docx_archive(content)
+        return _Pages("", [(1, extract_docx_text(content, docx))], title, engine="python-docx")
+    if kind == "xlsx":
+        extract_xlsx_text(content, parts)
+        return _Pages("sheet", parts, title, engine="openpyxl")
+    if kind == "pptx":
+        extract_pptx_text(content, parts)
+        return _Pages("slide", parts, title, engine="python-pptx")
+    if kind == "eml":
+        return _Pages("", [(1, extract_eml_text(content)[0])], engine="email")
+    if kind in ("html", "htm"):
+        return _Pages("", [(1, extract_html_text(content)[0])], engine="html")
+    text = _decode_bytes(content)[0].replace("\r\n", "\n")
+    if "\0" in text[:10_000]:
+        raise CantRead("not a text file, although its name says so")
+    if kind in ("md", "markdown"):
+        from ..core.markdown_text import strip_markdown
+
+        text = strip_markdown(text)
+    return _Pages("", [(1, text)], engine="text")
+
+
+# Pages to what is kept
+
+
+def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False) -> Reading:
+    """``name`` is the path below the folder. With ``first``, only the first pages of a PDF, without reading the rest of the file."""
+    from ..core.prompt_guard import sanitize_at_ingest
+    from ..core.source_screening import MODEL_DIRECTED_GUARD_CATEGORIES, scan_document_text
+
+    if os.path.realpath(path) != str(path):
+        raise FileNotFoundError(path)  # A link has taken its place.
+    if path.stat().st_size > LARGEST_FILE:
+        raise CantRead(f"larger than {LARGEST_FILE // 1_000_000} MB")
+    content = None if first and kind == "pdf" else path.read_bytes()
+    about: dict[str, Any] = {"sha256": hashlib.sha256(content).hexdigest() if content is not None else ""}
+    pages = _open(path, kind, content, first)
+    del content
+    text, spans = _join(pages)
+    if len(text) > LONGEST_TEXT:
+        raise CantRead(f"more than {LONGEST_TEXT // 1_000_000} million letters")
+    _allow_more_time(len(text))
+    markdown = kind in ("md", "markdown")
+    scan = scan_document_text(text, name, markdown)
+    checked, attempts = sanitize_at_ingest(text, source="shelf", wrap_delimiters=False)
+    flagged = scan.detected or any(attempt.pattern_matched in MODEL_DIRECTED_GUARD_CATEGORIES for attempt in attempts)
+    if not flagged and checked != text:
+        flagged = scan_document_text(checked, name, markdown).detected
+    if checked != text:  # Every place behind a phrase that was taken out has moved.
+        text, spans = checked, []
+    names = [name, " ".join(pages.title.split())[:500], *(str(part) for part, *_ in spans if isinstance(part, str)), *pages.labels.values()]
+    masked = mask_texts(text, *names) if redact else [text, *names]
+    about["redacted"] = redact and masked[0] != text
+    text, about["name"], about["title"], *seen = masked
+    shown = iter(seen)
+    spans = [(next(shown) if isinstance(part, str) else part, start, end) for part, start, end in spans]
+    labels = {number: next(shown) for number in pages.labels}
+    complete = not first or kind != "pdf" or pages.total <= FIRST_PAGES
+    about |= {
+        "state": WITHHELD if flagged else READY if text.strip() else SCAN if pages.scans else EMPTY,
+        "places": [pages.kind, spans, labels] if pages.kind and spans else None, "pages": pages.total,
+        "unread": page_ranges(pages.scans), "unread_pages": len(pages.scans), "engine": pages.engine, "phrases": len(attempts),
+        "letters": len(text), "first_page": spans[0][2] if spans else 0, "hash_headings": not markdown,
+    }
+    if about["state"] == READY and not complete:
+        about["state"] = PART
+    elif about["state"] in (SCAN, EMPTY) and not complete:
+        about["state"] = WAITING  # Its text may begin on a later page.
+    if about["state"] not in (READY, PART):
+        return Reading(about | {"letters": 0, "places": None}, b"", [], [], [])
+    starts, titles = ContextualEnricher()._index_headings(text, hash_headings=not markdown)
+    about["headings"] = [starts, titles]
+    passages = []
+    encoded = text.encode("utf-8", "replace")
+    letters = bytes_ = 0
+    for start, end in _cut(text, spans):
+        bytes_ += len(text[letters:start].encode("utf-8", "replace"))
+        size = len(text[start:end].encode("utf-8", "replace"))
+        passages.append(Passage(start, bytes_, size, end - start))
+        letters, bytes_ = end, bytes_ + size
+    about["text_sha256"] = hashlib.sha256(encoded).hexdigest()
+    return Reading(about, encoded, passages, *words_of(text, passages))
+
+
+def words_of(text: str, passages: list[Passage]) -> tuple[list[str], list[str]]:
+    """What the word index gets for each passage: its words, and those on both sides of its end."""
+    ends = [(one.start, one.start + one.letters) for one in passages]
+    return ([" ".join(index_words(text, start, end)) for start, end in ends],
+            [" ".join(_edge(text, end)) if end < len(text) else "" for _, end in ends])
+
+
+def _join(pages: _Pages) -> tuple[str, list[tuple[int | str, int, int]]]:
+    parts, spans, at = [], [], 0
+    for name, text in pages.parts:
+        text = text.strip("\n")
+        if not text.strip():
+            continue
+        if parts:
+            parts.append("\n\n")
+            at += 2
+        spans.append((name, at, at + len(text)))
+        parts.append(text)
+        at += len(text)
+    return "".join(parts), spans if pages.kind else []
+
+
+def _cut(text: str, spans: Iterable[tuple[Any, int, int]]) -> Iterator[tuple[int, int]]:
+    """Passages of up to 900 letters that never cross a page, without blanks at their ends."""
+    for low, high in [(start, end) for _, start, end in spans] or [(0, len(text))]:
+        start = low
+        while start < high:
+            end = min(high, start + _LONGEST_PASSAGE)
+            if end < high:
+                blank = max(text.rfind(" ", start + 630, end), text.rfind("\n", start + 630, end))
+                end = blank + 1 if blank > start else end
+            first, last = start, end
+            while first < last and text[first].isspace():
+                first += 1
+            while last > first and text[last - 1].isspace():
+                last -= 1
+            if first < last:
+                yield first, last
+            start = end
+
+
+_UNSEEN = re.compile("[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]")  # Without them the letters beside them are one word.
+_APART = re.compile(f"({_NO_BLANKS.pattern})\\s+(?=({_NO_BLANKS.pattern}))")  # Chinese and Japanese words go on behind a blank.
+_BROKEN_WORD = re.compile("([^\\W_]+)[-\u00ad\u2010\u2011][ \t]*\n\\s*([^\\W_]+)")
+
+
+def index_words(text: str, start: int, end: int) -> list[str]:
+    """The words of a passage. One that is broken at the end of a line counts whole as well, also when its rest comes behind the passage."""
+    part = text[start:end]
+    if part.isascii():
+        found = words(part)
+    else:
+        found = words(_UNSEEN.sub("", part))
+        for match in _APART.finditer(text, start, end):
+            found += words(match[1] + match[2])
+    if "\n" in text[start:end + 80] and any(sign in part for sign in "-\u00ad\u2010\u2011"):
+        for match in _BROKEN_WORD.finditer(text, start, min(len(text), end + 80)):
+            if match.start() < end:
+                found += words(match[1] + match[2])
+    return found
+
+
+def _edge(text: str, cut: int) -> list[str]:
+    before, after = index_words(text, max(0, cut - 200), cut), index_words(text, cut, min(len(text), cut + 200))
+    return list(dict.fromkeys(before[-_EDGE_WORDS:] + after[:_EDGE_WORDS]))
+
+
+# The worker
+
+
+def _allow_more_time(letters: int) -> None:
+    if signal.getsignal(signal.SIGALRM) is not signal.SIG_DFL:
+        signal.alarm(min(_MOST_SECONDS, _READ_SECONDS + letters // 200_000))
+
+
+def _in_time(*_: Any) -> None:
+    raise CantRead("took too long")
+
+
+def pack(reading: Reading) -> Iterator[bytes]:
+    head = json.dumps(reading.about, ensure_ascii=True).encode()
+    held, edges = ("\n".join(part).encode("utf-8", "replace") for part in (reading.words, reading.edges))
+    passages = b"".join(_PASSAGE.pack(*passage) for passage in reading.passages)
+    yield struct.pack("<5I", *(len(part) for part in (head, reading.text, passages, held, edges)))
+    yield from (head, reading.text, passages, held, edges)
+
+
+def unpack(data: bytes) -> Reading:
+    """The reader may have been taken over by a file, so everything is checked before it is used."""
+    sizes = struct.unpack_from("<5I", data)
+    if sum(sizes) + 20 != len(data):
+        raise ValueError("a result of the wrong length")
+    parts, at = [], 20
+    for size in sizes:
+        parts.append(data[at:at + size])
+        at += size
+    head, text, passages, held, edges = parts
+    about = json.loads(head)
+    found = [Passage(*one) for one in _PASSAGE.iter_unpack(passages)]
+    if len(found) > 1 and any(a.at + a.bytes > b.at for a, b in zip(found, found[1:], strict=False)):
+        raise ValueError("passages out of order")
+    reading = Reading(about, text, found, held.decode().split("\n") if found else [], edges.decode().split("\n") if found else [])
+    text.decode()
+    if about["state"] not in STATES or len(reading.words) != len(found) or len(reading.edges) != len(found) \
+            or any(one.at + one.bytes > len(text) for one in found) or bool(found) != (about["state"] in (READY, PART)):
+        raise ValueError("a result that can't be")
+    return reading
+
+
+def failed(name: str, reason: str) -> Reading:
+    return Reading({"state": FAILED, "reason": reason, "name": name, "title": ""}, b"", [], [], [])
+
+
+def _read_file(job: dict[str, Any]) -> bytes:
+    name, path = job["name"], Path(os.fsdecode(bytes.fromhex(job["path"])))
+    try:
+        reading = read(path, name, job["type"], redact=job["redact"], first=job["first"])
+    except CantRead as error:
+        reading = failed(name, str(error))
+    except MemoryError:
+        reading = failed(name, "needed too much memory")
+    except FileNotFoundError:
+        reading = failed(name, _GONE)
+    except PermissionError:
+        reading = failed(name, _NO_RIGHT)
+    except OSError:
+        reading = failed(name, _DISK)
+    except Exception as error:
+        reading = failed(name, f"damaged file (.{job['type']}, {type(error).__name__})")
+    signal.alarm(0)
+    if reading.about["state"] == FAILED and job["redact"]:
+        reading.about["name"] = mask_texts(name)[0]
+    return b"".join(pack(reading))
+
+
+def _look_at_names(job: dict[str, Any]) -> bytes:
+    """Names of files as they may be shown, and those that hold an order to a model."""
+    from ..core.source_screening import scan_document_text
+
+    signal.alarm(_MOST_SECONDS)
+    names = job["names"]
+    held = [place for place, name in enumerate(names) if scan_document_text("", name, False).detected]
+    return json.dumps([mask_texts(*names) if job["redact"] else names, held]).encode()
+
+
+def _words_again(job: dict[str, Any]) -> bytes:
+    signal.alarm(_MOST_SECONDS)
+    return json.dumps([words_of(text, [Passage(*one) for one in passages]) for text, passages in job["texts"]]).encode()
+
+
+_WORK = {"read": _read_file, "names": _look_at_names, "words": _words_again}
+
+
+def _child(job: dict[str, Any], out: int) -> None:
+    from .limits import cap, end_with_parent
+
+    end_with_parent()
+    os.setsid()
+    cap(MEMORY, _MOST_SECONDS)
+    signal.signal(signal.SIGALRM, _in_time)
+    signal.alarm(_READ_SECONDS)
+    data = _WORK[job["do"]](job)
+    with os.fdopen(out, "wb") as pipe:
+        pipe.write(data)
+
+
+def _one(job: dict[str, Any]) -> bytes:
+    """The result of a job, or nothing when a job other than reading a file went wrong."""
+    from .limits import OUT_OF_MEMORY
+
+    inside, out = os.pipe()
+    child = os.fork()
+    if not child:
+        code = 1
+        try:
+            os.close(inside)
+            _child(job, out)
+            code = 0
+        finally:
+            os._exit(code)
+    os.close(out)
+    give_up = time.monotonic() + _MOST_SECONDS + 15
+    parts, late = [], False
+    try:
+        while not late:
+            late = not select.select([inside], [], [], max(0.0, give_up - time.monotonic()))[0]
+            if not late:
+                if not (part := os.read(inside, 1 << 20)):
+                    break
+                parts.append(part)
+    finally:
+        os.close(inside)
+        if late:
+            os.killpg(child, signal.SIGKILL)
+        status = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    data = b"".join(parts)
+    if job["do"] != "read":
+        return b"" if status or late else data
+    try:
+        if not status and not late:
+            unpack(data)
+            return data
+    except (ValueError, KeyError, TypeError, struct.error):
+        pass
+    reasons = {-signal.SIGXCPU: "took too long", -signal.SIGKILL: "took too long or needed too much memory", OUT_OF_MEMORY: "needed too much memory"}
+    name = mask_texts(job["name"])[0] if job["redact"] else job["name"]
+    return b"".join(pack(failed(name, "took too long" if late else reasons.get(status, "the reader crashed on it"))))
+
+
+def main() -> int:
+    """Read jobs from stdin, one JSON object per line, and write each result to stdout with its length in front."""
+    from .limits import without_network
+
+    jobs, out = sys.stdin.buffer, os.fdopen(os.dup(1), "wb")
+    if not without_network() and os.environ.get("JR_SHELF_ALLOW_NETWORK") != "1":
+        print("This system can't close the network for the process that reads files. "
+              "Set JR_SHELF_ALLOW_NETWORK=1 to read them anyway.", file=sys.stderr)
+        return 3
+    # Loaded once here, so that no copy has to do it again.
+    import docx  # noqa: F401
+    import pptx  # noqa: F401
+    import pypdfium2  # noqa: F401
+    import python_calamine  # noqa: F401
+
+    from ..core import archive_safety, markdown_text, office_text, prompt_guard, source_screening  # noqa: F401
+
+    words("Grüße")  # Makes its tables.
+    out.write(b"ready\n")
+    out.flush()
+    nowhere = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(nowhere, 1)  # Some library prints what it thinks of a file.
+    os.dup2(nowhere, 2)
+    for line in jobs:
+        data = _one(json.loads(line))
+        out.write(struct.pack("<Q", len(data)) + data)
+        out.flush()
+    return 0
+
+
+def packed(value: Any) -> bytes | None:
+    return zlib.compress(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")) if value else None
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

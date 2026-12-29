@@ -8,7 +8,7 @@ import sys
 
 import numpy as np
 import pytest
-from agent_index import LEASE, Agent, agent, folder, no_network  # noqa: F401
+from agent_index import agent, Agent, either, folder, LEASE, no_network, shelf_agent  # noqa: F401
 from test_adding_files import Vectors
 from test_screening_enforcement import DIRECTED_TEXT, FLAG_MARKER
 
@@ -119,13 +119,13 @@ def test_the_same_question_gives_the_same_bytes_also_after_a_restart(agent, tmp_
     assert agent.raw("find", words="force majeure") == find
 
 
-def test_nothing_good_enough_is_said_and_counted(agent):  # noqa: F811
-    body = search(agent, "zebra quantum chromodynamics garden")
+def test_nothing_good_enough_is_said_and_counted(either):  # noqa: F811
+    body = search(either, "zebra quantum chromodynamics garden")
     assert (body["exit_code"], body["evidence"]["label"], body["results"]) == (NOTHING, "none", [])
     assert body["left_out"] == 1 and "--min-evidence none" in body["hint"]
-    shown = search(agent, "zebra quantum chromodynamics garden", min_evidence="none")
+    shown = search(either, "zebra quantum chromodynamics garden", min_evidence="none")
     assert shown["exit_code"] == NOTHING and shown["results"][0]["evidence"] == "none"
-    empty = search(agent, "xylophone")
+    empty = search(either, "xylophone")
     assert (empty["exit_code"], empty["results"], empty["left_out"]) == (NOTHING, [], 0)
 
 
@@ -144,13 +144,13 @@ def test_filters(agent):  # noqa: F811
     assert (missing["exit_code"], missing["error"]["code"]) == (NOTHING, "document_not_found")
 
 
-def test_one_passage_per_document(agent, tmp_path):  # noqa: F811
+def test_one_passage_per_document(either, tmp_path):  # noqa: F811
     long = tmp_path / "long"
     long.mkdir()
     (long / "storms.txt").write_text("\n\n".join(f"Storm rule {n}. " + "The harbour crane stops in a storm. " * 60 for n in range(6)))
-    agent.ask("index", paths=[str(long)])
-    every = search(agent, "harbour crane storm", results=50, tokens=50_000)["results"]
-    one = search(agent, "harbour crane storm", results=10, tokens=50_000, per_document="one")["results"]
+    either.ask("index", paths=[str(long)])
+    every = search(either, "harbour crane storm", results=50, tokens=50_000)["results"]
+    one = search(either, "harbour crane storm", results=10, tokens=50_000, per_document="one")["results"]
     assert len(every) > len({result["document_id"] for result in every}) == len(one)
     assert every[0]["citation"] == one[0]["citation"]
 
@@ -184,16 +184,16 @@ def test_limits_and_the_cursor(agent, tmp_path):  # noqa: F811
         assert agent.ask(command, **args, cursor=cursor)["error"]["code"] == "cursor_expired"
 
 
-def test_find_counts_every_place_in_document_order(agent):  # noqa: F811
-    body = agent.ask("find", words="FORCE majeure")
+def test_find_counts_every_place_in_document_order(either):  # noqa: F811
+    body = either.ask("find", words="FORCE majeure")
     assert (body["total"], body["documents_with_hits"]) == (3, 2)
     assert [result["title"] for result in body["results"]] == ["Delivery terms.docx"] * 2 + ["notes.txt"]
     assert body["results"][-1]["match"]["text"] == "Force\nmajeure"
-    assert agent.ask("find", words="FORCE majeure", match_case=True)["total"] == 0
-    assert agent.ask("find", words="frist")["total"] == 0
-    inside = agent.ask("find", words="frist", inside_words=True)
+    assert either.ask("find", words="FORCE majeure", match_case=True)["total"] == 0
+    assert either.ask("find", words="frist")["total"] == 0
+    inside = either.ask("find", words="frist", inside_words=True)
     assert inside["results"][0]["match"]["text"] == "frist"
-    assert agent.ask("find", words="U\u0308bergabe")["total"] == 1  # As a Mac writes Ü.
+    assert either.ask("find", words="U\u0308bergabe")["total"] == 1  # As a Mac writes Ü.
 
 
 def test_read_gives_full_sentences_and_goes_on(agent):  # noqa: F811
@@ -240,28 +240,28 @@ def test_verify_one_quote(agent):  # noqa: F811
     assert verify("x", str(foreign))[1]["status"] == "other_index"
 
 
-def test_verify_a_whole_answer(agent):  # noqa: F811
-    lease = search(agent, "notice period of the lease")["results"][0]["citation"]
-    storm = agent.ask("find", words="liable for a storm")["results"][0]["citation"]
+def test_verify_a_whole_answer(either):  # noqa: F811
+    lease = search(either, "notice period of the lease")["results"][0]["citation"]
+    storm = either.ask("find", words="liable for a storm")["results"][0]["citation"]
     answer = (f'The lease can end after "three months" [{lease}]. A storm frees both: „Neither party is liable for a storm.“ [{storm}]\n\n'
               f'The rent is "950 euros" [{lease}].\n\nSomeone said "this has no source at all".\n\nSee also [{storm}].')
-    body = agent.ask("verify", answer=answer)
+    body = either.ask("verify", answer=answer)
     assert [check["status"] for check in body["checks"]] == ["exact", "exact", "not_found", "no_citation", "no_quote"]
     assert (body["all_found"], body["exit_code"]) == (False, NOTHING)
     assert body["counts"] == {"checks": 5, "found": 2, "not_checked": 2}
     assert "does not mean that the document supports the claim" in body["meaning"]
-    assert agent.ask("verify", answer=answer.split("\n\n")[0])["exit_code"] == FOUND
+    assert either.ask("verify", answer=answer.split("\n\n")[0])["exit_code"] == FOUND
 
 
-def test_a_changed_document_is_said_and_the_quote_looked_up_again(agent, folder):  # noqa: F811
-    old = agent.ask("find", words="Cats are welcome")["results"][0]["citation"]
+def test_a_changed_document_is_said_and_the_quote_looked_up_again(either, folder):  # noqa: F811
+    old = either.ask("find", words="Cats are welcome")["results"][0]["citation"]
     (folder / "notes.txt").write_text("NEW\n\nIt is late. Cats are welcome.")
-    agent.ask("index", paths=[str(folder)])
-    check = agent.ask("verify", citation=old, quote="Cats are welcome")["checks"][0]
+    either.ask("index", paths=[str(folder)])
+    check = either.ask("verify", citation=old, quote="Cats are welcome")["checks"][0]
     assert (check["status"], check["found"], check["now"]["status"]) == ("changed_document", False, "exact")
-    assert agent.ask("verify", citation=check["now"]["actual"]["citation"], quote="Cats are welcome")["all_found"]
+    assert either.ask("verify", citation=check["now"]["actual"]["citation"], quote="Cats are welcome")["all_found"]
     for command, args in (("read", {"place": old}), ("cite", {"citation": old})):
-        body = agent.ask(command, **args)
+        body = either.ask(command, **args)
         assert (body["exit_code"], body["error"]["code"]) == (NOTHING, "changed_document")
 
 

@@ -249,10 +249,43 @@ COMMANDS: dict[str, Command] = {command.name: command for command in (
     ),
 )}
 
+_SHELF = Param("shelf", "The name of the shelf, or its folder.", positional=True, required=True)
+_AS_YOU_GO = Param("as_you_go", "Let people ask at once: first the names of all files, then the first pages of each PDF, then the rest. "
+                   "Files that fit a question are read earlier.", "boolean", False)
+_PROCESSES = Param("processes", "So many files are read at the same time. Without it, one for each processor.", "integer", minimum=1, maximum=256)
+SHELF_COMMANDS: dict[str, Command] = {command.name: command for command in (
+    Command(
+        "build", "Make a shelf from a folder.",
+        "Reads PDF, Word, Excel, PowerPoint, email, web pages, CSV, JSON, Markdown and text, and never changes the folder. What was "
+        "read can be searched while the rest is still being read. A stopped run goes on when it is started again. Make one shelf for "
+        "each group of people who may read the same files.",
+        'jr-autorag shelf build "/srv/files/Contracts" --name contracts',
+        (Param("path", "The folder with the files.", positional=True, required=True),
+         Param("name", "The name of the shelf.", required=True), _AS_YOU_GO, _PROCESSES,
+         Param("keep_personal_data", "Store email addresses, phone numbers and the like as they are. Without it they are masked, "
+               "in the text and in names.", "boolean", False)), writes=True),
+    Command(
+        "update", "Read new and changed files, and drop deleted ones.", "Searches go on meanwhile.", "jr-autorag shelf update contracts",
+        (_SHELF, _AS_YOU_GO, _PROCESSES), writes=True),
+    Command(
+        "status", "How far each shelf is, and what could not be read, by cause.", "Without a name it shows all shelves.",
+        "jr-autorag shelf status contracts", (Param("shelves", "Names or folders of shelves.", positional=True, many=True),)),
+    Command(
+        "remove-file", "Take a file out of every answer at once.",
+        "It stays out at later updates, also when it is still in the folder. Its text leaves the disk at the next clean-up. shelf clean "
+        "does that now.",
+        'jr-autorag shelf remove-file contracts "2019/old lease.pdf"',
+        (_SHELF, Param("file", "The path of the file, as status and search show it, or its document_id.", positional=True, required=True)), writes=True),
+    Command(
+        "clean", "Take the text of all removed, deleted and replaced files from the disk now.",
+        "An update does this by itself when a tenth of the files is gone, or when something was removed more than a day ago.",
+        "jr-autorag shelf clean contracts", (_SHELF, _PROCESSES), writes=True),
+)}
+
 
 def check(name: str, args: dict[str, Any]) -> dict[str, Any]:
     """The arguments of a request, complete and of the right kind."""
-    command = COMMANDS.get(name)
+    command = COMMANDS.get(name) or SHELF_COMMANDS.get(name.removeprefix("shelf "))
     if command is None:
         raise AgentError(BAD_INPUT, "unknown_command", f"There is no command {name!r}.",
                          f"Use one of: {', '.join(COMMANDS)}.", 'jr-autorag search "notice period"')
@@ -324,4 +357,9 @@ def describe() -> dict[str, Any]:
                   "Several questions at once: jr-autorag search --batch reads one JSON object or text per line from stdin."],
         "commands": {command.name: {"summary": command.summary, "help": command.help, "example": command.example,
                                     "arguments": command.input_schema()} for command in COMMANDS.values()},
+        "shelves": {"about": "For large collections: a shelf is an index of one folder. --shelf NAME in front of search, find, read, verify, "
+                             "cite, status or mcp asks it, several times for several shelves. Shelves are searched by words. Results name "
+                             "their shelf, and not_read lists files whose names fit but whose text is not there.",
+                    "commands": {f"shelf {command.name}": {"summary": command.summary, "help": command.help, "example": command.example,
+                                                           "arguments": command.input_schema()} for command in SHELF_COMMANDS.values()}},
     }

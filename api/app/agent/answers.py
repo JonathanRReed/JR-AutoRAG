@@ -53,6 +53,9 @@ class Answers(ABC):
     def _version(self, gate: Any) -> str:
         """Names all that a result depends on: the texts, how they were cut, and what is held back."""
 
+    def _index_name(self, gate: Any) -> dict[str, Any]:
+        return {"id": self.index, "version": self._version(gate)}
+
     @abstractmethod
     def _called(self, gate: Any, name: str) -> list[str]:
         """The ids of the documents that an agent means. More than one only when one name fits several."""
@@ -71,7 +74,7 @@ class Answers(ABC):
 
     @abstractmethod
     def _link(self, view: View, start: int, end: int) -> str:
-        """Where a person can open the document."""
+        """Where a person can open the document, or nothing."""
 
     def _text_version(self, view: View) -> str:
         return self._seal_of(view).version(self._seal_of(view).document(view.id), view.version)
@@ -144,7 +147,7 @@ class Answers(ABC):
                              "Read the document from its start.", f"jr-autorag read {view.id}")
         after = view.clip(cut[1], len(view.text))
         return FOUND, {
-            "index": {"id": self.index, "version": self._version(gate)}, "notice": UNTRUSTED, **self._source(view, full=True),
+            "index": self._index_name(gate), "notice": UNTRUSTED, **self._source(view, full=True),
             **self._at(view, *cut), "text": view.text[slice(*cut)], "document_length": len(view.text),
             "next_start": after[0] if after[0] < after[1] else None, **self._marks(view),
         }
@@ -210,7 +213,7 @@ class Answers(ABC):
         checks = [self._check(gate, pair, number < _MOST_CHECKS) for number, pair in enumerate(pairs)]
         found = sum(check["found"] for check in checks)
         content: dict[str, Any] = {
-            "index": {"id": self.index, "version": self._version(gate)}, "notice": UNTRUSTED,
+            "index": self._index_name(gate), "notice": UNTRUSTED,
             "all_found": bool(checks) and found == len(checks),
             "counts": {"checks": len(checks), "found": found, "not_checked": sum(check["status"] in _UNCHECKED for check in checks)},
             "meaning": QUOTE_NOTE, "checks": checks,
@@ -287,11 +290,11 @@ class Answers(ABC):
         name = " ".join(re.sub(r"[\[\]\\\"“”„«»‹›‘‚`*<>「」『』]|(?<!\w)[_']|[_'](?!\w)", " ", name).split())
         line = {
             "plain": f"{name} [{citation}]",
-            "markdown": f"[{name}]({link}) [{citation}]",
+            "markdown": f"[{name}]({link}) [{citation}]" if link else f"{name} [{citation}]",
             "footnote": self._footnote(view, name, citation, start, end),
         }[args["style"]]
         return FOUND, {
-            "index": {"id": self.index, "version": self._version(gate)}, "notice": UNTRUSTED, "line": line, "link": link,
+            "index": self._index_name(gate), "notice": UNTRUSTED, "line": line, "link": link,
             **self._source(view), **place, "citation": str(citation), **self._marks(view),
         }
 
