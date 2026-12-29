@@ -4,9 +4,11 @@
 
 ### Agents can search your documents
 
-Claude Code, Codex and other agents can now search the index from the command line with `jr-autorag`, or over MCP with `jr-autorag mcp`. They get exact quotes with the page, slide or sheet, and they can check a quote before they use it. No language model runs on JR AutoRAG's side, and the same question on the same index gives the same result.
+Claude Code, Codex and other agents can now search the index from the command line with `jr-autorag`, or over MCP with `jr-autorag mcp`. They get exact quotes with the page, slide or sheet, and they can check a quote before they use it. That check refuses a quote that leaves out words or a "not" beside it, and says what is missing. No language model runs on JR AutoRAG's side, and the same question on the same index gives the same result.
 
 A citation can also be a link. It opens the document in the console and marks the place.
+
+From the first start on, only your own account can open the data folder and its document database. If another account or a backup program reads that folder, run it as the owner.
 
 [Search for agents](docs/agents.md) has an example and says what an agent can see. The rule that calls evidence strong or weak hasn't been measured yet.
 

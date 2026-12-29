@@ -76,22 +76,28 @@ A quote that's found stands in the document. Whether it supports the claim is fo
 jr-autorag cite 16k9grrkw122p6ykew9b-1r-t --style markdown
 ```
 
+The line ends with the citation id, so `verify` can check an answer that uses it.
+
 ## How quotes are checked
 
-`verify --answer -` reads a whole answer from stdin. Write each quote as `"quote" [id]`. If several ids follow a quote, it has to stand at every one of them.
+`verify --answer -` reads a whole answer from stdin. Write each quote as `"quote" [id]`, or as `"quote"[^1]` with the id in a Markdown footnote. If several ids follow a quote, it has to stand at every one of them.
 
-The text between the first and the last quotation mark has to stand at the cited place as a whole. It can't begin or end inside a word or a number, so `3 months` isn't a quote from `13 months`. Only an ellipsis may stand for words that were left out.
+Double quotation marks and block quotes with `>` count as quotes. Single marks, italics, code and HTML can hold a quote too, but `verify` can't be sure of it. It lists them as `unclear_quote`, and then `all_found` is `false`.
+
+A quote has to stand at the cited place as a whole. It can't begin or end inside a word or a number, so `3 months` isn't a quote from `13 months`. It also can't leave out a "not", a minus, a currency or a unit right beside it: `redundancies are planned` isn't a quote from `No redundancies are planned`. The check is strict here and sometimes refuses a harmless quote. `outside` then names what's missing, and a longer quote passes.
 
 | Status | Meaning | Found |
 | --- | --- | --- |
 | `exact` | Every sign is the same | Yes |
-| `same_words` | The words are the same, and `differences` says what isn't, such as `blanks`, `quotation_marks` or `left_out_words` | Yes |
+| `same_words` | The words are the same, and `differences` says what isn't, such as `blanks` or `quotation_marks` | Yes |
+| `with_gap` | The quote has an ellipsis, and `left_out` shows the words it stands for. Quote them too, or make two quotes | No |
+| `cut_short` | The words are there, but something beside them belongs to the quote. `nearest` shows the words around it | No |
 | `elsewhere` | The quote stands at another place in the document, which `actual` names | No |
 | `not_found` | The quote wasn't found, and `nearest` shows the closest text | No |
 | `changed_document` | The file was replaced after the citation was made | No |
 | `document_missing` | The document was deleted, or this key may not read it | No |
 
-`all_found` is `true` only if every quote and every id in the answer was checked and found. A quote without an id, an id without a quote or a quotation mark without its partner makes it `false`. So does every check after the first 200, and each one is listed. `jr-autorag schema` has all the statuses.
+`all_found` is `true` only if every quote and every id in the answer was checked and found. A quote without an id, an id without a quote or an unclear quote makes it `false`. So does every check after the first 200, and each one is listed. `jr-autorag schema` has all the statuses.
 
 ## The commands
 
@@ -130,7 +136,7 @@ That holds for one computer. Another type of processor can round a model's score
 
 ## Citation ids
 
-An id such as `16k9grrkw122p6ykew0y-0-45` names the index, the document, the version of its text and the place, and it has two letters against typing errors. It belongs to that one document and stays valid as long as that version exists. After the file is replaced, `verify` answers `changed_document` and says whether the quote is still there. If another document has the same text, `same_text_in` names it, but the old id never counts for it.
+An id such as `16k9grrkw122p6ykew0y-0-45` names the index, the document, the version of its text and the place, and it has two letters against typing errors. It belongs to that one document and stays valid as long as that version exists. The letters are made with a random secret that the index keeps in its database, so they say nothing about the text. A copy of the data folder has the same secret, and its ids stay valid. After the file is replaced, `verify` answers `changed_document` and says whether the quote is still there. If another document has the same text, `same_text_in` names it, but the old id never counts for it.
 
 PDFs give the page in the file and, if there is one, the number printed on it. PowerPoint gives the slide and Excel the sheet. Word has no fixed pages, so you get the section and the characters. Documents added before this version have no slides, sheets or printed numbers until you delete them and add them again.
 
@@ -149,3 +155,9 @@ To calibrate them, we'd need questions with passages that people have judged, in
 ## A folder that can't be written to
 
 The index can lie in a folder that is read-only, on a computer without a network. The service then works on a private copy in its own folder and deletes it when it ends. `JR_AGENT_RUN_DIR` chooses that folder, and `JR_AGENT_IDLE_SECONDS` how long the service waits for the next question.
+
+Open the index once with this version before you make it read-only. Otherwise it has no secret yet, and its citation ids are only valid until the service ends.
+
+## Who can open the data folder
+
+At every start, the app and the service take the rights to the data folder and its document database away from all other accounts on the computer. That also happens to folders from older versions. If another account or a backup program needs to read them, run it as the owner. Nothing changes on Windows, in a folder that belongs to somebody else or on a disk that is read-only.
