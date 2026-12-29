@@ -175,11 +175,14 @@ async def test_graph_request_limits_and_options(provider, limits, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_graph_retries_without_think_only_when_unsupported(monkeypatch):
-    payloads = []
+    payloads, lookups = [], []
 
     async def post(self, url, *, json, **kwargs):
-        payloads.append(json)
         request = httpx.Request("POST", url)
+        if not url.endswith("/api/chat"):  # Sizing the context window reads the model's data.
+            lookups.append(url.rsplit("/", 1)[1])
+            return httpx.Response(200, request=request, json={})
+        payloads.append(json)
         if "think" in json:
             return httpx.Response(400, request=request, json={"error": "model does not support thinking"})
         return httpx.Response(200, request=request, json={"message": {"content": EXTRACTION}})
@@ -191,6 +194,7 @@ async def test_graph_retries_without_think_only_when_unsupported(monkeypatch):
     assert len(payloads) == 2
     assert payloads[0] == {**payloads[1], "think": False}
     assert "think" not in payloads[1]
+    assert set(lookups) <= {"show"}
 
 
 @pytest.mark.asyncio

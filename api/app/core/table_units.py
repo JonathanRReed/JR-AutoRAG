@@ -288,7 +288,7 @@ def _expand_passages(chosen: list[dict], candidates: dict[int, dict], room: int,
 def render_table_passages(
     passages: list[dict], longer: dict[int, dict], chunks: list[EvidenceChunk], screener: SourceScreener | None,
     boundary: str, *, datamark_unverified: bool, redact: Callable[[str], str],
-    candidates: dict[int, dict] | None = None,
+    candidates: dict[int, dict] | None = None, previews_out: list[dict] | None = None,
 ) -> str:
     """Reserve every preview and its label, then add units and expand tables in rank order."""
     def render(block: list[dict]) -> str:
@@ -324,6 +324,9 @@ def render_table_passages(
                 chosen[index] = preview
                 room -= cost
 
+    # Keep the redacted previews with their own unit notes, before either expansion pass.
+    if previews_out is not None:
+        previews_out.extend(chosen)
     for index, full in longer.items():
         full = prompt(full)
         cost = len(render([full])) - len(render([chosen[index]]))

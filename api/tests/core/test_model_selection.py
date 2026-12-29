@@ -12,7 +12,11 @@ def test_background_chat_never_chooses_embedding_model(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_ollama_preserves_generation_controls():
+@respx.mock
+async def test_ollama_preserves_generation_controls(monkeypatch):
+    monkeypatch.delenv("OLLAMA_CONTEXT_LENGTH", raising=False)
+    respx.post("http://localhost:11434/api/show").respond(json={})
+    respx.get("http://localhost:11434/api/ps").respond(json={"models": []})
     provider = OllamaProvider("http://localhost:11434", "qwen3.5:4b")
     payloads = []
     async def post(path, payload):
@@ -27,7 +31,11 @@ async def test_ollama_preserves_generation_controls():
 
 
 @pytest.mark.asyncio
-async def test_ollama_completion_preserves_generation_controls():
+@respx.mock
+async def test_ollama_completion_preserves_generation_controls(monkeypatch):
+    monkeypatch.delenv("OLLAMA_CONTEXT_LENGTH", raising=False)
+    respx.post("http://localhost:11434/api/show").respond(json={})
+    respx.get("http://localhost:11434/api/ps").respond(json={"models": []})
     provider = OllamaProvider("http://localhost:11434", "qwen3.5:4b")
     payloads = []
 

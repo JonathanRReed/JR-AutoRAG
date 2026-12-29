@@ -360,7 +360,7 @@ class TestVisionOCR:
         monkeypatch.setattr("app.core.ocr.httpx.Client", FakeClient)
 
         provider = VisionModelOCRProvider(
-            ProviderConfig(name="Ollama", base_url="http://localhost:11434", generator_model="qwen3-vl:8b"),
+            ProviderConfig(name="OpenAI compatible", base_url="http://localhost:11434", generator_model="qwen3-vl:8b"),
         )
         result = provider.read_page(FakeImage())
 
