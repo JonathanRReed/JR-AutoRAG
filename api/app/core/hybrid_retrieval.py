@@ -50,6 +50,7 @@ from ..embedding_profiles import (
 from ..model_store import (
     EXTRA_COMMAND, GET_COMMAND, LIGHT_MODELS, LOAD_LOCK, ModelMissing, can_load_again, load_reranker, shared_model,
 )
+from .answer_budget import optional
 from .cache import get_cache_manager
 from .added_lines import added_lines
 from .chunking import Chunk, ChunkingStrategy, get_chunker
@@ -2071,7 +2072,7 @@ class HybridRetrievalEngine:
         snapshot_policy = graph_screener.policy()
 
         def snapshot_is_current() -> bool:
-            return not graph_screener.screening_moved(snapshot_revision, snapshot_policy)
+            return optional("graph_build") and not graph_screener.screening_moved(snapshot_revision, snapshot_policy)
 
         docs = [Document(doc.id, doc.title, doc.text, dict(doc.metadata)) for doc in self._docs.list()]
 
@@ -2201,7 +2202,7 @@ class HybridRetrievalEngine:
             self._rebuild_trees_parallel(on_progress=on_progress, docs=docs)
 
         # Build GraphRAG if enabled (restricted to max chunks for build time)
-        if self._config.graph:
+        if self._config.graph and optional("graph_build"):
             if snapshot_stopped():
                 return
             emit("building_knowledge_graph", 0, 1)
@@ -2267,7 +2268,7 @@ class HybridRetrievalEngine:
                                     done.set()
 
                             thread = threading.Thread(
-                                target=runner,
+                                target=contextvars.copy_context().run, args=(runner,),
                                 name="autorag-graph-build",
                                 daemon=True,
                             )
@@ -3796,6 +3797,8 @@ class HybridRetrievalEngine:
         interrupted = False
         give_up = float("inf")
         for attempt in count():
+            if attempt and not optional("search_retry"):
+                return self._give_up()
             await self._until_ready(built=interrupted)
             # A stopped build can clear the passages between the empty check and the question guard.
             generation = self._index_generation
@@ -3814,6 +3817,8 @@ class HybridRetrievalEngine:
                 # New words may have no hits at all in the old passages. Leave the question
                 # guard before waiting so the writer can publish the replacement.
                 if not results and top_k > 0 and text.strip() and self._replacement_pending(document_ids):
+                    if not optional("search_retry"):
+                        return self._give_up()
                     give_up = min(give_up, time.monotonic() + WAIT_FOR_FILE)
                     if not await self._wait_for_replacement(generation, document_ids, give_up):
                         return self._give_up()
@@ -3978,6 +3983,9 @@ class HybridRetrievalEngine:
 
         # Inject query text for per-query weight computation
         params_with_query = dict(routing_params or {})
+        first_search = params_with_query.pop("_first_search", False)
+        if not first_search and not optional("further_search"):
+            return []
         params_with_query.setdefault("query", text)
         overrides = self._normalize_routing_params(params_with_query)
         # Get candidates from both methods in parallel
@@ -4007,6 +4015,8 @@ class HybridRetrievalEngine:
 
             def _dense_in_context():
                 self._last_cache = {}
+                if not first_search and not optional("query_embedding"):
+                    return [], {}
                 res = self._dense_search(text, rerank_k, allowed_indices, generation)
                 return res, dict(self._last_cache)
 
@@ -4130,9 +4140,13 @@ class HybridRetrievalEngine:
             emit("Reranking candidates...", 0.6)
             one_document = allowed_indices and allowed_ids and len(allowed_ids) == 1
             opening = min(allowed_indices) if light and one_document else None
-            final_results = await loop.run_in_executor(
-                None, self._rerank, text, fused, rerank_k, generation, opening
-            )
+
+            def rerank():
+                if not first_search and not optional("rerank"):
+                    return fused
+                return self._rerank(text, fused, rerank_k, generation, opening)
+
+            final_results = await asyncio.to_thread(rerank)
         else:
             final_results = fused
 
@@ -4150,6 +4164,8 @@ class HybridRetrievalEngine:
                     "candidates": len(final_results),
                     "scored": 0,
                 }
+                if not first_search and not optional("rerank"):
+                    return final_results, dict(self._last_colbert_stats)
                 res = self._apply_colbert_rerank(
                     text,
                     final_results,
@@ -4219,7 +4235,7 @@ class HybridRetrievalEngine:
                         continue
 
                     extra_context = []
-                    if self._config.raptor and doc_id in self._trees:
+                    if self._config.raptor and doc_id in self._trees and optional("hierarchy_search"):
                         from .hierarchy import HierarchicalRetriever
 
                         hr = HierarchicalRetriever(self._trees[doc_id])

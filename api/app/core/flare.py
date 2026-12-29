@@ -19,6 +19,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from .answer_budget import optional
+
 if TYPE_CHECKING:
     from .hybrid_retrieval import HybridRetrievalEngine
     from .providers import LLMProvider
@@ -65,6 +67,7 @@ class FLAREResult:
     steps: list[FLAREStep]
     total_retrievals: int
     total_chunks_used: int
+    original_answer: str = ""
 
 
 class FLAREGenerator:
@@ -243,7 +246,8 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                 if (
                     self._monitor.should_trigger(signal) and
                     retrieval_count < self.config.max_retrievals and
-                    len(sentence) >= self.config.min_sentence_length
+                    len(sentence) >= self.config.min_sentence_length and
+                    optional("sentence_rewrite")
                 ):
 
                     retrieval_query = self._extract_retrieval_query(sentence, query)
@@ -257,6 +261,8 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                         if result_filter is not None:
                             # Source screening: withheld documents never join the context.
                             results = result_filter(list(results or []))
+                        if results and not optional("sentence_rewrite"):
+                            results = []
 
                         if results:
                             step.triggered_retrieval = True
@@ -288,7 +294,7 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                             updated_context_tokens = context_tokens | tokenize_evidence_terms(new_context)
 
                             try:
-                                regenerated = await provider.chat(regen_messages)
+                                regenerated = await provider.chat(regen_messages) if optional("sentence_rewrite") else ""
                                 regen_sentences = self._split_sentences(regenerated)
                                 if regen_sentences:
                                     sentence = regen_sentences[0]
@@ -323,6 +329,7 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                 steps=steps,
                 total_retrievals=retrieval_count,
                 total_chunks_used=len(all_chunk_ids),
+                original_answer=full_response if retrieval_count else "",
             )
         finally:
             self._active_cancels.discard(local_cancel)

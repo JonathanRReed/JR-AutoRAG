@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from .answer_budget import optional
 from .retrieval import RetrievalEngine, RetrievalResult
 from .source_screening import result_source_document_id
 
@@ -270,11 +271,12 @@ class Gatherer:
         if self._source_screener is not None:
             screened = self._source_screener.screen_chunks(chunks)
             dropped = len(chunks) - len(screened)
-            if dropped and top_k and len(results) >= top_k:
+            if dropped and top_k and len(results) >= top_k and optional("screening_refill"):
                 # Withheld text must not use up retrieval slots. One wider
                 # call, bounded, then keep the first top_k usable chunks.
                 refill_k = min(top_k * _MAX_REFILL_FACTOR, top_k + max(top_k, 2 * dropped))
                 ranks.clear()
+                routing_params["_first_search"] = False
                 results, cache_info = await self._retrieve(query, refill_k, document_ids, routing_params, on_progress)
                 screened = self._source_screener.screen_chunks(self._to_chunks(results))[:top_k]
             chunks = screened

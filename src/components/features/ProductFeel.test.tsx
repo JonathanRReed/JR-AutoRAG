@@ -1228,6 +1228,7 @@ describe("Product feel & trust-first citation inspection", () => {
     });
 
     test("AdvancedRAGSettings surfaces all 5 Pass 2 frontier controls and shows non-default summary pills", async () => {
+        const changes: unknown[] = [];
         const baseRetrieval = {
             hybrid: true,
             dense_k: 10,
@@ -1260,7 +1261,7 @@ describe("Product feel & trust-first citation inspection", () => {
             backends: {},
             fallbacks: {},
             updateBackend: () => {},
-            updateRetrieval: () => {},
+            updateRetrieval: (key, value) => { changes.push([key, value]); },
             onSave: () => true,
             isSaving: false,
             modelStatus: { embedding: "installed", reranker: "installed" },
@@ -1294,6 +1295,19 @@ describe("Product feel & trust-first citation inspection", () => {
         expect(container.textContent).toContain("Bekko a8m with Ettin 32M");
         expect(container.querySelector("#fusionMode")).not.toBeNull();
         expect(container.querySelector("#thinkingOutlineMode")).not.toBeNull();
+        const limit = container.querySelector<HTMLInputElement>("#answerTimeLimit");
+        expect(limit?.valueAsNumber).toBe(120);
+        expect(limit?.min).toBe("0");
+        expect(limit?.max).toBe("3600");
+        expect(container.textContent).toContain("0 for no limit");
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        for (const value of ["", "1", "10", "3601", "3600", "0"]) {
+            await act(async () => {
+                setter?.call(limit, value);
+                limit!.dispatchEvent(new Event("input", { bubbles: true }));
+            });
+        }
+        expect(changes).toEqual([10, 3600, 0].map(value => ["answer_time_limit_seconds", value]));
         expect(container.querySelector("#datamarkUnverified")).not.toBeNull();
         expect(container.querySelector("#corpusPoisoningGuard")).not.toBeNull();
         expect(container.querySelector("#bqHybridShortlist")).not.toBeNull();

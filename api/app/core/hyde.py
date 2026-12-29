@@ -13,6 +13,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from .answer_budget import optional
+
 if TYPE_CHECKING:
     from .providers import LLMProvider
 
@@ -94,6 +96,8 @@ class HyDEGenerator:
         hypotheticals = []
 
         for _ in range(self.config.num_hypotheticals):
+            if not optional("hyde"):
+                break
             try:
                 messages = [
                     {

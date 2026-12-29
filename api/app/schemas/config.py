@@ -3,7 +3,7 @@ from __future__ import annotations
 from enum import Enum
 from ipaddress import ip_address
 import socket
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlparse
 
 from ..embedding_profiles import DEFAULT_EMBEDDING_MODEL
@@ -375,6 +375,7 @@ class RetrievalDefaults(BaseModel):
     graph: bool = False
     coverage_target: float = 0.7
     max_context_tokens: int = 4096
+    answer_time_limit_seconds: Literal[0] | Annotated[int, Field(ge=10, le=3600)] = 120
     chunking_strategy: str = "semantic"
     embedding_model: str = DEFAULT_EMBEDDING_MODEL
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"

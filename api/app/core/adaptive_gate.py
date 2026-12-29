@@ -15,6 +15,8 @@ import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
+
+from .answer_budget import optional
 from .utils import count_matches
 
 if TYPE_CHECKING:
@@ -164,6 +166,8 @@ CLARIFICATION: [question to ask user, only if CLARIFY, else "none"]"""
         provider: LLMProvider,
     ) -> GateResult:
         """Make gating decision using LLM for higher accuracy."""
+        if not optional("gate_model"):
+            return self.gate_heuristic(query)
         prompt = self.GATING_PROMPT.format(query=query)
 
         try:

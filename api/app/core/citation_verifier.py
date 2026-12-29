@@ -17,6 +17,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from .answer_budget import optional
 from .evidence_framing import SHOWN_LETTERS, FramedEvidence, evidence_rule, new_boundary, render_chunk_block
 
 if TYPE_CHECKING:
@@ -215,6 +216,12 @@ Output ONLY the corrected answer text, nothing else."""
 
         current_answer = answer
         for attempt in range(self._max_repair_attempts):
+            if not optional("citation_repair"):
+                # A failed rewrite is not a checked draft. Keep the original and its warning.
+                original = self.verify(answer, chunks)
+                original.repair_attempts = attempt
+                original.verified_answer = self.mark_unverified(answer, original.citation_checks)
+                return original
             result.repair_attempts = attempt + 1
 
             if evidence is None:
@@ -233,17 +240,16 @@ Output ONLY the corrected answer text, nothing else."""
             )
 
             try:
-                repaired = await asyncio.wait_for(
-                    provider.chat([
+                # Start the call in this task, without queuing it past the deadline.
+                async with asyncio.timeout(self._repair_timeout):
+                    repaired = await provider.chat([
                         {
                             "role": "system",
                             "content": "You are a citation repair assistant. Fix invalid citations. "
                             + evidence.rule,
                         },
                         {"role": "user", "content": prompt},
-                    ]),
-                    timeout=self._repair_timeout,
-                )
+                    ])
 
                 new_result = self.verify(repaired.strip(), chunks)
                 new_result.repair_attempts = attempt + 1
@@ -265,11 +271,11 @@ Output ONLY the corrected answer text, nothing else."""
                 ))
                 break
 
-        result.verified_answer = self._mark_unverified(current_answer, result.citation_checks)
+        result.verified_answer = self.mark_unverified(current_answer, result.citation_checks)
         result.final_pass = False
         return result
 
-    def _mark_unverified(
+    def mark_unverified(
         self,
         answer: str,
         checks: list[CitationCheck],

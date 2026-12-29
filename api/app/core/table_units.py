@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable, Iterator
 from itertools import chain
 from typing import TYPE_CHECKING
 
+from .answer_budget import optional
 from .document_parser import _is_table_header_pair
 from .documents import content_sha256
 from .evidence_framing import render_evidence_block
@@ -208,6 +209,8 @@ def add_table_units(
         if start is None or end is None or not ("|" in original or "\t" in original):
             continue
         if chunk.doc_id not in documents:
+            if not optional("table_search"):
+                return
             doc = screener.stored_document(chunk.doc_id)
             assessment = screener.assess(chunk.doc_id)
             if not doc or assessment.withheld or assessment.content_sha256 != content_sha256(doc.text):

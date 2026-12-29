@@ -17,6 +17,7 @@ from typing import Any
 
 import numpy as np
 
+from .answer_budget import optional
 from .binary_quantization import (
     BQ_VERSION,
     batch_float32_to_binary,
@@ -587,11 +588,13 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 if results or not self._replacement_pending(document_ids):
                     self._note_question_search(results)
                     return results
-                if not await self._wait_for_replacement(generation, document_ids, give_up):
+                if not optional("search_retry") or not await self._wait_for_replacement(generation, document_ids, give_up):
+                    return self._give_up()
+                if not optional("search_retry"):
                     return self._give_up()
                 continue
             search = question_search.get()
-            if time.monotonic() >= give_up or (search is not None and search.interrupted):
+            if time.monotonic() >= give_up or (search is not None and search.interrupted) or not optional("search_retry"):
                 return self._give_up()
 
     async def _query_in_mode(
@@ -769,6 +772,9 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         timings = RetrievalTimings()
 
         embed_start = time.perf_counter()
+        first_search = (routing_params or {}).get("_first_search", False)
+        if not first_search and not optional("query_embedding"):
+            return [], self._fallback_debug(top_k, timings, "Answer time limit")
         embedding = self._embed_query_cached(query)
         timings.t_embed_query_ms = (time.perf_counter() - embed_start) * 1000
 
@@ -824,7 +830,8 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                 return _FALLBACK_TO_FLOAT32, debug
 
         reranked_scores: dict[str, float] | None = None
-        if self._bq_config.two_stage_enabled and self._reranker and len(results) > top_k:
+        if (self._bq_config.two_stage_enabled and self._reranker and len(results) > top_k
+                and (first_search or optional("rerank"))):
             rerank_start = time.perf_counter()
             reranked_scores = self._rerank_binary(query, results)
             timings.t_rerank_ms = (time.perf_counter() - rerank_start) * 1000
