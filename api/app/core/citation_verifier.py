@@ -240,17 +240,16 @@ Output ONLY the corrected answer text, nothing else."""
             )
 
             try:
-                repaired = await asyncio.wait_for(
-                    provider.chat([
+                # Start the call in this task, without queuing it past the deadline.
+                async with asyncio.timeout(self._repair_timeout):
+                    repaired = await provider.chat([
                         {
                             "role": "system",
                             "content": "You are a citation repair assistant. Fix invalid citations. "
                             + evidence.rule,
                         },
                         {"role": "user", "content": prompt},
-                    ]),
-                    timeout=self._repair_timeout,
-                )
+                    ])
 
                 new_result = self.verify(repaired.strip(), chunks)
                 new_result.repair_attempts = attempt + 1

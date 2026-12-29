@@ -59,9 +59,13 @@ export function AdvancedRAGSettings({
     isDownloadingReranker,
 }: AdvancedRAGSettingsProps) {
     const [isExpanded, setIsExpanded] = useState(false);
+    const [limitInput, setLimitInput] = useState<string>();
+    const limit = limitInput ?? String(retrieval?.answer_time_limit_seconds ?? 120);
+    const validLimit = limitInput === undefined;
     const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
 
     useEffect(() => {
+        setLimitInput(undefined);
         setHasUnsavedChanges(false);
     }, [retrieval?.preset_id]);
 
@@ -607,21 +611,28 @@ export function AdvancedRAGSettings({
                                     </Select>
                                 </div>
                                 <div className="space-y-1.5">
-                                    <Label htmlFor="answerTimeLimit" className="text-xs">Answer time limit in seconds</Label>
+                                    <Label htmlFor="answerTimeLimit" className="text-xs">Answer time limit in seconds (0 for no limit)</Label>
                                     <Input
                                         id="answerTimeLimit"
                                         type="number"
-                                        min={1}
+                                        min={0}
+                                        max={3600}
                                         step={1}
                                         className="h-9"
-                                        value={retrieval?.answer_time_limit_seconds ?? 120}
+                                        value={limit}
+                                        aria-invalid={!validLimit}
                                         onChange={event => {
-                                            const value = event.currentTarget.valueAsNumber;
-                                            if (Number.isSafeInteger(value) && value > 0) {
-                                                handleRetrievalChange("answer_time_limit_seconds", value);
+                                            const { value, valueAsNumber } = event.currentTarget;
+                                            if (Number.isInteger(valueAsNumber) && (valueAsNumber === 0 ||
+                                                (valueAsNumber >= 10 && valueAsNumber <= 3600))) {
+                                                setLimitInput(undefined);
+                                                handleRetrievalChange("answer_time_limit_seconds", valueAsNumber);
+                                            } else {
+                                                setLimitInput(value);
                                             }
                                         }}
                                     />
+                                    {!validLimit && <p role="alert" className="text-xs">Enter 0 or 10 to 3600 whole seconds.</p>}
                                 </div>
                                 <p className="text-xs text-muted-foreground sm:col-span-2">
                                     Smart planner breaks multi-part questions into sub-queries. Simple planner skips that call for lower latency.
@@ -1089,7 +1100,7 @@ export function AdvancedRAGSettings({
                                         }
                                     });
                                 }}
-                                disabled={isSaving}
+                                disabled={isSaving || !validLimit}
                             >
                                 {isSaving ? "Saving..." : "Save Retrieval Settings"}
                             </Button>

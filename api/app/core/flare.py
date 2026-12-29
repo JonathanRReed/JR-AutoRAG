@@ -67,6 +67,7 @@ class FLAREResult:
     steps: list[FLAREStep]
     total_retrievals: int
     total_chunks_used: int
+    original_answer: str = ""
 
 
 class FLAREGenerator:
@@ -293,7 +294,7 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                             updated_context_tokens = context_tokens | tokenize_evidence_terms(new_context)
 
                             try:
-                                regenerated = await provider.chat(regen_messages)
+                                regenerated = await provider.chat(regen_messages) if optional("sentence_rewrite") else ""
                                 regen_sentences = self._split_sentences(regenerated)
                                 if regen_sentences:
                                     sentence = regen_sentences[0]
@@ -328,6 +329,7 @@ Generate accurate, well-cited answers. Signal uncertainty clearly so the system 
                 steps=steps,
                 total_retrievals=retrieval_count,
                 total_chunks_used=len(all_chunk_ids),
+                original_answer=full_response if retrieval_count else "",
             )
         finally:
             self._active_cancels.discard(local_cancel)

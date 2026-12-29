@@ -18,13 +18,13 @@ class AnswerBudget:
 current: ContextVar[AnswerBudget | None] = ContextVar("answer_budget", default=None)
 
 
-def optional(step: str) -> bool:
+def optional(step: str, *, report: bool = True) -> bool:
     """Check before starting work. Never cancel a running call or skip verification."""
     budget = current.get()
     if budget is None or time.perf_counter() < budget.deadline:
         return True
     if step not in budget.skipped:
         budget.skipped.add(step)
-        if budget.report:
+        if report and budget.report:
             budget.report(step)
     return False

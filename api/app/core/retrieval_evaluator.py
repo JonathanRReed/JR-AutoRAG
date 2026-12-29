@@ -18,7 +18,6 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING
 
-from .answer_budget import optional
 from .evidence_framing import SHOWN_LETTERS, evidence_rule, new_boundary, render_chunk_block
 from .pii_detector import clip_text
 from .words import content_words, join_selected_sentences, split_sentences
@@ -265,9 +264,6 @@ INCORRECT means the context is irrelevant to the query."""
                 reasoning="No chunks retrieved",
                 should_fallback_web=True,
             )
-
-        if not optional("retrieval_evaluation_model"):
-            return self.evaluate_heuristic(query, chunks)
 
         # Build context in the same delimited block as the generator's (top 5)
         boundary = new_boundary()
