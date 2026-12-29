@@ -256,6 +256,9 @@ class Builder:
             self._lock.release()
             raise
         self._readers = Readers(self._count)
+        self._wanted = self.shelf.folder / "wanted"
+        if self._as_you_go:
+            self._wanted.mkdir(exist_ok=True, mode=0o700)
         self._batch: list[tuple[dict[str, Any], Reading | None]] = []
         self._replaced: list[int] = []  # Numbers of files that are gone with the next batch.
         self._new_rows = self._new_bytes = 0
@@ -269,6 +272,7 @@ class Builder:
         self._readers.close()
         self._writers.clear()
         shutil.rmtree(self._desk, ignore_errors=True)
+        shutil.rmtree(self._wanted, ignore_errors=True)
         self._lock.release()
 
     def _set_up(self) -> None:
@@ -390,7 +394,8 @@ class Builder:
     # Reading
 
     def _read(self, jobs: list[dict[str, Any]]) -> None:
-        by_id = {job["entry"][1]: job for job in jobs}
+        by_id = {job["entry"][1]: job for job in jobs} if self._as_you_go else {}
+        asked = 0.0
         self._readers.add(jobs)
         most, wait = len(jobs), _FIRST_BATCH if self._as_you_go else _BATCH_SECONDS
         while self._readers.open:
@@ -404,15 +409,17 @@ class Builder:
             if self._batch and (self._new_bytes > _BATCH_BYTES or now - self._published > wait):
                 self._publish()
                 wait = min(wait * 2, _BATCH_SECONDS) if wait < _BATCH_SECONDS else min(max(_BATCH_SECONDS, (now - self._began) / 20), _LONGEST_BATCH)
+            if self._as_you_go and now - asked > 0.5:
+                asked = now
+                self._readers.prefer(by_id[one_id] for one_id in self._wished() if one_id in by_id)
             if now - self._told > 5:
                 self._told = now
                 self._say(f"{self._readers.open} of {most} files are still to be read.")
-                self._readers.prefer(by_id[one_id] for one_id in self._wished() if one_id in by_id)
 
     def _wished(self) -> list[str]:
         """Files whose names fit a question that somebody has asked."""
         found = []
-        for path in (self.shelf.folder / "wanted").glob("*"):
+        for path in self._wanted.glob("[!.]*"):
             try:
                 found += path.read_text()[:100_000].split()
                 path.unlink()

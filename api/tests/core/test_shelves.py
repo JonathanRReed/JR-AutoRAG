@@ -453,6 +453,89 @@ def test_only_one_run_changes_a_shelf(shelf):
         shelf.add(shelf.files)
 
 
+# As you go
+
+
+@pytest.fixture
+def slow(shelf, monkeypatch):
+    """A run as you go that shows each result at once. ``slow(look)`` calls ``look`` before each file that is read."""
+    monkeypatch.setattr(build, "_FIRST_BATCH", 0.0)
+    monkeypatch.setattr(build, "_BATCH_SECONDS", 0.0)
+    monkeypatch.setattr(build, "_LONGEST_BATCH", 0.0)
+    one = Shelf.make(shelf._folder / "s", "s", shelf.files.resolve(), True)
+    ask, layer = build.Reader.ask, ShelfLayer([one])
+
+    def run(looked):
+        def watched(reader, job):
+            if job["do"] == "read":
+                looked(job, lambda command, **args: json.loads(layer.ask(command, args)[1]))
+            return ask(reader, job)
+
+        monkeypatch.setattr(build.Reader, "ask", watched)
+        with Builder(one, readers=1, as_you_go=True) as builder:
+            builder.update()
+        return lambda command, **args: json.loads(layer.ask(command, args)[1])
+
+    return run
+
+
+def test_names_can_be_searched_before_any_text(slow, shelf):
+    write(shelf.files, contracts__harbour_lease_txt="The rent is 900 euros.", notes_txt="The harbour crane stops.")
+    seen = []
+
+    def looked(job, ask):
+        if not seen:
+            seen.append((ask("search", question="harbour lease"), ask("status"), ask("read", place="harbour_lease.txt"), ask("find", words="rent")))
+
+    ask = slow(looked)
+    search_, status, read, find = seen[0]
+    assert (search_["exit_code"], search_["results"], search_["index"]["complete"]) == (NOTHING, [], False)
+    assert [(one["path"], one["reason"]) for one in search_["not_read"]] == [("contracts/harbour_lease.txt", "not read yet")]
+    assert "0 of 2 files are read so far" in search_["warnings"][0] and "0 of 2 files" in find["warnings"][0]
+    assert (status["exit_code"], status["documents"]["waiting"]) == (NOT_READY, 2)
+    assert (read["exit_code"], read["error"]["code"]) == (NOT_READY, "no_text")
+    done = ask("search", question="harbour lease")
+    assert set(titles(done)) == {"harbour_lease.txt", "notes.txt"} and "warnings" not in done and "not_read" not in done
+
+
+def test_first_pages_come_first_and_their_citations_stay_good(slow, shelf):
+    pages = [("typed", f"Page {number} of the harbour report is about pier {number}.") for number in range(1, 7)]
+    (shelf.files / "a long report.pdf").write_bytes(pdf(*pages))
+    write(shelf.files, z_txt="Notes on the harbour.")
+    order, early = [], []
+
+    def looked(job, ask):
+        order.append((job["name"], job["first"]))
+        give_up = time.monotonic() + 20
+        while len(order) == 3 and not early and time.monotonic() < give_up:  # What was read before is shown by another thread.
+            if hits := ask("find", words="about pier 2").get("results"):
+                early.append((hits[0], ask("find", words="about pier 5")))
+
+    ask = slow(looked)
+    assert sorted(order[:2]) == [("a long report.pdf", True), ("z.txt", False)] and order[2:] == [("a long report.pdf", False)]
+    hit, later = early[0]
+    assert hit["first_pages_only"] and hit["page"] == 2 and later["total"] == 0 and later["warnings"]
+    assert ask("find", words="about pier 5")["results"][0]["page"] == 5
+    assert ask("verify", citation=hit["citation"], quote="about pier 2")["checks"][0]["status"] == "exact"
+    assert ask("cite", citation=hit["citation"])["page"] == 2 and ask("status")["exit_code"] == FOUND
+
+
+def test_a_question_brings_the_files_forward_whose_names_fit(slow, shelf, monkeypatch):
+    write(shelf.files, **{f"note {number:03}_txt": f"Nothing about it, {number}." for number in range(60)}, zebra_plan_txt="The plan is good.")
+    os.utime(shelf.files / "zebra_plan.txt", (1, 1))  # The oldest file is the last in line.
+    order = []
+
+    def looked(job, ask):
+        order.append(job["name"])
+        if len(order) == 2:
+            ask("search", question="zebra plan")
+        time.sleep(0.03)
+
+    slow(looked)
+    assert len(order) == 61 and order.index("zebra_plan.txt") < 50
+    assert not (shelf._folder / "s" / "wanted").exists()
+
+
 def test_the_command_line_makes_and_asks_a_shelf(tmp_path, folder, capsysbinary, monkeypatch):  # noqa: F811
     monkeypatch.setenv("JR_DATA_DIR", str(tmp_path / "data"))
 
