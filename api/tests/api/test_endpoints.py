@@ -271,6 +271,7 @@ def test_exposed_mode_blocks_public_docs(monkeypatch: pytest.MonkeyPatch, client
 
 
 def test_client_safe_profile_accepts_private_provider(client: TestClient) -> None:
+    assert client.app.dependency_overrides[get_container]().retrieval_engine.wait_for_models(30)
     resp = client.get("/config")
     assert resp.status_code == 200
     config = resp.json()
@@ -289,6 +290,7 @@ def test_client_safe_profile_accepts_private_provider(client: TestClient) -> Non
 
 
 def test_hybrid_profile_allows_longer_retention(client: TestClient) -> None:
+    assert client.app.dependency_overrides[get_container]().retrieval_engine.wait_for_models(30)
     resp = client.get("/config")
     assert resp.status_code == 200
     config = resp.json()

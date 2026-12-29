@@ -25,7 +25,7 @@ import weakref
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -1343,6 +1343,18 @@ class HybridRetrievalEngine:
         """Check if config changes require index rebuild."""
         fields = ("embedding_model", "chunking_strategy", "chunk_size", "chunk_overlap")
         return any(getattr(self._config, f) != getattr(config, f) for f in fields)
+
+    @contextmanager
+    def settings_slot(self) -> Iterator[bool]:
+        """Reserve the writer and model loader through apply and rollback."""
+        with ExitStack() as stack:
+            for lock in (self._vectors_turn, self._index_write_lock, LOAD_LOCK):
+                # Allow a short handoff between batches, never queue behind a build.
+                if not lock.acquire(timeout=0.05):
+                    yield False
+                    return
+                stack.callback(lock.release)
+            yield True
 
     def reconfigure(self, config: HybridConfig, rebuild: bool | None = None) -> bool:
         with self._mutating_index():
