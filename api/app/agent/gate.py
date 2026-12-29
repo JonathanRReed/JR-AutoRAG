@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 import threading
+import unicodedata
 from collections import OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
@@ -18,7 +19,7 @@ from ..core.added_lines import added_lines
 from ..core.contextual_enrichment import ContextualEnricher
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
 from ..core.auth import get_auth
-from ..core.documents import Document, content_sha256
+from ..core.documents import Document, content_sha256, normalize_title
 from ..core.ingest import _LANGEXTRACT_SYNTHETIC_BEGIN, _LANGEXTRACT_SYNTHETIC_END
 from ..core.markdown_text import uses_hash_headings
 from ..core.masked import MaskedDocument
@@ -37,6 +38,7 @@ MISSING, WITHHELD = "missing", "withheld"
 _NOT_ORIGINAL = "\0"
 _MOST_VIEWS = 512
 _CUT_WORDS = re.compile("[\u00ad\u200b\u2060\ufeff]|[^\\W_][-\u2010\u2011,.]\\s*\n")
+_NUMBERED = re.compile(r"(?P<name>.+) \((?P<number>\d+)\)", re.DOTALL)
 _SAVED = re.compile(r"(?P<path>.*), saved (?P<day>\d{4}-\d{2}-\d{2}) [\d:]+", re.DOTALL)
 
 
@@ -112,6 +114,14 @@ def path_of(document: Document) -> str:
     return metadata.get("original_filename") or metadata.get("filename") or ""
 
 
+def number_of(document: Document) -> tuple[str, int]:
+    """The title without the number that was put behind it because another document had the same, and that number."""
+    found = _NUMBERED.fullmatch(document.title)
+    if found and unicodedata.normalize("NFC", path_of(document)).endswith(unicodedata.normalize("NFC", found["name"])):
+        return found["name"], int(found["number"])
+    return document.title, 1
+
+
 def day_of(document: Document) -> str:
     """The day the file was saved, or added when that is not known."""
     metadata = document.metadata
@@ -139,7 +149,7 @@ class _Known:
     """What was worked out for a document, with personal data masked in every name when redaction is on."""
 
     document: Document
-    title: str
+    title: str  # Without the number behind it. ``Gate.title`` gives the one to show.
     path: str
     type: str
     places: Places | None
@@ -150,7 +160,8 @@ class _Known:
 
 def _known(document: Document, redact: bool) -> _Known:
     places, labels = from_metadata(document.metadata)
-    names = [document.title, path_of(document), type_of(document)]
+    names = [number_of(document)[0], path_of(document), type_of(document)]
+    stored_title = names[0]
     masked = None
     if redact:
         spans = places.spans if places else []
@@ -163,20 +174,20 @@ def _known(document: Document, redact: bool) -> _Known:
         labels = dict(zip(labels, seen[len(inside):], strict=True))
         # A file called "anna@firma.example" has no type, and its ending is part of the address.
         names[2] = "txt" if "\u2588" in names[1][-len(names[2]):] else names[2]
-        if text != document.text or names[0] != document.title:
+        if text != document.text or names[0] != stored_title:
             masked = MaskedDocument(content_sha256(document.text), names[0], text)
     title, path, kind = (without_controls(name) for name in names)
     return _Known(document, title, path, kind, places, labels, masked, _CUT_WORDS.search(document.text) is not None)
 
 
-def _view(known: _Known, trust: str, redact: bool) -> View:
+def _view(known: _Known, title: str, trust: str, redact: bool) -> View:
     document = known.document
     text = without_controls(known.masked.text if known.masked else document.text)
     for start, end in _made_by_the_app(document):
         text = text[:start] + _NOT_ORIGINAL * (end - start) + text[end:]
     metadata = document.metadata
     return View(
-        id=document.id, title=known.title, path=known.path, text=text, version=content_sha256(document.text),
+        id=document.id, title=title, path=known.path, text=text, version=content_sha256(document.text),
         file_sha256=metadata.get("file_bytes_sha256", ""), type=known.type,
         date=day_of(document), trust=trust, places=known.places, labels=known.labels,
         scanned=frozenset(parse_page_ranges(metadata.get("pages_ocr", ""))), redacted=redact,
@@ -189,7 +200,7 @@ class Views:
     """What was worked out for each document. It outlives a request; whether a caller may see it is asked every time."""
 
     def __init__(self) -> None:
-        self._views: OrderedDict[str, tuple[_Known, str, View]] = OrderedDict()
+        self._views: OrderedDict[str, tuple[_Known, tuple[str, str], View]] = OrderedDict()
         self._screened: dict[str, tuple[str, tuple[Any, ...], Any]] = {}
         self._known: dict[str, tuple[bool, _Known]] = {}
         self._lock = threading.Lock()
@@ -215,16 +226,16 @@ class Views:
         return sum(len(document.text) for document in documents
                    if (seen := self._known.get(document.id)) is None or seen[1].document is not document)
 
-    def view(self, document: Document, trust: str, redact: bool) -> View:
+    def view(self, document: Document, title: str, trust: str, redact: bool) -> View:
         known = self.known(document, redact)
         with self._lock:
             seen = self._views.get(document.id)
-            if seen is not None and seen[0] is known and seen[1] == trust:
+            if seen is not None and seen[0] is known and seen[1] == (title, trust):
                 self._views.move_to_end(document.id)
                 return seen[2]
-        view = _view(known, trust, redact)
+        view = _view(known, title, trust, redact)
         with self._lock:
-            self._views[document.id] = (known, trust, view)
+            self._views[document.id] = (known, (title, trust), view)
             self._views.move_to_end(document.id)
             while len(self._views) > _MOST_VIEWS:
                 self._views.popitem(last=False)
@@ -254,7 +265,35 @@ class Gate:
         reason = MISSING if document is None else self._refuses(document)
         if document is None or reason:
             raise Closed(reason)
-        return self._views.view(document, self._views.screened(self._container, document, self.screening).trust_level, self.redacts)
+        trust = self._views.screened(self._container, document, self.screening).trust_level
+        return self._views.view(document, self.title(document), trust, self.redacts)
+
+    @cached_property
+    def _same_names(self) -> dict[str, list[tuple[int, str]]]:
+        """The stored numbers and ids of this caller's documents, for each name that some document shares."""
+        found: dict[str, list[tuple[int, str]]] = {}
+        numbered = {normalize_title(name) for d in self._container.document_store.list() if (name := number_of(d)[0]) != d.title}
+        for document in self._container.document_store.list():
+            name, number = number_of(document)
+            if normalize_title(name) in numbered and not self._refuses(document):
+                found.setdefault(normalize_title(name), []).append((number, document.id))
+        return found
+
+    def title(self, document: Document) -> str:
+        """The title, with a number when this caller has several documents of that name."""
+        name, number = number_of(document)
+        title = self.known(document).title
+        if name == document.title:
+            return title
+        before = sum(other < (number, document.id) for other in self._same_names.get(normalize_title(name), ()))
+        return f"{title} ({before + 1})" if before else title
+
+    def masked(self, document: Document) -> MaskedDocument | None:
+        """What search has to use in place of the stored text and title, or None when both may be used as they are."""
+        known, title = self.known(document), self.title(document)
+        if number_of(document)[0] == document.title or title == document.title and not known.masked:
+            return known.masked
+        return MaskedDocument(content_sha256(document.text), title, known.masked.text if known.masked else document.text)
 
     def known(self, document: Document) -> _Known:
         return self._views.known(document, self.redacts)
