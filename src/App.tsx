@@ -33,6 +33,8 @@ import {
 import { requestDocumentTrust, type TrustUpdateResult } from "@/lib/document-trust";
 import { unreadPages } from "@/lib/unread-pages";
 import { savedOriginalPages } from "@/lib/original-pages";
+import { citedPlaceIn } from "@/lib/cited-place";
+import type { ReadPage } from "@/components/features/OriginalPage";
 import { waitUntilRead } from "@/lib/upload-reading";
 import { countOf } from "@/lib/utils";
 import { CutOffUploads } from "@/components/features/CutOffUploads";
@@ -446,7 +448,8 @@ export function App() {
   });
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
-  const [readerDocumentId, setReaderDocumentId] = useState<string | null>(null);
+  const [citedPlace, setCitedPlace] = useState(() => typeof window === "undefined" ? null : citedPlaceIn(window.location.search));
+  const [readerDocumentId, setReaderDocumentId] = useState<string | null>(citedPlace?.documentId ?? null);
   const [readerTrustNotice, setReaderTrustNotice] = useState<{ documentId: string; message: string } | null>(null);
   useEffect(() => {
     if (readerDocumentId === null) setReaderTrustNotice(null);
@@ -2341,6 +2344,14 @@ export function App() {
   const securityLabel = securityLevel.replace("_", " ");
   const originalPagesAllowed =
     originalPages?.allowed ?? securityPosture?.settings?.original_pages_allowed ?? false;
+  const readOriginalPage: ReadPage = async (id, start, end, signal) => {
+    const scope = currentScope();
+    const path = `/documents/${encodeURIComponent(id)}/page?start_char=${start}&end_char=${end}`;
+    const response = await scopedFetch(scope, path, { signal });
+    if (!response.ok || !isCurrentScope(scope)) return null;
+    const page = await response.json();
+    return isCurrentScope(scope) && typeof page?.image_base64 === "string" ? page : null;
+  };
   const readerDocument = readerDocumentId ? documents.find(doc => doc.id === readerDocumentId) ?? null : null;
 
   const handlePresetChange = async (newPreset: PresetLevel) => {
@@ -2859,15 +2870,9 @@ export function App() {
                     onPresetChange={handlePresetChange}
                     lastQueryError={activeFailure?.error ?? null}
                     lastFailedQuestion={activeFailure?.question ?? null}
-                    onReadPage={answerTrustAllowed && originalPagesAllowed ? async (id, start, end, signal) => {
-                      const scope = currentScope();
-                      if (scope !== queryResultScope) return null;
-                      const path = `/documents/${encodeURIComponent(id)}/page?start_char=${start}&end_char=${end}`;
-                      const response = await scopedFetch(scope, path, { signal });
-                      if (!response.ok || !isCurrentScope(scope)) return null;
-                      const page = await response.json();
-                      return isCurrentScope(scope) && typeof page?.image_base64 === "string" ? page : null;
-                    } : undefined}
+                    onReadPage={answerTrustAllowed && originalPagesAllowed
+                      ? async (...place) => currentScope() === queryResultScope ? readOriginalPage(...place) : null
+                      : undefined}
                     onFetchDocumentSpan={handleFetchDocumentSpan}
                     onOpenTab={tab => setActiveTab(tab)}
                   />
@@ -2985,7 +2990,15 @@ export function App() {
             document={readerDocument}
             baseUrl={baseUrl}
             apiKey={apiKey}
-            onClose={() => setReaderDocumentId(null)}
+            citedPlace={citedPlace?.documentId === readerDocument.id ? citedPlace : null}
+            readPage={readOriginalPage}
+            onClose={() => {
+              setReaderDocumentId(null);
+              if (citedPlace) {
+                setCitedPlace(null);
+                window.history.replaceState(null, "", window.location.pathname);
+              }
+            }}
             onToggleTrust={doc => void handleToggleDocumentTrust(doc)}
             isTrustPending={trustPendingId === readerDocument.id}
             trustNotice={readerTrustNotice?.documentId === readerDocument.id ? readerTrustNotice.message : null}
