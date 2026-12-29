@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 # About 630 x 630 pixels. Logos and icons are smaller; a scanned page is far larger.
 LARGE_PICTURE_PIXELS = 400_000
+_LONGEST_LABEL = 40
 # Letters drawn as shapes leave a long page program and no text. Rules and boxes are short.
 DRAWN_PAGE_BYTES = 4_000
 # A rule, a frame or a box round the page takes a few strokes. More than this may be words drawn as shapes.
@@ -83,6 +84,7 @@ class PdfPage:
     engine: str = "pypdf"
     edge_lines: list[EdgeLine] = field(default_factory=list)  # Set apart from the text by free space.
     as_read: str = ""  # The text with those lines, when they were taken out of it.
+    label: str = ""  # The number the file itself gives the page, such as "xii", when that is not its place in the file.
     field_answers: tuple[str, ...] = ()
 
     def keeps_answers(self, other: str) -> bool:
@@ -176,7 +178,17 @@ def look_at_pages(reader: Any) -> list[PdfPage]:
             page.drawn = (drawing.shape_bytes if readable else drawing.total_bytes) >= DRAWN_PAGE_BYTES
             page.painted = drawing.strokes > DECORATIVE_STROKES or drawing.text_in_notes
         pages.append(page)
+    for page, label in zip(pages, _page_labels(reader), strict=False):
+        page.label = label if label != str(page.number) else ""
     return pages
+
+
+def _page_labels(reader: Any) -> list[str]:
+    try:
+        return [str(label).strip()[:_LONGEST_LABEL] for label in reader.page_labels] if "/PageLabels" in reader.root_object else []
+    except Exception:
+        logger.info("The page labels of a PDF could not be read", exc_info=True)
+        return []
 
 
 def _page_resources(source: Any) -> Any:

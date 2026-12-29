@@ -53,6 +53,7 @@ from .langextract_enricher import LangExtractEnricher
 from .local_first import LocalFirstRegistry
 from .markdown_text import is_markdown_upload, strip_markdown, uses_hash_headings, without_markup_characters
 from .ocr import OCRRouter, PAGE_TIMEOUT_SECONDS, _count_pages, active_pdf_session, pdf_read_session
+from .places import Places, moved_spans, spans_in_order, spans_of_items, to_metadata
 from .office_text import (
     _finalize_notes,
     extract_eml_text,
@@ -280,10 +281,19 @@ class IngestPipeline:
         original_pdf: bytes | None = None,
         before_store: Callable[[str], None] | None = None,
         *,
+        with_model: bool = True,
         _server_read_notes: str | None = None,
+        _file_sha256: str = "",
+        _places: Places | None = None,
+        _page_labels: dict[int, str] | None = None,
     ) -> IngestResult:
-        """Ingest text with content hash tracking for change detection."""
+        """Ingest text with content hash tracking for change detection.
+
+        Without ``with_model`` no language model adds facts to the text, whatever the settings say.
+        """
         meta = self._prepare_metadata(metadata)
+        if _file_sha256:
+            meta["file_bytes_sha256"] = _file_sha256
         if _server_read_notes is not None:
             meta["read_notes"] = _server_read_notes
         meta.setdefault("processing_status", "processing")
@@ -328,6 +338,7 @@ class IngestPipeline:
         assistant_directed = directive_scan.detected or bool(guard_categories & MODEL_DIRECTED_GUARD_CATEGORIES)
 
         langextract_result = self._run_langextract(
+            enabled=with_model,
             text=sanitized_text,
             profile_override=langextract_profile_override,
             prompt_override=langextract_prompt_override,
@@ -343,7 +354,11 @@ class IngestPipeline:
 
         target, chunker = self._chunker()
         continuations: list[int] = []
-        stored_text = repeat_table_heads(augmented_text, table_length(target), continuations=continuations)
+        cut_tables: list[tuple[int, int, int]] = []
+        stored_text = repeat_table_heads(
+            augmented_text, table_length(target), continuations=continuations, cut_tables=cut_tables)
+        if _places is not None and sanitized_text == text:  # A filtered phrase moves everything after it.
+            meta.update(to_metadata(_places._replace(spans=moved_spans(_places.spans, cut_tables)), _page_labels))
         meta.pop("table_continuations", None)
         if continuations:
             meta["table_continuations"] = ",".join(map(str, continuations))
@@ -445,6 +460,7 @@ class IngestPipeline:
         langextract_prompt_override: str | None = None,
         on_duplicate: str = "reject",
         before_store: Callable[[str], None] | None = None,
+        with_model: bool = True,
     ) -> IngestResult:
         from .pdf_evidence import MAX_PDF_BYTES
 
@@ -453,6 +469,7 @@ class IngestPipeline:
         meta.setdefault("original_filename", meta["filename"])
         meta.setdefault("content_type", mimetypes.guess_type(meta["filename"])[0] or "text/plain")
         meta["filesize"] = str(len(content))
+        file_sha256 = hashlib.sha256(content).hexdigest()
         ext = self._file_extension(content, meta)
         # The readers go by the name, so a file with a wrong or missing ending is read under the right one.
         read_meta = meta if self._infer_extension(meta) == ext else {**meta, "filename": f"upload{ext}"}
@@ -489,12 +506,17 @@ class IngestPipeline:
                     langextract_prompt_override=langextract_prompt_override,
                     on_duplicate=on_duplicate,
                     before_store=before_store,
+                    with_model=with_model,
+                    _file_sha256=file_sha256,
                 )
             if not plain_doc:
                 raise ValueError(f"Docling could not extract readable text from this {ext} file.")
             read_meta = {**meta, "filename": "upload.txt"}
         pdf_pages: list[PdfPage] = []
-        text, extraction_metadata = self._extract_text_with_metadata(content, read_meta, pdf_pages)
+        parts: list[tuple[int | str, str]] = []  # The text of each slide or sheet.
+        text, extraction_metadata = self._extract_text_with_metadata(content, read_meta, pdf_pages, parts)
+        places = (Places("page", spans_in_order(text, [(page.number, page.text) for page in pdf_pages])) if pdf_pages
+                  else Places("sheet" if ext == ".xlsx" else "slide", spans_in_order(text, parts)) if parts else None)
         page_texts = [(page.number, page.as_read or page.text) for page in pdf_pages if (page.as_read or page.text).strip()]
         meta.update(extraction_metadata)
         server_read_notes = extraction_metadata.get("read_notes")
@@ -518,6 +540,7 @@ class IngestPipeline:
                     parser_result = self._parser_router.parse(content, read_meta)
                     if parser_result.provider == "docling" and parser_result.text.strip():
                         text = parser_result.text
+                        places = None
                         preview_result = parser_result
                         extraction_metadata["extraction_method"] = "docling_text"
                         extraction_metadata["extraction_engine"] = parser_result.engine
@@ -607,6 +630,8 @@ class IngestPipeline:
                     and keeps_our_text
                 ):
                     text = parser_result.text
+                    places = Places("page", spans_of_items(text, [(page.number, page.text) for page in parser_result.pages])
+                                    if parser_result.pages_known else [])
                     preview_result = parser_result
                     unread_numbers = parse_page_ranges(extraction_metadata.get("pages_unread", ""))
                     still_unread = sorted(unread_numbers - docling_read_pages)
@@ -680,7 +705,11 @@ class IngestPipeline:
             on_duplicate=on_duplicate,
             original_pdf=content if content.startswith(b"%PDF-") and len(content) <= MAX_PDF_BYTES else None,
             before_store=before_store,
+            with_model=with_model,
             _server_read_notes=server_read_notes,
+            _file_sha256=file_sha256,
+            _places=places,
+            _page_labels={page.number: page.label for page in pdf_pages if page.label},
         )
 
     def ingest_incremental(
@@ -741,8 +770,9 @@ class IngestPipeline:
         profile_override: str | None,
         prompt_override: str | None,
         skip_reason: str | None = None,
+        enabled: bool = True,
     ) -> dict[str, object]:
-        cfg = self._read_config()
+        cfg = self._read_config() if enabled else None
         if cfg is None:
             return {
                 "status": "disabled",
@@ -997,8 +1027,9 @@ class IngestPipeline:
         content: bytes,
         metadata: dict[str, str] | None = None,
         pdf_pages: list[PdfPage] | None = None,
+        parts: list[tuple[int | str, str]] | None = None,
     ) -> tuple[str, dict[str, str]]:
-        """The text and how it was read. For a PDF, its pages are added to `pdf_pages`."""
+        """The text and how it was read. The pages of a PDF are added to `pdf_pages`, slides and sheets to `parts`."""
         if self._policy_registry is not None:
             self._policy_registry.ensure_runtime_allowed("document_parser")
         ext = self._file_extension(content, metadata)
@@ -1023,7 +1054,7 @@ class IngestPipeline:
                     ocr_policy=self._resolve_ocr_policy(metadata).value,
                 )
         if ext == ".xlsx":
-            text, notes = extract_xlsx_text(content)
+            text, notes = extract_xlsx_text(content, parts)
             return text, self._build_extraction_metadata(
                 extraction_method="xlsx_native",
                 extraction_engine="openpyxl",
@@ -1032,7 +1063,7 @@ class IngestPipeline:
                 read_notes=notes,
             )
         if ext == ".pptx":
-            text, notes = extract_pptx_text(content)
+            text, notes = extract_pptx_text(content, parts)
             return text, self._build_extraction_metadata(
                 extraction_method="pptx_native",
                 extraction_engine="python_pptx",
