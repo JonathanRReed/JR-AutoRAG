@@ -27,8 +27,8 @@ from ..schemas.config import (
     is_local_provider_url,
     is_public_provider_url,
 )
-from . import model_queue
 from .secrets_vault import get_secrets_vault
+from . import model_queue
 
 DEFAULT_PROVIDER_TIMEOUT = 300.0
 DEFAULT_STREAM_TIMEOUT = 300.0

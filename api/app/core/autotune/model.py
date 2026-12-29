@@ -73,30 +73,33 @@ class LocalModel:
             {"role": "user", "content": f"{block}\n\n{request}".strip()},
         ]
         async with background(check=job.check):
-            started = time.monotonic()
-            job.model_calls += 1
-            try:
-                reply = await asyncio.wait_for(
-                    self._provider.chat(
-                        messages,
-                        model=self.name,
-                        temperature=0,
-                        seed=0,
-                        num_ctx=CONTEXT_TOKENS,
-                        num_predict=max_tokens,
-                        max_tokens=max_tokens,
-                        format=schema,
-                        think=False,
-                    ),
-                    timeout=min(CALL_SECONDS, max(0.1, job.remaining())),
-                )
-            except TimeoutError:
-                job.check()
-                return None
-            except ProviderError as exc:
-                raise NoReply(f"The local model {self.name} did not answer. Check that it is running, then continue.") from exc
-            finally:
-                job.model_seconds += time.monotonic() - started
+            return await self._send(job, messages, schema, max_tokens)
+
+    async def _send(self, job, messages, schema, max_tokens):
+        started = time.monotonic()
+        job.model_calls += 1
+        try:
+            reply = await asyncio.wait_for(
+                self._provider.chat(
+                    messages,
+                    model=self.name,
+                    temperature=0,
+                    seed=0,
+                    num_ctx=CONTEXT_TOKENS,
+                    num_predict=max_tokens,
+                    max_tokens=max_tokens,
+                    format=schema,
+                    think=False,
+                ),
+                timeout=min(CALL_SECONDS, max(0.1, job.remaining())),
+            )
+        except TimeoutError:
+            job.check()
+            return None
+        except ProviderError as exc:
+            raise NoReply(f"The local model {self.name} did not answer. Check that it is running, then continue.") from exc
+        finally:
+            job.model_seconds += time.monotonic() - started
         return _json_object(reply)
 
 

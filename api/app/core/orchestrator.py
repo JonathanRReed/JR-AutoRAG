@@ -5218,7 +5218,7 @@ Be helpful, accurate, and concise."""
                     if force:
                         self._graph_ready = False
                 self._queue_graph()
-                return {"status": "triggered", "chunk_count": min(100, len(self._chunk_records))}
+                hierarchy_only = True
             generation = self._artifact_builder.generation
             screening = (self._source_screener.screening_revision(), self._source_screener.policy())
             provider = None if hierarchy_only else self._provider or self._providers.get_default_provider()

@@ -22,6 +22,7 @@ import httpx
 
 from ..schemas.config import OCRPolicy, OCRSettings, ProviderConfig, is_local_provider_url
 from .darkline import read_scan_with_darkline, scan_reader_installed
+from .model_queue import background_sync
 from .pdf_pages import (
     RELIABLE_CONFIDENCE,
     RELIABLE_OCR_CONFIDENCE,
@@ -32,7 +33,6 @@ from .pdf_pages import (
     readable_characters,
     text_score,
 )
-from .model_queue import background_sync
 from .providers import bearer, resolve_provider_api_key
 
 logger = logging.getLogger(__name__)
@@ -339,6 +339,12 @@ class VisionModelOCRProvider(BaseOCRProvider):
         return not _CLOUD_MODEL_RE.search(self._resolved_model() or "")
 
     def read_page(self, image: Any) -> OCRPage:
+        session = _ACTIVE_PDF_SESSION.get()
+        wait = min(MODEL_TIMEOUT_SECONDS, session.remaining()) if session else MODEL_TIMEOUT_SECONDS
+        with background_sync(self.is_local(), deadline=time.monotonic() + wait):
+            return self._read_page(image)
+
+    def _read_page(self, image: Any) -> OCRPage:
         provider = self._provider_config
         model = self._resolved_model()
         if provider is None or not model:
@@ -361,16 +367,15 @@ class VisionModelOCRProvider(BaseOCRProvider):
             timeout=client_timeout, headers=headers, trust_env=not self.is_local(), follow_redirects=False
         )
         try:
-            with background_sync(self.is_local(), deadline=time.monotonic() + client_timeout):
-                response = client.post(
-                    self._resolve_chat_endpoint(str(provider.base_url)),
-                    json={
-                        "model": model,
-                        "messages": [{"role": "user", "content": content}],
-                        "stream": False,
-                        "temperature": 0,
-                    },
-                )
+            response = client.post(
+                self._resolve_chat_endpoint(str(provider.base_url)),
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": content}],
+                    "stream": False,
+                    "temperature": 0,
+                },
+            )
             response.raise_for_status()
             body = response.json()
         except (httpx.ConnectError, httpx.HTTPStatusError) as exc:
