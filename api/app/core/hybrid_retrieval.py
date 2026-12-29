@@ -1349,9 +1349,6 @@ class HybridRetrievalEngine:
         """Reserve the writer and model loader through apply and rollback."""
         with ExitStack() as stack:
             for lock in (self._vectors_turn, self._index_write_lock, LOAD_LOCK):
-                if lock is LOAD_LOCK and not self._chunks:
-                    # Allow initial setup while an empty library loads its models.
-                    break
                 # Allow a short handoff between batches, never queue behind a build.
                 if not lock.acquire(timeout=0.05):
                     yield False

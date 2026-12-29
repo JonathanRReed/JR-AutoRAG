@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import importlib.util
 import shutil
-from contextlib import nullcontext
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..core import retention
+from ..core.secrets_vault import rollback_key_changes
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.darkline import scan_reader_installed
@@ -27,6 +27,7 @@ from ..schemas.config import (
     SavedProviderKey,
 )
 from ..services import ServiceContainer, get_container
+from .settings_write import settings_write
 from . import audit_trail
 
 router = APIRouter()
@@ -135,16 +136,8 @@ def read_config(container: ServiceContainer = Depends(get_container)):
     return container.config_store.read()
 
 
-class _SearchBusy(RuntimeError):
-    pass
-
-
 def _save_settings(container: ServiceContainer, cfg: AppConfig) -> AppConfig:
-    engine = getattr(container, "retrieval_engine", None)
-    with engine.settings_slot() if engine is not None else nullcontext(True) as ready:
-        if not ready:
-            raise _SearchBusy("Search is updating. Your settings weren't saved. Try again when the update finishes.")
-        # Preparation can save a provider key. Do that only once the writer is ours.
+    with rollback_key_changes():
         sanitized = container.prepare_config_for_storage(cfg)
         return container.apply_config(sanitized, persist=lambda: container.config_store.write(sanitized))
 
@@ -156,22 +149,23 @@ def update_config(
     container: ServiceContainer = Depends(get_container),
     active_profile: str | None = Query(default=None, description="Optional provider profile to activate"),
 ):
-    try:
-        before = container.config_store.read()
-        # A client that doesn't know this setting leaves it out. That must not
-        # turn pages back on; only an explicit null means "not chosen".
-        if "data_policy" not in cfg.model_fields_set or "show_original_pages" not in cfg.data_policy.model_fields_set:
-            cfg.data_policy.show_original_pages = before.data_policy.show_original_pages
-        if active_profile and cfg.provider_profiles:
-            profile = next((p for p in cfg.provider_profiles if p.name == active_profile), None)
-            if not profile:
-                raise HTTPException(status_code=404, detail=f"Profile '{active_profile}' not found")
-            cfg.provider = profile.provider
-            cfg = AppConfig.model_validate(cfg.model_dump())
-        stored = _save_settings(container, cfg)
-    except Exception as e:
-        audit_trail.record_config_failure(request, "put_config", e)
-        raise HTTPException(status_code=409 if isinstance(e, _SearchBusy) else 400, detail=str(e)) from e
+    with settings_write(container):
+        try:
+            before = container.config_store.read()
+            # A client that doesn't know this setting leaves it out. That must not
+            # turn pages back on; only an explicit null means "not chosen".
+            if "data_policy" not in cfg.model_fields_set or "show_original_pages" not in cfg.data_policy.model_fields_set:
+                cfg.data_policy.show_original_pages = before.data_policy.show_original_pages
+            if active_profile and cfg.provider_profiles:
+                profile = next((p for p in cfg.provider_profiles if p.name == active_profile), None)
+                if not profile:
+                    raise HTTPException(status_code=404, detail=f"Profile '{active_profile}' not found")
+                cfg.provider = profile.provider
+                cfg = AppConfig.model_validate(cfg.model_dump())
+            stored = _save_settings(container, cfg)
+        except Exception as e:
+            audit_trail.record_config_failure(request, "put_config", e)
+            raise HTTPException(status_code=400, detail=str(e)) from e
     audit_trail.record(
         request, AuditAction.CONFIG_CHANGE, audit_trail.config_change_details(before, stored, "put_config")
     )
@@ -186,11 +180,13 @@ def list_provider_keys(container: ServiceContainer = Depends(get_container)):
 @router.delete("/provider-keys/{name}", response_model=list[SavedProviderKey])
 def remove_provider_key(name: str, request: Request, container: ServiceContainer = Depends(get_container)):
     """Delete a saved provider key. A key in an environment variable is the owner's to remove."""
-    try:
-        removed = container.remove_provider_key(name)
-    except Exception as e:
-        audit_trail.record_config_failure(request, "remove_provider_key", e)
-        raise HTTPException(status_code=500, detail=f"The key could not be removed: {e}") from e
+    with settings_write(container):
+        try:
+            with rollback_key_changes():
+                removed = container.remove_provider_key(name)
+        except Exception as e:
+            audit_trail.record_config_failure(request, "remove_provider_key", e)
+            raise HTTPException(status_code=500, detail=f"The key could not be removed: {e}") from e
     if not removed:
         raise HTTPException(status_code=404, detail="No saved key with that name")
     audit_trail.record(request, AuditAction.CONFIG_CHANGE, {"source": "remove_provider_key", "key_name": name})
@@ -444,16 +440,17 @@ def apply_preset(
             detail=f"Preset '{preset_name}' not found. Available: {list(RETRIEVAL_PRESETS.keys())}"
         )
 
-    before = container.config_store.read()
-    cfg = before.model_copy(deep=True)
-    cfg.retrieval = RETRIEVAL_PRESETS[preset_name_lower].model_copy(
-        update={"preset_id": preset_name_lower}
-    )
-    try:
-        stored = _save_settings(container, cfg)
-    except Exception as e:
-        audit_trail.record_config_failure(request, f"preset:{preset_name_lower}", e)
-        raise HTTPException(status_code=409 if isinstance(e, _SearchBusy) else 400, detail=str(e)) from e
+    with settings_write(container):
+        before = container.config_store.read()
+        cfg = before.model_copy(deep=True)
+        cfg.retrieval = RETRIEVAL_PRESETS[preset_name_lower].model_copy(
+            update={"preset_id": preset_name_lower}
+        )
+        try:
+            stored = _save_settings(container, cfg)
+        except Exception as e:
+            audit_trail.record_config_failure(request, f"preset:{preset_name_lower}", e)
+            raise HTTPException(status_code=400, detail=str(e)) from e
     audit_trail.record(
         request,
         AuditAction.CONFIG_CHANGE,

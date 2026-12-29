@@ -392,3 +392,20 @@ def test_search_lets_go_of_a_removed_openai_key(keys, monkeypatch, tmp_path):
     keys.container.config_store.write(cfg)
     keys.vault.set("OPENAI_API_KEY", "sk-third")
     assert keys.client.get("/config/provider-keys").json()[0]["used_by"] == ["OpenAI search model"]
+
+
+@pytest.mark.parametrize("action", ["replace", "add", "remove"])
+def test_config_write_failure_restores_stored_keys(keys, monkeypatch, action):
+    name = "OPENAI_API_KEY"
+    if action != "add":
+        assert keys.save({**OPENAI, "api_key": "sk-first"}).status_code == 200
+    before = keys.file()
+    monkeypatch.setattr(keys.container.config_store, "write", lambda cfg: (_ for _ in ()).throw(OSError("full")))
+    if action == "remove":
+        assert keys.client.delete(f"/config/provider-keys/{name}").status_code == 500
+    else:
+        assert keys.save({**OPENAI, "api_key": "sk-second"}).status_code == 400
+    assert keys.file() == before
+    expected = None if action == "add" else "sk-first"
+    assert keys.vault.get(name) == expected
+    assert EncryptedVaultBackend(vault_path=keys.path / "secrets.vault").get(name) == expected

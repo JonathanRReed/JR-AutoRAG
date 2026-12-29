@@ -180,7 +180,10 @@ const scopedFetch = (scope: ConnectionScope, path: string, init?: RequestInit) =
 const scopedFetchJson = async <T,>(scope: ConnectionScope, path: string, init?: RequestInit): Promise<T> => {
   const response = await scopedFetch(scope, path, init);
   if (!response.ok) {
-    throw new Error(await response.text());
+    const text = await response.text();
+    let detail: unknown;
+    try { detail = JSON.parse(text)?.detail; } catch { /* Plain text response. */ }
+    throw new Error(typeof detail === "string" ? detail : text);
   }
   return response.json();
 };

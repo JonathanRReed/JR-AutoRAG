@@ -25,6 +25,7 @@ from ..schemas.experiments import (
     SearchExperiment,
 )
 from ..services import ServiceContainer, get_container
+from .settings_write import settings_write
 from . import audit_trail
 
 router = APIRouter(prefix="/experiments", tags=["experiments"])
@@ -151,12 +152,13 @@ def promote_experiment(
     container: ServiceContainer = Depends(get_container),
     store: ExperimentRunStore = Depends(get_experiment_store),
 ):
-    run = store.get(experiment_id, owner_id=_experiment_owner_filter(request))
-    if run is None:
-        raise HTTPException(status_code=404, detail="Experiment not found")
-    return _apply_ranking(
-        request, container, store, ExperimentRun.model_validate(run), rollback=False
-    )
+    with settings_write(container):
+        run = store.get(experiment_id, owner_id=_experiment_owner_filter(request))
+        if run is None:
+            raise HTTPException(status_code=404, detail="Experiment not found")
+        return _apply_ranking(
+            request, container, store, ExperimentRun.model_validate(run), rollback=False
+        )
 
 
 @router.post("/{experiment_id}/rollback", response_model=ExperimentPromoteResponse)
@@ -166,12 +168,13 @@ def rollback_experiment(
     container: ServiceContainer = Depends(get_container),
     store: ExperimentRunStore = Depends(get_experiment_store),
 ):
-    run = store.get(experiment_id, owner_id=_experiment_owner_filter(request))
-    if run is None:
-        raise HTTPException(404, "Experiment not found")
-    return _apply_ranking(
-        request, container, store, ExperimentRun.model_validate(run), rollback=True
-    )
+    with settings_write(container):
+        run = store.get(experiment_id, owner_id=_experiment_owner_filter(request))
+        if run is None:
+            raise HTTPException(404, "Experiment not found")
+        return _apply_ranking(
+            request, container, store, ExperimentRun.model_validate(run), rollback=True
+        )
 
 
 def _apply_ranking(
