@@ -305,8 +305,7 @@ async def test_budget_and_verification_use_only_shown_words(tmp_path, monkeypatc
     assert "Password reset rules" in shown[0]
     for source, body in zip(result["sources"], shown, strict=True):
         assert source["snippet_preview"].removesuffix("...") in body
-        if source["start_char"] is not None:
-            assert source["end_char"] - source["start_char"] == len(body)
+        assert source["start_char"] == 0 and source["end_char"] == len(docs[0][2])
     assert any(e["limit"] == "environment" for s in result["steps"] for e in s["details"].get("ollama_context", []))
 
 
@@ -383,7 +382,7 @@ async def test_unseen_tail_cannot_support_the_answer(tmp_path, monkeypatch, flar
     text = "Password reset requests " + "辦理" * 112 + " must go to the service desk."
     app, recorder, _ = build_pipeline(tmp_path, monkeypatch, [("guide", "Guide", text)],
                                       chunk_size=400, compression=False, flare_generation=flare)
-    monkeypatch.setenv("OLLAMA_CONTEXT_LENGTH", "3584")
+    monkeypatch.setenv("OLLAMA_CONTEXT_LENGTH", "2200")
     respx.post(URL + "/api/show").respond(json={})
     provider = app._provider = OllamaProvider(URL, "guide")
     recorder.answer = "The service desk handles password reset requests [1]."
@@ -612,3 +611,73 @@ async def test_cached_answer_skips_ollama_window_lookup(tmp_path, monkeypatch):
     second = await ask(pipeline)
     assert second["from_cache"] is True
     assert show.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_unshortened_multiline_compression_matches_main_at_32768(tmp_path, monkeypatch):
+    from test_screening_enforcement import ask, build_pipeline
+
+    doc_text = "Password reset policy:\nAll requests require an identity check.\nBring a photo ID to the service desk."
+    main_pipe, _, _ = build_pipeline(tmp_path / "main", monkeypatch, [("guide", "Guide", doc_text)], compression=True)
+    main_res = await ask(main_pipe)
+
+    ollama_pipe, recorder, _ = build_pipeline(
+        tmp_path / "ollama", monkeypatch, [("guide", "Guide", doc_text)], compression=True,
+    )
+    monkeypatch.setenv("OLLAMA_CONTEXT_LENGTH", "32768")
+    respx.post(URL + "/api/show").respond(json={})
+    provider = ollama_pipe._provider = OllamaProvider(URL, "multiline")
+
+    async def post(path, payload):
+        return {"message": {"content": await recorder.chat(payload["messages"])}}
+
+    monkeypatch.setattr(provider, "_post", post)
+    ollama_res = await ask(ollama_pipe)
+
+    comp = next(s["details"] for s in ollama_res["steps"] if s["name"] == "compression")
+    assert comp["passage_chars_removed"] == 0
+    assert ollama_res["sources"] == main_res["sources"]
+    assert ollama_res["chunks"] == main_res["chunks"]
+    assert ollama_res["confidence"] == main_res["confidence"]
+    assert ollama_res["sources"][0]["start_char"] == 0
+    assert ollama_res["sources"][0]["end_char"] == len(doc_text)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_earlier_empty_passage_keeps_later_citation_aligned(tmp_path, monkeypatch):
+    from app.core import orchestrator as orch_mod
+    from test_screening_enforcement import ask, build_pipeline
+
+    docs = [
+        ("first", "First Doc", "Password reset requests first note with extra words."),
+        ("second", "Second Doc", "Password reset requests second source with exact details."),
+    ]
+    pipeline, recorder, _ = build_pipeline(tmp_path, monkeypatch, docs, compression=False, chunk_size=400)
+    monkeypatch.setenv("OLLAMA_CONTEXT_LENGTH", "8192")
+    respx.post(URL + "/api/show").respond(json={})
+    provider = pipeline._provider = OllamaProvider(URL, "align")
+
+    async def post(path, payload):
+        return {"message": {"content": await recorder.chat(payload["messages"])}}
+
+    monkeypatch.setattr(provider, "_post", post)
+
+    # Shorten source [1] to only a table-units note so shown_chunk empties it while source [2] stays intact.
+    def empty_first(block: str, boundary: str, room: int) -> str:
+        parts = orch_mod.sources(block, boundary)
+        assert len(parts) == 2
+        return (
+            block[:parts[0].start(2)]
+            + "[Table units, context only: $]"
+            + block[parts[0].end(2):]
+        )
+
+    monkeypatch.setattr(orch_mod, "fit_block", empty_first)
+    result = await ask(pipeline)
+    assert len(result["chunks"]) == 1
+    assert len(result["sources"]) == 1
+    assert result["sources"][0]["id"] == result["chunks"][0]["id"]
+    assert result["sources"][0]["title"] == result["chunks"][0]["title"]
+    assert result["sources"][0]["citation_number"] == 2

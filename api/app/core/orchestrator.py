@@ -3536,14 +3536,28 @@ class Orchestrator:
                 datamark_unverified=datamark_unverified,
             )
             if room is not None:
+                before_bodies = {int(m[1]): m[2] for m in sources(block, evidence_boundary)}
                 fitted = fit_block(block, evidence_boundary, room)
-                if len(fitted) < len(block) and (trace := context_trace.get()):
-                    trace.events.append({"passage_chars_removed": len(block) - len(fitted)})
+                removed = len(block) - len(fitted)
+                if removed and (trace := context_trace.get()):
+                    trace.events.append({"passage_chars_removed": removed})
                 block = fitted
-                added = [shown_chunk(chunk, match[2]) for chunk, match in zip(added, sources(block, evidence_boundary))]
-                added = [chunk for chunk in added if chunk.snippet]
-                if not added:
-                    block = ""
+                if removed:
+                    by_number = {numbers[chunk.id]: chunk for chunk in added}
+                    kept_added = []
+                    for match in sources(block, evidence_boundary):
+                        num = int(match[1])
+                        chunk = by_number[num]
+                        if match[2] != before_bodies.get(num):
+                            chunk = shown_chunk(chunk, match[2])
+                            if not chunk.snippet:
+                                continue
+                        elif not chunk.snippet:
+                            continue
+                        kept_added.append(chunk)
+                    added = kept_added
+                    if not added:
+                        block = ""
             for chunk in added:
                 if chunk.id not in flare_numbers:
                     flare_numbers[chunk.id] = numbers[chunk.id]
@@ -3726,21 +3740,39 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                 evidence_boundary, datamark_unverified=datamark_unverified, redact=redactor.text,
             )
             if room is not None and window:
+                before_bodies = {int(m[1]): m[2] for m in sources(context_text, evidence_boundary)}
                 fitted = fit_block(context_text, evidence_boundary, room)
                 removed_chars = len(context_text) - len(fitted)
                 context_text = fitted
-                ordered_chunks = [shown_chunk(numbered[int(m[1]) - 1], m[2])
-                                  for m in sources(context_text, evidence_boundary)]
-                ordered_chunks = [chunk for chunk in ordered_chunks if chunk.snippet]
-                if not ordered_chunks:
-                    context_text = ""
-                citation_payload = citation_payload[:len(ordered_chunks)]
-                for citation, chunk in zip(citation_payload, ordered_chunks, strict=True):
-                    citation["snippet_preview"] = redactor.clip(chunk.snippet, 100)
-                    if "key_quote" in citation:
-                        citation["key_quote"] = redactor.clip(chunk.snippet.split(".")[0], 100)
+                if removed_chars > 0:
+                    kept_chunks: list[EvidenceChunk] = []
+                    kept_citations: list[dict] = []
+                    for m in sources(context_text, evidence_boundary):
+                        num = int(m[1])
+                        idx = num - 1
+                        chunk = numbered[idx]
+                        citation = citation_payload[idx]
+                        if m[2] != before_bodies.get(num):
+                            chunk = shown_chunk(chunk, m[2])
+                            if not chunk.snippet:
+                                continue
+                            citation = {
+                                **citation,
+                                "snippet_preview": redactor.clip(chunk.snippet, 100),
+                                **({"key_quote": redactor.clip(chunk.snippet.split(".")[0], 100)}
+                                   if "key_quote" in citation else {}),
+                            }
+                        elif not chunk.snippet:
+                            continue
+                        kept_chunks.append(chunk)
+                        kept_citations.append(citation)
+                    ordered_chunks = kept_chunks
+                    citation_payload = kept_citations
+                    if not ordered_chunks:
+                        context_text = ""
+                    compression_details["chunks_used"] = len(ordered_chunks)
                 compression_details.update(
-                    chunks_used=len(ordered_chunks), passage_budget=max(0, room), passage_chars_removed=removed_chars,
+                    passage_budget=max(0, room), passage_chars_removed=removed_chars,
                     num_ctx=window.tokens if window.send else None, planned_tokens=window.tokens,
                     context_limit=window.limit,
                 )
@@ -4615,7 +4647,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
             retrieval_mode = "raptor"
         flare_retrievals = int(gen_details.get("flare_retrievals", 0)) if gen_details else 0
         firewall_pass_rate = firewall_details.get("pass_rate", 1.0)
-        if window:
+        if window and removed_chars:
             _, final_coverage_ratio, _ = self._retrieval_evaluator.evaluate_coverage(query, chunks)
         confidence_block = build_confidence_block(
             reflection_confidence=reflection_result.confidence if reflection_result else None,
