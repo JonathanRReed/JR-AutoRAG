@@ -521,6 +521,8 @@ async def test_think_in_answer_switch_covers_draft_direct_and_flare_full_not_rew
     assert [p.get("think") for p in wire_payloads] == [None, None, None, False]
 
 
+@pytest.mark.asyncio
+@respx.mock
 async def test_all_defaults_equal_main_request_bodies_prompts_and_calls(tmp_path, monkeypatch):
     defaults = RetrievalDefaults()
     assert defaults.use_llm_gate is True
