@@ -131,7 +131,6 @@ from .uncertainty_monitor import (
     compute_evidence_coverage,
     tokenize_evidence_terms,
 )
-from .words import split_sentences
 
 logger = logging.getLogger("autorag.pipeline")
 
@@ -209,73 +208,6 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
     return name in sig.parameters or any(
         param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
     )
-
-
-# The answer prompt asks a refusal to start with "I cannot answer" and to name what is missing.
-_APOLOGY_RE = re.compile(r"^(?:i'm |i am )?sorry, (?:but )?", re.IGNORECASE)
-_REFUSAL_OPENING_RE = re.compile(
-    r"i (?:cannot|can't|can not) answer"
-    r"(?:"
-    r" (?:this|that|the|your)(?: specific)? question"
-    r"| (?:this|that)"
-    r"| (?:what|when|where|who|whom|whose|which|why|how|whether|if)\b.*"
-    r")?"
-    r"(?: (?:based on|from) the (?:provided )?(?:passages?|context|documents?))?$",
-    re.IGNORECASE,
-)
-_NOTHING_FOUND_RE = re.compile(
-    r"(?:the )?(?:(?:provided|retrieved|available|given) )?(?:passages?|context|documents?|sources?|text|excerpts?) (?:do|does) not "
-    r"(?:contain|mention|include|provide|state|specify|say|give|list|name|describe|explain|identify)\b",
-    re.IGNORECASE,
-)
-_NOT_AVAILABLE_RE = re.compile(
-    r" because (?:the|this|that) (?:answer|information|detail) is not "
-    r"(?:available|mentioned|provided|contained|stated|included)(?: in the (?:[a-z]+ ){0,3}[a-z]+)?$",
-    re.IGNORECASE,
-)
-_ADDS_SOMETHING_RE = re.compile(
-    r"[:;(]|,\s| [-–]|—|\b(?:and|but|however|although|though|yet|instead|whereas|while|except|because|since|so)\b| as (?!of\b)",
-    re.IGNORECASE,
-)
-_MARKDOWN_SENTENCE_SPLIT_RE = re.compile(r"(?:(?<=[.!?][*_])|(?<=[.!?]\*\*)|(?<=[.!?]__))\s+")
-
-
-def _only_says_nothing_found(claim: str, *, require_opening: bool = False) -> bool:
-    """True for a short sentence that refuses or says what the passages lack, and adds nothing else."""
-    if "\n" in claim.strip():  # A list or heading below the sentence, which the splitter leaves attached.
-        return False
-    text = " ".join(claim.replace("’", "'").split()).strip("*_ ").rstrip(".!").strip("*_ ")
-    if len(text) > 300:
-        return False
-    text = _APOLOGY_RE.sub("", text, count=1)
-    refusal, _, reason = _NOT_AVAILABLE_RE.sub("", text).partition(" because ")
-    opening_ok = bool(_REFUSAL_OPENING_RE.fullmatch(refusal))
-    if require_opening and not opening_ok:
-        return False
-    return (
-        (opening_ok or bool(_NOTHING_FOUND_RE.match(refusal)))
-        and (not reason or bool(_NOTHING_FOUND_RE.match(reason)))
-        and not _ADDS_SOMETHING_RE.search(f"{refusal} {reason}")
-    )
-
-
-def _refusal_fails_only_as_refusal(answer: str, supported_claims: set[str]) -> bool:
-    """True when the reply opens with the refusal the prompt asks for and nothing but the refusal lacks support.
-
-    "I cannot answer" and "the passages do not state X" never have a supporting passage, so the check
-    always fails them. Any other sentence without support is about the subject and still needs the retry.
-    """
-    sentences = [
-        part.strip()
-        for sentence in split_sentences(answer)
-        for part in _MARKDOWN_SENTENCE_SPLIT_RE.split(sentence)
-        if part.strip()
-    ]
-    return bool(sentences) and _only_says_nothing_found(sentences[0], require_opening=True) and all(
-        sentence in supported_claims or _only_says_nothing_found(sentence)
-        for sentence in sentences[1:]
-    )
-
 
 # The delete generation (``Orchestrator.derived_generation``) a request started
 # under. When a delete moves it, what the request saves afterwards keeps no answer.
@@ -3715,9 +3647,6 @@ class Orchestrator:
         enforce_evidence_contract = bool(
             self._config and getattr(self._config.retrieval, "enforce_evidence_contract", False)
         )
-        skip_contract_retry_on_refusal = bool(
-            self._config and getattr(self._config.retrieval, "skip_contract_retry_on_refusal", False)
-        )
         rewrite_no_think = not getattr(cfg_retrieval, "think_in_rewrites", True)
         answer_no_think = not getattr(cfg_retrieval, "think_in_answer", True)
         max_evidence_contract_retries = 2
@@ -4195,10 +4124,6 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                 redactor.words(contract_details, "suggested_retrievals", contract_result.suggested_retrievals[:3])
                 record_step(self._make_step(contract_step_name, contract_start, contract_start_time, contract_details))
                 if contract_result.pass_threshold or contract_retries >= max_evidence_contract_retries:
-                    break
-                if skip_contract_retry_on_refusal and _refusal_fails_only_as_refusal(
-                    answer, {check.claim for check in contract_result.verified_claims if check.supported}
-                ):
                     break
                 suggestions = [s for s in contract_result.suggested_retrievals if s][:3]
                 if not suggestions:
