@@ -14,12 +14,12 @@ import sys
 from pathlib import Path
 
 from . import SMALL_SERVICE
+from .meeting import ALREADY_SERVED
 
 IDLE_SECONDS = "JR_AGENT_IDLE_SECONDS"
 _IDLE = 600.0
 # All that search needs. Saved provider keys, logs and caches stay where they are.
 _COPIED = ("documents.db", "documents.db-wal", "config.json", "document_acls.json", "indexes")
-ALREADY_SERVED = 75
 
 
 def _state(data_dir: Path) -> tuple[object, ...]:

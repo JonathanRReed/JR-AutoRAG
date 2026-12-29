@@ -12,8 +12,7 @@ from typing import Any
 
 from .. import __version__
 from .contract import NOT_READY, AgentError, check, error_body, serialize
-from .meeting import Line, Meeting
-from .service import ALREADY_SERVED
+from .meeting import ALREADY_SERVED, Line, Meeting
 
 _START = 120.0
 _ANSWER = 600.0

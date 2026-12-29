@@ -11,13 +11,16 @@ import os
 import socket
 import stat
 import tempfile
+from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from filelock import FileLock, Timeout
+if TYPE_CHECKING:
+    from filelock import FileLock
 
 RUN_DIR = "JR_AGENT_RUN_DIR"
 STOP = "stop"  # Asked for by the app when it starts. Only the small service follows.
+ALREADY_SERVED = 75  # How the small service ends when another one was first.
 # A longer path does not fit into the address of a socket. Windows has no such sockets for asyncio.
 _LONGEST_SOCKET = 100
 
@@ -55,10 +58,18 @@ class Meeting:
         self.log_path = folder / f"{name}.log"
         self.copy_path = folder / f"{name}.copy"
         self.by_socket = hasattr(socket, "AF_UNIX") and os.name != "nt" and len(os.fsencode(self.socket_path)) <= _LONGEST_SOCKET
-        self._lock = FileLock(folder / f"{name}.lock", thread_local=False)
+        self._lock_path = folder / f"{name}.lock"
+
+    @cached_property
+    def _lock(self) -> FileLock:
+        from filelock import FileLock  # Loading it takes longer than a search, and a call to a running service needs no lock.
+
+        return FileLock(self._lock_path, thread_local=False)
 
     def take(self) -> bool:
         """Become the one who serves this folder. The system lets go of the lock when the process ends in any way."""
+        from filelock import Timeout
+
         try:
             self._lock.acquire(timeout=0)
         except Timeout:
