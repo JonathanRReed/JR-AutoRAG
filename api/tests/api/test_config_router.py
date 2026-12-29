@@ -144,3 +144,72 @@ def test_a_failed_config_write_puts_the_running_config_back(tmp_path, monkeypatc
     assert container.orchestrator._config.data_policy.pii_redaction_required is True
     assert container.orchestrator.screening_policy() == "withhold"
     assert container.document_store.get_screening_revision() == revision
+
+
+@pytest.mark.parametrize("busy", ["build", "loading", "vectors", "preset"])
+def test_busy_index_refuses_settings_before_any_change(tmp_path, monkeypatch, busy):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from unittest.mock import Mock
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.model_store import LOAD_LOCK
+    from app.services import ServiceContainer, get_container
+
+    monkeypatch.setattr("app.core.hybrid_retrieval._get_sentence_transformer", lambda: None)
+    monkeypatch.setattr("app.core.hybrid_retrieval._get_cross_encoder", lambda: None)
+    container = ServiceContainer(base_path=tmp_path)
+    engine = container.retrieval_engine
+    assert engine.wait_for_models(20)
+    container.document_store.add("Library", "Opening hours are nine to five.")
+    engine.build(vectors=False)
+    before = container.config_store.read()
+    update = before.model_copy(deep=True)
+    update.retrieval.planner_mode = "simple"
+    prepare = Mock(wraps=container.prepare_config_for_storage)
+    monkeypatch.setattr(container, "prepare_config_for_storage", prepare)
+    app = FastAPI()
+    app.include_router(config_router.router, prefix="/config")
+    app.dependency_overrides[get_container] = lambda: container
+    entered, release = Event(), Event()
+
+    def pause(*args):
+        entered.set()
+        assert release.wait(5)
+
+    def index():
+        if busy in {"loading", "vectors"}:
+            with LOAD_LOCK if busy == "loading" else engine._vectors_turn:
+                pause()
+        else:
+            engine.build(on_progress=lambda *args: None)
+
+    original_build = engine._build_index
+    monkeypatch.setattr(engine, "_build_index", pause)
+    try:
+        with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as workers:
+            def save():
+                if busy == "preset":
+                    return client.post("/config/presets/fast")
+                return client.put("/config", json=update.model_dump(mode="json"))
+
+            writing = workers.submit(index)
+            try:
+                assert entered.wait(2)
+                response = workers.submit(save).result(timeout=1)
+                assert response.status_code == 409
+                assert "try again" in response.json()["detail"].lower()
+                prepare.assert_not_called()
+                assert container.config_store.read() == before
+                assert container.orchestrator._config == before
+            finally:
+                release.set()
+                writing.result(timeout=2)
+            assert container.config_store.read() == before
+            monkeypatch.setattr(engine, "_build_index", original_build)
+            assert save().status_code == 200
+            assert container.config_store.read() != before
+    finally:
+        container.close()

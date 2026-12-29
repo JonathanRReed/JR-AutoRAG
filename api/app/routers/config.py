@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import shutil
+from contextlib import nullcontext
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -134,6 +135,20 @@ def read_config(container: ServiceContainer = Depends(get_container)):
     return container.config_store.read()
 
 
+class _SearchBusy(RuntimeError):
+    pass
+
+
+def _save_settings(container: ServiceContainer, cfg: AppConfig) -> AppConfig:
+    engine = getattr(container, "retrieval_engine", None)
+    with engine.settings_slot() if engine is not None else nullcontext(True) as ready:
+        if not ready:
+            raise _SearchBusy("Search is updating. Your settings weren't saved. Try again when the update finishes.")
+        # Preparation can save a provider key. Do that only once the writer is ours.
+        sanitized = container.prepare_config_for_storage(cfg)
+        return container.apply_config(sanitized, persist=lambda: container.config_store.write(sanitized))
+
+
 @router.put("", response_model=AppConfig)
 def update_config(
     cfg: AppConfig,
@@ -153,12 +168,10 @@ def update_config(
                 raise HTTPException(status_code=404, detail=f"Profile '{active_profile}' not found")
             cfg.provider = profile.provider
             cfg = AppConfig.model_validate(cfg.model_dump())
-        sanitized = container.prepare_config_for_storage(cfg)
-        # Written inside apply_config, so a failed write leaves the previous config running.
-        stored = container.apply_config(sanitized, persist=lambda: container.config_store.write(sanitized))
+        stored = _save_settings(container, cfg)
     except Exception as e:
         audit_trail.record_config_failure(request, "put_config", e)
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(status_code=409 if isinstance(e, _SearchBusy) else 400, detail=str(e)) from e
     audit_trail.record(
         request, AuditAction.CONFIG_CHANGE, audit_trail.config_change_details(before, stored, "put_config")
     )
@@ -437,16 +450,10 @@ def apply_preset(
         update={"preset_id": preset_name_lower}
     )
     try:
-        sanitized = container.prepare_config_for_storage(cfg)
-        # Apply runtime policy/config before writing config.json (mirroring PUT /config)
-        # so a rejected config never diverges disk from runtime.
-        stored = container.apply_config(
-            sanitized,
-            persist=lambda: container.config_store.write(sanitized),
-        )
+        stored = _save_settings(container, cfg)
     except Exception as e:
         audit_trail.record_config_failure(request, f"preset:{preset_name_lower}", e)
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(status_code=409 if isinstance(e, _SearchBusy) else 400, detail=str(e)) from e
     audit_trail.record(
         request,
         AuditAction.CONFIG_CHANGE,
