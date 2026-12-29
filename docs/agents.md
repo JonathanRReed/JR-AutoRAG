@@ -24,7 +24,9 @@ The agent gets `search`, `find`, `read`, `verify`, `cite` and `status`. All of t
 
 **The tool shows an agent everything that the local user's index holds.** It doesn't know which rights a file had on a file server or in SharePoint. If somebody shouldn't see a document, keep it out of the index they use.
 
-Documents that the app holds back stay held back here, and personal data is masked when redaction is on. If the app asks for a key, put it in `JR_AUTORAG_API_KEY`.
+Documents that the app holds back stay held back here. If the app asks for a key, put it in `JR_AUTORAG_API_KEY`. The key then decides what the agent sees and counts, and which documents `index` may replace.
+
+When redaction is on, personal data is masked in the text and in the names of files, sheets and sections. A search for a masked value gives the same answer as one for a value that isn't there. A passage with a masked value is found by its other words, but not by meaning. After a start, the first search looks through all texts for personal data, which can take a while in a large index.
 
 JR AutoRAG sends nothing to another computer for these commands. The agent itself may well do that with what it reads, so check which model your agent uses.
 
@@ -66,7 +68,7 @@ The answer says `"status": "exact"`, and `actual` gives the exact place, which i
 "nearest": {"page": 2, "text": "notice period of three months", "differences": [{"yours": "two", "original": "three"}]}
 ```
 
-`verify --answer -` reads a whole answer from stdin and checks each quote against the citation id behind it. A quote that's found stands in the document. Whether it supports the claim is for the reader to judge.
+A quote that's found stands in the document. Whether it supports the claim is for the reader to judge.
 
 `cite` then makes a line for people, with a link that opens the document in the console and marks the place:
 
@@ -74,12 +76,29 @@ The answer says `"status": "exact"`, and `actual` gives the exact place, which i
 jr-autorag cite 16k9grrkw122p6ykew9b-1r-t --style markdown
 ```
 
+## How quotes are checked
+
+`verify --answer -` reads a whole answer from stdin. Write each quote as `"quote" [id]`. If several ids follow a quote, it has to stand at every one of them.
+
+The text between the first and the last quotation mark has to stand at the cited place as a whole. It can't begin or end inside a word or a number, so `3 months` isn't a quote from `13 months`. Only an ellipsis may stand for words that were left out.
+
+| Status | Meaning | Found |
+| --- | --- | --- |
+| `exact` | Every sign is the same | Yes |
+| `same_words` | The words are the same, and `differences` says what isn't, such as `blanks`, `quotation_marks` or `left_out_words` | Yes |
+| `elsewhere` | The quote stands at another place in the document, which `actual` names | No |
+| `not_found` | The quote wasn't found, and `nearest` shows the closest text | No |
+| `changed_document` | The file was replaced after the citation was made | No |
+| `document_missing` | The document was deleted, or this key may not read it | No |
+
+`all_found` is `true` only if every quote and every id in the answer was checked and found. A quote without an id, an id without a quote or a quotation mark without its partner makes it `false`. So does every check after the first 200, and each one is listed. `jr-autorag schema` has all the statuses.
+
 ## The commands
 
 | Command | Use |
 | --- | --- |
 | `search` | The passages that answer a question, best first |
-| `find` | Every place with these exact words, with a total count |
+| `find` | Every place with these words, with a total count |
 | `read` | The text around a citation id, or a page, slide or sheet of a document |
 | `verify` | Whether quotes stand in the documents they name |
 | `cite` | A line for people, as plain text, Markdown or a footnote |
@@ -88,6 +107,8 @@ jr-autorag cite 16k9grrkw122p6ykew9b-1r-t --style markdown
 | `schema` | All commands, fields and error forms as JSON |
 
 `search` has three profiles. `words` looks for the words only and needs no model. `fast` also searches by meaning, and `best` lets a second model put the results in order. If a model is missing, `ranking.used` names the profile that was used and a warning says so.
+
+Add `--explain` to a search to see what each score is made of.
 
 `search --batch` reads one question per line, which saves the start of the program for each one.
 
@@ -109,7 +130,7 @@ That holds for one computer. Another type of processor can round a model's score
 
 ## Citation ids
 
-An id such as `16k9grrkw122p6ykew0y-0-45` names the index, the document, the version of its text and the place, and it has two letters against typing errors. It stays valid as long as that version exists. After the file is replaced, `verify` answers `changed_document` and says whether the quote is still there.
+An id such as `16k9grrkw122p6ykew0y-0-45` names the index, the document, the version of its text and the place, and it has two letters against typing errors. It belongs to that one document and stays valid as long as that version exists. After the file is replaced, `verify` answers `changed_document` and says whether the quote is still there. If another document has the same text, `same_text_in` names it, but the old id never counts for it.
 
 PDFs give the page in the file and, if there is one, the number printed on it. PowerPoint gives the slide and Excel the sheet. Word has no fixed pages, so you get the section and the characters. Documents added before this version have no slides, sheets or printed numbers until you delete them and add them again.
 

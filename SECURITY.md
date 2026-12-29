@@ -588,12 +588,12 @@ The older phrase filter still runs at ingest. It replaces a short list of known 
 
 The `jr-autorag` command and its MCP server ([docs/agents.md](docs/agents.md)) use the same rules as the app.
 
-- **Who can ask.** Only the user account that runs the app or the service, through a local socket with one folder per user. Windows uses a port on `127.0.0.1` and a random token in a file of that user. If the app requires an API key, so do these commands, and `index` needs one that may write.
-- **What it shows.** Everything the index holds, apart from documents that screening withholds or that their ACL keeps from the key in use. It doesn't know the rights a file had on a file server or in SharePoint.
-- **Redaction.** When redaction is active, each letter of a detected value becomes a block, so places in the text stay right. The limits above apply here as well.
+- **Who can ask.** Only the user account that runs the app or the service, through a local socket with one folder per user. Windows uses a port on `127.0.0.1` and a random token in a file of that user. If the app requires an API key, so do these commands. `index` needs one that may write, and it replaces a document only if that key could do so with an upload.
+- **What it shows.** Everything the index holds, apart from documents that screening withholds or that their ACL keeps from the key in use. Counts and scores leave those out too. It doesn't know the rights a file had on a file server or in SharePoint.
+- **Redaction.** When redaction is active, each letter of a detected value becomes a block, so places in the text stay right. Names of files, sheets and sections are masked in the same way. Searches use the masked text, and passages with a masked value are not searched by meaning. The limits above apply here as well.
 - **Changes.** Every command only reads, except `index`. The MCP server offers `index` only when it was started with `--allow-index`.
 - **Network.** These commands call no language model. The service that starts without the app uses no cloud embedding model either.
-- **Document text is data.** Results carry a notice that says so. An agent can still be misled by what it reads, so keep its own rights small.
+- **Document text is data.** Results carry a notice that says so, as JSON and as text. Control characters are replaced before anything is printed. An agent can still be misled by what it reads, so keep its own rights small.
 - **Audit log.** Each call is written to the audit log, or to the log of the private copy when the data folder is read-only. That copy is deleted when the service ends.
 
 ## The Exam
