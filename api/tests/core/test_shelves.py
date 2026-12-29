@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 
 import pytest
 from agent_index import FOLDER, LEASE, ShelfAgent, folder, no_network, shelf_agent  # noqa: F401
@@ -13,8 +15,9 @@ from test_pdf_pages import pdf
 from app.agent.contract import FOUND, NO_ACCESS, NOT_READY, NOTHING
 from app.agent.shelves import ShelfLayer
 from app.cli import main
-from app.shelves import reading, search
-from app.shelves.store import Shelf
+from app.shelves import build, reading, search
+from app.shelves.build import Builder, remove_file
+from app.shelves.store import Batch, Shelf, ShelfError, Words, files_of
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Shelves are made on Linux and macOS")
 
@@ -282,6 +285,172 @@ def test_the_mcp_server_asks_the_shelves_it_was_started_with(two):
     tools, found = sorted(map(json.loads, started.stdout.splitlines()), key=lambda answer: answer["id"])
     assert "index" not in [tool["name"] for tool in tools["result"]["tools"]]
     assert found["result"]["content"][0]["text"] == two.alone(0).raw("find", words="euros")[1]
+
+
+# Changes
+
+
+def on_disk(shelf, *texts):
+    """Which of these words still stand anywhere on the disk, in a text or in an index."""
+    held = set()
+    for place in shelf.folder.joinpath("text").iterdir():
+        batch = Batch(place, 0, 0)
+        for number in range(batch.files):
+            held |= {text for text in texts if text in batch.text(number).decode() + json.dumps(batch.facts(number), ensure_ascii=False)}
+    current = shelf.read_current()
+    for kind, field in (("words", "words"), ("names", "words"), ("names", "called")):
+        assert {path.name for path in (shelf.folder / kind).iterdir()} == set(files_of(current[kind]))
+        # Deleted entries count here for as long as they are in a file of the index.
+        held |= {text for text in texts if Words(shelf.folder / kind, current[kind], kind).searcher.doc_freq(field, text)}
+    return held
+
+
+def test_an_update_reads_what_is_new_and_drops_what_is_gone(shelf):
+    files = shelf.files
+    write(files, keep_txt="The crane stops in a storm.", old_txt="The crane is red.", gone_txt="The crane is sold.")
+    assert shelf.add(files) == {"new": 3, "changed": 0, "deleted": 0, "unchanged": 0}
+    keep, old, gone = (shelf.ask("find", words=words)["results"][0]["citation"] for words in ("in a storm", "is red", "is sold"))
+    write(files, old_txt="The crane is blue now.", new_txt="A second crane came.")
+    (files / "gone.txt").unlink()
+    assert shelf.add(files) == {"new": 1, "changed": 1, "deleted": 1, "unchanged": 1}
+    body = shelf.ask("find", words="crane")
+    assert titles(body) == ["keep.txt", "new.txt", "old.txt"] and body["index"]["documents"] == 3
+    assert shelf.ask("verify", citation=keep, quote="stops in a storm")["all_found"]
+    changed, missing = (shelf.ask("verify", citation=one, quote="The crane is red")["checks"][0]["status"] for one in (old, gone))
+    assert (changed, missing) == ("changed_document", "document_missing")
+    assert shelf.ask("find", words="sold")["total"] == shelf.ask("find", words="red")["total"] == 0
+
+
+def test_a_missing_or_empty_folder_empties_no_shelf(shelf, tmp_path):
+    write(shelf.files, a_txt="The crane stops.")
+    shelf.add(shelf.files)
+    shelf.files.rename(tmp_path / "away")
+    with pytest.raises(ShelfError, match="is not there"):
+        shelf.add(shelf.files)
+    shelf.files.mkdir()  # As when a share is not connected.
+    with pytest.raises(ShelfError, match="nothing to read"):
+        shelf.add(shelf.files)
+    assert shelf.ask("find", words="crane")["total"] == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root may read everything")
+def test_files_below_a_folder_that_can_not_be_opened_stay(shelf):
+    write(shelf.files, a_txt="The crane stops.", shut__deep__b_txt="The boat leaves.", c_txt="The pier is long.")
+    shelf.add(shelf.files)
+    (shelf.files / "c.txt").unlink()
+    (shelf.files / "shut").chmod(0)
+    try:
+        assert shelf.add(shelf.files)["deleted"] == 1
+    finally:
+        (shelf.files / "shut").chmod(0o700)
+    assert shelf.ask("find", words="boat")["total"] == 1 and shelf.ask("status")["index"]["shelves"][0]["folders_not_opened"] == 1
+
+
+def test_a_removed_file_is_gone_at_once_and_stays_out(shelf):
+    write(shelf.files, secret_txt="Zanzibar is the word.", other_txt="The crane stops.", **{f"f{n}_txt": f"Filler {n}." for n in range(30)})
+    shelf.add(shelf.files)
+    one = shelf.shelves[shelf.files.resolve()]
+    citation = shelf.ask("find", words="Zanzibar")["results"][0]["citation"]
+    assert len(remove_file(one, "secret.txt")) == 1
+    for command, args in (("find", {"words": "Zanzibar"}), ("search", {"question": "Zanzibar", "min_evidence": "none"}), ("read", {"place": citation}),
+                          ("read", {"place": "secret.txt"}), ("cite", {"citation": citation}), ("status", {})):
+        body = shelf.ask(command, **args)
+        assert "secret.txt" not in str(body).replace("called 'secret.txt'", "").replace('search "secret.txt"', "") and body.get("total", 0) == 0
+    assert shelf.ask("status")["documents"]["ready"] == 31
+    assert shelf.add(shelf.files)["new"] == 0 and shelf.ask("find", words="Zanzibar")["total"] == 0
+    assert on_disk(one, "Zanzibar", "zanzibar", "secret.txt", "crane") == {"Zanzibar", "zanzibar", "secret.txt", "crane"}
+    kept = shelf.raw("find", words="crane stops")
+    with Builder(one, readers=1) as builder:
+        builder.clean()
+    assert on_disk(one, "Zanzibar", "zanzibar", "secret.txt", "crane") == {"crane"}
+    after = json.loads(shelf.raw("find", words="crane stops")[1])
+    assert after["results"] == json.loads(kept[1])["results"] and shelf.ask("status")["passages"] == 31
+    assert remove_file(one, "nope.txt") == []
+
+
+def test_an_update_cleans_up_when_much_is_gone(shelf):
+    write(shelf.files, a_txt="Zanzibar is the word.", b_txt="The crane stops.")
+    shelf.add(shelf.files)
+    write(shelf.files, a_txt="Another word.")
+    shelf.add(shelf.files)
+    assert on_disk(shelf.shelves[shelf.files.resolve()], "Zanzibar", "zanzibar", "crane") == {"crane"}
+
+
+def test_a_file_removed_while_it_is_read_does_not_come_back(shelf, monkeypatch):
+    write(shelf.files, a_txt="Zanzibar is the word.", b_txt="The crane stops.")
+    one = Shelf.make(shelf._folder / "s", "s", shelf.files.resolve(), True)
+    commit = Builder._commit
+
+    def remove_first(self):
+        if self._current["generation"] and not self._current["removed"] and len(one.snapshot().find("path", "a.txt")):
+            remove_file(one, "a.txt")
+        return commit(self)
+
+    monkeypatch.setattr(Builder, "_commit", remove_first)
+    with Builder(one, readers=1) as builder:
+        builder.update()
+    layer = ShelfLayer([Shelf(one.folder)])
+    assert json.loads(layer.ask("find", {"words": "Zanzibar"})[1])["total"] == 0
+    assert json.loads(layer.ask("status", {})[1])["documents"]["ready"] == 1
+
+
+@pytest.mark.parametrize("step", ["write_batch", "_commit", "swap", "sweep"])
+def test_a_run_that_breaks_off_leaves_the_last_state_and_goes_on(shelf, monkeypatch, step):
+    write(shelf.files, a_txt="The crane stops.", b_txt="The boat leaves.")
+    shelf.add(shelf.files)
+    before = shelf.raw("find", words="the"), shelf.raw("status")
+    write(shelf.files, a_txt="The crane is new.", c_txt="The pier is long.")
+    home = {"write_batch": build, "_commit": Builder, "swap": Shelf, "sweep": Shelf}[step]
+    real, calls = getattr(home, step), []
+
+    def breaks(*args):
+        calls.append(1)
+        if len(calls) == 2:
+            raise OSError(28, "No space left on device")
+        return real(*args)
+
+    monkeypatch.setattr(home, step, breaks)
+    with pytest.raises(OSError):
+        shelf.add(shelf.files)
+    monkeypatch.setattr(home, step, real)
+    if step not in ("swap", "sweep"):  # Those come after the names were shown.
+        assert json.loads(shelf.raw("find", words="the")[1])["results"] == json.loads(before[0][1])["results"]
+    assert shelf.ask("find", words="the")["total"] >= 2
+    shelf.add(shelf.files)
+    body = shelf.ask("find", words="the")
+    assert [result["quote"] for result in body["results"]] == ["The crane is new.", "The boat leaves.", "The pier is long."]
+    one = shelf.shelves[shelf.files.resolve()]
+    assert not (one.folder / "building").exists() and len(list((one.folder / "text").iterdir())) == len(one.read_current()["batches"])
+
+
+def test_a_killed_run_goes_on_behind_its_last_batch(shelf, monkeypatch):
+    write(shelf.files, **{f"f{n:03}_txt": f"The crane number {n} stops." for n in range(400)})
+    one = Shelf.make(shelf._folder / "s", "s", shelf.files.resolve(), True)
+    script = ("import sys\nfrom pathlib import Path\nfrom app.shelves import build\nfrom app.shelves.store import Shelf\nbuild._BATCH_SECONDS = 0.1\n"
+              "if __name__ == '__main__':\n    with build.Builder(Shelf(Path(sys.argv[1])), readers=1) as b:\n        b.update()\n")
+    run = subprocess.Popen([sys.executable, "-c", script, str(one.folder)], env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    layer, ready, give_up = ShelfLayer([one]), 0, time.monotonic() + 60
+    while not 20 < ready < 400 and time.monotonic() < give_up and run.poll() is None:
+        body = json.loads(layer.ask("find", {"words": "crane number", "results": 1})[1])
+        ready = body.get("total", 0)
+        if "index" in body:  # Every state that a reader sees is whole: as many files read as are found.
+            assert ready == body["index"]["documents"] - body["index"]["waiting"]
+            assert body["index"]["complete"] or "files are read so far" in body["warnings"][0]
+    run.send_signal(signal.SIGKILL)
+    run.wait()
+    before = json.loads(layer.ask("status", {})[1])["documents"]
+    assert 20 < before["ready"] and sum(before.values()) == 400
+    with Builder(Shelf(one.folder), readers=1) as builder:
+        counts = builder.update()
+    assert counts["unchanged"] == before["ready"] and counts["new"] == before["waiting"]
+    assert json.loads(layer.ask("find", {"words": "crane number", "results": 1})[1])["total"] == 400
+
+
+def test_only_one_run_changes_a_shelf(shelf):
+    write(shelf.files, a_txt="The crane stops.")
+    shelf.add(shelf.files)
+    with Builder(shelf.shelves[shelf.files.resolve()], readers=1), pytest.raises(ShelfError, match="being built"):
+        shelf.add(shelf.files)
 
 
 def test_the_command_line_makes_and_asks_a_shelf(tmp_path, folder, capsysbinary, monkeypatch):  # noqa: F811
