@@ -41,11 +41,12 @@ We built a shelf from 38 archives of [GovDocs1](https://digitalcorpora.org/corpo
 
 | What | Result |
 | --- | --- |
-| Building the shelf | 25 minutes |
-| Size of the shelf | 3.0 GB |
-| Memory of the main process, at most | 2 GB |
-| A search with its answer, for 250 questions | 54 ms for a typical one, up to 129 ms for 95 of 100 |
+| Building the shelf | 27 minutes |
+| Size of the shelf | 2.9 GB |
+| Memory of the main process, at most | 2.4 GB |
+| A search with its answer, for 250 questions | 75 ms for a typical one, up to 185 ms for 95 of 100 |
 | An update when nothing changed | 1 second |
+| Screening the whole shelf again after a change of the rules | 13 minutes |
 
 Most of the time goes into looking for hidden orders and personal data, and that depends on how much text the files hold. Your own files can take a lot longer or shorter than these.
 
