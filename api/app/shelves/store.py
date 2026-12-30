@@ -158,9 +158,6 @@ class Batch:
         part = b"".join(self._block(number) for number in range(first, last + 1)) if last > first else self._block(first)
         return part[start - first * _BLOCK:start - first * _BLOCK + size]
 
-    def rows_of(self, number: int) -> int:
-        return self._place(number)[-1]
-
     def text(self, number: int) -> bytes:
         start, _, size, *_ = self._place(number)
         return self._bytes(start, size)
