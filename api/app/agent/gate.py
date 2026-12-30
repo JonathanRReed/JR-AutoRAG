@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from ..services import ServiceContainer
 
 _MOST_VIEWS = 512
-_CUT_WORDS = re.compile("[\u00ad\u200b\u2060\ufeff]|[^\\W_][-\u2010\u2011,.]\\s*\n")
+_CUT_WORDS = re.compile("[\u00ad\u200b\u2060\ufeff]|[^\\W_][-\u2010-\u2013\u2212,.]\\s*\n")
 _NUMBERED = re.compile(r"(?P<name>.+) \((?P<number>\d+)\)", re.DOTALL)
 _SAVED = re.compile(r"(?P<path>.*), saved (?P<day>\d{4}-\d{2}-\d{2}) [\d:]+", re.DOTALL)
 

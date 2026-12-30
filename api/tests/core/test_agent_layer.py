@@ -15,6 +15,7 @@ from test_screening_enforcement import DIRECTED_TEXT, FLAG_MARKER
 from app.agent import citations
 from app.agent.contract import COMMANDS, FOUND, NO_ACCESS, NOT_READY, NOTHING, BAD_INPUT, describe
 from app.agent.fold import Folded
+from app.agent.gate import Gate
 from app.agent.quotes import look_for, nearest, pairs_in
 from app.core.document_acl import get_acl_enforcer
 from app.schemas.config import OCRPolicy, ProviderConfig
@@ -194,6 +195,87 @@ def test_find_counts_every_place_in_document_order(either):  # noqa: F811
     inside = either.ask("find", words="frist", inside_words=True)
     assert inside["results"][0]["match"]["text"] == "frist"
     assert either.ask("find", words="U\u0308bergabe")["total"] == 1  # As a Mac writes Ü.
+
+
+@pytest.mark.parametrize("words", ["co-\noperate", "co-\n  operate", "co- operate", "They co-\noperate in the har-\nbour"])
+def test_find_takes_words_that_go_on_in_the_next_line(either, tmp_path, words):  # noqa: F811
+    texts = tmp_path / "texts"
+    texts.mkdir()
+    for name, text in (("whole", "cooperate in the harbour"), ("hyphen", "co-operate in the harbour"), ("line", "co-\noperate in the har-\nbour"),
+                       ("half", "cooperate in the har-\nbour"), ("other", "operate a co in the harbour")):
+        (texts / f"{name}.txt").write_text(f"They {text}.")
+    either.ask("index", paths=[str(texts)])
+    for inside in (False, True):
+        found = either.ask("find", words=words, inside_words=inside)["results"]
+        assert [result["title"] for result in found] == ["half.txt", "hyphen.txt", "line.txt", "whole.txt"]
+
+
+def test_find_takes_a_first_word_with_very_many_hyphens(either, tmp_path):  # noqa: F811
+    (tmp_path / "desk").mkdir()
+    (tmp_path / "desk" / "song.txt").write_text("They sing al- pha- be- ta- gam- ma every morning.")
+    either.ask("index", paths=[str(tmp_path / "desk")])
+    assert either.ask("find", words="al- pha- be- ta- gam- ma")["total"] == 1
+
+
+@pytest.mark.parametrize("hyphen", ["-", "\u2010", "\u2013", "\u2212"])
+def test_find_reads_a_text_with_a_word_that_goes_on_in_the_next_line(agent, tmp_path, hyphen):  # noqa: F811
+    (tmp_path / "text.txt").write_text(f"They co{hyphen}\noperate.", encoding="utf-8")
+    agent.ask("index", paths=[str(tmp_path / "text.txt")])
+    assert agent.ask("find", words="cooperate")["total"] == 1
+
+
+def test_a_page_is_labelled_by_its_own_results(either, tmp_path):  # noqa: F811
+    texts = tmp_path / "texts"
+    texts.mkdir()
+    for name, text in (("a", "The zebra crane stops in a gale."), ("b", "A zebra."), ("c", "A gale.")):
+        (texts / f"{name}.txt").write_text(text)
+    either.ask("index", paths=[str(texts)])
+    asked, cursor, pages = {"question": "zebra crane stops gale", "min_evidence": "none"}, None, []
+    while not pages or cursor:
+        pages.append(either.ask("search", **asked, profile="words", results=1, **({"cursor": cursor} if cursor else {})))
+        cursor = pages[-1]["next_cursor"]
+    assert [page["evidence"]["label"] for page in pages] == [page["results"][0]["evidence"] for page in pages]
+    assert len({page["evidence"]["label"] for page in pages}) > 1
+    assert all(page["exit_code"] == (NOTHING if page["evidence"]["label"] == "none" else FOUND) for page in pages)
+
+
+def test_a_cursor_ends_with_all_that_changes_the_order(agent, tmp_path, monkeypatch):  # noqa: F811
+    many = tmp_path / "many"
+    many.mkdir()
+    for number in range(4):
+        (many / f"rule {number}.txt").write_text(f"Rule {number}: the garden crane stops in a storm.")
+    agent.ask("index", paths=[str(many)])
+    engine = agent.container.retrieval_engine
+    engine.wait_for_models(30)
+    asked = {"question": "garden crane", "profile": "best", "min_evidence": "none", "results": 1}
+
+    def cursor_after(change, command="search", **args):
+        cursor = agent.ask(command, **args)["next_cursor"]
+        assert agent.ask(command, **args, cursor=cursor)["ok"]
+        change()
+        return agent.ask(command, **args, cursor=cursor).get("error", {}).get("code")
+
+    def ready(name, model):
+        monkeypatch.setattr(engine, name, model)
+        monkeypatch.setattr(engine, f"{name}_failed", False)
+
+    assert cursor_after(lambda: None, **asked) is None
+    for setting, value in (("title_boost", 3.0), ("sparse_weight", 0.9), ("rerank_top_k", 5), ("diversity", 0.5)):
+        assert cursor_after(lambda: monkeypatch.setattr(engine._config, setting, value), **asked) == "cursor_expired", setting
+    monkeypatch.setattr(engine._config, "use_reranking", True)
+    assert cursor_after(lambda: ready("_reranker", Reranker()), **asked) == "cursor_expired"
+
+    store = agent.container.document_store
+    words = {"command": "find", "words": "crane", "results": 1}
+    assert cursor_after(lambda: None, **words) is None
+    waits = {"processing_status": "processing"}
+    assert cursor_after(lambda: store.add("another", "A crane waits.", waits), **words) == "cursor_expired"  # It is read before it is indexed.
+    denied = agent.document("rule 0").id
+    allowed = Gate._refuses
+    assert cursor_after(lambda: monkeypatch.setattr(
+        Gate, "_refuses", lambda self, document: "missing" if document.id == denied else allowed(self, document)), **words) == "cursor_expired"
+    cursor = agent.ask("find", words="crane", results=1)["next_cursor"]
+    assert agent.ask("find", words="crane", results=1, path="rule", cursor=cursor)["error"]["code"] == "cursor_of_another_search"
 
 
 def test_read_gives_full_sentences_and_goes_on(agent):  # noqa: F811

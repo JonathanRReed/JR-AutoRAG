@@ -40,7 +40,7 @@ from .contract import (
     serialize,
 )
 from .fold import Folded
-from .quotes import places
+from .quotes import places, ways_to_write
 from .view import MISSING, Closed, View
 from .view import WITHHELD as HELD_BACK
 
@@ -358,7 +358,8 @@ class ShelfLayer(Answers):
             }
             if not page.add(number, result):
                 break
-            best = max(best, label)
+        for result in page.results:
+            best = max(best, _LABELS.index(result["evidence"]))
         content: dict[str, Any] = {
             "question": args["question"], "index": index,
             "ranking": {"profile": args["profile"], "used": used, "search_model": models.SEARCH if used != "words" else None,
@@ -432,9 +433,9 @@ class ShelfLayer(Answers):
     def _find(self, gate: ShelfGate, args: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         chosen, index = self._asked_for(gate, args), self._index_block(gate)
         wanted = Folded(args["words"]).text.strip()
-        asked = words(wanted)
+        asked = [found for way in ways_to_write(wanted) if (found := words(way))]
         # One letter of an alphabet that joins its words is a part of the pairs in the index.
-        inside = args["inside_words"] or any(len(word) == 1 and _JOINED_LETTER.match(word) for word in asked)
+        inside = args["inside_words"] or any(len(word) == 1 and _JOINED_LETTER.match(word) for way in asked for word in way)
         margin = 400 + 4 * len(wanted)
         found, total, exact = [], 0, True
         for place, (seen, one) in enumerate(zip(gate.seen, chosen, strict=True)):

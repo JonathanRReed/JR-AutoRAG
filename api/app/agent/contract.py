@@ -165,7 +165,7 @@ _WHICH = (
     Param("after", "Only documents saved on this day or later, as YYYY-MM-DD.", "date"),
     Param("before", "Only documents saved on this day or earlier, as YYYY-MM-DD.", "date"),
 )
-_CURSOR = Param("cursor", "The next_cursor of the last call, to go on after its results. It ends when the index changes.")
+_CURSOR = Param("cursor", "The next_cursor of the last call, to go on after its results. It ends when the index, its settings or its models change.")
 
 
 def _limits(results: int, tokens: int) -> tuple[Param, ...]:
