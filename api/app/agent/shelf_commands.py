@@ -5,10 +5,11 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from ..shelves.store import Shelf, ShelfError, is_name, shelf_folders, shelves_dir
+from ..shelves.store import ANEW, MadeAnew, Shelf, ShelfError, is_name, shelf_folders, shelves_dir
 from .contract import BAD_INPUT, FOUND, NOT_READY, NOTHING, AgentError, check, envelope, error_body, serialize
 from .shelves import ShelfLayer, _shown, _to_read, status_of
 
@@ -17,8 +18,8 @@ logger = logging.getLogger(__name__)
 _EXAMPLE = "jr-autorag shelf status"
 
 
-def find(names: list[str], data_dir: Path) -> list[Shelf]:
-    """The shelves with these names. ``*`` stands for all."""
+def find(names: list[str], data_dir: Path, left_out: list[str] | None = None) -> list[Shelf]:
+    """The shelves with these names. ``*`` stands for all. Those of them that can't be read go to ``left_out`` when it is given."""
     folder = shelves_dir(data_dir)
     known = shelf_folders(folder)
     found: dict[Path, Shelf] = {}
@@ -35,14 +36,27 @@ def find(names: list[str], data_dir: Path) -> list[Shelf]:
                 names_there = ", ".join(one.name for one in known) or "none"
                 raise AgentError(BAD_INPUT, "shelf_not_found", f"There is no shelf {name!r}.", f"In {folder} there are: {names_there}.", _EXAMPLE, "shelf")
             for place in places:
-                found.setdefault(place.resolve(), Shelf(place))
+                try:
+                    shelf = Shelf(place)
+                    if name == "*" and left_out is not None:
+                        with suppress(MadeAnew):
+                            shelf.snapshot()
+                    found.setdefault(place.resolve(), shelf)
+                except (ShelfError, OSError, ValueError, LookupError) as error:
+                    if name != "*" or left_out is None:
+                        raise
+                    told = error if isinstance(error, ShelfError) else ShelfError("shelf_is_damaged", "It can't be read.", ANEW)
+                    left_out.append(f"The shelf {place.name} was left out. {told} {told.hint}")
+                    if place == places[-1] and not found:
+                        raise told from None
     except ShelfError as error:
         raise _told(error) from None
     return list(found.values())
 
 
 def open_shelves(names: list[str], data_dir: Path) -> ShelfLayer:
-    return ShelfLayer(find(names, data_dir))
+    left_out: list[str] = []
+    return ShelfLayer(find(names, data_dir, left_out), left_out)
 
 
 def _told(error: ShelfError) -> AgentError:
@@ -74,7 +88,7 @@ def _described(shelves: list[Shelf]) -> dict[str, Any]:
     for shelf in shelves:
         seen = shelf.snapshot()
         told.append({"name": shelf.name, "id": shelf.seal.index, "folder": str(shelf.folder), "reads": str(shelf.root), "documents": _shown(seen),
-                     "waiting": _to_read(seen), "complete": not _to_read(seen), "passages": seen.passages, **status_of(shelf, seen)})
+                     "waiting": _to_read(seen), "complete": not _to_read(seen) and not seen.listing, "passages": seen.passages, **status_of(shelf, seen)})
     return {"shelves": told}
 
 
@@ -107,10 +121,13 @@ def _update(args: dict[str, Any], data_dir: Path, say: Callable[[str], None]) ->
 
 
 def _status(args: dict[str, Any], data_dir: Path, _say: Callable[[str], None]) -> tuple[int, dict[str, Any]]:
-    content = _described(find(args["shelves"] or ["*"], data_dir) if args["shelves"] or shelf_folders(shelves_dir(data_dir)) else [])
+    left_out: list[str] = []
+    content = _described(find(args["shelves"] or ["*"], data_dir, left_out) if args["shelves"] or shelf_folders(shelves_dir(data_dir)) else [])
+    if left_out:
+        content["warnings"] = left_out
     if not content["shelves"]:
         return NOT_READY, {**content, "meaning": "There is no shelf yet. Make one with shelf build."}
-    return (FOUND if all(one["complete"] for one in content["shelves"]) else NOT_READY), content
+    return (FOUND if all(one["complete"] for one in content["shelves"]) and not left_out else NOT_READY), content
 
 
 def _remove_file(args: dict[str, Any], data_dir: Path, _say: Callable[[str], None]) -> tuple[int, dict[str, Any]]:

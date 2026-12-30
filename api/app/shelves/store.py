@@ -351,6 +351,7 @@ class Snapshot:
         self.changed = frozenset(current["changed"])
         self.passages: int = current["alive"]["passages"]
         self.all_words: int = current["alive"]["words"]
+        self.listing: bool = current.get("listing", False)  # Or the run that did it was stopped.
         self._folder = folder
         self._batches = [Files(*one) for one in current["batches"]]
         self._first_files = [one.first_file for one in self._batches]
@@ -443,17 +444,21 @@ class Snapshot:
         return sum(self.states.values())
 
 
+ANEW = "Delete its folder, then run shelf build. Files that were taken out with remove-file have to be taken out again."
+
+
 class Shelf:
     def __init__(self, folder: Path) -> None:
         self.folder = folder
         try:
             about = json.loads((folder / "shelf.json").read_bytes())
             self._secret = (folder / "secret").read_bytes()
-        except (OSError, ValueError):
+        except OSError:
             raise ShelfError("no_shelf", f"There is no shelf in {folder}.", "Make one with shelf build, or name another.") from None
-        if about["format"] != FORMAT:
-            raise ShelfError("other_format", f"The shelf {folder.name} was made by another version of the app.",
-                             "Build it again with this version.")
+        except ValueError:
+            about = {}
+        if about.get("format") != FORMAT:
+            raise ShelfError("other_format", f"The shelf {folder.name} was made by another version of the app, or is damaged.", ANEW)
         self.name: str = about["name"]
         self.root = Path(about["root"])
         self.redacts: bool = about["redact"]
@@ -497,7 +502,7 @@ class Shelf:
             if current["build"] != self.build:
                 raise MadeAnew(self.name)
             with self._lock:
-                if self._snapshot is not None and self._snapshot.generation == current["generation"]:
+                if self._snapshot is not None and self._snapshot.current == current:
                     return self._snapshot
                 try:
                     self._snapshot = Snapshot(self.folder, current, self._snapshot)
@@ -509,7 +514,7 @@ class Shelf:
 
     def damaged(self) -> ShelfError:
         return ShelfError("shelf_is_damaged", f"Files of the shelf {self.name} are missing, or were taken out just now.",
-                          "Try again. If that doesn't help, run shelf update, or build the shelf again.")
+                          f"Try again. If that doesn't help, run shelf update. If that fails as well: {ANEW}")
 
     def builder_lock(self) -> FileLock:
         return FileLock(self.folder / "builder.lock", mode=0o600)

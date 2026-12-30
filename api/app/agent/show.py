@@ -6,7 +6,7 @@ import re
 import textwrap
 from typing import Any
 
-from .contract import without_controls
+from .contract import LISTING, without_controls
 
 # Signs that turn the direction of the text around, so that a line reads as something else.
 _TURNING = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
@@ -25,6 +25,7 @@ def _as_text(body: dict[str, Any]) -> str:
     if error := body.get("error"):
         lines = [one_line(error["message"]), one_line(error["hint"])]
         lines += [f"The same text also stands in {one_line(one['title'])}, which is another document." for one in error.get("same_text_in", [])]
+        lines += [f"Note: {one_line(warning)}" for warning in error.get("warnings", [])]
         return "\n".join([*lines, *([f"Example: {error['example']}"] if error.get("example") else [])])
     lines = [body["notice"], ""] if body.get("notice") else []
     lines += _SHOWN[body["command"].partition(" ")[0]](body)
@@ -118,6 +119,8 @@ def _shelf(body: dict[str, Any]) -> list[str]:
                 *one["failed_because"].items(), ("read in part", one["read_in_part"]), ("pages without text in other files", one["pages_not_read"]),
                 ("changed, not read again yet", one["changed"]), ("screened with older rules", one["screened_with_older_rules"]),
                 ("files of other kinds", sum(one["other_files"].values())), ("folders that could not be opened", one["folders_not_opened"])]
+        if one["listing"]:
+            lines.append(f"    The list of files is not complete. {LISTING}")
         lines += [f"    {count}  {what}" for what, count in held if count]
     if counts := body.get("counts"):
         lines.append("  ".join(f"{name.capitalize()}: {number}" for name, number in counts.items()))

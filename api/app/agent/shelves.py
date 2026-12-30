@@ -26,6 +26,7 @@ from .contract import (
     EVIDENCE_IN_SHORT,
     EVIDENCE_RULE,
     FOUND,
+    LISTING,
     NO_ACCESS,
     NOT_READY,
     NOTHING,
@@ -137,7 +138,8 @@ def _view(shelf: Shelf, seen: Snapshot, facts: dict[str, Any]) -> ShelfView:
 class ShelfLayer(Answers):
     """The commands on one or many shelves, always in the same order."""
 
-    def __init__(self, shelves: Iterable[Shelf]) -> None:
+    def __init__(self, shelves: Iterable[Shelf], left_out: Iterable[str] = ()) -> None:
+        self._left_out = list(left_out)
         self._views: OrderedDict[tuple[str, int, bool], ShelfView] = OrderedDict()
         self._withdrawn: list[tuple[str, int]] = []
         self._lock = threading.Lock()
@@ -205,13 +207,20 @@ class ShelfLayer(Answers):
             except FileNotFoundError:  # The shelf was cleaned up at this moment, and there is a newer state.
                 answer = None
             if answer is not None and gate.holds():  # Else a file was taken out while this was worked out.
+                missing = self._missing(gate)
                 if isinstance(answer, AgentError):
+                    answer.error.update({"warnings": missing} if missing else {})
                     raise answer
-                return answer[0], _with_warnings(answer[1])
+                return answer[0], _with_warnings(answer[1], missing)
             time.sleep(0.05)
         raise gate.shelves[0].damaged()
 
     # What stands in every answer
+
+    def _missing(self, gate: ShelfGate) -> list[str]:
+        """Why files can be missing that nobody has counted."""
+        listing = [shelf.name for shelf, seen in zip(gate.shelves, gate.seen, strict=True) if seen.listing]
+        return [*(f"The list of files on the shelf {name} is not complete. {LISTING}" for name in listing), *self._left_out]
 
     def _seal_of(self, view: View) -> Seal:
         assert isinstance(view, ShelfView)
@@ -231,12 +240,12 @@ class ShelfLayer(Answers):
         shelves = [{"name": shelf.name, "id": shelf.seal.index, "documents": _shown(seen), "waiting": _to_read(seen)}
                    for shelf, seen in zip(gate.shelves, gate.seen, strict=True)]
         waiting = sum(one["waiting"] for one in shelves)
-        return {**self._index_name(gate), "documents": sum(one["documents"] for one in shelves), "waiting": waiting, "complete": not waiting,
-                "shelves": shelves}
+        return {**self._index_name(gate), "documents": sum(one["documents"] for one in shelves), "waiting": waiting,
+                "complete": not waiting and not self._missing(gate), "shelves": shelves}
 
     def _still_reading(self, index: dict[str, Any]) -> list[str]:
         """Said with every answer while it is true."""
-        if index["complete"]:
+        if not index["waiting"]:
             return []
         read = index["documents"] - index["waiting"]
         return [f"{read} of {index['documents']} files are read so far, so later results can differ. See status."]
@@ -495,10 +504,10 @@ def _cut(note: str) -> str:
     return note if len(note) <= 160 else f"{note[:157]}..."
 
 
-def _with_warnings(content: dict[str, Any]) -> dict[str, Any]:
-    """Say what the marks on the results mean."""
+def _with_warnings(content: dict[str, Any], missing: list[str]) -> dict[str, Any]:
+    """Say what can be missing, and what the marks on the results mean."""
     shown = [content, *content.get("results", []), *(one for check in content.get("checks", []) for one in (check, check.get("now", {})))]
-    warnings = [meaning for mark, meaning in _MEANT.items() if any(mark in one for one in shown if "document_id" in one)]
+    warnings = [*missing, *(meaning for mark, meaning in _MEANT.items() if any(mark in one for one in shown if "document_id" in one))]
     return {**content, "warnings": [*content.get("warnings", []), *warnings]} if warnings else content
 
 
@@ -522,7 +531,7 @@ def status_of(shelf: Shelf, seen: Snapshot) -> dict[str, Any]:
         **{state: count for state, count in seen.states.items()},
         "failed_because": dict(sorted(failed.items(), key=lambda one: (-one[1], one[0]))),
         "pages_not_read": sum(seen.file(number)["unread_pages"] for number in seen.find("scanned", "yes")),
-        _IN_PART: len(_read_in_part(seen)), "changed": len(seen.changed - seen.gone),
+        _IN_PART: len(_read_in_part(seen)), "changed": len(seen.changed - seen.gone), "listing": seen.listing,
         "screened_with_older_rules": seen.screened_before(screening_rules()),
         "other_files": run.get("others", {}), "folders_not_opened": run.get("closed_folders", 0),
         "redacted": shelf.redacts, "saved": run.get("saved"),

@@ -320,12 +320,14 @@ class Builder:
             raise ShelfError("folder_missing", f"The folder {root} is not there.",
                              "Nothing was changed. Connect the disk or the share, then try again.")
         self._say(f"Looking at {root} ...")
+        self._mark(listing=True)
         found, others, closed = look(root, self.shelf.folder)
         known = self._known()
         place = [(info := root.stat()).st_dev, info.st_ino]
         if known and not found and self._run.get("place") != place or "" in closed:  # Else it's the same folder, and it was emptied.
+            self._mark(listing=self._current.get("listing", False))
             raise ShelfError("folder_empty", f"There is nothing to read in {root}, but the shelf holds {len(known)} files.",
-                             "Nothing was changed. If the files are really gone, build the shelf anew.")
+                             "Nothing was changed. If the files are really gone, delete the folder of the shelf.")
         counts = Counter[str](new=0, changed=0, deleted=0, unchanged=0)
         new, jobs = [], []
         removed = self._current["removed"]
@@ -361,11 +363,18 @@ class Builder:
         if self._replaced or self._changed:
             self._publish()
         jobs += self._list(new)
+        self._mark(listing=False)
         self._read(jobs)
         self._publish()
         self._tidy()
         self._end()
         return dict(counts)
+
+    def _mark(self, *, listing: bool) -> None:
+        """Say whether files may be missing from the list. The results stay as they are, and so do their cursors."""
+        with self.shelf.publish_lock():
+            if now := self.shelf.read_current():
+                self.shelf.swap({**now, "listing": listing})
 
     def _was_removed(self, one: Found) -> bool:
         """Whether this is a file that was taken out by hand, under another name. One that can't be read now stays out as well."""
@@ -601,6 +610,7 @@ class Builder:
                 "alive": dict(alive), "gone": late, "withdrawn": now["withdrawn"], "removed": now["removed"],
                 "changed": sorted(self._changed - self._withdrawn), "dead": dead,
                 "dead_since": now["dead_since"] or (time.time() if self._dead or dead else None),
+                "listing": now.get("listing", False),
                 "run": {**self._run, "saved": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")},
             }
             self.shelf.swap(new)

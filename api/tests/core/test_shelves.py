@@ -467,6 +467,39 @@ def test_a_killed_run_goes_on_behind_its_last_batch(shelf, monkeypatch):
     assert json.loads(layer.ask("find", {"words": "crane number", "results": 1})[1])["total"] == 400
 
 
+@pytest.mark.parametrize("step", ["look", "_list"])
+def test_an_answer_says_when_the_list_of_files_is_not_complete(shelf, monkeypatch, step):
+    write(shelf.files, a_txt="The crane stops.", b_txt="The boat leaves.")
+    shelf.add(shelf.files)
+    one, asked = shelf.shelves[shelf.files.resolve()], [("status", {}), ("find", {"words": "crane"}), ("search", {"question": "crane"}),
+                                                        ("read", {"place": "a.txt"}), ("read", {"place": "new.txt"})]
+    before = [shelf.raw(command, **args) for command, args in asked]
+    shelf.add(shelf.files)
+    assert [shelf.raw(command, **args)[1] for command, args in asked[1:]] == [body for _, body in before[1:]]  # Nothing was new.
+
+    def told(layer):
+        bodies = [json.loads(layer.ask(command, args)[1]) for command, args in asked]
+        for body in bodies:
+            assert "list of files" in str(body.get("warnings") or body["error"]["warnings"]) and not body.get("index", {}).get("complete")
+        return bodies[0]["exit_code"] == NOT_READY and bodies[1]["total"] == 1
+
+    def stopped(*_):
+        assert told(reader)
+        raise KeyboardInterrupt
+
+    (shelf.files / "b.txt").unlink()
+    write(shelf.files, new_txt="The pier is long.")
+    home, reader = build if step == "look" else Builder, shelf.layer
+    with monkeypatch.context() as during:
+        during.setattr(home, step, stopped)
+        with pytest.raises(KeyboardInterrupt):
+            shelf.add(shelf.files)
+    assert told(reader) and told(ShelfLayer([Shelf(one.folder)]))
+    shelf.add(shelf.files)
+    body = shelf.ask("status")
+    assert body["index"]["complete"] and body["index"]["documents"] == 2 and "warnings" not in body
+
+
 def test_only_one_run_changes_a_shelf(shelf):
     write(shelf.files, a_txt="The crane stops.")
     shelf.add(shelf.files)
@@ -964,6 +997,33 @@ def test_all_shelves_are_not_all_when_one_can_not_be_opened(two, tmp_path, monke
         (two._folder / "lost+found").chmod(0o700)
 
 
+@pytest.mark.parametrize("file", ["shelf.json", "current"])
+def test_an_old_or_damaged_shelf_does_not_block_the_others(two, tmp_path, monkeypatch, capsysbinary, file):
+    monkeypatch.setenv("JR_SHELVES_DIR", str(two._folder))
+
+    def run(*args):
+        code = main(["--json", *args])
+        return code, json.loads(capsysbinary.readouterr().out)
+
+    old = two._folder / "shelf 1"
+    (old / file).write_text('{"format": 1, "name": "shelf 1"}' if file == "shelf.json" else "{")
+    for command, text in (("find", "euros"), ("read", "lease.txt"), ("read", "crane.txt")):
+        code, body = run("--shelf", "*", command, text)
+        assert "shelf 1 was left out" in str(body.get("warnings") or body["error"]["warnings"]) and (code == FOUND) == (text != "crane.txt")
+    assert not run("--shelf", "*", "find", "euros")[1]["index"]["complete"]
+    code, body = run("shelf", "status")
+    assert code == NOT_READY and [one["name"] for one in body["shelves"]] == ["shelf 2"] and "Delete its folder" in body["warnings"][0]
+    if file == "shelf.json":
+        build_it = ("shelf", "build", str(two.roots[0]), "--name", "shelf 1")
+        for args in (build_it, ("--shelf", "shelf 1", "find", "euros")):
+            assert run(*args)[1]["error"]["hint"].startswith("Delete its folder, then run shelf build.")
+        shutil.rmtree(old)
+        assert run(*build_it)[0] == FOUND and "warnings" not in run("--shelf", "*", "find", "euros")[1]
+        for path in two._folder.glob("*/shelf.json"):
+            path.write_text("{")
+        assert run("--shelf", "*", "find", "euros")[1]["error"]["code"] == "other_format"
+
+
 def test_no_library_can_swallow_the_time_limit(tmp_path, monkeypatch):
     def never_ends(*_):
         try:
@@ -1008,6 +1068,14 @@ def test_first_pages_are_cleaned_up_when_the_rest_is_read(slow, shelf):
                for batch in [Batch(one.folder / "text" / name, 0, 0)] for number in range(batch.files))
     assert held == 1 and current["dead"] == 0 and current["dead_since"] is None and ask("find", words="Page 1 of")["total"] == 1
     assert totals_are_true(one)
+
+
+def test_a_question_that_is_too_long_is_refused(shelf):
+    write(shelf.files, a_txt="The crane stops.")
+    shelf.add(shelf.files)
+    code, body = shelf.raw("search", question="crane" + " " * 9_990 + "crane!")
+    assert code == 2 and "At most 10,000 characters" in json.loads(body)["error"]["hint"]
+    assert shelf.raw("search", question="crane" + " " * 9_990 + "crane")[0] == FOUND
 
 
 def test_an_error_of_the_word_index_is_told_as_json(tmp_path, monkeypatch, capsysbinary):

@@ -11,7 +11,7 @@ jr-autorag shelf build "/srv/files/Contracts" --name contracts
 jr-autorag --shelf contracts search "notice period for the lease"
 ```
 
-`--shelf` works with `search`, `find`, `read`, `verify`, `cite`, `status` and `mcp`. Give it several times to ask several shelves at once, or write `--shelf '*'` for all of them. The results come back in one list, and each one names its shelf.
+`--shelf` works with `search`, `find`, `read`, `verify`, `cite`, `status` and `mcp`. Give it several times to ask several shelves at once, or write `--shelf '*'` for all of them. If one of those was made by an older version or is damaged, it's left out, and each answer names it. The results come back in one list, and each one names its shelf.
 
 Building works on Linux and macOS. It reads PDF, Word, Excel, PowerPoint, email, web pages, CSV, JSON, Markdown and text, and it never changes your folder. You can search what's been read while the rest is still being read. If the job is stopped, start it again and it goes on from there.
 
