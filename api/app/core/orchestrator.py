@@ -1657,6 +1657,7 @@ class Orchestrator:
         payload = {
             "comparison_refill_version": 3,
             "passage_selection_version": 17,
+            "answer_strategy_version": 2,
             "check_completed_claim": _CHECK_COMPLETED_CLAIM,
             "nli": semantic_evidence.model_revision(),
             "document_ids": document_ids or [],
@@ -2495,14 +2496,18 @@ class Orchestrator:
         plan_start = time.perf_counter()
         stage_start_time = plan_start
         planner_mode = "heuristic"
+        # Only an explicitly selected preset opts into the extra model calls.
+        thorough = getattr(cfg_retrieval, "preset_id", None) in ("thorough", "ultra_accurate")
         corpus_size = len(getattr(self._retrieval, "_chunks", []) or [])
         try:
             if hasattr(self._planner, "plan_async"):
                 plan_async_fn = self._planner.plan_async
+                plan_kwargs: dict[str, Any] = {}
                 if _accepts_kwarg(plan_async_fn, "corpus_size"):
-                    plan = await plan_async_fn(query, corpus_size=corpus_size)
-                else:
-                    plan = await plan_async_fn(query)
+                    plan_kwargs["corpus_size"] = corpus_size
+                if not thorough and _accepts_kwarg(plan_async_fn, "prefer_no_think"):
+                    plan_kwargs["prefer_no_think"] = True
+                plan = await plan_async_fn(query, **plan_kwargs)
                 planner_mode = getattr(self._planner, "_last_planner_mode", "llm")
             else:
                 plan_fn = self._planner.plan
@@ -2564,7 +2569,7 @@ class Orchestrator:
         gating_start = time.perf_counter()
         stage_start_time = gating_start
 
-        gate_result = await self._adaptive_gate.should_retrieve(query, self._provider)
+        gate_result = await self._adaptive_gate.should_retrieve(query, self._provider if thorough else None)
 
         gating_details = {
             "decision": gate_result.decision.value,
@@ -2932,7 +2937,8 @@ class Orchestrator:
             redactor.register_chunks(iteration_chunks)
 
             eval_result = await self._retrieval_evaluator.evaluate(
-                current_query, redactor.prompt_chunks(iteration_chunks), self._provider, shown_letters=self._shown_letters()
+                current_query, redactor.prompt_chunks(iteration_chunks), self._provider,
+                shown_letters=self._shown_letters(), prefer_no_think=not thorough,
             )
             retrieval_verdict = eval_result.verdict
             iteration_details["verdict"] = eval_result.verdict.value
@@ -3045,10 +3051,6 @@ class Orchestrator:
                     iteration_details["slot_fill_chunks_added"] = iteration_details.get("slot_fill_chunks_added", 0) + len(sub_evidence.chunks)
 
             if eval_result.verdict == RetrievalVerdict.AMBIGUOUS:
-                knowledge_strips = self._retrieval_evaluator.extract_knowledge_strips(
-                    iteration_chunks, current_query
-                )
-                iteration_details["knowledge_strips_extracted"] = len(knowledge_strips)
                 clarification_queries = self._retrieval_evaluator.generate_clarification_queries(
                     current_query, iteration_chunks
                 )

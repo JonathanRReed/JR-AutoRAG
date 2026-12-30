@@ -385,8 +385,8 @@ class RetrievalDefaults(BaseModel):
     chunk_size: int = Field(default=400, ge=1)
     chunk_overlap: int = Field(default=50, ge=0)
     planner_mode: str = "smart"
-    flare_generation: bool = True
-    enforce_evidence_contract: bool = True
+    flare_generation: bool = False
+    enforce_evidence_contract: bool = False
     multi_resolution: bool = True
     recency_weight: float = 0.1
     recency_half_life_days: float = 90.0
@@ -563,7 +563,7 @@ RETRIEVAL_PRESETS = {
         chunk_size=300,
         chunk_overlap=75,
         flare_generation=True,
-        enforce_evidence_contract=False,
+        enforce_evidence_contract=True,
         multi_resolution=True,
         raptor=True,
         graph=False,

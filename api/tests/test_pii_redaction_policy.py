@@ -646,7 +646,7 @@ async def test_golden_eval_results_and_reports_hold_no_pii(tmp_path, monkeypatch
 
 def default_retrieval(planner_mode: str) -> RetrievalDefaults:
     defaults = RetrievalDefaults(embedding_model="", use_reranking=False)
-    assert defaults.flare_generation and defaults.enforce_evidence_contract and defaults.multi_resolution
+    assert not defaults.flare_generation and not defaults.enforce_evidence_contract and defaults.multi_resolution
     assert defaults.planner_mode != "simple", "the smart planner is the default"
     return defaults if planner_mode == "default" else defaults.model_copy(update={"planner_mode": planner_mode})
 
@@ -795,11 +795,15 @@ async def ask_everywhere(pipeline, question: str) -> dict[str, str]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("planner_mode", ["default", "simple"])
-async def test_default_settings_leak_no_values_or_fragments(tmp_path, monkeypatch, planner_mode):
-    """Findings 1 to 4 under the default settings, with both planners."""
+@pytest.mark.parametrize("old_defaults", [False, True])
+async def test_default_settings_leak_no_values_or_fragments(tmp_path, monkeypatch, planner_mode, old_defaults):
+    """Check both planners with fresh settings and the previous saved defaults."""
+    retrieval = default_retrieval(planner_mode)
+    if old_defaults:
+        retrieval.flare_generation = retrieval.enforce_evidence_contract = True
     pipeline = build_pipeline(
         tmp_path, monkeypatch, required=True,
-        retrieval=default_retrieval(planner_mode), doc_text=FRAGMENT_DOC,
+        retrieval=retrieval, doc_text=FRAGMENT_DOC,
     )
     pipeline["orchestrator"]._provider = FragmentProvider()
 
