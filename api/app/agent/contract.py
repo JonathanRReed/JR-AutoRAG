@@ -26,7 +26,7 @@ EVIDENCE_IN_SHORT = "share of the question's words in the passage; uncalibrated,
 EVIDENCE_RULE = (
     "Share of the question's words found in the passage, its title and its section, rare words counting more. "
     "strong: 70% or more. weak: 25% or more, or a score above 0 from the reranking model (profile best). "
-    "On shelves, a passage that is only close in meaning is weak at best, whatever its scores are. "
+    "On shelves, that score has to be 7 or more, and for a passage without one a similarity of 0.5 is enough. What is only close in meaning is never strong. "
     "none: anything else. This rule is not calibrated: no measurement says yet how often it is right."
 )
 QUOTE_NOTE = (

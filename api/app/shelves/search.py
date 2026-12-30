@@ -24,7 +24,8 @@ _FILES = 100  # From so many files, when there are as many.
 _SPARE = 1.1  # The index picks more than that, because its own order is a little off.
 _MOST_HITS = 3200
 BY_MEANING = 100  # Files that are closest to the question by meaning.
-RERANKED = 50  # Files that the second model puts in order.
+RERANKED = 50  # Files that the second model puts in order. Chosen on 122 questions over 200 GB, like its weight.
+_CLOSE, _FITTING = 0.5, 7.0  # A similarity, and a score of the second model. On the same questions, hardly a right file is below them.
 _FIRST = 9  # The first file of a list gets 1/10, the next one 1/11 and so on.
 _BY_NAME = 50  # Files whose names fit are looked at as well.
 _LOOSE = 0.02  # The scores of two groups of a word index may differ by this much. Otherwise it's searched as a whole.
@@ -355,8 +356,8 @@ def reranked(found: list[Ranked], question: str, predict: Callable[[list[tuple[s
 def is_close(one: Ranked) -> bool:
     """Whether a passage without the words of the question is close enough in meaning to be shown. That is weak evidence at best."""
     if "rerank" in one.facts:
-        return one.facts["rerank"]["model_score"] > 0
-    return one.facts.get("meaning", {}).get("similarity", 0) >= 0.5
+        return one.facts["rerank"]["model_score"] >= _FITTING
+    return one.facts.get("meaning", {}).get("similarity", 0) >= _CLOSE
 
 
 def _near(question: set[str], held: list[str]) -> float:

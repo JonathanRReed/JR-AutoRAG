@@ -37,7 +37,7 @@ class SearchModel:
 
 class RerankingModel:
     def predict(self, pairs):
-        return [4 * len(set(ideas(question)) & set(ideas(text))) - 2 for question, text in pairs]
+        return [8 * len(set(ideas(question)) & set(ideas(text))) - 1 for question, text in pairs]
 
 
 def install(patch, *there):
