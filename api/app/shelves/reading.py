@@ -644,9 +644,11 @@ def _one(job: dict[str, Any]) -> bytes:
     os.close(out)
     give_up = time.monotonic() + _seconds(job) + 15
     parts, late = [], False
+    waiting = select.poll()  # select() can't watch a file number above 1023.
+    waiting.register(inside, select.POLLIN)
     try:
         while not late:
-            late = not select.select([inside], [], [], max(0.0, give_up - time.monotonic()))[0]
+            late = not waiting.poll(1000 * max(0.0, give_up - time.monotonic()))
             if not late:
                 if not (part := os.read(inside, 1 << 20)):
                     break

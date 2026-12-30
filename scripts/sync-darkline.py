@@ -161,7 +161,7 @@ def sync_scan_models(*, data_dir: Path | None = None) -> int:
                 os.replace(staged, target)
             finally:
                 staged.unlink(missing_ok=True)
-    print(f"The models for scanned pages are in {folder}. Choose Darkline for scanned pages in Settings to use them.")
+    print(f"The models for scanned pages are in {folder}. Choose Darkline for scanned pages in Settings to use them, or build a shelf with --scans.")
     return 0
 
 

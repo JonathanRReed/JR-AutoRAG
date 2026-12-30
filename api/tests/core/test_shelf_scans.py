@@ -229,6 +229,25 @@ def test_a_page_has_a_time_limit(tmp_path, reader, monkeypatch, where):  # noqa:
     assert reading._one(job) == b"" and time.monotonic() - began < 8
 
 
+def test_a_page_is_read_when_many_files_are_open(tmp_path, reader):  # noqa: F811
+    import resource
+
+    path = (tmp_path / "a.pdf").resolve()
+    path.write_bytes(scanned("The pier is closed."))
+    job = {"do": "scan", "careful": None, "name": "a.pdf", "path": os.fsencode(path).hex(), "type": "pdf", "redact": True, "first": False, "page": 1}
+    before = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(before[0], 2048), before[1]))
+    many = [os.open(os.devnull, os.O_RDONLY)]
+    try:
+        while many[-1] < 1024:
+            many.append(os.open(os.devnull, os.O_RDONLY))
+        assert b"pier" in reading._one(job)
+    finally:
+        for one in many:
+            os.close(one)
+        resource.setrlimit(resource.RLIMIT_NOFILE, before)
+
+
 def test_only_so_many_pages_of_a_file_are_read():
     assert scanning.pages_in("2-4, 9") == [2, 3, 4, 9] and scanning.pages_in("") == []
     assert len(scanning.pages_in("1-999999999999")) == scanning.MOST_PAGES
