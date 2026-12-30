@@ -138,7 +138,7 @@ def live_view(live: HybridRetrievalEngine, config: HybridConfig, reranker: Any) 
             view._bq_store._chunks = live._bq_store._chunks.copy()
         live._index_shared = True  # The next added file goes into a new word index, not into the one both read.
     # The copy never hears when the live engine is done.
-    view._taking_in, view._preparing, view._replacement_ids = False, 0, {}
+    view._taking_in, view._building_graph, view._preparing, view._replacement_ids = False, False, 0, {}
     view._config = config
     view._reranker = reranker
     if getattr(view, "_bq_enabled", False) and not getattr(view, "_bq_ready", False):

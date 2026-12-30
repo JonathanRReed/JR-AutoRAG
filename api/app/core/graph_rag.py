@@ -182,7 +182,7 @@ STRICT FORMATTING RULES:
         self.relationships: list[Relationship] = []
         self.communities: list[Community] = []
         self.chunk_documents: dict[str, str] = {}
-        self.index_needed: Callable[[], bool] | None = None
+        self.pauses = True  # False when a question can only go on after this build.
         self._graph: Any = None  # NetworkX graph
 
     @property
@@ -204,13 +204,13 @@ STRICT FORMATTING RULES:
         from .hybrid_retrieval import question_search
 
         def paused() -> bool:
-            if not active_questions or id(question_search.get()) in active_questions:
-                return False
-            return not (self.index_needed and self.index_needed())
+            return self.pauses and bool(active_questions) and id(question_search.get()) not in active_questions
 
         options = {"think": False}
         while True:
             while paused() or not _local_graph_request.acquire(blocking=False):
+                if should_continue is not None and not should_continue():
+                    return None  # Whoever changed the documents may be waiting for this build to end.
                 await asyncio.sleep(0.05)
             try:
                 if should_continue is not None and not should_continue():
