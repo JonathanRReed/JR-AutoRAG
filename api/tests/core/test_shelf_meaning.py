@@ -19,7 +19,9 @@ from test_shelves import new_rule, on_disk, scores, titles, totals_are_true, wri
 np = pytest.importorskip("numpy")
 import meaning_models  # noqa: E402
 
+from app.agent import show  # noqa: E402
 from app.agent.contract import FOUND, NOT_READY, NOTHING  # noqa: E402
+from app.agent.shelf_commands import _described  # noqa: E402
 from app.agent.shelves import ShelfLayer  # noqa: E402
 from app.shelves import encode, meaning, models  # noqa: E402
 from app.shelves.build import Builder, remove_file  # noqa: E402
@@ -374,6 +376,8 @@ def test_words_come_first_and_the_counts_say_what_is_missing(shelf, monkeypatch)
     done = json.loads(layer.ask("status", {})[1])
     assert done["exit_code"] == FOUND and (done["index"]["by_meaning"], done["index"]["waiting_for_meaning"]) == (3, 0)
     assert done["index"]["shelves"][0]["search_model"] == models.made_with()
+    text = show._shelf(_described(layer._shelves))
+    assert "    3 of them can also be found by meaning, 0 are waiting for that" in text
 
 
 def test_a_run_that_is_killed_goes_on_with_the_vectors(shelf):

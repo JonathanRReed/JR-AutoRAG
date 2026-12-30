@@ -7,4 +7,7 @@ number of readers open it, also from a folder that is read-only.
 ``reading``  one file to text, in a process of its own
 ``build``    from a folder of files to a shelf, and back in step after changes
 ``search``   the best passages of one or more open shelves
+``models``   the two small models that are used when they are on this computer
+``encode``   from excerpts to vectors, in processes of their own
+``meaning``  the vectors on disk, and the ones that are closest to a question
 """

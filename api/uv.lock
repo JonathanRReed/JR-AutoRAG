@@ -1598,6 +1598,14 @@ reader = [
     { name = "tantivy" },
     { name = "zstandard" },
 ]
+reader-models = [
+    { name = "filelock" },
+    { name = "numpy" },
+    { name = "onnxruntime" },
+    { name = "tantivy" },
+    { name = "tokenizers" },
+    { name = "zstandard" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -1644,6 +1652,14 @@ dev = [
 reader = [
     { name = "filelock", specifier = ">=3.12" },
     { name = "tantivy", specifier = "==0.27.0" },
+    { name = "zstandard", specifier = "==0.25.0" },
+]
+reader-models = [
+    { name = "filelock", specifier = ">=3.12" },
+    { name = "numpy", specifier = "==2.4.6" },
+    { name = "onnxruntime", specifier = ">=1.23,<2" },
+    { name = "tantivy", specifier = "==0.27.0" },
+    { name = "tokenizers", specifier = ">=0.22,<1" },
     { name = "zstandard", specifier = "==0.25.0" },
 ]
 
