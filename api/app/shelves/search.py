@@ -239,7 +239,12 @@ def rank(found: list[Candidate], asked: list[str]) -> list[Ranked]:
 
 def _order(one: Ranked) -> tuple[Any, ...]:
     """The best score first. What scores the same comes in the order of the paths, so that it never changes."""
-    return -round(one.score, 6), key(one.candidate.facts["path"]), one.candidate.shelf, one.candidate.passage.start
+    return *_files_in_order(one), one.candidate.passage.start
+
+
+def _files_in_order(one: Ranked) -> tuple[Any, ...]:
+    """The same, but passages of one file that score the same stay as they were: the one that fits best is ahead."""
+    return -round(one.score, 6), key(one.candidate.facts["path"]), one.candidate.shelf
 
 
 def joined(shelves: list[Snapshot], by_words: list[Ranked], near: list[Any]) -> list[Ranked]:
@@ -277,7 +282,7 @@ def joined(shelves: list[Snapshot], by_words: list[Ranked], near: list[Any]) -> 
         if "meaning" not in parts.get(place, {}):
             add("meaning", file, place, files, similarity=one.alike)
     ranked = [Ranked(math.fsum(found.values()), found, held[place], more[place]) for place, found in parts.items()]
-    return sorted(ranked, key=_order)
+    return sorted(ranked, key=_files_in_order)
 
 
 def reranked(found: list[Ranked], question: str, predict: Callable[[list[tuple[str, str]]], Any], most: int = RERANKED) -> list[Ranked]:
@@ -290,13 +295,13 @@ def reranked(found: list[Ranked], question: str, predict: Callable[[list[tuple[s
     # The scores change a little with the texts that are read at the same time, so these always come in the same order.
     texts = sorted({one.candidate.text for one in first.values()})
     scores = dict(zip(texts, (round(float(score), 3) for score in predict([(question, text) for text in texts])), strict=True))
-    order = sorted(first.values(), key=lambda one: (-scores[one.candidate.text], *_order(one)))
+    order = sorted(first.values(), key=lambda one: (-scores[one.candidate.text], *_files_in_order(one)))
     better = {}
     for place, one in enumerate(order, 1):
         parts = {**one.parts, "rerank": 1 / (_FIRST + place)}
         better[id(one)] = Ranked(math.fsum(parts.values()), parts, one.candidate,
                                  {**one.facts, "rerank": {"rank": place, "model_score": scores[one.candidate.text]}})
-    return sorted((better.get(id(one), one) for one in found), key=_order)
+    return sorted((better.get(id(one), one) for one in found), key=_files_in_order)
 
 
 def is_close(one: Ranked) -> bool:
