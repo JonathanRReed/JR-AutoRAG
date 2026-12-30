@@ -164,7 +164,7 @@ A new version can also have other rules for personal data. A shelf that was mask
 
 Email addresses, phone numbers and similar personal data are masked in the text and in names. `--keep-personal-data` at `shelf build` turns that off for this shelf.
 
-On scanned pages a misread letter can hide such a number from the rules, so they also look for numbers with letters or blanks in them, and mask long numbers that the program was unsure of. On bad scans some still get through, email addresses most of all. We printed 180 made-up values on a bad scan, 60 of each kind. With the careful way 6 phone numbers, 1 social security number and 27 email addresses could still be recognized, with the quick way 0, 2 and 1. On a clean scan none could. Of 9,687 words on 74 other public pages the added rules masked 13 with the quick way, and 6 of 9,921 with the careful way.
+On scanned pages a misread letter can hide such a number from the rules, so they also look for numbers with letters or blanks in them, and mask long numbers that the program was unsure of. On bad scans some still get through, email addresses most of all. We printed 180 made-up values on a bad scan, 60 of each kind. With the careful way 4 phone numbers, no social security number and 21 email addresses could still be recognized, with the quick way 0, 2 and 1. On a clean scan none could. Of 9,687 words on 74 other public pages the added rules masked 13 with the quick way, and 6 of 9,921 with the careful way.
 
 Each file is read in a process of its own, without a network and with limits on time and memory. A damaged file can end that process, but the job goes on with the next one.
 
