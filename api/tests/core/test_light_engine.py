@@ -757,3 +757,16 @@ def test_a_question_gets_its_turn_while_files_are_indexed(monkeypatch):
     assert not done.is_set()
     thread.join(20)
     assert done.is_set()
+
+
+@pytest.mark.parametrize("letters, room", [(1, True), (765, True), (766, False), (2000, False)])
+def test_a_reranker_says_whether_a_passage_fits_beside_a_question(letters, room):
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+
+    model = light_runtime.OnnxReranker.__new__(light_runtime.OnnxReranker)
+    model.max_tokens, model.tokenizer = 1024, Tokenizer(models.WordLevel({"a": 0, "[CLS]": 1, "[SEP]": 2}, "a"))
+    model.tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    model.tokenizer.post_processor = processors.TemplateProcessing(
+        single="[CLS] $A [SEP]", pair="[CLS] $A [SEP] $B [SEP]", special_tokens=[("[CLS]", 1), ("[SEP]", 2)])
+    model.tokenizer.enable_truncation(model.max_tokens, strategy="only_second")
+    assert model.has_room("a " * letters) is room

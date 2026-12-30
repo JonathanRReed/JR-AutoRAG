@@ -9,6 +9,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from ..core.pii_detector import mask_texts
 from ..shelves.store import ANEW, MadeAnew, Shelf, ShelfError, is_name, shelf_folders, shelves_dir
 from .contract import BAD_INPUT, FOUND, NOT_READY, NOTHING, AgentError, check, envelope, error_body, serialize
 from .shelves import ShelfLayer, _shown, _to_read, status_of
@@ -88,7 +89,8 @@ def _described(shelves: list[Shelf]) -> dict[str, Any]:
     for shelf in shelves:
         seen = shelf.snapshot()
         told.append({"name": shelf.name, "id": shelf.seal.index, "folder": str(shelf.folder), "reads": str(shelf.root), "documents": _shown(seen),
-                     "waiting": _to_read(seen), "complete": not _to_read(seen) and not seen.listing, "passages": seen.passages, **status_of(shelf, seen)})
+                     "waiting": _to_read(seen), "complete": not (_to_read(seen) or seen.by_meaning[1] or seen.listing or seen.masked_before(shelf.masks)),
+                     "passages": seen.passages, **status_of(shelf, seen)})
     return {"shelves": told}
 
 
@@ -135,6 +137,8 @@ def _remove_file(args: dict[str, Any], data_dir: Path, _say: Callable[[str], Non
 
     shelf = find([args["shelf"]], data_dir)[0]
     files = remove_file(shelf, args["file"])
+    if shelf.redacts:  # They may have been masked with older rules.
+        files = [{**facts, "path": mask_texts(facts["path"])[0]} for facts in files]
     if len({facts["id"] for facts in files}) != 1:
         raise AgentError(NOTHING if not files else BAD_INPUT, "document_not_found" if not files else "several_documents",
                          f"{len(files) or 'No'} files are called {args['file']!r}. Nothing was removed.",

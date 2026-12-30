@@ -16,11 +16,12 @@ This helps ensure sensitive data isn't exposed in RAG responses.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from bisect import bisect_right
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
@@ -159,12 +160,67 @@ _OVERLAPPING_PATTERNS = {
     for pii_type, pattern in PII_PATTERNS.items()
 }
 
-# Patterns whose matches are unbounded in length and never rejected after
-# matching. The overlapping search is for bounded numeric values, where a
-# rejected window (a failed Luhn check) can hide a valid one. Applied to an
-# email it enumerates every suffix of a long dotted local part: 10,000 "a."
-# before the "@" gave 20,001 matches and about 200 MB of substrings.
-_SINGLE_PASS_TYPES = frozenset({PIIType.EMAIL})
+# Replaced rules need a full scan until their necessary signs are known.
+_BUILTINS = PII_PATTERNS.copy()
+_LOCAL = r"[A-Za-z0-9._%+-]"
+_BEFORE_AT = re.compile(rf"(?<!{_LOCAL}){_LOCAL}+@", re.IGNORECASE)
+_BOUNDARY = re.compile(r"\b")
+
+
+def _emails(text: str, pattern: re.Pattern[str]) -> Iterator[re.Match[str]]:
+    if "@" not in text:
+        return
+    # All suffixes of this local part have the same domain. Try only the
+    # first legal start, resuming after the previous match like finditer.
+    after = 0
+    for local in _BEFORE_AT.finditer(text):
+        boundary = _BOUNDARY.search(text, max(after, local.start()), local.end())
+        if boundary and (match := pattern.match(text, boundary.start())):
+            yield match
+            after = match.end()
+
+
+# Every phone, SSN and card has two digits and four more, possibly
+# separated. An IP has two dots around an octet, a date two slashes or
+# dashes around a month or day. Take nearby signs together in dense tables.
+_NUMBER_SIGN = re.compile(r"\d(?:\d[-.\s]?\d{4}|\.\d{1,3}\.|[-/]\d{1,2}[-/]).{0,64}", re.DOTALL)
+
+
+def _number_ranges(text: str) -> list[tuple[int, int]]:
+    width = max(PII_MAX_MATCH_LEN.values())
+    ranges: list[tuple[int, int]] = []
+    for sign in _NUMBER_SIGN.finditer(text):
+        start = max(0, sign.start() - width)
+        if ranges and start <= ranges[-1][1]:
+            start = ranges.pop()[0]
+        elif len(ranges) >= 4096:
+            return [(0, len(text))]
+        ranges.append((start, sign.end()))
+    return ranges
+
+
+def _candidates(
+    text: str, kind: PIIType, pattern: re.Pattern[str], ranges: list[tuple[int, int]],
+) -> Iterator[tuple[tuple[int, int], str]]:
+    if kind is PIIType.EMAIL:
+        emails = _emails(text, pattern) if pattern is _BUILTINS[kind] else pattern.finditer(text)
+        for match in emails:
+            yield match.span(), match.group()
+        return
+    if pattern is not _BUILTINS.get(kind):
+        ranges = [(0, len(text))]
+    for start, stop in ranges:
+        # The range limits starts only. Keep the original lookbehind and
+        # enough right context for every bounded match and its lookahead.
+        end = stop + PII_MAX_MATCH_LEN.get(kind, 0) + 2
+        for match in _OVERLAPPING_PATTERNS[kind].finditer(text, start, end):
+            if match.start() >= stop:
+                break
+            # An IP's final lookahead can extend to the end of the text.
+            if kind is PIIType.IP_ADDRESS and end < len(text) and not pattern.match(text, match.start()):
+                continue
+            yield match.span(1), match.group(1)
+
 
 # A date is only treated as a date of birth when one of these words sits
 # close to it. Ordinary dates ("inspected on 2025-11-30") are left alone.
@@ -281,33 +337,25 @@ class PIIDetector:
             DetectionResult with all matches
         """
         matches = []
-        uuid_spans = [m.span() for m in _UUID.finditer(text)]
+        uuid_spans = None
+        ranges = _number_ranges(text)
 
         for pii_type, pattern in PII_PATTERNS.items():
             if pii_type not in self.enabled_types:
                 continue
 
-            # Every start position is tried, so a match does not hide an
-            # overlapping one (see _OVERLAPPING_PATTERNS). An email match is
-            # already maximal and nothing later can reject it, so it is
-            # scanned once: trying every start position of a long dotted
-            # token would report every suffix as its own match.
-            if pii_type in _SINGLE_PASS_TYPES:
-                candidates = ((found.span(), found.group()) for found in pattern.finditer(text))
-            else:
-                candidates = (
-                    (found.span(1), found.group(1))
-                    for found in _OVERLAPPING_PATTERNS[pii_type].finditer(text)
-                )
-            for (start, end), value in candidates:
+            for (start, end), value in _candidates(text, pii_type, pattern, ranges):
                 if pii_type is PIIType.DATE_OF_BIRTH and not _has_birth_context(
                     text, start, end
                 ):
                     continue
                 if pii_type is PIIType.PHONE and not _phone_context_ok(text, start, value):
                     continue
-                if pii_type is not PIIType.EMAIL and _overlaps_a_span(uuid_spans, start, end):
-                    continue
+                if pii_type is not PIIType.EMAIL:
+                    if uuid_spans is None:
+                        uuid_spans = [m.span() for m in _UUID.finditer(text)] if "-" in text else []
+                    if _overlaps_a_span(uuid_spans, start, end):
+                        continue
                 confidence = self._validate_match(pii_type, value)
 
                 if confidence >= self.min_confidence:
@@ -719,20 +767,22 @@ class PIIValueMemory:
     def register(self, *texts: str | None) -> None:
         """Remember the values in each text. The lookup is rebuilt once per call."""
         detector = self._detector or get_pii_detector()
-        added = False
+        before = len(self)
         for text in texts:
             if self.full:
                 break
             if not text or not isinstance(text, str):
                 continue
             found = [m for m in detector.detect(text).matches if m.pii_type is not PIIType.UNKNOWN]
-            for span in _merge_spans(text, found):
-                if self._add(span.text, span.pii_type):
-                    added = True
-                if self.full:
-                    break
-        if added:
+            self._remember(text, found)
+        if len(self) != before:
             self._rebuild_lookup()
+
+    def _remember(self, text: str, found: list[PIIMatch]) -> None:
+        for span in _merge_spans(text, found):
+            self._add(span.text, span.pii_type)
+            if self.full:
+                break
 
     def _rebuild_lookup(self) -> None:
         self._number_lengths = tuple(sorted({len(v) for v in self._numbers}))
@@ -740,17 +790,17 @@ class PIIValueMemory:
         # A remembered number never follows a digit (_numeric_context_ok).
         self._number_start = re.compile(f"(?<!\\d)[{firsts}]") if firsts else None
 
-    def _add(self, value: str, pii_type: PIIType) -> bool:
+    def _add(self, value: str, pii_type: PIIType) -> None:
         key = value.lower()
         if key in self._emails or key in self._numbers:
-            return False
+            return
         if self._count >= self.max_values:
             self.full = True
-            return False
+            return
         self._count += 1
         if pii_type is PIIType.EMAIL:
             self._emails[key] = pii_type
-            return True
+            return
         self._numbers[key] = pii_type
         if any(ch.isspace() for ch in key):
             self.longest_spaced = max(self.longest_spaced, len(key))
@@ -758,7 +808,6 @@ class PIIValueMemory:
             digits = re.sub(r"\D", "", key)
             if digits != key and len(digits) >= 7:
                 self._numbers.setdefault(digits, pii_type)
-        return True
 
     def find(self, text: str) -> list[PIIMatch]:
         found: list[PIIMatch] = []
@@ -809,6 +858,16 @@ def redact_text(
     return detector.redact(text, kept), True
 
 
+# Raise this when anything but the patterns changes what ``mask_texts`` hides. A test says when to think of it.
+MASKING_VERSION = 1
+
+
+def masking_rules() -> str:
+    """A name for the rules of ``mask_texts``. It is another one when they have changed."""
+    patterns = repr([(kind.value, pattern.pattern, pattern.flags) for kind, pattern in PII_PATTERNS.items()])
+    return f"{MASKING_VERSION} {hashlib.sha256(patterns.encode()).hexdigest()[:12]}"
+
+
 def mask_texts(*texts: str) -> list[str]:
     """The texts with a block for each letter that ``redact_text`` would replace, so every place in them stays where it is.
 
@@ -816,13 +875,19 @@ def mask_texts(*texts: str) -> list[str]:
     """
     detector = get_pii_detector()
     memory = PIIValueMemory(detector)
-    memory.register(*texts)
+    values = []
+    for text in texts:
+        found = [m for m in detector.detect(text).matches if m.pii_type is not PIIType.UNKNOWN]
+        values.append(found)
+        if not memory.full:
+            memory._remember(text, found)
     if not len(memory):
         return list(texts)
+    memory._rebuild_lookup()
     masked = []
-    for text in texts:
+    for text, found in zip(texts, values, strict=True):
         parts, at = [], 0
-        for match in _value_matches(text, detector, memory=memory):
+        for match in _merge_spans(text, found + memory.find(text)):
             parts += [text[at:match.start], "\u2588" * (match.end - match.start)]
             at = match.end
         masked.append("".join([*parts, text[at:]]))

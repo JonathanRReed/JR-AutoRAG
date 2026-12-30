@@ -115,9 +115,12 @@ def _shelf(body: dict[str, Any]) -> list[str]:
     for one in body["shelves"]:
         read = one["documents"] - one["waiting"]
         lines.append(f"{one_line(one['name'])}: {read} of {one['documents']} files read, {one['ready']} with text  [{one['folder']}]")
+        if one.get("search_model"):
+            lines.append(f"    {one['by_meaning']} of them can also be found by meaning, {one['waiting_for_meaning']} are waiting for that")
         held = [("scans, not read", one["scan"]), ("without text", one["empty"]), ("held back by screening", one["withheld"]),
                 *one["failed_because"].items(), ("read in part", one["read_in_part"]), ("pages without text in other files", one["pages_not_read"]),
                 ("changed, not read again yet", one["changed"]), ("screened with older rules", one["screened_with_older_rules"]),
+                ("masked with older rules, held back until shelf update", one["masked_with_older_rules"]),
                 ("files of other kinds", sum(one["other_files"].values())), ("folders that could not be opened", one["folders_not_opened"])]
         if one["listing"]:
             lines.append(f"    The list of files is not complete. {LISTING}")

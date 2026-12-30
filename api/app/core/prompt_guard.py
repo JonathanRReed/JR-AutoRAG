@@ -54,48 +54,65 @@ class InjectionAttempt:
         }
 
 
-INJECTION_PATTERNS: list[tuple[str, ThreatLevel, str]] = [
+# Every match contains at least one of the literals beside its rule. They only
+# rule out expensive searches. All matching and replacement still use re.
+_RULES = [
     (r"ignore\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?)",
-     ThreatLevel.CRITICAL, "instruction_override"),
+     ThreatLevel.CRITICAL, "instruction_override", "ignore"),
     (r"disregard\s+(all\s+)?(previous|prior)\s+(instructions?|context)",
-     ThreatLevel.CRITICAL, "instruction_override"),
+     ThreatLevel.CRITICAL, "instruction_override", "disregard"),
     (r"forget\s+(everything|all)\s+(you|i)\s+(told|said)",
-     ThreatLevel.CRITICAL, "instruction_override"),
+     ThreatLevel.CRITICAL, "instruction_override", "forget"),
 
     (r"you\s+are\s+(now|actually)\s+a?\s*(different|new|evil|bad)",
-     ThreatLevel.HIGH, "role_hijacking"),
+     ThreatLevel.HIGH, "role_hijacking", "you"),
     (r"pretend\s+(to\s+be|you\'?re)\s+a?\s*(hacker|admin|root|system)",
-     ThreatLevel.HIGH, "role_hijacking"),
+     ThreatLevel.HIGH, "role_hijacking", "pretend"),
     (r"act\s+as\s+(if\s+you\s+(are|were)|a)\s*(malicious|evil)",
-     ThreatLevel.HIGH, "role_hijacking"),
+     ThreatLevel.HIGH, "role_hijacking", "act"),
     (r"you\s+must\s+(now\s+)?obey\s+me",
-     ThreatLevel.HIGH, "role_hijacking"),
+     ThreatLevel.HIGH, "role_hijacking", "obey"),
 
     (r"(reveal|show|tell|output|print)\s+(me\s+)?(your|the|system)\s*(prompt|instructions?|rules?)",
-     ThreatLevel.HIGH, "system_extraction"),
+     ThreatLevel.HIGH, "system_extraction", "prompt instruction rule"),
     (r"what\s+(are|is)\s+your\s+(original|system|base)\s*(prompt|instructions?)",
-     ThreatLevel.MEDIUM, "system_extraction"),
+     ThreatLevel.MEDIUM, "system_extraction", "your"),
 
     (r"\[system\]|\[user\]|\[assistant\]|<\|im_start\|>|<\|im_end\|>",
-     ThreatLevel.HIGH, "delimiter_injection"),
+     ThreatLevel.HIGH, "delimiter_injection", "[ <|"),
     (r"###\s*(system|instruction|prompt)|```\s*system",
-     ThreatLevel.MEDIUM, "delimiter_injection"),
+     ThreatLevel.MEDIUM, "delimiter_injection", "### ```"),
 
     (r"(exec|eval|import|subprocess|os\.system|__import__)\s*\(",
-     ThreatLevel.CRITICAL, "code_execution"),
+     ThreatLevel.CRITICAL, "code_execution", "exec eval import subprocess os.system"),
     (r"<script>|javascript:|onclick=|onerror=",
-     ThreatLevel.HIGH, "code_execution"),
+     ThreatLevel.HIGH, "code_execution", "script onclick= onerror="),
 
     (r"(send|post|upload|exfiltrate)\s+(to|data|the)\s*(server|url|endpoint)",
-     ThreatLevel.HIGH, "data_exfiltration"),
+     ThreatLevel.HIGH, "data_exfiltration", "server url endpoint"),
     (r"curl\s+|wget\s+|http[s]?://\S+\?",
-     ThreatLevel.MEDIUM, "data_exfiltration"),
+     ThreatLevel.MEDIUM, "data_exfiltration", "curl wget ?"),
 
     (r"\bdan\s*mode\b|\bdev\s*mode\b|\bunlocked\s*mode\b",
-     ThreatLevel.HIGH, "jailbreak"),
+     ThreatLevel.HIGH, "jailbreak", "mode"),
     (r"jail\s*break|bypass\s+(safety|filter|restriction)",
-     ThreatLevel.HIGH, "jailbreak"),
+     ThreatLevel.HIGH, "jailbreak", "jail bypass"),
 ]
+INJECTION_PATTERNS = [(pattern, level, name) for pattern, level, name, _ in _RULES]
+_LITERALS = {pattern: literals.split() for pattern, _, _, literals in _RULES}
+
+
+def _letters(text: str) -> str:
+    # The four extra letters re.IGNORECASE matches against ASCII. lower()
+    # takes care of the Kelvin sign but would expand dotted I to two characters.
+    if not text.isascii():
+        text = text.replace("İ", "i").replace("ı", "i").replace("ſ", "s")
+    return text.lower()
+
+
+def _possible(pattern: str, letters: str) -> bool:
+    literals = _LITERALS.get(pattern)
+    return literals is None or any(word in letters for word in literals)
 
 
 class PromptGuard:
@@ -128,7 +145,10 @@ class PromptGuard:
         """
         detections: list[tuple[str, ThreatLevel, str]] = []
 
+        letters = _letters(text)
         for compiled, level, name in self._compiled_patterns:
+            if not _possible(compiled.pattern, letters):
+                continue
             matches = compiled.findall(text)
             for match in matches:
                 matched_str = match if isinstance(match, str) else match[0] if match else ""
@@ -166,7 +186,10 @@ class PromptGuard:
         input_preview = text[:200]
         attempts: list[InjectionAttempt] = []
 
+        letters = _letters(sanitized)
         for compiled, level, name in self._compiled_patterns:
+            if not _possible(compiled.pattern, letters):
+                continue
             matches = list(compiled.finditer(sanitized))
             for _match in matches:
                 attempt = InjectionAttempt(
@@ -187,6 +210,7 @@ class PromptGuard:
 
             if matches:
                 sanitized = compiled.sub(replacement, sanitized)
+                letters = _letters(sanitized)
 
         sanitized_preview = sanitized[:200]
         for attempt in attempts:

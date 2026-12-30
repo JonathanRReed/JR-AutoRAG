@@ -1,17 +1,18 @@
 # Search shelves, and nothing else: without the rest of the app, without a network, on a file system that can't be changed.
-# docs/shelves.md shows how to start it.
+# docs/shelves.md shows how to start it. With --build-arg PACKAGES=reader-models it can also use the models that are mounted at /models.
 FROM python:3.11-slim@sha256:9c900dea9e8fb7e16277c179b555cc72d29a352dbc33cff48ad5a0412fd5bfc7 AS packages
 COPY --from=ghcr.io/astral-sh/uv:0.12.5@sha256:e85be844203885286c60ffad8a858d48afb6c5a5c237ca0e67f12e74b8f174b1 /uv /bin/
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --only-group reader --no-install-project --link-mode copy --compile-bytecode
+ARG PACKAGES=reader
+RUN uv sync --locked --only-group "${PACKAGES}" --no-install-project --link-mode copy --compile-bytecode
 
 FROM python:3.11-slim@sha256:9c900dea9e8fb7e16277c179b555cc72d29a352dbc33cff48ad5a0412fd5bfc7
 WORKDIR /app
 COPY --from=packages /app/.venv ./.venv
 COPY app ./app
 RUN ["/app/.venv/bin/python", "-m", "compileall", "-q", "app"]
-ENV PATH="/app/.venv/bin:${PATH}" PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1 JR_SHELVES_DIR=/shelves
+ENV PATH="/app/.venv/bin:${PATH}" PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1 JR_SHELVES_DIR=/shelves JR_MODEL_DIR=/models
 USER 10001:10001
 ENTRYPOINT ["python", "-m", "app.cli", "--shelf", "*"]
 CMD ["mcp"]

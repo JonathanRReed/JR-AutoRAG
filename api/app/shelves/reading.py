@@ -403,7 +403,7 @@ def _cut(text: str, spans: Iterable[tuple[Any, int, int]]) -> Iterator[tuple[int
 
 _UNSEEN = re.compile("[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]")  # Without them the letters beside them are one word.
 _APART = re.compile(f"({_NO_BLANKS.pattern})\\s+(?=({_NO_BLANKS.pattern}))")  # Chinese and Japanese words go on behind a blank.
-_BROKEN_WORD = re.compile("([^\\W_]+)[-\u00ad\u2010\u2011][ \t]*\n\\s*([^\\W_]+)")
+_BROKEN_WORD = re.compile("(?<![^\\W_])([^\\W_]+)[-\u00ad\u2010\u2011][ \t]*\n\\s*([^\\W_]+)")
 
 
 def index_words(text: str, start: int, end: int) -> list[str]:
@@ -416,8 +416,10 @@ def index_words(text: str, start: int, end: int) -> list[str]:
         for match in _APART.finditer(text, start, end):
             found += words(match[1] + match[2])
     if "\n" in text[start:end + 80] and any(sign in part for sign in "-\u00ad\u2010\u2011"):
-        for match in _BROKEN_WORD.finditer(text, start, min(len(text), end + 80)):
-            if match.start() < end:
+        # Try only the first letter of each run. A passage can start
+        # inside a word, so its first letter must still count as a start.
+        for match in _BROKEN_WORD.finditer(text[start:end + 80]):
+            if match.start() < len(part):
                 found += words(match[1] + match[2])
     return found
 
@@ -523,7 +525,17 @@ def _screen_again(job: dict[str, Any]) -> bytes:
     return json.dumps(found).encode()
 
 
-_WORK = {"screen": _screen_again, "read": _read_file, "names": _look_at_names, "words": _words_again}
+def _mask_again(job: dict[str, Any]) -> bytes:
+    """The name and title that a file gets under the masking rules of today, or nothing when they leave all that is stored as it is."""
+    signal.alarm(_MOST_SECONDS)
+    found = []
+    for text, names in job["texts"]:
+        masked = mask_texts(text, *names)
+        found.append(None if masked == [text, *names] else masked[1:3])
+    return json.dumps(found).encode()
+
+
+_WORK = {"screen": _screen_again, "mask": _mask_again, "read": _read_file, "names": _look_at_names, "words": _words_again}
 
 
 def _child(job: dict[str, Any], out: int) -> None:
@@ -598,7 +610,9 @@ def main() -> int:
     import python_calamine  # noqa: F401
 
     from ..core import archive_safety, markdown_text, office_text, source_screening  # noqa: F401
+    from ..core.prompt_guard import get_prompt_guard
 
+    get_prompt_guard()  # Compile the phrases once before forking a reader for each file.
     words("Grüße")  # Makes its tables.
     out.write(b"ready\n")
     out.flush()

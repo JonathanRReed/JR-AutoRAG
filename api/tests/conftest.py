@@ -25,7 +25,8 @@ if str(PROJECT_API_ROOT) not in sys.path:
 REAL_MODELS = os.environ.get("JR_TEST_REAL_MODELS") == "1"
 if not REAL_MODELS:
     _no_models = tempfile.TemporaryDirectory(prefix="jr-autorag-no-models-")
-    os.environ.update(HF_HOME=_no_models.name, HF_HUB_CACHE=_no_models.name, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    os.environ.update(HF_HOME=_no_models.name, HF_HUB_CACHE=_no_models.name, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
+                      JR_MODEL_DIR=os.path.join(_no_models.name, "light"))
     os.environ.pop("SENTENCE_TRANSFORMERS_HOME", None)
     # A background task such as the graph build picks any model that Ollama or LM Studio offers
     # on this computer. A closed port keeps tests away from both.
