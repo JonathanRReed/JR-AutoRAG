@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ..shelves.store import Shelf, ShelfError, shelf_folders, shelves_dir
+from ..shelves.store import Shelf, ShelfError, is_name, shelf_folders, shelves_dir
 from .contract import BAD_INPUT, FOUND, NOT_READY, NOTHING, AgentError, check, envelope, error_body, serialize
 from .shelves import ShelfLayer, _shown, _to_read, status_of
+
+logger = logging.getLogger(__name__)
 
 _EXAMPLE = "jr-autorag shelf status"
 
@@ -23,7 +26,8 @@ def find(names: list[str], data_dir: Path) -> list[Shelf]:
         for name in names:
             path = Path(name).expanduser()
             places = known if name == "*" else [one for one in known if one.name == name] or ([path] if os.sep in name else [])
-            there = places or [one for one in folder.glob("*") if name in ("*", one.name)]
+            # What stands beside the shelves, such as lost+found, can't be the name of one.
+            there = [one for one in folder.glob("*") if (is_name(one.name) if name == "*" else name == one.name)] or places
             if shut := [one for one in there if os.path.isdir(one) and not os.access(one, os.R_OK | os.X_OK)]:
                 raise AgentError(NOT_READY, "shelf_not_readable", f"This account may not open {shut[0]}.",
                                  "Only the account that made a shelf can read it. Use that account.", _EXAMPLE, "shelf")
@@ -57,6 +61,10 @@ def run(action: str, args: dict[str, Any], data_dir: Path, say: Callable[[str], 
     except OSError as error:
         told = AgentError(NOT_READY, "disk_error", f"The shelf could not be written: {error.strerror or error}.",
                           "What was shown before is still there. Make room or connect the disk, then start it again.", _EXAMPLE)
+    except Exception as error:  # The word index tells of a full disk with an error of its own.
+        logger.exception("shelf %s failed", action)
+        told = AgentError(NOT_READY, "failed", f"shelf {action} stopped because of an error: {type(error).__name__}: {error}.",
+                          "What was shown before is still there. Look whether the disk is full, then start it again.", _EXAMPLE)
     return told.exit_code, serialize(error_body(command, told))
 
 
@@ -65,7 +73,7 @@ def _described(shelves: list[Shelf]) -> dict[str, Any]:
     for shelf in shelves:
         seen = shelf.snapshot()
         told.append({"name": shelf.name, "id": shelf.seal.index, "folder": str(shelf.folder), "reads": str(shelf.root), "documents": _shown(seen),
-                     "waiting": _to_read(seen), "complete": not _to_read(seen), "passages": seen.words.entries, **status_of(shelf, seen)})
+                     "waiting": _to_read(seen), "complete": not _to_read(seen), "passages": seen.passages, **status_of(shelf, seen)})
     return {"shelves": told}
 
 

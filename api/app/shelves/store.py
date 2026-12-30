@@ -15,7 +15,9 @@ import shutil
 import struct
 import tempfile
 import threading
+import time
 import unicodedata
+import uuid
 import weakref
 import zlib
 from collections import OrderedDict
@@ -29,9 +31,9 @@ import zstandard
 from filelock import FileLock
 
 from ..agent.citations import Seal
-from .reading import _PASSAGE, Passage, Reading, packed
+from .reading import _PASSAGE, STATES, WAITING, Passage, Reading, packed
 
-FORMAT = 1
+FORMAT = 2
 _BLOCK = 65_536
 _PLACE = struct.Struct("<QQIIII")  # Of a file in its batch: its text, its facts, how long they are, its first passage, their number.
 _MOST_OPEN = 128
@@ -45,6 +47,17 @@ class ShelfError(Exception):
     def __init__(self, code: str, message: str, hint: str) -> None:
         super().__init__(message)
         self.code, self.hint = code, hint
+
+
+class MadeAnew(ShelfError):
+    """Somebody built the shelf again from the start. What was opened before is of no use any more."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__("shelf_made_anew", f"The shelf {name} is being made anew right now.", "Try again in a moment.")
+
+
+def is_name(name: str) -> bool:
+    return _NAME.fullmatch(name) is not None
 
 
 def key(name: str) -> str:
@@ -144,6 +157,9 @@ class Batch:
         first, last = start // _BLOCK, (start + size - 1) // _BLOCK
         part = b"".join(self._block(number) for number in range(first, last + 1)) if last > first else self._block(first)
         return part[start - first * _BLOCK:start - first * _BLOCK + size]
+
+    def rows_of(self, number: int) -> int:
+        return self._place(number)[-1]
 
     def text(self, number: int) -> bytes:
         start, _, size, *_ = self._place(number)
@@ -258,22 +274,49 @@ def link(source: Path, target: Path) -> None:
 
 
 class Words:
-    """A word index in one state, opened for reading."""
+    """A word index in one state, opened for reading. With ``others``, the indexes of several shelves as one."""
 
-    def __init__(self, folder: Path, meta: dict[str, Any], kind: str) -> None:
+    def __init__(self, folder: Path, meta: dict[str, Any], kind: str, *others: tuple[Path, dict[str, Any]]) -> None:
+        self._states, self._kind = [(folder, meta), *others], kind
         # The library wants a folder that it can write to, with one state in it.
         view = Path(tempfile.mkdtemp(prefix="jr-shelf-"))
         self._end = weakref.finalize(self, shutil.rmtree, view, True)
-        for name in files_of(meta):
+        self.shelf_of: list[int] = []  # Which of the indexes each part comes from. The library keeps their order.
+        parts, files = [], []
+        for place, (one, state) in enumerate(self._states):
+            for part in state["segments"]:
+                name = uuid.UUID(int=len(parts) + 1)  # A copied shelf has the same names once more.
+                parts.append({**part, "segment_id": str(name)})
+                self.shelf_of.append(place)
+                files += [(one.absolute() / file, view / f"{name.hex}.{file.partition('.')[2]}") for file in files_of({"segments": [part]})]
+        for source, target in files:
             try:
-                os.symlink(folder.absolute() / name, view / name)
+                os.symlink(source, target)
             except OSError:
-                link(folder / name, view / name)
-        (view / "meta.json").write_text(json.dumps(meta))
+                link(source, target)
+        (view / "meta.json").write_text(json.dumps({**meta, "segments": parts, "opstamp": max(state["opstamp"] for _, state in self._states)}))
         self.schema = SCHEMAS[kind]
-        self._index = tantivy.Index.open(str(view))
+        try:
+            self._index = tantivy.Index.open(str(view))
+        except ValueError:
+            for source, _ in files:
+                source.stat()  # When a file is gone there is a newer state, which is another case than a damaged file.
+            raise
         self.searcher = self._index.searcher()
         self.entries = self.searcher.num_docs
+        self.whole = sum(part["max_doc"] for part in parts)  # With the deleted ones, which the library goes on counting.
+        self._joined: tuple[list[Words], Words] | None = None
+
+    @staticmethod
+    def joined(indexes: list[Words]) -> Words:
+        """These indexes as one, so that a passage is compared with those of all shelves in the same way."""
+        first, *others = indexes
+        if not others:
+            return first
+        if (kept := first._joined) is None or kept[0] != others:
+            folder, meta = first._states[0]
+            kept = first._joined = others, Words(folder, meta, first._kind, *(one._states[0] for one in others))
+        return kept[1]
 
     def rows(self, query: tantivy.Query, limit: int, field: str = "row") -> list[tuple[float, int]]:
         hits = self.searcher.search(query, max(1, min(limit, max(1, self.entries))), count=False).hits
@@ -296,6 +339,7 @@ class Files(NamedTuple):
     path: str
     first_file: int
     first_row: int
+    rules: str  # Those that its texts were screened with.
 
 
 class Snapshot:
@@ -304,17 +348,24 @@ class Snapshot:
     def __init__(self, folder: Path, current: dict[str, Any], before: Snapshot | None) -> None:
         self.current = current
         self.generation: int = current["generation"]
+        self.build: str = current["build"]
+        self.withdrawn: int = current["withdrawn"]
         self.gone = frozenset(current["gone"])
+        self.changed = frozenset(current["changed"])
+        self.passages: int = current["alive"]["passages"]
+        self.all_words: int = current["alive"]["words"]
         self._folder = folder
         self._batches = [Files(*one) for one in current["batches"]]
         self._first_files = [one.first_file for one in self._batches]
         listed = {one.path for one in self._batches}
-        self._opened: OrderedDict[str, Batch] = OrderedDict(
-            (path, batch) for path, batch in list(before._opened.items()) if path in listed) if before else OrderedDict()
+        # A batch that is open also holds some of its text. That of a file that was withdrawn has to go.
+        kept = list(before._opened.items()) if before and before.withdrawn == self.withdrawn else []
+        self._opened: OrderedDict[str, Batch] = OrderedDict((path, batch) for path, batch in kept if path in listed)
         self._lock = threading.Lock()
         same = before if before and before.current["words"] == current["words"] and before.current["names"] == current["names"] else None
         self.words = same.words if same else Words(folder / WORDS, current["words"], WORDS)
         self.names = same.names if same else Words(folder / NAMES, current["names"], NAMES)
+        self._frequencies: dict[tuple[str, str], int] = {}
 
     def _batch(self, place: int) -> Batch:
         one = self._batches[place]
@@ -355,15 +406,40 @@ class Snapshot:
     def alive(self, query: tantivy.Query, limit: int = 100_000_000) -> list[int]:
         return sorted(number for _, number in self.names.rows(query, limit, "file") if number not in self.gone)
 
+    def frequency(self, kind: str, word: str) -> int:
+        """In how many entries a word stands. Those of files that are gone don't count, also while the index still holds them."""
+        found = self._frequencies.get((kind, word))
+        if found is None:
+            index = self.words if kind == WORDS else self.names
+            term = index.term("words", word)
+            found = index.searcher.doc_freq("words", word) if index.entries == index.whole else index.count(term)
+            if found and self.gone:
+                found -= index.count(tantivy.Query.boolean_query(
+                    [(tantivy.Occur.Must, term), (tantivy.Occur.Must, index.any_of("file", sorted(self.gone)))]))
+            if len(self._frequencies) > 10_000:
+                self._frequencies.clear()
+            self._frequencies[kind, word] = found
+        return found
+
     @cached_property
     def states(self) -> dict[str, int]:
-        from .reading import STATES
-
+        """How many files there are in each state. One that has changed since it was read is waiting."""
         counts = {state: self.names.count(self.names.term("state", state)) for state in STATES}
         for number in self.gone:
             if self.names.count(self.names.term("file", number)):
                 counts[self.file(number)["state"]] -= 1
+        for number in self.changed - self.gone:
+            counts[self.file(number)["state"]] -= 1
+            counts[WAITING] += 1
         return counts
+
+    def screened_before(self, rules: str) -> int:
+        """How many files were screened with other rules than these."""
+        ends = [*self._first_files[1:], self.current["next_file"]]
+        old = [(one.first_file, end) for one, end in zip(self._batches, ends, strict=True) if one.rules != rules]
+        found = sum(self.names.count(tantivy.Query.range_query(self.names.schema, "file", tantivy.FieldType.Unsigned, first, end - 1))
+                    for first, end in old)
+        return found - sum(any(first <= number < end for first, end in old) for number in self.gone if self.names.count(self.names.term("file", number)))
 
     @property
     def files(self) -> int:
@@ -384,20 +460,29 @@ class Shelf:
         self.name: str = about["name"]
         self.root = Path(about["root"])
         self.redacts: bool = about["redact"]
+        self.build: str = about["build"]
         self.seal = Seal(self._secret)
         self._snapshot: Snapshot | None = None
         self._lock = threading.Lock()
 
     @classmethod
     def make(cls, folder: Path, name: str, root: Path, redact: bool) -> Shelf:
-        if not _NAME.fullmatch(name):
+        if not is_name(name):
             raise ShelfError("bad_name", f"{name!r} can't be the name of a shelf.", "Use letters, digits, blanks, dots and hyphens.")
         for one in (folder, folder / WORDS, folder / NAMES, folder / "text"):
             one.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not (folder / "secret").exists():
             write_whole(folder / "secret", os.urandom(32))
-        write_whole(folder / "shelf.json", json.dumps({"format": FORMAT, "name": name, "root": str(root), "redact": redact}).encode())
-        return cls(folder)
+        write_whole(folder / "shelf.json", json.dumps({"format": FORMAT, "name": name, "root": str(root), "redact": redact, "build": ""}).encode())
+        shelf = cls(folder)
+        shelf.begin()
+        return shelf
+
+    def begin(self) -> None:
+        """Files are counted from 1 again. A reader that has this shelf open sees by the new letters that it's another one."""
+        self.build = os.urandom(8).hex()
+        about = {**json.loads((self.folder / "shelf.json").read_bytes()), "build": self.build}
+        write_whole(self.folder / "shelf.json", json.dumps(about).encode())
 
     def read_current(self) -> dict[str, Any] | None:
         try:
@@ -410,7 +495,10 @@ class Shelf:
         for _ in range(20):
             current = self.read_current()
             if current is None:
-                raise ShelfError("shelf_is_empty", f"The shelf {self.name} holds nothing yet.", "Wait until shelf build has listed the files.")
+                raise ShelfError("shelf_is_empty", f"The shelf {self.name} holds nothing yet.",
+                                 "Wait until shelf build has listed the files. A container has to be started again after its shelf was deleted.")
+            if current["build"] != self.build:
+                raise MadeAnew(self.name)
             with self._lock:
                 if self._snapshot is not None and self._snapshot.generation == current["generation"]:
                     return self._snapshot
@@ -418,8 +506,13 @@ class Shelf:
                     self._snapshot = Snapshot(self.folder, current, self._snapshot)
                     return self._snapshot
                 except FileNotFoundError:
-                    continue
-        raise ShelfError("shelf_is_damaged", f"Files of the shelf {self.name} are missing.", "Run shelf update, or build it again.")
+                    pass
+            time.sleep(0.01)
+        raise self.damaged()
+
+    def damaged(self) -> ShelfError:
+        return ShelfError("shelf_is_damaged", f"Files of the shelf {self.name} are missing, or were taken out just now.",
+                          "Try again. If that doesn't help, run shelf update, or build the shelf again.")
 
     def builder_lock(self) -> FileLock:
         return FileLock(self.folder / "builder.lock", mode=0o600)

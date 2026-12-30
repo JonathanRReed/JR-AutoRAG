@@ -43,7 +43,11 @@ _EDGE_WORDS = 12
 TEXT_TYPES = frozenset({"txt", "md", "markdown", "csv", "json", "html", "htm", "eml"})
 # Read by small programs that are not part of the app, when they are installed.
 HELPERS = {"doc": "antiword", "ppt": "catppt"}
+MARKDOWN = ("md", "markdown")
 TYPES = TEXT_TYPES | {"pdf", "docx", "xlsx", "pptx", "xls", *HELPERS}
+
+# What the rules of today say about a text that is on the shelf already. ``again``: its file has to be read once more.
+FINE, HELD, AGAIN = "fine", "held", "again"
 
 # What became of a file. ``part``: only its first pages are read so far.
 READY, PART, WAITING, SCAN, EMPTY, WITHHELD, FAILED = STATES = ("ready", "part", "waiting", "scan", "empty", "withheld", "failed")
@@ -51,6 +55,10 @@ READY, PART, WAITING, SCAN, EMPTY, WITHHELD, FAILED = STATES = ("ready", "part",
 
 class CantRead(Exception):
     """Why a file gave no text, in words that a person can use. Counted by these words, so nothing about the file is in them."""
+
+
+class OutOfTime(BaseException):
+    """Not an ``Exception``, because the libraries that read a file catch those and go on."""
 
 
 # These can be different the next time, so an update tries again.
@@ -92,6 +100,16 @@ class _Pages(NamedTuple):
     scans: list[int] = []
     total: int = 0
     engine: str = ""
+    left_out: list[str] = []  # What was not read, one sentence each.
+
+
+# These notes of the readers say nothing about text that is missing.
+_NOTHING_MISSING = re.compile(r" is hidden$| is empty$|^Spreadsheet styles| was not read again$| encoding was guessed$|^Unknown charset|"
+                              r" more than one sender$| no readable text|^\d+ hidden parts? |^\d+ images? ")
+
+
+def _missing(notes: list[str]) -> list[str]:
+    return [note for note in notes if not _NOTHING_MISSING.search(note)]
 
 
 def _pdf(path: Path, content: bytes | None, first: bool) -> _Pages:
@@ -229,67 +247,97 @@ def _open(path: Path, kind: str, content: bytes | None, first: bool) -> _Pages:
         from ..core.archive_safety import validate_docx_archive
 
         validate_docx_archive(content)
-        return _Pages("", [(1, extract_docx_text(content, docx))], title, engine="python-docx")
+        text = extract_docx_text(content, docx)
+        if not text.strip():
+            _check_word_file(content)
+        return _Pages("", [(1, text)], title, engine="python-docx")
     if kind == "xlsx":
-        extract_xlsx_text(content, parts)
-        return _Pages("sheet", parts, title, engine="openpyxl")
+        notes = extract_xlsx_text(content, parts)[1]
+        return _Pages("sheet", parts, title, engine="openpyxl", left_out=_missing(notes))
     if kind == "pptx":
-        extract_pptx_text(content, parts)
-        return _Pages("slide", parts, title, engine="python-pptx")
+        notes = extract_pptx_text(content, parts)[1]
+        return _Pages("slide", parts, title, engine="python-pptx", left_out=_missing(notes))
     if kind == "eml":
-        return _Pages("", [(1, extract_eml_text(content)[0])], engine="email")
+        text, notes = extract_eml_text(content)
+        return _Pages("", [(1, text)], engine="email", left_out=_missing(notes))
     if kind in ("html", "htm"):
-        return _Pages("", [(1, extract_html_text(content)[0])], engine="html")
+        text, notes = extract_html_text(content)
+        return _Pages("", [(1, text)], engine="html", left_out=_missing(notes))
     text = _decode_bytes(content)[0].replace("\r\n", "\n")
     if "\0" in text[:10_000]:
         raise CantRead("not a text file, although its name says so")
-    if kind in ("md", "markdown"):
+    if kind in MARKDOWN:
         from ..core.markdown_text import strip_markdown
 
         text = strip_markdown(text)
     return _Pages("", [(1, text)], engine="text")
 
 
+def _check_word_file(content: bytes) -> None:
+    """The reader gives no text for a damaged file either. This gives an error."""
+    import zipfile
+    from xml.etree import ElementTree
+
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        ElementTree.fromstring(archive.read("word/document.xml"))
+
+
 # Pages to what is kept
+
+
+def sha256_of(path: Path) -> str:
+    with open(path, "rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def _screened(text: str, name: str, others: Iterable[str], markdown: bool) -> tuple[str, int, bool]:
+    """The text without the phrases that the app takes out, how many those are, and whether the file has to be held back.
+
+    ``others``: what else is shown of the file, such as the names of its sheets.
+    """
+    from ..core.source_screening import scan_document_text, screen_submitted_text
+
+    found = screen_submitted_text(text, name, markdown)
+    held = found.held or found.text != text and scan_document_text(found.text, name, markdown).detected
+    if not held and (beside := "\n\n".join(dict.fromkeys(filter(None, others)))):
+        held = screen_submitted_text(beside, name, False).held
+    return found.text, len(found.guard_runs[0]), held
 
 
 def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False) -> Reading:
     """``name`` is the path below the folder. With ``first``, only the first pages of a PDF, without reading the rest of the file."""
-    from ..core.prompt_guard import sanitize_at_ingest
-    from ..core.source_screening import MODEL_DIRECTED_GUARD_CATEGORIES, scan_document_text
-
     if os.path.realpath(path) != str(path):
         raise FileNotFoundError(path)  # A link has taken its place.
     if path.stat().st_size > LARGEST_FILE:
         raise CantRead(f"larger than {LARGEST_FILE // 1_000_000} MB")
     content = None if first and kind == "pdf" else path.read_bytes()
-    about: dict[str, Any] = {"sha256": hashlib.sha256(content).hexdigest() if content is not None else ""}
+    about: dict[str, Any] = {"sha256": hashlib.sha256(content).hexdigest() if content is not None else ""}  # Of the whole file.
     pages = _open(path, kind, content, first)
     del content
     text, spans = _join(pages)
     if len(text) > LONGEST_TEXT:
         raise CantRead(f"more than {LONGEST_TEXT // 1_000_000} million letters")
     _allow_more_time(len(text))
-    markdown = kind in ("md", "markdown")
-    scan = scan_document_text(text, name, markdown)
-    checked, attempts = sanitize_at_ingest(text, source="shelf", wrap_delimiters=False)
-    flagged = scan.detected or any(attempt.pattern_matched in MODEL_DIRECTED_GUARD_CATEGORIES for attempt in attempts)
-    if not flagged and checked != text:
-        flagged = scan_document_text(checked, name, markdown).detected
+    markdown = kind in MARKDOWN
+    title, sheets = " ".join(pages.title.split())[:500], [part for part, *_ in spans if isinstance(part, str)]
+    checked, phrases, flagged = _screened(text, name, [title, *sheets, *pages.labels.values(), *pages.left_out], markdown)
     if checked != text:  # Every place behind a phrase that was taken out has moved.
-        text, spans = checked, []
-    names = [name, " ".join(pages.title.split())[:500], *(str(part) for part, *_ in spans if isinstance(part, str)), *pages.labels.values()]
+        text, spans, sheets = checked, [], []
+    names = [name, title, *sheets, *pages.labels.values(), *pages.left_out]
     masked = mask_texts(text, *names) if redact else [text, *names]
     about["redacted"] = redact and masked[0] != text
     text, about["name"], about["title"], *seen = masked
     shown = iter(seen)
     spans = [(next(shown) if isinstance(part, str) else part, start, end) for part, start, end in spans]
     labels = {number: next(shown) for number in pages.labels}
+    about["left_out"] = seen[len(seen) - len(pages.left_out):]
     complete = not first or kind != "pdf" or pages.total <= FIRST_PAGES
+    if complete and not about["sha256"]:
+        about["sha256"] = sha256_of(path)
     about |= {
         "state": WITHHELD if flagged else READY if text.strip() else SCAN if pages.scans else EMPTY,
         "places": [pages.kind, spans, labels] if pages.kind and spans else None, "pages": pages.total,
-        "unread": page_ranges(pages.scans), "unread_pages": len(pages.scans), "engine": pages.engine, "phrases": len(attempts),
+        "unread": page_ranges(pages.scans), "unread_pages": len(pages.scans), "engine": pages.engine, "phrases": phrases,
         "letters": len(text), "first_page": spans[0][2] if spans else 0, "hash_headings": not markdown,
     }
     if about["state"] == READY and not complete:
@@ -388,7 +436,8 @@ def _allow_more_time(letters: int) -> None:
 
 
 def _in_time(*_: Any) -> None:
-    raise CantRead("took too long")
+    signal.alarm(5)  # In case that somebody catches this one all the same.
+    raise OutOfTime
 
 
 def pack(reading: Reading) -> Iterator[bytes]:
@@ -431,6 +480,8 @@ def _read_file(job: dict[str, Any]) -> bytes:
         reading = read(path, name, job["type"], redact=job["redact"], first=job["first"])
     except CantRead as error:
         reading = failed(name, str(error))
+    except OutOfTime:
+        reading = failed(name, "took too long")
     except MemoryError:
         reading = failed(name, "needed too much memory")
     except FileNotFoundError:
@@ -462,7 +513,17 @@ def _words_again(job: dict[str, Any]) -> bytes:
     return json.dumps([words_of(text, [Passage(*one) for one in passages]) for text, passages in job["texts"]]).encode()
 
 
-_WORK = {"read": _read_file, "names": _look_at_names, "words": _words_again}
+def _screen_again(job: dict[str, Any]) -> bytes:
+    """What the rules of today say about texts that were stored under other ones."""
+    signal.alarm(_MOST_SECONDS)
+    found = []
+    for text, (name, markdown, others) in job["texts"]:
+        checked, _, held = _screened(text, name, others, markdown)
+        found.append(HELD if held else FINE if checked == text else AGAIN)
+    return json.dumps(found).encode()
+
+
+_WORK = {"screen": _screen_again, "read": _read_file, "names": _look_at_names, "words": _words_again}
 
 
 def _child(job: dict[str, Any], out: int) -> None:
@@ -536,7 +597,7 @@ def main() -> int:
     import pypdfium2  # noqa: F401
     import python_calamine  # noqa: F401
 
-    from ..core import archive_safety, markdown_text, office_text, prompt_guard, source_screening  # noqa: F401
+    from ..core import archive_safety, markdown_text, office_text, source_screening  # noqa: F401
 
     words("Grüße")  # Makes its tables.
     out.write(b"ready\n")

@@ -5,19 +5,21 @@ from __future__ import annotations
 import fnmatch
 import math
 import re
+from collections import Counter
 from typing import Any, NamedTuple
 
 import tantivy
 
 from ..core.words import words
-from .reading import PART, READY, Passage
-from .store import NAMES, SCHEMAS, Snapshot, Words, key
+from .reading import PART, READY, Passage, index_words
+from .store import NAMES, SCHEMAS, WORDS, Snapshot, Words, key
 
 POOL = 200  # So many passages are put in order.
 _FILES = 100  # From so many files, when there are as many.
 _MOST_HITS = 3200
 _BY_NAME = 50  # Files whose names fit are looked at as well.
 _WINDOW = 12
+_BEHIND = 400  # Bytes behind a passage, where a word that is broken at its end goes on.
 _LISTED = 5000  # The word index gets a list of files up to this length. Above it, their passages are picked out afterwards.
 _FIRST_LETTERS = 3000  # Counts as the first page of a file without pages.
 Query, Occur = tantivy.Query, tantivy.Occur
@@ -41,7 +43,7 @@ class Candidate(NamedTuple):
     shelf: int
     number: int
     row: int
-    words: float  # The score of the word index. 0 when only the name of the file fits.
+    words: float  # How well its words fit the question. 0 when only the name of the file fits.
     facts: dict[str, Any]
     passage: Passage
     text: str
@@ -80,6 +82,7 @@ def _literal(sign: str) -> str:
 
 
 def _narrow(index: Words, query: tantivy.Query, chosen: Which) -> tantivy.Query:
+    """Leave out what isn't asked for. What is left can hold more files than the chosen ones."""
     must = [query]
     if chosen.files is not None and len(chosen.files) <= _LISTED:
         must.append(index.any_of("file", sorted(chosen.files)))
@@ -93,97 +96,119 @@ def _narrow(index: Words, query: tantivy.Query, chosen: Which) -> tantivy.Query:
 
 
 def _weights(indexes: list[Words], asked: list[str]) -> tuple[dict[str, float], list[dict[str, int]]]:
-    """How much each word says in all these indexes together, and how often it stands in each."""
+    """How much each word says in all these indexes together, and how often it stands in each. Deleted entries count until a clean-up."""
     held = [{word: index.searcher.doc_freq("words", word) for word in asked} for index in indexes]
-    entries = sum(index.entries for index in indexes)
-    return {word: math.log(1 + (entries + 1) / (sum(one[word] for one in held) + 0.5)) for word in asked}, held
+    entries = sum(index.whole for index in indexes)
+    return {word: _weight(entries, sum(one[word] for one in held)) for word in asked}, held
+
+
+def _weight(entries: int, holding: int) -> float:
+    return math.log(1 + (entries + 1) / (holding + 0.5))
 
 
 def _scored(index: Words, weights: dict[str, float], held: dict[str, int]) -> tantivy.Query | None:
-    """The index weighs a word by its own entries alone. The boost makes that the weight over all indexes."""
-    entries = index.searcher.num_docs
+    """The index has its own weight for a word, which is next to nothing for a frequent one. The boost puts this one in its place."""
     terms = []
     for word, weight in weights.items():
         if number := held[word]:
-            entries = max(entries, number)
-            own = math.log(1 + (entries - number + 0.5) / (number + 0.5))
+            own = math.log(1 + (index.whole - number + 0.5) / (number + 0.5))
             terms.append((Occur.Should, Query.boost_query(Query.term_query(index.schema, "words", word, "freq"), weight / own)))
     return Query.boolean_query(terms) if terms else None
 
 
+def _true_weights(shelves: list[Snapshot], kind: str, asked: list[str]) -> dict[str, float]:
+    """How much each word says among the files that are there, on all shelves that were named."""
+    entries = sum(shelf.passages if kind == WORDS else shelf.files for shelf in shelves)
+    return {word: _weight(entries, sum(shelf.frequency(kind, word) for shelf in shelves)) for word in asked}
+
+
+# The numbers of BM25, as in the word index.
+_OFTEN, _LONG = 1.2, 0.75
+
+
+def _fits(held: list[str], weights: dict[str, float], usual: float) -> float:
+    """How well a passage with these words fits. ``usual``: the length of a passage on all named shelves."""
+    counts = Counter(word for word in held if word in weights)
+    longer = _OFTEN * (1 - _LONG + _LONG * len(held) / usual)
+    return math.fsum(weights[word] * (1 + _OFTEN) * often / (often + longer) for word, often in sorted(counts.items()))
+
+
 def candidates(shelves: list[Snapshot], chosen: list[Which], asked: list[str]) -> tuple[list[Candidate], dict[str, float]]:
-    """The passages that share most with the question, and how much each of its words says."""
-    weights, held = _weights([shelf.words for shelf in shelves], asked)
-    hits: list[tuple[float, int, int, int]] = []
-    for place, (shelf, one, counts) in enumerate(zip(shelves, chosen, held, strict=True)):
-        if (one.files is None or one.files) and (query := _scored(shelf.words, weights, counts)) is not None:
-            hits += [(-round(score, 6), place, row, number) for score, row, number in _best(shelf, _narrow(shelf.words, query, one), one)]
-    hits.sort()
-    kept, files = [], set()
-    for hit in hits:
-        if len(kept) >= POOL and len(files) >= _FILES:
-            break
-        kept.append(hit)
-        files.add((hit[1], hit[3]))
-    seen = {(place, row) for _, place, row, _ in kept}
-    for place, row, number in _by_name(shelves, chosen, asked):
-        if (place, row) not in seen:
-            kept.append((0.0, place, row, number))
+    """The passages that share most with the question, and how much each of its words says.
+
+    The index only picks them. It still counts deleted files and rounds the lengths, so the score is worked out again here.
+    """
+    rows = dict.fromkeys([*_picked(shelves, chosen, WORDS, asked, POOL, _FILES), *_by_name(shelves, chosen, asked)])
+    weights = _true_weights(shelves, WORDS, asked)
+    usual = max(1.0, sum(shelf.all_words for shelf in shelves) / max(1, sum(shelf.passages for shelf in shelves)))
     facts: dict[tuple[int, int], dict[str, Any]] = {}
     found = []
-    for score, place, row, number in kept:
+    for place, row, number in rows:
         if (place, number) not in facts:
             facts[place, number] = shelves[place].file(number)
-        found.append(Candidate(place, number, row, -score, facts[place, number], *shelves[place].passage(row, number)))
+        passage, text, first = shelves[place].around(row, number, _BEHIND)
+        start, end = passage.start - first, passage.start - first + passage.letters
+        found.append(Candidate(place, number, row, _fits(index_words(text, start, end), weights, usual), facts[place, number], passage,
+                               text[start:end]))
     return found, weights
 
 
-def _best(shelf: Snapshot, query: tantivy.Query, chosen: Which) -> list[tuple[float, int, int]]:
-    limit = 2 * POOL
+def _picked(shelves: list[Snapshot], chosen: list[Which], kind: str, asked: list[str], most: int, files: int,
+            states: tuple[str, ...] = ()) -> list[tuple[int, int, int]]:
+    """The entries that the index puts first, at least so many from at least so many files, as shelf, row and file.
+
+    Those that are as good as the last one come along. So it doesn't matter on how many shelves they are.
+    """
+    index = Words.joined([shelf.words if kind == WORDS else shelf.names for shelf in shelves])
+    weights, held = _weights([index], asked)
+    query = _scored(index, weights, held[0])
+    wanted = None if any(one.files is None for one in chosen) else frozenset(number for one in chosen for number in one.files or ())
+    if query is None or wanted is not None and not wanted:
+        return []
+    if states:
+        query = Query.boolean_query([(Occur.Must, query), (Occur.Must, Query.const_score_query(index.any_of("state", list(states)), 0.0))])
+    query = _narrow(index, query, chosen[0]._replace(files=wanted))
+    limit = 2 * most
     while True:
-        hits = shelf.words.searcher.search(query, limit, count=False).hits
+        hits = index.searcher.search(query, limit, count=False).hits
         at = [address for _, address in hits]
-        files = shelf.words.searcher.fast_field_values("file", at)
-        rows = shelf.words.searcher.fast_field_values("row", at)
-        found = [(score, row, number) for (score, _), row, number in zip(hits, rows, files, strict=True)
-                 if number not in shelf.gone and chosen.allows(number)]
-        enough = len(found) >= POOL and (len({number for *_, number in found}) >= _FILES or limit >= _MOST_HITS)
-        if enough or len(hits) < limit:
-            return found
+        numbers = index.searcher.fast_field_values("file", at)
+        rows = index.searcher.fast_field_values("row", at) if kind == WORDS else numbers
+        found = []
+        for (score, address), row, number in zip(hits, rows, numbers, strict=True):
+            place = index.shelf_of[address.segment_ord]
+            if number not in shelves[place].gone and chosen[place].allows(number):
+                found.append((round(score, 4), place, row, number))
+        least = last = round(hits[-1][0], 4) if hits else 0.0
+        seen = set()
+        for count, (score, place, _, number) in enumerate(found, 1):
+            seen.add((place, number))
+            if count >= most and len(seen) >= files:
+                least = score
+                break
+        if len(hits) < limit or least > last or limit >= _MOST_HITS and len(found) >= most:
+            return [(place, row, number) for score, place, row, number in found if score >= least]
         limit *= 2
 
 
 def _by_name(shelves: list[Snapshot], chosen: list[Which], asked: list[str]) -> list[tuple[int, int, int]]:
     """The first passage of each file whose name and path share most with the question."""
-    found = []
-    for place, score, number in _names(shelves, chosen, asked, (READY, PART), _BY_NAME):
-        found.append((place, shelves[place].file(number)["first_row"], number))
-    return found
-
-
-def _names(shelves: list[Snapshot], chosen: list[Which], asked: list[str], states: tuple[str, ...], most: int) -> list[tuple[int, float, int]]:
-    weights, held = _weights([shelf.names for shelf in shelves], asked)
-    hits = []
-    for place, (shelf, one, counts) in enumerate(zip(shelves, chosen, held, strict=True)):
-        if (query := _scored(shelf.names, weights, counts)) is None or one.files is not None and not one.files:
-            continue
-        query = Query.boolean_query([(Occur.Must, _narrow(shelf.names, query, one)),
-                                     (Occur.Must, Query.const_score_query(shelf.names.any_of("state", list(states)), 0.0))])
-        hits += [(-round(score, 6), place, number) for score, number in shelf.names.rows(query, most + len(shelf.gone), "file")
-                 if number not in shelf.gone and one.allows(number)]
-    return [(place, -score, number) for score, place, number in sorted(hits)[:most]]
+    return [(place, shelves[place].file(number)["first_row"], number)
+            for place, _, number in _picked(shelves, chosen, NAMES, asked, _BY_NAME, _BY_NAME, (READY, PART))]
 
 
 def unread(shelves: list[Snapshot], chosen: list[Which], asked: list[str], states: tuple[str, ...], most: int) -> list[tuple[int, dict[str, Any]]]:
     """Files without text here whose names hold more than half of what the question says."""
-    weights, _ = _weights([shelf.names for shelf in shelves], asked)
+    weights = _true_weights(shelves, NAMES, asked)
     found = []
-    for place, _, number in _names(shelves, chosen, asked, states, most):
+    for place, _, number in _picked(shelves, chosen, NAMES, asked, most, most, states):
         facts = shelves[place].file(number)
         held = set(words(f"{facts['path']} {facts['title']}"))
-        if 2 * sum(weight for word, weight in weights.items() if word in held) > sum(weights.values()):
-            found.append((place, facts))
-    return found
+        share = math.fsum(weight for word, weight in weights.items() if word in held)
+        if 2 * share > math.fsum(weights.values()):
+            found.append((-round(share, 6), key(facts["path"]), place, facts))
+    found.sort(key=lambda one: one[:3])
+    return [(place, facts) for *_, place, facts in found[:most]]
 
 
 def rank(found: list[Candidate], asked: list[str]) -> list[Ranked]:
@@ -206,7 +231,7 @@ def rank(found: list[Candidate], asked: list[str]) -> list[Ranked]:
                  "first_page": 0.15 * (one.passage.start < (one.facts["first_page"] or _FIRST_LETTERS)),
                  "near": 0.6 * _near(question, words(one.text))}
         ranked.append(Ranked(sum(parts.values()), parts, one))
-    ranked.sort(key=lambda one: (-round(one.score, 6), one.candidate.shelf, key(one.candidate.facts["path"]), one.candidate.passage.start))
+    ranked.sort(key=lambda one: (-round(one.score, 6), key(one.candidate.facts["path"]), one.candidate.shelf, one.candidate.passage.start))
     return ranked
 
 
