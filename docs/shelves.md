@@ -81,6 +81,52 @@ jr-autorag shelf build "/srv/files/Contracts" --name contracts --as-you-go
 
 The names and dates of all files can be searched first, then their first pages, then the whole text. The first pages of a PDF are screened for hidden orders before you see them, but its later pages haven't been looked at by then. If one of those holds an order, the whole file disappears from the answers. If a question fits the name of a file that hasn't been read yet, that file moves to the front. Until everything has been read, each answer says how many files are waiting and that it can still change.
 
+## Read scanned pages
+
+A scanned page is a picture, and without `--scans` a shelf only lists it. With `--scans`, JR AutoRAG reads the words from the picture:
+
+```bash
+jr-autorag shelf build "/srv/files/Contracts" --name contracts --scans
+jr-autorag shelf update contracts --scans     # or later, for a shelf you already have
+```
+
+There are two ways:
+
+- `--scans careful` uses [Darkline](https://github.com/anomalyco/darkline). It gets far more numbers right, so take it for contracts, invoices and court files. `bun run pdf:sync --scans` fetches Darkline and its models.
+- `--scans quick` uses [Tesseract](https://github.com/tesseract-ocr/tesseract), which you install yourself. It takes about a third of the time.
+
+We tried both on 50 scanned pages from GovDocs1 and Common Crawl that no setting was chosen on, with 4,501 words typed off by eye. The speed is from a shelf with 2,903 such pages, on a rented Linux server with 4 processors, on December 30, 2026:
+
+| | Careful | Quick |
+| --- | --- | --- |
+| Words found | 97.1% | 90.6% |
+| Numbers found | 86.6% | 62.9% |
+| Wrong words | 109 | 406 |
+| Pages in an hour | 4,300 | 13,500 |
+
+So even the careful way misses more than one number in eight. Neither could read one of the 50 pages.
+
+Finding a page is easier than reading every word on it. Of 30 questions written before the test, the quick way had the right page among the first ten results for all 30, the careful way for 29. Of 10 more that ask for a number or a date, both found the page and read the answer on it for all 10.
+
+`--scans` without a word behind it is careful where Darkline is installed, and quick otherwise. The output and `shelf status` say which one it is. JR AutoRAG downloads neither program by itself, and the Docker images have neither. Both run on your computer and send nothing out. Darkline may be used under the MIT or the Apache-2.0 license, its models and Tesseract under Apache-2.0.
+
+You can begin quickly and be careful later. The shelf remembers which program read each page, and `shelf update --scans careful` reads the quick ones again. It begins with the pages that Tesseract was least sure of, and what was read quickly can be found until then. In the careful way Tesseract still helps, if it's there, with a page that Darkline can't read or isn't sure of.
+
+The way stays on for that shelf until you choose another one or say `--scans off`. What was read stays then.
+
+The pictures come last, when all other text can be found already. `shelf status` says how many pages are still waiting and about how long each way takes, also before you turn it on. A stopped run goes on with the next page when you start it again. A file gets its new text when all its pages are read, the files with the fewest pages first. If a question fits a file that's still waiting, that file moves to the front.
+
+Pages with only a stamp or a header above the picture are read too, and so are pages where another program left a broken text behind the picture. The typed text always stays as it is, and `verify` can still call it `exact`. What was read comes after it, without the lines that are typed there too. A shelf from an older version finds such pages at its next `shelf update` and reads only those files again.
+
+If a page can't be read, it keeps the text it had and is tried again at the next update. After three runs `shelf status` counts it as failed and says why. If 20 pages fail in a row and the program seems to be the cause, the reading stops, and all pages that are left wait. A picture on which no words were found is named with its page.
+
+**What a program reads from a picture can be wrong.** So every answer says it:
+
+- Results and `read` have the mark `scanned`, which program read it (`read_by`), how sure it was (`certainty`, from 0 to 1) and where the lines stand on the page (`area`). If it wasn't sure enough there's also `low_certainty`, and many of the words may be wrong.
+- `verify` says `found_in_text_read_from_a_picture`, never `exact`. That means the program saw these words there. Compare them with the page before you rely on them, numbers most of all.
+
+Darkline's models are made for Chinese, Japanese and languages in Latin letters, and need no setting. Tesseract is set to English. For other languages, install their data and name them, for example `JR_SCAN_LANGUAGES=deu+eng`. That takes more time. `shelf status` and `read` name the language, and say when a page looks like another one. After you've changed `JR_SCAN_LANGUAGES`, `shelf update --scans quick` reads the pages again that Tesseract read in the old language. For Russian or Greek, say, use the quick way. Most of the pages we measured were English.
+
 ## How long it takes
 
 We built a shelf from 38 archives of [GovDocs1](https://digitalcorpora.org/corpora/file-corpora/files/), a public collection of files from US government websites. That's 21.4 GB with 32,005 files that JR AutoRAG can read, among them 4.9 GB of plain text. On a rented Linux server with 4 processors, on December 29, 2026:
@@ -102,14 +148,14 @@ With `--as-you-go` on 2.1 GB of the same collection, 63 of 84 questions had thei
 
 `shelf status` counts these files, so nobody takes a missing answer for a "no":
 
-- Scans. A PDF without text is listed as a scan and isn't read. The same goes for single pages without text in other files.
+- Scans, unless you [let them be read](#read-scanned-pages). A PDF without text is listed as a scan. The same goes for single pages without text in other files.
 - Files that couldn't be read, counted by cause, for example a password or a damaged file.
 - Files that hold hidden orders to an AI model. They're held back by the same rules as in the app.
 - Files of other kinds, such as pictures and Outlook `.msg` files.
 
 Two kinds of files are in the answers and still need care, so every result from them has a mark:
 
-- `read_in_part` says what's missing, for example the rows behind the 10,000th of an Excel sheet, a chart, an attachment or a page without text. `shelf status` lists these files too. Pictures in a web page or a Word file aren't mentioned.
+- `read_in_part` says what's missing, for example the rows behind the 10,000th of an Excel sheet, a chart, an attachment or a page that is a picture. `shelf status` lists these files too. Pictures in a web page or a Word file aren't mentioned.
 - `changed_since` means that somebody changed the file after it was read. You see the old text until the running `shelf update` gets to it, and the file counts as waiting. A change is only noticed when an update starts.
 
 When a new version of JR AutoRAG has other rules for hidden orders, `shelf status` says how many files were screened with the old ones. The next `shelf update` screens their text again. It only opens those files again that were held back before or that hold a phrase the new rules take out.
@@ -117,6 +163,8 @@ When a new version of JR AutoRAG has other rules for hidden orders, `shelf statu
 A new version can also have other rules for personal data. A shelf that was masked with older ones is held back: `search`, `find`, `read`, `verify` and `cite` show nothing of it, and `shelf status` counts its files. The next `shelf update` masks the stored text again before it does anything else, and then the shelf is back. A file in which the new rules hide more is read again and gets new vectors. For 1.1 GB of public files with 408 million letters of text, that took 26 seconds on 4 processors. A program that was started before the update has to be started again with the new version.
 
 Email addresses, phone numbers and similar personal data are masked in the text and in names. `--keep-personal-data` at `shelf build` turns that off for this shelf.
+
+On scanned pages a misread letter can hide such a number from the rules, so they also look for numbers with letters or blanks in them, and mask long numbers that the program was unsure of. On bad scans some still get through, email addresses most of all. We printed 180 made-up values on a bad scan, 60 of each kind. With the careful way 4 phone numbers, no social security number and 21 email addresses could still be recognized, with the quick way 0, 2 and 1. On a clean scan none could. Of 9,687 words on 74 other public pages the added rules masked 13 with the quick way, and 6 of 9,921 with the careful way.
 
 Each file is read in a process of its own, without a network and with limits on time and memory. A damaged file can end that process, but the job goes on with the next one.
 

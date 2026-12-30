@@ -10,12 +10,14 @@ from pathlib import Path
 from typing import Any
 
 from ..core.pii_detector import mask_texts
+from ..shelves import scanning
 from ..shelves.store import ANEW, MadeAnew, Shelf, ShelfError, is_name, shelf_folders, shelves_dir
 from .contract import BAD_INPUT, FOUND, NOT_READY, NOTHING, AgentError, check, envelope, error_body, serialize
 from .shelves import ShelfLayer, _shown, _to_read, status_of
 
 logger = logging.getLogger(__name__)
 
+_GET_DARKLINE = "Get it and its models with: bun run pdf:sync --scans"
 _EXAMPLE = "jr-autorag shelf status"
 
 
@@ -89,20 +91,36 @@ def _described(shelves: list[Shelf]) -> dict[str, Any]:
     for shelf in shelves:
         seen = shelf.snapshot()
         told.append({"name": shelf.name, "id": shelf.seal.index, "folder": str(shelf.folder), "reads": str(shelf.root), "documents": _shown(seen),
-                     "waiting": _to_read(seen), "complete": not (_to_read(seen) or seen.by_meaning[1] or seen.listing or seen.masked_before(shelf.masks)),
+                     "waiting": _to_read(seen), "complete": not (_to_read(seen) or seen.by_meaning[1] or seen.waiting_for_scans or seen.listing or seen.masked_before(shelf.masks)),
                      "passages": seen.passages, **status_of(shelf, seen)})
     return {"shelves": told}
+
+
+def _scans(args: dict[str, Any]) -> str | None:
+    """The way that was asked for, or an empty text for none. Nothing: as it was before."""
+    if args["scans"] in (None, "off"):
+        return "" if args["scans"] else None
+    way = scanning.best_way() if args["scans"] == "auto" else args["scans"]
+    if problem := scanning.problem(way, scanning.chosen_languages()):
+        get = _GET_DARKLINE if way == scanning.CAREFUL else "Install tesseract with the data for your languages."
+        raise AgentError(NOT_READY, "no_picture_reader", problem, f"{get} Or leave out --scans.", _EXAMPLE, "scans")
+    return way
 
 
 def _built(shelf: Shelf, args: dict[str, Any], say: Callable[[str], None]) -> tuple[int, dict[str, Any]]:
     from ..shelves.build import Builder
 
-    with Builder(shelf, readers=args["processes"] or 0, as_you_go=args["as_you_go"], say=say) as builder:
+    with Builder(shelf, readers=args["processes"] or 0, as_you_go=args["as_you_go"], scans=_scans(args), say=say) as builder:
         counts = builder.update()
-    return FOUND, {"counts": counts, **_described([shelf])}
+    seen = shelf.snapshot()
+    chosen = args["scans"] == "auto" and seen.scans == scanning.QUICK
+    hint = {"hint": f"Darkline is not installed, so Tesseract read the scans. It misreads more words and numbers. {_GET_DARKLINE}"} if chosen else {}
+    stopped = {"warnings": [seen.current["run"]["stopped"]]} if seen.current["run"].get("stopped") else {}
+    return FOUND, {"counts": counts, **_described([shelf]), **hint, **stopped}
 
 
 def _build(args: dict[str, Any], data_dir: Path, say: Callable[[str], None]) -> tuple[int, dict[str, Any]]:
+    _scans(args)
     root = Path(args["path"]).expanduser().resolve()
     if not root.is_dir():
         raise AgentError(BAD_INPUT, "bad_path", f"{root} is not a folder.", "Give the folder with the files.",

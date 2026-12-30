@@ -90,6 +90,7 @@ A quote has to stand at the cited place as a whole. It can't begin or end inside
 | --- | --- | --- |
 | `exact` | Every sign is the same | Yes |
 | `same_words` | The words are the same, and `differences` says what isn't, such as `blanks` or `quotation_marks` | Yes |
+| `found_in_text_read_from_a_picture` | The words are there, but a program read them from a scanned page and can have misread a letter or a number. Compare the quote with the page | Yes |
 | `with_gap` | The quote has an ellipsis, and `left_out` shows the words it stands for. Quote them too, or make two quotes | No |
 | `cut_short` | The words are there, but something beside them belongs to the quote. `nearest` shows the words around it | No |
 | `elsewhere` | The quote stands at another place in the document, which `actual` names | No |

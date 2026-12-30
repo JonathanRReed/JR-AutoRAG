@@ -350,3 +350,11 @@ def test_the_data_folder_of_the_checkout(monkeypatch, tmp_path):
     assert default_data_dir().name == "data" and default_data_dir().parent in (API, API.parent)
     monkeypatch.setenv("JR_DATA_DIR", str(tmp_path))
     assert default_data_dir() == tmp_path
+
+
+def test_an_option_of_the_shelves_can_be_a_word_to_find():
+    from app.cli import _with_values
+
+    assert _with_values(["find", "--", "--scans"]) == ["find", "--", "--scans"]
+    assert _with_values(["shelf", "build", "--scans", "folder"]) == ["shelf", "build", "--scans=auto", "folder"]
+    assert _with_values(["shelf", "build", "--scans", "quick", "--", "--scans"]) == ["shelf", "build", "--scans", "quick", "--", "--scans"]

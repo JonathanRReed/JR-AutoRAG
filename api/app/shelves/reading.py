@@ -27,9 +27,12 @@ from typing import Any, NamedTuple
 
 from ..agent.fold import _NO_BLANKS
 from ..core.contextual_enrichment import ContextualEnricher
-from ..core.pdf_pages import PdfPage, is_garbled, page_ranges, tidy_text_layers
+from ..core.pdf_pages import FULL_PAGE_CHARACTERS, LARGE_PICTURE_PIXELS, PdfPage, is_garbled, page_ranges, \
+    readable_characters, tidy_text_layers
 from ..core.pii_detector import mask_texts
 from ..core.words import words
+from .misread import as_meant, beside, mask_misread
+from .scanning import MOST_PAGES, PAGE_SECONDS, SLOW, Line, Seen, kept, read_page, why
 
 LARGEST_FILE = 350_000_000
 LONGEST_TEXT = 40_000_000
@@ -98,7 +101,10 @@ class _Pages(NamedTuple):
     parts: list[tuple[int | str, str]]
     title: str = ""
     labels: dict[int, str] = {}
-    scans: list[int] = []
+    unread: list[int] = []  # Pages without text, as far as is known.
+    to_scan: list[int] = []  # Pages whose picture has to be read. Some of them have a little text, or a broken one.
+    seen: dict[int, tuple[int, Seen]] = {}  # What was read from the picture of a page, and where it begins there, behind the typed text.
+    lost: dict[str, list[int]] = {}  # Pages whose picture gave nothing, by the reason.
     total: int = 0
     engine: str = ""
     left_out: list[str] = []  # What was not read, one sentence each.
@@ -113,12 +119,32 @@ def _missing(notes: list[str]) -> list[str]:
     return [note for note in notes if not _NOTHING_MISSING.search(note)]
 
 
+# Inside a word: a sign or a digit between letters, a capital behind a small letter, five consonants or three equal letters.
+_ODD = re.compile(r"[^\W\d_][^\w\s'\u2019.,/&@:;()\u2010-\u2014-][^\W\d_]|[a-z][0-9][a-z]|[a-z][A-Z]|(?i:[bcdfghjklmnpqrstvwxz]{5})|(?i:([a-z])\1\1)")
+_LATIN_WORD = re.compile(r"[A-Za-z\u00c0-\u024f](?:\S*[^\W_])?")
+_SHORT_WORDS = frozenset("aàeéiouwyz")  # Capital letters stand alone in names, lists and formulas.
+_BROKEN_SHARE, _BROKEN_WORDS = 0.2, 20
+
+
+def _looks_broken(text: str) -> bool:
+    """Whether many words of a page can't be right, as in a text that a poor program once read from the picture."""
+    found = _LATIN_WORD.findall(text)
+    odd = sum(word.islower() and word not in _SHORT_WORDS if len(word) == 1 else _ODD.search(word) is not None for word in found)
+    return len(found) >= _BROKEN_WORDS and odd > _BROKEN_SHARE * len(found)
+
+
+def has_little_text(text: str) -> bool:
+    """Whether it's worth to look for a picture on a page with this text."""
+    return readable_characters(text) < FULL_PAGE_CHARACTERS or _looks_broken(text)
+
+
 def _pdf(path: Path, content: bytes | None, first: bool) -> _Pages:
     import pypdfium2 as pdfium
 
     pages: list[PdfPage] = []
     labels: dict[int, str] = {}
     scans: list[int] = []
+    poor: list[int] = []  # Pages with little or broken text that are mostly a picture.
     title, total, problem = "", 0, "damaged PDF"
     try:
         with pdfium.PdfDocument(path if content is None else content) as file:
@@ -131,8 +157,12 @@ def _pdf(path: Path, content: bytes | None, first: bool) -> _Pages:
                     layer = source.get_textpage()
                     page.text = _clean(layer.get_text_bounded())
                     layer.close()
-                    if not page.text.strip() and next(source.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE], max_depth=3), None):
-                        scans.append(page.number)
+                    if has_little_text(page.text):
+                        sizes = [one.get_px_size() for one in source.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE], max_depth=3)]
+                        if sizes and not page.text.strip():
+                            scans.append(page.number)
+                        elif sum(width * height for width, height in sizes) >= LARGE_PICTURE_PIXELS:
+                            poor.append(page.number)
                     source.close()
                     label = (file.get_page_label(place) or "").strip()[:40]
                     if label and label != str(page.number):
@@ -152,6 +182,7 @@ def _pdf(path: Path, content: bytes | None, first: bool) -> _Pages:
             pages = [PdfPage(number, _clean(text), engine="poppler") for number, text in enumerate(texts, 1)]
             engine, total = "poppler", max(total, len(texts))
             scans = [number for number in scans if number > len(texts) or not texts[number - 1].strip()]
+            poor = []
     if not pages:
         raise CantRead(problem)
     for page in pages:
@@ -159,7 +190,29 @@ def _pdf(path: Path, content: bytes | None, first: bool) -> _Pages:
             page.text = ""
             scans.append(page.number)
     tidy_text_layers(pages)
-    return _Pages("page", [(page.number, page.text) for page in pages], title, labels, sorted(set(scans)), total, engine)
+    return _Pages("page", [(page.number, page.text) for page in pages], title, labels, sorted(set(scans)), sorted({*scans, *poor}), {}, {}, total, engine)
+
+
+def _with_pictures(pages: _Pages, pictures: dict[int, Seen], redact: bool) -> _Pages:
+    """Put what was read from the picture of a page behind the text that is typed on it, without the lines that are typed as well."""
+    parts: list[tuple[int | str, str]] = []
+    seen: dict[int, tuple[int, Seen]] = {}
+    for number, text in pages.parts:
+        one = pictures.get(number) if isinstance(number, int) else None
+        if one and one.text:
+            typed = text.strip("\n") if text.strip() else ""
+            if (more := beside(one, mask_texts(typed)[0] if redact else typed)).text:
+                at = len(typed) + 2 if typed else 0
+                text, seen[number] = f"{typed}\n\n{more.text}" if typed else more.text, (at, more)
+        parts.append((number, text))
+    lost: dict[str, list[int]] = {}
+    for number, one in sorted(pictures.items()):
+        if one.reason and not one.text and not one.waits:
+            lost.setdefault(one.reason, []).append(number)
+    settled = {number for number, one in pictures.items() if not one.waits}
+    unread = {number for number in pages.unread if number not in settled and not (number in pictures and pictures[number].text)}
+    to_scan = sorted({*pages.to_scan, *pictures} - settled)[:max(0, MOST_PAGES - len(settled))]
+    return pages._replace(parts=parts, seen=seen, lost=lost, unread=sorted(unread.union(*lost.values())), to_scan=to_scan)
 
 
 # PDFium puts this sign where a word is broken at the end of a line.
@@ -291,6 +344,11 @@ def sha256_of(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def _no_link(path: Path) -> None:
+    if os.path.realpath(path) != str(path):
+        raise FileNotFoundError(path)  # A link has taken its place.
+
+
 def _screened(text: str, name: str, others: Iterable[str], markdown: bool) -> tuple[str, int, bool]:
     """The text without the phrases that the app takes out, how many those are, and whether the file has to be held back.
 
@@ -305,15 +363,17 @@ def _screened(text: str, name: str, others: Iterable[str], markdown: bool) -> tu
     return found.text, len(found.guard_runs[0]), held
 
 
-def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False) -> Reading:
-    """``name`` is the path below the folder. With ``first``, only the first pages of a PDF, without reading the rest of the file."""
-    if os.path.realpath(path) != str(path):
-        raise FileNotFoundError(path)  # A link has taken its place.
+def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False, pictures: dict[int, Seen] | None = None) -> Reading:
+    """``name`` is the path below the folder. With ``first``, only the first pages of a PDF, without reading the rest of the file.
+
+    ``pictures``: what is known of the pictures of its pages.
+    """
+    _no_link(path)
     if path.stat().st_size > LARGEST_FILE:
         raise CantRead(f"larger than {LARGEST_FILE // 1_000_000} MB")
     content = None if first and kind == "pdf" else path.read_bytes()
     about: dict[str, Any] = {"sha256": hashlib.sha256(content).hexdigest() if content is not None else ""}  # Of the whole file.
-    pages = _open(path, kind, content, first)
+    pages = _with_pictures(_open(path, kind, content, first), pictures or {}, redact)
     del content
     text, spans = _join(pages)
     if len(text) > LONGEST_TEXT:
@@ -322,6 +382,8 @@ def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False)
     markdown = kind in MARKDOWN
     title, sheets = " ".join(pages.title.split())[:500], [part for part, *_ in spans if isinstance(part, str)]
     checked, phrases, flagged = _screened(text, name, [title, *sheets, *pages.labels.values(), *pages.left_out], markdown)
+    phrases += sum(one.phrases for _, one in pages.seen.values())
+    flagged = flagged or any(one.held for one in (pictures or {}).values())
     if checked != text:  # Every place behind a phrase that was taken out has moved.
         text, spans, sheets = checked, [], []
     names = [name, title, *sheets, *pages.labels.values(), *pages.left_out]
@@ -336,9 +398,14 @@ def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False)
     if complete and not about["sha256"]:
         about["sha256"] = sha256_of(path)
     about |= {
-        "state": WITHHELD if flagged else READY if text.strip() else SCAN if pages.scans else EMPTY,
+        "state": WITHHELD if flagged else READY if text.strip() else SCAN if pages.unread else EMPTY,
         "places": [pages.kind, spans, labels] if pages.kind and spans else None, "pages": pages.total,
-        "unread": page_ranges(pages.scans), "unread_pages": len(pages.scans), "engine": pages.engine, "phrases": phrases,
+        "unread": page_ranges(pages.unread), "unread_pages": len(pages.unread), "engine": pages.engine, "phrases": phrases,
+        "to_scan": page_ranges(pages.to_scan), "to_scan_pages": len(pages.to_scan), "scanned_pages": len(pages.seen),
+        "lost": {reason: page_ranges(numbers) for reason, numbers in pages.lost.items()},
+        "readers": {number: [one.reader, int(100 * one.certainty), one.language, one.looks_like, one.reason, one.tries, one.asked]
+                    for number, one in (pictures or {}).items()},
+        "scans": {number: [at, one.lines] for number, (at, one) in pages.seen.items()} if spans else None,
         "letters": len(text), "first_page": spans[0][2] if spans else 0, "hash_headings": not markdown,
     }
     if about["state"] == READY and not complete:
@@ -352,7 +419,12 @@ def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False)
     passages = []
     encoded = text.encode("utf-8", "replace")
     letters = bytes_ = 0
-    for start, end in _cut(text, spans):
+    # No passage holds typed and read words, so that a result is either the one or the other.
+    parted = []
+    for name, start, end in spans:
+        at = pages.seen[name][0] if name in pages.seen else 0
+        parted += [(name, start, start + at), (name, start + at, end)] if at else [(name, start, end)]
+    for start, end in _cut(text, parted):
         bytes_ += len(text[letters:start].encode("utf-8", "replace"))
         size = len(text[start:end].encode("utf-8", "replace"))
         passages.append(Passage(start, bytes_, size, end - start))
@@ -486,7 +558,8 @@ def failed(name: str, reason: str) -> Reading:
 def _read_file(job: dict[str, Any]) -> bytes:
     name, path = job["name"], Path(os.fsdecode(bytes.fromhex(job["path"])))
     try:
-        reading = read(path, name, job["type"], redact=job["redact"], first=job["first"])
+        pictures = kept(Path(job["pictures"])) if "pictures" in job else None
+        reading = read(path, name, job["type"], redact=job["redact"], first=job["first"], pictures=pictures)
     except CantRead as error:
         reading = failed(name, str(error))
     except OutOfTime:
@@ -507,6 +580,28 @@ def _read_file(job: dict[str, Any]) -> bytes:
     return b"".join(pack(reading))
 
 
+def _read_picture(job: dict[str, Any]) -> bytes:
+    """The words of one page. They are screened before they are masked, as the text of a file is."""
+    path = Path(os.fsdecode(bytes.fromhex(job["path"])))
+    try:
+        _no_link(path)
+        seen = read_page(path, job["page"], job["careful"], job["languages"])
+    except OutOfTime:
+        return json.dumps(Seen(reason=SLOW)).encode()
+    except Exception as error:
+        return json.dumps(Seen(reason=why(error))).encode()
+    if seen.text:
+        text, phrases, held = _screened(seen.text, job["name"], (), False)
+        if not held and (meant := as_meant(text)) != text:  # An order can be misread as well.
+            checked, more, held = _screened(meant, job["name"], (), False)
+            text, phrases = (checked, phrases + more) if checked != meant else (text, phrases)
+        doubtful = seen.doubtful
+        if text != seen.text:  # The lines have moved. What is left is somewhere on the page.
+            seen, doubtful = seen._replace(text=text, lines=[Line(0, 0, 0, 1000, 1000, int(100 * seen.certainty))]), [(0, len(text))]
+        seen = seen._replace(text=mask_misread(mask_texts(text)[0], doubtful) if job["redact"] else text, phrases=phrases, held=held)
+    return json.dumps(seen._replace(doubtful=[])).encode()
+
+
 def _look_at_names(job: dict[str, Any]) -> bytes:
     """Names of files as they may be shown, and those that hold an order to a model."""
     from ..core.source_screening import scan_document_text
@@ -515,6 +610,13 @@ def _look_at_names(job: dict[str, Any]) -> bytes:
     names = job["names"]
     held = [place for place, name in enumerate(names) if scan_document_text("", name, False).detected]
     return json.dumps([mask_texts(*names) if job["redact"] else names, held]).encode()
+
+
+def _have_little_text(job: dict[str, Any]) -> bytes:
+    """Which of these PDFs have a page with little or broken text, from what is stored of them."""
+    signal.alarm(_MOST_SECONDS)
+    return json.dumps([any(has_little_text(text[start:end]) for _, start, end in (places or ("", []))[1] or [("", 0, len(text))])
+                       for text, places in job["texts"]]).encode()
 
 
 def _words_again(job: dict[str, Any]) -> bytes:
@@ -542,7 +644,12 @@ def _mask_again(job: dict[str, Any]) -> bytes:
     return json.dumps(found).encode()
 
 
-_WORK = {"screen": _screen_again, "mask": _mask_again, "read": _read_file, "names": _look_at_names, "words": _words_again}
+_WORK = {"screen": _screen_again, "mask": _mask_again, "read": _read_file, "names": _look_at_names, "words": _words_again, "scan": _read_picture,
+         "little": _have_little_text}
+
+
+def _seconds(job: dict[str, Any]) -> int:
+    return PAGE_SECONDS + 5 if job["do"] == "scan" else _MOST_SECONDS
 
 
 def _child(job: dict[str, Any], out: int) -> None:
@@ -550,9 +657,9 @@ def _child(job: dict[str, Any], out: int) -> None:
 
     end_with_parent()
     os.setsid()
-    cap(MEMORY, _MOST_SECONDS)
+    cap(MEMORY, _seconds(job))
     signal.signal(signal.SIGALRM, _in_time)
-    signal.alarm(_READ_SECONDS)
+    signal.alarm(PAGE_SECONDS if job["do"] == "scan" else _READ_SECONDS)
     data = _WORK[job["do"]](job)
     with os.fdopen(out, "wb") as pipe:
         pipe.write(data)
@@ -573,7 +680,7 @@ def _one(job: dict[str, Any]) -> bytes:
         finally:
             os._exit(code)
     os.close(out)
-    give_up = time.monotonic() + _MOST_SECONDS + 15
+    give_up = time.monotonic() + _seconds(job) + 15
     parts, late = [], False
     try:
         while not late:
@@ -612,6 +719,7 @@ def main() -> int:
         return 3
     # Loaded once here, so that no copy has to do it again.
     import docx  # noqa: F401
+    import numpy  # noqa: F401
     import pptx  # noqa: F401
     import pypdfium2  # noqa: F401
     import python_calamine  # noqa: F401

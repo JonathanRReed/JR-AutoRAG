@@ -51,6 +51,11 @@ def place_in_words(found: dict[str, Any]) -> str:
     return " ".join(", ".join(filter(None, parts)).split())
 
 
+def _from_picture(found: dict[str, Any]) -> str:
+    """Said behind the place of text that a program read from the picture of a page."""
+    return "  (read from a picture, hard to read)" if found.get("low_certainty") else "  (read from a picture)" if found.get("scanned") else ""
+
+
 def _block(text: str) -> str:
     return textwrap.indent(text.strip(), "    ")
 
@@ -58,20 +63,20 @@ def _block(text: str) -> str:
 def _search(body: dict[str, Any]) -> list[str]:
     lines = [f"Evidence: {body['evidence']['label']}", ""]
     for result in body["results"]:
-        lines += [f"{result['rank']}. {place_in_words(result)}  [{result['citation']}]  {result['evidence']}", _block(result["quote"]), ""]
+        lines += [f"{result['rank']}. {place_in_words(result)}  [{result['citation']}]  {result['evidence']}{_from_picture(result)}", _block(result["quote"]), ""]
     return lines
 
 
 def _find(body: dict[str, Any]) -> list[str]:
     lines = [f"{body['total']} places in {body['documents_with_hits']} documents", ""]
     for result in body["results"]:
-        lines += [f"{place_in_words(result)}  [{result['citation']}]", _block(result["quote"]), ""]
+        lines += [f"{place_in_words(result)}  [{result['citation']}]{_from_picture(result)}", _block(result["quote"]), ""]
     return lines
 
 
 def _read(body: dict[str, Any]) -> list[str]:
     more = [f"Read on: --start {body['next_start']}"] if body["next_start"] is not None else []
-    return [f"{place_in_words(body)}  [{body['citation']}]", "", _block(body["text"]), "", *more]
+    return [f"{place_in_words(body)}  [{body['citation']}]{_from_picture(body)}", "", _block(body["text"]), "", *more]
 
 
 def _verify(body: dict[str, Any]) -> list[str]:
@@ -84,7 +89,7 @@ def _verify(body: dict[str, Any]) -> list[str]:
             lines.append(_block(f"The text says: {near['text']}  [{near['citation']}]"))
         elif actual := check.get("actual") or check.get("now", {}).get("actual"):
             words = [actual["text"]] if actual.get("text") else []
-            lines.append(_block("\n".join([f"{place_in_words({**check, **check.get('now', {}), **actual})}  [{actual['citation']}]", *words])))
+            lines.append(_block("\n".join([f"{place_in_words({**check, **check.get('now', {}), **actual})}  [{actual['citation']}]{_from_picture(actual)}", *words])))
         lines += [_block(f"Left out: {gap['text']}" + (" [...]" if gap.get("cut") else "")) for gap in check.get("left_out", [])]
         lines += [_block(f"The same text also stands in {one_line(one['title'])}, which is another document.")
                   for one in check.get("same_text_in", [])]
@@ -117,6 +122,27 @@ def _shelf(body: dict[str, Any]) -> list[str]:
         lines.append(f"{one_line(one['name'])}: {read} of {one['documents']} files read, {one['ready']} with text  [{one['folder']}]")
         if one.get("search_model"):
             lines.append(f"    {one['by_meaning']} of them can also be found by meaning, {one['waiting_for_meaning']} are waiting for that")
+        pictures = one["pictures"]
+        minutes, quickly = pictures["minutes"], pictures["pages_tried_quickly"]
+        if pictures["way"]:
+            how = "carefully, with Darkline" if pictures["way"] == "careful" else f"quickly, with Tesseract in {pictures['language']}"
+            lines.append(f"    scans are read {how}")
+        if pictures["pages_read"]:
+            lines.append(f"    {pictures['pages_read']} pages were read from their pictures"
+                         + "".join(f", {count} of them in {language}" for language, count in pictures["languages"].items()))
+        lines += [f"    {count} pages look like {language}, but were read in another language. Get that one for Tesseract, set JR_SCAN_LANGUAGES={language}, "
+                  "then run shelf update --scans quick" for language, count in pictures["looks_like"].items()]
+        if pictures["pages_waiting"]:
+            lines.append(f"    {pictures['pages_waiting']} pages are pictures that are still to be read, or read again. "
+                         + (f"That takes about {minutes[pictures['way']]} minutes from now" if pictures["way"] else
+                            f"shelf update --scans careful takes about {minutes['careful']} minutes for them, and quick {minutes['quick']}"))
+        if quickly:
+            lines.append(f"    {quickly} pages were only read quickly. shelf update --scans careful reads them again, in about {minutes['careful']} minutes")
+        if pictures["pages_without_words"]:
+            lines.append(f"    {pictures['pages_without_words']} pages have a picture on which no words were found")
+        lines += [f"    {count} pages could not be read from their pictures in three runs, because {reason}" for reason, count in pictures["pages_failed"].items()]
+        if pictures.get("stopped"):
+            lines.append(f"    {pictures['stopped']}")
         held = [("scans, not read", one["scan"]), ("without text", one["empty"]), ("held back by screening", one["withheld"]),
                 *one["failed_because"].items(), ("read in part", one["read_in_part"]), ("pages without text in other files", one["pages_not_read"]),
                 ("changed, not read again yet", one["changed"]), ("screened with older rules", one["screened_with_older_rules"]),
