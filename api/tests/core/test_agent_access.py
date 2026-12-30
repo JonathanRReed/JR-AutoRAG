@@ -50,6 +50,33 @@ def test_index_follows_the_rights_of_an_upload(agent, keys_on, desk):  # noqa: F
     assert body["counts"]["updated"] == 1 and [os.path.basename(path) for path in body["gone"]] == ["old.txt"]
 
 
+def test_equal_titles_are_numbered_for_each_caller(agent, keys_on, desk):  # noqa: F811
+    for user, name in (("two", "a"), ("two", "b"), ("one", "c"), ("one", "d")):
+        (desk / name).mkdir()
+        (desk / name / "plan.txt").write_text(f"The harbour plan of folder {name}.")
+        as_user(agent, user, "index", paths=[str(desk / name)])
+
+    def seen(user, question):
+        body = as_user(agent, user, "search", question=question, profile="words", explain=True, min_evidence="none", results=20)
+        return sorted((os.path.basename(os.path.dirname(hit["path"])), hit["title"]) for hit in body["results"] if "plan.txt" in hit["title"])
+
+    assert seen("one", "harbour plan") == [("c", "plan.txt"), ("d", "plan.txt (2)")]
+    assert seen("two", "harbour plan") == [("a", "plan.txt"), ("b", "plan.txt (2)")]
+    # The other commands use the same title, and so does the score.
+    found = as_user(agent, "one", "find", words="harbour plan of folder c")["results"][0]
+    assert found["title"] == "plan.txt"
+    assert as_user(agent, "one", "cite", citation=found["citation"])["line"].startswith("plan.txt")
+    assert as_user(agent, "one", "read", place="plan.txt")["document_id"] == found["document_id"]
+    assert as_user(agent, "one", "read", place="plan.txt (3)")["error"]["code"] == "document_not_found"
+    for user, hit in (("one", "2"), ("two", "3")):
+        body = as_user(agent, user, "search", question=f"harbour {hit}", profile="words", min_evidence="none")
+        other = as_user(agent, user, "search", question="harbour 7", profile="words", min_evidence="none")
+        scores = [[(one["document_id"], one["score"]) for one in b["results"]] for b in (body, other)]
+        assert (scores[0] == scores[1]) is (hit == "3")
+    agent.container.document_store.delete(next(d.id for d in agent.container.document_store.list() if d.title == "plan.txt"))
+    assert seen("one", "harbour plan") == [("c", "plan.txt"), ("d", "plan.txt (2)")]
+
+
 def test_an_admin_key_may_replace_any_document(agent, keys_on, desk):  # noqa: F811
     import asyncio
 
