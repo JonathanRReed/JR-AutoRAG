@@ -647,6 +647,8 @@ class HybridRetrievalEngine:
         self._graph_rag: Any | None = None
         self._graph_ready: bool = False
         self._graph_failed: bool = False
+        self._graph_step: Callable[[], None] | None = None  # Builds the graph once the passages can be searched.
+        self._building_graph = False
 
         if load_models:
             self._init_models()
@@ -2079,6 +2081,7 @@ class HybridRetrievalEngine:
         graph_screener = self._graph_source_screener()
         snapshot_revision = graph_screener.screening_revision()
         snapshot_policy = graph_screener.policy()
+        text_change = self._last_text_change()[0]
 
         def snapshot_is_current() -> bool:
             return not graph_screener.screening_moved(snapshot_revision, snapshot_policy)
@@ -2210,10 +2213,18 @@ class HybridRetrievalEngine:
                 return
             self._rebuild_trees_parallel(on_progress=on_progress, docs=docs)
 
+        def graph_is_wanted() -> bool:
+            """False when a changed document waits for this build. The graph is made again or dropped then."""
+            nonlocal text_change
+            change = self._last_text_change()[0]
+            if change != text_change:
+                if self._source_hashes(self._docs.list()) != self._indexed_source_hashes:
+                    return False
+                text_change = change
+            return snapshot_is_current()
+
         # Build GraphRAG if enabled (restricted to max chunks for build time)
-        if self._config.graph:
-            if snapshot_stopped():
-                return
+        def add_graph() -> None:
             emit("building_knowledge_graph", 0, 1)
             try:
                 # Use a background loop for async GraphRAG building if we're in a sync context
@@ -2230,9 +2241,6 @@ class HybridRetrievalEngine:
                     # Built aside and published only if the snapshot is still
                     # current when the build ends.
                     graph = GraphRAG()
-                    # A first search can be waiting for this build's index write lock.
-                    search = question_search.get()
-                    graph.index_needed = lambda: search is not None or self._preparing > 0
                     max_graph_chunks = 100  # Safety limit for build phase
                     evidence = [
                         EvidenceChunk(
@@ -2249,15 +2257,16 @@ class HybridRetrievalEngine:
                     async def build_g():
                         # Checked before every model call: a document deleted
                         # while this build runs is in its snapshot.
-                        await graph.build_from_chunks(evidence, provider, should_continue=snapshot_is_current)
-                        if not snapshot_is_current():
+                        await graph.build_from_chunks(evidence, provider, should_continue=graph_is_wanted)
+                        if not graph_is_wanted():
                             return
                         graph.detect_communities()
-                        await graph.summarize_communities(provider, should_continue=snapshot_is_current)
-                        if snapshot_is_current():
-                            graph.index_needed = None
-                            self._graph_rag = graph
-                            self._graph_ready = True
+                        await graph.summarize_communities(provider, should_continue=graph_is_wanted)
+                        if graph_is_wanted():
+                            with self._index_lock:
+                                self._graph_rag = graph
+                                self._graph_ready = True
+                                self.increment_corpus_version()
                         else:
                             print("HybridRetrievalEngine: documents or screening changed during the graph build; "
                                   "the graph was not kept")
@@ -2266,8 +2275,14 @@ class HybridRetrievalEngine:
                         try:
                             asyncio.get_running_loop()
                         except RuntimeError:
-                            asyncio.run(build_g())
+                            # A question that started this build goes on without the graph.
+                            search = question_search.set(None)
+                            try:
+                                asyncio.run(build_g())
+                            finally:
+                                question_search.reset(search)
                         else:
+                            graph.pauses = False  # The questions of this event loop wait until the build is done.
                             error: Exception | None = None
                             done = threading.Event()
 
@@ -2296,6 +2311,7 @@ class HybridRetrievalEngine:
                 print(f"Warning: GraphRAG indexing failed: {e}")
                 self._graph_failed = True
             emit("building_knowledge_graph", 1, 1)
+            save()
 
         emit("building_metadata_cache", 0, 1)
 
@@ -2303,12 +2319,18 @@ class HybridRetrievalEngine:
 
         emit("building_metadata_cache", 1, 1)
 
-        if self._persist_path and self._chunks:
-            if snapshot_stopped():
-                return
-            emit("saving_index", 0, 1)
-            self.save_index()
-            emit("saving_index", 1, 1)
+        def save() -> None:
+            if self._persist_path and self._chunks:
+                emit("saving_index", 0, 1)
+                self.save_index()
+                emit("saving_index", 1, 1)
+
+        if (self._config.graph or self._persist_path) and snapshot_stopped():
+            return
+        if self._config.graph:
+            self._graph_step = add_graph
+        else:
+            save()
 
     @property
     def can_publish_words(self) -> bool:
@@ -3039,6 +3061,15 @@ class HybridRetrievalEngine:
                             for token, key in list(self._replacement_ids.items()):
                                 if key is not None and (self._docs.get(key) is None or self.has_document(key)):
                                     del self._replacement_ids[token]
+            # A graph takes many model calls. Questions search the finished passages meanwhile.
+            if self._graph_step is not None and not self._index_mutation_depth:
+                with self._index_lock:
+                    step, self._graph_step = self._graph_step, None
+                    self._taking_in, self._building_graph = False, True
+                try:
+                    step()
+                finally:
+                    self._building_graph = False
 
     def _reset_index_data(self) -> None:
         """Reset every ordinal-dependent structure while holding _index_lock."""
@@ -3058,6 +3089,7 @@ class HybridRetrievalEngine:
         self._graph_rag = None
         self._graph_ready = False
         self._graph_failed = False
+        self._graph_step = None
         self._doc_content_hashes = {}
         self._indexed_source_hashes = {}
         self._checked_revision = None
@@ -3947,13 +3979,17 @@ class HybridRetrievalEngine:
 
         with self._index_lock:
             self._preparing += 1
-        await asyncio.shield(asyncio.create_task(work()))  # It goes on when this question is cancelled.
+        task = asyncio.create_task(work())  # It goes on when this question is cancelled.
+        while not task.done() and not self._building_graph:
+            await asyncio.wait({task}, timeout=0.01)
+        if task.done():
+            task.result()
         await self._until_ready(built=True)
 
     async def _until_ready(self, built: bool = False) -> None:
         """Wait for a build another question started, and for a delete that came in during it and builds again."""
         built = built or bool(self._preparing)
-        while self._preparing:
+        while self._preparing and not self._building_graph:
             await asyncio.sleep(0.01)
         give_up = time.monotonic() + WAIT_FOR_FILE
         while built and self._index_building and time.monotonic() < give_up:

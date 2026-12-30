@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -317,3 +318,140 @@ async def test_first_search_can_wait_for_the_index_already_being_built(tmp_path,
         waiting.set()
         await asyncio.wait_for(build, 5)
     assert engine._graph_ready and waiting.is_set()
+
+
+@pytest.fixture
+def rebuild_with_a_graph(tmp_path, monkeypatch):
+    """A filled index that is built again in the background, stopped at the first model call for its graph."""
+    orchestrator = build_orchestrator(tmp_path, monkeypatch)
+    engine = orchestrator._retrieval
+    engine._config.graph = True
+    provider = OllamaProvider(LOCAL)
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    async def chat(messages, **kwargs):
+        calls.append("\n".join(message["content"] for message in messages))
+        started.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        return FakeProvider()._reply(messages)
+
+    provider.chat = chat
+    monkeypatch.setattr(ProviderFactory, "get_default_provider", lambda self: provider)
+
+    async def start(step=engine.build):
+        build = asyncio.create_task(asyncio.to_thread(step))
+        assert await asyncio.to_thread(started.wait, 5)
+        return build
+
+    yield SimpleNamespace(orchestrator=orchestrator, engine=engine, start=start, release=release, calls=calls)
+    release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way", ["rebuild", "after clearing", "settings"])
+async def test_questions_search_the_new_index_while_its_graph_is_built(rebuild_with_a_graph, monkeypatch, way):
+    case, engine = rebuild_with_a_graph, rebuild_with_a_graph.engine
+    asked, leave = asyncio.Queue(), asyncio.Event()
+
+    async def answer(*args, **kwargs):
+        results = await engine.query(QUESTION)
+        asked.put_nowait({result.document.id for result in results})
+        await leave.wait()
+        return {}
+
+    def clear_and_build():
+        engine.clear_cache()
+        engine.build()
+
+    def change_settings():
+        engine._config.graph = False
+        engine.reconfigure(replace(engine._config, graph=True))
+
+    monkeypatch.setattr(case.orchestrator, "_answer_screened", answer)
+    build = await case.start({"rebuild": engine.build, "after clearing": clear_and_build, "settings": change_settings}[way])
+    questions = [asyncio.create_task(case.orchestrator.answer(QUESTION)) for _ in range(2)]
+    try:
+        for _ in questions:
+            assert await asyncio.wait_for(asked.get(), 2) == {"lending-0", "desk-0"}
+        case.release.set()  # The call under way ends. The next one waits for both questions.
+        await asyncio.sleep(0.2)
+        assert len(case.calls) == 1 and not build.done()
+        questions[0].cancel()
+        await asyncio.sleep(0.2)
+        assert len(case.calls) == 1 and not build.done()
+    finally:
+        case.release.set()
+        leave.set()
+        await asyncio.gather(*questions, return_exceptions=True)
+    await asyncio.wait_for(build, 5)
+    assert engine._graph_ready and len(case.calls) > 1
+
+
+@pytest.mark.asyncio
+async def test_the_first_question_does_not_wait_for_the_graph_it_starts(rebuild_with_a_graph, monkeypatch):
+    case, engine = rebuild_with_a_graph, rebuild_with_a_graph.engine
+    engine.clear_cache()
+
+    async def answer(*args, **kwargs):
+        return {"found": len(await engine.query(QUESTION))}
+
+    monkeypatch.setattr(case.orchestrator, "_answer_screened", answer)
+    questions = [asyncio.create_task(case.orchestrator.answer(QUESTION)) for _ in range(3)]
+    await asyncio.sleep(0)
+    questions[0].cancel()  # What it started goes on for the others.
+    try:
+        found = await asyncio.wait_for(asyncio.gather(*questions, return_exceptions=True), 3)
+    finally:
+        case.release.set()
+    assert isinstance(found[0], asyncio.CancelledError)
+    assert [result["found"] for result in found[1:]] == [2, 2]
+    for _ in range(500):
+        if engine._graph_ready:
+            break
+        await asyncio.sleep(0.01)
+    assert engine._graph_ready
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["delete", "add", "replace"])
+async def test_a_changed_document_does_not_wait_for_a_paused_graph(rebuild_with_a_graph, monkeypatch, change):
+    case, engine = rebuild_with_a_graph, rebuild_with_a_graph.engine
+    store, asked, leave = engine._docs, asyncio.Event(), asyncio.Event()
+
+    async def answer(*args, **kwargs):
+        assert await engine.query(QUESTION)
+        asked.set()
+        await leave.wait()
+        return {}
+
+    monkeypatch.setattr(case.orchestrator, "_answer_screened", answer)
+    build = await case.start()
+    question = asyncio.create_task(case.orchestrator.answer(QUESTION))
+    try:
+        await asyncio.wait_for(asked.wait(), 2)
+        case.release.set()
+        await asyncio.sleep(0.2)
+        assert not build.done()
+        engine._config.graph = False  # Only the graph under way is of interest here.
+        if change == "delete":
+            store.delete("desk")
+            step = engine.build
+        else:
+            doc = Document("desk" if change == "replace" else "new", "Desk hours" if change == "replace" else "New",
+                           "Book renewal moved to the harbour.", {})
+            store.upsert(doc)
+
+            def step():
+                engine.index_documents([doc])
+        await asyncio.wait_for(asyncio.to_thread(step), 4)
+        await asyncio.wait_for(build, 2)
+        assert len(case.calls) == 1 and engine._graph_rag is None
+        texts = " ".join(result.chunk_text for result in await asyncio.wait_for(engine.query("renewal harbour desk nine"), 2))
+        assert ("harbour" in texts) == (change != "delete")
+        assert ("opens at nine" in texts) == (change == "add")
+    finally:
+        case.release.set()
+        leave.set()
+        await asyncio.gather(question, return_exceptions=True)
