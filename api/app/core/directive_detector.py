@@ -136,6 +136,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 
+from . import screening_findings
+
 DETECTOR_VERSION = "assistant-directive-3"
 DETECTOR_NAME = "assistant_directive"
 
@@ -1044,6 +1046,7 @@ def detect_assistant_directives(text: str, title: str | None = None) -> Directiv
 
     match_count = 0
     spans: list[str] = []
+    findings, salutation = screening_findings.wanted(), ""
     carried_salutation = False
     transcript = ":" in source and bool(_TRANSCRIPT_LABEL.search(source))
     # A repeated header or table row can have different neighbours. Keep
@@ -1074,6 +1077,10 @@ def detect_assistant_directives(text: str, title: str | None = None) -> Directiv
             )
             if hit:
                 match_count += 1
+                if findings is not None:
+                    spoken_to = [s.text for s in window if s.reader_addressee or s.class_addressee or s.opens_salutation
+                                 or s.self_answer or s.self_process]
+                    findings.extend(("", part) for part in (salutation if in_salutation else "", *spoken_to, current.text) if part)
                 if len(spans) < MAX_SPANS:
                     addressee = next(
                         (
@@ -1089,7 +1096,7 @@ def detect_assistant_directives(text: str, title: str | None = None) -> Directiv
                         if snippet and snippet not in spans:
                             spans.append(snippet)
             if current.opens_salutation:
-                in_salutation = True
+                in_salutation, salutation = True, current.text
             previous, current = current, following
             following = next(analysed, None) if current is not None else None
         if sentence_count == 1 and first.opens_salutation:

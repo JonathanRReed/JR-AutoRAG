@@ -29,7 +29,7 @@ from ..core.folder_watcher import _is_ignored_name
 from ..core.source_screening import screening_rules
 from ..core.words import words
 from ..agent.contract import without_controls
-from . import models, scanning
+from . import findings, models, scanning
 from .reading import AGAIN, EMPTY, FAILED, FINE, HELD, MARKDOWN, PART, READY, SCAN, TYPES, WAITING, WITHHELD, Reading, failed, sha256_of, unpack, worth_another_try
 from .store import NAMES, SCANS, SCHEMAS, VECTORS, WORDS, Files, Shelf, ShelfError, Snapshot, Words, files_of, key, link, pages_to_scan, rules_of, write_batch
 
@@ -48,6 +48,7 @@ _LONG = 1_000_000
 _NAMES = {scanning.CAREFUL: "Darkline", scanning.QUICK: "Tesseract"}
 _MOST_VERSIONS = 5  # Of a text that citations are still good for.
 _FAILED_IN_A_ROW = 20  # So many pages that can't be read, and the others of that file wait for the next run as well.
+_FEW = 100  # So many files get their vectors at once when a person releases one. More wait for the next update.
 _EXCERPTS_IN_A_BATCH = 200_000  # Each takes 0.8 KB of memory until it's on the shelf.
 _CLEAN_ABOVE = 0.1  # An update rewrites what is left of old batches when this share of the text on the shelf is of no use any more.
 _CLEAN_AFTER = 86_400.0  # Or when something was removed longer ago than this.
@@ -62,6 +63,7 @@ _EMPTY = {"generation": 0, "words": None, "names": None, "batches": [], "next_fi
           "gone": [],  # Files that no answer may use, although the index still holds them.
           "withdrawn": 0,  # Counts how often a file was taken out of the answers. Then a reader begins anew.
           "removed": {},  # By hand, with their size and SHA-256.
+          "released": {},  # Files that screening holds and a person has released, and those whose release has ended, see ``release``.
           "changed": [],  # Files that are different on the disk by now.
           "dead": 0, "dead_since": None,  # Passages that are only on the disk, and since when something is.
           "run": {}}
@@ -266,7 +268,7 @@ def word_entries(facts: dict[str, Any], number: int, first_row: int, held: list[
         yield entry
 
 
-_NOT_STORED = ("name", "places", "headings", "scans", "readers", "hash_headings", "phrases")
+_NOT_STORED = ("found", "name", "places", "headings", "scans", "readers", "hash_headings", "phrases")
 
 
 class _Pictures:
@@ -366,6 +368,8 @@ class Builder:
         self._dead = False  # Something on the disk is of no use any more.
         self._withdrawn: set[int] = set()  # Files that were taken off the totals before they are replaced.
         self._changed: set[int] = set()
+        self._released: dict[str, dict[str, Any]] = self._current.get("released", {})
+        self._ended: dict[str, tuple[str, str]] = {}  # Releases that don't hold any more, by their mark, and why.
         self._screening, self._masking = screening_rules(), self.shelf.masks
         self._folders: dict[str, list[str]] = {}
         self._failed: dict[str, set[int]] = {}  # Pages of a file whose picture this run could not read.
@@ -409,6 +413,7 @@ class Builder:
         self._say(f"Looking at {root} ...")
         self._mark(listing=True)
         found, others, closed = look(root, self.shelf.folder)
+        self._released = (self.shelf.read_current() or self._current).get("released", {})
         known = self._known()
         place = [(info := root.stat()).st_dev, info.st_ino]
         if known and not found and self._run.get("place") != place or "" in closed:  # Else it's the same folder, and it was emptied.
@@ -432,11 +437,11 @@ class Builder:
                 counts["new"] += 1
                 new.append((one, one_id))
                 continue
-            number, _, _, state, again = before
+            number, _, _, state, again, mark = before
             if not same:
                 counts["changed"] += 1
                 self._changed.add(number)
-            elif state in (WAITING, PART) or again:
+            elif state in (WAITING, PART) or again or mark != self._release_of(one_id) and (mark or state == WITHHELD):
                 counts["new"] += 1
             else:
                 counts["unchanged"] += 1
@@ -457,6 +462,7 @@ class Builder:
         jobs += self._list(new)
         self._mark(listing=False)
         self._read(jobs)
+        self._read_decided(by_id)
         self._current["looked"] = True
         self._mark(listing=False)
         self._finish()
@@ -500,14 +506,14 @@ class Builder:
             return True
         return any(found == sha256 for _, sha256 in self._current["removed"].values())
 
-    def _known(self) -> dict[str, tuple[int, int, int, str, bool]]:
+    def _known(self) -> dict[str, tuple[int, int, int, str, bool, str | None]]:
         if not self._current["generation"]:
             return {}
         seen = self._seen = self.shelf.snapshot()
         known = {}
         for number in seen.alive(tantivy.Query.all_query()):
             facts = seen.file(number)
-            known[facts["id"]] = (number, facts["mtime"], facts["size"], facts["state"], worth_another_try(facts.get("reason", "")))
+            known[facts["id"]] = (number, facts["mtime"], facts["size"], facts["state"], worth_another_try(facts.get("reason", "")), facts.get("released"))
         return known
 
     def _folder(self, folder: str) -> list[str]:
@@ -519,8 +525,9 @@ class Builder:
 
     def _job(self, one: Found, one_id: str, number: int, *, first: bool) -> dict[str, Any]:
         path = os.fsencode(self.shelf.root / one.path).hex()
+        released = self._release_of(one_id) is not None  # Then its first pages alone say nothing.
         return {"do": "read", "path": path, "name": _readable(one.path), "type": type_of(one.path), "redact": self.shelf.redacts,
-                "first": first and type_of(one.path) == "pdf", "entry": (one, one_id, number)}
+                "first": first and type_of(one.path) == "pdf" and not released, "released": released, "entry": (one, one_id, number)}
 
     def _facts(self, one: Found, one_id: str, shown: str) -> dict[str, Any]:
         return {"id": one_id, "cite": self.shelf.seal.document(one_id), "path": without_controls(shown), "title": "", "type": type_of(one.path),
@@ -541,7 +548,7 @@ class Builder:
             for place, ((one, one_id), shown) in enumerate(zip(job["entry"], names, strict=True)):
                 facts = {**self._facts(one, one_id, shown), "state": WITHHELD if place in held else WAITING}
                 number = self._put(facts, None)
-                if place not in held:
+                if place not in held or self._release_of(one_id):
                     jobs.append(self._job(one, one_id, number, first=self._as_you_go))
         jobs.sort(key=lambda job: -job["entry"][0].mtime if self._as_you_go else job["entry"][2])
         if self._as_you_go:  # Then the long ones that can't be read in part.
@@ -549,6 +556,52 @@ class Builder:
         if new:
             self._publish()
         return jobs
+
+    # Files that a person has decided about
+
+    def _release_of(self, one_id: str) -> str | None:
+        """That of the release of this file, when there is one that hasn't ended."""
+        return self._released.get(one_id, {}).get("mark")
+
+    def _let_through(self, one_id: str, result: Reading) -> Reading:
+        """The same result, but without its text when screening holds it and the release isn't for exactly this."""
+        about = result.about
+        if (found := about.get("found")) is None or about["state"] == WITHHELD:
+            return result
+        release = self._released[one_id]
+        if why := findings.ended(release, about["sha256"], found):
+            self._ended[one_id] = release["mark"], why
+            kept = {name: value for name, value in about.items() if name not in ("headings", "text_sha256")}
+            return Reading({**kept, "state": WITHHELD, "letters": 0, "places": None}, b"", [], [], [])
+        about["released"] = release["mark"]
+        return result
+
+    def read_again(self, one: Found, one_id: str) -> None:
+        """Put this file on the shelf as a person has just decided, and do nothing else."""
+        kept = (self.shelf.read_current() or self._current).get(VECTORS)
+        if self._encoder and self._current[VECTORS] != kept:  # All vectors would have to be made. An update does that.
+            self._encoder.close()
+            self._encoder, self._current[VECTORS] = None, kept
+        self._released = {}
+        self._read_decided({one_id: one}, always=True)
+        self._publish()
+        self._end()
+        if self.shelf.snapshot().by_meaning[1] <= _FEW:
+            self._finish_vectors()
+
+    def _read_decided(self, by_id: dict[str, Found], *, always: bool = False) -> None:
+        """Read files again that were released or taken back since this run began."""
+        self._publish()
+        now = self.shelf.read_current() or self._current
+        before, self._released = self._released, now.get("released", {})
+        chosen = [one_id for one_id in ({*before, *self._released} if not always else by_id) if one_id in by_id and one_id not in now["removed"]
+                  and (always or before.get(one_id, {}).get("mark") != self._release_of(one_id) and "ended" not in self._released.get(one_id, {}))]
+        if not chosen:
+            return
+        seen = self.shelf.snapshot()
+        numbers = {one_id: seen.find("id", one_id) for one_id in chosen}
+        jobs = [self._job(by_id[one_id], one_id, found[0], first=False) for one_id, found in numbers.items() if found]
+        self._read(jobs + self._list([(by_id[one_id], one_id) for one_id, found in numbers.items() if not found]))
 
     # Reading
 
@@ -596,7 +649,7 @@ class Builder:
     def _take(self, job: dict[str, Any], data: bytes) -> dict[str, Any] | None:
         """Keep a result. Gives the next job for a file of which only the first pages were read."""
         one, one_id, before = job["entry"]
-        result = unpack(data) if data else failed(f"file {one_id[:8]}", "the reader crashed on it")
+        result = self._let_through(one_id, unpack(data) if data else failed(f"file {one_id[:8]}", "the reader crashed on it"))
         about = result.about
         again = None
         if about["state"] in (PART, WAITING):
@@ -789,8 +842,9 @@ class Builder:
 
     def _take_pictures(self, files: OrderedDict[str, _Pictures], one: _Pictures, data: bytes) -> None:
         one.open = 0
-        result = unpack(data) if data else failed("", "")
-        about, facts = result.about, one.facts
+        facts = one.facts
+        result = self._let_through(facts["id"], unpack(data) if data else failed("", ""))
+        about = result.about
         if about["state"] not in (FAILED, WITHHELD) and about["sha256"] == facts["sha256"] and about["to_scan"]:
             one.add(scanning.pages_in(about["to_scan"]))  # A shelf of an older version didn't know these pages.
             if one.todo:
@@ -896,7 +950,9 @@ class Builder:
 
     def _judge(self, facts: dict[str, Any], result: str) -> None:
         state = facts["state"]
-        if state == WITHHELD and result != HELD:
+        if facts.get("released"):
+            state = WITHHELD  # What is stored isn't the text that was released, so the file is read again.
+        elif state == WITHHELD and result != HELD:
             facts["mtime"] = 0  # Its text was not kept, so the next look at the folder takes it for a changed file.
         elif state == WITHHELD or result == FINE:
             return
@@ -905,7 +961,9 @@ class Builder:
         self._stand_in(facts, state)
 
     def _stand_in(self, facts: dict[str, Any], state: str) -> None:
-        """Take a file out of every answer, with an entry without text in its place."""
+        """Take a file out of every answer, with an entry without text in its place. One that was released is held until it's read again."""
+        if facts.get("released"):
+            state = WITHHELD
         number = facts["number"]
         self._withdraw([number])
         kept = {name: facts[name] for name in ("id", "cite", "path", "title", "type", "day", "mtime", "size", "above")}
@@ -964,31 +1022,37 @@ class Builder:
                 if number not in self._withdrawn:
                     alive.subtract(size)
                     dead += size["passages"]
+            released = dict(now.get("released", {}))
+            for one_id, (mark, why) in self._ended.items():
+                if released.get(one_id, {}).get("mark") == mark:
+                    released[one_id] = {"ended": why, "at": _now()}
+            out = {facts["number"] for facts, _ in self._batch if facts["id"] in now["removed"]  # Or its release was taken back.
+                   or facts.get("released") != released.get(facts["id"], {}).get("mark") and facts.get("released")}
             late = [number for number in now["gone"] if number not in set(gone)]
             for facts, reading in self._batch:
                 size = {"passages": len(reading.passages) if reading else 0, "words": facts.get("words", 0)}
-                if facts["id"] in now["removed"]:
+                if facts["number"] in out:
                     late.append(facts["number"])
                     self._withdrawn.add(facts["number"])
-                if facts["id"] in now["removed"] or facts["number"] in replaced:
+                if facts["number"] in out or facts["number"] in replaced:
                     dead += size["passages"]
                 else:
                     alive.update(size)
             new = {
                 **metas, VECTORS: vectors, "build": self.shelf.build, "generation": now["generation"] + 1, "batches": batches,
                 "next_file": before["next_file"] + files, "next_row": before["next_row"] + rows,
-                "alive": dict(alive), "gone": late, "withdrawn": now["withdrawn"] + taken, "removed": now["removed"],
+                "alive": dict(alive), "gone": late, "withdrawn": now["withdrawn"] + taken, "removed": now["removed"], "released": released,
                 "changed": sorted(self._changed - self._withdrawn), "dead": dead,
                 "dead_since": now["dead_since"] or (time.time() if self._dead or dead else None),
                 "listing": now.get("listing", False), "scans": before.get("scans", ""), "edges_from": before.get("edges_from", 1),
                 "languages": before.get("languages", ""), "looked": before.get("looked", False),
                 "kinds": sorted({*before.get("kinds", []), *(kind for facts, _ in self._batch for kind in facts.get("pictures", {}).get("kinds", ()))}),
-                "run": {**self._run, "saved": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")},
+                "run": {**self._run, "saved": _now()},
             }
             self.shelf.swap(new)
             self.shelf.sweep()
         self._current = new
-        self._batch, self._replaced = [], []
+        self._batch, self._replaced, self._ended = [], [], {}
         self._new_rows = self._new_bytes = 0
         self._published = time.monotonic()
 
@@ -1000,7 +1064,7 @@ class Builder:
             seen = self.shelf.snapshot()
             shown = [number for number in numbers if number < now["next_file"] and number not in self._withdrawn | set(now["gone"])]
             if files := [facts for number in shown if (facts := seen.file(number))["rows"]]:
-                self.shelf.swap(_without(now, files))
+                self.shelf.swap(taken_out(now, files))
 
     def _drop(self, numbers: list[int]) -> None:
         if self._encoder:
@@ -1242,11 +1306,15 @@ def _readable(path: str) -> str:
     return os.fsencode(path).decode("utf-8", "replace")
 
 
+def _now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _size(facts: dict[str, Any]) -> dict[str, int]:
     return {"passages": facts["rows"], "words": facts.get("words", 0)}
 
 
-def _without(now: dict[str, Any], files: list[dict[str, Any]]) -> dict[str, Any]:
+def taken_out(now: dict[str, Any], files: list[dict[str, Any]]) -> dict[str, Any]:
     """The same state, but no answer uses these files any more."""
     alive = Counter(now["alive"])
     for facts in files:
@@ -1265,7 +1333,8 @@ def remove_file(shelf: Shelf, name: str) -> list[dict[str, Any]]:
         files = [seen.file(number) for number in numbers]
         if len({facts["id"] for facts in files}) == 1:
             facts = files[0]
-            shelf.swap({**_without(seen.current, files), "removed": {**seen.current["removed"], facts["id"]: [facts["size"], facts.get("sha256") or ""]}})
+            shelf.swap({**taken_out(seen.current, files), "removed": {**seen.current["removed"], facts["id"]: [facts["size"], facts.get("sha256") or ""]},
+                        "released": {one: kept for one, kept in seen.current.get("released", {}).items() if one != facts["id"]}})
             for path in (shelf.folder / SCANS).glob(f"{facts['id']}.*"):
                 path.unlink(missing_ok=True)
     return files

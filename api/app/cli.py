@@ -49,7 +49,16 @@ def _add(parser: argparse.ArgumentParser, param: Param, *, optional: bool) -> No
         type=int if param.kind == "integer" else str, metavar=None if param.choices else {"integer": "N", "date": "DAY"}.get(param.kind, "TEXT"))
 
 
-def _parser() -> argparse.ArgumentParser:
+def _for_people(argv: list[str]) -> dict[str, Command]:
+    """What only a person at a terminal can do. Anywhere else these commands don't exist, and nothing names them."""
+    if os.name == "nt" or "--json" in argv or "shelf" not in argv or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return {}
+    from .agent.at_terminal import COMMANDS as FOR_PEOPLE
+
+    return FOR_PEOPLE
+
+
+def _parser(for_people: dict[str, Command]) -> argparse.ArgumentParser:
     codes = "\n".join(f"  {code}  {meaning}" for code, meaning in EXIT_CODES.items())
     names = "\n".join(f"  {command.name:<8}{command.summary}" for command in COMMANDS.values())
     parser = _Parser(
@@ -79,9 +88,9 @@ def _parser() -> argparse.ArgumentParser:
     _add_shared(server)
     shelf = commands.add_parser("shelf", description="Make shelves for large collections, and keep them up to date.",
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
-                                epilog="\n".join(f"  {name:<12} {command.summary}" for name, command in SHELF_COMMANDS.items()))
+                                epilog="\n".join(f"  {name:<12} {command.summary}" for name, command in {**SHELF_COMMANDS, **for_people}.items()))
     actions = shelf.add_subparsers(dest="action", metavar="ACTION", required=True, parser_class=_Parser, help=argparse.SUPPRESS)
-    for name, command in SHELF_COMMANDS.items():
+    for name, command in {**SHELF_COMMANDS, **for_people}.items():
         one = actions.add_parser(name, description=f"{command.summary}\n\n{command.help}", epilog=f"Example:\n  {command.example}",
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
         for param in command.params:
@@ -160,7 +169,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     as_json = "--json" in argv or "--text" not in argv and not sys.stdout.isatty()
     try:
-        options = _parser().parse_args(_with_values(argv))
+        for_people = _for_people(argv)
+        options = _parser(for_people).parse_args(_with_values(argv))
     except _WrongUse as wrong:
         named = next((word for word in argv if word in COMMANDS), "")
         example = COMMANDS[named or "search"].example
@@ -179,8 +189,16 @@ def main(argv: list[str] | None = None) -> int:
 
             if options.data_dir:
                 set_active_data_dir(data_dir)  # Darkline is in it.
+            if options.action in for_people:
+                from .agent.at_terminal import run as decide
+
+                return decide(options.action, _arguments(for_people[options.action], options), data_dir)
             code, body = run(options.action, _arguments(SHELF_COMMANDS[options.action], options), data_dir, _say)
             _write(body, as_json)
+            if for_people and options.action == "status":
+                for one in json.loads(body).get("shelves", []):
+                    if one["withheld"]:
+                        _say(f"To look at the files that {one['name']} holds back: jr-autorag shelf held \"{one['name']}\"")
             return code
         client: Client | ShelfLayer = Client(data_dir, _say)
         if shelves:

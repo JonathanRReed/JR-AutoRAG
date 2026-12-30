@@ -22,6 +22,7 @@ import time
 import zlib
 from collections import Counter
 from collections.abc import Iterable, Iterator
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -30,7 +31,9 @@ from ..core.contextual_enrichment import ContextualEnricher
 from ..core.pdf_pages import FULL_PAGE_CHARACTERS, LARGE_PICTURE_PIXELS, PdfPage, is_garbled, page_ranges, \
     readable_characters, tidy_text_layers
 from ..core.pii_detector import mask_texts
+from ..core.screening_findings import collected
 from ..core.words import words
+from . import findings
 from .misread import as_meant, beside, mask_misread
 from .scanning import MOST_PAGES, PAGE_SECONDS, SLOW, Line, Seen, kept, read_page, why
 
@@ -363,10 +366,12 @@ def _screened(text: str, name: str, others: Iterable[str], markdown: bool) -> tu
     return found.text, len(found.guard_runs[0]), held
 
 
-def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False, pictures: dict[int, Seen] | None = None) -> Reading:
+def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False, pictures: dict[int, Seen] | None = None,
+         released: bool = False, look: bool = False) -> Reading:
     """``name`` is the path below the folder. With ``first``, only the first pages of a PDF, without reading the rest of the file.
 
-    ``pictures``: what is known of the pictures of its pages.
+    ``pictures``: what is known of the pictures of its pages. ``released``: a person has released the file. Then a text that is held back
+    comes with all that was found in it, and the caller decides whether the release holds for that. ``look``: only what a person is shown.
     """
     _no_link(path)
     if path.stat().st_size > LARGEST_FILE:
@@ -381,9 +386,19 @@ def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False,
     _allow_more_time(len(text))
     markdown = kind in MARKDOWN
     title, sheets = " ".join(pages.title.split())[:500], [part for part, *_ in spans if isinstance(part, str)]
-    checked, phrases, flagged = _screened(text, name, [title, *sheets, *pages.labels.values(), *pages.left_out], markdown)
+    beside = [title, *sheets, *pages.labels.values(), *pages.left_out]
+    with collected() if released or look else nullcontext([]) as found:
+        checked, phrases, flagged = _screened(text, name, beside, markdown)
     phrases += sum(one.phrases for _, one in pages.seen.values())
-    flagged = flagged or any(one.held for one in (pictures or {}).values())
+    held_pages = {number for number, one in (pictures or {}).items() if one.held}
+    flagged = flagged or bool(held_pages)
+    if flagged and (released or look):
+        whole, at = findings.whole(name, text, beside)
+        about["found"] = findings.places(whole, found, [
+            (at + start + (pages.seen[page][0] if page in pages.seen else 0), at + end) for page, start, end in spans if page in held_pages])
+        about["found"]["unknown"] += len(held_pages - {page for page, *_ in spans})
+        if look:
+            about["blocks"] = findings.blocks(mask_texts(whole)[0] if redact else whole, about["found"]["places"])
     if checked != text:  # Every place behind a phrase that was taken out has moved.
         text, spans, sheets = checked, [], []
     names = [name, title, *sheets, *pages.labels.values(), *pages.left_out]
@@ -398,7 +413,7 @@ def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False,
     if complete and not about["sha256"]:
         about["sha256"] = sha256_of(path)
     about |= {
-        "state": WITHHELD if flagged else READY if text.strip() else SCAN if pages.unread else EMPTY,
+        "state": WITHHELD if flagged and not released else READY if text.strip() else SCAN if pages.unread else EMPTY,
         "places": [pages.kind, spans, labels] if pages.kind and spans else None, "pages": pages.total,
         "unread": page_ranges(pages.unread), "unread_pages": len(pages.unread), "engine": pages.engine, "phrases": phrases,
         "to_scan": page_ranges(pages.to_scan), "to_scan_pages": len(pages.to_scan), "scanned_pages": len(pages.seen),
@@ -556,10 +571,23 @@ def failed(name: str, reason: str) -> Reading:
 
 
 def _read_file(job: dict[str, Any]) -> bytes:
+    return b"".join(pack(_reading(job)))
+
+
+def _look_closely(job: dict[str, Any]) -> bytes:
+    """What a person is shown of a file that is held back."""
+    from ..core.source_screening import screening_rules
+
+    about = _reading(job).about
+    return json.dumps({"rules": screening_rules(), **{name: about.get(name) for name in ("state", "reason", "sha256", "to_scan", "phrases", "found", "blocks")}}).encode()
+
+
+def _reading(job: dict[str, Any]) -> Reading:
     name, path = job["name"], Path(os.fsdecode(bytes.fromhex(job["path"])))
     try:
         pictures = kept(Path(job["pictures"])) if "pictures" in job else None
-        reading = read(path, name, job["type"], redact=job["redact"], first=job["first"], pictures=pictures)
+        reading = read(path, name, job["type"], redact=job["redact"], first=job["first"], pictures=pictures,
+                       released=job.get("released", False), look=job["do"] == "look")
     except CantRead as error:
         reading = failed(name, str(error))
     except OutOfTime:
@@ -577,7 +605,7 @@ def _read_file(job: dict[str, Any]) -> bytes:
     signal.alarm(0)
     if reading.about["state"] == FAILED and job["redact"]:
         reading.about["name"] = mask_texts(name)[0]
-    return b"".join(pack(reading))
+    return reading
 
 
 def _read_picture(job: dict[str, Any]) -> bytes:
@@ -645,7 +673,7 @@ def _mask_again(job: dict[str, Any]) -> bytes:
 
 
 _WORK = {"screen": _screen_again, "mask": _mask_again, "read": _read_file, "names": _look_at_names, "words": _words_again, "scan": _read_picture,
-         "little": _have_little_text}
+         "little": _have_little_text, "look": _look_closely}
 
 
 def _seconds(job: dict[str, Any]) -> int:
