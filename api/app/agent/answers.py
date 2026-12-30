@@ -15,6 +15,7 @@ from .citations import Citation, Seal, looks_like_one, version_name
 from .contract import (
     BAD_INPUT,
     FOUND,
+    FROM_PICTURE,
     NO_ACCESS,
     NOTHING,
     QUOTE_NOTE,
@@ -239,7 +240,7 @@ class Answers(ABC):
             now = {**self._source(view), **self._look(view, pair.quote, 0, len(view.text))}
             return {"status": status, "found": False, **base, "now": now, **same}
         looked = self._look(view, pair.quote, citation.start, citation.end)
-        return {"status": (status := looked.pop("status")), "found": status in ("exact", "same_words"), **base, **self._source(view), **looked}
+        return {"status": (status := looked.pop("status")), "found": status in ("exact", "same_words", FROM_PICTURE), **base, **self._source(view), **looked}
 
     def _look(self, view: View, quote: str, start: int, end: int) -> dict[str, Any]:
         """Whether the quote stands between these places, else where it stands, else what stands there."""
@@ -260,7 +261,10 @@ class Answers(ABC):
                 status = "same_words" if status == "exact" else status
             different = {"differences": match.differences} if match.differences else {}
             text = {"text": view.text[match.start:match.end]} if different else {}
-            return {"status": status, **different, "actual": {**self._at(view, match.start, match.end), **text}}
+            actual = self._at(view, match.start, match.end)
+            if actual.get("scanned") and status != "elsewhere":
+                status = FROM_PICTURE
+            return {"status": status, **different, "actual": {**actual, **text}}
         close = nearest(quote, view.text, view.folded, start)
         if close is None:
             return {"status": "not_found", "nearest": None}
