@@ -258,7 +258,7 @@ def unread(shelves: list[Snapshot], chosen: list[Which], asked: list[str], state
         held = set(words(f"{facts['path']} {facts['title']}"))
         share = math.fsum(weight for word, weight in weights.items() if word in held)
         if 2 * share > math.fsum(weights.values()):
-            found.append((-round(share, 6), key(facts["path"]), place, facts))
+            found.append((-round(share, 6), upwards(facts["path"]), place, facts))
     found.sort(key=lambda one: one[:3])
     return [(place, facts) for *_, place, facts in found[:most]]
 
@@ -286,14 +286,19 @@ def rank(found: list[Candidate], asked: list[str]) -> list[Ranked]:
     return sorted(ranked, key=_order)
 
 
+def upwards(path: str) -> list[str]:
+    """What is equally good comes in the order of the file names, then of the folders above them. So it doesn't matter in which folder a shelf begins."""
+    return key(path).split("/")[::-1]
+
+
 def _order(one: Ranked) -> tuple[Any, ...]:
-    """The best score first. What scores the same comes in the order of the paths, so that it never changes."""
+    """The best score first, then as ``upwards`` says, so that it never changes."""
     return *_files_in_order(one), one.candidate.passage.start
 
 
 def _files_in_order(one: Ranked) -> tuple[Any, ...]:
     """The same, but passages of one file that score the same stay as they were: the one that fits best is ahead."""
-    return -round(one.score, 6), key(one.candidate.facts["path"]), one.candidate.shelf
+    return -round(one.score, 6), upwards(one.candidate.facts["path"]), one.candidate.shelf
 
 
 def joined(shelves: list[Snapshot], by_words: list[Ranked], near: list[Any]) -> list[Ranked]:
@@ -324,7 +329,7 @@ def joined(shelves: list[Snapshot], by_words: list[Ranked], near: list[Any]) -> 
         if (one.shelf, one.number) not in facts:
             facts[one.shelf, one.number] = shelves[one.shelf].file(one.number)
     files = set()
-    for one in sorted(near, key=lambda one: (-one.alike, key(facts[one.shelf, one.number]["path"]), one.shelf, one.row)):
+    for one in sorted(near, key=lambda one: (-one.alike, upwards(facts[one.shelf, one.number]["path"]), one.shelf, one.row)):
         file, place = (one.shelf, one.number), (one.shelf, one.row)
         if place not in held:
             held[place] = Candidate(one.shelf, one.number, one.row, 0.0, facts[file], *shelves[one.shelf].passage(one.row, one.number), [])

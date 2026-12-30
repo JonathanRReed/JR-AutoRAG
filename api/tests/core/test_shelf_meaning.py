@@ -275,6 +275,23 @@ def test_one_shelf_or_two_with_more_equal_files_than_are_looked_at(shelf, tmp_pa
     assert found[0] == found[1] == [f"a{number}.txt" for number in range(8)]
 
 
+@pytest.mark.parametrize("profile", PROFILES)
+def test_one_shelf_or_one_for_each_folder_in_it(shelf, tmp_path, profile):
+    """Many of these files fit equally well. Their order may not depend on the folder in which a shelf begins."""
+    pick = random.Random(4)
+    for number in range(60):
+        text = pick.choice(("The salary of employees.", "The salary of employees is due.", "Dogs play. Employees watch."))
+        write(tmp_path / "all" / "abc"[number % 3], **{f"{pick.randrange(100):02}__f{pick.randrange(100):02} {number}_txt": text})
+    whole = ShelfAgent(tmp_path / "whole")
+    whole.add(tmp_path / "all")
+    for folder_ in "abc":
+        shelf.add(tmp_path / "all" / folder_)
+    for question in ("wages of employees", "salary due", "dogs"):
+        apart, together = (one.ask("search", question=question, profile=profile, **ALL)["results"] for one in (shelf, whole))
+        assert len(together) >= 10
+        assert [(hit["score"], hit["score_parts"], hit["path"]) for hit in apart] == [(hit["score"], hit["score_parts"], hit["path"][2:]) for hit in together], question
+
+
 def test_a_shelf_with_vectors_beside_one_without(shelf, tmp_path, have):
     shelf.add(shelf.files)
     have()
