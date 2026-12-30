@@ -628,6 +628,16 @@ def test_a_line_that_says_something_else_is_no_repetition(read, new):
     assert (misread.beside(seen, "The tenant is liable for repairs.").text == read) == new
 
 
+@pytest.mark.parametrize(("typed", "read"), [
+    ("100 dollars", "-100 dollars"), ("100 dollars", "(100) dollars"), ("1,000 dollars", "10.00 dollars"), ("$1,000", "$1.000"), ("5 percent", "5% percent"),
+    ("$500", "€500"), ("1.5 dollars", "15 dollars"), ("3/4 dollars", "34 dollars"), ("-100 dollars", "100 dollars")])
+def test_another_sign_or_separator_is_another_number(typed, read):
+    for number, new in ((read, True), (typed, False)):
+        line = f"The balance is {number}."
+        seen = scanning.Seen(line, 0.9, [scanning.Line(0, 0, 0, 9, 9, 90)], reader="tesseract")
+        assert (misread.beside(seen, f"The balance is {typed}. It is due now.").text == line) == new
+
+
 def damaged():
     """A page whose picture nobody can unpack."""
     writer = PdfWriter(clone_from=PdfReader(io.BytesIO(scanned(OFFICE))))

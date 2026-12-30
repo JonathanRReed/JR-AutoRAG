@@ -13,6 +13,8 @@ from .scanning import Line, Seen
 
 
 _WORD = re.compile(r"[^\W_]+")
+# A number with all that belongs to it: -100 is not 100, and 1,000 is not 10.00.
+_PART = re.compile(r"[-+(]*[$€£¥]?[-+]?\d(?:[\d.,:;/'-]*\d)?[%)]*|[^\W_]+")
 _SHORT_PAGE = 600  # In letters. On a longer one, a line has to be the same to the letter.
 _ALIKE = 0.85
 _WORD_ALIKE = 0.75
@@ -21,7 +23,7 @@ _WORD_ALIKE = 0.75
 class _Typed:
     def __init__(self, text: str) -> None:
         self.letters, starts, self._ends = "", [], set()
-        self._words = _WORD.findall(text.casefold())
+        self._words = _words_and_numbers(text)
         for word in self._words:
             starts.append(len(self.letters))
             self.letters += word
@@ -29,11 +31,11 @@ class _Typed:
         self._starts = dict.fromkeys(starts)
 
     def holds(self, line: str) -> bool:
-        """Whether these words stand together there. Letters can be misread, digits can't: another number is something new.
+        """Whether these words stand together there. Letters can be misread, but another number is something new.
 
         Nor is a word more or less a misreading. With "not" in it, a line says the opposite.
         """
-        read = _WORD.findall(line.casefold())
+        read = _words_and_numbers(line)
         wanted = "".join(read)
         at = self.letters.find(wanted)
         while at >= 0:
@@ -46,11 +48,15 @@ class _Typed:
         return any(all(map(_misread, row, read)) and SequenceMatcher(None, "".join(row), wanted, autojunk=False).ratio() >= _ALIKE for row in rows)
 
 
+def _words_and_numbers(text: str) -> list[str]:
+    return _PART.findall(re.sub("[\u2010-\u2015\u2212]", "-", text.casefold()).replace("\u2019", "'"))
+
+
 def _misread(typed: str, read: str) -> bool:
     """Whether this can be the same word with a letter or two taken for others. Short words are too much alike for that."""
     if typed == read:
         return True
-    return (min(len(typed), len(read)) >= 4 and abs(len(typed) - len(read)) <= 1 and re.sub(r"\D", "", typed) == re.sub(r"\D", "", read)
+    return (min(len(typed), len(read)) >= 4 and abs(len(typed) - len(read)) <= 1 and typed.isalpha() and read.isalpha()
             and SequenceMatcher(None, typed, read, autojunk=False).ratio() >= _WORD_ALIKE)
 
 
