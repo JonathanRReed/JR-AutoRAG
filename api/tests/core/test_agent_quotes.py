@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 from agent_index import agent, folder, no_network, shelf_agent  # noqa: F401
 from scanned_files import reader, write_scan  # noqa: F401
+from test_pdf_pages import pdf
+from test_scan_reader import TEXT, tesseract  # noqa: F401
 
 from app.agent.contract import FROM_PICTURE
 
@@ -89,3 +91,16 @@ def test_what_cite_gives_out_passes_verify(either, cite_whole):
             for style in ("plain", "markdown"):
                 assert either.ask("verify", answer=f'"{quote}" {lines[style]}')["all_found"], lines[style]
                 assert either.ask("verify", answer=f'It says "{quote}".[^1]\n\n[^1]: {lines[style]}')["all_found"], lines[style]
+
+
+def test_the_app_does_not_call_a_quote_from_a_scan_exact(agent, tesseract, tmp_path):  # noqa: F811
+    folder = tmp_path / "scans"  # noqa: F811
+    folder.mkdir()
+    (folder / "old lease.pdf").write_bytes(pdf(("typed", "The harbour office opens at nine every day. " * 12), ("scan", "The reader sees something else")))
+    agent.ask("index", paths=[str(folder)])
+    quote = " ".join(TEXT.split()[:4])
+    hit = agent.ask("find", words=quote, document="old lease.pdf")["results"][0]
+    assert (hit["page"], hit["scanned"]) == (2, True)
+    assert agent.ask("verify", citation=hit["citation"], quote=quote)["checks"][0]["status"] == FROM_PICTURE
+    typed = agent.ask("find", words="opens at nine", document="old lease.pdf")["results"][0]
+    assert agent.ask("verify", citation=typed["citation"], quote="opens at nine")["checks"][0]["status"] == "exact"

@@ -1,6 +1,7 @@
 """The words of a page that is a picture. The page is drawn, and Tesseract reads the picture.
 
-Of the readers that were compared on 100 scanned pages of public files, it found the most right words in an hour of a processor.
+On 100 scanned pages of public files, no other reader that was compared gave more right words in an hour of a processor. The one that gave
+as many found fewer of the words and got more of them wrong.
 """
 
 from __future__ import annotations

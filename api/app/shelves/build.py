@@ -233,7 +233,7 @@ def name_entry(number: int, facts: dict[str, Any]) -> tantivy.Document:
     for field in ("id", "cite", "state", "type"):
         entry.add_text(field, facts[field])
     entry.add_text("path", key(facts["path"]))
-    if pages_to_scan(facts):
+    if pages_to_scan(facts) and facts["state"] not in (WITHHELD, FAILED):
         entry.add_text("scanned", "yes")
     elif facts.get("unread_pages"):
         entry.add_text("scanned", "lost")
