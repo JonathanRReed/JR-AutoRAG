@@ -30,7 +30,7 @@ from ..core.source_screening import screening_rules
 from ..core.words import words
 from ..agent.contract import without_controls
 from . import models, scanning
-from .reading import AGAIN, FAILED, FINE, HELD, MARKDOWN, PART, READY, SCAN, TYPES, WAITING, WITHHELD, Reading, failed, sha256_of, unpack, worth_another_try
+from .reading import AGAIN, EMPTY, FAILED, FINE, HELD, MARKDOWN, PART, READY, SCAN, TYPES, WAITING, WITHHELD, Reading, failed, sha256_of, unpack, worth_another_try
 from .store import NAMES, SCANS, SCHEMAS, VECTORS, WORDS, Files, Shelf, ShelfError, Snapshot, Words, files_of, key, link, pages_to_scan, rules_of, write_batch
 
 if TYPE_CHECKING:
@@ -45,13 +45,14 @@ _FIRST_BATCH = 2.0  # As you go: something to search within seconds.
 _NAMES_AT_ONCE = 2000
 _FILES_AT_ONCE = 10_000
 _LONG = 1_000_000
+_MOST_VERSIONS = 5  # Of a text that citations are still good for.
 _FAILED_ON_END = 20  # So many pages that can't be read, and the others of that file are left out as well.
 _EXCERPTS_IN_A_BATCH = 200_000  # Each takes 0.8 KB of memory until it's on the shelf.
 _CLEAN_ABOVE = 0.1  # An update rewrites what is left of old batches when this share of the text on the shelf is of no use any more.
 _CLEAN_AFTER = 86_400.0  # Or when something was removed longer ago than this.
 _EMPTY = {"generation": 0, "words": None, "names": None, "batches": [], "next_file": 1, "next_row": 0,
           "vectors": None,
-          "scans": False,  # Whether pages that are pictures are to be read.
+          "scans": "",  # The way in which pages that are pictures are to be read, if they are.
           "edges_from": 0,  # The first file whose words around the ends of its passages have to be indexed again. 0: none.
           "alive": {"passages": 0, "words": 0},  # What answers are made of, so that no score depends on a file that is gone.
           "gone": [],  # Files that no answer may use, although the index still holds them.
@@ -239,6 +240,8 @@ def name_entry(number: int, facts: dict[str, Any]) -> tantivy.Document:
         entry.add_text("scanned", "lost")
     if facts.get("scanned_pages"):
         entry.add_text("scanned", "read")
+    if facts.get("quick_pages") and facts["state"] not in (WITHHELD, FAILED):
+        entry.add_text("scanned", "quick")
     if facts.get("left_out"):
         entry.add_text("scanned", "part")
     called = {key(name) for name in (PurePosixPath(facts["path"]).name, facts["title"]) if name}
@@ -260,35 +263,39 @@ def word_entries(facts: dict[str, Any], number: int, first_row: int, held: list[
         yield entry
 
 
-_NOT_STORED = ("name", "places", "headings", "scans", "hash_headings", "phrases")
+_NOT_STORED = ("name", "places", "headings", "scans", "readers", "hash_headings", "phrases")
 
 
 class _Pictures:
     """A file whose pages are being read from their pictures. What was read is kept in ``path`` until the file is complete."""
 
-    def __init__(self, facts: dict[str, Any], one: Found, path: Path) -> None:
-        self.facts, self.one, self.path = facts, one, path
-        self.done = set(scanning.kept(path))
+    def __init__(self, facts: dict[str, Any], one: Found, path: Path, pages: list[int], *, careful: bool) -> None:
+        self.facts, self.one, self.path, self.careful = facts, one, path, careful
+        self.done = {number for number, seen in scanning.kept(path).items() if seen.careful or not careful}
         self.begun = self.removed = False
         self.todo: deque[int] = deque()
         self.open = self.failed_on_end = 0
-        self.add(scanning.pages_in(pages_to_scan(facts)))
+        self.add(pages)
 
     def add(self, pages: Iterable[int]) -> None:
         self.todo.extend(number for number in pages if number not in self.done)
 
-    def begin(self) -> None:
-        """What a run that broke off wrote last can be half a line."""
+    def begin(self, before: dict[int, scanning.Seen]) -> None:
+        """What a run that broke off wrote last can be half a line. ``before`` stays for the pages that are not read again."""
         self.begun = True
         with open(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600), "r+b") as file:
             file.truncate(file.read().rfind(b"\n") + 1)
+        have = scanning.kept(self.path)
+        with self.path.open("a", encoding="utf-8") as file:
+            file.writelines(json.dumps([number, seen]) + "\n" for number, seen in before.items() if number not in have)
 
     def keep(self, number: int, data: bytes) -> None:
-        """Nothing stands for a page that can't be read. Without its place on the disk, the file was removed from the shelf."""
+        """Without its place on the disk, the file was removed from the shelf."""
         try:
-            seen = scanning.seen_of(json.loads(data)) if data else None
+            seen = scanning.seen_of(json.loads(data))
         except (ValueError, TypeError):
-            seen = None
+            seen = scanning.Seen(failed=True)
+        seen = seen._replace(careful=self.careful)
         self.done.add(number)
         try:
             with open(os.open(self.path, os.O_WRONLY | os.O_APPEND), "a", encoding="utf-8") as file:
@@ -296,7 +303,7 @@ class _Pictures:
         except FileNotFoundError:
             self.removed = True
             self.todo.clear()
-        self.failed_on_end = 0 if seen else self.failed_on_end + 1
+        self.failed_on_end = self.failed_on_end + 1 if seen.failed else 0
         if self.failed_on_end >= _FAILED_ON_END:
             while self.todo:
                 self.failed_on_end = 0
@@ -306,8 +313,8 @@ class _Pictures:
 class Builder:
     """The one process that may change the shelf. ``remove_file`` works beside it."""
 
-    def __init__(self, shelf: Shelf, *, readers: int = 0, as_you_go: bool = False, scans: bool | None = None, say: Say = lambda _: None) -> None:
-        """``scans``: read pages that are pictures, or don't. Without it that stays as it was."""
+    def __init__(self, shelf: Shelf, *, readers: int = 0, as_you_go: bool = False, scans: str | None = None, say: Say = lambda _: None) -> None:
+        """``scans``: the way to read pages that are pictures, or an empty text for not at all. Without it that stays as it was."""
         self.shelf, self._say, self._as_you_go, self._scans = shelf, say, as_you_go, scans
         self._count = readers or os.cpu_count() or 1
         self._lock = shelf.builder_lock()
@@ -447,7 +454,7 @@ class Builder:
         """Say whether files may be missing from the list. The results stay as they are, and so do their cursors."""
         with self.shelf.publish_lock():
             if now := self.shelf.read_current():
-                self.shelf.swap({**now, "listing": listing, "scans": self._current.get("scans", False)})
+                self.shelf.swap({**now, "listing": listing, "scans": self._current.get("scans", "")})
 
     def _was_removed(self, one: Found) -> bool:
         """Whether this is a file that was taken out by hand, under another name. One that can't be read now stays out as well."""
@@ -579,7 +586,9 @@ class Builder:
         facts["left_out"] = [without_controls(note) for note in about.get("left_out", [])]
         facts["words"] = sum(len(one.split()) for one in result.words)
         scans = {int(page): [scanning.Line(*map(int, line)) for line in lines] for page, lines in (about.get("scans") or {}).items()}
-        facts["more"] = {"places": about.get("places"), "headings": about.get("headings"), "scans": scans}
+        readers = {int(page): [str(reader), bool(careful), int(sure)] for page, (reader, careful, sure) in (about.get("readers") or {}).items()}
+        facts["quick_pages"] = sum(not careful for _, careful, _ in readers.values())
+        facts["more"] = {"places": about.get("places"), "headings": about.get("headings"), "scans": scans, "readers": readers}
         return facts
 
     def _was_part(self, number: int, result: Reading) -> list[Any] | None:
@@ -600,16 +609,27 @@ class Builder:
     # Pages that are pictures
 
     def _read_pictures(self, by_id: dict[str, Found]) -> None:
-        """Read them when all else is done. A file gets its new text when all its pages are read, those with the fewest pages first."""
+        """Read them when all else is done. A file gets its new text when all its pages are read, those with the fewest pages first.
+
+        The careful way goes on with the pages that were read quickly before. First come those that Tesseract wasn't sure of.
+        """
         folder = self.shelf.folder / SCANS
-        files = self._with_pictures(by_id, folder) if self._current.get("scans") else OrderedDict()
-        if files and (problem := scanning.problem()):
+        way = self._current.get("scans", "")
+        files = self._with_pictures(by_id, folder, scanning.UNSURE) if way else OrderedDict()
+        rest = way == scanning.CAREFUL and bool(self.shelf.snapshot().find("scanned", "quick"))
+        if (files or rest) and (problem := scanning.problem(way)):
             self._say(f"Pages that are pictures were not read. {problem}")
             return
         for path in {*folder.glob("*")} - {one.path for one in files.values()}:  # Of files that have changed or are gone.
             path.unlink()
-        if not files:
-            return
+        if files:
+            self._read_these(files, way)
+        if rest and (files := self._with_pictures(by_id, folder, 2.0)):
+            self._read_these(files, way)
+
+    def _read_these(self, files: OrderedDict[str, _Pictures], way: str) -> None:
+        self._say(f"Reading pages that are pictures, {'carefully with Darkline' if way == scanning.CAREFUL else 'quickly with Tesseract'} ...")
+        self._careful = scanning.careful_tools() if way == scanning.CAREFUL else None
         self._wanted.mkdir(exist_ok=True, mode=0o700)
         self._current = self.shelf.read_current() or self._current
         self._set_up()
@@ -626,7 +646,7 @@ class Builder:
                     one.open -= 1
                     one.keep(job["page"], data)
                     done += 1
-                    self._run["page_seconds"] = round((time.monotonic() - began) / done, 4)
+                    self._run["page_seconds"] = {**(self._run.get("page_seconds") or {}), way: round((time.monotonic() - began) / done, 4)}
                 else:
                     self._take_pictures(files, one, data)
                 self._next_step(files, one)
@@ -643,14 +663,44 @@ class Builder:
                 self._say(f"{sum(len(one.todo) + one.open for one in files.values())} pages are still to be read from their pictures.")
         self._finish()
 
-    def _with_pictures(self, by_id: dict[str, Found], folder: Path) -> OrderedDict[str, _Pictures]:
+    def _with_pictures(self, by_id: dict[str, Found], folder: Path, sure: float) -> OrderedDict[str, _Pictures]:
+        """The files with pages to read, among them those that Tesseract read and was less sure of than this, if the careful way is taken."""
         seen = self.shelf.snapshot()
-        numbers = [number for number in seen.find("scanned", "yes") if number not in seen.changed]
-        found = [facts for facts in map(seen.file, numbers) if facts["state"] in (READY, SCAN) and facts["id"] in by_id]
-        found.sort(key=lambda facts: (len(scanning.pages_in(pages_to_scan(facts))), -facts["mtime"], facts["number"]))
+        careful = self._current.get("scans") == scanning.CAREFUL
+        numbers = [number for number in seen.find("scanned", ["yes", "quick"] if careful else "yes") if number not in seen.changed]
         folder.mkdir(exist_ok=True, mode=0o700)
-        return OrderedDict((facts["id"], _Pictures(facts, by_id[facts["id"]], folder / f"{facts['id']}.{facts['mtime']}.{facts['size']}"))
-                           for facts in found)
+        found = []
+        for facts in map(seen.file, numbers):
+            if facts["state"] not in (READY, SCAN, EMPTY) or facts["id"] not in by_id:
+                continue
+            new = scanning.pages_in(pages_to_scan(facts))
+            readers = seen.batch_of(facts["number"]).more(facts["number"], "readers") if careful and facts.get("quick_pages") else {}
+            again = sorted((certainty, int(page)) for page, (_, was_careful, certainty) in readers.items() if not was_careful and certainty < 100 * sure)
+            if not new and not again:
+                continue
+            path = folder / f"{facts['id']}.{facts['mtime']}.{facts['size']}"
+            order = (0, len(new)) if new else (1, again[0][0]), -facts["mtime"], facts["number"]
+            found.append((order, _Pictures(facts, by_id[facts["id"]], path, [*new, *(page for _, page in again)], careful=careful)))
+        found.sort(key=lambda one: one[0])
+        return OrderedDict((one.facts["id"], one) for _, one in found)
+
+    def _pages_before(self, facts: dict[str, Any]) -> dict[int, scanning.Seen]:
+        """What was read from the pictures of a file, as it stands on the shelf. Nothing when it isn't known where: then all are read again."""
+        if "quick_pages" not in facts:
+            return {}
+        seen, number = self.shelf.snapshot(), facts["number"]
+        batch = seen.batch_of(number)
+        readers, lines, failed = batch.more(number, "readers") or {}, batch.more(number, "scans") or {}, set(scanning.pages_in(facts["unread"]))
+        if facts.get("scanned_pages") and not lines:
+            return {}
+        _, spans, _ = batch.more(number, "places") or ("", [], {})
+        text = seen.text(number) if lines else ""
+        texts = {page: text[start:end] for page, start, end in spans if str(page) in lines}
+        found = {}
+        for page, (reader, careful, sure) in ((int(page), one) for page, one in readers.items()):
+            found[page] = scanning.Seen(texts.get(page, ""), sure / 100, [scanning.Line(*line) for line in lines.get(str(page), [])],
+                                        int(facts["filtered"]), False, reader, careful, page in failed)
+        return found
 
     def _next_page(self, files: OrderedDict[str, _Pictures]) -> dict[str, Any] | None:
         while one := next((one for one in files.values() if one.todo), None):
@@ -658,9 +708,10 @@ class Builder:
                 if one.facts["id"] in (self.shelf.read_current() or self._current)["removed"]:
                     del files[one.facts["id"]]
                     continue
-                one.begin()
+                one.begin(self._pages_before(one.facts))
             one.open += 1
-            return {**self._job(one.one, one.facts["id"], one.facts["number"], first=False), "do": "scan", "page": one.todo.popleft(), "entry": one}
+            return {**self._job(one.one, one.facts["id"], one.facts["number"], first=False), "do": "scan", "page": one.todo.popleft(),
+                    "careful": self._careful, "entry": one}
         return None
 
     def _next_step(self, files: OrderedDict[str, _Pictures], one: _Pictures) -> None:
@@ -712,9 +763,11 @@ class Builder:
             else:
                 runs.append([start, end - start, first])
         found = [[facts["text_sha256"], runs]]
-        if facts.get("part"):
-            version, length = facts["part"]
-            found.append([version, [[start, min(size, length - start), to] for start, size, to in runs if start < length]])
+        part = [[facts["part"][0], [[0, facts["part"][1], 0]]]] if facts.get("part") else []
+        for version, parts in (seen.batch_of(facts["number"]).more(facts["number"], "earlier") or part)[:_MOST_VERSIONS]:
+            both = [(start, to, max(to, first), min(to + length, first + size), first, now)
+                    for start, length, to in parts for first, size, now in runs]
+            found.append([version, [[start + low - to, high - low, now + low - first] for start, to, low, high, first, now in both if low < high]])
         return found
 
     # Rules that have changed. Few files have to be read again for that.
@@ -864,7 +917,7 @@ class Builder:
                 "alive": dict(alive), "gone": late, "withdrawn": now["withdrawn"] + taken, "removed": now["removed"],
                 "changed": sorted(self._changed - self._withdrawn), "dead": dead,
                 "dead_since": now["dead_since"] or (time.time() if self._dead or dead else None),
-                "listing": now.get("listing", False), "scans": before.get("scans", False), "edges_from": before.get("edges_from", 1),
+                "listing": now.get("listing", False), "scans": before.get("scans", ""), "edges_from": before.get("edges_from", 1),
                 "run": {**self._run, "saved": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")},
             }
             self.shelf.swap(new)

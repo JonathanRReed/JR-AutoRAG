@@ -131,7 +131,7 @@ def _looks_broken(text: str) -> bool:
     return len(found) >= _BROKEN_WORDS and odd > _BROKEN_SHARE * len(found)
 
 
-def _pdf(path: Path, content: bytes | None, first: bool, pictures: dict[int, Seen | None]) -> _Pages:
+def _pdf(path: Path, content: bytes | None, first: bool, pictures: dict[int, Seen]) -> _Pages:
     import pypdfium2 as pdfium
 
     pages: list[PdfPage] = []
@@ -188,7 +188,7 @@ def _pdf(path: Path, content: bytes | None, first: bool, pictures: dict[int, See
     for page in pages:
         if (one := pictures.get(page.number)) and _better(one, page.text, broken=poor.get(page.number, False)):
             page.text, seen[page.number] = one.text, one
-    unread = sorted(number for number in set(scans) if pictures.get(number) is None)
+    unread = sorted(number for number in set(scans) if number not in pictures or pictures[number].failed)
     to_scan = sorted({*scans, *poor} - {*pictures})[:MOST_PAGES - len(pictures)]
     return _Pages("page", [(page.number, page.text) for page in pages], title, labels, unread, to_scan, seen, total, engine)
 
@@ -196,7 +196,7 @@ def _pdf(path: Path, content: bytes | None, first: bool, pictures: dict[int, See
 def _better(seen: Seen, typed: str, *, broken: bool) -> bool:
     """Typed letters are exact. They are given up only for clearly more text, or when they were broken."""
     letters, found = readable_characters(typed), readable_characters(seen.text)
-    if broken and seen.certainty >= LOW_CERTAINTY and not _looks_broken(seen.text):
+    if broken and seen.certainty >= LOW_CERTAINTY.get(seen.reader, 1.0) and not _looks_broken(seen.text):
         return 2 * found >= letters
     return found > 0 and (not letters or seen.certainty >= RELIABLE_OCR_CONFIDENCE and found >= 1.5 * letters)
 
@@ -265,7 +265,7 @@ def _office_title(content: bytes, kind: str) -> str:
     return ""
 
 
-def _open(path: Path, kind: str, content: bytes | None, first: bool, pictures: dict[int, Seen | None]) -> _Pages:
+def _open(path: Path, kind: str, content: bytes | None, first: bool, pictures: dict[int, Seen]) -> _Pages:
     from ..core.office_text import _decode_bytes, extract_docx_text, extract_eml_text, extract_html_text, extract_pptx_text, extract_xlsx_text
 
     if content is not None and content.startswith(b"%PDF-"):
@@ -349,7 +349,7 @@ def _screened(text: str, name: str, others: Iterable[str], markdown: bool) -> tu
     return found.text, len(found.guard_runs[0]), held
 
 
-def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False, pictures: dict[int, Seen | None] | None = None) -> Reading:
+def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False, pictures: dict[int, Seen] | None = None) -> Reading:
     """``name`` is the path below the folder. With ``first``, only the first pages of a PDF, without reading the rest of the file.
 
     ``pictures``: what was read from the pictures of its pages, and nothing for those that can't be read.
@@ -369,7 +369,7 @@ def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False,
     title, sheets = " ".join(pages.title.split())[:500], [part for part, *_ in spans if isinstance(part, str)]
     checked, phrases, flagged = _screened(text, name, [title, *sheets, *pages.labels.values(), *pages.left_out], markdown)
     phrases += sum(one.phrases for one in pages.seen.values())
-    flagged = flagged or any(one.held for one in (pictures or {}).values() if one)
+    flagged = flagged or any(one.held for one in (pictures or {}).values())
     if checked != text:  # Every place behind a phrase that was taken out has moved.
         text, spans, sheets = checked, [], []
     names = [name, title, *sheets, *pages.labels.values(), *pages.left_out]
@@ -388,6 +388,7 @@ def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False,
         "places": [pages.kind, spans, labels] if pages.kind and spans else None, "pages": pages.total,
         "unread": page_ranges(pages.unread), "unread_pages": len(pages.unread), "engine": pages.engine, "phrases": phrases,
         "to_scan": page_ranges(pages.to_scan), "to_scan_pages": len(pages.to_scan), "scanned_pages": len(pages.seen),
+        "readers": {number: [one.reader, one.careful, int(100 * one.certainty)] for number, one in (pictures or {}).items()},
         "scans": {number: one.lines for number, one in pages.seen.items()} if spans else None,
         "letters": len(text), "first_page": spans[0][2] if spans else 0, "hash_headings": not markdown,
     }
@@ -562,7 +563,7 @@ def _read_picture(job: dict[str, Any]) -> bytes:
     """The words of one page. They are screened before they are masked, as the text of a file is."""
     path = Path(os.fsdecode(bytes.fromhex(job["path"])))
     _no_link(path)
-    seen = read_page(path, job["page"])
+    seen = read_page(path, job["page"], job["careful"])
     if seen.text:
         text, phrases, held = _screened(seen.text, job["name"], (), False)
         if text != seen.text:  # The lines have moved. What is left is somewhere on the page.

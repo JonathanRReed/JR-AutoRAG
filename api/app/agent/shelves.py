@@ -23,7 +23,7 @@ from ..core.places import Places
 from ..core.words import _JOINED_LETTER, question_words, words
 from ..shelves import models, search
 from ..shelves.reading import EMPTY, FAILED, PART, READY, SCAN, WAITING, WITHHELD, index_words
-from ..shelves.scanning import LOW_CERTAINTY
+from ..shelves.scanning import CAREFUL, LOW_CERTAINTY, QUICK
 from ..shelves.store import NAMES, WORDS, MadeAnew, Shelf, ShelfError, Snapshot, key, pages_to_scan
 from .answers import _LABELS, STRONG, WEAK, Answers, _Cursor, _Page, _quoted, _round, _sentences, _share
 from .citations import Citation, Seal, parse, version_name
@@ -57,7 +57,7 @@ _MOST_WISHES = 200
 _TRIES = 5  # When files of a shelf were cleaned away meanwhile.
 _BEGINNINGS = 3  # When something was taken out or replaced meanwhile. Then there is no answer.
 _MOST_NOTES = 5
-_PAGE_SECONDS = 1.1  # That one processor needs to read a page from its picture, as long as this computer has read none.
+_PAGE_SECONDS = {QUICK: 1.1, CAREFUL: 3.6}  # That one processor needs for a page that is a picture, until this computer has read some.
 _IN_PART = "read_in_part"
 OLDER_RULES = "{} files were screened with older rules for hidden orders. shelf update screens them again."
 OLDER_MASKS = "{} of its files were masked with older rules for personal data. shelf update masks them again."
@@ -83,6 +83,7 @@ class ShelfView(View):
     file: Path | None  # Not when a part of its path is masked.
     earlier: list[tuple[str, list[list[int]]]]  # Versions whose text still stands here: from where, how long, and where it is now.
     lines: dict[int, list[list[int]]]  # Of the pages that were read from their pictures, see ``Line``.
+    readers: dict[int, str]  # The program that read each of them.
     from_pictures: bool  # Also when it's not known which pages.
     marks: dict[str, Any]  # Why this may not be the whole text, or not the newest.
 
@@ -98,7 +99,8 @@ class ShelfView(View):
                 for line, after in pairwise([*self.lines.get(page, []), [b - a]]) if a + line[0] < end and a + after[0] > start]
         if here:
             found["certainty"] = min(line[5] for _, line in here) / 100
-            found |= {"low_certainty": True} if found["certainty"] < LOW_CERTAINTY else {}
+            found |= {"low_certainty": True} if any(line[5] < 100 * LOW_CERTAINTY[self.readers[page]] for page, line in here) else {}
+            found["read_by"] = ", ".join(sorted({self.readers[page] for page, _ in here}))
             boxes = [line[1:5] for page, line in here if page == here[0][0]]
             left, top, right, bottom = (pick(side) / 1000 for pick, side in zip((min, min, max, max), zip(*boxes, strict=True), strict=True))
             found["area"] = {"page": here[0][0], "left": left, "top": top, "right": right, "bottom": bottom}
@@ -167,7 +169,8 @@ def _view(shelf: Shelf, seen: Snapshot, facts: dict[str, Any]) -> ShelfView:
         labels={int(number): label for number, label in labels.items()}, scanned=frozenset(map(int, scans)), redacted=shelf.redacts,
         filtered=facts["filtered"], seal=shelf.seal, found_headings=tuple(headings or ([], [])),
         file=None if "\u2588" in facts["path"] else shelf.root / facts["path"], earlier=earlier,
-        lines={int(number): lines for number, lines in scans.items()}, from_pictures=bool(facts.get("scanned_pages")),
+        lines={int(number): lines for number, lines in scans.items()},
+        readers={int(number): reader for number, (reader, *_) in (batch.more(facts["number"], "readers") or {}).items()}, from_pictures=bool(facts.get("scanned_pages")),
         marks={**({"first_pages_only": True} if facts["state"] == PART else {}),
                **({"changed_since": True} if facts["number"] in seen.changed else {}),
                **({"read_in_part": missing} if (missing := _left_out(facts)) else {})})
@@ -406,7 +409,7 @@ class ShelfLayer(Answers):
                                    for place, facts in without]
         if warnings := [*warnings, *self._still_reading(index, meaning=used != "words")]:
             content["warnings"] = warnings
-        if index["waiting"] or index.get("waiting_for_scans"):
+        if index["waiting"] or any(seen.scans for seen in gate.seen):
             self._wish(gate, chosen, asked, [ranked.candidate for ranked in order[:_MOST_NAMED]])
         if not page.results:
             content["hint"] = (
@@ -458,7 +461,8 @@ class ShelfLayer(Answers):
                 continue
             ids = [facts["id"] for _, facts in search.unread([seen], [one], asked, (WAITING, PART, *([SCAN] if seen.scans else [])), _MOST_WISHES)]
             if seen.scans:
-                ids += dict.fromkeys(hit.facts["id"] for hit in found if hit.shelf == place and pages_to_scan(hit.facts))
+                ids += dict.fromkeys(hit.facts["id"] for hit in found if hit.shelf == place
+                                     and (pages_to_scan(hit.facts) or seen.scans == CAREFUL and hit.facts.get("quick_pages")))
             if ids:
                 try:
                     beside = folder / f".{os.getpid()}-{threading.get_ident()}-{place}"
@@ -548,7 +552,7 @@ class ShelfLayer(Answers):
                             if now != first:  # Pages that were read from their pictures stand before it now.
                                 citation = citation._replace(version=version_name(self._text_version(view)), start=start, end=end)
                             return ("", view, citation) if operator.lt(*view.clip(start, end)) else ("bad_citation", None, None)
-                    return ("bad_citation", None, None) if len(runs) == 1 else ("changed_document", view, citation)
+                    return ("bad_citation", None, None) if version == view.version else ("changed_document", view, citation)
         if views:
             return "changed_document", views[0], citation
         return ("document_withheld" if reason == HELD_BACK else "document_missing"), None, citation
@@ -650,11 +654,14 @@ def _why(facts: dict[str, Any]) -> str:
 
 
 def _pictures_of(seen: Snapshot) -> dict[str, Any]:
-    """How many pages that are pictures were read and how many were not, and about how long those take."""
+    """How many pages that are pictures were read, in which way, and how many were not. And about how long each way would still take."""
     waiting = sum(facts.get("to_scan_pages", facts.get("unread_pages", 0)) for facts in map(seen.file, seen.find("scanned", "yes")))
-    seconds = seen.current["run"].get("page_seconds") or _PAGE_SECONDS / (os.cpu_count() or 1)
-    return {"on": seen.scans, "pages_read": sum(facts["scanned_pages"] for facts in map(seen.file, seen.find("scanned", "read"))),
-            "pages_waiting": waiting, "minutes": math.ceil(waiting * seconds / 60)}
+    quickly = sum(facts["quick_pages"] for facts in map(seen.file, seen.find("scanned", "quick")))
+    known = seen.current["run"].get("page_seconds") or {}
+    seconds = {way: known.get(way) or one / (os.cpu_count() or 1) for way, one in _PAGE_SECONDS.items()}
+    return {"way": seen.scans or None, "pages_read": sum(facts["scanned_pages"] for facts in map(seen.file, seen.find("scanned", "read"))),
+            "pages_tried_quickly": quickly, "pages_waiting": waiting,
+            "minutes": {CAREFUL: math.ceil((waiting + quickly) * seconds[CAREFUL] / 60), QUICK: math.ceil(waiting * seconds[QUICK] / 60)}}
 
 
 def status_of(shelf: Shelf, seen: Snapshot) -> dict[str, Any]:

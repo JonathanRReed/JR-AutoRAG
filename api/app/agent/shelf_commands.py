@@ -17,6 +17,7 @@ from .shelves import ShelfLayer, _shown, _to_read, status_of
 
 logger = logging.getLogger(__name__)
 
+_GET_DARKLINE = "Get it and its models with: bun run pdf:sync --scans"
 _EXAMPLE = "jr-autorag shelf status"
 
 
@@ -95,13 +96,17 @@ def _described(shelves: list[Shelf]) -> dict[str, Any]:
     return {"shelves": told}
 
 
-def _scans(args: dict[str, Any]) -> bool | None:
-    """What was asked for. Nothing: as it was before."""
+def _scans(args: dict[str, Any]) -> str | None:
+    """The way that was asked for, or an empty text for none. Nothing: as it was before."""
     if args["scans"] and args["no_scans"]:
         raise AgentError(BAD_INPUT, "bad_value", "--scans and --no-scans can't go together.", "Give one of them.", _EXAMPLE, "scans")
-    if args["scans"] and (problem := scanning.problem()):
-        raise AgentError(NOT_READY, "no_picture_reader", problem, "Install tesseract with the data for your languages, or leave out --scans.", _EXAMPLE, "scans")
-    return args["scans"] or (False if args["no_scans"] else None)
+    if not args["scans"]:
+        return "" if args["no_scans"] else None
+    way = scanning.best_way() if args["scans"] == "auto" else args["scans"]
+    if problem := scanning.problem(way):
+        get = _GET_DARKLINE if way == scanning.CAREFUL else "Install tesseract with the data for your languages."
+        raise AgentError(NOT_READY, "no_picture_reader", problem, f"{get} Or leave out --scans.", _EXAMPLE, "scans")
+    return way
 
 
 def _built(shelf: Shelf, args: dict[str, Any], say: Callable[[str], None]) -> tuple[int, dict[str, Any]]:
@@ -109,7 +114,9 @@ def _built(shelf: Shelf, args: dict[str, Any], say: Callable[[str], None]) -> tu
 
     with Builder(shelf, readers=args["processes"] or 0, as_you_go=args["as_you_go"], scans=_scans(args), say=say) as builder:
         counts = builder.update()
-    return FOUND, {"counts": counts, **_described([shelf])}
+    chosen = args["scans"] == "auto" and shelf.snapshot().scans == scanning.QUICK
+    hint = {"hint": f"Darkline is not installed, so Tesseract read the scans. It misreads more words and numbers. {_GET_DARKLINE}"} if chosen else {}
+    return FOUND, {"counts": counts, **_described([shelf]), **hint}
 
 
 def _build(args: dict[str, Any], data_dir: Path, say: Callable[[str], None]) -> tuple[int, dict[str, Any]]:

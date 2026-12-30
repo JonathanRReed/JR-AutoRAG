@@ -1,7 +1,7 @@
-"""The words of a page that is a picture. The page is drawn, and Tesseract reads the picture.
+"""The words of a page that is a picture. Tesseract reads it quickly, darkline carefully.
 
-On 100 scanned pages of public files, no other reader that was compared gave more right words in an hour of a processor. The one that gave
-as many found fewer of the words and got more of them wrong.
+On 100 scanned pages of public files, Tesseract gave as many right words in an hour of a processor as the fastest other reader, and got fewer
+wrong. darkline took four times as long, found more of the words and most of the numbers.
 """
 
 from __future__ import annotations
@@ -11,18 +11,26 @@ import os
 import shutil
 import subprocess
 import time
+from contextlib import suppress
 from itertools import islice
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from ..core.darkline import _clean_env, resolve_darkline_binary, scan_models_folder, scan_reader_installed
 from ..core.pdf_pages import RELIABLE_OCR_CONFIDENCE, USABLE_WITHOUT_A_SCORE, is_garbled, readable_characters
 
 MOST_PAGES = 10_000  # Of one file.
 PAGE_SECONDS = 60  # For one page, with drawing it.
-LOW_CERTAINTY = 0.8  # Of a line. Below it 59 of 100 words were right, from it on 96 of 100, on the 50 pages that it was chosen on.
+CAREFUL, QUICK = "careful", "quick"  # The ways to read a shelf.
+DARKLINE, TESSERACT = "darkline", "tesseract"
+# Of a line. Below it 59 of 100 words of Tesseract were right, from it on 96 of 100, on the 50 pages that it was chosen on.
+# darkline is surer of itself: from 0.9 on 97 of 100 were right, and none of the few below.
+LOW_CERTAINTY = {TESSERACT: 0.8, DARKLINE: 0.9}
+UNSURE = 0.85  # Of a page that Tesseract read. darkline reads these first.
 _DOTS = 200  # To the inch.
 _MOST_DOTS = 8_000_000  # On one page. A letter at 200 dots to the inch has half of that.
 _LEAST_DOTS = 50  # On one side of a page.
+_CAREFUL_SECONDS = 40  # Then Tesseract still has time for the page.
 _TURNED = 0.5  # When the reader is less sure than this, the page may lie on its side or upside down.
 _TURNED_WORDS = 20
 
@@ -44,6 +52,9 @@ class Seen(NamedTuple):
     lines: list[Line] = []
     phrases: int = 0  # That were taken out.
     held: bool = False  # Whether screening holds it back.
+    reader: str = ""  # The program that read these words.
+    careful: bool = False  # Whether the page was read in the careful way, whichever program had the better result.
+    failed: bool = False  # Whether no program could read it.
 
 
 def tool() -> str | None:
@@ -54,8 +65,19 @@ def _language() -> str:
     return os.environ.get("JR_SCAN_LANGUAGES") or "eng"
 
 
-def problem() -> str:
-    """Why pictures can't be read on this computer, or nothing."""
+def best_way() -> str:
+    return CAREFUL if scan_reader_installed() else QUICK
+
+
+def careful_tools() -> list[str]:
+    """darkline and the folder of its models. Both are checked here once, and not again for each page."""
+    return [str(resolve_darkline_binary()), str(scan_models_folder().resolve())]
+
+
+def problem(way: str) -> str:
+    """Why pictures can't be read in this way on this computer, or nothing."""
+    if way == CAREFUL:
+        return "" if scan_reader_installed() else "Darkline or its models for scanned pages are not installed."
     if (program := tool()) is None:
         return "Tesseract is not installed."
     done = subprocess.run([program, "--list-langs"], capture_output=True, text=True, timeout=10, check=False)
@@ -63,9 +85,57 @@ def problem() -> str:
     return f"Tesseract has no data for {', '.join(sorted(missing))}." if missing else ""
 
 
-def read_page(path: Path, number: int) -> Seen:
-    """Page ``number``, counted from 1. Raises when it can't be drawn or read."""
+def read_page(path: Path, number: int, careful: list[str] | None = None) -> Seen:
+    """Page ``number``, counted from 1. Raises when it can't be read.
+
+    ``careful``: what ``careful_tools`` gave. Tesseract still reads the pages that darkline can't, or isn't sure of. A page that is
+    upside down is one of them.
+    """
     until = time.monotonic() + PAGE_SECONDS
+    if not careful:
+        return _quickly(path, number, until)
+    try:
+        seen = _carefully(careful, path, number)
+    except (OSError, ValueError, LookupError, TypeError, subprocess.SubprocessError):
+        if not tool():
+            raise
+        return _quickly(path, number, until)
+    if seen.certainty < LOW_CERTAINTY[DARKLINE] and tool():
+        with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            seen = max(seen, _quickly(path, number, until), key=lambda one: one.certainty)
+    return seen
+
+
+def _carefully(tools: list[str], path: Path, number: int) -> Seen:
+    """What darkline sees. It draws the page itself, and gives the lines in the order in which they are read."""
+    program, models = tools
+    done = subprocess.run(
+        [program, "ocr", "--json", "--force", "--no-cache", "--engine", "paddle", "--fast", "--threads", "1", "--models", models,
+         "--pages", str(number), str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+        timeout=_CAREFUL_SECONDS, env=_clean_env(os.devnull))
+    page = json.loads(done.stdout.split(b"\n", 1)[0])
+    size = (page["width"], page["height"]) * 2
+    parts: list[str] = []
+    lines: list[Line] = []
+    at = letters = 0
+    sure = 0.0
+    for line in page["lines"]:
+        found = [(" ".join(word["text"].split()), float(word["confidence"])) for word in line["words"]]
+        count = sum(len(word) for word, _ in found)
+        if not count:
+            continue
+        of_line = sum(len(word) * certainty for word, certainty in found)
+        text = " ".join(word for word, _ in found if word)
+        left, top, right, bottom = (min(1000, max(0, round(1000 * side / whole))) for side, whole in zip(line["bbox"], size, strict=True))
+        lines.append(Line(at, left, top, right, bottom, int(100 * of_line / count)))
+        parts.append(text)
+        at += len(text) + 1
+        letters, sure = letters + count, sure + of_line
+    seen = Seen("\n".join(parts), sure / letters if letters else 0.0, lines, reader=DARKLINE)
+    return seen if _usable(seen) else Seen()
+
+
+def _quickly(path: Path, number: int, until: float) -> Seen:
     picture = _draw(path, number)
     best = _look(picture, until)
     if best.certainty < _TURNED and len(best.text.split()) >= _TURNED_WORDS:
@@ -142,7 +212,7 @@ def _look(picture: Any, until: float) -> Seen:
         in_line, sure_of_line = in_line + len(word), sure_of_line + len(word) * certainty
         letters, sure = letters + len(word), sure + len(word) * certainty
         lines[-1] = Line(lines[-1].start, *box, int(sure_of_line / in_line))
-    return Seen("".join(parts), sure / letters / 100 if letters else 0.0, lines)
+    return Seen("".join(parts), sure / letters / 100 if letters else 0.0, lines, reader=TESSERACT)
 
 
 # What was read of a file whose other pages are still to be read. One line for each page.
@@ -150,8 +220,10 @@ def _look(picture: Any, until: float) -> Seen:
 
 def seen_of(found: list[Any]) -> Seen:
     """What a reader gave. A page can have taken it over, so everything is checked before it is used."""
-    text, certainty, lines, phrases, held = found
-    return Seen(str(text), float(certainty), [Line(*map(int, line)) for line in lines], int(phrases), bool(held))
+    text, certainty, lines, phrases, held, reader, careful, failed = found
+    if reader not in ("", DARKLINE, TESSERACT):
+        raise ValueError("a reader that isn't one")
+    return Seen(str(text), float(certainty), [Line(*map(int, line)) for line in lines], int(phrases), bool(held), reader, bool(careful), bool(failed))
 
 
 def pages_in(ranges: str) -> list[int]:
@@ -160,14 +232,14 @@ def pages_in(ranges: str) -> list[int]:
     return list(islice((number for first, _, last in spans for number in range(int(first), int(last or first) + 1)), MOST_PAGES))
 
 
-def kept(path: Path) -> dict[int, Seen | None]:
-    """The pages that were read so far. Nothing for one that could not be read."""
-    found: dict[int, Seen | None] = {}
+def kept(path: Path) -> dict[int, Seen]:
+    """The pages that were read so far. The last reading of a page counts."""
+    found: dict[int, Seen] = {}
     try:
         rows = path.read_bytes().split(b"\n")[:-1]  # The last one may have been cut off.
     except FileNotFoundError:
         return found
     for row in rows:
         number, seen = json.loads(row)
-        found[number] = seen_of(seen) if seen else None
+        found[number] = seen_of(seen)
     return found

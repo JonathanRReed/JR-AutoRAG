@@ -400,7 +400,7 @@ class Snapshot:
         self.passages: int = current["alive"]["passages"]
         self.all_words: int = current["alive"]["words"]
         self.listing: bool = current.get("listing", False)  # Or the run that did it was stopped.
-        self.scans: bool = current.get("scans", False)
+        self.scans: str = current.get("scans", "")  # The way in which it reads pages that are pictures, if it does.
         self._folder = folder
         self._batches = [Files(*one) for one in current["batches"]]
         self._first_files = [one.first_file for one in self._batches]

@@ -123,11 +123,17 @@ def _shelf(body: dict[str, Any]) -> list[str]:
         if one.get("search_model"):
             lines.append(f"    {one['by_meaning']} of them can also be found by meaning, {one['waiting_for_meaning']} are waiting for that")
         pictures = one["pictures"]
+        minutes, quickly = pictures["minutes"], pictures["pages_tried_quickly"]
+        if pictures["way"]:
+            lines.append(f"    scans are read {'carefully, with Darkline' if pictures['way'] == 'careful' else 'quickly, with Tesseract'}")
         if pictures["pages_read"]:
             lines.append(f"    {pictures['pages_read']} pages were read from their pictures")
         if pictures["pages_waiting"]:
-            lines.append(f"    {pictures['pages_waiting']} pages are pictures that were not read yet. That takes about {pictures['minutes']} minutes"
-                         + (" from now" if pictures["on"] else ", and shelf update --scans does it"))
+            lines.append(f"    {pictures['pages_waiting']} pages are pictures that were not read yet. "
+                         + (f"That takes about {minutes[pictures['way']]} minutes from now" if pictures["way"] else
+                            f"shelf update --scans careful takes about {minutes['careful']} minutes for them, and quick {minutes['quick']}"))
+        if quickly:
+            lines.append(f"    {quickly} pages were only read quickly. shelf update --scans careful reads them again, in about {minutes['careful']} minutes")
         held = [("scans, not read", one["scan"]), ("without text", one["empty"]), ("held back by screening", one["withheld"]),
                 *one["failed_because"].items(), ("read in part", one["read_in_part"]), ("pages without text in other files", one["pages_not_read"]),
                 ("changed, not read again yet", one["changed"]), ("screened with older rules", one["screened_with_older_rules"]),

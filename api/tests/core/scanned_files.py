@@ -1,6 +1,6 @@
-"""Files whose pages are pictures, and a stand-in for Tesseract that reads them.
+"""Files whose pages are pictures, and stand-ins for the programs that read them.
 
-The picture of a page holds its words as black and white squares. So every test runs where Tesseract is missing,
+The picture of a page holds its words as black and white squares. So every test runs where those are missing,
 and what the reader sees is known to the letter.
 """
 from __future__ import annotations
@@ -9,6 +9,7 @@ import io
 import json
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -16,14 +17,23 @@ from PIL import Image
 from pypdf import PdfReader, PdfWriter
 from test_pdf_pages import typed_page
 
+from app.shelves import scanning
+
 ACROSS, DOWN = 170, 220  # Squares on a page of 8.5 by 11 inches.
 _READER = """#!{python} -I
-import json, os, sys, time
+import json, sys, time
+CAREFUL = {careful}
 if "--list-langs" in sys.argv:
     sys.exit(print("List of available languages (2):\\neng\\nosd"))
-data = sys.stdin.buffer.read()
-head, picture = data.split(b"\\n", 1)
-width, height = map(int, head.split()[1:3])
+if CAREFUL:
+    import pypdfium2
+    page = pypdfium2.PdfDocument(sys.argv[-1])[int(sys.argv[sys.argv.index("--pages") + 1]) - 1]
+    drawn = page.render(scale=200 / 72, grayscale=True).to_numpy()
+    height, width = drawn.shape[:2]
+    picture = drawn.tobytes()
+else:
+    head, picture = sys.stdin.buffer.read().split(b"\\n", 1)
+    width, height = map(int, head.split()[1:3])
 with open({log!r}, "a") as log:
     log.write("x")
 def bits():
@@ -33,37 +43,57 @@ def bits():
 found = bits()
 def number():
     return sum(next(found) << place for place in range(8))
-print("level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext")
-if number() != 74 or number() != 82:
-    for word in range(30):
-        print(5, 1, 1, 1, word // 10, word, 10, 10, 10, 10, 12, "~#", sep="\\t")
-    sys.exit()
-page = json.loads(bytes(number() for _ in range(number() + 256 * number())))
+known = number() == 74 and number() == 82
+page = json.loads(bytes(number() for _ in range(number() + 256 * number()))) if known else dict(text="~# " * 30, sure=[12], seconds=0, careful=None)
 time.sleep(page["seconds"])
-for line, text in enumerate(page["text"].split("\\n")):
+text = page["text"]
+if CAREFUL and page["careful"] is not None:
+    text, page["sure"] = page["careful"], [96]
+if text == "broken":
+    sys.exit(1)
+if not CAREFUL:
+    print("level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext")
+lines = []
+for line, words in enumerate(text.split("\\n")):
     sure = page["sure"][min(line, len(page["sure"]) - 1)]
-    for word, one in enumerate(text.split()):
+    lines.append(dict(bbox=[0.1 * width, 0.01 * height * (line + 10), 0.9 * width, 0.01 * height * (line + 11)],
+                      words=[dict(text=word, confidence=sure / 100) for word in words.split()]))
+    for word, one in enumerate(words.split() if not CAREFUL else ()):
         print(5, 1, 1, 1, line, word, width // 10 * (1 + word % 8), height // 100 * (line + 10), width // 10, height // 100, sure, one, sep="\\t")
+if CAREFUL:
+    print(json.dumps(dict(page=1, width=width, height=height, lines=lines)))
 """
+
+
+def _program(place: Path, log: Path, *, careful: bool) -> Callable[[], int]:
+    log.touch()
+    place.write_text(_READER.format(python=sys.executable, log=str(log), down=DOWN, across=ACROSS, careful=careful))
+    place.chmod(0o755)
+    return lambda: log.stat().st_size
 
 
 @pytest.fixture
 def reader(tmp_path, monkeypatch):
-    """The stand-in, in place of any other Tesseract. ``reader()`` says how often it was asked to read a page."""
-    place, log = tmp_path / "programs", tmp_path / "pages read"
-    place.mkdir()
-    log.touch()
-    program = place / "tesseract"
-    program.write_text(_READER.format(python=sys.executable, log=str(log), down=DOWN, across=ACROSS))
-    program.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{place}{os.pathsep}{os.environ['PATH']}")
+    """The stand-in, in place of any other Tesseract, and no darkline. ``reader()`` says how often it was asked to read a page."""
+    (tmp_path / "programs").mkdir()
+    monkeypatch.setenv("PATH", f"{tmp_path / 'programs'}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.delenv("JR_SCAN_LANGUAGES", raising=False)
-    return lambda: log.stat().st_size
+    monkeypatch.setattr(scanning, "scan_reader_installed", lambda: False)
+    return _program(tmp_path / "programs" / "tesseract", tmp_path / "pages read", careful=False)
 
 
-def picture(text: str, *sure: int, seconds: float = 0) -> Image.Image:
-    """``sure``: how certain the reader is of each line, the last one also of those behind it."""
-    said = json.dumps({"text": text, "sure": sure or [96], "seconds": seconds}).encode()
+@pytest.fixture
+def darkline(tmp_path, reader, monkeypatch):
+    """A stand-in for darkline beside it."""
+    monkeypatch.setattr(scanning, "scan_reader_installed", lambda: True)
+    monkeypatch.setattr(scanning, "careful_tools", lambda: [str(tmp_path / "programs" / "darkline"), "models"])
+    return _program(tmp_path / "programs" / "darkline", tmp_path / "pages read carefully", careful=True)
+
+
+def picture(text: str, *sure: int, seconds: float = 0, careful: str | None = None) -> Image.Image:
+    """``sure``: how certain the reader is of each line, the last one also of those behind it. ``careful``: what darkline sees instead,
+    and is sure of."""
+    said = json.dumps({"text": text, "sure": sure or [96], "seconds": seconds, "careful": careful}).encode()
     data = b"JR" + len(said).to_bytes(2, "little") + said
     assert len(data) * 8 <= ACROSS * DOWN
     squares = [0 if byte >> place & 1 else 255 for byte in data for place in range(8)]

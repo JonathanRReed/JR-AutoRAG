@@ -118,6 +118,7 @@ class Param:
     positional: bool = False
     required: bool = False
     many: bool = False
+    bare: str = ""  # What it means when it stands there without a value.
     short: str = ""
 
     @property
@@ -261,8 +262,10 @@ COMMANDS: dict[str, Command] = {command.name: command for command in (
 _SHELF = Param("shelf", "The name of the shelf, or its folder.", positional=True, required=True)
 _AS_YOU_GO = Param("as_you_go", "Let people ask at once: first the names of all files, then the first pages of each PDF, then the rest. "
                    "Files that fit a question are read earlier.", "boolean", False)
-_SCANS = Param("scans", "Also read the pages that are pictures, such as scans, after everything else. It needs Tesseract, takes about a "
-               "second a page for each processor, and stays on for this shelf.", "boolean", False)
+_SCANS = Param("scans", "Also read the pages that are pictures, such as scans, after everything else. careful takes Darkline, which misreads "
+               "far fewer words and numbers and needs about four times as long. quick takes Tesseract. Without a word behind it: careful where "
+               "Darkline is installed, otherwise quick. With careful, pages that were read quickly before are read again. It stays on for this "
+               "shelf.", choices=("auto", "careful", "quick"), bare="auto")
 _NO_SCANS = Param("no_scans", "Stop reading pages that are pictures. What was read stays.", "boolean", False)
 _PROCESSES = Param("processes", "So many files are read at the same time. Without it, one for each processor.", "integer", minimum=1, maximum=256)
 SHELF_COMMANDS: dict[str, Command] = {command.name: command for command in (
@@ -368,8 +371,8 @@ def describe() -> dict[str, Any]:
                   "page is the place of the page in the file, page_end that of the last page. page_label is the number printed on it, when "
                   "the file says one and it differs. null means that it is not known.",
                   "scanned marks text that a program read from the picture of a page. Then certainty says how sure it was of the least "
-                  "certain line, from 0 to 1, low_certainty that many of its words may be wrong, and area where the lines stand on the "
-                  "page, from 0 to 1 from its left and top. Not every index knows these three.",
+                  "certain line, from 0 to 1, low_certainty that many of its words may be wrong, read_by which program it was, and area "
+                  "where the lines stand on the page, from 0 to 1 from its left and top. Not every index knows these four.",
                   "The same index, question and settings give the same bytes. index.version names the index they came from.",
                   "Several questions at once: jr-autorag search --batch reads one JSON object or text per line from stdin."],
         "commands": {command.name: {"summary": command.summary, "help": command.help, "example": command.example,

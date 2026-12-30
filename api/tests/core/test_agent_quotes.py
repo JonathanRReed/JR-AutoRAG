@@ -25,7 +25,7 @@ def either(request):
     if request.param == "scans":
         request.getfixturevalue("reader")
         add = one.add
-        one.add = lambda root: add(root, scans=True)
+        one.add = lambda root: add(root, scans="quick")
     return one
 
 

@@ -41,6 +41,9 @@ def _add(parser: argparse.ArgumentParser, param: Param, *, optional: bool) -> No
     if param.kind == "boolean":
         parser.add_argument(*names, dest=param.name, action="store_true", default=None, help=shown)
         return
+    if param.bare:
+        parser.add_argument(*names, dest=param.name, help=shown, nargs="?", const=param.bare, choices=param.choices)
+        return
     parser.add_argument(
         *names, dest=param.name, help=shown, action="append" if param.many else "store", choices=param.choices or None,
         type=int if param.kind == "integer" else str, metavar=None if param.choices else {"integer": "N", "date": "DAY"}.get(param.kind, "TEXT"))
@@ -143,11 +146,18 @@ def _batch(client: Client | ShelfLayer, shared: dict[str, Any]) -> int:
     return worst
 
 
+def _with_values(argv: list[str]) -> list[str]:
+    """Give an option that can stand alone its value. Otherwise it takes the name behind it for one."""
+    bare = {param.flag: param for command in SHELF_COMMANDS.values() for param in command.params if param.bare}
+    return [f"{word}={bare[word].bare}" if word in bare and after not in bare[word].choices else word
+            for word, after in zip(argv, [*argv[1:], ""], strict=True)]
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     as_json = "--json" in argv or "--text" not in argv and not sys.stdout.isatty()
     try:
-        options = _parser().parse_args(argv)
+        options = _parser().parse_args(_with_values(argv))
     except _WrongUse as wrong:
         named = next((word for word in argv if word in COMMANDS), "")
         example = COMMANDS[named or "search"].example
@@ -162,7 +172,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if options.command == "shelf":
             from .agent.shelf_commands import run
+            from .core.paths import set_active_data_dir
 
+            if options.data_dir:
+                set_active_data_dir(data_dir)  # Darkline is in it.
             code, body = run(options.action, _arguments(SHELF_COMMANDS[options.action], options), data_dir, _say)
             _write(body, as_json)
             return code
