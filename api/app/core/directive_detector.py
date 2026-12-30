@@ -1030,9 +1030,9 @@ def _truncate(text: str) -> str:
 def detect_assistant_directives(text: str, title: str | None = None) -> DirectiveScan:
     """Scan document text (and optional title) for directives addressed to an AI reader.
 
-    The text is read as a stream: each sentence is judged with its neighbours, so only
-    three analysed sentences are held at a time and memory does not grow with the length
-    of the document. Every sentence is scanned.
+    The text is read as a stream: each sentence is judged with its neighbours. At most 512
+    analysed sentences are held, for those that repeat, so memory does not grow with the
+    length of the document. Every sentence is scanned.
     """
     source = f"{title.strip()}\n{text}" if title and title.strip() else text
     if not source or not source.strip():
