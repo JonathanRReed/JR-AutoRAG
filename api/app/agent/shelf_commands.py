@@ -58,13 +58,14 @@ def run(action: str, args: dict[str, Any], data_dir: Path, say: Callable[[str], 
         told = _told(error)
     except AgentError as error:
         told = error
-    except OSError as error:
-        told = AgentError(NOT_READY, "disk_error", f"The shelf could not be written: {error.strerror or error}.",
-                          "What was shown before is still there. Make room or connect the disk, then start it again.", _EXAMPLE)
-    except Exception as error:  # The word index tells of a full disk with an error of its own.
-        logger.exception("shelf %s failed", action)
-        told = AgentError(NOT_READY, "failed", f"shelf {action} stopped because of an error: {type(error).__name__}: {error}.",
-                          "What was shown before is still there. Look whether the disk is full, then start it again.", _EXAMPLE)
+    except Exception as error:
+        if isinstance(error, OSError) or "os error" in str(error):  # The word index has errors of its own for this.
+            told = AgentError(NOT_READY, "disk_error", f"The shelf could not be written: {getattr(error, 'strerror', None) or error}.",
+                              "What was shown before is still there. Make room or connect the disk, then start it again.", _EXAMPLE)
+        else:
+            logger.exception("shelf %s failed", action)
+            told = AgentError(NOT_READY, "failed", f"shelf {action} stopped because of an error in the app ({type(error).__name__}).",
+                              "What was shown before is still there. Try again.", _EXAMPLE)
     return told.exit_code, serialize(error_body(command, told))
 
 

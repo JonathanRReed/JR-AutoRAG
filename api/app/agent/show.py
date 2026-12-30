@@ -115,7 +115,8 @@ def _shelf(body: dict[str, Any]) -> list[str]:
         read = one["documents"] - one["waiting"]
         lines.append(f"{one_line(one['name'])}: {read} of {one['documents']} files read, {one['ready']} with text  [{one['folder']}]")
         held = [("scans, not read", one["scan"]), ("without text", one["empty"]), ("held back by screening", one["withheld"]),
-                *one["failed_because"].items(), ("pages without text in other files", one["pages_not_read"]),
+                *one["failed_because"].items(), ("read in part", one["read_in_part"]), ("pages without text in other files", one["pages_not_read"]),
+                ("changed, not read again yet", one["changed"]), ("screened with older rules", one["screened_with_older_rules"]),
                 ("files of other kinds", sum(one["other_files"].values())), ("folders that could not be opened", one["folders_not_opened"])]
         lines += [f"    {count}  {what}" for what, count in held if count]
     if counts := body.get("counts"):

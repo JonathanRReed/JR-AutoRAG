@@ -265,9 +265,9 @@ class Builder:
                              "Wait for that run, or stop it.") from None
         try:
             with self.shelf.publish_lock():
+                if (current := self.shelf.read_current()) is None and any((self.shelf.folder / "text").iterdir()):
+                    self.shelf.begin()  # Its state was lost, and somebody may still have it open.
                 self.shelf.sweep()
-            if (current := self.shelf.read_current()) is None:
-                self.shelf.begin()
             self._current = current or {**_EMPTY, "build": self.shelf.build}
             self._set_up()
         except BaseException:
@@ -673,7 +673,8 @@ class Builder:
             if here:
                 kept.append((list(one), files, here))
         dead, since = seen.current["dead"], seen.current["dead_since"]
-        due = everything or since is not None and (dead > _CLEAN_ABOVE * seen.passages or time.time() - since > _CLEAN_AFTER)
+        old = since is not None and not 0 <= time.time() - since <= _CLEAN_AFTER  # Or the clock was wrong at that time.
+        due = everything or old or since is not None and dead > _CLEAN_ABOVE * seen.passages
         if not due:
             if len(kept) < len(self._current["batches"]):
                 self._current["batches"] = [one for one, *_ in kept]

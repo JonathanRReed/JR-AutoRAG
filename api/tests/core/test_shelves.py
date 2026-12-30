@@ -288,7 +288,7 @@ def test_a_shelf_can_be_read_where_nothing_can_be_written(two):
 
 
 def test_reading_needs_no_more_than_the_small_image_holds():
-    script = ("import sys\nbefore = set(sys.modules)\nimport app.cli, app.agent.shelf_commands, app.agent.mcp_server\n"
+    script = ("import sys\nbefore = set(sys.modules)\nimport app.cli, app.agent.shelf_commands, app.agent.mcp_server, app.core.source_screening\n"
               "print(*{name.split('.')[0] for name in set(sys.modules) - before} - set(sys.stdlib_module_names))")
     held = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text())["dependency-groups"]["reader"]
     done = subprocess.run([sys.executable, "-I", "-c", f"import sys; sys.path[:0] = {sys.path!r}\n{script}"], capture_output=True, text=True, check=True)
@@ -994,8 +994,21 @@ def test_an_error_of_the_word_index_is_told_as_json(tmp_path, monkeypatch, capsy
     write(tmp_path / "files", a_txt="The crane stops.")
 
     def full(*_):
-        raise ValueError("An IO error occurred: 'No space left on device'")
+        raise ValueError("An IO error occurred: 'No space left on device (os error 28)'")
 
     monkeypatch.setattr(Builder, "_commit", full)
     assert main(["shelf", "build", str(tmp_path / "files"), "--name", "s", "--processes", "1"]) == NOT_READY
-    assert "No space left" in json.loads(capsysbinary.readouterr().out)["error"]["message"]
+    error = json.loads(capsysbinary.readouterr().out)["error"]
+    assert error["code"] == "disk_error" and "No space left" in error["message"]
+
+
+def test_a_clock_that_was_ahead_does_not_put_off_the_clean_up(shelf, monkeypatch):
+    write(shelf.files, a_txt="Zanzibar is the word.", **{f"f{n}_txt": f"Filler {n}." for n in range(30)})
+    shelf.add(shelf.files)
+    one = shelf.shelves[shelf.files.resolve()]
+    with monkeypatch.context() as patched:
+        now = time.time()
+        patched.setattr(build.time, "time", lambda: now + 365 * 86_400)
+        remove_file(one, "a.txt")
+    shelf.add(shelf.files)
+    assert on_disk(one, "Zanzibar", "zanzibar") == set()

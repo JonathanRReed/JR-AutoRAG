@@ -359,7 +359,8 @@ def describe() -> dict[str, Any]:
                                     "arguments": command.input_schema()} for command in COMMANDS.values()},
         "shelves": {"about": "For large collections: a shelf is an index of one folder. --shelf NAME in front of search, find, read, verify, "
                              "cite, status or mcp asks it, several times for several shelves. Shelves are searched by words. Results name "
-                             "their shelf, and not_read lists files whose names fit but whose text is not there.",
+                             "their shelf, and not_read lists files whose names fit but whose text is not there. read_in_part on a result says "
+                             "what is missing from the text of its file, and changed_since that the file was changed after it was read.",
                     "commands": {f"shelf {command.name}": {"summary": command.summary, "help": command.help, "example": command.example,
                                                            "arguments": command.input_schema()} for command in SHELF_COMMANDS.values()}},
     }
