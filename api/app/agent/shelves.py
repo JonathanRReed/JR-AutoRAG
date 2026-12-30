@@ -324,7 +324,7 @@ class ShelfLayer(Answers):
             order = self._by_meaning(gate, chosen, compared, order, args["question"], used)
         page, least = _Page(args, cursor), _LABELS.index(args["min_evidence"])
         seen: set[str] = set()
-        left_out = 0
+        left_out = best = 0
         for number, ranked in enumerate(order):
             one = ranked.candidate
             if args["per_document"] == "one" and one.facts["id"] in seen:
@@ -350,7 +350,8 @@ class ShelfLayer(Answers):
             }
             if not page.add(number, result):
                 break
-        best = max((_LABELS.index(result["evidence"]) for result in page.results), default=0)
+        for result in page.results:
+            best = max(best, _LABELS.index(result["evidence"]))
         content: dict[str, Any] = {
             "question": args["question"], "index": index,
             "ranking": {"profile": args["profile"], "used": used, "search_model": models.SEARCH if used != "words" else None,
