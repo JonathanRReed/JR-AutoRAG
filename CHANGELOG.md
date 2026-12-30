@@ -20,9 +20,11 @@ New PDFs keep the page numbers printed on them, and new PowerPoint and Excel fil
 
 A result says when its file was only read in part, or was changed after it was read. Scans are listed but not read. [Shelves for large collections](docs/shelves.md) has an example for one server with two people and three shelves, each person in a container without a network.
 
-Shelves can also be searched by meaning, so a question about wages finds a file that only says salary. That needs two small models, which you download once. Without them a shelf is searched by words as before. On 207 GB of public files, the right file was among the first ten for 85 of 119 reworded questions, and for 54 with words alone. One file that the search by words had found was lost. An answer took 664 ms instead of 95 ms, as the median on 4 processors.
+Shelves can also be searched by meaning, so a question about wages finds a file that only says salary. That needs two small models, which you download once. Without them a shelf is searched by words as before. On 207 GB of public files, the right file was among the first ten for 84 of 119 reworded questions, and for 54 with words alone. One file that the search by words had found was lost. An answer took 664 ms instead of 95 ms, as the median on 4 processors.
 
 ONNX Runtime, which runs these models, no longer reports its use to its maker. Its current version for Linux did that when a model was loaded.
+
+When a new version has other rules for personal data, a shelf that was masked with the older ones is held back until `shelf update` has masked its text again. If an update deletes or replaces a file while a question about the shelf is being answered, the search begins again, so the old text isn't shown.
 
 ### Units in table answers
 

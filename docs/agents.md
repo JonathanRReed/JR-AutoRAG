@@ -135,7 +135,7 @@ The same question on the same index with the same settings gives the same bytes,
 
 On shelves, passages with the same score come in the order of their path, then of the shelf's name, then of their place in the file, but when more than 3,520 passages fit equally well, a shelf that was built anew can show other ones of them.
 
-That holds for one computer. Another type of processor can round a model's scores differently. For shelves we compared an x86 processor with an emulated ARM one. The vectors of a shelf stay the same wherever you copy it, so only the question and the scores of `best` are worked out anew. Those scores differed by 0.000005 at most, and they are rounded to three decimals before they count.
+That holds for one computer. Another type of processor can round a model's scores differently. For shelves we compared an x86 processor with an emulated ARM one. The vectors of a shelf stay the same wherever you copy it, so only the question and the scores of `best` are worked out anew. A shelf that is built on the other type of processor can get slightly different vectors: for five texts, 11 of their 1,920 stored numbers differed. Their signs were the same, and those pick the excerpts for a closer look. Those scores differed by 0.000005 at most, and they are rounded to three decimals before they count.
 
 ## Citation ids
 

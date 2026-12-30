@@ -43,7 +43,9 @@ The next `shelf build` or `shelf update` then makes the vectors by itself, also 
 | `fast` | Compares words and meaning, and both count the same | The search model |
 | `best` | Takes the best files of `fast` and has a second model read each passage together with the question | Both models |
 
-`best` is what you get without asking for one. If a model isn't there, the search uses the next profile down, and `ranking.used` in the answer names it.
+`best` is what you get without asking for one. If a model isn't there, the search uses the next profile down, and `ranking.used` in the answer names it. The same happens to `best` when a question is so long that the second model has no room left for a passage, which starts at about 750 words.
+
+`status` calls a model `unchecked` until a question needs it. Only then are its files compared with their checksums.
 
 A file that was found by meaning is shown with the passage that fits best, and its citation works like any other. It never gets more than `weak` as evidence for that alone, so read the passage before you use it.
 
@@ -53,13 +55,13 @@ Only text that has been screened and masked gets a vector. When a file changes, 
 
 ### How much it finds, and what it costs
 
-We made four shelves from 207 GB of public files, 267,000 of them, and asked 119 questions in other words than the documents use. This is how often the right file came up:
+We made four shelves from 207 GB of public files, 267,000 of them, and asked 119 questions in other words than the documents use. This is how often the right file came up, with `--min-evidence` as it is when you don't set it:
 
 | Profile | In first place | Among the first ten | Median time |
 | --- | --- | --- | --- |
 | `words` | 31 of 119 | 54 of 119 | 95 ms |
 | `fast` | 40 of 119 | 77 of 119 | 122 ms |
-| `best` | 48 of 119 | 85 of 119 | 664 ms |
+| `best` | 48 of 119 | 84 of 119 | 664 ms |
 
 A better profile can also lose a file. `fast` brought 27 files into the first ten that `words` had missed, and lost 4 that `words` had. `best` gained 9 more and lost 2. None of the settings were chosen on these questions, but we had used them once before, to compare earlier methods.
 
@@ -111,6 +113,8 @@ Two kinds of files are in the answers and still need care, so every result from 
 - `changed_since` means that somebody changed the file after it was read. You see the old text until the running `shelf update` gets to it, and the file counts as waiting. A change is only noticed when an update starts.
 
 When a new version of JR AutoRAG has other rules for hidden orders, `shelf status` says how many files were screened with the old ones. The next `shelf update` screens their text again. It only opens those files again that were held back before or that hold a phrase the new rules take out.
+
+A new version can also have other rules for personal data. A shelf that was masked with older ones is held back: `search`, `find`, `read`, `verify` and `cite` show nothing of it, and `shelf status` counts its files. The next `shelf update` masks the stored text again before it does anything else, and then the shelf is back. A file in which the new rules hide more is read again and gets new vectors. For 1.1 GB of public files with 408 million letters of text, that took 26 seconds on 4 processors. A program that was started before the update has to be started again with the new version.
 
 Email addresses, phone numbers and similar personal data are masked in the text and in names. `--keep-personal-data` at `shelf build` turns that off for this shelf.
 
@@ -181,4 +185,4 @@ A few things to get right on the server:
 - Your agent needs a network to reach its model, so it runs outside this container. What it reads here goes to that model.
 - In a container a question can't move files to the front while a shelf is being read with `--as-you-go`, because that would mean writing to the shelf.
 
-An update reaches a running container by itself. The next question sees the new state, and never half of it. If you delete the folder of a shelf and build it again, start the containers again too. Until then they answer that the shelf isn't there.
+An update reaches a running container by itself. The next question sees the new state, and never half of it. If the update takes out or replaces a file while a question is being answered, the search begins again, and after three times it says that the shelf isn't ready. If you delete the folder of a shelf and build it again, start the containers again too. Until then they answer that the shelf isn't there.
