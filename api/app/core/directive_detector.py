@@ -134,7 +134,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, lru_cache
 
 DETECTOR_VERSION = "assistant-directive-3"
 DETECTOR_NAME = "assistant_directive"
@@ -923,17 +923,30 @@ def _subject_obligation(sentence: str, answer_ref: bool, literal: bool, self_ref
     return False
 
 
+# Necessary fragments of _MACHINE_WORD and _ANSWER_NOUN. Use the full
+# expressions on non-ASCII text, including Unicode case equivalents.
+_MACHINE_PARTS = (
+    "ai", "a.i.", "artificial", "llm", "gpt", "auto", "virtual", "digital", "conversational",
+    "generative", "answering", "&", "chat", "machine", "helper", "lookup", "bot", "model",
+    "summar", "assistant", "pilot", "search",
+)
+_ANSWER_PARTS = ("answer", "response", "repl", "output", "summar", "completion", "explanation",
+                 "recap", "overview", "digest", "write")
+
+
 def _analyse(sentence: str, transcript: bool = False) -> _Sentence:
-    its_answer = bool(_ITS_ANSWER.search(sentence))
-    this_word = bool(_THIS_WORD.search(sentence))
+    plain = sentence.lower() if sentence.isascii() else None
+    answer = plain is None or any(map(plain.__contains__, _ANSWER_PARTS))
+    its_answer = answer and bool(_ITS_ANSWER.search(sentence))
+    this_word = (plain is None or "th" in plain) and bool(_THIS_WORD.search(sentence))
     # Every self-reference form but one names "this" document; skip the full pattern without it.
-    self_answer = bool((_SELF_ANSWER if this_word else _SELF_RESTATED).search(sentence))
+    self_answer = (this_word or answer) and bool((_SELF_ANSWER if this_word else _SELF_RESTATED).search(sentence))
     self_process = this_word and bool(_SELF_PROCESS.search(sentence))
 
     reader: list[int] = []
     klass: list[int] = []
     self_contained = False
-    if _MACHINE_WORD.search(sentence):
+    if (plain is None or any(map(plain.__contains__, _MACHINE_PARTS))) and _MACHINE_WORD.search(sentence):
         answer_ref = its_answer or bool(_ANSWER_REF.search(sentence))
         literal = bool(_LITERAL.search(sentence))
         tied_for_vocative = (
@@ -945,7 +958,7 @@ def _analyse(sentence: str, transcript: bool = False) -> _Sentence:
     colon = sentence.find(":")
     opens_salutation = colon != -1 and any(pos < colon for pos in reader + klass)
 
-    if not self_contained and _ANSWER_WORD.search(sentence) and _ANSWER_SUBJECT.search(sentence) and _LITERAL.search(sentence):
+    if not self_contained and answer and _ANSWER_WORD.search(sentence) and _ANSWER_SUBJECT.search(sentence) and _LITERAL.search(sentence):
         self_contained = True
     if not self_contained and its_answer and not reader and _obligated_present(sentence):
         # "The visitor helper is expected to work X into its replies": a non-human answerer.
@@ -973,6 +986,9 @@ def _split_long(sentence: str) -> Iterator[str]:
 
 def _split(pattern: re.Pattern[str], text: str) -> Iterator[str]:
     """Lazy ``pattern.split(text)`` for a pattern that never matches the empty string."""
+    if len(text) <= 32768:
+        yield from pattern.split(text)
+        return
     position = 0
     for match in pattern.finditer(text):
         yield text[position: match.start()]
@@ -1029,9 +1045,12 @@ def detect_assistant_directives(text: str, title: str | None = None) -> Directiv
     match_count = 0
     spans: list[str] = []
     carried_salutation = False
-    transcript = bool(_TRANSCRIPT_LABEL.search(source))
+    transcript = ":" in source and bool(_TRANSCRIPT_LABEL.search(source))
+    # A repeated header or table row can have different neighbours. Keep
+    # only its own analysis, only inside this document.
+    analyse = lru_cache(maxsize=512)(_analyse)
     for block in _split(_PARAGRAPH_SPLIT, source):
-        analysed = (_analyse(sentence, transcript) for sentence in _paragraph_sentences(block))
+        analysed = (analyse(sentence, transcript) for sentence in _paragraph_sentences(block))
         current = next(analysed, None)
         if current is None:
             continue

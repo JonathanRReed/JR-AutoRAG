@@ -151,9 +151,10 @@ def scan_document_text(text: str, title: str | None, markdown_upload: bool) -> D
     with tables is also scanned with spaces in their place.
     """
     scan = detect_assistant_directives(text, title=title)
-    without_cells = _TABLE_ROW_RE.sub(lambda row: _CELL_MARKS_RE.sub(lambda marks: " " * len(marks[0]), row[0]), text)
-    if without_cells != text:
-        scan = combine_scans(scan, detect_assistant_directives(without_cells, title=title))
+    if "|" in text:
+        without_cells = _TABLE_ROW_RE.sub(lambda row: _CELL_MARKS_RE.sub(lambda marks: " " * len(marks[0]), row[0]), text)
+        if without_cells != text:
+            scan = combine_scans(scan, detect_assistant_directives(without_cells, title=title))
     if not markdown_upload:
         return scan
     return combine_scans(scan, detect_assistant_directives(without_markup_characters(text), title=title))
