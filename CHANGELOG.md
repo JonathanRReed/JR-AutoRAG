@@ -36,11 +36,13 @@ When a new version has other rules for personal data, a shelf that was masked wi
 
 ### Shelves can read scanned pages
 
-`shelf build --scans` or `shelf update --scans` reads pages that are pictures, after all other text. It needs Tesseract, and it's off until you ask for it. `shelf status` counts the pages and says about how long they take.
+`shelf build --scans` or `shelf update --scans` reads pages that are pictures, after all other text. It's off until you ask for it. `shelf status` counts the pages and says about how long they take.
+
+There are two ways. `--scans careful` uses Darkline, and `--scans quick` uses Tesseract. `--scans` alone is careful where Darkline is installed. You install both yourself. A shelf remembers which one read each page, so you can begin quickly and have the same pages read carefully later.
+
+On 50 scanned pages from GovDocs1 and Common Crawl that no setting was chosen on, with 4,501 words, careful found 97.1% of the words and 86.6% of the numbers, with 109 wrong words. Quick found 90.6% and 62.9%, with 406 wrong ones, in about a third of the time. In a shelf of 780 PDFs, 30 questions written before the test found their scanned page among the first ten results 30 times with quick and 29 times with careful.
 
 Every answer says when its text was read from a picture. `verify` then says `found_in_text_read_from_a_picture` and never `exact`, also for scanned documents in the app itself. A script that only looks for `exact` or `same_words` has to know the new word too, or look at `found`.
-
-On a shelf of 780 public PDFs, 30 of 30 questions about a scanned page had that page among the first ten results, and none of them before. Tesseract found 90% of the words on 50 other scanned pages of the same collections, but only 62% of the numbers.
 
 ### Units in table answers
 

@@ -90,22 +90,40 @@ jr-autorag shelf build "/srv/files/Contracts" --name contracts --scans
 jr-autorag shelf update contracts --scans     # or later, for a shelf you already have
 ```
 
-This needs [Tesseract](https://github.com/tesseract-ocr/tesseract), which you install yourself. The Docker images don't have it. It stays on for that shelf until you say `--no-scans`, and what was read stays then.
+There are two ways:
 
-The pictures come last, when all other text can be found already. `shelf status` says how many pages are still waiting and about how long they take. You can ask for that before you turn it on. A stopped run goes on with the next page when you start it again. A file gets its new text when all its pages are read, the files with the fewest pages first. If a question fits a file that's still waiting, that file moves to the front.
+- `--scans careful` uses [Darkline](https://github.com/anomalyco/darkline). It gets far more numbers right, so take it for contracts, invoices and court files. `bun run pdf:sync --scans` fetches Darkline and its models.
+- `--scans quick` uses [Tesseract](https://github.com/tesseract-ocr/tesseract), which you install yourself. It takes about a third of the time.
+
+We tried both on 50 scanned pages from GovDocs1 and Common Crawl that no setting was chosen on, with 4,501 words typed off by eye. The speed is from a shelf with 2,903 such pages, on a rented Linux server with 4 processors, on December 30, 2026:
+
+| | Careful | Quick |
+| --- | --- | --- |
+| Words found | 97.1% | 90.6% |
+| Numbers found | 86.6% | 62.9% |
+| Wrong words | 109 | 406 |
+| Pages in an hour | 4,300 | 13,500 |
+
+So even the careful way misses more than one number in eight. Neither could read one of the 50 pages.
+
+Finding a page is easier than reading every word on it. Of 30 questions written before the test, the quick way had the right page among the first ten results for all 30, the careful way for 29. Of 10 more that ask for a number or a date, both found the page and read the answer on it for all 10.
+
+`--scans` without a word behind it is careful where Darkline is installed, and quick otherwise. The output and `shelf status` say which one it is. JR AutoRAG downloads neither program by itself, and the Docker images have neither. Both run on your computer and send nothing out. Darkline may be used under the MIT or the Apache-2.0 license, its models and Tesseract under Apache-2.0.
+
+You can begin quickly and be careful later. The shelf remembers which program read each page, and `shelf update --scans careful` reads the quick ones again. It begins with the pages that Tesseract was least sure of, and what was read quickly can be found until then. In the careful way Tesseract still helps, if it's there, with a page that Darkline can't read or isn't sure of.
+
+The way stays on for that shelf until you choose another one or say `--no-scans`, and what was read stays then.
+
+The pictures come last, when all other text can be found already. `shelf status` says how many pages are still waiting and about how long each way takes, also before you turn it on. A stopped run goes on with the next page when you start it again. A file gets its new text when all its pages are read, the files with the fewest pages first. If a question fits a file that's still waiting, that file moves to the front.
 
 Pages with only a stamp or a header above the picture are read too, and so are pages where another program left a broken text behind the picture. Text that somebody typed stays, unless the picture clearly holds more.
 
 **What a program reads from a picture can be wrong.** So every answer says it:
 
-- Results and `read` have the mark `scanned`, how sure the program was (`certainty`, from 0 to 1) and where the lines stand on the page (`area`). Below 0.8 there's also `low_certainty`, and many of the words may be wrong.
+- Results and `read` have the mark `scanned`, which program read it (`read_by`), how sure it was (`certainty`, from 0 to 1) and where the lines stand on the page (`area`). If it wasn't sure enough there's also `low_certainty`, and many of the words may be wrong.
 - `verify` says `found_in_text_read_from_a_picture`, never `exact`. That means the program saw these words there. Compare them with the page before you rely on them, numbers most of all.
 
-Tesseract is set to English. For other languages, install their data and name them, for example `JR_SCAN_LANGUAGES=deu+eng`. This takes more time.
-
-We tried Tesseract on 100 scanned pages from GovDocs1 and Common Crawl, one page for each file. On the 50 pages that the settings weren't chosen on, it found 90% of the 4,501 words that we had typed off by eye, and gave 434 wrong ones. It's weak on numbers: of those it found 62%.
-
-A shelf of 780 PDFs from the same collections had 2,903 pages to read from pictures. That took 12 and a half minutes on 4 processors, or about 14,000 pages an hour. We had written 30 questions about scanned pages before the test. Without `--scans` none of those pages was found. With it all 30 were among the first ten results, 26 of them in first place.
+Darkline's models are made for Chinese, Japanese and languages in Latin letters, and need no setting. Tesseract is set to English. For other languages, install their data and name them, for example `JR_SCAN_LANGUAGES=deu+eng`. That takes more time. For Russian or Greek, say, use the quick way. Most of the pages we measured were English.
 
 ## How long it takes
 
