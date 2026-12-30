@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import zlib
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -425,8 +426,14 @@ def index_words(text: str, start: int, end: int) -> list[str]:
 
 
 def _edge(text: str, cut: int) -> list[str]:
-    before, after = index_words(text, max(0, cut - 200), cut), index_words(text, cut, min(len(text), cut + 200))
-    return list(dict.fromkeys(before[-_EDGE_WORDS:] + after[:_EDGE_WORDS]))
+    low, high = max(0, cut - 200), min(len(text), cut + 200)
+    around = text[low:high]
+    before, after = (words(_UNSEEN.sub("", part)) for part in (text[low:cut], text[cut:high]))
+    more: Iterable[str] = ()
+    if not around.isascii() or not text[cut].isspace() or "-" in around:
+        # What only the text on both sides together has: a word that the cut splits, or one that goes on behind a line break.
+        more = Counter(index_words(text, low, high)) - Counter(before) - Counter(after)
+    return list(dict.fromkeys([*before[-_EDGE_WORDS:], *more, *after[:_EDGE_WORDS]]))
 
 
 # The worker

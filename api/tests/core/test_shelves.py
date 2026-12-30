@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import unicodedata
 import zipfile
 from pathlib import Path
 
@@ -22,8 +23,9 @@ from openpyxl import Workbook
 from test_pdf_pages import pdf
 
 from app.agent.contract import FOUND, NO_ACCESS, NOT_READY, NOTHING, AgentError
-from app.agent.shelf_commands import find
-from app.agent.shelves import ShelfLayer
+from app.agent.shelf_commands import _described, find
+from app.agent.shelves import ShelfLayer, status_of
+from app.agent.show import as_text
 from app.cli import main
 from app.core import source_screening
 from app.shelves import build, reading, search, store
@@ -96,6 +98,45 @@ def test_words_on_both_sides_of_a_cut_are_found_once(shelf):
         words = " ".join(f"word{number}" for number in range(first, first + 8))
         body = shelf.ask("find", words=words)
         assert body["total"] == 1 and body["results"][0]["match"]["start"] == text.index(words), first
+
+
+LINES = "\n".join("".join(map(chr, range(at, at + 8))) for at in range(0x4e00, 0x5600, 8))  # The first cut is behind the 100th line.
+
+
+@pytest.mark.parametrize("before,word,after", [
+    ("あ" * 899, "京都", "あ" * 900), ("あ" * 899, "東京都庁", "あ" * 900), ("あ" * 899, "京\n都", "あ" * 900),
+    (LINES[:896], LINES[896:903], LINES[903:]), ("あ" * 898, "がぎ", "あ" * 900), ("x" * 898, "Kyoto", "y" * 900),
+])
+def test_a_word_that_the_cut_of_a_passage_splits_is_found(shelf, before, word, after):
+    text = unicodedata.normalize("NFD", f"{before}{word}{after}") if word == "がぎ" else f"{before}{word}{after}"
+    write(shelf.files, a_txt=text)
+    shelf.add(shelf.files)
+    body = shelf.ask("find", words=word.replace("\n", ""), inside_words=word == "Kyoto")
+    assert body["total"] == 1 and "".join(unicodedata.normalize("NFC", body["results"][0]["match"]["text"]).split()) == word.replace("\n", "")
+
+
+def test_an_update_lets_an_older_shelf_find_words_that_a_cut_splits(shelf, monkeypatch):
+    split = "あ" * 899 + "京都" + "あ" * 900
+    write(shelf.files, a_txt=split, b_txt="The fee for 京都 is due.", c_txt=split + "ん", d_txt="Boats stay in the harbour.")
+    entries = build.word_entries
+    with monkeypatch.context() as older:
+        older.setattr(build, "word_entries", lambda facts, number, first, held, edges: entries(facts, number, first, held, [""] * len(edges)))
+        shelf.add(shelf.files)
+    one = next(iter(shelf.shelves.values()))
+    current = one.read_current()
+    current.pop("edges_from")
+    one.swap(current)
+    remove_file(one, "c.txt")
+    shelf.layer = ShelfLayer([one])
+    scores_before = scores(shelf.ask("search", question="harbour fee 京都", explain=True))
+    assert titles(shelf.ask("find", words="京都")) == ["b.txt"]
+    calls = []
+    again = Builder._words_again
+    monkeypatch.setattr(Builder, "_words_again", lambda self, seen, numbers: calls.append(numbers) or again(self, seen, numbers))
+    assert shelf.add(shelf.files) == {"new": 0, "changed": 0, "deleted": 0, "unchanged": 3}  # No file was read again.
+    assert titles(shelf.ask("find", words="京都")) == ["a.txt", "b.txt"]
+    assert scores(shelf.ask("search", question="harbour fee 京都", explain=True)) == scores_before
+    assert len(calls) == 1 and shelf.add(shelf.files)["unchanged"] == 3 and len(calls) == 1
 
 
 def test_a_word_that_is_broken_at_the_end_of_a_line_is_found_whole(shelf):
@@ -294,6 +335,55 @@ def test_reading_needs_no_more_than_the_small_image_holds():
     done = subprocess.run([sys.executable, "-I", "-c", f"import sys; sys.path[:0] = {sys.path!r}\n{script}"], capture_output=True, text=True, check=True)
     loaded = {name for name in done.stdout.split() if not name.startswith("_")}
     assert loaded - {"app"} == {re.split("[=>]", name)[0] for name in held}
+
+
+@pytest.fixture
+def copies(shelf):
+    """A shelf and its copy, which were updated apart from each other. Their files have the same numbers and ids, but another text."""
+    write(shelf.files, a_txt="The first fee is 10 euros.", b_txt="Boats stay in the harbour.")
+    shelf.add(shelf.files)
+    one = next(iter(shelf.shelves.values()))
+    copied = one.folder.with_name("shelf 2")
+    shutil.copytree(one.folder, copied)
+    about = json.loads((copied / "shelf.json").read_text())
+    (copied / "shelf.json").write_text(json.dumps({**about, "name": "shelf 2"}))
+    both = [one, Shelf(copied)]
+    for each, text in zip(both, ("The harbour fee is 20 euros.", "Since May the harbour fee is 30 euros."), strict=True):
+        write(shelf.files, a_txt=text)
+        with Builder(each, readers=1) as builder:
+            builder.update()
+    return both
+
+
+def test_two_copies_of_a_shelf_never_share_a_text(copies):
+    seen = [one.snapshot() for one in copies]
+    assert seen[0].build == seen[1].build and seen[0].find("path", "a.txt") == seen[1].find("path", "a.txt")
+    texts = {"shelf 1": "The harbour fee is 20 euros.", "shelf 2": "Since May the harbour fee is 30 euros."}
+    for order in (copies, copies[::-1]):
+        layer = ShelfLayer(order)
+
+        def ask(command, layer=layer, **args):
+            return json.loads(layer.ask(command, args)[1])
+
+        for body in (ask("search", question="harbour fee"), ask("search", question="harbour fee", per_document="one"), ask("find", words="harbour fee")):
+            assert {hit["shelf"]: hit["quote"] for hit in body["results"] if hit["title"] == "a.txt"} == texts
+            for hit in body["results"]:
+                if hit["title"] != "a.txt":
+                    continue
+                assert ask("read", place=hit["citation"])["text"] == texts[hit["shelf"]]
+                assert ask("verify", citation=hit["citation"], quote=texts[hit["shelf"]])["checks"][0]["status"] == "exact"
+                cited = ask("cite", citation=hit["citation"])
+                assert cited["text_version"] == hit["text_version"] and cited["end"] == len(texts[hit["shelf"]])
+        error = ask("read", place="a.txt")["error"]
+        assert error["code"] == "several_documents" and "shelf 1, shelf 2" in error["message"]
+
+
+def test_a_cursor_of_one_copy_is_refused_by_the_other(copies):
+    asked = {"question": "harbour", "results": 1}
+    first, other = (ShelfLayer([one]) for one in copies)
+    cursor = json.loads(first.ask("search", asked)[1])["next_cursor"]
+    assert json.loads(first.ask("search", {**asked, "cursor": cursor})[1])["results"]
+    assert json.loads(other.ask("search", {**asked, "cursor": cursor})[1])["error"]["code"] == "cursor_expired"
 
 
 def test_the_mcp_server_asks_the_shelves_it_was_started_with(two):
@@ -556,7 +646,7 @@ def test_first_pages_come_first_and_their_citations_stay_good(slow, shelf):
     pages = [("typed", f"Page {number} of the harbour report is about pier {number}.") for number in range(1, 7)]
     (shelf.files / "a long report.pdf").write_bytes(pdf(*pages))
     write(shelf.files, z_txt="Notes on the harbour.")
-    order, early = [], []
+    order, early, counted = [], [], []
 
     def looked(job, ask):
         order.append((job["name"], job["first"]))
@@ -564,11 +654,17 @@ def test_first_pages_come_first_and_their_citations_stay_good(slow, shelf):
         while len(order) == 3 and not early and time.monotonic() < give_up:  # What was read before is shown by another thread.
             if hits := ask("find", words="about pier 2").get("results"):
                 early.append((hits[0], ask("find", words="about pier 5")))
+                one = Shelf(shelf._folder / "s")
+                counted.append((ask("status"), status_of(one, one.snapshot()), _described([one])["shelves"][0]))
 
     ask = slow(looked)
     assert sorted(order[:2]) == [("a long report.pdf", True), ("z.txt", False)] and order[2:] == [("a long report.pdf", False)]
     hit, later = early[0]
     assert hit["first_pages_only"] and hit["page"] == 2 and later["total"] == 0 and later["warnings"]
+    status, alone, described = counted[0]  # A file that was read in part is waiting, wherever the files are counted.
+    assert status["documents"]["waiting"] == status["index"]["waiting"] == status["index"]["shelves"][0]["waiting"] == 1
+    assert (alone["waiting"], alone["part"]) == (described["waiting"], described["part"]) == (1, 1)
+    assert "1 of 2 files read" in as_text({"command": "shelf status", "shelves": [described]})
     assert ask("find", words="about pier 5")["results"][0]["page"] == 5
     assert ask("verify", citation=hit["citation"], quote="about pier 2")["checks"][0]["status"] == "exact"
     assert ask("cite", citation=hit["citation"])["page"] == 2 and ask("status")["exit_code"] == FOUND
@@ -621,6 +717,13 @@ def test_the_command_line_makes_and_asks_a_shelf(tmp_path, folder, capsysbinary,
     assert run("shelf", "build", str(tmp_path), "--name", "contracts")[1]["error"]["code"] == "shelf_exists"
     assert run("shelf", "build", str(folder), "--name", "../x")[1]["error"]["code"] == "bad_name"
     assert run("--shelf", "contracts", "index", str(folder))[0] == NO_ACCESS
+    write(tmp_path / "more", b_txt="The office has a notice period of two weeks.")
+    assert run("shelf", "build", str(tmp_path / "more"), "--name", "office", "--processes", "1")[0] == FOUND
+    for args in (("--shelf", "office", "find", "notice period", "--shelf", "contracts"),
+                 ("--shelf", "office", "--shelf", "contracts", "find", "notice period"),
+                 ("find", "notice period", "--shelf", "office", "--shelf", "contracts", "--shelf", "office")):
+        body = run(*args)[1]
+        assert {hit["shelf"] for hit in body["results"]} == {"contracts", "office"} == {one["name"] for one in body["index"]["shelves"]}, args
     assert run("shelf", "status", "contracts")[1]["shelves"][0]["complete"] is True
     assert main(["shelf", "status", "--text"]) == FOUND and b"contracts: 5 of 5 files read" in capsysbinary.readouterr().out
     assert FOLDER  # The name has blanks, an umlaut and an ampersand in it.

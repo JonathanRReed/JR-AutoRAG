@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -19,10 +20,11 @@ from ..core.places import Places
 from ..core.words import _JOINED_LETTER, question_words, words
 from ..shelves import models, search
 from ..shelves.reading import EMPTY, FAILED, PART, READY, SCAN, WAITING, WITHHELD, index_words
-from ..shelves.store import MadeAnew, Shelf, ShelfError, Snapshot, key
+from ..shelves.store import NAMES, WORDS, MadeAnew, Shelf, ShelfError, Snapshot, key
 from .answers import _LABELS, STRONG, WEAK, Answers, _Cursor, _Page, _quoted, _round, _sentences, _share
 from .citations import Citation, Seal, parse, version_name
 from .contract import (
+    BAD_INPUT,
     EVIDENCE_IN_SHORT,
     EVIDENCE_RULE,
     FOUND,
@@ -83,7 +85,7 @@ class ShelfView(View):
 class ShelfGate:
     """The way to the files of the shelves that were named, for one request. What is on no such shelf doesn't exist here."""
 
-    def __init__(self, shelves: list[Shelf], views: OrderedDict[tuple[str, int, bool], ShelfView], lock: threading.Lock, *, count: bool) -> None:
+    def __init__(self, shelves: list[Shelf], views: OrderedDict[tuple[Path, str, int, bool], ShelfView], lock: threading.Lock, *, count: bool) -> None:
         """A shelf that was masked with other rules than those of today is held back. With ``count`` it is there, but only to be counted."""
         self.shelves = shelves
         self.seen: list[Snapshot] = [shelf.snapshot() for shelf in shelves]
@@ -114,7 +116,7 @@ class ShelfGate:
         if facts["state"] not in (READY, PART):
             raise Closed(HELD_BACK if facts["state"] == WITHHELD else MISSING)
         seen, number = self.seen[place], facts["number"]
-        name = seen.build, number, number in seen.changed
+        name = self.shelves[place].folder, seen.build, number, number in seen.changed  # A copied shelf has the same build.
         with self._lock:
             view = self._views.get(name)
             if view is not None:
@@ -150,7 +152,7 @@ class ShelfLayer(Answers):
 
     def __init__(self, shelves: Iterable[Shelf], left_out: Iterable[str] = ()) -> None:
         self._left_out = list(left_out)
-        self._views: OrderedDict[tuple[str, int, bool], ShelfView] = OrderedDict()
+        self._views: OrderedDict[tuple[Path, str, int, bool], ShelfView] = OrderedDict()
         self._withdrawn: list[tuple[str, int]] = []
         self._lock = threading.Lock()
         self._models = models.Models()
@@ -249,7 +251,9 @@ class ShelfLayer(Answers):
         return {**super()._source(view, full=full), **view.marks}
 
     def _version(self, gate: ShelfGate) -> str:
-        return _seal(gate).of("state", *(f"{shelf.seal.index} {seen.generation}" for shelf, seen in zip(gate.shelves, gate.seen, strict=True)))[:12]
+        # Two copies of a shelf can have the same generation. The names of the parts of their indexes tell them apart.
+        return _seal(gate).of("state", *(f"{shelf.seal.index} {seen.generation} {json.dumps([seen.current[kind] for kind in (WORDS, NAMES, 'gone')])}"
+                                         for shelf, seen in zip(gate.shelves, gate.seen, strict=True)))[:12]
 
     def _index_name(self, gate: ShelfGate) -> dict[str, Any]:
         return {"id": " ".join(shelf.seal.index for shelf in gate.shelves), "version": self._version(gate)}
@@ -288,6 +292,10 @@ class ShelfLayer(Answers):
             why = {WAITING: "It was not read yet.", SCAN: "Its pages are pictures, which are not read yet.", EMPTY: "It holds no text."}
             raise AgentError(NOT_READY if state == WAITING else NOTHING, "no_text", why.get(state, f"It could not be read: {found[0][1].get('reason')}."),
                              "See the status.", "jr-autorag status", "place")
+        if len(set(open_)) < len(open_):  # Copies of one shelf. Their files have the same ids, but maybe not the same text.
+            shelves = ", ".join(dict.fromkeys(gate.shelves[place].name for place, _ in found))
+            raise AgentError(BAD_INPUT, "several_documents", f"More than one shelf holds {name!r}: {shelves}.",
+                             "Name only one of them with --shelf, or give a citation id.", f"jr-autorag read {open_[0]}", "place")
         return open_
 
     def _files_called(self, gate: ShelfGate, name: str) -> list[tuple[int, dict[str, Any]]]:
@@ -323,11 +331,11 @@ class ShelfLayer(Answers):
         if used != "words":
             order = self._by_meaning(gate, chosen, compared, order, args["question"], used)
         page, least = _Page(args, cursor), _LABELS.index(args["min_evidence"])
-        seen: set[str] = set()
+        seen: set[tuple[int, str]] = set()
         left_out = best = 0
         for number, ranked in enumerate(order):
             one = ranked.candidate
-            if args["per_document"] == "one" and one.facts["id"] in seen:
+            if args["per_document"] == "one" and (one.shelf, one.facts["id"]) in seen:
                 continue
             view = gate.view(one.shelf, one.facts)
             start, end = view.clip(one.passage.start, one.passage.start + one.passage.letters)
@@ -337,7 +345,7 @@ class ShelfLayer(Answers):
             held_here = " ".join(index_words(view.text, start, end))
             share, held = _share(weights, f"{held_here}\n{view.title}\n{one.facts['title']}\n{view.section(start, end)}")
             label = 2 if share >= STRONG else 1 if share >= WEAK or search.is_close(ranked) else 0
-            seen.add(view.id)
+            seen.add((one.shelf, view.id))
             if label < least:
                 left_out += number >= cursor.offset
                 continue
@@ -599,7 +607,7 @@ def status_of(shelf: Shelf, seen: Snapshot) -> dict[str, Any]:
 
     failed = Counter(seen.file(number)["reason"] for number in seen.find("state", FAILED))
     return {
-        **{state: count for state, count in seen.states.items()},
+        **seen.states, "waiting": _to_read(seen),  # Files that were read in part wait for the rest.
         "failed_because": dict(sorted(failed.items(), key=lambda one: (-one[1], one[0]))),
         "pages_not_read": sum(seen.file(number)["unread_pages"] for number in seen.find("scanned", "yes")),
         _IN_PART: len(_read_in_part(seen)), "changed": len(seen.changed - seen.gone), "listing": seen.listing,

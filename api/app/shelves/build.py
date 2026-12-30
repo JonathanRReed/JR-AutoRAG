@@ -50,6 +50,7 @@ _CLEAN_ABOVE = 0.1  # An update rewrites what is left of old batches when this s
 _CLEAN_AFTER = 86_400.0  # Or when something was removed longer ago than this.
 _EMPTY = {"generation": 0, "words": None, "names": None, "batches": [], "next_file": 1, "next_row": 0,
           "vectors": None,
+          "edges_from": 0,  # The first file whose words around the ends of its passages have to be indexed again. 0: none.
           "alive": {"passages": 0, "words": 0},  # What answers are made of, so that no score depends on a file that is gone.
           "gone": [],  # Files that no answer may use, although the index still holds them.
           "withdrawn": 0,  # Counts how often a file was taken out of the answers. Then a reader begins anew.
@@ -329,6 +330,7 @@ class Builder:
         self._count_vectors()
         self._mask_again()
         self._screen_again()
+        self._edges_again()
         root = self.shelf.root
         if not root.is_dir():
             raise ShelfError("folder_missing", f"The folder {root} is not there.",
@@ -565,6 +567,19 @@ class Builder:
                     self._judge(seen.file(number), result)
             one[3] = rules_of(self._screening, Files(*one).masking)
 
+    def _edges_again(self) -> None:
+        """A shelf of an older version can't find a word that the end of a passage splits. Its text is here, so no file is read for this."""
+        first = self._current.get("edges_from", 1)
+        old = [(place, one) for place, one in enumerate(self._current["batches"]) if first and one[1] >= first]
+        if not old:
+            return
+        self._say("Indexing words at the ends of passages again ...")
+        for seen, one, numbers in self._batches_of(old):
+            numbers = [number for number in numbers if number not in self._withdrawn]  # Else a file removed meanwhile would come back.
+            self._drop_from(WORDS, numbers)
+            self._words_again(seen, numbers)
+            self._current["edges_from"] = 0 if one is old[-1][1] else one[1] + 1
+
     def _batches_of(self, old: list[tuple[int, list[Any]]]) -> Iterator[tuple[Snapshot, list[Any], list[int]]]:
         """These batches with the files in them that count, one after the other. What was done to them is shown now and then."""
         seen = self.shelf.snapshot()
@@ -661,7 +676,7 @@ class Builder:
                 "alive": dict(alive), "gone": late, "withdrawn": now["withdrawn"] + taken, "removed": now["removed"],
                 "changed": sorted(self._changed - self._withdrawn), "dead": dead,
                 "dead_since": now["dead_since"] or (time.time() if self._dead or dead else None),
-                "listing": now.get("listing", False),
+                "listing": now.get("listing", False), "edges_from": before.get("edges_from", 1),
                 "run": {**self._run, "saved": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")},
             }
             self.shelf.swap(new)
