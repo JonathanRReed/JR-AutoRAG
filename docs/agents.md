@@ -135,7 +135,7 @@ The same question on the same index with the same settings gives the same bytes,
 
 On shelves, passages with the same score come in the order of their path, then of the shelf's name, then of their place in the file, but when more than 3,520 passages fit equally well, a shelf that was built anew can show other ones of them.
 
-That holds for one computer. Another type of processor can round a model's scores differently.
+That holds for one computer. Another type of processor can round a model's scores differently. For shelves we compared an x86 processor with an emulated ARM one. The vectors of a shelf stay the same wherever you copy it, so only the question and the scores of `best` are worked out anew. Those scores differed by 0.000005 at most, and they are rounded to three decimals before they count.
 
 ## Citation ids
 
@@ -149,6 +149,7 @@ Each result is `strong`, `weak` or `none`. The tool counts how many of the quest
 
 - `strong` means 70% or more.
 - `weak` means 25% or more, or a score above 0 from the reranking model.
+- On [shelves](shelves.md), the score of the reranking model has to be 7 or more. Without that model, a similarity of 0.5 is enough. A passage that's only close in meaning is never `strong`.
 - `none` is anything else. Those passages are left out and counted in `left_out`.
 
 **These limits are a rule of thumb that nobody has measured yet**, so the output says `"calibrated": false`. A good passage that uses other words than the question can end up as `weak`, like the lease above.

@@ -2,7 +2,7 @@
 
 A shelf is an index of one folder. It's made for a file server with hundreds of gigabytes, where many people ask and one job keeps the index up to date. The console and its own index stay as they are, and an agent can use both.
 
-Agents search a shelf with the same commands as [the app's index](agents.md), and they get the same citations and the same strict `verify`. A shelf is only searched by words so far. It doesn't use the search models, so a question has to share words with the document.
+Agents search a shelf with the same commands as [the app's index](agents.md), and they get the same citations and the same strict `verify`. A shelf is searched by words, and also by meaning when the search model is on the computer.
 
 ## Make one and ask it
 
@@ -24,6 +24,50 @@ Building works on Linux and macOS. It reads PDF, Word, Excel, PowerPoint, email,
 | `shelf clean NAME` | Take the text of removed, deleted and replaced files off the disk now |
 
 Shelves lie in the folder `shelves` of the data folder, or in the one that `JR_SHELVES_DIR` names. Only the account that made a shelf can open it. A shelf holds the full text of its files, so back it up and protect it like the files themselves.
+
+## Search by meaning
+
+Somebody asks when workers get their wages, and the file says that employees receive their salary on the last working day. Those two sentences have no word in common, so a search by words can't find the file. For that, a small model turns up to six excerpts of each file into vectors, and the ones closest to the question come up too.
+
+Get the two models once, on the computer that builds the shelves and on the one that searches them. Nothing is downloaded before you ask for it:
+
+```bash
+bun run models:get hotchpotch/bekko-embedding-v1-a25m cross-encoder/ettin-reranker-32m-v1-full
+```
+
+The next `shelf build` or `shelf update` then makes the vectors by itself, also for a shelf that you already have. A file can be found by its words first, and by its meaning a bit later. `shelf status` and every answer count both.
+
+| Profile | What it does | What it needs |
+| --- | --- | --- |
+| `words` | Compares words only | Nothing |
+| `fast` | Compares words and meaning, and both count the same | The search model |
+| `best` | Takes the best files of `fast` and has a second model read each passage together with the question | Both models |
+
+`best` is what you get without asking for one. If a model isn't there, the search uses the next profile down, and `ranking.used` in the answer names it.
+
+A file that was found by meaning is shown with the passage that fits best, and its citation works like any other. It never gets more than `weak` as evidence for that alone, so read the passage before you use it.
+
+The shelf remembers which version of the model made its vectors. If you search with another version, that shelf is only searched by words, and the answer says so. The next `shelf update` makes the vectors again.
+
+Only text that has been screened and masked gets a vector. When a file changes, its vectors are made again, and when it's removed, they stop counting at the same moment as its words.
+
+### How much it finds, and what it costs
+
+We made four shelves from 207 GB of public files, 267,000 of them, and asked 119 questions in other words than the documents use. This is how often the right file came up:
+
+| Profile | In first place | Among the first ten | Median time |
+| --- | --- | --- | --- |
+| `words` | 31 of 119 | 54 of 119 | 95 ms |
+| `fast` | 40 of 119 | 77 of 119 | 122 ms |
+| `best` | 48 of 119 | 85 of 119 | 664 ms |
+
+A better profile can also lose a file. `fast` brought 27 files into the first ten that `words` had missed, and lost 4 that `words` had. `best` gained 9 more and lost 2. None of the settings were chosen on these questions, but we had used them once before, to compare earlier methods.
+
+We also asked 30 questions that no file answers. All of them got passages in every profile, 29 of them only `weak` ones and one a `strong` one, because it shared enough words with the file. So a result alone doesn't mean that the answer is there.
+
+The times are from a computer with 4 processors, on 120 other questions. For the size of 2 TB we searched ten copies of these shelves together with 60 of those questions. There the median was 271 ms for `words`, 357 ms for `fast` and 878 ms for `best`.
+
+Building took 3 hours and 45 minutes on 4 processors, one shelf after the other. The shelves have 11.3 GB together, and 1.2 GB of that is for the search by meaning.
 
 ## Ask before it's done
 
@@ -102,6 +146,14 @@ People don't get that account. Each of them gets a container that can only searc
 ```bash
 docker build -t jr-shelf-reader -f api/Dockerfile.reader api
 ```
+
+That one is 263 MB and searches by words. To search by meaning as well, build the larger one with 535 MB:
+
+```bash
+docker build -t jr-shelf-reader --build-arg PACKAGES=reader-models -f api/Dockerfile.reader api
+```
+
+The models aren't in the image. Put them in a folder of the server that the `shelves` account can read, and add `-v /srv/models:/models:ro` when you start a container. `JR_MODEL_DIR=/srv/models` in front of `bun run models:get` puts them there.
 
 This starts Anna's container with their two shelves:
 
