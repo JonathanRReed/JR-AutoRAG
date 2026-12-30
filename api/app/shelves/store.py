@@ -513,10 +513,10 @@ class Snapshot:
 
     def _in(self, batches: list[bool]) -> int:
         """How many files there are in the batches that are marked."""
+        if not any(batches):  # A shelf without files has no batches either.
+            return 0
         ends = [*self._first_files[1:], self.current["next_file"]]
         old = [(one.first_file, end) for one, end, marked in zip(self._batches, ends, batches, strict=True) if marked]
-        if not old:
-            return 0
         found = sum(self.names.count(tantivy.Query.range_query(self.names.schema, "file", tantivy.FieldType.Unsigned, first, end - 1))
                     for first, end in old)
         return found - sum(any(first <= number < end for first, end in old) for number in self.gone if self.names.count(self.names.term("file", number)))
