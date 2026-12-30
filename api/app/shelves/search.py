@@ -16,6 +16,7 @@ from .store import NAMES, SCHEMAS, WORDS, Snapshot, Words, key
 
 POOL = 200  # So many passages are put in order.
 _FILES = 100  # From so many files, when there are as many.
+_SPARE = 1.1  # The index picks more than that, because its own order is a little off.
 _MOST_HITS = 3200
 _BY_NAME = 50  # Files whose names fit are looked at as well.
 _WINDOW = 12
@@ -128,19 +129,33 @@ def candidates(shelves: list[Snapshot], chosen: list[Which], asked: list[str]) -
 
     The index only picks them. It rounds the lengths and counts those of deleted files, so the score is worked out again here.
     """
-    rows = dict.fromkeys([*_picked(shelves, chosen, WORDS, asked, POOL, _FILES), *_by_name(shelves, chosen, asked)])
+    picked = _picked(shelves, chosen, WORDS, asked, int(_SPARE * POOL), int(_SPARE * _FILES))
+    named = set(_by_name(shelves, chosen, asked))
     weights = _weights(shelves, WORDS, asked)
     usual = max(1.0, sum(shelf.all_words for shelf in shelves) / max(1, sum(shelf.passages for shelf in shelves)))
     facts: dict[tuple[int, int], dict[str, Any]] = {}
     found = []
-    for place, row, number in rows:
+    for place, row, number in dict.fromkeys([*picked, *sorted(named)]):
         if (place, number) not in facts:
             facts[place, number] = shelves[place].file(number)
         passage, text, first = shelves[place].around(row, number, _BEHIND)
         start, end = passage.start - first, passage.start - first + passage.letters
         held = index_words(text, start, end)
-        found.append(Candidate(place, number, row, _fits(held, weights, usual), facts[place, number], passage, text[start:end], held))
-    return found, weights
+        fits = round(_fits(held, weights, usual), 6)
+        found.append(Candidate(place, number, row, fits, facts[place, number], passage, text[start:end], held))
+    found.sort(key=lambda one: -one.words)
+    least = _least([(one.words, (one.shelf, one.number)) for one in found], POOL, _FILES)
+    return [one for one in found if least is None or one.words >= least or (one.shelf, one.row, one.number) in named], weights
+
+
+def _least(scores: list[tuple[float, tuple[int, int]]], most: int, files: int) -> float | None:
+    """The score, from the best one down, at which there are so many entries from so many files."""
+    seen = set()
+    for count, (score, file) in enumerate(scores, 1):
+        seen.add(file)
+        if count >= most and len(seen) >= files:
+            return score
+    return None
 
 
 def _picked(shelves: list[Snapshot], chosen: list[Which], kind: str, asked: list[str], most: int, files: int,
@@ -168,15 +183,9 @@ def _picked(shelves: list[Snapshot], chosen: list[Which], kind: str, asked: list
             place = index.shelf_of[address.segment_ord]
             if number not in shelves[place].gone and chosen[place].allows(number):
                 found.append((round(score, 4), place, row, number))
-        least = last = round(hits[-1][0], 4) if hits else 0.0
-        seen = set()
-        for count, (score, place, _, number) in enumerate(found, 1):
-            seen.add((place, number))
-            if count >= most and len(seen) >= files:
-                least = score
-                break
-        if len(hits) < limit or least > last or limit >= _MOST_HITS and len(found) >= most:
-            return [(place, row, number) for score, place, row, number in found if score >= least]
+        least = _least([(score, (place, number)) for score, place, _, number in found], most, files)
+        if len(hits) < limit or least is not None and least > round(hits[-1][0], 4) or limit >= _MOST_HITS and len(found) >= most:
+            return [(place, row, number) for score, place, row, number in found if least is None or score >= least]
         limit *= 2
 
 

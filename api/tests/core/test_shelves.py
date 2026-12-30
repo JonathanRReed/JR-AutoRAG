@@ -694,6 +694,27 @@ def test_a_frequent_word_does_not_win_because_files_were_deleted(shelf):
     assert totals_are_true(shelf.shelves[shelf.files.resolve()])
 
 
+def test_deleted_files_do_not_change_what_is_looked_at(shelf, tmp_path, monkeypatch):
+    monkeypatch.setattr(build, "_CLEAN_ABOVE", 1)
+    pick = random.Random(3)
+    said = [f"word{number}" for number in range(40)]
+    texts = {f"f{number:03}_txt": " ".join(pick.choices(said, weights=range(1, 41), k=pick.randrange(20, 60))) for number in range(500)}
+    write(shelf.files, **texts, **{f"z{number}_txt": "Long, and soon gone. " * 60 for number in range(50)})
+    write(tmp_path / "never", **texts)
+    never = ShelfAgent(tmp_path / "other")
+    never.add(tmp_path / "never")
+    shelf.add(shelf.files)
+    for path in shelf.files.glob("z*"):
+        path.unlink()
+    shelf.add(shelf.files)
+    one, other = shelf.shelves[shelf.files.resolve()].snapshot(), never.shelves[(tmp_path / "never").resolve()].snapshot()
+    assert one.words.whole > one.words.entries == other.words.entries
+    every = [search.Which(None, (), 0, 99_999_999)]
+    for asked in (["word1", "word20"], ["word3", "word9", "word39"], ["word5", "word30"], ["word12", "word13", "word14"]):
+        found, same = ({one.facts["path"]: one.words for one in search.candidates([seen], every, asked)[0]} for seen in (one, other))
+        assert found == same and len(found) >= search.POOL, asked
+
+
 def test_the_same_files_come_in_the_same_order_on_one_shelf_or_three(shelf, tmp_path):
     """One shelf holds short texts and one long ones, so each has another usual length."""
     pick = random.Random(7)
