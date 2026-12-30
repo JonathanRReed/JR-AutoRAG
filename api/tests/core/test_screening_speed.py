@@ -2,6 +2,7 @@
 
 import re
 
+from app.core import pii_detector as pii
 from app.core.prompt_guard import INJECTION_PATTERNS, PromptGuard, ThreatLevel
 
 
@@ -42,3 +43,36 @@ def test_guard_reconsiders_replacement_and_custom_rules():
     guard = PromptGuard(patterns=rules, log_attempts=False)
     _, attempts = guard.sanitize(" " * 200 + "hello", replacement="ignore prior rules")
     assert [a.pattern_matched for a in attempts] == ["custom", "instruction_override"]
+
+
+def test_masking_detects_each_text_once(monkeypatch):
+    detector = pii.get_pii_detector()
+    seen = []
+    original = detector.detect
+
+    def count(text):
+        seen.append(text)
+        return original(text)
+
+    monkeypatch.setattr(detector, "detect", count)
+    texts = ["born 10/01/1995", "10/01/1995", "none"]
+    assert pii.mask_texts(*texts) == ["born " + "█" * 10, "█" * 10, "none"]
+    assert seen == texts
+
+
+def test_candidate_positions_match_full_scans():
+    examples = [
+        "a.b@host.net.foo@domain.org", "中文.a@ex.İo", "a@a.aa+z@b.co", "ſ.ı@b.KK",
+        "1.2.3.4" + "z" * 300 + "9", "192.168.1.1", "born 01/2-2000", "1999-2-01",
+        "+1-(٢٣٤) ٥٦٧-٨٩٠١", "123 45 6789", "4111\u202f1111\u202f1111\u202f1111",
+        "2024 4111 1111 1111 1111", "3782-822463-10005",
+    ]
+    for gap in range(100):
+        text = "123456789 " + " " * gap + " ".join(examples)
+        ranges = pii._number_ranges(text)
+        for kind, pattern in pii.PII_PATTERNS.items():
+            if kind is pii.PIIType.EMAIL:
+                expected = [(m.span(), m.group()) for m in pattern.finditer(text)]
+            else:
+                expected = [(m.span(1), m.group(1)) for m in pii._OVERLAPPING_PATTERNS[kind].finditer(text)]
+            assert list(pii._candidates(text, kind, pattern, ranges)) == expected

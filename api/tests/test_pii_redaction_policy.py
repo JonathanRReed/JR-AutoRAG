@@ -1214,7 +1214,9 @@ def test_a_change_of_the_masking_is_noticed() -> None:
     """Texts on a shelf are masked again when ``masking_rules`` changes. The patterns are part of that name, but this code isn't."""
     detector, memory = pii_detector.PIIDetector, pii_detector.PIIValueMemory
     code = "".join(inspect.getsource(one) for one in (
+        pii_detector._emails, pii_detector._number_ranges, pii_detector._candidates,
         detector.detect, detector._validate_match, detector._luhn_check, memory, pii_detector.mask_texts, pii_detector._value_matches, pii_detector._merge_spans,
         pii_detector._literal_context_ok, pii_detector._numeric_context_ok, pii_detector._overlaps_a_span, pii_detector._phone_context_ok, pii_detector._has_birth_context))
-    assert (pii_detector.MASKING_VERSION, hashlib.sha256(code.encode()).hexdigest()[:12]) == (1, "3ea6ba13be02"), \
+    code += repr((pii_detector._NUMBER_SIGN, pii_detector._BEFORE_AT, pii_detector._BOUNDARY))
+    assert (pii_detector.MASKING_VERSION, hashlib.sha256(code.encode()).hexdigest()[:12]) == (1, "e0d0943cff8f"), \
         "If mask_texts hides something else now, raise MASKING_VERSION. Then put the new digest here."
