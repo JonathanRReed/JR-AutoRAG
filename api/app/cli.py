@@ -91,7 +91,8 @@ def _add_shared(parser: argparse.ArgumentParser, *, top: bool = False) -> None:
     """These work in front of the command and behind it."""
     unset: Any = None if top else argparse.SUPPRESS
     parser.add_argument("--data-dir", metavar="FOLDER", default=unset, help="The data folder of the app. Default: JR_DATA_DIR, or the app's own.")
-    parser.add_argument("--shelf", metavar="NAME", action="append", default=unset,
+    # argparse replaces a list from in front of the command with the one behind it, so each has its own name.
+    parser.add_argument("--shelf", metavar="NAME", dest="shelves_in_front" if top else "shelves_behind", action="append", default=[],
                         help="Ask this shelf: a name or a folder. Several times for several shelves, * for all.")
     form = parser.add_mutually_exclusive_group()
     form.add_argument("--json", dest="form", action="store_const", const="json", default=unset, help="Write JSON.")
@@ -156,6 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     if options.command == "schema":
         _write(serialize(describe()), True)
         return 0
+    shelves = [*options.shelves_in_front, *options.shelves_behind]
     data_dir = Path(options.data_dir).expanduser().absolute() if options.data_dir else default_data_dir()
     try:
         if options.command == "shelf":
@@ -165,10 +167,10 @@ def main(argv: list[str] | None = None) -> int:
             _write(body, as_json)
             return code
         client: Client | ShelfLayer = Client(data_dir, _say)
-        if options.shelf:
+        if shelves:
             from .agent.shelf_commands import open_shelves
 
-            client = open_shelves(options.shelf, data_dir)
+            client = open_shelves(shelves, data_dir)
     except AgentError as error:
         _write(serialize(error_body(options.command, error)), as_json)
         return error.exit_code
@@ -178,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
     if options.command == "mcp":
         from .agent.mcp_server import serve
 
-        return serve(data_dir, allow_index=options.allow_index, shelves=client if options.shelf else None)
+        return serve(data_dir, allow_index=options.allow_index, shelves=client if shelves else None)
     try:
         args = _arguments(COMMANDS[options.command], options)
         if options.command == "search" and options.batch:
