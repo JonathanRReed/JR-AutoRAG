@@ -23,7 +23,7 @@ from app.agent import show  # noqa: E402
 from app.agent.contract import FOUND, NOT_READY, NOTHING  # noqa: E402
 from app.agent.shelf_commands import _described  # noqa: E402
 from app.agent.shelves import ShelfLayer  # noqa: E402
-from app.shelves import encode, meaning, models  # noqa: E402
+from app.shelves import build, encode, meaning, models  # noqa: E402
 from app.shelves.build import Builder, remove_file  # noqa: E402
 from app.shelves.store import Shelf, ShelfError  # noqa: E402
 
@@ -402,6 +402,24 @@ def test_a_run_that_is_killed_goes_on_with_the_vectors(shelf):
         builder.update()
     assert len(held(one)) == 203 and all(held(one).values())
     assert {path.name for path in (one.folder / "vectors").iterdir()} == set(one.read_current()["vectors"]["batches"])
+
+
+def test_an_update_makes_all_vectors_when_the_first_ones_are_done_early(shelf, monkeypatch):
+    """The builder looks for results now and then. Everything that it gave out can be done by that time, with more files to come."""
+    write(shelf.files, **{f"f{n:03}_txt": f"Matter{n} is for the physician." for n in range(60)})
+    monkeypatch.setattr(encode, "_EXCERPTS_AT_ONCE", 5)
+    results = build.Readers.results
+
+    def late(self, wait):
+        give_up = time.monotonic() + 20
+        while self._readers[0]._module == "app.shelves.encode" and self._done.qsize() < self.open and time.monotonic() < give_up:
+            time.sleep(0.01)
+        return results(self, wait)
+
+    monkeypatch.setattr(build.Readers, "results", late)
+    shelf.add(shelf.files)
+    index = shelf.ask("status")["index"]
+    assert (index["by_meaning"], index["waiting_for_meaning"]) == (63, 0)
 
 
 def test_a_model_that_breaks_costs_no_words(shelf, monkeypatch):

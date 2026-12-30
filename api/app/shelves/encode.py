@@ -42,9 +42,8 @@ class Encoder:
         self._lost.update(numbers)
 
     def step(self, end: int, wait: float = 0.0) -> bool:
-        """Give out work for the files below ``end``, and take what is done. False when nothing is left to wait for."""
-        while self._workers.open < 2 * self._workers.count and self._give(end):
-            pass
+        """Give out work for the files below ``end``, and take what is done. False when nothing is left to do."""
+        self._fill(end)
         while self._workers.open and (got := self._workers.results(wait)) is not None:
             (number, entries, upto), data = got[0]["entry"], got[1]
             whole = len(data) == len(entries) * NUMBERS * 2
@@ -53,7 +52,12 @@ class Encoder:
                 raise ShelfError("encoder_failed", "The process that makes the vectors ended.", "shelf update goes on with them.")
             self._take(number, made(entries, halves.reshape(-1, NUMBERS)), upto)
             wait = 0.0
+        self._fill(end)  # All of it may have been done already, so only now it shows whether there is more.
         return bool(self._workers.open)
+
+    def _fill(self, end: int) -> None:
+        while self._workers.open < 2 * self._workers.count and self._give(end):
+            pass
 
     def _give(self, end: int) -> bool:
         entries: list[tuple[int, int, int, str]] = []
