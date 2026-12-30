@@ -65,7 +65,7 @@ def ways_to_write(words: str) -> list[str]:
     for word in _BETWEEN_WORDS.split(words):
         pieces = _BROKEN.split(word)
         if len(ways) << len(pieces) - 1 > _MOST_WAYS:
-            break
+            return ways if ways != [""] else [" ".join(pieces)]  # With no word before it, its pieces are all there is.
         for number, piece in enumerate(pieces):
             ways = [way + between + piece for way in ways for between in (("", " ") if number else (" ",))]
     return ways

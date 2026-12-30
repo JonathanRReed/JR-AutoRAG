@@ -210,6 +210,13 @@ def test_find_takes_words_that_go_on_in_the_next_line(either, tmp_path, words): 
         assert [result["title"] for result in found] == ["half.txt", "hyphen.txt", "line.txt", "whole.txt"]
 
 
+def test_find_takes_a_first_word_with_very_many_hyphens(either, tmp_path):  # noqa: F811
+    (tmp_path / "desk").mkdir()
+    (tmp_path / "desk" / "song.txt").write_text("They sing al- pha- be- ta- gam- ma every morning.")
+    either.ask("index", paths=[str(tmp_path / "desk")])
+    assert either.ask("find", words="al- pha- be- ta- gam- ma")["total"] == 1
+
+
 @pytest.mark.parametrize("hyphen", ["-", "\u2010", "\u2013", "\u2212"])
 def test_find_reads_a_text_with_a_word_that_goes_on_in_the_next_line(agent, tmp_path, hyphen):  # noqa: F811
     (tmp_path / "text.txt").write_text(f"They co{hyphen}\noperate.", encoding="utf-8")
