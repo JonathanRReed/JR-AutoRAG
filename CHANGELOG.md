@@ -26,13 +26,21 @@ New PDFs keep the page numbers printed on them, and new PowerPoint and Excel fil
 
 `jr-autorag shelf build` makes a search index of one folder that many people can ask while one job keeps it up to date. You can search it while it's still being read, and with `--as-you-go` the names of all files come first. Give each group of people its own shelf, and each person only the shelves they may read.
 
-A result says when its file was only read in part, or was changed after it was read. Scans are listed but not read. [Shelves for large collections](docs/shelves.md) has an example for one server with two people and three shelves, each person in a container without a network.
+A result says when its file was only read in part, or was changed after it was read. [Shelves for large collections](docs/shelves.md) has an example for one server with two people and three shelves, each person in a container without a network.
 
 Shelves can also be searched by meaning, so a question about wages finds a file that only says salary. That needs two small models, which you download once. Without them a shelf is searched by words as before. On 207 GB of public files, the right file was among the first ten for 84 of 119 reworded questions, and for 54 with words alone. One file that the search by words had found was lost. An answer took 664 ms instead of 95 ms, as the median on 4 processors.
 
 ONNX Runtime, which runs these models, no longer reports its use to its maker. Its current version for Linux did that when a model was loaded.
 
 When a new version has other rules for personal data, a shelf that was masked with the older ones is held back until `shelf update` has masked its text again. If an update deletes or replaces a file while a question about the shelf is being answered, the search begins again, so the old text isn't shown.
+
+### Shelves can read scanned pages
+
+`shelf build --scans` or `shelf update --scans` reads pages that are pictures, after all other text. It needs Tesseract, and it's off until you ask for it. `shelf status` counts the pages and says about how long they take.
+
+Every answer says when its text was read from a picture. `verify` then says `found_in_text_read_from_a_picture` and never `exact`, also for scanned documents in the app itself. A script that only looks for `exact` or `same_words` has to know the new word too, or look at `found`.
+
+On a shelf of 780 public PDFs, 30 of 30 questions about a scanned page had that page among the first ten results, and none of them before. Tesseract found 90% of the words on 50 other scanned pages of the same collections, but only 62% of the numbers.
 
 ### Units in table answers
 

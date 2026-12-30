@@ -81,6 +81,32 @@ jr-autorag shelf build "/srv/files/Contracts" --name contracts --as-you-go
 
 The names and dates of all files can be searched first, then their first pages, then the whole text. The first pages of a PDF are screened for hidden orders before you see them, but its later pages haven't been looked at by then. If one of those holds an order, the whole file disappears from the answers. If a question fits the name of a file that hasn't been read yet, that file moves to the front. Until everything has been read, each answer says how many files are waiting and that it can still change.
 
+## Read scanned pages
+
+A scanned page is a picture, and without `--scans` a shelf only lists it. With `--scans`, JR AutoRAG reads the words from the picture:
+
+```bash
+jr-autorag shelf build "/srv/files/Contracts" --name contracts --scans
+jr-autorag shelf update contracts --scans     # or later, for a shelf you already have
+```
+
+This needs [Tesseract](https://github.com/tesseract-ocr/tesseract), which you install yourself. The Docker images don't have it. It stays on for that shelf until you say `--no-scans`, and what was read stays then.
+
+The pictures come last, when all other text can be found already. `shelf status` says how many pages are still waiting and about how long they take. You can ask for that before you turn it on. A stopped run goes on with the next page when you start it again. A file gets its new text when all its pages are read, the files with the fewest pages first. If a question fits a file that's still waiting, that file moves to the front.
+
+Pages with only a stamp or a header above the picture are read too, and so are pages where another program left a broken text behind the picture. Text that somebody typed stays, unless the picture clearly holds more.
+
+**What a program reads from a picture can be wrong.** So every answer says it:
+
+- Results and `read` have the mark `scanned`, how sure the program was (`certainty`, from 0 to 1) and where the lines stand on the page (`area`). Below 0.8 there's also `low_certainty`, and many of the words may be wrong.
+- `verify` says `found_in_text_read_from_a_picture`, never `exact`. That means the program saw these words there. Compare them with the page before you rely on them, numbers most of all.
+
+Tesseract is set to English. For other languages, install their data and name them, for example `JR_SCAN_LANGUAGES=deu+eng`. This takes more time.
+
+We tried Tesseract on 100 scanned pages from GovDocs1 and Common Crawl, one page for each file. On the 50 pages that the settings weren't chosen on, it found 90% of the 4,501 words that we had typed off by eye, and gave 434 wrong ones. It's weak on numbers: of those it found 62%.
+
+A shelf of 780 PDFs from the same collections had 2,903 pages to read from pictures. That took 12 and a half minutes on 4 processors, or about 14,000 pages an hour. We had written 30 questions about scanned pages before the test. Without `--scans` none of those pages was found. With it all 30 were among the first ten results, 26 of them in first place.
+
 ## How long it takes
 
 We built a shelf from 38 archives of [GovDocs1](https://digitalcorpora.org/corpora/file-corpora/files/), a public collection of files from US government websites. That's 21.4 GB with 32,005 files that JR AutoRAG can read, among them 4.9 GB of plain text. On a rented Linux server with 4 processors, on December 29, 2026:
@@ -102,14 +128,14 @@ With `--as-you-go` on 2.1 GB of the same collection, 63 of 84 questions had thei
 
 `shelf status` counts these files, so nobody takes a missing answer for a "no":
 
-- Scans. A PDF without text is listed as a scan and isn't read. The same goes for single pages without text in other files.
+- Scans, unless you [let them be read](#read-scanned-pages). A PDF without text is listed as a scan. The same goes for single pages without text in other files.
 - Files that couldn't be read, counted by cause, for example a password or a damaged file.
 - Files that hold hidden orders to an AI model. They're held back by the same rules as in the app.
 - Files of other kinds, such as pictures and Outlook `.msg` files.
 
 Two kinds of files are in the answers and still need care, so every result from them has a mark:
 
-- `read_in_part` says what's missing, for example the rows behind the 10,000th of an Excel sheet, a chart, an attachment or a page without text. `shelf status` lists these files too. Pictures in a web page or a Word file aren't mentioned.
+- `read_in_part` says what's missing, for example the rows behind the 10,000th of an Excel sheet, a chart, an attachment or a page that is a picture. `shelf status` lists these files too. Pictures in a web page or a Word file aren't mentioned.
 - `changed_since` means that somebody changed the file after it was read. You see the old text until the running `shelf update` gets to it, and the file counts as waiting. A change is only noticed when an update starts.
 
 When a new version of JR AutoRAG has other rules for hidden orders, `shelf status` says how many files were screened with the old ones. The next `shelf update` screens their text again. It only opens those files again that were held back before or that hold a phrase the new rules take out.
