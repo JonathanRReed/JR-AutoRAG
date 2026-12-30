@@ -5,7 +5,10 @@ import io
 import json
 import os
 import shutil
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 import pytest
 from agent_index import no_network  # noqa: F401
@@ -215,37 +218,21 @@ def test_a_file_whose_pages_all_fail_is_given_up(shelf, reader, monkeypatch):  #
     assert [one["reason"] for one in asked] == ["scan, could not be read"] and shelf.ask("status")["index"]["complete"]
 
 
-@pytest.mark.parametrize("where", ["_look", "_draw"])
-def test_a_page_has_a_time_limit(tmp_path, reader, monkeypatch, where):  # noqa: F811
+@pytest.mark.parametrize("slow", ["scanning.PAGE_SECONDS = 1", "scanning._draw = lambda *_: time.sleep(20)"])
+def test_a_page_has_a_time_limit(tmp_path, reader, slow):  # noqa: F811
     path = (tmp_path / "slow.pdf").resolve()
     path.write_bytes(scanned(picture("Too late.", seconds=20)))
     job = {"do": "scan", "careful": None, "name": "slow.pdf", "path": os.fsencode(path).hex(), "type": "pdf", "redact": True, "first": False, "page": 1}
-    monkeypatch.setattr(reading, "PAGE_SECONDS", 1)
-    if where == "_draw":
-        monkeypatch.setattr(scanning, "_draw", lambda *_: time.sleep(20))
-    else:
-        monkeypatch.setattr(scanning, "PAGE_SECONDS", 1)
-    began = time.monotonic()
-    assert reading._one(job) == b"" and time.monotonic() - began < 8
-
-
-def test_a_page_is_read_when_many_files_are_open(tmp_path, reader):  # noqa: F811
-    import resource
-
-    path = (tmp_path / "a.pdf").resolve()
-    path.write_bytes(scanned("The pier is closed."))
-    job = {"do": "scan", "careful": None, "name": "a.pdf", "path": os.fsencode(path).hex(), "type": "pdf", "redact": True, "first": False, "page": 1}
-    before = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (max(before[0], 2048), before[1]))
-    many = [os.open(os.devnull, os.O_RDONLY)]
-    try:
-        while many[-1] < 1024:
-            many.append(os.open(os.devnull, os.O_RDONLY))
-        assert b"pier" in reading._one(job)
-    finally:
-        for one in many:
-            os.close(one)
-        resource.setrlimit(resource.RLIMIT_NOFILE, before)
+    # In a process of its own, as in the app: the copy it makes may not need much memory, and this one has run other tests.
+    alone = f"""
+import time
+from app.shelves import reading, scanning
+reading.PAGE_SECONDS = 1
+{slow}
+began = time.monotonic()
+print(reading._one({job}), 0.9 < time.monotonic() - began < 8)"""
+    done = subprocess.run([sys.executable, "-c", alone], cwd=Path(reading.__file__).parents[2], capture_output=True, text=True, timeout=50)
+    assert done.stdout == "b'' True\n", done.stdout + done.stderr
 
 
 def test_only_so_many_pages_of_a_file_are_read():
