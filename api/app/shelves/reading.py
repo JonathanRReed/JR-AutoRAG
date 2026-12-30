@@ -571,23 +571,23 @@ def failed(name: str, reason: str) -> Reading:
 
 
 def _read_file(job: dict[str, Any]) -> bytes:
-    return b"".join(pack(_reading(job)))
+    return b"".join(pack(_reading(job, look=False)))
 
 
 def _look_closely(job: dict[str, Any]) -> bytes:
     """What a person is shown of a file that is held back."""
     from ..core.source_screening import screening_rules
 
-    about = _reading(job).about
+    about = _reading(job, look=True).about
     return json.dumps({"rules": screening_rules(), **{name: about.get(name) for name in ("state", "reason", "sha256", "to_scan", "phrases", "found", "blocks")}}).encode()
 
 
-def _reading(job: dict[str, Any]) -> Reading:
+def _reading(job: dict[str, Any], *, look: bool) -> Reading:
     name, path = job["name"], Path(os.fsdecode(bytes.fromhex(job["path"])))
     try:
         pictures = kept(Path(job["pictures"])) if "pictures" in job else None
         reading = read(path, name, job["type"], redact=job["redact"], first=job["first"], pictures=pictures,
-                       released=job.get("released", False), look=job["do"] == "look")
+                       released=job.get("released", False), look=look)
     except CantRead as error:
         reading = failed(name, str(error))
     except OutOfTime:
