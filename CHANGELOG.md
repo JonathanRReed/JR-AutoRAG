@@ -38,7 +38,9 @@ When a new version has other rules for personal data, a shelf that was masked wi
 
 `shelf build --scans` or `shelf update --scans` reads pages that are pictures, after all other text. It's off until you ask for it. `shelf status` counts the pages and says about how long they take.
 
-There are two ways. `--scans careful` uses Darkline, and `--scans quick` uses Tesseract. `--scans` alone is careful where Darkline is installed. You install both yourself. A shelf remembers which one read each page, so you can begin quickly and have the same pages read carefully later.
+There are two ways. `--scans careful` uses Darkline, and `--scans quick` uses Tesseract. `--scans` alone is careful where Darkline is installed. You install both yourself. A shelf remembers which one read each page, so you can begin quickly and have the same pages read carefully later. `--scans off` turns it off.
+
+Typed text on a page stays as it is, and what was read comes after it. A page that can't be read keeps the text it had and is tried again, up to three times. `shelf status` names the pages that gave nothing, the language Tesseract read in, and pages that look like another language.
 
 On 50 scanned pages from GovDocs1 and Common Crawl that no setting was chosen on, with 4,501 words, careful found 97.1% of the words and 86.6% of the numbers, with 109 wrong words. Quick found 90.6% and 62.9%, with 406 wrong ones, in about a third of the time. In a shelf of 780 PDFs, 30 questions written before the test found their scanned page among the first ten results 30 times with quick and 29 times with careful.
 

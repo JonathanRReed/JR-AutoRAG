@@ -112,18 +112,20 @@ Finding a page is easier than reading every word on it. Of 30 questions written 
 
 You can begin quickly and be careful later. The shelf remembers which program read each page, and `shelf update --scans careful` reads the quick ones again. It begins with the pages that Tesseract was least sure of, and what was read quickly can be found until then. In the careful way Tesseract still helps, if it's there, with a page that Darkline can't read or isn't sure of.
 
-The way stays on for that shelf until you choose another one or say `--no-scans`, and what was read stays then.
+The way stays on for that shelf until you choose another one or say `--scans off`. What was read stays then.
 
 The pictures come last, when all other text can be found already. `shelf status` says how many pages are still waiting and about how long each way takes, also before you turn it on. A stopped run goes on with the next page when you start it again. A file gets its new text when all its pages are read, the files with the fewest pages first. If a question fits a file that's still waiting, that file moves to the front.
 
-Pages with only a stamp or a header above the picture are read too, and so are pages where another program left a broken text behind the picture. Text that somebody typed stays, unless the picture clearly holds more.
+Pages with only a stamp or a header above the picture are read too, and so are pages where another program left a broken text behind the picture. The typed text always stays as it is, and `verify` can still call it `exact`. What was read comes after it, without the lines that are typed there too. A shelf from an older version finds such pages at its next `shelf update` and reads only those files again.
+
+If a page can't be read, it keeps the text it had and is tried again at the next update. After three runs `shelf status` counts it as failed and says why. If 20 pages fail in a row and the program seems to be the cause, the reading stops, and all pages that are left wait. A picture on which no words were found is named with its page.
 
 **What a program reads from a picture can be wrong.** So every answer says it:
 
 - Results and `read` have the mark `scanned`, which program read it (`read_by`), how sure it was (`certainty`, from 0 to 1) and where the lines stand on the page (`area`). If it wasn't sure enough there's also `low_certainty`, and many of the words may be wrong.
 - `verify` says `found_in_text_read_from_a_picture`, never `exact`. That means the program saw these words there. Compare them with the page before you rely on them, numbers most of all.
 
-Darkline's models are made for Chinese, Japanese and languages in Latin letters, and need no setting. Tesseract is set to English. For other languages, install their data and name them, for example `JR_SCAN_LANGUAGES=deu+eng`. That takes more time. For Russian or Greek, say, use the quick way. Most of the pages we measured were English.
+Darkline's models are made for Chinese, Japanese and languages in Latin letters, and need no setting. Tesseract is set to English. For other languages, install their data and name them, for example `JR_SCAN_LANGUAGES=deu+eng`. That takes more time. `shelf status` and `read` name the language, and say when a page looks like another one. After you've changed `JR_SCAN_LANGUAGES`, `shelf update --scans quick` reads the pages again that Tesseract read in the old language. For Russian or Greek, say, use the quick way. Most of the pages we measured were English.
 
 ## How long it takes
 
@@ -161,6 +163,8 @@ When a new version of JR AutoRAG has other rules for hidden orders, `shelf statu
 A new version can also have other rules for personal data. A shelf that was masked with older ones is held back: `search`, `find`, `read`, `verify` and `cite` show nothing of it, and `shelf status` counts its files. The next `shelf update` masks the stored text again before it does anything else, and then the shelf is back. A file in which the new rules hide more is read again and gets new vectors. For 1.1 GB of public files with 408 million letters of text, that took 26 seconds on 4 processors. A program that was started before the update has to be started again with the new version.
 
 Email addresses, phone numbers and similar personal data are masked in the text and in names. `--keep-personal-data` at `shelf build` turns that off for this shelf.
+
+On scanned pages a misread letter can hide such a number from the rules, so they also look for numbers with letters or blanks in them, and mask long numbers that the program was unsure of. On bad scans some still get through, email addresses most of all. We printed 180 made-up values on a bad scan, 60 of each kind. With the careful way 6 phone numbers, 1 social security number and 27 email addresses could still be recognized, with the quick way 0, 2 and 1. On a clean scan none could. Of 9,687 words on 74 other public pages the added rules masked 13 with the quick way, and 6 of 9,921 with the careful way.
 
 Each file is read in a process of its own, without a network and with limits on time and memory. A damaged file can end that process, but the job goes on with the next one.
 
