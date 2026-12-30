@@ -8,12 +8,15 @@ import os
 import signal
 import sys
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from . import __version__
 from .agent.client import Client, default_data_dir
-from .agent.contract import BAD_INPUT, COMMANDS, EXIT_CODES, AgentError, Command, Param, describe, error_body, serialize
+from .agent.contract import BAD_INPUT, COMMANDS, EXIT_CODES, SHELF_COMMANDS, AgentError, Command, Param, describe, error_body, serialize
 from .agent.show import as_text, one_line
+
+if TYPE_CHECKING:
+    from .agent.shelves import ShelfLayer
 
 _STOPPED = 130
 
@@ -32,7 +35,7 @@ def _add(parser: argparse.ArgumentParser, param: Param, *, optional: bool) -> No
     if param.default not in (None, False):
         shown += f" Default: {param.default}."
     if param.positional:
-        parser.add_argument(param.name, nargs="+" if param.many else "?" if optional or not param.required else None, help=shown)
+        parser.add_argument(param.name, nargs=("+" if param.required else "*") if param.many else "?" if optional or not param.required else None, help=shown)
         return
     names = [*filter(None, [param.short]), param.flag]
     if param.kind == "boolean":
@@ -50,7 +53,8 @@ def _parser() -> argparse.ArgumentParser:
         prog="jr-autorag", formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Search your own documents and quote them exactly. No language model is used, and nothing leaves this computer.\n\n"
                     f"{names}\n  schema  Everything above and below as JSON, to learn the tool in one read.\n"
-                    "  mcp     The same commands as an MCP server on stdin and stdout.",
+                    "  mcp     The same commands as an MCP server on stdin and stdout.\n"
+                    "  shelf   Make and update shelves: for large collections, one for each group of readers.",
         epilog=f"Example:\n  {COMMANDS['search'].example}\n\nExit codes:\n{codes}\n\n"
                "JSON is written when the output does not go to a terminal. Messages go to stderr.",
         usage="jr-autorag [--data-dir FOLDER] [--json | --text] COMMAND ...")
@@ -70,6 +74,16 @@ def _parser() -> argparse.ArgumentParser:
     server = commands.add_parser("mcp", description="Run as an MCP server on stdin and stdout.")
     server.add_argument("--allow-index", action="store_true", help="Let agents add files as well. Without it they can only read.")
     _add_shared(server)
+    shelf = commands.add_parser("shelf", description="Make shelves for large collections, and keep them up to date.",
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                epilog="\n".join(f"  {name:<12} {command.summary}" for name, command in SHELF_COMMANDS.items()))
+    actions = shelf.add_subparsers(dest="action", metavar="ACTION", required=True, parser_class=_Parser, help=argparse.SUPPRESS)
+    for name, command in SHELF_COMMANDS.items():
+        one = actions.add_parser(name, description=f"{command.summary}\n\n{command.help}", epilog=f"Example:\n  {command.example}",
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+        for param in command.params:
+            _add(one, param, optional=False)
+        _add_shared(one)
     return parser
 
 
@@ -77,6 +91,8 @@ def _add_shared(parser: argparse.ArgumentParser, *, top: bool = False) -> None:
     """These work in front of the command and behind it."""
     unset: Any = None if top else argparse.SUPPRESS
     parser.add_argument("--data-dir", metavar="FOLDER", default=unset, help="The data folder of the app. Default: JR_DATA_DIR, or the app's own.")
+    parser.add_argument("--shelf", metavar="NAME", action="append", default=unset,
+                        help="Ask this shelf: a name or a folder. Several times for several shelves, * for all.")
     form = parser.add_mutually_exclusive_group()
     form.add_argument("--json", dest="form", action="store_const", const="json", default=unset, help="Write JSON.")
     form.add_argument("--text", dest="form", action="store_const", const="text", default=unset, help="Write text for people.")
@@ -101,7 +117,7 @@ def _arguments(command: Command, options: argparse.Namespace) -> dict[str, Any]:
     return args
 
 
-def _batch(client: Client, shared: dict[str, Any]) -> int:
+def _batch(client: Client | ShelfLayer, shared: dict[str, Any]) -> int:
     """Each question gets its own line, a wrong one too. The exit code is the worst of all."""
     worst = 0
     for raw in sys.stdin.buffer:
@@ -141,11 +157,28 @@ def main(argv: list[str] | None = None) -> int:
         _write(serialize(describe()), True)
         return 0
     data_dir = Path(options.data_dir).expanduser().absolute() if options.data_dir else default_data_dir()
+    try:
+        if options.command == "shelf":
+            from .agent.shelf_commands import run
+
+            code, body = run(options.action, _arguments(SHELF_COMMANDS[options.action], options), data_dir, _say)
+            _write(body, as_json)
+            return code
+        client: Client | ShelfLayer = Client(data_dir, _say)
+        if options.shelf:
+            from .agent.shelf_commands import open_shelves
+
+            client = open_shelves(options.shelf, data_dir)
+    except AgentError as error:
+        _write(serialize(error_body(options.command, error)), as_json)
+        return error.exit_code
+    except KeyboardInterrupt:
+        _say("Stopped. Run it again to go on.")
+        return _STOPPED
     if options.command == "mcp":
         from .agent.mcp_server import serve
 
-        return serve(data_dir, allow_index=options.allow_index)
-    client = Client(data_dir, _say)
+        return serve(data_dir, allow_index=options.allow_index, shelves=client if options.shelf else None)
     try:
         args = _arguments(COMMANDS[options.command], options)
         if options.command == "search" and options.batch:

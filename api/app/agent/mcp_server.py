@@ -13,12 +13,15 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import __version__
 from .client import Client
 from .contract import BAD_INPUT, COMMANDS, NOTHING, QUOTE_NOTE, STATUSES, UNTRUSTED, AgentError, Command, error_body, serialize
 from .show import one_line
+
+if TYPE_CHECKING:
+    from .shelves import ShelfLayer
 
 # The versions in which a server that only offers tools looks the same.
 _PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -94,20 +97,22 @@ def _error(number: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": number, "error": {"code": code, "message": message}}
 
 
-def serve(data_dir: Path, *, allow_index: bool) -> int:
+def serve(data_dir: Path, *, allow_index: bool, shelves: ShelfLayer | None = None) -> int:
     out, writing = sys.stdout.buffer, threading.Lock()
 
     def say(message: str) -> None:
         print(one_line(message), file=sys.stderr, flush=True)
 
     def ask(command: str, args: dict[str, Any]) -> tuple[int, str]:
+        if shelves is not None:
+            return shelves.ask(command, args)
         client = Client(data_dir, say)
         try:
             return client.ask(command, args)
         finally:
             client.close()
 
-    server = Server(ask, allow_index=allow_index)
+    server = Server(ask, allow_index=allow_index and shelves is None)
 
     def reply(message: Any) -> None:
         try:

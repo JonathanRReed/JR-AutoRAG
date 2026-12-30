@@ -10,13 +10,12 @@ import threading
 import unicodedata
 from collections import OrderedDict
 from collections.abc import Iterator
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
 from ..core.added_lines import added_lines
-from ..core.contextual_enrichment import ContextualEnricher
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
 from ..core.auth import get_auth
 from ..core.documents import Document, content_sha256, normalize_title
@@ -25,83 +24,18 @@ from ..core.markdown_text import uses_hash_headings
 from ..core.masked import MaskedDocument
 from ..core.pdf_pages import parse_page_ranges
 from ..core.pii_detector import mask_texts
-from ..core.places import Places, from_metadata, place_of
+from ..core.places import Places, from_metadata
 from ..core.source_screening import REASON_UNRESOLVED_SOURCE
 from .contract import without_controls
-from .fold import Folded
+from .view import _NOT_ORIGINAL, MISSING, WITHHELD, Closed, View
 
 if TYPE_CHECKING:
     from ..services import ServiceContainer
 
-MISSING, WITHHELD = "missing", "withheld"
-# Stands for each letter that is not from the document itself. No quote and no search can match it.
-_NOT_ORIGINAL = "\0"
 _MOST_VIEWS = 512
 _CUT_WORDS = re.compile("[\u00ad\u200b\u2060\ufeff]|[^\\W_][-\u2010\u2011,.]\\s*\n")
 _NUMBERED = re.compile(r"(?P<name>.+) \((?P<number>\d+)\)", re.DOTALL)
 _SAVED = re.compile(r"(?P<path>.*), saved (?P<day>\d{4}-\d{2}-\d{2}) [\d:]+", re.DOTALL)
-
-
-class Closed(Exception):
-    """This caller doesn't get the document. ``reason`` is all that may be said about it."""
-
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
-
-
-@dataclass(frozen=True)
-class View:
-    """A document as a caller may see it. Every place in ``text`` is the same as in the stored text."""
-
-    id: str
-    title: str
-    path: str
-    text: str
-    version: str  # SHA-256 of the stored text
-    file_sha256: str
-    type: str
-    date: str
-    trust: str
-    places: Places | None
-    labels: dict[int, str]
-    scanned: frozenset[int]
-    redacted: bool
-    filtered: bool
-    hash_headings: bool = field(repr=False, default=True)
-
-    @cached_property
-    def folded(self) -> Folded:
-        return Folded(self.text)
-
-    @cached_property
-    def headings(self) -> tuple[list[int], list[str]]:
-        return ContextualEnricher()._index_headings(self.text, hash_headings=self.hash_headings)
-
-    def section(self, start: int, end: int) -> str:
-        return " ".join(ContextualEnricher.extract_section_header(start, end, self.headings).split())
-
-    def place(self, start: int, end: int) -> dict[str, Any]:
-        """The first and last page with the numbers printed on them, the slides or the sheets, as far as they are known."""
-        first, last = place_of(self.places, start), place_of(self.places, end - 1)
-        if self.type != "pdf":
-            return {self.places.kind: first, f"{self.places.kind}_end": last} if self.places else {}
-        found: dict[str, Any] = {"page": first, "page_end": last, "page_label": self.labels.get(first),  # type: ignore[arg-type]
-                                 "page_label_end": self.labels.get(last)}  # type: ignore[arg-type]
-        if any(name in self.scanned for name, a, b in (self.places.spans if self.places else ()) if a < end and b > start):
-            found["scanned"] = True
-        return found
-
-    def clip(self, start: int, end: int) -> tuple[int, int]:
-        """The first run of the document's own text in this range, without blanks at its ends. Empty when there is none."""
-        text = self.text
-        while start < end and (text[start].isspace() or text[start] == _NOT_ORIGINAL):
-            start += 1
-        stop = text.find(_NOT_ORIGINAL, start, end)
-        end = stop if stop >= 0 else end
-        while end > start and text[end - 1].isspace():
-            end -= 1
-        return start, end
 
 
 def path_of(document: Document) -> str:

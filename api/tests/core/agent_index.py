@@ -16,10 +16,13 @@ from test_pdf_pages import pdf
 from test_places import labelled
 
 from app.agent.layer import Layer
+from app.agent.shelves import ShelfLayer
 from app.core.audit import get_audit_log
 from app.core.paths import set_active_data_dir
 from app.core.persistence import close_disk_caches
 from app.services import ServiceContainer
+from app.shelves.build import Builder
+from app.shelves.store import Shelf
 
 FOLDER = "Verträge & Akten 2026"
 LEASE = ("The lease begins in March.", "The tenant may end the lease with a notice period of three months. The rent is 900 euros.",
@@ -72,6 +75,9 @@ class Agent:
         assert body["exit_code"] == code
         return body
 
+    def id_of(self, path: Path) -> str:
+        return next(d.id for d in self.container.document_store.list() if d.metadata.get("source_path") == str(path.resolve()))
+
     def document(self, name: str) -> Any:
         return next(document for document in self.container.document_store.list() if name in document.title)
 
@@ -81,6 +87,40 @@ class Agent:
         close_disk_caches()
         get_audit_log()
         set_active_data_dir(None)
+
+
+class ShelfAgent:
+    """The same commands on shelves. Each folder that is added becomes one, and all of them are asked at once."""
+
+    def __init__(self, shelves: Path) -> None:
+        self._folder = shelves
+        self.shelves: dict[Path, Shelf] = {}
+        self.layer = ShelfLayer([])
+
+    def raw(self, command: str, **args: Any) -> tuple[int, str]:
+        return self.layer.ask(command, args)
+
+    def ask(self, command: str, **args: Any) -> dict[str, Any]:
+        if command == "index":
+            return {"counts": [self.add(Path(path)) for path in args["paths"]]}
+        code, text = self.raw(command, **args)
+        body = json.loads(text)
+        assert body["exit_code"] == code
+        return body
+
+    def add(self, root: Path, **how: Any) -> dict[str, int]:
+        root = root.resolve()
+        if root not in self.shelves:
+            name = f"shelf {len(self.shelves) + 1}"
+            self.shelves[root] = Shelf.make(self._folder / name, name, root, True)
+        with Builder(self.shelves[root], readers=1, **how) as builder:
+            counts = builder.update()
+        self.layer = ShelfLayer(self.shelves.values())
+        return counts
+
+    def id_of(self, path: Path) -> str:
+        path = path.resolve()
+        return next(shelf.id_of(path.relative_to(root).as_posix()) for root, shelf in self.shelves.items() if path.is_relative_to(root))
 
 
 @pytest.fixture
@@ -113,3 +153,16 @@ def agent(tmp_path, folder, no_network, monkeypatch):
     one.indexed = one.ask("index", paths=[str(folder)])
     yield one
     one.close()
+
+
+@pytest.fixture
+def shelf_agent(tmp_path, folder, no_network):
+    one = ShelfAgent(tmp_path / "shelves")
+    one.ask("index", paths=[str(folder)])
+    return one
+
+
+@pytest.fixture(params=["index", "shelf"])
+def either(request):
+    """The index of the app, and then the same on shelves."""
+    return request.getfixturevalue("agent" if request.param == "index" else "shelf_agent")

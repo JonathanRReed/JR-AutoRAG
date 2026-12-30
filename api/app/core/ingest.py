@@ -14,7 +14,6 @@ import json
 import logging
 import mimetypes
 import tempfile
-import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -51,11 +50,12 @@ from .document_parser import (
 )
 from .langextract_enricher import LangExtractEnricher
 from .local_first import LocalFirstRegistry
-from .markdown_text import is_markdown_upload, strip_markdown, uses_hash_headings, without_markup_characters
+from .markdown_text import is_markdown_upload, strip_markdown, uses_hash_headings
 from .ocr import OCRRouter, PAGE_TIMEOUT_SECONDS, _count_pages, active_pdf_session, pdf_read_session
 from .places import Places, moved_spans, spans_in_order, spans_of_items, to_metadata
 from .office_text import (
     _finalize_notes,
+    extract_docx_text,
     extract_eml_text,
     extract_html_text,
     extract_pptx_text,
@@ -79,14 +79,14 @@ from .pdf_pages import (
     text_score,
     tidy_text_layers,
 )
-from .prompt_guard import ThreatLevel, sanitize_at_ingest
+from .prompt_guard import ThreatLevel
 from .retrieval import RetrievalEngine
 from .source_screening import (
     LANGEXTRACT_SKIPPED_KEY,
-    MODEL_DIRECTED_GUARD_CATEGORIES,
     PROMPT_INJECTION_CATEGORIES_KEY,
     REASON_ASSISTANT_DIRECTED,
     scan_document_text,
+    screen_submitted_text,
     store_directive_scan,
     strip_server_owned_metadata,
 )
@@ -298,27 +298,9 @@ class IngestPipeline:
             meta["read_notes"] = _server_read_notes
         meta.setdefault("processing_status", "processing")
 
-        guard_categories: set[str] = set()
-        sanitized_text, injection_attempts = sanitize_at_ingest(
-            text,
-            source=f"document:{title}",
-            wrap_delimiters=False,
-        )
-        guard_runs = [injection_attempts]
-        # A Markdown upload keeps any marker the extractor is not sure about,
-        # and a kept marker can split a phrase the checks look for. So for a
-        # Markdown upload both checks also read the text with every markup
-        # character removed, which is what was stored before. The phrase guard
-        # is run on it the same way it was then, and what it finds is recorded
-        # with what it found in the stored text.
         markdown_upload = is_markdown_upload(meta)
-        if markdown_upload:
-            _, markup_free_attempts = sanitize_at_ingest(
-                without_markup_characters(text),
-                source=f"document:{title}",
-                wrap_delimiters=False,
-            )
-            guard_runs.append(markup_free_attempts)
+        screening = screen_submitted_text(text, title, markdown_upload)
+        sanitized_text, guard_runs = screening.text, screening.guard_runs
         all_attempts = [attempt for run in guard_runs for attempt in run]
         if all_attempts:
             threat_order = [ThreatLevel.NONE, ThreatLevel.LOW, ThreatLevel.MEDIUM, ThreatLevel.HIGH, ThreatLevel.CRITICAL]
@@ -327,15 +309,11 @@ class IngestPipeline:
             # The two runs mostly find the same phrases, so they are not added up.
             meta["prompt_injection_attempts"] = str(max(len(run) for run in guard_runs))
             meta["prompt_injection_threat_level"] = highest_threat.value
-            guard_categories = {attempt.pattern_matched for attempt in all_attempts}
-            meta[PROMPT_INJECTION_CATEGORIES_KEY] = ",".join(sorted(guard_categories))
-        # Scan the text as submitted, before phrase filtering, for text
-        # addressed to the assistant. The result is stored server-side and
-        # bound to the stored text.
-        directive_scan = scan_document_text(text, title, markdown_upload)
-        # New content has no operator decision yet, so flagged text is not
-        # sent to the LangExtract model.
-        assistant_directed = directive_scan.detected or bool(guard_categories & MODEL_DIRECTED_GUARD_CATEGORIES)
+            meta[PROMPT_INJECTION_CATEGORIES_KEY] = ",".join(sorted(screening.categories))
+        # The result of the scan is stored server-side and bound to the stored
+        # text. New content has no operator decision yet, so flagged text is
+        # not sent to the LangExtract model.
+        directive_scan, assistant_directed = screening.scan, screening.held
 
         langextract_result = self._run_langextract(
             enabled=with_model,
@@ -1376,42 +1354,7 @@ class IngestPipeline:
             return ""
 
     def _extract_docx_text(self, content: bytes) -> str:
-        """Extract text from a .docx using python-docx or a zip/XML fallback."""
-        docx_mod = _get_docx()
-        if docx_mod:
-            try:
-                doc = docx_mod.Document(io.BytesIO(content))
-                parts = [para.text for para in doc.paragraphs if para.text and para.text.strip()]
-                for table in doc.tables:
-                    for row in table.rows:
-                        row_text = " | ".join(cell.text.strip() for cell in row.cells)
-                        if row_text.strip(" |"):
-                            parts.append(row_text)
-                combined = "\n".join(parts)
-                if combined.strip():
-                    return combined
-            except Exception as exc:
-                print(f"Error extracting Word text: {exc}")
-
-        try:
-            with zipfile.ZipFile(io.BytesIO(content)) as archive:
-                xml_data = archive.read("word/document.xml")
-            root = ET.fromstring(xml_data)
-            namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-            lines: list[str] = []
-            buffer: list[str] = []
-            for elem in root.iter():
-                if elem.tag == f"{namespace}t" and elem.text:
-                    buffer.append(elem.text)
-                elif elem.tag == f"{namespace}p" and buffer:
-                    lines.append("".join(buffer).strip())
-                    buffer = []
-            if buffer:
-                lines.append("".join(buffer).strip())
-            return "\n".join([line for line in lines if line])
-        except Exception as exc:
-            print(f"Error parsing DOCX fallback: {exc}")
-            return ""
+        return extract_docx_text(content, _get_docx())
 
     def _chunker(self) -> tuple[int, Any]:
         """The passage length, and what cuts prose into passages, as set in Settings."""

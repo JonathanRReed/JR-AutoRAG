@@ -99,7 +99,7 @@ Claude Code, Codex and other agents can search the same index from the command l
 api/.venv/bin/jr-autorag search "notice period for the lease"
 ```
 
-[Search for agents](docs/agents.md) shows the setup and an example. An agent sees everything your index holds, so read the part about that first.
+[Search for agents](docs/agents.md) shows the setup and an example. An agent sees everything your index holds, so read the part about that first. For a file server with very many files, there are [shelves](docs/shelves.md).
 
 ## Compare documents
 

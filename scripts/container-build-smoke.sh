@@ -62,6 +62,7 @@ if [[ "${API_BUILT}" != 0 || "${WEB_BUILT}" != 0 ]]; then
 fi
 
 docker run --rm "${API_IMAGE}" python -c "from app.main import app; print('api_container_import=pass')"
+API_IMAGE="${API_IMAGE}" bash "${ROOT_DIR}/scripts/shelf-reader-smoke.sh"
 docker network create "${NETWORK_NAME}" >/dev/null
 docker run -d --rm --network "${NETWORK_NAME}" --name "${API_CONTAINER}" -p "127.0.0.1:${API_PORT}:8000" "${API_IMAGE}" >/dev/null
 wait_for_url "http://127.0.0.1:${API_PORT}/healthz" "${TMP_DIR}/healthz.json" "API"

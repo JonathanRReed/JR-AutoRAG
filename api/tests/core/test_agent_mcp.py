@@ -48,6 +48,17 @@ def test_both_doors_give_the_same_body(shared):  # noqa: F811
         assert len(result.content) == 1 and result.model_dump()["is_error"] is (code > 1)
 
 
+def test_a_question_that_is_too_long_is_refused_at_both_doors(shared):  # noqa: F811
+    async def talk(session):
+        return await session.call_tool("search", {"question": "lease " * 1667, "profile": "words"})
+
+    code, out, _ = shared.run("search", "lease " * 1667, "--profile", "words")
+    error = json.loads(out)["error"]
+    assert code == 2 and error["field"] == "question" and "10,002" in error["message"] and "At most 10,000 characters" in error["hint"]
+    assert with_client(shared, talk).content[0].text + "\n" == out
+    assert shared.ask("search", ("lease " * 1667)[:10_000], "--profile", "words")["results"]
+
+
 def test_the_tools_are_few_and_index_only_on_request(shared):  # noqa: F811
     async def talk(session):
         return {tool.name: tool for tool in (await session.list_tools()).tools}
