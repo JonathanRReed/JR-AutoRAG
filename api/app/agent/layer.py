@@ -171,7 +171,7 @@ class Layer(Answers):
         wanted = _nfc(name).casefold()
         for fits in (
             lambda d: d.id == name,
-            lambda d: wanted in (_nfc(name_).casefold() for name_ in (gate.known(d).title, gate.known(d).path)),
+            lambda d: wanted in (_nfc(name_).casefold() for name_ in (gate.title(d), gate.known(d).path)),
             lambda d: PurePath(_nfc(gate.known(d).path).casefold()).name == wanted,
             lambda d: len(name) >= 8 and d.id.startswith(name.lower()),
         ):
@@ -229,7 +229,7 @@ class Layer(Answers):
         if gate.redacts and self._views.new_letters(everything) > _MANY_LETTERS:
             progress("Looking for personal data to mask. This happens once after a start...")
         documents = self._filtered(gate, everything, args)
-        return gate, everything, documents, {document.id: masked for document in documents if (masked := gate.known(document).masked)}
+        return gate, everything, documents, {document.id: masked for document in documents if (masked := gate.masked(document))}
 
     async def _until_loaded(self, dense: bool, rerank: bool, progress: Progress) -> None:
         engine = self._container.retrieval_engine
@@ -344,7 +344,7 @@ class Layer(Answers):
         page = _Page(args, _Cursor(self._seal, index["version"], "find", args, "jr-autorag find " + _quoted(args["words"])))
         total = holders = 0
         full = False
-        for document in sorted(documents, key=lambda d: (_nfc(gate.known(d).path or gate.known(d).title).casefold(), d.id)):
+        for document in sorted(documents, key=lambda d: (_nfc(gate.known(d).path or gate.title(d)).casefold(), d.id)):
             try:
                 view = gate.open(document.id)
             except Closed:
@@ -407,7 +407,7 @@ class Layer(Answers):
         if not same:
             return {}
         return {
-            "same_text_in": [{"document_id": one.document.id, "title": one.title, "path": one.path} for one in same[:5]],
+            "same_text_in": [{"document_id": one.document.id, "title": gate.title(one.document), "path": one.path} for one in same[:5]],
             "same_text_note": "The same text also stands in these other documents. This citation does not hold for them.",
         }
 
@@ -442,7 +442,7 @@ class Layer(Answers):
 
         def names(found: list[Document]) -> list[dict[str, Any]]:
             known = sorted((gate.known(document) for document in found), key=lambda one: (one.path, one.document.id))
-            return [{"document_id": one.document.id, "title": one.title, "path": one.path} for one in known[:100]]
+            return [{"document_id": one.document.id, "title": gate.title(one.document), "path": one.path} for one in known[:100]]
 
         block = self._index_block(gate, documents)
         passages, without_vector = engine.count_passages({document.id for document in documents})
