@@ -206,12 +206,12 @@ def _threads() -> ThreadPoolExecutor:
     return ThreadPoolExecutor(min(16, processors()), thread_name_prefix="shelf-vectors")
 
 
-def nearest(shelves: list[Meaning | None], chosen: list[Any], question: np.ndarray, files: int, path_of: Callable[[int, int], str]) -> list[Near]:
+def nearest(shelves: list[Meaning | None], chosen: list[Any], question: np.ndarray, files: int, path_of: Callable[[int, int], list[str]]) -> list[Near]:
     """The excerpts that are closest to the question, from at least so many files, as far as there are any.
 
     The bits pick the excerpts for a closer look. It's the same number of them on one shelf or on several, and all that are as
     close as the last one come along, so it doesn't matter how the files are spread. When that would be too many, those come along
-    whose paths are first. ``path_of`` gives the path of a file by its shelf and number.
+    whose names are first. ``path_of`` gives the parts of a file's path by its shelf and number, see ``search.upwards``.
     """
     mark = bits(question.astype("<f2")[None])[:, 0]
     work = [(place, part, dead, at) for place, shelf in enumerate(shelves) if shelf
@@ -243,8 +243,8 @@ def nearest(shelves: list[Meaning | None], chosen: list[Any], question: np.ndarr
     return [Near(*one) for one in _from_files(found, files)]
 
 
-def _first_by_path(picked: list[tuple[int, Vectors, np.ndarray]], path_of: Callable[[int, int], str]) -> list[np.ndarray]:
-    """As many of these excerpts as get a closer look, in the order of their paths."""
+def _first_by_path(picked: list[tuple[int, Vectors, np.ndarray]], path_of: Callable[[int, int], list[str]]) -> list[np.ndarray]:
+    """As many of these excerpts as get a closer look, in the order that ``path_of`` gives."""
     path = cache(path_of)
     everything = ((path(place, number), place, row, job, one) for job, (place, part, at) in enumerate(picked)
                   for one, number, row in zip(at.tolist(), part.files[at].tolist(), part.rows[at].tolist(), strict=True))

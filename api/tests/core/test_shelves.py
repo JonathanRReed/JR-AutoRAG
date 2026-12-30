@@ -431,6 +431,29 @@ def test_an_update_reads_what_is_new_and_drops_what_is_gone(shelf):
     assert shelf.ask("find", words="sold")["total"] == shelf.ask("find", words="red")["total"] == 0
 
 
+@pytest.mark.parametrize("emptied", [False, True])
+def test_a_shelf_without_files_changes_nothing_on_the_others(shelf, tmp_path, monkeypatch, emptied):
+    write(shelf.files, lease_txt="The notice period is three months.", tax_txt="The tax is due in May.")
+    shelf.add(shelf.files)
+    alone = {command: shelf.ask(command, **{"question" if command == "search" else "words": "notice period"}) for command in ("search", "find")}
+    none = tmp_path / "none"
+    none.mkdir()
+    if emptied:
+        monkeypatch.setattr(build, "_CLEAN_ABOVE", 0)
+        write(none, a_txt="Soon gone.")
+        shelf.add(none)
+        (none / "a.txt").unlink()
+    shelf.add(none)
+    for command, before in alone.items():
+        body = shelf.ask(command, **{"question" if command == "search" else "words": "notice period"})
+        assert body["results"] == before["results"] and body["index"]["documents"] == 2 and "warnings" not in body
+    status = shelf.ask("status")
+    assert (status["exit_code"], status["documents"]["ready"]) == (FOUND, 2)
+    empty = ShelfLayer([shelf.shelves[none.resolve()]])
+    assert json.loads(empty.ask("search", {"question": "notice period"})[1])["error"]["code"] == "no_documents"
+    assert _described([shelf.shelves[none.resolve()]])["shelves"][0]["complete"]
+
+
 def test_a_missing_or_empty_folder_empties_no_shelf(shelf, tmp_path):
     write(shelf.files, a_txt="The crane stops.")
     shelf.add(shelf.files)

@@ -460,7 +460,7 @@ class ShelfLayer(Answers):
 
         model = self._models.get(models.SEARCH)
         near = nearest([seen.meaning if one else None for seen, one in zip(gate.seen, compared, strict=True)], chosen,
-                       model.encode(question), search.BY_MEANING, lambda place, number: key(gate.seen[place].file(number)["path"]))
+                       model.encode(question), search.BY_MEANING, lambda place, number: search.upwards(gate.seen[place].file(number)["path"]))
         order = search.joined(gate.seen, order, near)
         return search.reranked(order, question, self._models.get(models.RERANKING).predict) if used == "best" else order
 

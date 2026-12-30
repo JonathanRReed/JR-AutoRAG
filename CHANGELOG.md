@@ -34,6 +34,8 @@ ONNX Runtime, which runs these models, no longer reports its use to its maker. I
 
 When a new version has other rules for personal data, a shelf that was masked with the older ones is held back until `shelf update` has masked its text again. If an update deletes or replaces a file while a question about the shelf is being answered, the search begins again, so the old text isn't shown.
 
+Results that fit equally well now come in the order of their file names. So it makes no difference whether a folder is a shelf of its own or part of a larger one. A shelf without files no longer stops a search on the other shelves.
+
 ### Shelves can read scanned pages
 
 `shelf build --scans` or `shelf update --scans` reads pages that are pictures, after all other text. It's off until you ask for it. `shelf status` counts the pages and says about how long they take.
