@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import unicodedata
 from types import SimpleNamespace
 
@@ -138,7 +139,8 @@ def test_a_masked_value_answers_like_one_that_is_not_there(agent, desk):  # noqa
         code, text = agent.raw(command, **{name: there}, **args)
         other_code, other = agent.raw(command, **{name: absent}, **args)
         for guess, word in zip(there.split(), absent.split(), strict=True):
-            text, other = text.replace(guess, "#"), other.replace(word, "#")
+            # Only as a word of its own: the hashes in an answer are random and can hold these digits.
+            text, other = (re.sub(rf"(?<![0-9a-z]){re.escape(one)}(?![0-9a-z])", "#", whole_) for one, whole_ in ((guess, text), (word, other)))
         assert (code, text) == (other_code, other)
 
     for there, absent in (("6789", "6788"), ("123-45-6789", "321-54-9876"), ("harbour 6789", "harbour 6788")):
