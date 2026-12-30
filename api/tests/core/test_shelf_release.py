@@ -126,7 +126,7 @@ def test_the_list_names_each_held_file_and_how_to_look_at_it(shelf):  # noqa: F8
     shelf.add(shelf.files)
     person = at(shelf, "held", "shelf 1")
     assert person.end() == FOUND
-    assert "holds 2 files back" in person.text and "  | a.txt" in person.text and "b.txt" not in person.text
+    assert "Held back on the shelf shelf 1: 2." in person.text and "  | a.txt" in person.text and "b.txt" not in person.text
     assert "reads like an order to an AI model" in person.text and "anna.miller" not in person.text and "\u2588" in person.text
     some = re.search(r'To look at one: jr-autorag shelf held "shelf 1" (\w{12})', person.text)[1]
     shown = at(shelf, "held", "shelf 1", some)

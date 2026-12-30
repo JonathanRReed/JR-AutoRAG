@@ -134,12 +134,12 @@ def _list(terminal: Terminal, shelf: Shelf) -> int:
     if not held and not released:
         terminal.say(f"The shelf {shelf.name} holds no file back.")
         return NOTHING
-    terminal.say(f"The shelf {shelf.name} holds {len(held)} files back. The lines with | are the names of the files.")
+    terminal.say(f"Held back on the shelf {shelf.name}: {len(held)}. The lines with | are the names of the files.")
     for one in held:
         terminal.say("", f"{one.id[:12]}  {_why(one)}")
         terminal.show([(False, one.path)])
     if released:
-        terminal.say("", f"{len(released)} files were released by a person.")
+        terminal.say("", f"Released by a person: {len(released)}.")
         for one in released:
             terminal.say("", f"{one.id[:12]}  Released by {one.release['account']} on {one.release['at'][:10]}.")
             terminal.show([(False, one.path)])
