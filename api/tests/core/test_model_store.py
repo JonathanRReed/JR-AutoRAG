@@ -431,3 +431,10 @@ def test_models_on_an_apple_gpu_take_turns(device: str, together: int):
 
     assert answers == [["a"]] * 4
     assert most == together
+
+
+def test_the_model_runtime_is_told_to_report_nothing():
+    """In a new process, because the runtime looks at this when it is loaded."""
+    env = {name: value for name, value in os.environ.items() if name != "ORT_DISABLE_TELEMETRY"}
+    code = "import app.model_store, os; print(os.environ.get('ORT_DISABLE_TELEMETRY'))"
+    assert subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout.strip() == "1"
