@@ -26,7 +26,7 @@ from app.agent.shelf_commands import find
 from app.agent.shelves import ShelfLayer
 from app.cli import main
 from app.core import source_screening
-from app.shelves import build, reading, search
+from app.shelves import build, reading, search, store
 from app.shelves.build import Builder, remove_file
 from app.shelves.store import Batch, Shelf, ShelfError, Words, files_of, shelves_dir
 
@@ -1101,3 +1101,37 @@ def test_a_clock_that_was_ahead_does_not_put_off_the_clean_up(shelf, monkeypatch
         remove_file(one, "a.txt")
     shelf.add(shelf.files)
     assert on_disk(one, "Zanzibar", "zanzibar") == set()
+
+
+@pytest.mark.parametrize("alike", [True, False])
+def test_an_index_that_is_searched_in_groups_gives_the_same(shelf, tmp_path, monkeypatch, alike):
+    """Also when the passages of one shelf are much longer than those of another, which changes the scores of its group."""
+    pick = random.Random(5)
+    for number in range(400):
+        size = pick.choice((5, 30, 90)) if alike else (4, 120)[number % 2]
+        write(tmp_path / f"part{number % 2}", **{f"f{number:03}_txt": " ".join(f"word{int(pick.paretovariate(0.6)) % 300}" for _ in range(size))})
+    for part in range(2):
+        shelf.add(tmp_path / f"part{part}")
+    questions = [" ".join(f"word{pick.randrange(1, 40)}" for _ in range(count)) for count in (1, 2, 5, 9, 9, 12)]
+    filters = {}, {"path": "f1*"}, {"after": "2000-01-01"}
+
+    def ask():
+        layer = ShelfLayer([Shelf(one.folder) for one in shelf.shelves.values()])
+        return [layer.ask("search", {"question": question, "profile": "words", "results": 50, "tokens": 50_000, "min_evidence": "none", **more})
+                for question in questions for more in filters], layer
+
+    monkeypatch.setattr(search, "POOL", 20)
+    monkeypatch.setattr(search, "_FILES", 10)
+    whole, layer = ask()
+    monkeypatch.setattr(store, "_IN_A_GROUP", 1)
+    monkeypatch.setattr(store, "processors", lambda: 3)
+    grouped, layer = ask()
+    assert grouped == whole
+    seen = [one.snapshot() for one in layer._shelves]
+    index = Words.joined([one.words for one in seen])
+    assert len(index.groups) > 1 and sum(group.entries for group in index.groups) == index.entries
+    for question in questions:
+        weights = search._weights(seen, "words", question.split())
+        found = search._hits(index, lambda one: search._scored(one, weights), 30)
+        first = index.searcher.search(search._scored(index, weights), 30, count=False).hits
+        assert [(score, at.segment_ord, at.doc) for score, at in found] == [(score, at.segment_ord, at.doc) for score, at in first]

@@ -31,6 +31,7 @@ import zstandard
 from filelock import FileLock
 
 from ..agent.citations import Seal
+from .models import processors
 from .reading import _PASSAGE, READY, STATES, WAITING, Passage, Reading, packed
 
 if TYPE_CHECKING:
@@ -40,6 +41,7 @@ FORMAT = 2
 _BLOCK = 65_536
 _PLACE = struct.Struct("<QQIIII")  # Of a file in its batch: its text, its facts, how long they are, its first passage, their number.
 _MOST_OPEN = 128
+_IN_A_GROUP = 1_000_000  # A word index with fewer entries than two of these is searched as a whole.
 WORDS, NAMES, VECTORS = "words", "names", "vectors"
 _NAME = re.compile(r"[\w][\w .-]{0,79}")
 
@@ -277,7 +279,7 @@ class Words:
     """A word index in one state, opened for reading. With ``others``, the indexes of several shelves as one."""
 
     def __init__(self, folder: Path, meta: dict[str, Any], kind: str, *others: tuple[Path, dict[str, Any]]) -> None:
-        self._states, self._kind = [(folder, meta), *others], kind
+        self._states, self.kind = [(folder, meta), *others], kind
         # The library wants a folder that it can write to, with one state in it.
         view = Path(tempfile.mkdtemp(prefix="jr-shelf-"))
         self._end = weakref.finalize(self, shutil.rmtree, view, True)
@@ -307,6 +309,26 @@ class Words:
         self.whole = sum(part["max_doc"] for part in parts)  # With the deleted ones, which the library goes on counting.
         self._joined: tuple[list[Words], Words] | None = None
 
+    @cached_property
+    def groups(self) -> list[Words]:
+        """The same entries in groups that can be searched at the same time, because the library uses one processor for a search."""
+        parts = [(part["max_doc"], place, folder, {**state, "segments": [part]})
+                 for place, (folder, state) in enumerate(self._states) for part in state["segments"]]
+        sizes = [0] * min(processors(), len(parts), self.whole // _IN_A_GROUP)
+        if len(sizes) < 2:
+            return [self]
+        held: list[list[tuple[int, Path, dict[str, Any]]]] = [[] for _ in sizes]
+        for size, place, folder, state in sorted(parts, key=lambda one: -one[0]):
+            smallest = sizes.index(min(sizes))
+            sizes[smallest] += size
+            held[smallest].append((place, folder, state))
+        groups = []
+        for group in held:
+            (_, folder, state), *others = group
+            groups.append(Words(folder, state, self.kind, *((folder, state) for _, folder, state in others)))
+            groups[-1].shelf_of = [place for place, *_ in group]
+        return groups
+
     @staticmethod
     def joined(indexes: list[Words]) -> Words:
         """These indexes as one, so that a passage is compared with those of all shelves in the same way."""
@@ -315,7 +337,7 @@ class Words:
             return first
         if (kept := first._joined) is None or kept[0] != others:
             folder, meta = first._states[0]
-            kept = first._joined = others, Words(folder, meta, first._kind, *(one._states[0] for one in others))
+            kept = first._joined = others, Words(folder, meta, first.kind, *(one._states[0] for one in others))
         return kept[1]
 
     def rows(self, query: tantivy.Query, limit: int, field: str = "row") -> list[tuple[float, int]]:

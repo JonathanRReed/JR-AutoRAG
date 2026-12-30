@@ -31,7 +31,8 @@ CLOSER = 4000  # So many excerpts are compared by their numbers, over all shelve
 _MOST_ALIKE = 4 * CLOSER
 _NOT_ASKED = NUMBERS + 1  # The distance of an excerpt that may not be found.
 _AT_ONCE = 250_000
-_SMALL = 100_000  # Neighbouring files of vectors with fewer excerpts than this are made into one at a clean-up.
+_SMALL = 100_000  # Neighbouring files of vectors with fewer excerpts than this are made into one, at a clean-up
+_MANY = 16  # or when there are more of them than this.
 _ONE_BY_ONE = [("files", "<u4"), ("rows", "<u4"), ("days", "<u4"), ("types", "S8")]
 
 
@@ -142,8 +143,14 @@ def without(folder: Path, state: dict[str, Any], numbers: Iterable[int], generat
     return {**state, "gone": name}
 
 
+def merged(folder: Path, state: dict[str, Any], generation: int) -> dict[str, Any]:
+    """Make small files of vectors into few when there are many of them. A reader keeps each one open."""
+    small = sum((folder / name).stat().st_size < _SMALL * (4 + 2 * NUMBERS) for name in state["batches"])
+    return {**cleaned(folder, {**state, "gone": None}, generation), "gone": state["gone"]} if small > _MANY else state
+
+
 def cleaned(folder: Path, state: dict[str, Any], generation: int) -> dict[str, Any]:
-    """Write the files of vectors again that hold some of deleted files, and make many small ones into few."""
+    """Write the files of vectors again that hold some of deleted files, and make small neighbours into one."""
     gone, names = _gone(folder, state), []
     waiting: list[tuple[str, Vectors, bool]] = []
 

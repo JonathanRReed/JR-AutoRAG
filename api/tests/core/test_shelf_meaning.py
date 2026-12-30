@@ -351,6 +351,24 @@ def test_small_files_of_vectors_are_made_into_one(shelf):
     assert titles({"results": after}) == [title for title in titles({"results": before}) if title != "pets.txt"]
 
 
+def test_a_long_build_leaves_few_files_of_vectors(shelf, monkeypatch):
+    """Each of them stays open in a reader, and a computer only allows so many open files."""
+    monkeypatch.setattr(meaning, "_MANY", 3)
+    monkeypatch.setattr(meaning, "_SMALL", 20)
+    monkeypatch.setattr(encode, "_EXCERPTS_AT_ONCE", 4)
+    monkeypatch.setattr(build, "_EXCERPTS_IN_A_BATCH", 1)
+    write(shelf.files, **{f"f{n:03}_txt": f"Matter{n} is for the physician." for n in range(200)})
+    shelf.add(shelf.files)
+    one = only(shelf)
+    remove_file(one, "f007.txt")
+    shelf.add(shelf.files)
+    vectors = one.read_current()["vectors"]
+    assert len(vectors["batches"]) <= 203 // 20 + 4 and {path.name for path in (one.folder / "vectors").iterdir()} == {*vectors["batches"], vectors["gone"]}
+    assert len(held(one)) == 203 and sum(held(one).values()) == 202
+    body = shelf.ask("search", question="doctor", profile="fast", **{**ALL, "results": 100})
+    assert len(body["results"]) > 40 and "f007.txt" not in titles(body)
+
+
 # On the way there
 
 

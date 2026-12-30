@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import fnmatch
+import heapq
 import math
 import re
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 from typing import Any, NamedTuple
 
 import tantivy
 
 from ..core.words import words
+from .models import processors
 from .reading import PART, READY, Passage, index_words
 from .store import NAMES, SCHEMAS, WORDS, Snapshot, Words, key
 
@@ -23,6 +27,7 @@ BY_MEANING = 100  # Files that are closest to the question by meaning.
 RERANKED = 50  # Files that the second model puts in order.
 _FIRST = 9  # The first file of a list gets 1/10, the next one 1/11 and so on.
 _BY_NAME = 50  # Files whose names fit are looked at as well.
+_LOOSE = 0.02  # The scores of two groups of a word index may differ by this much. Otherwise it's searched as a whole.
 _WINDOW = 12
 _BEHIND = 400  # Bytes behind a passage, where a word that is broken at its end goes on.
 _LISTED = 5000  # The word index gets a list of files up to this length. Above it, their passages are picked out afterwards.
@@ -170,16 +175,22 @@ def _picked(shelves: list[Snapshot], chosen: list[Which], kind: str, asked: list
     Those that are as good as the last one come along. So it doesn't matter on how many shelves they are.
     """
     index = Words.joined([shelf.words if kind == WORDS else shelf.names for shelf in shelves])
-    query = _scored(index, _weights(shelves, kind, asked))
+    weights = _weights(shelves, kind, asked)
     wanted = None if any(one.files is None for one in chosen) else frozenset(number for one in chosen for number in one.files or ())
-    if query is None or wanted is not None and not wanted:
+    if wanted is not None and not wanted:
         return []
-    if states:
-        query = Query.boolean_query([(Occur.Must, query), (Occur.Must, Query.const_score_query(index.any_of("state", list(states)), 0.0))])
-    query = _narrow(index, query, chosen[0]._replace(files=wanted))
+
+    def query_on(one: Words) -> tantivy.Query | None:
+        query = _scored(one, weights)
+        if query is not None and states:
+            query = Query.boolean_query([(Occur.Must, query), (Occur.Must, Query.const_score_query(one.any_of("state", list(states)), 0.0))])
+        return query and _narrow(one, query, chosen[0]._replace(files=wanted))
+
+    if query_on(index) is None:
+        return []
     limit = 2 * most
     while True:
-        hits = index.searcher.search(query, limit, count=False).hits
+        hits = _hits(index, query_on, limit)
         at = [address for _, address in hits]
         numbers = index.searcher.fast_field_values("file", at)
         rows = index.searcher.fast_field_values("row", at) if kind == WORDS else numbers
@@ -192,6 +203,43 @@ def _picked(shelves: list[Snapshot], chosen: list[Which], kind: str, asked: list
         if len(hits) < limit or least is not None and least > round(hits[-1][0], 4) or limit >= _MOST_HITS and len(found) >= most:
             return [(place, row, number) for score, place, row, number in found if least is None or score >= least]
         limit *= 2
+
+
+@cache
+def _searchers() -> ThreadPoolExecutor:
+    return ThreadPoolExecutor(processors(), thread_name_prefix="shelf-words")
+
+
+def _hits(index: Words, query_on: Callable[[Words], tantivy.Query | None], limit: int) -> list[tuple[float, Any]]:
+    """What the index puts first.
+
+    A large index is searched in groups at the same time. Passages are a little longer or shorter in one group than in another, and
+    that changes the scores a little. So the groups only name the files that can be among the best, and then the whole index looks
+    at these files alone. That gives the same as if it had looked at all of them.
+    """
+    query = query_on(index)
+
+    def best_of(group: Words) -> list[tuple[float, int, tuple[int, int]]]:
+        if (its := query_on(group)) is None:
+            return []
+        hits = group.searcher.search(its, limit, count=False).hits
+        at = [address for _, address in hits]
+        files, rows = (group.searcher.fast_field_values(field, at) for field in ("file", "row"))
+        return [(score, file, (group.shelf_of[address.segment_ord], row)) for (score, address), file, row in zip(hits, files, rows, strict=True)]
+
+    if index.kind == WORDS and len(index.groups) > 1:
+        found = list(_searchers().map(best_of, index.groups))
+        scores = heapq.nlargest(limit, (score for group in found for score, *_ in group))
+        least = scores[-1] * (1 - _LOOSE) if len(scores) == limit else 0
+        likely = [one for group in found for place, one in enumerate(group) if one[0] >= least or place < 3]
+        files = index.any_of("file", sorted({file for _, file, _ in likely}))
+        hits = index.searcher.search(Query.boolean_query([(Occur.Must, query), (Occur.Must, Query.const_score_query(files, 0.0))]), limit, count=False).hits
+        at = [address for _, address in hits]
+        there = {(index.shelf_of[address.segment_ord], row): score for (score, address), row in zip(hits, index.searcher.fast_field_values("row", at), strict=True)}
+        apart = [there[place] / score for score, _, place in likely if place in there]
+        if not apart or max(apart) <= (1 + _LOOSE) * min(apart):
+            return hits
+    return index.searcher.search(query, limit, count=False).hits
 
 
 def _by_name(shelves: list[Snapshot], chosen: list[Which], asked: list[str]) -> list[tuple[int, int, int]]:

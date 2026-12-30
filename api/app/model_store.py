@@ -11,6 +11,7 @@ that ONNX Runtime can map into memory.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import errno
 import functools
 import hashlib
@@ -24,7 +25,6 @@ import sys
 import threading
 import weakref
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -47,14 +47,14 @@ class ModelDownloadError(RuntimeError):
     """A download failed or did not match its pinned hash."""
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class ModelFile:
     path: str
     size: int
     sha256: str
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class LightModel:
     model_id: str
     revision: str
@@ -69,6 +69,7 @@ class LightModel:
     pooling: str = ""
     head: bool = False
     onnx_arm64: ModelFile | None = None  # same weights, faster on ARM
+    repo: str = ""  # Where it comes from, when that isn't its name here.
 
     @property
     def network(self) -> ModelFile:
@@ -132,6 +133,12 @@ LIGHT_MODELS: dict[str, LightModel] = {model.model_id: model for model in (
         ModelFile("3_LayerNorm/model.safetensors", 4248, "3906f4be69408f4f370c7bfdc2de6ef825d4d1f4da4f01221d831336c0e3a91a"),
         ModelFile("4_Dense/model.safetensors", 2196, "1a391820f020c8fc3efb1da894e1719cfdfb8a6c73d214f34f5b1802bac8b9dd")),
 )}
+_SMALL = LIGHT_MODELS["cross-encoder/ettin-reranker-32m-v1"]
+# For shelves. The small file rounds so much on x86 processors that it often puts other files first than on ARM.
+_WHOLE = dataclasses.replace(
+    _SMALL, model_id=f"{_SMALL.model_id}-full", repo=_SMALL.model_id, label=f"{_SMALL.label} · uncompressed", onnx_arm64=None,
+    onnx=ModelFile("onnx/model.onnx", 127737036, "31061d9f54e8303f5d95cf3433dcf99f50d5f6de283c3b8357452be8c824142f"))
+LIGHT_MODELS[_WHOLE.model_id] = _WHOLE
 
 
 def store_dir() -> Path:
@@ -470,7 +477,7 @@ def fetch(model_id: str, on_progress: Callable[[int, int], None] | None = None) 
                     target.parent.mkdir(parents=True, exist_ok=True)
                     if not (target.exists() and _digest(target) == item.sha256):
                         before = done
-                        _download(client, f"{base}/{model.model_id}/resolve/{model.revision}/{item.path}", target, item,
+                        _download(client, f"{base}/{model.repo or model.model_id}/resolve/{model.revision}/{item.path}", target, item,
                                   lambda n, before=before: on_progress(before + n, model.size) if on_progress else None)
                     done += item.size
                     if on_progress:

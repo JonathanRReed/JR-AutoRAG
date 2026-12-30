@@ -718,7 +718,7 @@ class Builder:
         return busy
 
     def _publish_vectors(self) -> None:
-        from .meaning import write
+        from .meaning import merged, write
 
         assert self._encoder is not None
         parts, upto = self._encoder.results()
@@ -731,9 +731,10 @@ class Builder:
         names = [f"{vectors['upto']:09}.{self._current['generation']}"] if parts else []
         for name in names:
             write(folder / name, parts)
+        vectors = merged(folder, {**vectors, "upto": upto, "batches": [*vectors["batches"], *names]}, self._current["generation"])
         with self.shelf.publish_lock():
             now = self.shelf.read_current() or self._current
-            new = {**now, "generation": now["generation"] + 1, VECTORS: {**vectors, "upto": upto, "batches": [*vectors["batches"], *names]}}
+            new = {**now, "generation": now["generation"] + 1, VECTORS: vectors}
             self.shelf.swap(new)
             self.shelf.sweep()
         self._current = {**self._current, "generation": new["generation"], VECTORS: new[VECTORS]}

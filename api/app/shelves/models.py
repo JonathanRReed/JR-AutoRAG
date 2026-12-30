@@ -13,7 +13,7 @@ from ..model_store import LIGHT_MODELS
 logger = logging.getLogger(__name__)
 
 SEARCH = "hotchpotch/bekko-embedding-v1-a25m"
-RERANKING = "cross-encoder/ettin-reranker-32m-v1"
+RERANKING = "cross-encoder/ettin-reranker-32m-v1-full"
 NUMBERS = 384  # Of one vector.
 _EXCERPTS = 1  # Another number when other excerpts are taken from a file. Then all vectors have to be made again.
 
