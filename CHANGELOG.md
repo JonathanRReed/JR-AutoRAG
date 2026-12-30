@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Faster answers by default
+
+The app searches your documents without asking the model whether to search. It skips greetings, questions about the assistant and simple arithmetic. It asks Ollama to skip thinking when it plans the search and checks the passages. The model can still think when it writes the answer.
+
+New configurations leave FLARE and evidence contract retries off. The app still marks unsupported claims and can lower confidence. Choose Thorough for the slower checks and rewrites. With FLARE on, the model doesn't get earlier turns from the chat.
+
+The app saves both settings even if you never change them. The update keeps saved values because it can't tell which ones you chose.
+
 ### Agents can search your documents
 
 Claude Code, Codex and other agents can now search the index from the command line with `jr-autorag`, or over MCP with `jr-autorag mcp`. They get exact quotes with the page, slide or sheet, and they can check a quote before they use it. That check refuses a quote that leaves out words or a "not" beside it, and says what is missing. No language model runs on JR AutoRAG's side, and the same question on the same index gives the same result.

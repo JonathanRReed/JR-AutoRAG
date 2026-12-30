@@ -858,7 +858,7 @@ export const PRESET_DEFINITIONS: PresetInfo[] = [
     {
         level: "thorough",
         name: "Thorough",
-        description: "Deep research",
+        description: "Slower answers with extra evidence checks",
         features: ["FLARE", "RAPTOR", "Iterative"],
     },
     {

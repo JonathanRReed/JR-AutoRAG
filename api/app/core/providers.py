@@ -535,6 +535,7 @@ class OllamaProvider(_HTTPProvider):
     def __init__(self, base_url: str, default_model: str | None = None, api_key: str | None = None) -> None:
         super().__init__(base_url, default_model)
         self.api_key = api_key
+        self._unsupported_thinking: set[str] = set()
 
     async def context_window(self, model: str | None = None) -> Window:
         async with get_client() as client:
@@ -597,7 +598,24 @@ class OllamaProvider(_HTTPProvider):
             **_ollama_generation_controls(kwargs),
         }
         await self._prepare(payload)
-        data = await self._post("/api/chat", payload)
+        # Only planner and retrieval checks request this preference. Explicit
+        # controls (including graph jobs and tuning trials) own their retries.
+        auto_no_think = (
+            kwargs.get("prefer_no_think") and "think" not in payload and model not in self._unsupported_thinking
+        )
+        if auto_no_think:
+            payload["think"] = False
+        try:
+            data = await self._post("/api/chat", payload)
+        except ProviderError as exc:
+            cause = exc.__cause__
+            if not (auto_no_think and isinstance(cause, httpx.HTTPStatusError)
+                    and cause.response.status_code == 400
+                    and "does not support thinking" in cause.response.text.lower()):
+                raise
+            self._unsupported_thinking.add(model)
+            del payload["think"]
+            data = await self._post("/api/chat", payload)
         return _extract_ollama_chat_content(data)
 
     async def chat_stream(self, messages: Iterable[dict[str, Any]], **kwargs: Any):

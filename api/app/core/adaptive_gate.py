@@ -1,9 +1,7 @@
-"""Adaptive retrieval gating for intelligent retrieval decisions.
+"""Decide when to search the documents and how many passes to try.
 
-This module implements Self-RAG style retrieval gating:
-- Assess if retrieval is needed at all (LLM may already know)
-- Classify query complexity for appropriate retrieval strategy
-- Support cost-aware decisions (skip retrieval for simple queries)
+The default uses rules. Thorough and Ultra Accurate ask the model and
+fall back to the same rules if the call fails.
 
 Based on: Self-RAG: Learning to Retrieve, Generate, and Critique
 Paper: https://arxiv.org/abs/2310.11511
@@ -23,7 +21,7 @@ if TYPE_CHECKING:
 
 class GateDecision(str, Enum):
     """Retrieval gating decision."""
-    NO_RETRIEVAL = "no_retrieval"      # LLM knows answer, skip retrieval
+    NO_RETRIEVAL = "no_retrieval"      # Greeting, assistant question or calculation
     SINGLE_RETRIEVAL = "single"        # Simple query, one retrieval pass
     ITERATIVE_RETRIEVAL = "iterative"  # Complex query, multiple passes
     CLARIFY_FIRST = "clarify"          # Ambiguous query, ask for clarification
@@ -40,18 +38,14 @@ class GateResult:
 
 
 class AdaptiveGate:
-    """Self-RAG style retrieval gating.
-
-    Decides whether and how to retrieve based on:
-    - Query type and complexity
-    - LLM's self-assessed knowledge
-    - Cost/latency considerations
-    """
+    """Search even for short queries, which can be document identifiers."""
 
     NO_RETRIEVAL_PATTERNS = [
         r"(?:hi|hello|hey|thanks|thank you|bye|goodbye)[!.?]*",
         r"(?:what can you do|who are you)[!.?]*",
-        r"(?:(?:what is|what's|calculate|compute)\s+)?[+-]?\d+(?:\.\d+)?\s*[+*/-]\s*[+-]?\d+(?:\.\d+)?[?.!]*",
+        # Compact dates, ranges and section numbers such as 9/11 or 401-1 need a search.
+        r"(?:(?:what is|what['’]s|calculate|compute)\s+)?"
+        r"[+-]?\d+(?:\.\d+)?(?:(?:\s*[+*×÷]\s*|\s+[/-]\s+)[+-]?\d+(?:\.\d+)?)+[?.!]*",
     ]
 
     SIMPLE_PATTERNS = [
@@ -67,12 +61,6 @@ class AdaptiveGate:
         r'\b(relationship between|connection between)\b',
         r'\band\b.*\band\b',  # Multiple "and"s suggest multi-part
         r'\?.*\?',
-    ]
-
-    AMBIGUOUS_PATTERNS = [
-        r'^(it|this|that|they|them)\b',
-        r'\b(the thing|the one|the stuff)\b',
-        r'^[\w\s]{1,10}$',  # Very short queries
     ]
 
     GATING_PROMPT = """Analyze this query and decide the best retrieval strategy.
@@ -103,7 +91,6 @@ CLARIFICATION: [question to ask user, only if CLARIFY, else "none"]"""
         self._no_retrieval_re = [re.compile(p, re.IGNORECASE) for p in self.NO_RETRIEVAL_PATTERNS]
         self._simple_re = [re.compile(p, re.IGNORECASE) for p in self.SIMPLE_PATTERNS]
         self._complex_re = [re.compile(p, re.IGNORECASE) for p in self.COMPLEX_PATTERNS]
-        self._ambiguous_re = [re.compile(p, re.IGNORECASE) for p in self.AMBIGUOUS_PATTERNS]
 
     def _estimate_complexity(self, query: str) -> float:
         """Estimate query complexity (0-1)."""
@@ -130,14 +117,6 @@ CLARIFICATION: [question to ask user, only if CLARIFY, else "none"]"""
                 decision=GateDecision.NO_RETRIEVAL,
                 confidence=0.9,
                 reasoning="Query matches no-retrieval pattern (greeting, calculation, etc.)",
-            )
-
-        if any(p.match(query) for p in self._ambiguous_re):
-            return GateResult(
-                decision=GateDecision.CLARIFY_FIRST,
-                confidence=0.7,
-                reasoning="Query appears ambiguous or too short",
-                clarification_question="Could you provide more context or details about what you're looking for?",
             )
 
         complexity = self._estimate_complexity(query)
