@@ -521,7 +521,7 @@ def slow(shelf, monkeypatch):
 
     def run(looked):
         def watched(reader, job):
-            if job["do"] == "read":
+            if job.get("do") == "read":
                 looked(job, lambda command, **args: json.loads(layer.ask(command, args)[1]))
             return ask(reader, job)
 
