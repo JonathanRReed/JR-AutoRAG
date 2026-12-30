@@ -147,10 +147,13 @@ def _batch(client: Client | ShelfLayer, shared: dict[str, Any]) -> int:
 
 
 def _with_values(argv: list[str]) -> list[str]:
-    """Give an option that can stand alone its value. Otherwise it takes the name behind it for one."""
+    """Give an option of the shelf commands that can stand alone its value. Otherwise it takes the name behind it for one."""
+    end = argv.index("--") if "--" in argv else len(argv)
+    if "shelf" not in argv[:end]:
+        return argv
     bare = {param.flag: param for command in SHELF_COMMANDS.values() for param in command.params if param.bare}
-    return [f"{word}={bare[word].bare}" if word in bare and after not in bare[word].choices else word
-            for word, after in zip(argv, [*argv[1:], ""], strict=True)]
+    return [f"{word}={bare[word].bare}" if at < end and word in bare and after not in bare[word].choices else word
+            for at, (word, after) in enumerate(zip(argv, [*argv[1:], ""], strict=True))]
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -548,6 +548,8 @@ def test_many_failures_in_a_row_stop_the_pictures(shelf, reader, tmp_path, monke
     for number in range(15):
         (shelf.files / f"{number}.pdf").write_bytes(scanned(f"Pier {number} is open."))
     mend, said = broken(tmp_path, "tesseract", on_empty_pages=False), []
+    looks, works = iter([True]), scanning.works  # It breaks after the run has begun.
+    monkeypatch.setattr(scanning, "works", lambda *_: next(looks, False))
     shelf.add(shelf.files, scans="quick", say=said.append)
     [one] = shelf.shelves.values()
     seen = one.snapshot()
@@ -557,9 +559,32 @@ def test_many_failures_in_a_row_stop_the_pictures(shelf, reader, tmp_path, monke
     assert pictures["stopped"] in said and "6 pages in a row could not be read" in pictures["stopped"] and "run shelf update again" in pictures["stopped"]
     assert pictures["stopped"] in as_text({"command": "shelf status", **_described([one])})
     mend()
+    monkeypatch.setattr(scanning, "works", works)
     shelf.add(shelf.files)
     complete, pictures = pictures_of(shelf)
     assert complete and "stopped" not in pictures and all(shelf.ask("find", words=f"Pier {number} is open")["total"] == 1 for number in range(15))
+
+
+def test_many_damaged_files_do_not_hold_back_a_good_one(shelf, reader, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(build, "_FAILED_IN_A_ROW", 5)
+    for name in "abcdefghijklmnop":
+        (shelf.files / f"{name}.pdf").write_bytes(damaged())
+    (shelf.files / "z.pdf").write_bytes(scanned("Pier z is open."))
+    os.utime(shelf.files / "z.pdf", (1, 1))  # The oldest is read last.
+    shelf.add(shelf.files, scans="quick")
+    complete, pictures = pictures_of(shelf)
+    assert shelf.ask("find", words="Pier z is open")["total"] == 1
+    assert not complete and pictures["pages_waiting"] == 16 and "stopped" not in pictures
+
+
+def test_a_file_that_may_not_be_opened_is_not_given_up():
+    seen = None
+    for _ in range(scanning.TRIES + 2):
+        seen = scanning.joined(seen, scanning.Seen(reason=scanning.GONE, asked="quick eng"))
+        assert seen.waits
+    for _ in range(scanning.TRIES - 1):
+        seen = scanning.joined(seen, scanning.Seen(reason=scanning.DAMAGED, asked="quick eng"))
+    assert not seen.waits
 
 
 STAMP = "Case 1:05-cv-00123 Document 45-7 Filed 03/04/2006 Page 2 of 3"
@@ -592,6 +617,15 @@ def test_a_short_word_inside_a_typed_one_is_new():
     seen = scanning.Seen("art\nThe party\n***", 0.9, [scanning.Line(at, 0, 0, 9, 9, 90) for at in (0, 4, 14)], reader="tesseract")
     more = misread.beside(seen, "The party begins.")
     assert (more.text, [line.start for line in more.lines]) == ("art", [0])
+
+
+@pytest.mark.parametrize(("read", "new"), [
+    ("The tenant is not liable for repairs.", True), ("The tenant is liable for all repairs.", True), ("The tenant is liable for repair5.", True),
+    ("The lessee is liable for repairs.", True), ("The tenant is unliable for repairs.", True),
+    ("The tenant is liable for repairs.", False), ("The tenani is liab1e for repairs.", True), ("The tenani is liahle for repairs.", False)])
+def test_a_line_that_says_something_else_is_no_repetition(read, new):
+    seen = scanning.Seen(read, 0.9, [scanning.Line(0, 0, 0, 9, 9, 90)], reader="tesseract")
+    assert (misread.beside(seen, "The tenant is liable for repairs.").text == read) == new
 
 
 def damaged():

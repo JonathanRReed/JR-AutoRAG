@@ -122,7 +122,8 @@ def fits(kind: str, wanted: str) -> bool:
 def joined(before: Seen | None, now: Seen) -> Seen:
     """A page after it was read once more. Its text is only given up for another one."""
     if now.failed and not now.tries:
-        now = now._replace(tries=before.tries + 1 if before and before.failed and before.asked == now.asked else 1)
+        # A file that nobody may open now says nothing about its pages, so that is no other try.
+        now = now._replace(tries=before.tries + (now.reason != GONE) if before and before.failed and before.asked == now.asked else 1)
     if before and before.text and (now.failed or not now.text):
         return before._replace(asked=now.asked, tries=now.tries, reason=now.reason if now.failed else "")
     return now

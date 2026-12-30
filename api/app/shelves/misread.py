@@ -15,20 +15,26 @@ from .scanning import Line, Seen
 _WORD = re.compile(r"[^\W_]+")
 _SHORT_PAGE = 600  # In letters. On a longer one, a line has to be the same to the letter.
 _ALIKE = 0.85
+_WORD_ALIKE = 0.75
 
 
 class _Typed:
     def __init__(self, text: str) -> None:
         self.letters, starts, self._ends = "", [], set()
-        for word in _WORD.findall(text.casefold()):
+        self._words = _WORD.findall(text.casefold())
+        for word in self._words:
             starts.append(len(self.letters))
             self.letters += word
             self._ends.add(len(self.letters))
         self._starts = dict.fromkeys(starts)
 
     def holds(self, line: str) -> bool:
-        """Whether these words stand together there. Letters can be misread, digits can't: another number is something new."""
-        wanted = "".join(_WORD.findall(line.casefold()))
+        """Whether these words stand together there. Letters can be misread, digits can't: another number is something new.
+
+        Nor is a word more or less a misreading. With "not" in it, a line says the opposite.
+        """
+        read = _WORD.findall(line.casefold())
+        wanted = "".join(read)
         at = self.letters.find(wanted)
         while at >= 0:
             if at in self._starts and at + len(wanted) in self._ends:
@@ -36,9 +42,16 @@ class _Typed:
             at = self.letters.find(wanted, at + 1)
         if len(self.letters) > _SHORT_PAGE or len(wanted) < 8:
             return False
-        digits = re.sub(r"\D", "", wanted)
-        there = (self.letters[start:start + len(wanted)] for start in self._starts)
-        return any(re.sub(r"\D", "", one) == digits and SequenceMatcher(None, one, wanted, autojunk=False).ratio() >= _ALIKE for one in there)
+        rows = (self._words[start:start + len(read)] for start in range(len(self._words) - len(read) + 1))
+        return any(all(map(_misread, row, read)) and SequenceMatcher(None, "".join(row), wanted, autojunk=False).ratio() >= _ALIKE for row in rows)
+
+
+def _misread(typed: str, read: str) -> bool:
+    """Whether this can be the same word with a letter or two taken for others. Short words are too much alike for that."""
+    if typed == read:
+        return True
+    return (min(len(typed), len(read)) >= 4 and abs(len(typed) - len(read)) <= 1 and re.sub(r"\D", "", typed) == re.sub(r"\D", "", read)
+            and SequenceMatcher(None, typed, read, autojunk=False).ratio() >= _WORD_ALIKE)
 
 
 def beside(seen: Seen, typed: str) -> Seen:

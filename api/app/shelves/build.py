@@ -48,7 +48,6 @@ _LONG = 1_000_000
 _NAMES = {scanning.CAREFUL: "Darkline", scanning.QUICK: "Tesseract"}
 _MOST_VERSIONS = 5  # Of a text that citations are still good for.
 _FAILED_IN_A_ROW = 20  # So many pages that can't be read, and the others of that file wait for the next run as well.
-_FAILED_FILES = 5  # When they come from so many files, the reading program is at fault, and all others wait.
 _EXCERPTS_IN_A_BATCH = 200_000  # Each takes 0.8 KB of memory until it's on the shelf.
 _CLEAN_ABOVE = 0.1  # An update rewrites what is left of old batches when this share of the text on the shelf is of no use any more.
 _CLEAN_AFTER = 86_400.0  # Or when something was removed longer ago than this.
@@ -689,7 +688,7 @@ class Builder:
         self._current = self.shelf.read_current() or self._current
         self._set_up()
         wait, asked, began, done = _FIRST_BATCH, 0.0, time.monotonic(), 0
-        in_a_row: list[str] = []  # The files of the pages that could not be read since the last one that could.
+        in_a_row = 0  # The pages that could not be read since the last one that could.
         stopped = ""
         for one in list(files.values()):
             self._next_step(files, one)
@@ -704,10 +703,11 @@ class Builder:
                     reason = one.keep(job["page"], data)
                     done += 1
                     self._run["page_seconds"] = {**(self._run.get("page_seconds") or {}), way: round((time.monotonic() - began) / done, 4)}
-                    in_a_row = [*in_a_row, job["name"]] if reason else []
-                    if in_a_row and len(in_a_row) % _FAILED_IN_A_ROW == 0 and not stopped and (
-                            len({*in_a_row[-_FAILED_IN_A_ROW:]}) >= _FAILED_FILES or not scanning.works(self._careful, self._current["languages"])):
-                        stopped = f"{len(in_a_row)} pages in a row could not be read from their pictures: {reason}. So this was stopped. " \
+                    in_a_row = in_a_row + 1 if reason else 0
+                    # Many damaged files are no reason to stop. The good ones behind them can still be read.
+                    if in_a_row and in_a_row % _FAILED_IN_A_ROW == 0 and not stopped and not scanning.works(
+                            self._careful, self._current["languages"]):
+                        stopped = f"{in_a_row} pages in a row could not be read from their pictures: {reason}. So this was stopped. " \
                                   f"Look whether {_NAMES[way]} works, then run shelf update again. It goes on with the pages that are left."
                     elif one.failed_on_end >= _FAILED_IN_A_ROW and not stopped:
                         one.leave_out(reason)
