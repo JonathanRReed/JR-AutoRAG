@@ -321,19 +321,20 @@ class _Cursor:
 
     def __init__(self, seal: Seal, version: str, command: str, args: dict[str, Any], again: str) -> None:
         asked = {key: value for key, value in args.items() if key not in ("cursor", "results", "tokens", "explain")}
-        self._key = f"{version}.{seal.of('asked', serialize([command, asked]))[:8]}"
+        search = seal.of("asked", serialize([command, asked]))[:8]
+        self._key = f"{version}.{search}"
         self.offset = 0
         if (text := args["cursor"]) is None:
             return
         parts = text.strip().split(".")
         if len(parts) != 3 or not (parts[2].isascii() and parts[2].isdigit()):
             raise AgentError(BAD_INPUT, "bad_cursor", "This is not a cursor.", "Copy next_cursor from the last result.", again, "cursor")
-        if parts[0] != version:
-            raise AgentError(BAD_INPUT, "cursor_expired", "The index has changed since this cursor was made.",
-                             "Start again without a cursor.", again, "cursor")
-        if ".".join(parts[:2]) != self._key:
+        if parts[1] != search:
             raise AgentError(BAD_INPUT, "cursor_of_another_search", "This cursor belongs to another question or other filters.",
                              "Use the same question and filters as in the call that gave it.", again, "cursor")
+        if parts[0] != version:
+            raise AgentError(BAD_INPUT, "cursor_expired", "The index, its settings or its models have changed since this cursor was made.",
+                             "Start again without a cursor.", again, "cursor")
         self.offset = int(parts[2])
 
     def at(self, offset: int) -> str:

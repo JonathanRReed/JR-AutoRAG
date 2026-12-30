@@ -51,6 +51,26 @@ def _pattern(words: str, broken_lines: bool) -> str:
     return _LOOSE.sub(loose, words)
 
 
+_BROKEN = re.compile(r"(?<=[^\W\d_])-[ \n](?=[^\W\d_])")
+_BETWEEN_WORDS = re.compile(r"(?<![^\W\d_]-)[ \n]|[ \n](?![^\W\d_])")
+_MOST_WAYS = 16
+
+
+def ways_to_write(words: str) -> list[str]:
+    """These folded words for an index that holds whole words: one that goes on in the next line can stand in a text in one piece.
+
+    When very many go on, only the words before that are given. They are enough to find the texts to look at.
+    """
+    ways = [""]
+    for word in _BETWEEN_WORDS.split(words):
+        pieces = _BROKEN.split(word)
+        if len(ways) << len(pieces) - 1 > _MOST_WAYS:
+            break
+        for number, piece in enumerate(pieces):
+            ways = [way + between + piece for way in ways for between in (("", " ") if number else (" ",))]
+    return ways
+
+
 def places(words: str, text: Folded, start: int, end: int, *, parts: bool = True, inside: bool = False,
            match_case: bool = True) -> Iterator[tuple[int, int]]:
     """Where these folded words stand between two places of the original, as places in the folded text."""

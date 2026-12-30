@@ -1,10 +1,13 @@
 """The command line as an agent calls it: another process, a service that starts by itself, and what happens when it is gone."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -16,6 +19,7 @@ from pathlib import Path
 import pytest
 from agent_index import FOLDER, write_files
 
+from app.agent import service
 from app.agent.client import default_data_dir
 from app.agent.meeting import Meeting, run_dir
 
@@ -197,6 +201,91 @@ def test_the_service_ends_when_nobody_asks(shared):
         shared.wait_until_gone()
     assert shared.run("status", JR_AGENT_IDLE_SECONDS="0.5")[0] == 0
     shared.wait_until_gone()
+
+
+_WRITER = """
+import sqlite3, sys
+held = sqlite3.connect(sys.argv[1], isolation_level=None)
+held.execute("PRAGMA journal_mode=WAL")
+held.execute("CREATE TABLE IF NOT EXISTS rows (id INTEGER PRIMARY KEY, turn INTEGER, filler TEXT)")
+held.execute("BEGIN")
+held.executemany("INSERT INTO rows (turn, filler) VALUES (0, ?)", [("x" * 3000,)] * 400)
+held.execute("COMMIT")
+print("ready", flush=True)
+turn = 0
+while True:
+    turn += 1
+    held.execute("BEGIN")
+    held.execute("UPDATE rows SET turn = ? WHERE id = 1", (turn,))
+    held.execute("UPDATE rows SET turn = turn + 1 WHERE id = ?", (2 + turn % 399,))
+    held.execute("COMMIT")
+    if turn % 10 == 0:
+        held.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+"""
+
+
+def _turns(database: Path) -> list[int]:
+    with contextlib.closing(sqlite3.connect(database)) as held:
+        assert held.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        return [turn for turn, in held.execute("SELECT turn FROM rows ORDER BY id")]
+
+
+def test_a_copy_of_the_database_is_of_one_moment_while_another_process_writes(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    copy = shutil.copyfile
+    monkeypatch.setattr(shutil, "copyfile", lambda *args, **more: (copy(*args, **more), time.sleep(0.02))[0])  # As with a large file.
+    writer = subprocess.Popen([sys.executable, "-c", _WRITER, str(data / "documents.db")], stdout=subprocess.PIPE, text=True)
+    try:
+        assert writer.stdout.readline() == "ready\n"
+        for _ in range(20):
+            service._copy(data, tmp_path / "copy")
+            first, *others = _turns(tmp_path / "copy" / "documents.db")
+            assert first == sum(others)  # Each turn counts in both.
+    finally:
+        writer.kill()
+        writer.wait()
+
+
+def test_a_copy_from_a_closed_folder_is_made_again_when_somebody_wrote_meanwhile(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    database = data / "documents.db"
+
+    def write(turn: int) -> None:
+        data.chmod(0o700)
+        with contextlib.closing(sqlite3.connect(database)) as held:
+            held.execute("PRAGMA journal_mode=WAL")
+            held.execute("CREATE TABLE IF NOT EXISTS rows (id INTEGER PRIMARY KEY, turn INTEGER, filler TEXT)")
+            held.execute("DELETE FROM rows")
+            held.executemany("INSERT INTO rows (turn, filler) VALUES (?, ?)", [(turn, "x" * 3000)] * (turn * 100))
+            held.commit()
+        data.chmod(0o500)
+
+    copy, left = shutil.copyfile, [2]
+
+    def written_meanwhile(source, target, **more):
+        if Path(source) != database:
+            return copy(source, target, **more)
+        whole = database.read_bytes()
+        Path(target).write_bytes(whole[:len(whole) // 2])
+        if left:
+            write(left.pop())
+        with open(target, "ab") as out, open(source, "rb") as rest:
+            rest.seek(len(whole) // 2)
+            shutil.copyfileobj(rest, out)
+        return target
+
+    try:
+        write(1)
+        if os.access(data, os.W_OK):
+            pytest.skip("this user may write everywhere")
+        assert not list(data.glob("documents.db-*"))
+        monkeypatch.setattr(shutil, "copyfile", written_meanwhile)
+        service._copy(data, tmp_path / "copy")
+        assert not left and _turns(tmp_path / "copy" / "documents.db") == [2] * 200
+    finally:
+        data.chmod(0o700)
 
 
 def test_a_read_only_folder_without_a_network(shared, tmp_path):

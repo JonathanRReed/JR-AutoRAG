@@ -377,16 +377,16 @@ def _near(question: set[str], held: list[str]) -> float:
 # Exact words
 
 
-def holding(shelf: Snapshot, chosen: Which, asked: list[str], *, inside: bool, most: int) -> tuple[list[tuple[int, int]], bool]:
-    """The passages that hold all these words, or have them around their end, by file and row. And whether these are all."""
+def holding(shelf: Snapshot, chosen: Which, asked: list[list[str]], *, inside: bool, most: int) -> tuple[list[tuple[int, int]], bool]:
+    """The passages that hold all words of one of these lists, or have them around their end, by file and row. And whether these are all."""
     index = shelf.words
     if chosen.files is not None and not chosen.files or not asked:
         return [], True
 
-    def all_in(field: str) -> tantivy.Query:
-        return Query.boolean_query([(Occur.Must, term) for term in _terms(index, field, asked, inside)])
+    def all_in(field: str, way: list[str]) -> tantivy.Query:
+        return Query.boolean_query([(Occur.Must, term) for term in _terms(index, field, way, inside)])
 
-    query = _narrow(index, Query.boolean_query([(Occur.Should, all_in("words")), (Occur.Should, all_in("edge"))]), chosen)
+    query = _narrow(index, Query.boolean_query([(Occur.Should, all_in(field, way)) for way in asked for field in ("words", "edge")]), chosen)
     hits = index.searcher.search(query, most, count=False, order_by_field="row", order=tantivy.Order.Asc).hits
     at = [address for _, address in hits]
     files, rows = (index.searcher.fast_field_values(field, at) for field in ("file", "row"))

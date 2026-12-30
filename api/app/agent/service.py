@@ -10,7 +10,9 @@ import contextlib
 import os
 import shutil
 import signal
+import sqlite3
 import sys
+import time
 from pathlib import Path
 
 from . import SMALL_SERVICE
@@ -19,19 +21,49 @@ from .meeting import ALREADY_SERVED
 IDLE_SECONDS = "JR_AGENT_IDLE_SECONDS"
 _IDLE = 600.0
 # All that search needs. Saved provider keys, logs and caches stay where they are.
-_COPIED = ("documents.db", "documents.db-wal", "config.json", "document_acls.json", "indexes")
+_DATABASE = "documents.db"
+_COPIED = (_DATABASE, "config.json", "document_acls.json", "indexes")
+_TRIES = 50
 
 
 def _state(data_dir: Path) -> tuple[object, ...]:
     """Changes when somebody writes to the folder, or puts another in its place."""
-    marks: list[object] = []
-    for path in (data_dir, *(data_dir / name for name in _COPIED[:-1])):
+    folder, *files = _marks([data_dir, *(data_dir / name for name in (f"{_DATABASE}-wal", *_COPIED[:-1]))])
+    return folder and folder[:2], *files
+
+
+def _marks(paths: list[Path]) -> list[tuple[int, ...] | None]:
+    marks: list[tuple[int, ...] | None] = []
+    for path in paths:
         try:
             info = path.stat()
-            marks.append((info.st_dev, info.st_ino, *((info.st_mtime_ns, info.st_size) if path != data_dir else ())))
+            marks.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size))
         except OSError:
             marks.append(None)
-    return tuple(marks)
+    return marks
+
+
+def _copy_database(source: Path, target: Path) -> None:
+    """The database as it is at one moment, also while another process writes to it."""
+    files = [source, *(source.with_name(source.name + end) for end in ("-wal", "-shm"))]
+    for _ in range(_TRIES):
+        try:
+            with (contextlib.closing(sqlite3.connect(f"{source.absolute().as_uri()}?mode=ro", uri=True)) as held,
+                  contextlib.closing(sqlite3.connect(target)) as copy):
+                held.backup(copy)
+            return
+        except sqlite3.Error:
+            pass  # Nobody has it open, and SQLite can't make the files beside it that it needs for reading.
+        before = _marks(files)
+        for path in files[:2]:
+            beside = target.with_name(path.name)
+            beside.unlink(missing_ok=True)
+            with contextlib.suppress(FileNotFoundError):
+                shutil.copyfile(path, beside)
+        if _marks(files) == before:
+            return
+        time.sleep(0.1)
+    raise OSError(f"{source} changed each time it was copied")
 
 
 def _copy(data_dir: Path, target: Path) -> None:
@@ -40,7 +72,10 @@ def _copy(data_dir: Path, target: Path) -> None:
     target.mkdir(mode=0o700)
     for name in _COPIED:
         source = data_dir / name
-        if source.is_dir():
+        if name == _DATABASE:
+            if source.exists():
+                _copy_database(source, target / name)
+        elif source.is_dir():
             shutil.copytree(source, target / name, copy_function=shutil.copyfile)
         elif source.exists():
             shutil.copyfile(source, target / name)

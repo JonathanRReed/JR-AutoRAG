@@ -37,7 +37,7 @@ from .contract import check as check_args
 from .fold import Folded
 from .gate import WITHHELD, Closed, Gate, View, Views, day_of
 from .indexing import Progress, add_files
-from .quotes import places
+from .quotes import places, ways_to_write
 
 if TYPE_CHECKING:
     from ..services import ServiceContainer
@@ -122,6 +122,12 @@ class Layer(Answers):
         engine = self._container.retrieval_engine
         return self._seal.of("state", engine.index_version(), str(gate.screening), str(gate.redacts))[:12]
 
+    def _order(self, gate: Gate, documents: list[Document], *made_with: str) -> str:
+        """Names all that says which result comes behind which. A cursor ends when this is another."""
+        hashes = self._container.retrieval_engine._source_hashes(documents)
+        looked_at = sorted([d.id, hashes[d.id], gate.title(d), gate.known(d).path] for d in documents)
+        return self._seal.of("order", self._version(gate), *made_with, serialize(looked_at))[:12]
+
     def _waiting(self, documents: Iterable[Document]) -> tuple[list[Document], list[Document]]:
         """Those that search does not find in full yet, and those that could not be read."""
         engine, unread = self._container.retrieval_engine, self._unread()
@@ -193,6 +199,7 @@ class Layer(Answers):
     async def _search(self, args: dict[str, Any], user_id: str | None, progress: Progress) -> tuple[int, dict[str, Any]]:
         gate, everything, documents, masked = await asyncio.to_thread(self._look_at_documents, args, user_id, progress)
         engine, config = self._container.retrieval_engine, self._container.retrieval_engine._config
+        made_with = repr(config)
         profile, warnings = args["profile"], []
         dense = profile != "words" and bool(config.embedding_model)
         rerank = profile == "best" and config.use_reranking and bool(config.reranker_model)
@@ -220,7 +227,8 @@ class Layer(Answers):
             warnings.append(f"The profile {profile} was asked for, but {used} was used: a model is missing or not ready. See status.")
         elif profile == "best" and not meaning and bundle and bundle.chunks:
             warnings.append("Only words were compared before reranking: the search model is missing or not ready. See status.")
-        return await asyncio.to_thread(self._results, gate, args, everything, bundle.chunks if bundle else [], parts, weights, used, warnings)
+        order = await asyncio.to_thread(self._order, gate, documents, made_with, used, str(meaning))
+        return await asyncio.to_thread(self._results, gate, args, everything, bundle.chunks if bundle else [], parts, weights, used, order, warnings)
 
     def _look_at_documents(self, args: dict[str, Any], user_id: str | None,
                            progress: Progress) -> tuple[Gate, list[Document], list[Document], dict[str, MaskedDocument]]:
@@ -252,14 +260,13 @@ class Layer(Answers):
                              "Ask the status until complete is true, then search again.", "jr-autorag status")
 
     def _results(self, gate: Gate, args: dict[str, Any], everything: list[Document], chunks: list[Any],
-                 parts: dict[str, Any], weights: dict[str, float], used: str, warnings: list[str]) -> tuple[int, dict[str, Any]]:
+                 parts: dict[str, Any], weights: dict[str, float], used: str, order: str, warnings: list[str]) -> tuple[int, dict[str, Any]]:
         index = self._index_block(gate, everything)
-        cursor = _Cursor(self._seal, index["version"], "search", args, "jr-autorag search " + _quoted(args["question"]))
+        cursor = _Cursor(self._seal, order, "search", args, "jr-autorag search " + _quoted(args["question"]))
         least = _LABELS.index(args["min_evidence"])
         page = _Page(args, cursor)
         seen: set[str] = set()
         left_out = 0
-        best = 0
         ordered = sorted(chunks, key=lambda chunk: (-round(chunk.score, 6), chunk.doc_id or "", chunk.start_char or 0))
         for number, chunk in enumerate(ordered):
             if args["per_document"] == "one" and chunk.doc_id in seen:
@@ -291,8 +298,8 @@ class Layer(Answers):
             }
             if not page.add(number, result):
                 break
-            best = max(best, label)
         results = page.results
+        best = max((_LABELS.index(result["evidence"]) for result in results), default=0)
         if not index["complete"]:
             warnings.append("Documents are still being read, so later results can differ. See status.")
         content: dict[str, Any] = {
@@ -336,12 +343,15 @@ class Layer(Answers):
         wanted = Folded(args["words"]).text.strip()
         # The index knows which documents hold all the words. Those that it can't speak for are read as well, and so is each one
         # with a masked value, whether it holds the words or not.
-        holding = None if args["inside_words"] or _JOINED_LETTER.search(wanted) else engine.documents_with_words(wanted)
-        if holding is not None:
+        by_words = not (args["inside_words"] or _JOINED_LETTER.search(wanted))
+        found = [engine.documents_with_words(way) for way in ways_to_write(wanted)] if by_words else [None]
+        order = self._order(gate, documents)
+        if None not in found:
+            holding = set().union(*found)
             indexed = engine._indexed_source_hashes
             documents = [d for d in documents if d.id in holding or d.id not in indexed or gate.known(d).masked or gate.known(d).cuts_words]
         index = self._index_block(gate, everything)
-        page = _Page(args, _Cursor(self._seal, index["version"], "find", args, "jr-autorag find " + _quoted(args["words"])))
+        page = _Page(args, _Cursor(self._seal, order, "find", args, "jr-autorag find " + _quoted(args["words"])))
         total = holders = 0
         full = False
         for document in sorted(documents, key=lambda d: (_nfc(gate.known(d).path or gate.title(d)).casefold(), d.id)):
