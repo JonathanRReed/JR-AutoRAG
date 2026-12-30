@@ -44,6 +44,7 @@ _PLACE = struct.Struct("<QQIIII")  # Of a file in its batch: its text, its facts
 _MOST_OPEN = 128
 _IN_A_GROUP = 1_000_000  # A word index with fewer entries than two of these is searched as a whole.
 WORDS, NAMES, VECTORS = "words", "names", "vectors"
+SCANS = "scans"  # What was read of files whose pages are still being read from their pictures.
 _NAME = re.compile(r"[\w][\w .-]{0,79}")
 
 
@@ -60,6 +61,11 @@ class MadeAnew(ShelfError):
 
     def __init__(self, name: str) -> None:
         super().__init__("shelf_made_anew", f"The shelf {name} is being made anew right now.", "Try again in a moment.")
+
+
+def pages_to_scan(facts: dict[str, Any]) -> str:
+    """The pages of a file whose picture was not read yet. A shelf of an older version only knows those without text."""
+    return facts.get("to_scan", facts.get("unread", ""))
 
 
 def is_name(name: str) -> bool:
@@ -394,6 +400,7 @@ class Snapshot:
         self.passages: int = current["alive"]["passages"]
         self.all_words: int = current["alive"]["words"]
         self.listing: bool = current.get("listing", False)  # Or the run that did it was stopped.
+        self.scans: bool = current.get("scans", False)
         self._folder = folder
         self._batches = [Files(*one) for one in current["batches"]]
         self._first_files = [one.first_file for one in self._batches]
@@ -505,6 +512,11 @@ class Snapshot:
         found = sum(self.names.count(tantivy.Query.range_query(self.names.schema, "file", tantivy.FieldType.Unsigned, first, end - 1))
                     for first, end in old)
         return found - sum(any(first <= number < end for first, end in old) for number in self.gone if self.names.count(self.names.term("file", number)))
+
+    @cached_property
+    def waiting_for_scans(self) -> int:
+        """How many files have pages whose picture is still to be read, when this shelf reads pictures."""
+        return len(self.find("scanned", "yes")) if self.scans else 0
 
     @property
     def files(self) -> int:
