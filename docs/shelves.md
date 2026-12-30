@@ -21,6 +21,8 @@ Building works on Linux and macOS. It reads PDF, Word, Excel, PowerPoint, email,
 | `shelf update NAME` | Read new and changed files, and drop deleted ones |
 | `shelf status` | How far each shelf is, and what couldn't be read, by cause |
 | `shelf remove-file NAME FILE` | Take a file out of every answer at once |
+| `shelf held NAME` | List the files that screening holds back, and [look at one](#files-that-are-held-back). Only at a terminal |
+| `shelf hold-file NAME FILE` | Take the release of a file back. Only at a terminal |
 | `shelf clean NAME` | Take the text of removed, deleted and replaced files off the disk now |
 
 Shelves lie in the folder `shelves` of the data folder, or in the one that `JR_SHELVES_DIR` names. Only the account that made a shelf can open it. A shelf holds the full text of its files, so back it up and protect it like the files themselves.
@@ -150,13 +152,14 @@ With `--as-you-go` on 2.1 GB of the same collection, 63 of 84 questions had thei
 
 - Scans, unless you [let them be read](#read-scanned-pages). A PDF without text is listed as a scan. The same goes for single pages without text in other files.
 - Files that couldn't be read, counted by cause, for example a password or a damaged file.
-- Files that hold hidden orders to an AI model. They're held back by the same rules as in the app.
+- Files that hold hidden orders to an AI model. They're held back by the same rules as in the app, and a person can [look at them](#files-that-are-held-back).
 - Files of other kinds, such as pictures and Outlook `.msg` files.
 
-Two kinds of files are in the answers and still need care, so every result from them has a mark:
+Three kinds of files are in the answers and still need care, so every result from them has a mark:
 
 - `read_in_part` says what's missing, for example the rows behind the 10,000th of an Excel sheet, a chart, an attachment or a page that is a picture. `shelf status` lists these files too. Pictures in a web page or a Word file aren't mentioned.
 - `changed_since` means that somebody changed the file after it was read. You see the old text until the running `shelf update` gets to it, and the file counts as waiting. A change is only noticed when an update starts.
+- `released_by_person` means that screening held the file back, and a person looked at it and released it.
 
 When a new version of JR AutoRAG has other rules for hidden orders, `shelf status` says how many files were screened with the old ones. The next `shelf update` screens their text again. It only opens those files again that were held back before or that hold a phrase the new rules take out.
 
@@ -167,6 +170,39 @@ Email addresses, phone numbers and similar personal data are masked in the text 
 On scanned pages a misread letter can hide such a number from the rules, so they also look for numbers with letters or blanks in them, and mask long numbers that the program was unsure of. On bad scans some still get through, email addresses most of all. We printed 180 made-up values on a bad scan, 60 of each kind. With the careful way 4 phone numbers, no social security number and 21 email addresses could still be recognized, with the quick way 0, 2 and 1. On a clean scan none could. Of 9,687 words on 74 other public pages the added rules masked 13 with the quick way, and 6 of 9,921 with the careful way.
 
 Each file is read in a process of its own, without a network and with limits on time and memory. A damaged file can end that process, but the job goes on with the next one.
+
+## Files that are held back
+
+Screening also holds back some harmless files, such as an article about AI models. `shelf status` counts them. To see which ones they are, open a terminal:
+
+```bash
+jr-autorag shelf held contracts                # the list
+jr-autorag shelf held contracts 1a2b3c4d5e6f   # one file from it
+```
+
+The second command reads the file again and shows its name, each sentence that holds it back and the text around it. Lines from the file begin with `|` or `>`, and `>` marks what was found. Signs that could steer your terminal are written out, such as `<U+001B>`. Personal data is masked if the shelf masks it.
+
+Then it asks whether you release this one file, and you type the number it shows. There's no way to release several files at once. After that the file can be found like any other, and every result, `read` and `verify` from it has the mark `released_by_person`. If an update is running, that one or the next one puts the file on the shelf. Phrases that JR AutoRAG replaces by `[FILTERED]` in every file stay replaced.
+
+**A release is for the file as you saw it.** The file is held back again, and the list says why, when:
+
+- the file changes, or is renamed or copied. Then the new name isn't released.
+- its text is read differently than before, for example because more of its scanned pages were read.
+- a new version of JR AutoRAG finds another sentence in it. If it finds the same ones or fewer, the release stays.
+
+To take a release back:
+
+```bash
+jr-autorag shelf hold-file contracts 1a2b3c4d5e6f
+```
+
+The file is gone from searches, `read` and old citations when the command ends. If an update is running, the file comes back to the list of held files with the next one.
+
+A file beside the shelf, such as `contracts.releases.log`, notes each release and each time one was taken back: the account, the time, the file with its SHA-256, and the version of the screening. If a release is cut off in the middle, there can be a line for one that didn't happen. The list shows how things stand.
+
+Releases outlast updates and `shelf clean`. If you delete the folder of a shelf and build it again, they're gone, because the new shelf has a new key and knows nothing of the old one. Look at those files again then.
+
+**What this protects against, and what not.** Agents get no tool for this, and the two commands only exist at a terminal. They take no answer from a pipe, a file, an option or an environment variable. But a program that has a full shell under your account can open a terminal of its own and do whatever you can. So give an agent the MCP server or a [container that can only search](#one-server-two-people-three-shelves), not a shell with the account that keeps the shelves. Releasing a file needs the right to write to the shelf, so nobody can do it from such a container.
 
 ## Who may read what
 
