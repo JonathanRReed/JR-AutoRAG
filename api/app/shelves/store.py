@@ -24,20 +24,26 @@ from collections import OrderedDict
 from collections.abc import Iterable
 from functools import cached_property
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import tantivy
 import zstandard
 from filelock import FileLock
 
 from ..agent.citations import Seal
-from .reading import _PASSAGE, STATES, WAITING, Passage, Reading, packed
+from ..core.pii_detector import masking_rules
+from .models import processors
+from .reading import _PASSAGE, READY, STATES, WAITING, Passage, Reading, packed
+
+if TYPE_CHECKING:
+    from .meaning import Meaning
 
 FORMAT = 2
 _BLOCK = 65_536
 _PLACE = struct.Struct("<QQIIII")  # Of a file in its batch: its text, its facts, how long they are, its first passage, their number.
 _MOST_OPEN = 128
-WORDS, NAMES = "words", "names"
+_IN_A_GROUP = 1_000_000  # A word index with fewer entries than two of these is searched as a whole.
+WORDS, NAMES, VECTORS = "words", "names", "vectors"
 _NAME = re.compile(r"[\w][\w .-]{0,79}")
 
 
@@ -274,7 +280,7 @@ class Words:
     """A word index in one state, opened for reading. With ``others``, the indexes of several shelves as one."""
 
     def __init__(self, folder: Path, meta: dict[str, Any], kind: str, *others: tuple[Path, dict[str, Any]]) -> None:
-        self._states, self._kind = [(folder, meta), *others], kind
+        self._states, self.kind = [(folder, meta), *others], kind
         # The library wants a folder that it can write to, with one state in it.
         view = Path(tempfile.mkdtemp(prefix="jr-shelf-"))
         self._end = weakref.finalize(self, shutil.rmtree, view, True)
@@ -304,6 +310,26 @@ class Words:
         self.whole = sum(part["max_doc"] for part in parts)  # With the deleted ones, which the library goes on counting.
         self._joined: tuple[list[Words], Words] | None = None
 
+    @cached_property
+    def groups(self) -> list[Words]:
+        """The same entries in groups that can be searched at the same time, because the library uses one processor for a search."""
+        parts = [(part["max_doc"], place, folder, {**state, "segments": [part]})
+                 for place, (folder, state) in enumerate(self._states) for part in state["segments"]]
+        sizes = [0] * min(processors(), len(parts), self.whole // _IN_A_GROUP)
+        if len(sizes) < 2:
+            return [self]
+        held: list[list[tuple[int, Path, dict[str, Any]]]] = [[] for _ in sizes]
+        for size, place, folder, state in sorted(parts, key=lambda one: -one[0]):
+            smallest = sizes.index(min(sizes))
+            sizes[smallest] += size
+            held[smallest].append((place, folder, state))
+        groups = []
+        for group in held:
+            (_, folder, state), *others = group
+            groups.append(Words(folder, state, self.kind, *((folder, state) for _, folder, state in others)))
+            groups[-1].shelf_of = [place for place, *_ in group]
+        return groups
+
     @staticmethod
     def joined(indexes: list[Words]) -> Words:
         """These indexes as one, so that a passage is compared with those of all shelves in the same way."""
@@ -312,7 +338,7 @@ class Words:
             return first
         if (kept := first._joined) is None or kept[0] != others:
             folder, meta = first._states[0]
-            kept = first._joined = others, Words(folder, meta, first._kind, *(one._states[0] for one in others))
+            kept = first._joined = others, Words(folder, meta, first.kind, *(one._states[0] for one in others))
         return kept[1]
 
     def rows(self, query: tantivy.Query, limit: int, field: str = "row") -> list[tuple[float, int]]:
@@ -332,11 +358,27 @@ class Words:
 # The shelf
 
 
+_MASKED = " masked "
+
+
+def rules_of(screening: str, masking: str) -> str:
+    """The rules that the texts of a batch were screened and masked with, as one name. ``masking`` is empty on a shelf that masks nothing."""
+    return f"{screening}{_MASKED}{masking}" if masking else screening
+
+
 class Files(NamedTuple):
     path: str
     first_file: int
     first_row: int
-    rules: str  # Those that its texts were screened with.
+    rules: str
+
+    @property
+    def screening(self) -> str:
+        return self.rules.partition(_MASKED)[0]
+
+    @property
+    def masking(self) -> str:
+        return self.rules.partition(_MASKED)[2]
 
 
 class Snapshot:
@@ -364,6 +406,21 @@ class Snapshot:
         self.words = same.words if same else Words(folder / WORDS, current["words"], WORDS)
         self.names = same.names if same else Words(folder / NAMES, current["names"], NAMES)
         self._frequencies: dict[tuple[str, str], int] = {}
+        self.vectors: dict[str, Any] | None = current.get(VECTORS)
+        # Only those that are still listed, so that a file of vectors that was cleaned away is let go.
+        held = before._vectors_open if before else {}
+        self._vectors_open = {name: held[name] for name in (self.vectors["batches"] if self.vectors else ()) if name in held}
+
+    @cached_property
+    def meaning(self) -> Meaning | None:
+        """The vectors, when this shelf has any."""
+        if self.vectors is None:
+            return None
+        from .meaning import Meaning
+
+        found = Meaning(self._folder / VECTORS, self.vectors, self.gone, self._vectors_open)
+        self._vectors_open = found.parts
+        return found
 
     def _batch(self, place: int) -> Batch:
         one = self._batches[place]
@@ -433,8 +490,18 @@ class Snapshot:
 
     def screened_before(self, rules: str) -> int:
         """How many files were screened with other rules than these."""
+        return self._in([one.screening != rules for one in self._batches])
+
+    def masked_before(self, rules: str) -> int:
+        """How many files were masked with other rules than these."""
+        return self._in([one.masking != rules for one in self._batches])
+
+    def _in(self, batches: list[bool]) -> int:
+        """How many files there are in the batches that are marked."""
         ends = [*self._first_files[1:], self.current["next_file"]]
-        old = [(one.first_file, end) for one, end in zip(self._batches, ends, strict=True) if one.rules != rules]
+        old = [(one.first_file, end) for one, end, marked in zip(self._batches, ends, batches, strict=True) if marked]
+        if not old:
+            return 0
         found = sum(self.names.count(tantivy.Query.range_query(self.names.schema, "file", tantivy.FieldType.Unsigned, first, end - 1))
                     for first, end in old)
         return found - sum(any(first <= number < end for first, end in old) for number in self.gone if self.names.count(self.names.term("file", number)))
@@ -442,6 +509,24 @@ class Snapshot:
     @property
     def files(self) -> int:
         return sum(self.states.values())
+
+    def with_text(self, first: int, end: int) -> tantivy.Query:
+        """Those of the files with these numbers whose whole text is here."""
+        return tantivy.Query.boolean_query([
+            (tantivy.Occur.Must, self.names.term("state", READY)),
+            (tantivy.Occur.Must, tantivy.Query.range_query(self.names.schema, "file", tantivy.FieldType.Unsigned, first, max(first, end - 1)))])
+
+    @cached_property
+    def by_meaning(self) -> tuple[int, int]:
+        """How many files can be found by meaning, and how many can't yet, although their whole text is here."""
+        if self.vectors is None:
+            return 0, 0
+        upto, end = self.vectors["upto"], self.current["next_file"]
+        done, todo = (self.names.count(self.with_text(first, stop)) if first < stop else 0 for first, stop in ((1, upto), (upto, end)))
+        for number in self.gone:
+            if self.names.count(self.names.term("file", number)) and self.file(number)["state"] == READY:
+                done, todo = (done - 1, todo) if number < upto else (done, todo - 1)
+        return done, todo
 
 
 ANEW = "Delete its folder, then run shelf build. Files that were taken out with remove-file have to be taken out again."
@@ -479,6 +564,11 @@ class Shelf:
         shelf = cls(folder)
         shelf.begin()
         return shelf
+
+    @property
+    def masks(self) -> str:
+        """The masking rules of today, or nothing when this shelf keeps personal data."""
+        return masking_rules() if self.redacts else ""
 
     def begin(self) -> None:
         """Files are counted from 1 again. A reader that has this shelf open sees by the new letters that it's another one."""
@@ -533,11 +623,13 @@ class Shelf:
     def sweep(self) -> None:
         """Delete what no state names any more. Only while the publish lock is held."""
         current = self.read_current()
-        listed = {"text": {one[0] for one in current["batches"]} if current else set()}
+        vectors = current and current.get(VECTORS)
+        listed = {"text": {one[0] for one in current["batches"]} if current else set(),
+                  VECTORS: {*vectors["batches"], vectors["gone"]} if vectors else set()}
         for kind in (WORDS, NAMES):
             listed[kind] = set(files_of(current[kind])) if current else set()
         for kind, names in listed.items():
-            for path in (self.folder / kind).iterdir():
+            for path in (self.folder / kind).glob("*"):
                 if path.name not in names:
                     path.unlink(missing_ok=True)
 

@@ -8,6 +8,8 @@ does. When active, nothing that leaves answer() or is persisted for the query
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import sqlite3
 import tempfile
@@ -17,6 +19,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core import pii_detector
 from app.core.cache import CacheManager
 from app.core.decision_logger import RAGDecisionLogger
 from app.core.chunking import ChunkingStrategy
@@ -1205,3 +1208,13 @@ async def test_values_in_remembered_turns_are_registered_before_the_follow_up(tm
             assert text.count(date) == 1, "the follow-up exchange stored the date again"
             continue
         assert date not in text, f"date of birth leaked into {where}"
+
+
+def test_a_change_of_the_masking_is_noticed() -> None:
+    """Texts on a shelf are masked again when ``masking_rules`` changes. The patterns are part of that name, but this code isn't."""
+    detector, memory = pii_detector.PIIDetector, pii_detector.PIIValueMemory
+    code = "".join(inspect.getsource(one) for one in (
+        detector.detect, detector._validate_match, detector._luhn_check, memory, pii_detector.mask_texts, pii_detector._value_matches, pii_detector._merge_spans,
+        pii_detector._literal_context_ok, pii_detector._numeric_context_ok, pii_detector._overlaps_a_span, pii_detector._phone_context_ok, pii_detector._has_birth_context))
+    assert (pii_detector.MASKING_VERSION, hashlib.sha256(code.encode()).hexdigest()[:12]) == (1, "3ea6ba13be02"), \
+        "If mask_texts hides something else now, raise MASKING_VERSION. Then put the new digest here."

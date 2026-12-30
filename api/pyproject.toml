@@ -55,6 +55,12 @@ reader = [  # All that reading a shelf needs, for Dockerfile.reader. The version
   "tantivy==0.27.0",
   "zstandard==0.25.0",
 ]
+reader-models = [  # And to search by meaning.
+  {include-group = "reader"},
+  "numpy==2.4.6",
+  "onnxruntime>=1.23,<2",
+  "tokenizers>=0.22,<1",
+]
 dev = [
   "langextract[openai]>=1.1.1",  # an extra for users, so that its tests run
   "mcp==2.4.1",  # MIT. The official client, to test the MCP server with

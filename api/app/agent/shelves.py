@@ -17,7 +17,7 @@ import tantivy
 
 from ..core.places import Places
 from ..core.words import _JOINED_LETTER, question_words, words
-from ..shelves import search
+from ..shelves import models, search
 from ..shelves.reading import EMPTY, FAILED, PART, READY, SCAN, WAITING, WITHHELD, index_words
 from ..shelves.store import MadeAnew, Shelf, ShelfError, Snapshot, key
 from .answers import _LABELS, STRONG, WEAK, Answers, _Cursor, _Page, _quoted, _round, _sentences, _share
@@ -48,15 +48,18 @@ _MOST_VIEWS = 64
 _MOST_READ = 20_000  # So many passages are compared letter by letter for one find.
 _MOST_NAMED = 100
 _MOST_WISHES = 200
-_TRIES = 5
+_TRIES = 5  # When files of a shelf were cleaned away meanwhile.
+_BEGINNINGS = 3  # When something was taken out or replaced meanwhile. Then there is no answer.
 _MOST_NOTES = 5
 _IN_PART = "read_in_part"
 OLDER_RULES = "{} files were screened with older rules for hidden orders. shelf update screens them again."
+OLDER_MASKS = "{} of its files were masked with older rules for personal data. shelf update masks them again."
 # Said when a result has such a mark.
 _MEANT = {
     "changed_since": "Files marked changed_since were changed after they were read. What stands here is their old text, until shelf update has read them.",
     "read_in_part": "Files marked read_in_part hold more than what was read. The mark says what is missing.",
 }
+_GET = "Get it with: bun run models:get {}"
 _HINTS = {
     "other_index": "Name the shelf that it comes from with --shelf.",
     "document_withheld": "It may hold orders to a language model. A person can look at the file itself.",
@@ -80,9 +83,16 @@ class ShelfView(View):
 class ShelfGate:
     """The way to the files of the shelves that were named, for one request. What is on no such shelf doesn't exist here."""
 
-    def __init__(self, shelves: list[Shelf], views: OrderedDict[tuple[str, int, bool], ShelfView], lock: threading.Lock) -> None:
+    def __init__(self, shelves: list[Shelf], views: OrderedDict[tuple[str, int, bool], ShelfView], lock: threading.Lock, *, count: bool) -> None:
+        """A shelf that was masked with other rules than those of today is held back. With ``count`` it is there, but only to be counted."""
         self.shelves = shelves
         self.seen: list[Snapshot] = [shelf.snapshot() for shelf in shelves]
+        self.held = {shelf: number for shelf, seen in zip(shelves, self.seen, strict=True) if (number := seen.masked_before(shelf.masks))}
+        if self.held and not count:
+            open_ = [(shelf, seen) for shelf, seen in zip(shelves, self.seen, strict=True) if shelf not in self.held]
+            if not open_:
+                raise held_back(self.held)
+            self.shelves, self.seen = [shelf for shelf, _ in open_], [seen for _, seen in open_]
         self.withdrawn = [(seen.build, seen.withdrawn) for seen in self.seen]
         self._views, self._lock = views, lock
 
@@ -143,6 +153,7 @@ class ShelfLayer(Answers):
         self._views: OrderedDict[tuple[str, int, bool], ShelfView] = OrderedDict()
         self._withdrawn: list[tuple[str, int]] = []
         self._lock = threading.Lock()
+        self._models = models.Models()
         self._open(shelves)
 
     def _open(self, shelves: Iterable[Shelf]) -> None:
@@ -150,13 +161,13 @@ class ShelfLayer(Answers):
         self.index = " ".join(shelf.seal.index for shelf in self._shelves)
         self._name = " ".join(f"--shelf {_quoted(shelf.name)}" for shelf in self._shelves)
 
-    def _gate(self) -> ShelfGate:
+    def _gate(self, *, count: bool = False) -> ShelfGate:
         shelves = self._shelves
         try:
-            gate = ShelfGate(shelves, self._views, self._lock)
+            gate = ShelfGate(shelves, self._views, self._lock, count=count)
         except MadeAnew:
             self._open([Shelf(shelf.folder) for shelf in shelves])
-            gate = ShelfGate(self._shelves, self._views, self._lock)
+            gate = ShelfGate(self._shelves, self._views, self._lock, count=count)
         with self._lock:
             if gate.withdrawn != self._withdrawn:  # Some of these texts may be gone.
                 self._views.clear()
@@ -197,8 +208,9 @@ class ShelfLayer(Answers):
         }
         if command not in run:
             raise AgentError(NO_ACCESS, "read_only", "Shelves are only read here.", "Add files to the folder of the shelf, then run shelf update.")
+        begun = 0
         for _ in range(_TRIES):
-            gate = self._gate()
+            gate = self._gate(count=command == "status")
             answer: tuple[int, dict[str, Any]] | AgentError | None
             try:
                 answer = run[command](gate, args)
@@ -206,12 +218,17 @@ class ShelfLayer(Answers):
                 answer = error
             except FileNotFoundError:  # The shelf was cleaned up at this moment, and there is a newer state.
                 answer = None
-            if answer is not None and gate.holds():  # Else a file was taken out while this was worked out.
+            holds = gate.holds()
+            if answer is not None and holds:  # Else a file was taken out or replaced while this was worked out.
                 missing = self._missing(gate)
                 if isinstance(answer, AgentError):
                     answer.error.update({"warnings": missing} if missing else {})
                     raise answer
                 return answer[0], _with_warnings(answer[1], missing)
+            begun += not holds
+            if begun == _BEGINNINGS:
+                raise ShelfError("shelf_is_changing", f"Files were taken out or replaced {begun} times while this was worked out.",
+                                 "Try again in a moment, or when shelf update has ended.")
             time.sleep(0.05)
         raise gate.shelves[0].damaged()
 
@@ -220,7 +237,8 @@ class ShelfLayer(Answers):
     def _missing(self, gate: ShelfGate) -> list[str]:
         """Why files can be missing that nobody has counted."""
         listing = [shelf.name for shelf, seen in zip(gate.shelves, gate.seen, strict=True) if seen.listing]
-        return [*(f"The list of files on the shelf {name} is not complete. {LISTING}" for name in listing), *self._left_out]
+        return [*(f"The list of files on the shelf {name} is not complete. {LISTING}" for name in listing),
+                *(f"The shelf {shelf.name} is held back. {OLDER_MASKS.format(number)}" for shelf, number in gate.held.items()), *self._left_out]
 
     def _seal_of(self, view: View) -> Seal:
         assert isinstance(view, ShelfView)
@@ -240,15 +258,23 @@ class ShelfLayer(Answers):
         shelves = [{"name": shelf.name, "id": shelf.seal.index, "documents": _shown(seen), "waiting": _to_read(seen)}
                    for shelf, seen in zip(gate.shelves, gate.seen, strict=True)]
         waiting = sum(one["waiting"] for one in shelves)
-        return {**self._index_name(gate), "documents": sum(one["documents"] for one in shelves), "waiting": waiting,
-                "complete": not waiting and not self._missing(gate), "shelves": shelves}
+        by_meaning: dict[str, int] = {}
+        if any(seen.vectors for seen in gate.seen):
+            for one, seen in zip(shelves, gate.seen, strict=True):
+                one["by_meaning"], one["waiting_for_meaning"] = seen.by_meaning
+            by_meaning = {name: sum(one[name] for one in shelves) for name in ("by_meaning", "waiting_for_meaning")}
+        return {**self._index_name(gate), "documents": sum(one["documents"] for one in shelves), "waiting": waiting, **by_meaning,
+                "complete": not waiting and not by_meaning.get("waiting_for_meaning") and not self._missing(gate), "shelves": shelves}
 
-    def _still_reading(self, index: dict[str, Any]) -> list[str]:
+    def _still_reading(self, index: dict[str, Any], *, meaning: bool = False) -> list[str]:
         """Said with every answer while it is true."""
-        if not index["waiting"]:
-            return []
-        read = index["documents"] - index["waiting"]
-        return [f"{read} of {index['documents']} files are read so far, so later results can differ. See status."]
+        said = []
+        if index["waiting"]:
+            read = index["documents"] - index["waiting"]
+            said.append(f"{read} of {index['documents']} files are read so far, so later results can differ. See status.")
+        if meaning and (waiting := index["waiting_for_meaning"]):
+            said.append(f"{waiting} files can only be found by their words so far, not by meaning. See status.")
+        return said
 
     # Which files
 
@@ -288,13 +314,18 @@ class ShelfLayer(Answers):
 
     def _search(self, gate: ShelfGate, args: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         chosen, index = self._asked_for(gate, args), self._index_block(gate)
-        cursor = _Cursor(_seal(gate), index["version"], "search", args, "jr-autorag search " + _quoted(args["question"]))
+        used, compared, warnings = self._profile(gate, args["profile"], args["question"])
+        version = index["version"] if used == "words" else f"{index['version']}-{used}"  # Another order has other cursors.
+        cursor = _Cursor(_seal(gate), version, "search", args, "jr-autorag search " + _quoted(args["question"]))
         asked = list(dict.fromkeys(question_words(args["question"])))
         found, weights = search.candidates(gate.seen, chosen, asked) if asked else ([], {})
+        order = search.rank(found, asked)
+        if used != "words":
+            order = self._by_meaning(gate, chosen, compared, order, args["question"], used)
         page, least = _Page(args, cursor), _LABELS.index(args["min_evidence"])
         seen: set[str] = set()
         left_out = best = 0
-        for number, ranked in enumerate(search.rank(found, asked)):
+        for number, ranked in enumerate(order):
             one = ranked.candidate
             if args["per_document"] == "one" and one.facts["id"] in seen:
                 continue
@@ -305,7 +336,7 @@ class ShelfLayer(Answers):
             quote = view.text[start:end]
             held_here = " ".join(index_words(view.text, start, end))
             share, held = _share(weights, f"{held_here}\n{view.title}\n{one.facts['title']}\n{view.section(start, end)}")
-            label = 2 if share >= STRONG else 1 if share >= WEAK else 0
+            label = 2 if share >= STRONG else 1 if share >= WEAK or search.is_close(ranked) else 0
             seen.add(view.id)
             if label < least:
                 left_out += number >= cursor.offset
@@ -313,7 +344,7 @@ class ShelfLayer(Answers):
             result = {
                 "rank": 0, "score": _round(ranked.score), "evidence": _LABELS[label], **self._source(view, full=args["explain"]),
                 **self._on(gate, one.shelf), **self._at(view, start, end), "quote": quote, **self._marks(view),
-                **({"score_parts": {name: {"score": _round(score)} for name, score in ranked.parts.items()},
+                **({"score_parts": {name: {"score": _round(score), **ranked.facts.get(name, {})} for name, score in ranked.parts.items()},
                     "words_found": sorted(held), "words_missing": sorted(set(weights) - held), "word_share": round(share, 3)}
                    if args["explain"] else {}),
             }
@@ -322,21 +353,53 @@ class ShelfLayer(Answers):
             best = max(best, label)
         content: dict[str, Any] = {
             "question": args["question"], "index": index,
-            "ranking": {"profile": args["profile"], "used": "words", "search_model": None, "reranking_model": None},
+            "ranking": {"profile": args["profile"], "used": used, "search_model": models.SEARCH if used != "words" else None,
+                        "reranking_model": models.RERANKING if used == "best" else None},
             "evidence": {"label": _LABELS[best], "calibrated": False, "rule": EVIDENCE_RULE if args["explain"] else EVIDENCE_IN_SHORT},
-            "notice": UNTRUSTED, "results": page.results, "looked_at": len(found), "left_out": left_out, "next_cursor": page.next_cursor,
+            "notice": UNTRUSTED, "results": page.results, "looked_at": len(order), "left_out": left_out, "next_cursor": page.next_cursor,
         }
         if asked and (without := search.unread(gate.seen, chosen, asked, (WAITING, SCAN, FAILED), 5)):
             content["not_read"] = [{**self._on(gate, place), "document_id": facts["id"], "path": facts["path"], "reason": _why(facts)}
                                    for place, facts in without]
-        if warnings := self._still_reading(index):
+        if warnings := [*warnings, *self._still_reading(index, meaning=used != "words")]:
             content["warnings"] = warnings
+        if index["waiting"]:
             self._wish(gate, chosen, asked)
         if not page.results:
             content["hint"] = (
                 f"{left_out} passages with weaker evidence were left out. See them with --min-evidence none, or ask in other words."
                 if left_out else "Nothing fits. Ask in other words, drop a filter, or look for exact words with find.")
         return (FOUND if page.results and best else NOTHING), content
+
+    def _profile(self, gate: ShelfGate, asked: str, question: str) -> tuple[str, list[bool], list[str]]:
+        """What can be used of the profile that was asked for, on which shelves the meaning can be compared, and what to say about it."""
+        compared = [seen.vectors is not None and seen.vectors["model"] == models.made_with() for seen in gate.seen]
+        if asked == "words" or not any(seen.vectors for seen in gate.seen) and asked == "best":
+            return "words", compared, []
+        others = [shelf.name for shelf, seen, one in zip(gate.shelves, gate.seen, compared, strict=True) if seen.vectors and not one]
+        without = [shelf.name for shelf, seen in zip(gate.shelves, gate.seen, strict=True) if not seen.vectors]
+        said = [f"The shelf {name} was made ready for another version of the search model, so it was only searched by words. "
+                "shelf update makes it ready for this one." for name in others]
+        said += [f"The shelf {name} can only be searched by words. shelf update changes that when the search model is on that computer." for name in without]
+        if not any(compared):
+            return "words", compared, said
+        if self._models.get(models.SEARCH) is None:
+            return "words", compared, [f"Only words were compared: the search model is missing or can't be used here. {_GET.format(models.SEARCH)}"]
+        if asked == "best" and (reranker := self._models.get(models.RERANKING)) is None:
+            return "fast", compared, [*said, f"The results were not put in order by the second model, which is missing or can't be used here. {_GET.format(models.RERANKING)}"]
+        if asked == "best" and not reranker.has_room(question):
+            return "fast", compared, [*said, "The results were not put in order by the second model, because the question is too long for it. Ask in fewer words."]
+        return asked, compared, said
+
+    def _by_meaning(self, gate: ShelfGate, chosen: list[search.Which], compared: list[bool], order: list[search.Ranked],
+                    question: str, used: str) -> list[search.Ranked]:
+        from ..shelves.meaning import nearest
+
+        model = self._models.get(models.SEARCH)
+        near = nearest([seen.meaning if one else None for seen, one in zip(gate.seen, compared, strict=True)], chosen,
+                       model.encode(question), search.BY_MEANING, lambda place, number: key(gate.seen[place].file(number)["path"]))
+        order = search.joined(gate.seen, order, near)
+        return search.reranked(order, question, self._models.get(models.RERANKING).predict) if used == "best" else order
 
     def _on(self, gate: ShelfGate, place: int) -> dict[str, Any]:
         return {"shelf": gate.shelves[place].name}
@@ -416,6 +479,8 @@ class ShelfLayer(Answers):
         citation = parse(text)
         if citation is None:
             return "bad_citation", None, None
+        if any(shelf.seal.index == citation.index for shelf in gate.held):
+            raise held_back(gate.held)
         places_ = [place for place, shelf in enumerate(gate.shelves) if shelf.seal.index == citation.index]
         if not places_:
             return "other_index", None, citation
@@ -449,9 +514,9 @@ class ShelfLayer(Answers):
         index = self._index_block(gate)
         counts = Counter[str]()
         listed: dict[str, list[dict[str, Any]]] = {kind: [] for kind in (WAITING, FAILED, SCAN, WITHHELD, _IN_PART)}
-        for place, seen in enumerate(gate.seen):
+        for place, (shelf, seen) in enumerate(zip(gate.shelves, gate.seen, strict=True)):
             counts.update(seen.states)
-            for kind, named in listed.items():
+            for kind, named in listed.items() if shelf not in gate.held else ():
                 found = _read_in_part(seen) if kind == _IN_PART else [*(sorted(seen.changed - seen.gone) if kind == WAITING else ()),
                                                                       *seen.find("state", kind, _MOST_NAMED)]
                 for number in dict.fromkeys(found[:_MOST_NAMED - len(named)]):
@@ -471,12 +536,18 @@ class ShelfLayer(Answers):
                           "scans": counts[SCAN], "without_text": counts[EMPTY]},
             "passages": sum(seen.passages for seen in gate.seen), "waiting": listed[WAITING], "failed": listed[FAILED], "scans": listed[SCAN],
             "withheld": listed[WITHHELD], _IN_PART: listed[_IN_PART],
-            "models": {"search": {"name": None, "status": "not_used"}, "reranking": {"name": None, "status": "not_used"}},
+            "models": {kind: {"name": name, "status": self._models.state(name)} if any(seen.vectors for seen in gate.seen)
+                       else {"name": None, "status": "not_used"} for kind, name in (("search", models.SEARCH), ("reranking", models.RERANKING))},
             "read_only": True,
             "meaning": "While complete is false, documents are still being read and results can change." if index["documents"]
                        else "These shelves hold no document yet.",
             **({"warnings": [OLDER_RULES.format(old)]} if old else {}),
         }
+
+
+def held_back(held: dict[Shelf, int]) -> ShelfError:
+    return ShelfError("masked_with_older_rules", f"The shelf {', '.join(shelf.name for shelf in held)} is held back. {OLDER_MASKS.format(sum(held.values()))}",
+                      "Run shelf update. If that was done, start the program that searches again, so that it is the same version.")
 
 
 def _shown(seen: Snapshot) -> int:
@@ -532,7 +603,8 @@ def status_of(shelf: Shelf, seen: Snapshot) -> dict[str, Any]:
         "failed_because": dict(sorted(failed.items(), key=lambda one: (-one[1], one[0]))),
         "pages_not_read": sum(seen.file(number)["unread_pages"] for number in seen.find("scanned", "yes")),
         _IN_PART: len(_read_in_part(seen)), "changed": len(seen.changed - seen.gone), "listing": seen.listing,
-        "screened_with_older_rules": seen.screened_before(screening_rules()),
+        "screened_with_older_rules": seen.screened_before(screening_rules()), "masked_with_older_rules": seen.masked_before(shelf.masks),
         "other_files": run.get("others", {}), "folders_not_opened": run.get("closed_folders", 0),
         "redacted": shelf.redacts, "saved": run.get("saved"),
+        **({"by_meaning": seen.by_meaning[0], "waiting_for_meaning": seen.by_meaning[1], "search_model": seen.vectors["model"]} if seen.vectors else {}),
     }

@@ -26,6 +26,7 @@ EVIDENCE_IN_SHORT = "share of the question's words in the passage; uncalibrated,
 EVIDENCE_RULE = (
     "Share of the question's words found in the passage, its title and its section, rare words counting more. "
     "strong: 70% or more. weak: 25% or more, or a score above 0 from the reranking model (profile best). "
+    "On shelves, that score has to be 7 or more, and for a passage without one a similarity of 0.5 is enough. What is only close in meaning is never strong. "
     "none: anything else. This rule is not calibrated: no measurement says yet how often it is right."
 )
 QUOTE_NOTE = (
@@ -365,7 +366,9 @@ def describe() -> dict[str, Any]:
         "commands": {command.name: {"summary": command.summary, "help": command.help, "example": command.example,
                                     "arguments": command.input_schema()} for command in COMMANDS.values()},
         "shelves": {"about": "For large collections: a shelf is an index of one folder. --shelf NAME in front of search, find, read, verify, "
-                             "cite, status or mcp asks it, several times for several shelves. Shelves are searched by words. Results name "
+                             "cite, status or mcp asks it, several times for several shelves. A file can be found by its words at once, and by its "
+                             "meaning when its vectors are made: index.by_meaning and index.waiting_for_meaning count both. ranking.used is the "
+                             "profile that was used, because best and fast need their models and shelves with vectors. Results name "
                              "their shelf, and not_read lists files whose names fit but whose text is not there. read_in_part on a result says "
                              "what is missing from the text of its file, and changed_since that the file was changed after it was read.",
                     "commands": {f"shelf {command.name}": {"summary": command.summary, "help": command.help, "example": command.example,
