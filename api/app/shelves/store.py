@@ -24,20 +24,23 @@ from collections import OrderedDict
 from collections.abc import Iterable
 from functools import cached_property
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import tantivy
 import zstandard
 from filelock import FileLock
 
 from ..agent.citations import Seal
-from .reading import _PASSAGE, STATES, WAITING, Passage, Reading, packed
+from .reading import _PASSAGE, READY, STATES, WAITING, Passage, Reading, packed
+
+if TYPE_CHECKING:
+    from .meaning import Meaning
 
 FORMAT = 2
 _BLOCK = 65_536
 _PLACE = struct.Struct("<QQIIII")  # Of a file in its batch: its text, its facts, how long they are, its first passage, their number.
 _MOST_OPEN = 128
-WORDS, NAMES = "words", "names"
+WORDS, NAMES, VECTORS = "words", "names", "vectors"
 _NAME = re.compile(r"[\w][\w .-]{0,79}")
 
 
@@ -364,6 +367,18 @@ class Snapshot:
         self.words = same.words if same else Words(folder / WORDS, current["words"], WORDS)
         self.names = same.names if same else Words(folder / NAMES, current["names"], NAMES)
         self._frequencies: dict[tuple[str, str], int] = {}
+        self.vectors: dict[str, Any] | None = current.get(VECTORS)
+        self._meaning = before._meaning if before else None
+
+    @cached_property
+    def meaning(self) -> Meaning | None:
+        """The vectors, when this shelf has any."""
+        if self.vectors is None:
+            return None
+        from .meaning import Meaning
+
+        self._meaning = Meaning(self._folder / VECTORS, self.vectors, self.gone, self._meaning)
+        return self._meaning
 
     def _batch(self, place: int) -> Batch:
         one = self._batches[place]
@@ -442,6 +457,24 @@ class Snapshot:
     @property
     def files(self) -> int:
         return sum(self.states.values())
+
+    def with_text(self, first: int, end: int) -> tantivy.Query:
+        """Those of the files with these numbers whose whole text is here."""
+        return tantivy.Query.boolean_query([
+            (tantivy.Occur.Must, self.names.term("state", READY)),
+            (tantivy.Occur.Must, tantivy.Query.range_query(self.names.schema, "file", tantivy.FieldType.Unsigned, first, max(first, end - 1)))])
+
+    @cached_property
+    def by_meaning(self) -> tuple[int, int]:
+        """How many files can be found by meaning, and how many can't yet, although their whole text is here."""
+        if self.vectors is None:
+            return 0, 0
+        upto, end = self.vectors["upto"], self.current["next_file"]
+        done, todo = (self.names.count(self.with_text(first, stop)) if first < stop else 0 for first, stop in ((1, upto), (upto, end)))
+        for number in self.gone:
+            if self.names.count(self.names.term("file", number)) and self.file(number)["state"] == READY:
+                done, todo = (done - 1, todo) if number < upto else (done, todo - 1)
+        return done, todo
 
 
 ANEW = "Delete its folder, then run shelf build. Files that were taken out with remove-file have to be taken out again."
@@ -533,11 +566,13 @@ class Shelf:
     def sweep(self) -> None:
         """Delete what no state names any more. Only while the publish lock is held."""
         current = self.read_current()
-        listed = {"text": {one[0] for one in current["batches"]} if current else set()}
+        vectors = current and current.get(VECTORS)
+        listed = {"text": {one[0] for one in current["batches"]} if current else set(),
+                  VECTORS: {*vectors["batches"], vectors["gone"]} if vectors else set()}
         for kind in (WORDS, NAMES):
             listed[kind] = set(files_of(current[kind])) if current else set()
         for kind, names in listed.items():
-            for path in (self.folder / kind).iterdir():
+            for path in (self.folder / kind).glob("*"):
                 if path.name not in names:
                     path.unlink(missing_ok=True)
 

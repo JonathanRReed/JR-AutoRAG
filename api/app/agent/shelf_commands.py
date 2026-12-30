@@ -88,7 +88,7 @@ def _described(shelves: list[Shelf]) -> dict[str, Any]:
     for shelf in shelves:
         seen = shelf.snapshot()
         told.append({"name": shelf.name, "id": shelf.seal.index, "folder": str(shelf.folder), "reads": str(shelf.root), "documents": _shown(seen),
-                     "waiting": _to_read(seen), "complete": not _to_read(seen) and not seen.listing, "passages": seen.passages, **status_of(shelf, seen)})
+                     "waiting": _to_read(seen), "complete": not _to_read(seen) and not seen.by_meaning[1] and not seen.listing, "passages": seen.passages, **status_of(shelf, seen)})
     return {"shelves": told}
 
 

@@ -20,7 +20,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import tantivy
 from filelock import Timeout
@@ -29,8 +29,12 @@ from ..core.folder_watcher import _is_ignored_name
 from ..core.source_screening import screening_rules
 from ..core.words import words
 from ..agent.contract import without_controls
+from . import models
 from .reading import AGAIN, FINE, HELD, MARKDOWN, PART, TYPES, WAITING, WITHHELD, Reading, failed, sha256_of, unpack, worth_another_try
-from .store import NAMES, SCHEMAS, WORDS, Shelf, ShelfError, Snapshot, Words, files_of, key, link, write_batch
+from .store import NAMES, SCHEMAS, VECTORS, WORDS, Shelf, ShelfError, Snapshot, Words, files_of, key, link, write_batch
+
+if TYPE_CHECKING:
+    from .encode import Encoder
 
 Say = Callable[[str], None]
 
@@ -41,9 +45,11 @@ _FIRST_BATCH = 2.0  # As you go: something to search within seconds.
 _NAMES_AT_ONCE = 2000
 _FILES_AT_ONCE = 10_000
 _LONG = 1_000_000
+_EXCERPTS_IN_A_BATCH = 200_000  # Each takes 0.8 KB of memory until it's on the shelf.
 _CLEAN_ABOVE = 0.1  # An update rewrites what is left of old batches when this share of the text on the shelf is of no use any more.
 _CLEAN_AFTER = 86_400.0  # Or when something was removed longer ago than this.
 _EMPTY = {"generation": 0, "words": None, "names": None, "batches": [], "next_file": 1, "next_row": 0,
+          "vectors": None,
           "alive": {"passages": 0, "words": 0},  # What answers are made of, so that no score depends on a file that is gone.
           "gone": [],  # Files that no answer may use, although the index still holds them.
           "withdrawn": 0,  # Counts how often a file was taken out of the answers. Then a reader begins anew.
@@ -54,20 +60,21 @@ _EMPTY = {"generation": 0, "words": None, "names": None, "batches": [], "next_fi
 
 
 class Reader:
-    """One process that reads files. It is started again when it ends."""
+    """One process that reads files, or does other work on them. It is started again when it ends."""
 
-    def __init__(self) -> None:
+    def __init__(self, module: str, settings: dict[str, str]) -> None:
+        self._module, self._settings = module, settings
         self._process: subprocess.Popen[bytes] | None = None
 
     def _start(self) -> subprocess.Popen[bytes]:
         api = str(Path(__file__).resolve().parents[2])
         paths = os.pathsep.join([api, *filter(None, [os.environ.get("PYTHONPATH")])])
-        process = subprocess.Popen([sys.executable, "-P", "-m", "app.shelves.reading"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   env={**os.environ, "PYTHONPATH": paths}, start_new_session=True)
+        process = subprocess.Popen([sys.executable, "-P", "-m", self._module], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   env={**os.environ, **self._settings, "PYTHONPATH": paths}, start_new_session=True)
         assert process.stdout is not None
         if process.stdout.readline() != b"ready\n":
             process.wait()
-            raise ShelfError("reader_failed", "The process that reads files could not start.", "Its message stands above.")
+            raise ShelfError("reader_failed", f"The process {self._module} could not start.", "Its message stands above.")
         return process
 
     def ask(self, job: dict[str, Any]) -> bytes:
@@ -98,14 +105,15 @@ class Reader:
 class Readers:
     """Several of them, with what is still to be done. The jobs at the front go first."""
 
-    def __init__(self, count: int) -> None:
+    def __init__(self, count: int, module: str = "app.shelves.reading", settings: dict[str, str] | None = None) -> None:
+        self.count = count
         self._jobs: deque[dict[str, Any]] = deque()
         self._front: deque[dict[str, Any]] = deque()
         self._some = threading.Condition()
         self._done: queue.Queue[tuple[dict[str, Any], bytes | Exception]] = queue.Queue(count * 2)
         self.open = 0  # Jobs without a result.
         self._ended = False
-        self._readers = [Reader() for _ in range(count)]
+        self._readers = [Reader(module, settings or {}) for _ in range(count)]
         self._threads = [threading.Thread(target=self._work, args=(reader,), daemon=True) for reader in self._readers]
         for thread in self._threads:
             thread.start()
@@ -274,6 +282,8 @@ class Builder:
             self._lock.release()
             raise
         self._readers = Readers(self._count)
+        self._encoder = self._start_encoder()
+        self._encoded = time.monotonic()
         self._wanted = self.shelf.folder / "wanted"
         if self._as_you_go:
             self._wanted.mkdir(exist_ok=True, mode=0o700)
@@ -291,6 +301,8 @@ class Builder:
 
     def __exit__(self, *_: Any) -> None:
         self._readers.close()
+        if self._encoder:
+            self._encoder.close()
         self._writers.clear()
         shutil.rmtree(self._desk, ignore_errors=True)
         shutil.rmtree(self._wanted, ignore_errors=True)
@@ -368,6 +380,7 @@ class Builder:
         self._publish()
         self._tidy()
         self._end()
+        self._finish_vectors()
         return dict(counts)
 
     def _mark(self, *, listing: bool) -> None:
@@ -454,6 +467,7 @@ class Builder:
             if self._batch and (self._new_bytes > _BATCH_BYTES or now - self._published > wait):
                 self._publish()
                 wait = min(wait * 2, _BATCH_SECONDS) if wait < _BATCH_SECONDS else min(max(_BATCH_SECONDS, (now - self._began) / 20), _LONGEST_BATCH)
+            self._encode()
             if self._as_you_go and now - asked > 0.5:
                 asked = now
                 self._readers.prefer(by_id[one_id] for one_id in self._wished() if one_id in by_id)
@@ -585,6 +599,11 @@ class Builder:
             files, rows = write_batch(self.shelf.folder / "text" / name, self._batch)
             batches.append([name, before["next_file"], before["next_row"], self._rules])
         self._drop([*replaced, *gone])
+        vectors = before[VECTORS]
+        if vectors and vectors["batches"]:
+            from .meaning import without
+
+            vectors = without(self.shelf.folder / VECTORS, vectors, [*replaced, *gone], before["generation"] + 1)
         metas = self._commit()
         with self.shelf.publish_lock():
             now = self.shelf.read_current() or before  # Files may have been removed meanwhile.
@@ -605,7 +624,7 @@ class Builder:
                 else:
                     alive.update(size)
             new = {
-                **metas, "build": self.shelf.build, "generation": now["generation"] + 1, "batches": batches,
+                **metas, VECTORS: vectors, "build": self.shelf.build, "generation": now["generation"] + 1, "batches": batches,
                 "next_file": before["next_file"] + files, "next_row": before["next_row"] + rows,
                 "alive": dict(alive), "gone": late, "withdrawn": now["withdrawn"], "removed": now["removed"],
                 "changed": sorted(self._changed - self._withdrawn), "dead": dead,
@@ -631,6 +650,8 @@ class Builder:
                 self.shelf.swap(_without(now, files))
 
     def _drop(self, numbers: list[int]) -> None:
+        if self._encoder:
+            self._encoder.drop(numbers)
         for kind, writer in self._writers.items():
             for at in range(0, len(numbers), 10_000):
                 writer.delete_documents_by_query(tantivy.Query.term_set_query(SCHEMAS[kind], "file", numbers[at:at + 10_000]))
@@ -665,6 +686,64 @@ class Builder:
                 self.shelf.swap({**now, **metas, "generation": now["generation"] + 1})
             self.shelf.sweep()
 
+    # Vectors
+
+    def _start_encoder(self) -> Encoder | None:
+        """Vectors are only made when their model is on this computer. Those that are there stay in either case."""
+        self._current = {**self._current, VECTORS: self._current.get(VECTORS)}
+        if not models.is_there(models.SEARCH):
+            return None
+        from .encode import THREADS, Encoder
+
+        self._current[VECTORS] = models.begun(self._current[VECTORS])
+        workers = Readers(max(1, self._count // THREADS), "app.shelves.encode", {"AUTORAG_ONNX_THREADS": str(min(THREADS, self._count))})
+        return Encoder(self.shelf, self._current[VECTORS]["upto"], workers)
+
+    def _encode(self, wait: float = 0.0, *, everything: bool = False) -> bool:
+        """Go on with the vectors, and show those that are done now and then. False when there is nothing more to do for them."""
+        if self._encoder is None or not self._current["generation"]:
+            return False
+        try:
+            busy = self._encoder.step(self._current["next_file"], wait)
+        except ShelfError as error:
+            self._say(f"{error} {error.hint} Until then, files without vectors are only found by their words.")
+            self._publish_vectors()
+            self._encoder.close()
+            self._encoder = None
+            return False
+        now = time.monotonic()
+        due = min(max(_BATCH_SECONDS, (now - self._began) / 20), _LONGEST_BATCH)
+        if everything and not busy or self._encoder.excerpts > _EXCERPTS_IN_A_BATCH or self._encoder.excerpts and now - self._encoded > due:
+            self._publish_vectors()
+        return busy
+
+    def _publish_vectors(self) -> None:
+        from .meaning import write
+
+        assert self._encoder is not None
+        parts, upto = self._encoder.results()
+        vectors = self._current[VECTORS]
+        self._encoded = time.monotonic()
+        if not parts and upto == vectors["upto"]:
+            return
+        folder = self.shelf.folder / VECTORS
+        folder.mkdir(exist_ok=True, mode=0o700)
+        names = [f"{vectors['upto']:09}.{self._current['generation']}"] if parts else []
+        for name in names:
+            write(folder / name, parts)
+        with self.shelf.publish_lock():
+            now = self.shelf.read_current() or self._current
+            new = {**now, "generation": now["generation"] + 1, VECTORS: {**vectors, "upto": upto, "batches": [*vectors["batches"], *names]}}
+            self.shelf.swap(new)
+            self.shelf.sweep()
+        self._current = {**self._current, "generation": new["generation"], VECTORS: new[VECTORS]}
+
+    def _finish_vectors(self) -> None:
+        while self._encode(1.0, everything=True):
+            if time.monotonic() - self._told > 5:
+                self._told = time.monotonic()
+                self._say(f"All files can be found by their words. {self.shelf.snapshot().by_meaning[1]} are still to be made ready for a search by meaning.")
+
     # Cleaning up
 
     def clean(self) -> None:
@@ -697,6 +776,10 @@ class Builder:
                 one[0] = f"{first_file:09}.{self._current['generation']}"
                 write_batch(self.shelf.folder / "text" / one[0], _again(seen, first_file, files, set(here)))
         self._current["batches"] = [one for one, *_ in kept]
+        if (vectors := self._current[VECTORS]) and vectors["batches"]:
+            from .meaning import cleaned
+
+            self._current[VECTORS] = cleaned(self.shelf.folder / VECTORS, vectors, self._current["generation"])
         self._index_again(seen)
         self._publish(tidied=True)
         with self.shelf.publish_lock():
