@@ -36,7 +36,12 @@ class SearchModel:
 
 
 class RerankingModel:
+    def has_room(self, question):
+        return len(question.split()) < 768
+
     def predict(self, pairs):
+        if any(len(question.split()) > 1000 for question, _ in pairs):
+            raise ValueError("Truncation error: Sequence to truncate too short to respect the provided max_length")
         return [8 * len(set(ideas(question)) & set(ideas(text))) - 1 for question, text in pairs]
 
 

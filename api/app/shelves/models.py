@@ -62,4 +62,7 @@ class Models:
             return self._loaded[name]
 
     def state(self, name: str) -> str:
-        return "failed" if self._loaded.get(name, self) is None else "ready" if name in self._loaded or is_there(name) else "missing"
+        """``unchecked``: its files are there. Their checksums are compared when it is loaded, at the first question that needs it."""
+        if name in self._loaded:
+            return "failed" if self._loaded[name] is None else "ready"
+        return "unchecked" if is_there(name) else "missing"

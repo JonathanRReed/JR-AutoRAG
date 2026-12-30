@@ -28,6 +28,7 @@ BATCH_BYTES = 120_000_000
 # Longer texts are embedded in windows of this many tokens and averaged, so no
 # text is cut off and attention memory, which grows with the square, stays small.
 WINDOW_TOKENS = 1024
+_PASSAGE_TOKENS = 256  # Room for most passages. With less, a score says little about the passage.
 
 
 def batch_bytes(rows: int, width: int) -> int:
@@ -235,6 +236,14 @@ class OnnxReranker(OnnxEncoder):
         x = _gelu(hidden[:, 0] @ dense)
         x = (x - x.mean(axis=1, keepdims=True)) / np.sqrt(x.var(axis=1, keepdims=True) + 1e-5) * scale + shift
         return (x @ last + bias)[:, 0]
+
+    def has_room(self, question: str) -> bool:
+        """Whether a passage fits beside this question. ``predict`` fails when nothing of the passage is left."""
+        try:
+            used = len(self.tokenizer.encode(question, "").ids)
+        except Exception:  # The question alone is too long. The library has no error of its own for that.
+            return False
+        return self.max_tokens - used >= _PASSAGE_TOKENS
 
     def predict(self, pairs: Sequence[tuple[str, str]], **_) -> np.ndarray:
         if not pairs:

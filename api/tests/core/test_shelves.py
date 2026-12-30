@@ -688,6 +688,42 @@ def test_a_file_that_is_removed_while_an_answer_is_made_is_not_in_it(shelf, monk
     assert shelf.ask("find", words="Zanzibar")["total"] == 0
 
 
+def updated_during(shelf, monkeypatch, where, name, *changes):
+    """Each time that this step of a search is done, the next one of these changes gets on the shelf before the search goes on."""
+    step, left, one = getattr(where, name), list(changes), shelf.shelves[shelf.files.resolve()]
+
+    def changed_meanwhile(*args, **kwargs):
+        found = step(*args, **kwargs)
+        if left:
+            left.pop(0)()
+            for run in (Builder.update, Builder.clean):
+                with Builder(one, readers=1) as builder:
+                    run(builder)
+        return found
+
+    monkeypatch.setattr(where, name, changed_meanwhile)
+
+
+@pytest.mark.parametrize("command, args, step", [("search", {"question": "Zanzibar"}, "rank"), ("find", {"words": "Zanzibar"}, "holding")])
+@pytest.mark.parametrize("replaced", [False, True])
+def test_what_an_update_takes_out_while_an_answer_is_made_is_not_in_it(shelf, monkeypatch, command, args, step, replaced):
+    write(shelf.files, secret_txt="Zanzibar is the word.", b_txt="The crane stops.")
+    shelf.add(shelf.files)
+    secret = shelf.files / "secret.txt"
+    updated_during(shelf, monkeypatch, search, step, lambda: write(shelf.files, secret_txt="Another word.") if replaced else secret.unlink())
+    body = shelf.ask(command, **args)
+    assert "error" not in body and "Zanzibar is" not in str(body)
+
+
+def test_an_answer_that_was_begun_three_times_is_not_ready(shelf, monkeypatch):
+    write(shelf.files, a_txt="The crane stops.", b_txt="The crane is red.")
+    shelf.add(shelf.files)
+    updated_during(shelf, monkeypatch, search, "rank", *(lambda n=n: write(shelf.files, a_txt=f"The crane stops {n} times.") for n in range(3)))
+    body = shelf.ask("search", question="crane")
+    assert (body["exit_code"], body["error"]["code"]) == (NOT_READY, "shelf_is_changing") and "shelf update" in body["error"]["hint"]
+    assert shelf.ask("search", question="crane")["exit_code"] == FOUND
+
+
 def test_an_open_reader_lets_go_of_a_text_that_was_removed(shelf):
     write(shelf.files, secret_txt="Zanzibar is the word.", b_txt="The crane stops.")
     shelf.add(shelf.files)
@@ -914,6 +950,90 @@ def test_a_file_that_a_newer_rule_lets_pass_is_read_again(shelf, new_rule):
     shelf.add(shelf.files)
     assert shelf.ask("find", words="Zanzibar")["total"] == 1 and shelf.ask("status")["documents"]["withheld"] == 0
     assert totals_are_true(shelf.shelves[shelf.files.resolve()])
+
+
+@pytest.fixture
+def new_mask(tmp_path):
+    """The next version of the app masks the name Marigold, here and in the processes that read files."""
+    monkeypatch = pytest.MonkeyPatch()
+
+    def on():
+        change = ("import re\nfrom app.core import pii_detector\nkind = pii_detector.PIIType.SSN\n"
+                  "new = re.compile(pii_detector.PII_PATTERNS[kind].pattern + r'|\\bMarigold\\b')\n"
+                  "newer = ((pii_detector.PII_PATTERNS, new), "
+                  "(pii_detector._OVERLAPPING_PATTERNS, re.compile(f'(?=({new.pattern}))')))\n")
+        (tmp_path / "masks").mkdir(exist_ok=True)
+        (tmp_path / "masks" / "sitecustomize.py").write_text(change + "for held, pattern in newer:\n    held[kind] = pattern\n")
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(tmp_path / "masks"), *sys.path]))
+        found = {}
+        exec(change, found)
+        for held, pattern in found["newer"]:
+            monkeypatch.setitem(held, found["kind"], pattern)
+
+    yield on
+    monkeypatch.undo()
+
+
+def test_a_shelf_that_was_masked_with_older_rules_is_held_back(shelf, new_mask, monkeypatch):
+    write(shelf.files, a_txt="Marigold rents the pier.", b_txt="The crane stops.", Marigold_txt="A letter.")
+    shelf.add(shelf.files)
+    one, cited = shelf.shelves[shelf.files.resolve()], shelf.ask("find", words="Marigold")["results"][0]["citation"]
+    assert shelf.ask("status")["index"]["shelves"][0]["masked_with_older_rules"] == 0
+    new_mask()
+    for command, args in (("search", {"question": "Marigold"}), ("search", {"question": "crane"}), ("find", {"words": "pier"}), ("read", {"place": "a.txt"}),
+                          ("verify", {"citation": cited, "quote": "rents the pier"}), ("cite", {"citation": cited})):
+        body = shelf.ask(command, **args)
+        assert (body["exit_code"], body["error"]["code"]) == (NOT_READY, "masked_with_older_rules") and "Marigold rents" not in str(body), command
+    status = shelf.ask("status")
+    assert status["exit_code"] == NOT_READY and not status["index"]["complete"] and "Marigold" not in str(status)
+    assert status["index"]["shelves"][0]["masked_with_older_rules"] == 3 and "3 of its files were masked with older rules" in str(status["warnings"])
+    asked, ask = [], build.Reader.ask
+    monkeypatch.setattr(build.Reader, "ask", lambda self, job: asked.append(job) or ask(self, job))
+    shelf.add(shelf.files)
+    assert sorted(job["name"] for job in asked if job["do"] == "read") == ["Marigold.txt", "a.txt"]  # The third one stays as it is.
+    assert shelf.ask("find", words="pier")["results"][0]["quote"] == "\u2588" * 8 + " rents the pier."
+    assert shelf.ask("find", words="Marigold")["total"] == 0 and shelf.ask("find", words="letter")["results"][0]["title"] == "\u2588" * 8 + ".txt"
+    assert shelf.ask("find", words="crane")["total"] == 1 and "warnings" not in shelf.ask("status") and totals_are_true(one)
+
+
+def test_only_the_shelf_with_older_masks_is_left_out(two, new_mask):
+    new_mask()
+    kept, renewed = two.roots
+    two.add(renewed)
+    body = two.ask("search", question="lease euros", min_evidence="none")
+    assert {one["shelf"] for one in body["results"]} == {two.shelves[renewed.resolve()].name}
+    assert any(f"The shelf {two.shelves[kept.resolve()].name} is held back" in line for line in body["warnings"]) and not body["index"]["complete"]
+
+
+def test_a_shelf_stays_held_back_when_its_masking_breaks_off(shelf, new_mask, monkeypatch):
+    write(shelf.files, a_txt="Marigold rents the pier.")
+    shelf.add(shelf.files)
+    write(shelf.files, b_txt="Marigold has a boat.")
+    shelf.add(shelf.files)
+    new_mask()
+    over = Builder._over_texts
+
+    def broken_off(self, seen, numbers, *args):
+        if numbers != [1]:
+            raise KeyboardInterrupt
+        return over(self, seen, numbers, *args)
+
+    monkeypatch.setattr(build, "_BATCH_SECONDS", 0.0)
+    with monkeypatch.context() as patched, pytest.raises(KeyboardInterrupt):
+        patched.setattr(Builder, "_over_texts", broken_off)
+        shelf.add(shelf.files)
+    assert shelf.ask("find", words="boat")["error"]["code"] == "masked_with_older_rules"
+    shelf.add(shelf.files)
+    assert shelf.ask("find", words="boat")["total"] == 1 and shelf.ask("find", words="Marigold")["total"] == 0
+
+
+def test_a_shelf_with_personal_data_does_not_wait_for_masks(shelf, new_mask):
+    write(shelf.files, a_txt="Marigold rents the pier.")
+    one = Shelf.make(shelf._folder / "s", "s", shelf.files.resolve(), False)
+    with Builder(one, readers=1) as builder:
+        builder.update()
+    new_mask()
+    assert "Marigold rents" in ShelfLayer([one]).ask("find", {"words": "Marigold"})[1]
 
 
 def test_a_shelf_screens_like_the_app(shelf):

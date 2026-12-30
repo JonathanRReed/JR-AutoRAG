@@ -523,7 +523,17 @@ def _screen_again(job: dict[str, Any]) -> bytes:
     return json.dumps(found).encode()
 
 
-_WORK = {"screen": _screen_again, "read": _read_file, "names": _look_at_names, "words": _words_again}
+def _mask_again(job: dict[str, Any]) -> bytes:
+    """The name and title that a file gets under the masking rules of today, or nothing when they leave all that is stored as it is."""
+    signal.alarm(_MOST_SECONDS)
+    found = []
+    for text, names in job["texts"]:
+        masked = mask_texts(text, *names)
+        found.append(None if masked == [text, *names] else masked[1:3])
+    return json.dumps(found).encode()
+
+
+_WORK = {"screen": _screen_again, "mask": _mask_again, "read": _read_file, "names": _look_at_names, "words": _words_again}
 
 
 def _child(job: dict[str, Any], out: int) -> None:

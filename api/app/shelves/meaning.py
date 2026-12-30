@@ -8,6 +8,7 @@ closer look, and the numbers in half precision. The bits lie in columns, because
 
 from __future__ import annotations
 
+import heapq
 import json
 import mmap
 import os
@@ -182,8 +183,8 @@ def cleaned(folder: Path, state: dict[str, Any], generation: int) -> dict[str, A
 class Meaning:
     """The vectors of a shelf in one state."""
 
-    def __init__(self, folder: Path, state: dict[str, Any], gone: frozenset[int], before: Meaning | None) -> None:
-        self.parts = {name: before.parts[name] if before and name in before.parts else opened(folder / name) for name in state["batches"]}
+    def __init__(self, folder: Path, state: dict[str, Any], gone: frozenset[int], held: dict[str, Vectors]) -> None:
+        self.parts = {name: held.get(name) or opened(folder / name) for name in state["batches"]}
         numbers = np.union1d(_gone(folder, state), np.fromiter(gone, "<u4"))
         self.dead = {name: _places_of(one, numbers) for name, one in self.parts.items()}
 
@@ -205,11 +206,12 @@ def _threads() -> ThreadPoolExecutor:
     return ThreadPoolExecutor(min(16, processors()), thread_name_prefix="shelf-vectors")
 
 
-def nearest(shelves: list[Meaning | None], chosen: list[Any], question: np.ndarray, files: int) -> list[Near]:
+def nearest(shelves: list[Meaning | None], chosen: list[Any], question: np.ndarray, files: int, path_of: Callable[[int, int], str]) -> list[Near]:
     """The excerpts that are closest to the question, from at least so many files, as far as there are any.
 
     The bits pick the excerpts for a closer look. It's the same number of them on one shelf or on several, and all that are as
-    close as the last one come along, so it doesn't matter how the files are spread.
+    close as the last one come along, so it doesn't matter how the files are spread. When that would be too many, those come along
+    whose paths are first. ``path_of`` gives the path of a file by its shelf and number.
     """
     mark = bits(question.astype("<f2")[None])[:, 0]
     work = [(place, part, dead, at) for place, shelf in enumerate(shelves) if shelf
@@ -228,16 +230,28 @@ def nearest(shelves: list[Meaning | None], chosen: list[Any], question: np.ndarr
     limit = min(int(np.searchsorted(reached, min(CLOSER, reached[-1]))), NUMBERS)
     if limit and reached[limit] > _MOST_ALIKE and reached[limit - 1]:
         limit -= 1
-    left, found = _MOST_ALIKE, []
+    picked = [np.flatnonzero(far <= limit) + start for (*_, start), (far, _) in zip(work, looked, strict=True)]
+    if sum(map(len, picked)) > _MOST_ALIKE:
+        picked = _first_by_path([(place, part, at) for (place, part, *_), at in zip(work, picked, strict=True)], path_of)
+    found = []
     exact = question.astype("<f8")
-    for (place, part, _, start), (far, _) in zip(work, looked, strict=True):
-        at = np.flatnonzero(far <= limit)[:left] + start
-        left -= len(at)
+    for (place, part, *_), at in zip(work, picked, strict=True):
         # Rounded, so that the last digits, which depend on the processor, decide nothing.
         alike = np.round(part.halves[at].astype("<f8") @ exact, 4)
         found += zip([place] * len(at), part.files[at].tolist(), part.rows[at].tolist(), alike.tolist(), strict=True)
     found.sort(key=lambda one: -one[3])
     return [Near(*one) for one in _from_files(found, files)]
+
+
+def _first_by_path(picked: list[tuple[int, Vectors, np.ndarray]], path_of: Callable[[int, int], str]) -> list[np.ndarray]:
+    """As many of these excerpts as get a closer look, in the order of their paths."""
+    path = cache(path_of)
+    everything = ((path(place, number), place, row, job, one) for job, (place, part, at) in enumerate(picked)
+                  for one, number, row in zip(at.tolist(), part.files[at].tolist(), part.rows[at].tolist(), strict=True))
+    first: list[list[int]] = [[] for _ in picked]
+    for *_, job, one in heapq.nsmallest(_MOST_ALIKE, everything):
+        first[job].append(one)
+    return [np.array(sorted(ones), np.int64) for ones in first]
 
 
 def _distances(part: Vectors, mark: np.ndarray, here: slice, chosen: Any) -> np.ndarray:

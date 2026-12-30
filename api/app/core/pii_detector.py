@@ -16,6 +16,7 @@ This helps ensure sensitive data isn't exposed in RAG responses.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from bisect import bisect_right
@@ -807,6 +808,16 @@ def redact_text(
     if not kept:
         return text, False
     return detector.redact(text, kept), True
+
+
+# Raise this when anything but the patterns changes what ``mask_texts`` hides. A test says when to think of it.
+MASKING_VERSION = 1
+
+
+def masking_rules() -> str:
+    """A name for the rules of ``mask_texts``. It is another one when they have changed."""
+    patterns = repr([(kind.value, pattern.pattern, pattern.flags) for kind, pattern in PII_PATTERNS.items()])
+    return f"{MASKING_VERSION} {hashlib.sha256(patterns.encode()).hexdigest()[:12]}"
 
 
 def mask_texts(*texts: str) -> list[str]:

@@ -1,6 +1,7 @@
 """Shelves that are searched by meaning: what gets a vector and when, what is found with it, and what an answer says about it."""
 from __future__ import annotations
 
+import gc
 import json
 import os
 import random
@@ -8,13 +9,14 @@ import signal
 import subprocess
 import sys
 import time
+import weakref
 from pathlib import Path
 
 import pytest
 from agent_index import ShelfAgent, no_network  # noqa: F401
 from test_agent_quotes import CASES
 from test_pdf_pages import pdf
-from test_shelves import new_rule, on_disk, scores, titles, totals_are_true, write  # noqa: F401
+from test_shelves import new_mask, new_rule, on_disk, scores, titles, totals_are_true, updated_during, write  # noqa: F401
 
 np = pytest.importorskip("numpy")
 import meaning_models  # noqa: E402
@@ -23,7 +25,7 @@ from app.agent import show  # noqa: E402
 from app.agent.contract import FOUND, NOT_READY, NOTHING  # noqa: E402
 from app.agent.shelf_commands import _described  # noqa: E402
 from app.agent.shelves import ShelfLayer  # noqa: E402
-from app.shelves import build, encode, meaning, models  # noqa: E402
+from app.shelves import build, encode, meaning, models, search  # noqa: E402
 from app.shelves.build import Builder, remove_file  # noqa: E402
 from app.shelves.store import Shelf, ShelfError  # noqa: E402
 
@@ -175,6 +177,18 @@ def test_best_is_used_when_it_can_be_and_the_answer_names_what_was_used(shelf, h
     assert shelf.ask("status")["models"]["search"] == {"name": models.SEARCH, "status": "missing"}
 
 
+def test_a_model_that_was_not_loaded_yet_is_not_called_ready(shelf):
+    shelf.add(shelf.files)
+    assert shelf.ask("status")["models"]["reranking"] == {"name": models.RERANKING, "status": "unchecked"}
+
+
+def test_a_question_that_leaves_no_room_for_a_passage_is_answered_without_the_second_model(shelf):
+    shelf.add(shelf.files)
+    body = shelf.ask("search", question="workers wages " * 550)
+    assert titles(body) == ["pay.txt"] and body["ranking"]["used"] == "fast" and "too long" in body["warnings"][0]
+    assert shelf.ask("search", question="workers wages " * 50)["ranking"]["used"] == "best"
+
+
 def test_a_shelf_without_vectors_works_as_before(shelf, have):
     have()
     shelf.add(shelf.files)
@@ -247,6 +261,20 @@ def test_a_shelf_that_was_not_named_changes_nothing(shelf, tmp_path):
     assert {profile: first.ask("search", {"question": WAGES, "profile": profile, **ALL}) for profile in PROFILES} == alone
 
 
+def test_one_shelf_or_two_with_more_equal_files_than_are_looked_at(shelf, tmp_path, monkeypatch):
+    monkeypatch.setattr(meaning, "CLOSER", 4)
+    monkeypatch.setattr(meaning, "_MOST_ALIKE", 8)
+    whole = ShelfAgent(tmp_path / "whole")
+    for letter in "za":  # Those that come first by their paths come last on the shelf.
+        same = {f"{letter}{number}_txt": "Employees get a salary." for number in range(9)}
+        write(tmp_path / "all", **same)
+        whole.add(tmp_path / "all")
+        write(tmp_path / letter, **same)
+        shelf.add(tmp_path / letter)
+    found = [titles(one.ask("search", question="workers wages", profile="fast", **ALL)) for one in (whole, shelf)]
+    assert found[0] == found[1] == [f"a{number}.txt" for number in range(8)]
+
+
 def test_a_shelf_with_vectors_beside_one_without(shelf, tmp_path, have):
     shelf.add(shelf.files)
     have()
@@ -289,6 +317,48 @@ def test_a_removed_file_leaves_the_vectors_too(shelf, monkeypatch):
     assert number not in held(one) and len(held(one)) == 42 and one.read_current()["vectors"]["gone"] is None
     assert {path.name for path in (one.folder / "vectors").iterdir()} == set(one.read_current()["vectors"]["batches"])
     assert totals_are_true(one) and "crane" in on_disk(one, "crane")
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_what_an_update_takes_out_while_the_second_model_works_is_not_in_the_answer(shelf, monkeypatch, replaced):
+    shelf.add(shelf.files)
+    pets = shelf.files / "pets.txt"
+    updated_during(shelf, monkeypatch, search, "reranked", lambda: write(shelf.files, pets_txt="Boats need paint.") if replaced else pets.unlink())
+    body = shelf.ask("search", question="Sind Haustiere erlaubt?", **ALL)
+    assert body["ranking"]["used"] == "best" and "Dogs" not in str(body) and len(body["results"]) == 2 + replaced
+
+
+def test_a_text_that_newer_rules_mask_gets_new_vectors(shelf, new_mask):  # noqa: F811
+    write(shelf.files, note_txt="Marigold pays the wages.")
+    shelf.add(shelf.files)
+    one = only(shelf)
+    before, (number,) = held(one), one.snapshot().find("path", "note.txt")
+    new_mask()
+    shelf.add(shelf.files)
+    after, (newer,) = held(one), one.snapshot().find("path", "note.txt")
+    assert newer != number and after[newer] and not after.get(number) and set(before) - {number} == set(after) - {newer, number}
+    assert "\u2588 pays the wages" in shelf.ask("search", question="workers wages", profile="fast")["results"][0]["quote"]
+
+
+def test_an_open_reader_lets_go_of_vectors_that_were_cleaned_away(shelf, monkeypatch):
+    mapped, opened = [], meaning.opened
+
+    def noted(path):
+        found = opened(path)
+        mapped.append((path.name, weakref.ref(found.halves)))
+        return found
+
+    monkeypatch.setattr(meaning, "opened", noted)
+    shelf.add(shelf.files)
+    assert shelf.ask("search", question=WAGES, profile="fast")["exit_code"] == FOUND
+    first, = only(shelf).read_current()["vectors"]["batches"]
+    assert any(name == first and part() is not None for name, part in mapped)
+    remove_file(only(shelf), "pay.txt")
+    with Builder(only(shelf), readers=1) as builder:
+        builder.clean()
+    shelf.ask("status"), shelf.ask("search", question="crane", profile="words")
+    gc.collect()
+    assert not any(name == first and part() is not None for name, part in mapped)
 
 
 def test_no_score_tells_that_a_file_was_removed(shelf, tmp_path, monkeypatch):
@@ -398,6 +468,23 @@ def test_words_come_first_and_the_counts_say_what_is_missing(shelf, monkeypatch)
     assert "    3 of them can also be found by meaning, 0 are waiting for that" in text
 
 
+def test_a_run_that_ends_before_the_first_vectors_leaves_the_counts(shelf, have, monkeypatch):
+    have()
+    shelf.add(shelf.files)
+    have(*BOTH)
+
+    def broken_off(*_, **__):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched, pytest.raises(KeyboardInterrupt):
+        patched.setattr(Builder, "_encode", broken_off)
+        shelf.add(shelf.files)
+    status = shelf.ask("status")
+    assert (status["index"]["by_meaning"], status["index"]["waiting_for_meaning"], status["index"]["complete"]) == (0, 3, False)
+    shelf.add(shelf.files)
+    assert shelf.ask("status")["index"]["by_meaning"] == 3
+
+
 def test_a_run_that_is_killed_goes_on_with_the_vectors(shelf):
     write(shelf.files, **{f"f{n:03}_txt": f"Matter{n} is for the physician." for n in range(200)})
     one = Shelf.make(shelf._folder / "s", "s", shelf.files.resolve(), True)
@@ -505,3 +592,10 @@ def test_the_real_model_finds_other_words(tmp_path, no_network):  # noqa: F811
     for question, title in ((WAGES, "pay.txt"), ("Sind Haustiere erlaubt?", "pets.txt")):
         hit = one.ask("search", question=question, profile="fast")["results"][0]
         assert (hit["title"], hit["evidence"]) == (title, "weak")
+
+
+@pytest.mark.skipif(not models.is_there(models.RERANKING), reason="The second model is not on this computer")
+def test_the_real_second_model_says_when_a_question_leaves_no_room():
+    model = models.Models().get(models.RERANKING)
+    assert model.has_room("dog " * 700) and not model.has_room("dog " * 1100)
+    assert len(model.predict([("dog " * 700, "Dogs may play in the garden.")])) == 1

@@ -31,6 +31,7 @@ import zstandard
 from filelock import FileLock
 
 from ..agent.citations import Seal
+from ..core.pii_detector import masking_rules
 from .models import processors
 from .reading import _PASSAGE, READY, STATES, WAITING, Passage, Reading, packed
 
@@ -357,11 +358,27 @@ class Words:
 # The shelf
 
 
+_MASKED = " masked "
+
+
+def rules_of(screening: str, masking: str) -> str:
+    """The rules that the texts of a batch were screened and masked with, as one name. ``masking`` is empty on a shelf that masks nothing."""
+    return f"{screening}{_MASKED}{masking}" if masking else screening
+
+
 class Files(NamedTuple):
     path: str
     first_file: int
     first_row: int
-    rules: str  # Those that its texts were screened with.
+    rules: str
+
+    @property
+    def screening(self) -> str:
+        return self.rules.partition(_MASKED)[0]
+
+    @property
+    def masking(self) -> str:
+        return self.rules.partition(_MASKED)[2]
 
 
 class Snapshot:
@@ -390,7 +407,9 @@ class Snapshot:
         self.names = same.names if same else Words(folder / NAMES, current["names"], NAMES)
         self._frequencies: dict[tuple[str, str], int] = {}
         self.vectors: dict[str, Any] | None = current.get(VECTORS)
-        self._meaning = before._meaning if before else None
+        # Only those that are still listed, so that a file of vectors that was cleaned away is let go.
+        held = before._vectors_open if before else {}
+        self._vectors_open = {name: held[name] for name in (self.vectors["batches"] if self.vectors else ()) if name in held}
 
     @cached_property
     def meaning(self) -> Meaning | None:
@@ -399,8 +418,9 @@ class Snapshot:
             return None
         from .meaning import Meaning
 
-        self._meaning = Meaning(self._folder / VECTORS, self.vectors, self.gone, self._meaning)
-        return self._meaning
+        found = Meaning(self._folder / VECTORS, self.vectors, self.gone, self._vectors_open)
+        self._vectors_open = found.parts
+        return found
 
     def _batch(self, place: int) -> Batch:
         one = self._batches[place]
@@ -470,8 +490,18 @@ class Snapshot:
 
     def screened_before(self, rules: str) -> int:
         """How many files were screened with other rules than these."""
+        return self._in([one.screening != rules for one in self._batches])
+
+    def masked_before(self, rules: str) -> int:
+        """How many files were masked with other rules than these."""
+        return self._in([one.masking != rules for one in self._batches])
+
+    def _in(self, batches: list[bool]) -> int:
+        """How many files there are in the batches that are marked."""
         ends = [*self._first_files[1:], self.current["next_file"]]
-        old = [(one.first_file, end) for one, end in zip(self._batches, ends, strict=True) if one.rules != rules]
+        old = [(one.first_file, end) for one, end, marked in zip(self._batches, ends, batches, strict=True) if marked]
+        if not old:
+            return 0
         found = sum(self.names.count(tantivy.Query.range_query(self.names.schema, "file", tantivy.FieldType.Unsigned, first, end - 1))
                     for first, end in old)
         return found - sum(any(first <= number < end for first, end in old) for number in self.gone if self.names.count(self.names.term("file", number)))
@@ -534,6 +564,11 @@ class Shelf:
         shelf = cls(folder)
         shelf.begin()
         return shelf
+
+    @property
+    def masks(self) -> str:
+        """The masking rules of today, or nothing when this shelf keeps personal data."""
+        return masking_rules() if self.redacts else ""
 
     def begin(self) -> None:
         """Files are counted from 1 again. A reader that has this shelf open sees by the new letters that it's another one."""
