@@ -24,7 +24,7 @@ _READER = """#!{python} -I
 import json, sys, time
 CAREFUL = {careful}
 if "--list-langs" in sys.argv:
-    sys.exit(print("List of available languages (2):\\neng\\nosd"))
+    sys.exit(print("List of available languages (3):\\ndeu\\neng\\nosd"))
 if CAREFUL:
     import pypdfium2
     page = pypdfium2.PdfDocument(sys.argv[-1])[int(sys.argv[sys.argv.index("--pages") + 1]) - 1]
@@ -34,8 +34,10 @@ if CAREFUL:
 else:
     head, picture = sys.stdin.buffer.read().split(b"\\n", 1)
     width, height = map(int, head.split()[1:3])
-with open({log!r}, "a") as log:
-    log.write("x")
+empty = min(picture) > 127
+if not empty:  # An empty page only shows whether the program works.
+    with open({log!r}, "a") as log:
+        log.write("x")
 def bits():
     for down in range({down}):
         for across in range({across}):
@@ -44,11 +46,13 @@ found = bits()
 def number():
     return sum(next(found) << place for place in range(8))
 known = number() == 74 and number() == 82
-page = json.loads(bytes(number() for _ in range(number() + 256 * number()))) if known else dict(text="~# " * 30, sure=[12], seconds=0, careful=None)
+page = json.loads(bytes(number() for _ in range(number() + 256 * number()))) if known else dict(text="" if empty else "~# " * 30, sure=[12], seconds=0, careful=None, deu=None)
 time.sleep(page["seconds"])
 text = page["text"]
 if CAREFUL and page["careful"] is not None:
     text, page["sure"] = page["careful"], [96]
+if not CAREFUL and page["deu"] is not None and "deu" in sys.argv[sys.argv.index("-l") + 1]:
+    text = page["deu"]
 if text == "broken":
     sys.exit(1)
 if not CAREFUL:
@@ -90,10 +94,19 @@ def darkline(tmp_path, reader, monkeypatch):
     return _program(tmp_path / "programs" / "darkline", tmp_path / "pages read carefully", careful=True)
 
 
-def picture(text: str, *sure: int, seconds: float = 0, careful: str | None = None) -> Image.Image:
+def broken(tmp_path: Path, name: str, *, on_empty_pages: bool = True) -> Callable[[], None]:
+    """Let a program fail, on every page or only on those that hold something. Gives what repairs it."""
+    place = tmp_path / "programs" / name
+    good = place.read_text()
+    place.write_text(good.replace("def bits():", "if not empty or not empty_works:\n    sys.exit(1)\ndef bits():").replace(
+        "import json, sys, time\n", f"import json, sys, time\nempty_works = {not on_empty_pages}\n"))
+    return lambda: place.write_text(good) and None
+
+
+def picture(text: str, *sure: int, seconds: float = 0, careful: str | None = None, deu: str | None = None) -> Image.Image:
     """``sure``: how certain the reader is of each line, the last one also of those behind it. ``careful``: what darkline sees instead,
-    and is sure of."""
-    said = json.dumps({"text": text, "sure": sure or [96], "seconds": seconds, "careful": careful}).encode()
+    and is sure of. ``deu``: what Tesseract sees in German."""
+    said = json.dumps({"text": text, "sure": sure or [96], "seconds": seconds, "careful": careful, "deu": deu}).encode()
     data = b"JR" + len(said).to_bytes(2, "little") + said
     assert len(data) * 8 <= ACROSS * DOWN
     squares = [0 if byte >> place & 1 else 255 for byte in data for place in range(8)]

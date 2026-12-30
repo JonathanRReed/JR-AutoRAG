@@ -264,9 +264,9 @@ _AS_YOU_GO = Param("as_you_go", "Let people ask at once: first the names of all 
                    "Files that fit a question are read earlier.", "boolean", False)
 _SCANS = Param("scans", "Also read the pages that are pictures, such as scans, after everything else. careful takes Darkline, which misreads "
                "far fewer words and numbers and needs about four times as long. quick takes Tesseract. Without a word behind it: careful where "
-               "Darkline is installed, otherwise quick. With careful, pages that were read quickly before are read again. It stays on for this "
-               "shelf.", choices=("auto", "careful", "quick"), bare="auto")
-_NO_SCANS = Param("no_scans", "Stop reading pages that are pictures. What was read stays.", "boolean", False)
+               "Darkline is installed, otherwise quick. Pages that were read quickly before, or by Tesseract in another language than "
+               "JR_SCAN_LANGUAGES names now, are read again. It stays on for this shelf until off. What was read stays then.",
+               choices=("auto", "careful", "quick", "off"), bare="auto")
 _PROCESSES = Param("processes", "So many files are read at the same time. Without it, one for each processor.", "integer", minimum=1, maximum=256)
 SHELF_COMMANDS: dict[str, Command] = {command.name: command for command in (
     Command(
@@ -276,12 +276,12 @@ SHELF_COMMANDS: dict[str, Command] = {command.name: command for command in (
         "each group of people who may read the same files.",
         'jr-autorag shelf build "/srv/files/Contracts" --name contracts',
         (Param("path", "The folder with the files.", positional=True, required=True),
-         Param("name", "The name of the shelf.", required=True), _AS_YOU_GO, _SCANS, _NO_SCANS, _PROCESSES,
+         Param("name", "The name of the shelf.", required=True), _AS_YOU_GO, _SCANS, _PROCESSES,
          Param("keep_personal_data", "Store email addresses, phone numbers and the like as they are. Without it they are masked, "
                "in the text and in names.", "boolean", False)), writes=True),
     Command(
         "update", "Read new and changed files, and drop deleted ones.", "Searches go on meanwhile.", "jr-autorag shelf update contracts",
-        (_SHELF, _AS_YOU_GO, _SCANS, _NO_SCANS, _PROCESSES), writes=True),
+        (_SHELF, _AS_YOU_GO, _SCANS, _PROCESSES), writes=True),
     Command(
         "status", "How far each shelf is, and what could not be read, by cause.", "Without a name it shows all shelves.",
         "jr-autorag shelf status contracts", (Param("shelves", "Names or folders of shelves.", positional=True, many=True),)),
@@ -372,7 +372,8 @@ def describe() -> dict[str, Any]:
                   "the file says one and it differs. null means that it is not known.",
                   "scanned marks text that a program read from the picture of a page. Then certainty says how sure it was of the least "
                   "certain line, from 0 to 1, low_certainty that many of its words may be wrong, read_by which program it was, and area "
-                  "where the lines stand on the page, from 0 to 1 from its left and top. Not every index knows these four.",
+                  "where the lines stand on the page, from 0 to 1 from its left and top. language is the one that it was read in, and looks_like "
+                  "another one that its words seem to be in. Not every index knows these six.",
                   "The same index, question and settings give the same bytes. index.version names the index they came from.",
                   "Several questions at once: jr-autorag search --batch reads one JSON object or text per line from stdin."],
         "commands": {command.name: {"summary": command.summary, "help": command.help, "example": command.example,
@@ -383,7 +384,7 @@ def describe() -> dict[str, Any]:
                              "profile that was used, because best and fast need their models and shelves with vectors. Results name "
                              "their shelf, and not_read lists files whose names fit but whose text is not there. read_in_part on a result says "
                              "what is missing from the text of its file, and changed_since that the file was changed after it was read. "
-                             "index.waiting_for_scans counts files with pages whose picture is still being read.",
+                             "index.waiting_for_scans counts files with pages whose picture is still to be read, or to be read again.",
                     "commands": {f"shelf {command.name}": {"summary": command.summary, "help": command.help, "example": command.example,
                                                            "arguments": command.input_schema()} for command in SHELF_COMMANDS.values()}},
     }

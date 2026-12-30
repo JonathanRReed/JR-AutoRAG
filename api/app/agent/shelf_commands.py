@@ -98,12 +98,10 @@ def _described(shelves: list[Shelf]) -> dict[str, Any]:
 
 def _scans(args: dict[str, Any]) -> str | None:
     """The way that was asked for, or an empty text for none. Nothing: as it was before."""
-    if args["scans"] and args["no_scans"]:
-        raise AgentError(BAD_INPUT, "bad_value", "--scans and --no-scans can't go together.", "Give one of them.", _EXAMPLE, "scans")
-    if not args["scans"]:
-        return "" if args["no_scans"] else None
+    if args["scans"] in (None, "off"):
+        return "" if args["scans"] else None
     way = scanning.best_way() if args["scans"] == "auto" else args["scans"]
-    if problem := scanning.problem(way):
+    if problem := scanning.problem(way, scanning.chosen_languages()):
         get = _GET_DARKLINE if way == scanning.CAREFUL else "Install tesseract with the data for your languages."
         raise AgentError(NOT_READY, "no_picture_reader", problem, f"{get} Or leave out --scans.", _EXAMPLE, "scans")
     return way
@@ -114,9 +112,11 @@ def _built(shelf: Shelf, args: dict[str, Any], say: Callable[[str], None]) -> tu
 
     with Builder(shelf, readers=args["processes"] or 0, as_you_go=args["as_you_go"], scans=_scans(args), say=say) as builder:
         counts = builder.update()
-    chosen = args["scans"] == "auto" and shelf.snapshot().scans == scanning.QUICK
+    seen = shelf.snapshot()
+    chosen = args["scans"] == "auto" and seen.scans == scanning.QUICK
     hint = {"hint": f"Darkline is not installed, so Tesseract read the scans. It misreads more words and numbers. {_GET_DARKLINE}"} if chosen else {}
-    return FOUND, {"counts": counts, **_described([shelf]), **hint}
+    stopped = {"warnings": [seen.current["run"]["stopped"]]} if seen.current["run"].get("stopped") else {}
+    return FOUND, {"counts": counts, **_described([shelf]), **hint, **stopped}
 
 
 def _build(args: dict[str, Any], data_dir: Path, say: Callable[[str], None]) -> tuple[int, dict[str, Any]]:

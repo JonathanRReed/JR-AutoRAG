@@ -125,15 +125,24 @@ def _shelf(body: dict[str, Any]) -> list[str]:
         pictures = one["pictures"]
         minutes, quickly = pictures["minutes"], pictures["pages_tried_quickly"]
         if pictures["way"]:
-            lines.append(f"    scans are read {'carefully, with Darkline' if pictures['way'] == 'careful' else 'quickly, with Tesseract'}")
+            how = "carefully, with Darkline" if pictures["way"] == "careful" else f"quickly, with Tesseract in {pictures['language']}"
+            lines.append(f"    scans are read {how}")
         if pictures["pages_read"]:
-            lines.append(f"    {pictures['pages_read']} pages were read from their pictures")
+            lines.append(f"    {pictures['pages_read']} pages were read from their pictures"
+                         + "".join(f", {count} of them in {language}" for language, count in pictures["languages"].items()))
+        lines += [f"    {count} pages look like {language}, but were read in another language. Get that one for Tesseract, set JR_SCAN_LANGUAGES={language}, "
+                  "then run shelf update --scans quick" for language, count in pictures["looks_like"].items()]
         if pictures["pages_waiting"]:
-            lines.append(f"    {pictures['pages_waiting']} pages are pictures that were not read yet. "
+            lines.append(f"    {pictures['pages_waiting']} pages are pictures that are still to be read, or read again. "
                          + (f"That takes about {minutes[pictures['way']]} minutes from now" if pictures["way"] else
                             f"shelf update --scans careful takes about {minutes['careful']} minutes for them, and quick {minutes['quick']}"))
         if quickly:
             lines.append(f"    {quickly} pages were only read quickly. shelf update --scans careful reads them again, in about {minutes['careful']} minutes")
+        if pictures["pages_without_words"]:
+            lines.append(f"    {pictures['pages_without_words']} pages have a picture on which no words were found")
+        lines += [f"    {count} pages could not be read from their pictures in three runs, because {reason}" for reason, count in pictures["pages_failed"].items()]
+        if pictures.get("stopped"):
+            lines.append(f"    {pictures['stopped']}")
         held = [("scans, not read", one["scan"]), ("without text", one["empty"]), ("held back by screening", one["withheld"]),
                 *one["failed_because"].items(), ("read in part", one["read_in_part"]), ("pages without text in other files", one["pages_not_read"]),
                 ("changed, not read again yet", one["changed"]), ("screened with older rules", one["screened_with_older_rules"]),

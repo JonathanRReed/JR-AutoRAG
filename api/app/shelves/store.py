@@ -34,6 +34,7 @@ from ..agent.citations import Seal
 from ..core.pii_detector import masking_rules
 from .models import processors
 from .reading import _PASSAGE, READY, STATES, WAITING, Passage, Reading, packed
+from .scanning import fits, setting
 
 if TYPE_CHECKING:
     from .meaning import Meaning
@@ -66,6 +67,12 @@ class MadeAnew(ShelfError):
 def pages_to_scan(facts: dict[str, Any]) -> str:
     """The pages of a file whose picture was not read yet. A shelf of an older version only knows those without text."""
     return facts.get("to_scan", facts.get("unread", ""))
+
+
+def pages_for(facts: dict[str, Any], wanted: str) -> int:
+    """How many pages of a file are to be read from their pictures in this setting, also those that were read in another one."""
+    kinds = facts.get("pictures", {}).get("kinds", {})
+    return facts.get("to_scan_pages", facts.get("unread_pages", 0)) + sum(count for kind, count in kinds.items() if not fits(kind, wanted))
 
 
 def is_name(name: str) -> bool:
@@ -401,6 +408,7 @@ class Snapshot:
         self.all_words: int = current["alive"]["words"]
         self.listing: bool = current.get("listing", False)  # Or the run that did it was stopped.
         self.scans: str = current.get("scans", "")  # The way in which it reads pages that are pictures, if it does.
+        self.languages: str = current.get("languages", "")  # That it reads them in with Tesseract.
         self._folder = folder
         self._batches = [Files(*one) for one in current["batches"]]
         self._first_files = [one.first_file for one in self._batches]
@@ -515,8 +523,13 @@ class Snapshot:
 
     @cached_property
     def waiting_for_scans(self) -> int:
-        """How many files have pages whose picture is still to be read, when this shelf reads pictures."""
-        return len(self.find("scanned", "yes")) if self.scans else 0
+        """How many files have pages whose picture is still to be read, or read again, when this shelf reads pictures."""
+        return len(self.find("scanned", self.to_scan)) if self.scans else 0
+
+    @cached_property
+    def to_scan(self) -> list[str]:
+        """The marks of files with such pages."""
+        return ["yes", *(kind for kind in self.current.get("kinds", []) if not fits(kind, setting(self.scans, self.languages)))]
 
     @property
     def files(self) -> int:
