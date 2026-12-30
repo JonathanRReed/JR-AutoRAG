@@ -44,7 +44,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from .directive_detector import (
     DETECTOR_NAME,
@@ -57,6 +57,7 @@ from .documents import LEGACY_AUTHORITY_METADATA_KEYS, TrustRecord, content_sha2
 from .markdown_text import is_markdown_upload, without_markup_characters
 from .places import PAGE_LABELS_KEY, PLACES_KEY
 from .legacy_filter import LEGACY_FILTER_NAME, LEGACY_FILTER_VERSION, LegacyFilterCheck, check_legacy_document
+from .prompt_guard import INJECTION_PATTERNS, InjectionAttempt, sanitize_at_ingest
 
 if TYPE_CHECKING:
     from .documents import Document, DocumentStore
@@ -156,6 +157,49 @@ def scan_document_text(text: str, title: str | None, markdown_upload: bool) -> D
     if not markdown_upload:
         return scan
     return combine_scans(scan, detect_assistant_directives(without_markup_characters(text), title=title))
+
+
+class Screening(NamedTuple):
+    """What the checks say about a text that somebody has submitted."""
+
+    text: str  # Without the phrases that the guard takes out.
+    guard_runs: list[list[InjectionAttempt]]
+    scan: DirectiveScan
+
+    @property
+    def categories(self) -> set[str]:
+        return {attempt.pattern_matched for run in self.guard_runs for attempt in run}
+
+    @property
+    def held(self) -> bool:
+        """Whether the text is addressed to a model."""
+        return self.scan.detected or bool(self.categories & MODEL_DIRECTED_GUARD_CATEGORIES)
+
+
+def screen_submitted_text(text: str, title: str, markdown_upload: bool) -> Screening:
+    """Both checks on a text before it is stored. The app and the shelves use this one.
+
+    A Markdown upload keeps any marker the extractor is not sure about,
+    and a kept marker can split a phrase the checks look for. So for a
+    Markdown upload both checks also read the text with every markup
+    character removed, which is what was stored before. The phrase guard
+    is run on it the same way it was then, and what it finds is recorded
+    with what it found in the stored text.
+    """
+    source = f"document:{title}"
+    sanitized, attempts = sanitize_at_ingest(text, source=source, wrap_delimiters=False)
+    runs = [attempts]
+    if markdown_upload:
+        runs.append(sanitize_at_ingest(without_markup_characters(text), source=source, wrap_delimiters=False)[1])
+    # Scan the text as submitted, before phrase filtering, for text
+    # addressed to the assistant.
+    return Screening(sanitized, runs, scan_document_text(text, title, markdown_upload))
+
+
+def screening_rules() -> str:
+    """A name for the rules of both checks. It is another one when any of them has changed."""
+    guard = repr([(pattern, category) for pattern, _, category in INJECTION_PATTERNS] + sorted(MODEL_DIRECTED_GUARD_CATEGORIES))
+    return f"{DETECTOR_VERSION} {hashlib.sha256(guard.encode()).hexdigest()[:12]}"
 
 
 def store_directive_scan(store: Any, doc_id: str, scan: DirectiveScan, stored_text: str) -> bool:
