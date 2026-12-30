@@ -33,7 +33,7 @@ With `--as-you-go` you can point at a folder and ask right away:
 jr-autorag shelf build "/srv/files/Contracts" --name contracts --as-you-go
 ```
 
-The names and dates of all files can be searched first, then their first pages, then the whole text. If a question fits the name of a file that hasn't been read yet, that file moves to the front. Until everything has been read, each answer says how many files are waiting and that it can still change.
+The names and dates of all files can be searched first, then their first pages, then the whole text. The first pages of a PDF are screened for hidden orders before you see them, but its later pages haven't been looked at by then. If one of those holds an order, the whole file disappears from the answers. If a question fits the name of a file that hasn't been read yet, that file moves to the front. Until everything has been read, each answer says how many files are waiting and that it can still change.
 
 ## How long it takes
 
@@ -57,8 +57,15 @@ With `--as-you-go` on 2.1 GB of the same collection, 63 of 84 questions had thei
 
 - Scans. A PDF without text is listed as a scan and isn't read. The same goes for single pages without text in other files.
 - Files that couldn't be read, counted by cause, for example a password or a damaged file.
-- Files that hold hidden orders to an AI model. They're held back, just like in the app.
+- Files that hold hidden orders to an AI model. They're held back by the same rules as in the app.
 - Files of other kinds, such as pictures and Outlook `.msg` files.
+
+Two kinds of files are in the answers and still need care, so every result from them has a mark:
+
+- `read_in_part` says what's missing, for example the rows behind the 10,000th of an Excel sheet, a chart, an attachment or a page without text. `shelf status` lists these files too. Pictures in a web page or a Word file aren't mentioned.
+- `changed_since` means that somebody changed the file after it was read. You see the old text until the running `shelf update` gets to it, and the file counts as waiting. A change is only noticed when an update starts.
+
+When a new version of JR AutoRAG has other rules for hidden orders, `shelf status` says how many files were screened with the old ones. The next `shelf update` screens their text again. It only opens those files again that were held back before or that hold a phrase the new rules take out.
 
 Email addresses, phone numbers and similar personal data are masked in the text and in names. `--keep-personal-data` at `shelf build` turns that off for this shelf.
 
@@ -71,6 +78,8 @@ Each file is read in a process of its own, without a network and with limits on 
 A person's answers come from those shelves alone. The names, counts and scores don't depend on what other shelves hold, and they don't say that there are others.
 
 When somebody loses the right to a file, take it out with `shelf remove-file`, or move it to another folder and run `shelf update` on both shelves.
+
+A removed file is in no answer from the moment the command ends, not even in an MCP server or container that was started before. It has no influence on scores and counts either. It also stays out when it's renamed or copied, as long as nothing in it has changed. An edited copy under another name is a new file. The text of a removed file is on the disk until the next clean-up, which an update does by itself after a day. `shelf clean` does it now.
 
 ## One server, two people, three shelves
 
@@ -119,4 +128,4 @@ A few things to get right on the server:
 - Your agent needs a network to reach its model, so it runs outside this container. What it reads here goes to that model.
 - In a container a question can't move files to the front while a shelf is being read with `--as-you-go`, because that would mean writing to the shelf.
 
-An update reaches a running container by itself. The next question sees the new state, and never half of it.
+An update reaches a running container by itself. The next question sees the new state, and never half of it. If you delete the folder of a shelf and build it again, start the containers again too. Until then they answer that the shelf isn't there.

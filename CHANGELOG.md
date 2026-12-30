@@ -18,7 +18,7 @@ New PDFs keep the page numbers printed on them, and new PowerPoint and Excel fil
 
 `jr-autorag shelf build` makes a search index of one folder that many people can ask while one job keeps it up to date. You can search it while it's still being read, and with `--as-you-go` the names of all files come first. Give each group of people its own shelf, and each person only the shelves they may read.
 
-Shelves are only searched by words so far, and scans are listed but not read. [Shelves for large collections](docs/shelves.md) has an example for one server with two people and three shelves, each person in a container without a network.
+A result says when its file was only read in part, or was changed after it was read. Shelves are only searched by words so far, and scans are listed but not read. [Shelves for large collections](docs/shelves.md) has an example for one server with two people and three shelves, each person in a container without a network.
 
 ### Units in table answers
 
