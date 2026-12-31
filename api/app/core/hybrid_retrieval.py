@@ -2918,6 +2918,7 @@ class HybridRetrievalEngine:
                 self._text_change = change
                 self._no_vector = []
                 self._chunked_without_embedder = False
+            persistence.take_over(index_name, corpus_version)
             print(f"HybridRetrievalEngine: Loaded dense index ({len(chunks)} chunks)")
         except Exception as e:
             print(f"HybridRetrievalEngine: Failed to load dense index: {e}")

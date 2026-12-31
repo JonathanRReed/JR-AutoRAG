@@ -29,6 +29,7 @@ from ..core.documents import (
 )
 from ..core.ingest import IngestResult
 from ..core.local_first import current_original_pages_state
+from ..core.own_files import what_is_left
 from ..core.persistence import get_disk_query_cache
 from ..core.pii_detector import (
     PIIMatch,
@@ -228,6 +229,13 @@ def _remove_document(document_id: str, container: ServiceContainer) -> dict[str,
         remove_acls=lambda: get_acl_store().delete(document_id),
         remove_artifacts=[lambda: container.ingest.remove_document_artifacts(document_id)],
     )
+
+
+def _answer_to_delete(container: ServiceContainer) -> JSONResponse | None:
+    """Nothing, or with status 200 what the app could not remove yet."""
+    data_dir = getattr(container, "data_dir", None)
+    left = what_is_left(data_dir) if data_dir else None
+    return JSONResponse({"message": left}) if left else None
 
 
 def _forget_conversations(container: ServiceContainer) -> None:
@@ -643,6 +651,7 @@ def delete_document(
     cleared = _remove_document(document_id, container)
     audit_trail.record(request, AuditAction.DELETE, {"document_id": document_id, "title": doc.title, **cleared})
     _emit_document_change_event("delete", {"document_id": document_id})
+    return _answer_to_delete(container)
 
 
 @router.delete("", status_code=204)
@@ -666,6 +675,7 @@ def delete_all_documents(
     )
     audit_trail.record(request, AuditAction.DELETE, {"all_documents": True, "count": count, **cleared})
     _emit_document_change_event("delete_all", {"count": count})
+    return _answer_to_delete(container)
 
 
 @router.post("/upload", response_model=IngestResponse | UploadStatus)

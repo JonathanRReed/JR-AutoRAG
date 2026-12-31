@@ -26,7 +26,7 @@ from typing import Any
 
 import numpy as np
 
-from .own_files import HALF_SAVED, plain_file, say_what_stays
+from .own_files import HALF_SAVED, OwnList, is_away, is_linked, plain_file, say_what_stays
 from .paths import bind_to_data_dir, data_path, is_stale
 from .telemetry import is_provider_error_answer
 from .persistence_validation import (
@@ -1028,6 +1028,12 @@ class IndexPersistence:
     def __init__(self, base_path: Path | str | None = None) -> None:
         self._base_path = Path(base_path) if base_path is not None else data_path("indexes")
         self._base_path.mkdir(parents=True, exist_ok=True)
+        self._own = OwnList(self._base_path)
+        for name in {name.removesuffix("_metadata.json").removesuffix("_graph").removesuffix("_trees") for name in self._own.names("-")}:
+            try:
+                self.delete_index(name, marked=True)  # Its disk was away when it should have gone.
+            except OSError as exc:
+                logger.warning("Could not delete the old index files: %s", exc)
 
     def _metadata_path(self, index_name: str) -> Path:
         return self._base_path / f"{index_name}_metadata.json"
@@ -1056,11 +1062,34 @@ class IndexPersistence:
 
     def remove_legacy_sparse_files(self, index_name: str) -> None:
         """Remove obsolete sparse and pickle index files for ``index_name``."""
+        if is_linked(self._base_path) and not self._own.holds(self._metadata_path(index_name)):
+            return
         for path in filter(plain_file, self._legacy_sparse_paths(index_name)):
             try:
                 path.unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning("Could not delete the old index file %s: %s", path, exc)
+
+    def _write_metadata(self, name: str, text: str) -> None:
+        """Each part of an index has such a file, with the time it was saved. In a linked folder it tells whose the part is."""
+        path = self._metadata_path(name)
+        if is_linked(self._base_path):
+            self._own.note(path.name, text.encode())
+        _atomic_write_text(path, text)
+        if is_linked(self._base_path):
+            self._own.written(path.name, text.encode())
+
+    def take_over(self, index_name: str, corpus_version: str) -> None:
+        """An index that was loaded fits the documents stored here, so its files are this installation's."""
+        if not is_linked(self._base_path):
+            return
+        for path in (self._metadata_path(index_name + part) for part in ("", "_graph", "_trees")):
+            try:
+                text = path.read_bytes()
+                if decode_json(text)["corpus_version"] == corpus_version and not self._own.holds(path):
+                    self._own.note(path.name, text)
+            except INVALID_DATA_ERRORS:
+                continue
 
     def compute_config_hash(self, config: dict) -> str:
         """Compute hash of config for invalidation."""
@@ -1119,7 +1148,7 @@ class IndexPersistence:
         embeddings_path = self._embeddings_path(index_name)
         _atomic_save_npy(embeddings_path, embeddings)
         _atomic_write_text(self._chunks_path(index_name), chunks_json)
-        _atomic_write_text(self._metadata_path(index_name), metadata_json)
+        self._write_metadata(index_name, metadata_json)
         self.remove_legacy_sparse_files(index_name)
         return embeddings_path
 
@@ -1146,7 +1175,7 @@ class IndexPersistence:
         path = self._embeddings_path(index_name)
         _atomic_save_npy(path, embeddings)
         _atomic_write_text(self._chunks_path(index_name), json.dumps(data, allow_nan=False, separators=(",", ":")))
-        _atomic_write_text(self._metadata_path(index_name), encode_json(metadata.to_dict()))
+        self._write_metadata(index_name, encode_json(metadata.to_dict()))
         # Earlier versions kept the words of every passage here. Nothing updates them now, so they would outlive a document.
         self.remove_legacy_sparse_files(index_name)
         return path
@@ -1220,30 +1249,46 @@ class IndexPersistence:
         except Exception:
             return False
 
-    def delete_index(self, index_name: str) -> None:
-        """Delete all files for an index."""
-        paths = [
-            self._metadata_path(index_name),
-            self._embeddings_path(index_name),
-            self._chunks_path(index_name),
-            *self._legacy_sparse_paths(index_name),
-            self._base_path / f"{index_name}_graph.json",
-            self._metadata_path(f"{index_name}_graph"),
-            self._base_path / f"{index_name}_trees.json",
-            self._metadata_path(f"{index_name}_trees"),
-        ]
+    def delete_index(self, index_name: str, marked: bool = False) -> None:
+        """Delete all files for an index. In a linked folder only the parts that this installation saved or loaded last."""
+        parts = {
+            self._metadata_path(index_name): [
+                self._embeddings_path(index_name), self._chunks_path(index_name), *self._legacy_sparse_paths(index_name)],
+            self._metadata_path(f"{index_name}_graph"): [self._base_path / f"{index_name}_graph.json"],
+            self._metadata_path(f"{index_name}_trees"): [self._base_path / f"{index_name}_trees.json"],
+        }
+        if is_away(self._base_path):
+            self._own.mark(path.name for path in parts)
+            return
+        linked, first, stays = is_linked(self._base_path), None, []
+
+        def delete(files: list[Path]) -> bool:
+            nonlocal first
+            failed = None
+            for path in files:
+                if plain_file(path):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        failed = failed or exc
+                elif os.path.lexists(path):
+                    stays.append(path)
+            first = first or failed
+            return failed is None
+
+        for metadata, files in parts.items():
+            if linked and not self._own.holds(metadata, "-" if marked else "+-"):
+                stays += [path for path in (metadata, *files) if os.path.lexists(path)]
+            elif delete(files) or not linked:  # Without the metadata nobody could tell whose the rest is.
+                delete([metadata])
         # A save that was killed leaves its half-written file.
-        first, stays = None, []
-        for path in [*paths, *self._base_path.glob(f".{index_name}_*.tmp")]:
-            if path not in paths and not half_written_index_file(index_name).fullmatch(path.name) or not plain_file(path):
-                if os.path.lexists(path):
-                    stays.append(path.name)
-                continue
-            try:
-                path.unlink(missing_ok=True)
-            except OSError as exc:
-                first = first or exc
-        say_what_stays(self._base_path, stays)
+        for path in self._base_path.glob(f".{index_name}_*.tmp"):
+            if linked or not half_written_index_file(index_name).fullmatch(path.name):
+                stays.append(path)
+            else:
+                delete([path])
+        self._own.drop(path.name for path in parts if not os.path.lexists(path))
+        say_what_stays(self._base_path, (path.name for path in stays))
         if first is not None:
             raise first
 
@@ -1264,7 +1309,7 @@ class IndexPersistence:
         metadata_json = encode_json(metadata.to_dict())
         path = self._base_path / f"{index_name}_{kind}.json"
         _atomic_write_text(path, data_json)
-        _atomic_write_text(self._metadata_path(f"{index_name}_{kind}"), metadata_json)
+        self._write_metadata(f"{index_name}_{kind}", metadata_json)
         return path
 
     def _load_structured_index(

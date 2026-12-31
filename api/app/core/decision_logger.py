@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .own_files import plain_file
+from .own_files import OwnList, is_away, is_linked, plain_file, say_what_stays
 from .paths import bind_to_data_dir, data_path, is_stale
 
 
@@ -135,6 +135,7 @@ class RAGDecisionLogger:
         """
         self.log_dir = Path(log_dir) if log_dir is not None else data_path("rag_training_logs")
         self.log_dir.mkdir(parents=True, exist_ok=True)
+        self._own = OwnList(self.log_dir)
 
         self._gate_logs: list[GateDecisionLog] = []
         self._route_logs: list[RouteDecisionLog] = []
@@ -342,9 +343,13 @@ class RAGDecisionLogger:
         """Write logs to JSONL file."""
         with self._lock:
             filepath = self.log_dir / filename
-            with open(filepath, "a", encoding="utf-8") as f:
-                for log in logs:
-                    f.write(json.dumps(asdict(log)) + "\n")
+            text = "".join(json.dumps(asdict(log)) + "\n" for log in logs).encode()
+            if not filepath.exists():
+                self._own.note(filename, text)
+            elif self._own.holds(filepath):
+                self._own.note(filename, filepath.read_bytes() + text)
+            with open(filepath, "ab") as f:
+                f.write(text)
 
     def files_before(self, cutoff: datetime) -> list[Path]:
         """Log files flushed before ``cutoff``.
@@ -356,9 +361,13 @@ class RAGDecisionLogger:
             old: list[Path] = []
             for path in self.log_dir.glob("*.jsonl"):
                 flushed = _flushed_at(path)
-                if flushed is not None and flushed < cutoff:
+                if flushed is not None and flushed < cutoff and self._is_ours(path):
                     old.append(path)
             return old
+
+    def _is_ours(self, path: Path) -> bool:
+        """In a linked folder, another installation can have files with such names."""
+        return not is_linked(self.log_dir) or self._own.holds(path)
 
     def clear(self) -> int:
         """Drop the unflushed entries and delete every log file this logger wrote.
@@ -372,10 +381,16 @@ class RAGDecisionLogger:
             self._verdict_logs = []
             self._quality_logs = []
             self._hard_negatives = []
-            removed = 0
+            if is_away(self.log_dir):
+                self._own.mark()
+                return 0
+            removed, stays = 0, []
             first: OSError | None = None
             for path in self.log_dir.glob("*.jsonl"):
                 if _flushed_at(path) is None:
+                    continue
+                if not self._is_ours(path):
+                    stays.append(path.name)
                     continue
                 try:
                     path.unlink()
@@ -384,6 +399,8 @@ class RAGDecisionLogger:
                     pass
                 except OSError as exc:
                     first = first or exc
+            self._own.drop(name for name in self._own.names() if not (self.log_dir / name).exists())
+            say_what_stays(self.log_dir, stays)
             if first is not None:
                 raise first
             return removed

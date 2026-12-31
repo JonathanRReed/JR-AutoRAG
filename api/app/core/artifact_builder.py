@@ -43,17 +43,18 @@ _NAMES = re.compile(
     r"|(?:\d+\.\d+|\d(?:\.\d+)?e[+-]\d+):\d+(?::no-vectors)?(?::no-reranker)?)\.json")
 
 
-def _wrote(name: str, data: Any) -> bool:
-    """Whether a graph or tree file has exactly what the builder writes, in this version and the ones before."""
+def _documents(name: str, data: Any) -> set[str] | None:
+    """The documents that a graph or tree file was made from. None if it hasn't exactly what the builder writes, in this version and the ones before."""
     if not _NAMES.fullmatch(name) or not isinstance(data, dict):
-        return False
+        return None
     if name.startswith("graph_"):
         if data.keys() != {"entities", "relationships", "chunk_documents", "communities"}:
-            return False
+            return None
         validate_graph(data)
-        return True
-    return all(isinstance(tree, dict) and tree.keys() == {"doc_id", "node_count"} and tree["doc_id"] == doc_id
+        return set(data["chunk_documents"].values())
+    ours = all(isinstance(tree, dict) and tree.keys() == {"doc_id", "node_count"} and tree["doc_id"] == doc_id
                and type(tree["node_count"]) is int for doc_id, tree in data.items())
+    return set(data) if ours else None
 
 
 class _Superseded(Exception):
@@ -166,7 +167,7 @@ class ArtifactBuilder:
         """
         self._persist_path = Path(persist_path) if persist_path is not None else data_path("artifacts")
         self._persist_path.mkdir(parents=True, exist_ok=True)
-        self._own = OwnFiles(self._persist_path, _NAMES, _wrote, atomic=True)
+        self._own = OwnFiles(self._persist_path, _NAMES, _documents, atomic=True)
         self._progress = BuildProgress()
         self._on_progress = on_progress
         self._build_task: asyncio.Task | None = None
@@ -400,7 +401,7 @@ class ArtifactBuilder:
             with self._lock:
                 if not should_continue():
                     raise _Superseded
-                self._own.note(graph_path.name)
+                self._own.note(graph_path.name, graph_data)
                 _atomic_write_text(graph_path, graph_data)
                 self._graph = graph
                 self._progress.graph_rag.status = ArtifactStatus.READY
@@ -491,8 +492,9 @@ class ArtifactBuilder:
             with self._lock:
                 if not self._is_current(generation):
                     raise _Superseded
-                self._own.note(hierarchy_path.name)
-                _atomic_write_text(hierarchy_path, json.dumps(tree_data, indent=2))
+                tree_text = json.dumps(tree_data, indent=2)
+                self._own.note(hierarchy_path.name, tree_text)
+                _atomic_write_text(hierarchy_path, tree_text)
                 self._trees = trees
                 self._progress.raptor.status = ArtifactStatus.READY
                 self._progress.raptor.completed_at = time.time()
@@ -548,6 +550,10 @@ class ArtifactBuilder:
         # full DocumentTree nodes. Never mark RAPTOR READY unless self._trees is
         # actually reconstructed.
         return loaded_any
+
+    def take_over(self, stored: Callable[[], set[str]]) -> None:
+        """Files of an earlier version that were made from these documents belong to this installation."""
+        self._own.take_over(stored)
 
     def reset(self) -> None:
         """Forget every built artifact, in memory and on disk.

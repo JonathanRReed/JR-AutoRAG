@@ -6,18 +6,24 @@ import asyncio
 import json
 import logging
 import os
+import time
 import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
 from app.core.artifact_builder import ArtifactBuilder
-from app.core.decision_logger import RAGDecisionLogger
+from app.core.chunking import Chunk
+from app.core.decision_logger import RAGDecisionLogger, get_decision_logger
 from app.core.gatherer import EvidenceChunk
+from app.core.hybrid_retrieval import HybridRetrievalEngine
 from app.core.langextract_enricher import LangExtractEnricher
 from app.core.own_files import LIST
-from app.core.persistence import IndexPersistence
+from app.core.persistence import IndexMetadata, IndexPersistence
 from app.main import app
 from app.services import ServiceContainer, get_container
 
@@ -81,6 +87,10 @@ def _held(folder: Path) -> dict[str, tuple[bool, bytes]]:
             and (name in OTHERS or path.is_symlink() or "elsewhere" in name or path.name == "inside.json")}
 
 
+def _listed(data: Path) -> list[str]:
+    return [line.split(" ", 1)[1] for line in (data / LIST).read_text().splitlines() if line]
+
+
 @pytest.mark.parametrize("what", ["one", "all", "new index"])
 def test_only_the_files_of_the_app_go(tmp_path, monkeypatch, what) -> None:
     container = ServiceContainer(base_path=tmp_path / "data")
@@ -115,11 +125,11 @@ def test_what_is_in_the_list_goes_whatever_it_holds(tmp_path) -> None:
     for number in range(3):
         facts.persist_artifact(str(uuid.UUID(int=number)), {"status": "ok"})
     builder = ArtifactBuilder(tmp_path / "artifacts")
-    builder._own.note("graph_1767150000.5:2.json")
+    builder._own.note("graph_1767150000.5:2.json", "cut off in the middle")
     (tmp_path / "artifacts" / "graph_1767150000.5:2.json").write_text("cut off in the mid")
-    assert len((tmp_path / LIST).read_text().split()) == 4
+    assert len(_listed(tmp_path)) == 4
     facts.delete_artifact(str(uuid.UUID(int=0)))
-    assert len((tmp_path / LIST).read_text().split()) == 3 and len(list((tmp_path / "extractions").iterdir())) == 2
+    assert len(_listed(tmp_path)) == 3 and len(list((tmp_path / "extractions").iterdir())) == 2
     facts.delete_all_artifacts()
     builder.reset()
     assert (tmp_path / LIST).read_text() == "" and not [*(tmp_path / "extractions").iterdir(), *(tmp_path / "artifacts").iterdir()]
@@ -136,7 +146,7 @@ def test_the_builder_puts_its_files_into_the_list_first(tmp_path, monkeypatch) -
     builder = ArtifactBuilder(tmp_path / "artifacts")
     chunk = EvidenceChunk(id="a-0", title="A", snippet="The harbour crane was painted green.", score=1.0, doc_id="a")
     asyncio.run(builder._build_hierarchy_async([chunk], None, "1767150000.5:2"))
-    assert (tmp_path / LIST).read_text().split() == ["artifacts/hierarchy_1767150000.5:2.json"]
+    assert _listed(tmp_path) == ["artifacts/hierarchy_1767150000.5:2.json"]
     builder.reset()
     assert (tmp_path / LIST).read_text() == ""
 
@@ -155,7 +165,7 @@ def test_a_damaged_list_deletes_no_more_and_stops_nothing(tmp_path, damage) -> N
     elif damage == "cut":
         listed.write_bytes(text[:-9])
     elif damage == "forged":
-        listed.write_text("\n".join(["../elsewhere", "/etc/hosts", ".", "", "extractions/", *(name for name in OTHERS if "0000" not in name and name not in {
+        listed.write_text("\n".join(f"+{'0' * 64} {name}" for name in ["../elsewhere", "/etc/hosts", ".", "", "extractions/", *(name for name in OTHERS if "0000" not in name and name not in {
             "artifacts/graph_4.json", "artifacts/graph_5.json", "artifacts/graph_6.json", "artifacts/graph_7.json", "artifacts/graph_8.json",
             "artifacts/hierarchy_4.json"})]))
     elif damage == "folder":
@@ -180,7 +190,7 @@ def test_a_damaged_list_deletes_no_more_and_stops_nothing(tmp_path, damage) -> N
 
 
 @pytest.mark.parametrize("folder", ["artifacts", "extractions", "indexes", "rag_training_logs"])
-def test_nothing_goes_through_a_linked_folder(tmp_path, folder) -> None:
+def test_in_a_linked_folder_what_is_in_no_list_stays(tmp_path, folder) -> None:
     data, elsewhere = tmp_path / "data", tmp_path / "elsewhere"
     data.mkdir()
     elsewhere.mkdir()
@@ -202,3 +212,123 @@ def test_the_log_names_what_stays(tmp_path, caplog) -> None:
         IndexPersistence(tmp_path / "indexes").delete_index("default")
     lines = [record.getMessage() for record in caplog.records]
     assert len(lines) == 2 and "graph_notes.json" in lines[0] and ".default_notes.tmp" in lines[1]
+
+
+FOLDERS = ("artifacts", "extractions", "indexes", "rag_training_logs")
+
+
+@contextmanager
+def _installation(data: Path, shared: Path):
+    """An installation whose folders are links to another place."""
+    data.mkdir(exist_ok=True)
+    for folder in FOLDERS:
+        (shared / folder).mkdir(parents=True, exist_ok=True)
+        if not (data / folder).is_symlink():
+            (data / folder).symlink_to(shared / folder, target_is_directory=True)
+    container = ServiceContainer(base_path=data)
+    app.dependency_overrides[get_container] = lambda: container
+    try:
+        yield container, TestClient(app)
+    finally:
+        app.dependency_overrides.pop(get_container, None)
+        container.close()
+
+
+def _write_all_kinds(container: ServiceContainer, name: str) -> str:
+    """A document of this name, and every file that the app makes from it."""
+    container.ingest.ingest_text(name, f"{name}: the harbour crane was painted green in May.", sync=True)
+    doc = container.document_store.list()[-1]
+    container.ingest._persist_langextract_artifact(doc.id, name, {"status": "ok", "raw": {"text": name}}, doc)
+    builder = container.orchestrator._artifact_builder
+    graph = json.dumps({**GRAPH, "chunk_documents": {"a-0": doc.id}, "entities": {name: {"name": name, "type": "location"}}})
+    for version in ("manual_trigger", container.retrieval_engine.get_corpus_version()):
+        builder._own.note(f"graph_{version}.json", graph)
+        (builder._persist_path / f"graph_{version}.json").write_text(graph)
+    logs = get_decision_logger()
+    logs.log_gate_decision(name, "retrieve", 1.0, name)
+    logs.flush()
+    index = container.retrieval_engine._get_persistence()
+    saved = IndexMetadata(corpus_version=name, config_hash="c", chunk_count=1, created_at=time.time())
+    index.save_dense_index("default", np.full((1, 4), ord(name[0]), dtype=np.float32), [(doc.id, Chunk(name, 0, 0, len(name)))], saved)
+    index.save_graph("default", json.loads(graph), saved)
+    return doc.id
+
+
+def _files(shared: Path) -> dict[str, bytes]:
+    return {path.relative_to(shared).as_posix(): path.read_bytes() for path in shared.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("what", ["one", "all"])
+@pytest.mark.parametrize("earlier_version", [False, True])
+def test_two_installations_in_one_place_keep_their_own_files(tmp_path, monkeypatch, what, earlier_version) -> None:
+    monkeypatch.setattr(HybridRetrievalEngine, "_save_index", lambda *_: False)  # Saving puts this installation's index in place of any other.
+    shared, clock = tmp_path / "shared", iter(range(100))
+    monkeypatch.setattr(RAGDecisionLogger, "flush", _flush_at(clock))
+    with _installation(tmp_path / "a", shared) as (container, _):
+        doc_id = _write_all_kinds(container, "Alpha")
+        (tmp_path / "a" / LIST).unlink() if earlier_version else None
+    first = _files(shared)
+    assert len(first) == 9
+    with _installation(tmp_path / "b", shared) as (container, _):
+        _write_all_kinds(container, "Bravo")
+    others = {name: held for name, held in _files(shared).items() if first.get(name) != held}
+    assert len(others) == 9
+    _fill(shared, {"artifacts/graph_notes.json": GRAPH, "indexes/default_notes.json": ""})
+    with _installation(tmp_path / "a", shared) as (container, client):
+        assert client.delete(f"/documents/{doc_id}" if what == "one" else "/documents").status_code == 204
+        left = _files(shared)
+        notes = {"artifacts/graph_notes.json", "indexes/default_notes.json"}
+        assert {name: left[name] for name in others} == others and notes <= left.keys()
+        # A log of an earlier version says nothing of whose it is.
+        assert [name for name in left.keys() - others.keys() - notes if not (earlier_version and name.startswith("rag_"))] == []
+
+
+def _flush_at(clock):
+    flush = RAGDecisionLogger.flush
+
+    def at(self) -> None:
+        class Then(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 1, 12, 0, tzinfo=tz) + timedelta(seconds=next(clock))
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr("app.core.decision_logger.datetime", Then)
+            flush(self)
+    return at
+
+
+@pytest.mark.parametrize("what", ["one", "all"])
+def test_what_is_on_a_disk_that_is_away_goes_at_the_next_start_with_it(tmp_path, what) -> None:
+    shared, away = tmp_path / "shared", tmp_path / "away"
+    with _installation(tmp_path / "a", shared) as (container, client):
+        doc_id = _write_all_kinds(container, "Alpha")
+        _fill(shared, {"artifacts/graph_notes.json": GRAPH})
+        assert len(_files(shared)) == 10
+        shared.rename(away)
+        reply = client.delete(f"/documents/{doc_id}" if what == "one" else "/documents")
+        assert reply.status_code == 200 and not container.document_store.list()
+        assert reply.json() == {"message": "The app's own files in artifacts and extractions and indexes and rag_training_logs couldn't be removed "
+                                           "because that disk isn't connected; the app removes them the next time it starts with the disk."}
+        assert len(_files(away)) == 10
+    away.rename(shared)
+    with _installation(tmp_path / "a", shared):
+        assert _files(shared).keys() == {"artifacts/graph_notes.json"}
+        assert _listed(tmp_path / "a") == []
+
+
+@pytest.mark.parametrize("load", [False, True])
+def test_a_loaded_index_in_a_linked_folder_is_this_installations(tmp_path, load) -> None:
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "indexes").symlink_to(tmp_path / "shared", target_is_directory=True)
+    saved = IndexMetadata(corpus_version="v", config_hash="c", chunk_count=1, created_at=1.0)
+    trees = {"a": {"doc_id": "a"}}
+    IndexPersistence(tmp_path / "shared").save_dense_index("default", np.ones((1, 4), dtype=np.float32), [("a", Chunk("Alpha", 0, 0, 5))], saved)
+    _fill(tmp_path, {"shared/default_trees.json": trees, "shared/default_trees_metadata.json": {**saved.to_dict(), "corpus_version": "before"}})
+    index = IndexPersistence(tmp_path / "indexes")
+    if load:
+        index.take_over("default", "v")
+    index.delete_index("default")
+    kept = {"default_trees.json", "default_trees_metadata.json"}
+    assert {path.name for path in (tmp_path / "shared").iterdir()} == kept | (set() if load else {
+        "default_chunks.json", "default_embeddings.npy", "default_metadata.json"})

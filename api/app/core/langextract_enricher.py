@@ -3,6 +3,7 @@
 
 import json
 import re
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
@@ -21,9 +22,10 @@ _FIELDS = {"document_id", "title", "created_at", "status", "profile", "model_sou
            "relations_count", "claims_count", "warnings_count", "error", "synthetic_sections", "raw"}
 
 
-def _wrote(name: str, data: Any) -> bool:
-    """Whether a file has exactly the fields that ``_persist_langextract_artifact`` writes, for the document it is named after."""
-    return isinstance(data, dict) and data.keys() == _FIELDS and f"{data['document_id']}.json" == name
+def _documents(name: str, data: Any) -> set[str] | None:
+    """The document of a file. None if it hasn't exactly the fields that ``_persist_langextract_artifact`` writes, for the document it is named after."""
+    ours = isinstance(data, dict) and data.keys() == _FIELDS and f"{data['document_id']}.json" == name
+    return {str(data["document_id"])} if ours else None
 
 
 class LangExtractEnricher:
@@ -35,7 +37,7 @@ class LangExtractEnricher:
         self._data_dir = Path(data_dir) if data_dir else get_data_dir()
         self._artifact_dir = self._data_dir / "extractions"
         self._artifact_dir.mkdir(parents=True, exist_ok=True)
-        self._own = OwnFiles(self._artifact_dir, _NAMES, _wrote)
+        self._own = OwnFiles(self._artifact_dir, _NAMES, _documents)
 
     def is_enabled(
         self,
@@ -342,8 +344,9 @@ class LangExtractEnricher:
 
     def persist_artifact(self, doc_id: str, payload: dict[str, Any]) -> Path:
         path = self.artifact_path(doc_id)
-        self._own.note(path.name)
-        path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        text = json.dumps(payload, indent=2, sort_keys=True)
+        self._own.note(path.name, text)
+        path.write_text(text, encoding="utf-8")
         return path
 
     def delete_artifact(self, doc_id: str) -> None:
@@ -353,6 +356,10 @@ class LangExtractEnricher:
         if path.name != f"{doc_id}.json" or path.parent != self._artifact_dir:
             return
         self._own.delete_one(path.name)
+
+    def take_over(self, stored: Callable[[], set[str]]) -> None:
+        """Files of an earlier version for these documents belong to this installation."""
+        self._own.take_over(stored)
 
     def delete_all_artifacts(self) -> None:
         self._own.delete(similar="*.json")
