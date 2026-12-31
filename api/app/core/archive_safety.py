@@ -200,6 +200,22 @@ def _is_xml(name: str, kinds: dict[str, str] | None) -> bool:
     return "xml" in re.split(r"[+/;]", kinds[name]) and not kinds[name].startswith("image/")
 
 
+def _word_main_part(archive: zipfile.ZipFile, members: dict[str, zipfile.ZipInfo], usual: str) -> str:
+    """Use the document named by the package, or the usual name if the link is missing."""
+    if root := members.get("_rels/.rels"):
+        try:
+            links = ET.fromstring(archive.read(root))
+        except (ET.ParseError, ValueError, LookupError):
+            return usual
+        for link in links:
+            if not link.get("Type", "").endswith("/officeDocument") or link.get("TargetMode", "").strip().lower() == "external":
+                continue
+            target = str(PurePosixPath(link.get("Target", "").replace("\\", "/").lstrip("/")))
+            if target.lower().endswith(".xml") and target in members:
+                return target
+    return usual
+
+
 def validate_ooxml_archive(
     content: bytes,
     *,
@@ -207,8 +223,8 @@ def validate_ooxml_archive(
     required_member: str,
     tree_limits: tuple[int, int] | None = None,
     not_kept: tuple[str, ...] = (),
-) -> None:
-    """Reject malformed, encrypted, or resource-intensive OOXML containers before parsing."""
+) -> str:
+    """Check the entire archive before reading relationships. Return the name of the main part."""
     if not content:
         raise UnsafeArchiveError(f"{format_label} archive is empty.")
     if content.startswith(_OLE2_MAGIC):
@@ -231,7 +247,7 @@ def validate_ooxml_archive(
                     f"({len(members)} > {MAX_ARCHIVE_MEMBERS})."
                 )
 
-            names: set[str] = set()
+            names: dict[str, zipfile.ZipInfo] = {}
             normalized_members: list[tuple[zipfile.ZipInfo, str]] = []
             total_uncompressed = 0
             for member in members:
@@ -240,7 +256,7 @@ def validate_ooxml_archive(
                     raise UnsafeArchiveError(
                         f"{format_label} archive contains duplicate member names."
                     )
-                names.add(normalized)
+                names[normalized] = member
                 normalized_members.append((member, normalized))
                 if member.flag_bits & 0x1:
                     raise UnsafeArchiveError(
@@ -266,11 +282,6 @@ def validate_ooxml_archive(
                         raise UnsafeArchiveError(
                             f"{format_label} archive member exceeds the safe compression ratio."
                         )
-
-            if normalized_required not in names:
-                raise UnsafeArchiveError(
-                    f"{format_label} archive is missing {required_member}."
-                )
 
             max_bytes, max_nodes = tree_limits or (MAX_XML_TREE_BYTES, MAX_XML_TREE_NODES)
             total_read = tree_bytes = tree_nodes = 0
@@ -299,6 +310,11 @@ def validate_ooxml_archive(
                         raise UnsafeArchiveError(
                             f"{format_label} file has too much content to read safely. Split it and add the parts."
                         )
+            if format_label == "DOCX":
+                normalized_required = _word_main_part(archive, names, normalized_required)
+            if normalized_required not in names:
+                raise UnsafeArchiveError(f"{format_label} archive is missing {required_member}.")
+            return names[normalized_required].filename
     except UnsafeArchiveError:
         raise
     except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, RuntimeError) as exc:
@@ -307,9 +323,9 @@ def validate_ooxml_archive(
         ) from exc
 
 
-def validate_docx_archive(content: bytes) -> None:
-    """Reject malformed or resource-intensive DOCX containers before parsing."""
-    validate_ooxml_archive(
+def validate_docx_archive(content: bytes) -> str:
+    """Check the archive and return the main Word document part."""
+    return validate_ooxml_archive(
         content,
         format_label="DOCX",
         required_member="word/document.xml",
