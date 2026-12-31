@@ -470,16 +470,21 @@ def extract_docx_text(content: bytes, docx_mod: Any) -> str:
     if docx_mod:
         try:
             doc = docx_mod.Document(io.BytesIO(content))
-            parts = []
+            parts: list[str] = []
+            after_table = False
             for block in doc.iter_inner_content():
                 if isinstance(block, docx_mod.text.paragraph.Paragraph):
                     if block.text.strip():
                         parts.append(block.text)
+                        after_table = False
                     continue
+                if after_table:
+                    parts.append("")  # Two tables without text between them stay two.
                 for row in block.rows:
                     row_text = " | ".join(cell.text.strip() for cell in row.cells)
                     if row_text.strip(" |"):
                         parts.append(row_text)
+                        after_table = True
             combined = "\n".join(parts)
             if combined.strip():
                 return combined

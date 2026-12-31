@@ -2159,11 +2159,6 @@ def test_file_names_are_single_line_and_hash_lines_do_not_become_headings(tmp_pa
     assert json.loads(d_xl.metadata["parser_headings_json"]) == []
 
 
-
-
-
-
-
 def test_word_captions_stay_with_their_tables():
     import docx
 
@@ -2179,3 +2174,15 @@ def test_word_captions_stay_with_their_tables():
     assert office_text.extract_docx_text(buf.getvalue(), docx).splitlines() == [
         "Fees (in thousands)", "North | 374", "Sales (in millions)", "North | 374", "End of report",
     ]
+
+
+def test_word_tables_without_text_between_them_stay_apart():
+    import docx
+
+    doc = docx.Document()
+    for number in ("374", "563"):
+        doc.add_table(rows=1, cols=2).cell(0, 1).text = number
+        doc.add_paragraph("")
+    buf = io.BytesIO()
+    doc.save(buf)
+    assert office_text.extract_docx_text(buf.getvalue(), docx).split("\n") == [" | 374", "", " | 563"]
