@@ -92,6 +92,7 @@ function normalizeCorpusHealth(payload: CorpusHealthPayload | null | undefined):
 }
 
 interface EnterpriseStatusProps {
+    historyView?: AbortSignal;
     baseUrl: string;
     apiKey?: string;
     monitoringSnapshot?: MonitoringSnapshot | null;
@@ -131,6 +132,7 @@ export function EnterpriseStatusPanel({
     apiKey = "",
     monitoringSnapshot,
     streamMode,
+    historyView,
     streamEnabled = true,
 }: EnterpriseStatusProps) {
     const { toast } = useToast();
@@ -320,7 +322,7 @@ export function EnterpriseStatusPanel({
             });
             if (res.ok) {
                 const blob = await operation.blob(res);
-                if (!operation.current()) return;
+                if (!operation.current() || historyView?.aborted) return;
                 const url = window.URL.createObjectURL(blob);
                 const a = document.createElement("a");
                 a.href = url;

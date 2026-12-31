@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
-from ..core.document_view import gives_hash, names_shown
+from ..core.document_view import gives_hash, is_masked
 from ..core.documents import content_sha256
 from ..core.onboarding import get_sample_documents
 from ..core.prompt_guard import sanitize_at_ingest
@@ -19,11 +19,10 @@ from ..core.golden_eval import (
     GoldenSetEvaluator,
     GoldenSetStore,
     GoldenTestCase,
-    report_digest,
+    masked_report,
 )
 from ..core.eval_gates import EvalThresholds, GatedEvaluator, install_builtin_datasets
 from ..schemas.evaluation import (
-    AnswerMetricsSchema,
     EvalRunResultSchema,
     EvalRunSummary,
     EvaluationRequest,
@@ -31,9 +30,7 @@ from ..schemas.evaluation import (
     GoldenSetCreateRequest,
     GoldenSetInfo,
     GoldenTestCaseSchema,
-    RetrievalMetricsSchema,
     RunComparisonResult,
-    TestCaseResultSchema,
 )
 from ..services import ServiceContainer, get_container
 from . import audit_trail
@@ -246,39 +243,21 @@ async def run_batch_evaluation(
     audit_trail.record(request, AuditAction.EVAL_RUN, {
         "kind": "batch", "golden_set": set_name, "run_id": result.run_id,
     }, duration_ms=result.duration_ms)
-    return EvalRunResultSchema(
-        run_id=result.run_id,
-        golden_set_name=result.golden_set_name,
-        timestamp=result.timestamp,
-        retrieval_metrics=RetrievalMetricsSchema(**result.retrieval_metrics.to_dict()),
-        answer_metrics=AnswerMetricsSchema(**result.answer_metrics.to_dict()),
-        individual_results=[
-            TestCaseResultSchema(
-                test_case_id=r.test_case_id,
-                question=r.question,
-                answer=r.answer,
-                retrieved_source_ids=r.retrieved_source_ids,
-                retrieval_metrics=RetrievalMetricsSchema(**r.retrieval_metrics.to_dict()),
-                answer_metrics=AnswerMetricsSchema(**r.answer_metrics.to_dict()),
-                duration_ms=r.duration_ms,
-                trace_id=r.trace_id,
-                answered=r.answered,
-            )
-            for r in result.individual_results
-        ],
-        duration_ms=result.duration_ms,
-        audit=_audit_shown(result.audit, container, request),
-        report_path=result.report_path,
-        report_sha256=result.report_sha256,
-    )
+    report = result.to_dict()
+    if is_masked(container):
+        report = masked_report(report)
+    report["audit"] = _audit_shown(report["audit"], container, request)
+    return EvalRunResultSchema(**report)
+
+
+def runs_shown(container: ServiceContainer, limit: int) -> list[dict[str, Any]]:
+    return get_eval_run_store().list_runs(limit=limit, masked=is_masked(container))
 
 
 @router.get("/runs", response_model=list[EvalRunSummary])
-async def list_eval_runs(limit: int = 50):
+def list_eval_runs(limit: int = 50, container: ServiceContainer = Depends(get_container)):
     """List recent evaluation runs."""
-    store = get_eval_run_store()
-    runs = store.list_runs(limit=limit)
-    return [EvalRunSummary(**run) for run in runs]
+    return [EvalRunSummary(**run) for run in runs_shown(container, limit)]
 
 
 @router.get("/runs/{run_id}/report", response_model=dict[str, Any])
@@ -289,12 +268,7 @@ async def get_eval_run_report(run_id: str, request: Request, container: ServiceC
     if report is None:
         raise HTTPException(status_code=404, detail=f"Evaluation report '{run_id}' not found")
     audit_trail.record(request, AuditAction.EXPORT, {"kind": "evaluation_report", "run_id": run_id})
-    shown = names_shown(container, report)
-    if shown == report:
-        return report
-    # Its own digest, because that of the stored report doesn't fit the masked one.
-    shown = {**shown, "masked": True}
-    return {**shown, "report_sha256": report_digest(shown)}
+    return masked_report(report) if is_masked(container) else report
 
 
 @router.delete("/runs/{run_id}", status_code=204)

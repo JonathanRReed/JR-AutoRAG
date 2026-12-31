@@ -433,6 +433,7 @@ export function App() {
   const [documents, setDocuments] = useState<DocumentOut[]>([]);
   const [trustPendingId, setTrustPendingId] = useState<string | null>(null);
   const [traces, setTraces] = useState<TraceOut[]>([]);
+  const [historyView, setHistoryView] = useState(() => new AbortController());
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const [securityPosture, setSecurityPosture] = useState<SecurityPostureResponse | null>(null);
   // What the server is running, from GET /config/policy. null when unknown.
@@ -1120,7 +1121,7 @@ export function App() {
         setNewProfileName(value.profile);
       }),
       apply<TraceOut[]>("/monitoring/traces", "traces", value => {
-        setTraces(value);
+        if (!historyView.signal.aborted) setTraces(value);
       }),
       apply<CacheStats>("/monitoring/cache", "cache", value => {
         setCacheStats(value);
@@ -1197,8 +1198,7 @@ export function App() {
     const finishActivity = activities.begin(scope, setIsExportingInstallReport);
     try {
       const report = await fetchJson<InstallReportResponse>(scope, "/install/report");
-      // A report for a replaced connection is not offered under the new one.
-      if (!isCurrentScope(scope)) return;
+      if (!isCurrentScope(scope) || historyView.signal.aborted) return;
       const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
@@ -1528,6 +1528,18 @@ export function App() {
       // Saved on this connection. Clear the edits that were sent, and keep a
       // newer one, or one made on another connection since.
       if (isCurrentScope(scope)) {
+        if (nextDataPolicy) {
+          historyView.abort();
+          const next = new AbortController();
+          setHistoryView(next);
+          setTraces([]);
+          void fetchJson<TraceOut[]>(scope, "/monitoring/traces", { signal: next.signal }).then(
+            value => {
+              if (isCurrentScope(scope) && !next.signal.aborted) setTraces(value);
+            },
+            () => {},
+          );
+        }
         setPiiRequiredDraft(current => (current === draft ? null : current));
         setShowOriginalPagesDraft(current => (current === pagesDraft ? null : current));
       }
@@ -2937,6 +2949,7 @@ export function App() {
                 <div className="mx-auto min-w-0 max-w-[1400px]">
                   <Suspense fallback={<LoadingSpinner message="Loading quality cockpit..." />}>
                     <QualityCockpit
+                      historyView={historyView.signal}
                       correction={correction}
                       key={currentScope().generation}
                       documents={documents}
@@ -2957,6 +2970,7 @@ export function App() {
                 <div className="mx-auto min-w-0 max-w-5xl space-y-6">
                   <Suspense fallback={<LoadingSpinner message="Loading status panel..." />}>
                     <EnterpriseStatusPanel
+                      historyView={historyView.signal}
                       key={currentScope().generation}
                       baseUrl={baseUrl}
                       apiKey={apiKey}

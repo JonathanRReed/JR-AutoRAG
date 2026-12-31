@@ -491,3 +491,123 @@ def test_the_saved_file_forgets_a_deleted_document_at_once(saved) -> None:
         saved.store.delete(gone)
         view.forget_deleted(document.id for document in saved.store.list())
         assert list(json.loads(saved.path.read_text().split("\n", 1)[1])) == left
+
+
+HISTORY_SETTINGS = pytest.mark.parametrize("redact, originals, forced, masked", [
+    pytest.param(False, True, False, False, id="originals"),
+    pytest.param(False, False, False, False, id="redaction-off"),
+    pytest.param(True, True, False, False, id="results-only"),
+    pytest.param(True, False, False, True, id="masked"),
+    pytest.param(False, True, True, True, id="forced"),
+])
+
+
+def _history_policy(container, redact, originals):
+    config = container.config_store.read().model_copy(deep=True)
+    config.data_policy.show_original_pages = originals
+    config.data_policy.pii_redaction_required = redact
+    container.apply_config(config, persist=lambda: container.config_store.write(config))
+
+
+@HISTORY_SETTINGS
+def test_the_run_list_and_install_report_describe_the_download(own_computer, tmp_path, monkeypatch, redact, originals, forced, masked):
+    from datetime import UTC, datetime
+
+    from app.core.golden_eval import AnswerMetrics, EvalRunResult, EvalRunStore, RetrievalMetrics, report_digest
+    from app.routers import evaluation
+
+    store = EvalRunStore(tmp_path / "runs.json")
+    monkeypatch.setattr(evaluation, "_eval_run_store", store)
+    run = EvalRunResult("saved", "client_readiness", datetime.now(UTC), RetrievalMetrics(), AnswerMetrics(),
+                        audit={"golden_set": {"name": EMAIL}, "note": f"Call {PHONE}."})
+    store.save_run(run)
+    paths = [store._path, Path(run.report_path)]
+    before = [path.read_bytes() for path in paths]
+    client = own_computer.client
+    routes = ["/evaluation/runs/saved/report", "/evaluation/runs"]
+    plain = [client.get(route).content for route in routes]
+    if forced:
+        monkeypatch.setenv("AUTORAG_PII_REDACT", "true")
+    _history_policy(own_computer.container, redact, originals)
+    responses = [client.get(route).content for route in routes]
+    if not masked:
+        assert responses == plain
+    report, listing = map(json.loads, responses)
+    assert report_digest(report) == report["report_sha256"]
+    install = client.get("/install/report").json()
+    assert (listing[0]["report_sha256"] != run.report_sha256) is masked
+    for row in [report, listing[0], install["evaluations"][0]]:
+        assert row["report_sha256"] == report["report_sha256"]
+        assert row["audit"]["golden_set"]["name"] == ("█" * len(EMAIL) if masked else EMAIL)
+    receipts = {item["id"]: item["sha256"] for item in install["evidence"]}
+    assert receipts["quality_receipt"] == receipts["client_readiness_benchmark"] == report["report_sha256"]
+    assert [path.read_bytes() for path in paths] == before
+
+
+def test_a_summary_uses_only_the_digest_of_a_complete_report(own_computer, tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from app.core.golden_eval import AnswerMetrics, EvalRunResult, EvalRunStore, RetrievalMetrics
+    from app.routers import evaluation
+
+    store = EvalRunStore(tmp_path / "runs.json")
+    monkeypatch.setattr(evaluation, "_eval_run_store", store)
+    run = EvalRunResult("saved", "notes", datetime.now(UTC), RetrievalMetrics(), AnswerMetrics(), audit={"note": EMAIL})
+    store.save_run(run)
+    store._runs["saved"].pop("audit")
+    monkeypatch.setenv("AUTORAG_PII_REDACT", "true")
+    client = own_computer.client
+    report = client.get("/evaluation/runs/saved/report").json()
+    assert client.get("/evaluation/runs").json()[0]["report_sha256"] == report["report_sha256"] != run.report_sha256
+    Path(run.report_path).unlink()
+    assert not client.get("/evaluation/runs").json()[0]["report_sha256"]
+
+
+@HISTORY_SETTINGS
+def test_saved_questions_follow_the_current_view(own_computer, monkeypatch, redact, originals, forced, masked):
+    from app.core.telemetry import TelemetryStore
+    from app.core.trace_export import TraceBundle
+
+    container = own_computer.container
+    question, answer = f"Born 03/14/1981, email {EMAIL}?", "03/14/1981"
+    container.telemetry.record(prompt=question, answer=answer, metrics={"note": PHONE, "chunks": 2})
+    path = container.telemetry._path
+    before = path.read_bytes()
+    container.telemetry = TelemetryStore(path)
+    bundle = TraceBundle(question, answer, "v1", "config", 1, steps=[{"note": PHONE}])
+    container.orchestrator._last_trace_bundle = bundle
+
+    def read():
+        responses = {}
+        for route in ("/monitoring/traces", "/query/traces", "/api/traces/last", "/api/traces/download"):
+            response = own_computer.client.get(route)
+            assert response.status_code == 200, response.text
+            responses[route] = response.content
+        responses["export"] = container.orchestrator.export_trace_json().encode()
+        return responses
+
+    _history_policy(container, redact, True)
+    plain = read()
+    if forced:
+        monkeypatch.setenv("AUTORAG_PII_REDACT", "true")
+    _history_policy(container, redact, originals)
+    responses = read()
+    if not masked:
+        assert responses == plain
+    for route, body in responses.items():
+        data = json.loads(body)
+        if isinstance(data, list):
+            [data] = data
+            assert data["metrics"]["chunks"] == 2
+            values = [data["prompt"], data["answer"], data["metrics"]["note"]]
+        else:
+            assert data["created_at"] == bundle.created_at
+            values = [data["query"], data["answer"], data["steps"][0]["note"]]
+        original = [question, answer, PHONE]
+        if masked:
+            assert values == document_view.mask_strings(original), route
+        elif not redact or route == "export":
+            assert values == original, route
+        else:
+            assert "[EMAIL_REDACTED]" in values[0] and PHONE not in values[2], route
+    assert path.read_bytes() == before and bundle.query == question

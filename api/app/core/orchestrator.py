@@ -72,7 +72,7 @@ try:
 except ImportError:  # pragma: no cover - optional helper
     find_bridge_spans = None  # type: ignore[assignment]
 
-from .document_view import mask_strings
+from .document_view import mask_strings, search_masking
 from .hierarchy import DocumentTree, HierarchicalRetriever, HierarchyBuilder
 from .hyde import get_hyde_generator
 from .learned_router import LearnedRouter, RouteDecision, RoutingOutcome
@@ -5304,7 +5304,12 @@ Be helpful, accurate, and concise."""
         Returns:
             TraceBundle if available from last query, None otherwise
         """
-        return self._last_trace_bundle
+        bundle = self._last_trace_bundle
+        if bundle is None or not search_masking(self._config or AppConfig()):
+            return bundle
+        data = mask_strings(bundle.to_dict())
+        data["created_at"] = bundle.created_at
+        return TraceBundle.from_dict(data)
 
     def forget_trace_bundle(self) -> bool:
         """Drop the last trace bundle, for a document delete. Returns whether there was one."""
@@ -5339,9 +5344,8 @@ Be helpful, accurate, and concise."""
         Returns:
             JSON string if trace available, None otherwise
         """
-        if self._last_trace_bundle:
-            return self._last_trace_bundle.to_json()
-        return None
+        bundle = self.get_trace_bundle()
+        return bundle.to_json() if bundle else None
 
     def trigger_artifact_build(self, force: bool = False) -> dict:
         """Manually trigger background artifact build (G4)."""

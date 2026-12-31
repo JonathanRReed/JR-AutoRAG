@@ -34,10 +34,10 @@ from ..core.folder_watcher import (
 )
 from ..core.monitoring_events import get_monitoring_event_hub
 from ..core.persistence import get_disk_embedding_cache, get_disk_query_cache
-from ..core.telemetry import trace_to_public_dict
 from ..schemas.query import TraceOut
 from ..services import ServiceContainer, get_container
 from . import audit_trail
+from .query import traces_shown
 
 router = APIRouter(prefix="/monitoring", tags=["monitoring"])
 
@@ -117,11 +117,7 @@ class _MonitoringEventStreamResponse(StreamingResponse):
 
 @router.get("/traces", response_model=list[TraceOut])
 def traces(container: ServiceContainer = Depends(get_container)):
-    redact_pii = container.orchestrator.pii_redaction_state().active
-    return [
-        TraceOut(**trace_to_public_dict(trace, redact_pii=redact_pii))
-        for trace in container.telemetry.list()
-    ]
+    return traces_shown(container)
 
 
 @router.get("/cache")
