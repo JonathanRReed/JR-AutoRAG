@@ -2462,6 +2462,7 @@ class Orchestrator:
             "generator": getattr(provider_config, "generator_model", "") or "",
         } if provider_config else {}
 
+        confidence_model = self._provider.default_model if is_local_ollama else None
         cache_start_time = datetime.now(UTC)
         cache_start = time.perf_counter()
         if on_stage:
@@ -2507,7 +2508,7 @@ class Orchestrator:
             cached_result["from_cache"] = True
             # Entries written before confidence caps existed still carry the raw
             # reflection score; cap them on the way out.
-            recap_cached_result(cached_result)
+            recap_cached_result(cached_result, generator_model=confidence_model)
             return cached_result
 
         cache_step_details["cache_hit"] = False
@@ -4734,6 +4735,7 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
         if window and removed_chars:
             _, final_coverage_ratio, _ = self._retrieval_evaluator.evaluate_coverage(query, chunks)
         confidence_block = build_confidence_block(
+            generator_model=confidence_model,
             reflection_confidence=reflection_result.confidence if reflection_result else None,
             factors={
                 "retrieval": min(1.0, final_coverage_ratio / target_coverage) if target_coverage > 0 else 0.5,

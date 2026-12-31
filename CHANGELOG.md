@@ -4,6 +4,10 @@
 
 With masking on, models get the same masked text as search. Optimize shows how many exam questions you saved with the other masking setting.
 
+### Confidence shows only what was measured
+
+The app no longer says it is 90% or 100% sure. Of 100 answers it was that sure of, 77 were right. With Gemma 4 E4B it now shows 70% at most, and 127 of 160 answers at that level were right. Both numbers come from the same 240 questions, set aside before the change. 90 of them can't be answered from the documents, and 15 of the 23 mistakes were there. For other models the console shows a word without a percentage. Answers and checks stay the same. The API keeps the earlier number as `decision_score`.
+
 ### Faster answers by default
 
 The app searches your documents without asking the model whether to search. It skips greetings, questions about the assistant and simple arithmetic. It asks Ollama to skip thinking when it plans the search and checks the passages. The model can still think when it writes the answer.

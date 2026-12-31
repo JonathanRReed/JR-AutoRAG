@@ -27,6 +27,13 @@ interface TraceLogProps {
     formatNumber: (value?: number) => string;
 }
 
+/** The answer review scores itself without a measurement, so its number is left out. */
+function shownDetails(step: PipelineStep): Array<[string, unknown]> {
+    return Object.entries(step.details ?? {})
+        .filter(([key]) => !(step.name === "reflection" && key === "confidence"))
+        .slice(0, 4);
+}
+
 function MiniTimeline({ steps }: { steps: PipelineStep[] }) {
     if (!steps || steps.length === 0) return null;
 
@@ -171,10 +178,10 @@ function TraceCard({ trace, formatNumber }: { trace: TraceOut; formatNumber: (va
                                                 {step.duration_ms < 1 ? "<1ms" : `${step.duration_ms.toFixed(0)}ms`}
                                             </span>
                                         </div>
-                                        {step.details && Object.keys(step.details).length > 0 && (
+                                        {shownDetails(step).length > 0 && (
                                             <div className="mt-2 border-t border-border/40 pt-2">
                                                 <div className="flex flex-wrap gap-1.5">
-                                                    {Object.entries(step.details).slice(0, 4).map(([key, value]) => (
+                                                    {shownDetails(step).map(([key, value]) => (
                                                         <span key={key} className="inline-flex items-center gap-1 rounded bg-muted/60 px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
                                                             <span className="font-medium text-foreground/80">{key}:</span>
                                                             <span>{typeof value === "number" ? value.toFixed(2) : String(value).slice(0, 24)}</span>

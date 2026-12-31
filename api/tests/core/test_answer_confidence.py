@@ -77,7 +77,8 @@ def test_block_reports_uncapped_score_and_keeps_existing_keys():
         hallucination_pass=True,
         evidence_contract_pass=False,
     )
-    assert block["overall"] == EVIDENCE_CONTRACT_FAIL_CAP
+    assert block["decision_score"] == EVIDENCE_CONTRACT_FAIL_CAP
+    assert block["overall"] == 0.5
     assert block["uncapped"] == 1.0
     assert block["capped_by"] == ["evidence_contract"]
     assert block["hallucination_pass"] is True
@@ -107,7 +108,8 @@ def test_cached_block_from_before_caps_is_recapped():
         "evidence_contract_pass": False,
     }
     block = recap_cached_confidence(old)
-    assert block["overall"] == EVIDENCE_CONTRACT_FAIL_CAP
+    assert block["decision_score"] == EVIDENCE_CONTRACT_FAIL_CAP
+    assert block["overall"] == 0.5
     assert block["capped_by"] == ["evidence_contract"]
     already = build_confidence_block(reflection_confidence=0.9, factors={})
     assert recap_cached_confidence(already) is already
@@ -125,8 +127,9 @@ def test_cached_result_metrics_follow_the_recapped_score():
         "metrics": {"answer_confidence": 1.0, "chunks": 3},
     }
     result = recap_cached_result(cached)
-    assert result["confidence"]["overall"] == EVIDENCE_CONTRACT_FAIL_CAP
-    assert result["metrics"]["answer_confidence"] == EVIDENCE_CONTRACT_FAIL_CAP
+    assert result["confidence"]["decision_score"] == EVIDENCE_CONTRACT_FAIL_CAP
+    assert result["confidence"]["overall"] == 0.5
+    assert result["metrics"]["answer_confidence"] == 0.5
     assert result["metrics"]["chunks"] == 3
 
 
@@ -278,4 +281,39 @@ async def test_crashed_hallucination_check_is_no_result_not_a_pass(tmp_path, mon
     confidence = result["confidence"]
     assert confidence["hallucination_pass"] is None
     assert confidence["capped_by"] == ["hallucination_check_error"]
-    assert confidence["overall"] == HALLUCINATION_ERROR_CAP
+    assert confidence["decision_score"] == HALLUCINATION_ERROR_CAP
+    assert confidence["overall"] == 0.5
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_display_ceiling_survives_cache_reads_without_changing_the_answer(legacy):
+    block = {"overall": 1.0, "factors": {"generation": 1.0}, "hallucination_pass": True}
+    if not legacy:
+        block.update(uncapped=1.0, capped_by=[], evidence_contract_pass=True)
+    cached = {
+        "answer": "The desk opens on Monday [1].",
+        "sources": [{"id": "desk", "score": 0.95}],
+        "confidence": block,
+        "metrics": {"answer_confidence": 1.0},
+    }
+    for _ in range(2):
+        result = recap_cached_result(cached)
+        assert result["confidence"]["overall"] == 0.5 and result["confidence"]["measured"] is False
+        assert result["metrics"]["answer_confidence"] == 0.5
+        assert result["confidence"]["decision_score"] == 1.0
+        assert result["confidence"]["uncapped"] == 1.0
+        assert result["answer"] == "The desk opens on Monday [1]."
+        assert result["sources"] == [{"id": "desk", "score": 0.95}]
+
+
+@pytest.mark.parametrize(("score", "shown"), [(1.0, 0.7), (0.5, 0.5), (0.3, 0.3)])
+def test_measured_model_ceiling_never_raises_a_score(score, shown):
+    block = build_confidence_block(
+        reflection_confidence=score, factors={}, hallucination_pass=True,
+        generator_model="gemma4:e4b",
+    )
+    assert block["overall"] == shown and block["measured"]
+    assert block["decision_score"] == score
+    assert block["uncapped"] == score
+    assert block["capped_by"] == []
+    assert recap_cached_confidence(block, generator_model="gemma4:e4b") == block

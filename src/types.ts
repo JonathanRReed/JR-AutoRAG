@@ -669,6 +669,8 @@ export type QueryResponse = {
     steps: PipelineStep[];
     confidence?: {
         overall: number;
+        // False when nobody measured how often this model is right at that score.
+        measured?: boolean;
         factors?: {
             retrieval?: number;
             generation?: number;
