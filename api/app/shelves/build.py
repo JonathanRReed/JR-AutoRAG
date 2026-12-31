@@ -368,7 +368,7 @@ class Builder:
         self._dead = False  # Something on the disk is of no use any more.
         self._withdrawn: set[int] = set()  # Files that were taken off the totals before they are replaced.
         self._changed: set[int] = set()
-        self._released: dict[str, dict[str, Any]] = self._current.get("released", {})
+        self._released = findings.decisions(self._current)
         self._ended: dict[str, tuple[str, str]] = {}  # Releases that don't hold any more, by their mark, and why.
         self._screening, self._masking = screening_rules(), self.shelf.masks
         self._folders: dict[str, list[str]] = {}
@@ -413,7 +413,7 @@ class Builder:
         self._say(f"Looking at {root} ...")
         self._mark(listing=True)
         found, others, closed = look(root, self.shelf.folder)
-        self._released = (self.shelf.read_current() or self._current).get("released", {})
+        self._released = findings.decisions(self.shelf.read_current() or self._current)
         known = self._known()
         place = [(info := root.stat()).st_dev, info.st_ino]
         if known and not found and self._run.get("place") != place or "" in closed:  # Else it's the same folder, and it was emptied.
@@ -593,7 +593,7 @@ class Builder:
         """Read files again that were released or taken back since this run began."""
         self._publish()
         now = self.shelf.read_current() or self._current
-        before, self._released = self._released, now.get("released", {})
+        before, self._released = self._released, findings.decisions(now)
         chosen = [one_id for one_id in ({*before, *self._released} if not always else by_id) if one_id in by_id and one_id not in now["removed"]
                   and (always or before.get(one_id, {}).get("mark") != self._release_of(one_id) and "ended" not in self._released.get(one_id, {}))]
         if not chosen:
@@ -1022,7 +1022,7 @@ class Builder:
                 if number not in self._withdrawn:
                     alive.subtract(size)
                     dead += size["passages"]
-            released = dict(now.get("released", {}))
+            released = findings.decisions(now)
             for one_id, (mark, why) in self._ended.items():
                 if released.get(one_id, {}).get("mark") == mark:
                     released[one_id] = {"ended": why, "at": _now()}
@@ -1334,7 +1334,7 @@ def remove_file(shelf: Shelf, name: str) -> list[dict[str, Any]]:
         if len({facts["id"] for facts in files}) == 1:
             facts = files[0]
             shelf.swap({**taken_out(seen.current, files), "removed": {**seen.current["removed"], facts["id"]: [facts["size"], facts.get("sha256") or ""]},
-                        "released": {one: kept for one, kept in seen.current.get("released", {}).items() if one != facts["id"]}})
+                        "released": {one: kept for one, kept in findings.decisions(seen.current).items() if one != facts["id"]}})
             for path in (shelf.folder / SCANS).glob(f"{facts['id']}.*"):
                 path.unlink(missing_ok=True)
     return files

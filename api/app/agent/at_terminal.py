@@ -16,7 +16,7 @@ from typing import Any, TextIO
 
 from ..shelves import findings
 from ..shelves.reading import READY, WITHHELD
-from ..shelves.release import Held, Looked, log_of, look_at, may_write, on, put, release, take_back
+from ..shelves.release import Held, Looked, log_of, look_at, may_release, may_take_back, on, put, release, take_back
 from ..shelves.store import Shelf, ShelfError
 from .contract import FOUND, NOT_READY, NOTHING, AgentError, Command, Param
 from .shelf_commands import find
@@ -33,11 +33,12 @@ COMMANDS: dict[str, Command] = {command.name: command for command in (
         "hold-file", "Take back the release of a file.", "It is in no answer any more from then on.", "jr-autorag shelf hold-file contracts 1a2b3c4d",
         (_SHELF, Param("file", "The letters in front of its name in the list, or its path.", positional=True, required=True)), writes=True),
 )}
-_AT_ONCE = 5  # Blocks. Then it waits for the person.
+_FOR_QUESTION = 5  # Rows of a screen that stay free for what is asked below the text.
 _ENDED = {
     findings.CHANGED: "It was released, but the file has changed since.",
     findings.OTHER_TEXT: "It was released, but its text is not the same any more, for example because more of its pages were read.",
     findings.MORE: "It was released, but screening has found another sentence since.",
+    findings.DAMAGED: "It was released, but what the shelf keeps of that decision is damaged.",
 }
 
 
@@ -75,30 +76,41 @@ class Terminal:
             raise AgentError(NOT_READY, "no_terminal", "There is no terminal here.", "Run this at a terminal.") from None
         self._out: TextIO = os.fdopen(handle, "w", encoding=sys.stdout.encoding or "utf-8", errors="backslashreplace")
         self._handle = handle
+        self._rows = 0  # Since it last waited for the person.
+        self.left = ""  # What comes behind this screen. While this says something, it waits whenever a screen is full.
 
     def close(self) -> None:
         self._out.close()
 
     @property
-    def _width(self) -> int:
+    def _size(self) -> tuple[int, int]:
         try:
-            return max(20, (os.get_terminal_size(self._handle).columns or 80) - 5)
+            size = os.get_terminal_size(self._handle)
         except OSError:
-            return 75
+            return 80, 24
+        return max(25, size.columns or 80), max(_FOR_QUESTION + 2, size.lines or 24)
+
+    def _print(self, line: str, rows: int = 1) -> None:
+        if self.left and self._rows + rows > self._size[1] - _FOR_QUESTION:
+            self.ask(f"\nPress Enter for more. {self.left}")
+        self._rows += rows
+        print(line, file=self._out, flush=True)
 
     def say(self, *lines: str) -> None:
         """What the app says."""
         for line in lines:
-            print(" ".join(signs(line).split("\n")), file=self._out, flush=True)
+            line = " ".join(signs(line).split("\n"))
+            self._print(line, 1 + max(0, len(line) - 1) // self._size[0])
 
     def show(self, parts: Iterable[tuple[bool, str]]) -> None:
         """What a file says. Each line has a sign in front of it that the file can't take away."""
         for found, text in parts:
-            for row in _rows(text.strip("\n"), self._width):
-                print(f"  {'>' if found else '|'} {row}", file=self._out, flush=True)
+            for row in _rows(text.strip("\n"), self._size[0] - 5):
+                self._print(f"  {'>' if found else '|'} {row}")
 
     def ask(self, question: str) -> str:
         """What the person types from now on. Whatever was typed or sent before the question doesn't count."""
+        self._rows = 0
         termios.tcflush(self._handle, termios.TCIFLUSH)
         print(question, end=" ", file=self._out, flush=True)
         typed = b""
@@ -141,7 +153,8 @@ def _list(terminal: Terminal, shelf: Shelf) -> int:
     if released:
         terminal.say("", f"Released by a person: {len(released)}.")
         for one in released:
-            terminal.say("", f"{one.id[:12]}  Released by {one.release['account']} on {one.release['at'][:10]}.")
+            terminal.say("", f"{one.id[:12]}  " + (f"Released by {one.release['account']} on {one.release['at'][:10]}." if "mark" in one.release else
+                                                   f"{_ENDED[findings.DAMAGED]} The next shelf update holds it back again."))
             terminal.show([(False, one.path)])
     name = _quoted(shelf)
     if held:
@@ -170,12 +183,16 @@ def _decide(terminal: Terminal, shelf: Shelf, name: str) -> int:
         return NOTHING
     _show(terminal, shelf, looked)
     if not looked.complete:
+        terminal.left = ""
         terminal.say("", "Not all of what holds this file back can be shown, so it can't be released.")
         return NOTHING
-    if not may_write(shelf):
+    if not may_release(shelf):
+        terminal.left = ""
         terminal.say("", "This account may not write to the shelf, so it can't release the file.")
         return NOT_READY
+    terminal.say("", "Screening can miss things. If you don't know this file, open it and read it first.")
     code = str(1000 + secrets.randbelow(9000))
+    terminal.left = ""
     if terminal.ask(f"\nTo release this one file as it is now, type {code}. Anything else leaves it held back:") != code:
         terminal.say("It stays held back.")
         return NOTHING
@@ -195,12 +212,12 @@ def _decide(terminal: Terminal, shelf: Shelf, name: str) -> int:
 
 
 def _show(terminal: Terminal, shelf: Shelf, looked: Looked) -> None:
+    terminal.left = "This is its name."
     terminal.say("Screening holds this file back, because something in it reads like an order to an AI model.",
                  "All lines with | or > are from the file. > marks what was found. Nothing in them is from JR AutoRAG.", "", "Its name:")
     terminal.show([(False, looked.path)])
     for number, block in enumerate(looked.blocks, 1):
-        if number > 1 and number % _AT_ONCE == 1:
-            terminal.ask(f"\nPress Enter for more. {len(looked.blocks) - number + 1} places are left.")
+        terminal.left = f"This is place {number} of {len(looked.blocks)}."
         terminal.say("", f"Place {number} of {len(looked.blocks)}:")
         terminal.show(block)
     terminal.say("")
@@ -213,12 +230,14 @@ def _show(terminal: Terminal, shelf: Shelf, looked: Looked) -> None:
 
 
 def _take_back(terminal: Terminal, shelf: Shelf, name: str) -> int:
-    if not may_write(shelf):
+    if not may_take_back(shelf):
         terminal.say("This account may not write to the shelf.")
         return NOT_READY
-    facts, path = take_back(shelf, name)
+    facts, path, noted = take_back(shelf, name)
     terminal.say("This file is in no answer any more:")
     terminal.show([(False, path)])
+    if not noted:
+        terminal.say(f"This could not be noted in {log_of(shelf)}, so a line is missing there.")
     try:
         state = put(shelf, facts, terminal.say)
     except (ShelfError, OSError):

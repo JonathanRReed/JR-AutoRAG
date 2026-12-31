@@ -50,8 +50,13 @@ class Looked(NamedTuple):
     pictures: str  # Why pages that are pictures were not read.
 
 
-def may_write(shelf: Shelf) -> bool:
-    return os.access(shelf.folder, os.W_OK) and os.access(shelf.folder.parent, os.W_OK)
+def may_release(shelf: Shelf) -> bool:
+    return may_take_back(shelf) and os.access(shelf.folder.parent, os.W_OK)
+
+
+def may_take_back(shelf: Shelf) -> bool:
+    """Also when the log beside the shelf can't be written."""
+    return os.access(shelf.folder, os.W_OK)
 
 
 def _path(shelf: Shelf, facts: dict[str, Any]) -> str:
@@ -62,11 +67,11 @@ def _path(shelf: Shelf, facts: dict[str, Any]) -> str:
 def on(shelf: Shelf) -> tuple[list[Held], list[Held]]:
     """The files that are held back, and those that a person has released."""
     seen = shelf.snapshot()
-    releases = seen.current.get("released", {})
+    releases = findings.decisions(seen.current)
     held = [Held(facts["id"], _path(shelf, facts), scan_document_text("", facts["path"], False).detected, releases.get(facts["id"], {}))
             for facts in map(seen.file, seen.find("state", WITHHELD))]
     released = [Held(facts["id"], _path(shelf, facts), False, releases[facts["id"]])
-                for facts in map(seen.file, seen.find("id", [one_id for one_id, one in releases.items() if "mark" in one])) if facts["state"] != WITHHELD]
+                for facts in map(seen.file, seen.find("id", [*releases])) if facts["state"] != WITHHELD and (facts.get("released") or "mark" in releases[facts["id"]])]
     return sorted(held, key=lambda one: one.path), sorted(released, key=lambda one: one.path)
 
 
@@ -166,30 +171,43 @@ def release(shelf: Shelf, looked: Looked) -> str:
             same = os.path.realpath(looked.file) == str(looked.file) and sha256_of(looked.file) == looked.sha256
         except OSError:
             same = False
-        if not same or not looked.complete:
+        if not looked.complete:
+            raise ShelfError("not_all_shown", "Not all of what holds this file back can be shown.", "It stays held back.")
+        if not same:
             raise ShelfError("file_changed", "The file has changed since you looked at it.", "It stays held back. Look at it again.")
         who = {**_who(), "at": _now()}
         _log(shelf, {"action": "release", **who, "file": looked.path, "document_id": one_id, "sha256": looked.sha256, "screening": looked.rules})
-        _keep(shelf, seen.current, {**seen.current.get("released", {}), one_id: {
+        _keep(shelf, seen.current, {**findings.decisions(seen.current), one_id: {
             "mark": mark, "sha256": looked.sha256, "texts": looked.texts, "rules": looked.rules, **who}})
     return mark
 
 
-def take_back(shelf: Shelf, name: str) -> tuple[dict[str, Any], str]:
-    """Hold a file back again, at once. Gives what the shelf knew of it, and its name."""
+class Taken(NamedTuple):
+    facts: dict[str, Any]  # What the shelf knew of the file.
+    path: str
+    noted: bool  # Whether there is a line for it in the log.
+
+
+def take_back(shelf: Shelf, name: str) -> Taken:
+    """Hold a file back again, at once. The line in the log comes afterwards, so that nothing about the log can stand in the way."""
     with shelf.publish_lock():
         seen = shelf.snapshot()
-        facts, releases = _called(shelf, seen, name), seen.current.get("released", {})
+        facts, releases = _called(shelf, seen, name), findings.decisions(seen.current)
         one, path = releases.get(facts["id"], {}), _path(shelf, facts)
-        if "mark" not in one and not facts.get("released"):
+        if "mark" not in one and (facts["state"] == WITHHELD or not facts.get("released")):
             raise ShelfError("not_released", "Nobody has released this file.", "Nothing was changed.")
-        _log(shelf, {"action": "take back", **_who(), "at": _now(), "file": path, "document_id": facts["id"], "sha256": one.get("sha256", ""),
-                     "screening": one.get("rules", "")})
         current = seen.current if facts["state"] == WITHHELD else taken_out(seen.current, [facts])
         _keep(shelf, current, {one_id: kept for one_id, kept in releases.items() if one_id != facts["id"]})
-        for kept in (shelf.folder / SCANS).glob(f"{facts['id']}.*"):
-            kept.unlink(missing_ok=True)
-    return facts, path
+        noted = True
+        try:
+            _log(shelf, {"action": "take back", **_who(), "at": _now(), "file": path, "document_id": facts["id"], "sha256": one.get("sha256", ""),
+                         "screening": one.get("rules", "")})
+        except OSError:
+            noted = False
+        with suppress(OSError):
+            for kept in (shelf.folder / SCANS).glob(f"{facts['id']}.*"):
+                kept.unlink(missing_ok=True)
+    return Taken(facts, path, noted)
 
 
 def put(shelf: Shelf, facts: dict[str, Any], say: Say) -> str:
@@ -230,7 +248,7 @@ def log_of(shelf: Shelf) -> Path:
 
 
 def _log(shelf: Shelf, entry: dict[str, Any]) -> None:
-    """Written first, so that nothing is ever released without a line here."""
+    """A release writes this first, so that nothing is ever released without a line here."""
     with open(os.open(log_of(shelf), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600), "a", encoding="utf-8") as file:
         file.write(json.dumps({"at": entry["at"], **entry}) + "\n")
         file.flush()
