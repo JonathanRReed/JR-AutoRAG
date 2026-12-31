@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import re
 import sqlite3
 import tempfile
 from collections.abc import AsyncIterator
@@ -1249,6 +1250,25 @@ async def test_values_in_remembered_turns_are_registered_before_the_follow_up(tm
             assert text.count(date) == 1, "the follow-up exchange stored the date again"
             continue
         assert date not in text, f"date of birth leaked into {where}"
+
+
+@pytest.mark.parametrize("text,values", [
+    ("|anna@pier.example|berta@quay.example|", ["anna@pier.example", "berta@quay.example"]),
+    ("anna@pier.example|Fees|12", ["anna@pier.example"]),
+    ("Berth|berta@quay.example\n---|---", ["berta@quay.example"]),
+])
+def test_an_address_ends_where_its_cell_ends(text, values):
+    masked = text
+    for value in values:
+        masked = masked.replace(value, "\u2588" * len(value))
+    assert pii_detector.mask_texts(text) == [masked]
+    assert redact_text(text)[0] == re.sub("\u2588+", "[EMAIL_REDACTED]", masked)
+
+
+@pytest.mark.parametrize("name", ["y\u0131ld\u0131", "\u0130pek", "gu\u017fta", "\u212aai"])
+def test_every_letter_that_an_address_can_have_is_masked_in_older_documents(name):
+    text = f"Write to {name}@[FILTERED].example now."
+    assert name not in pii_detector.mask_texts(text, stored=True)[0] and name not in redact_text(text)[0]
 
 
 def test_a_change_of_the_masking_is_noticed() -> None:

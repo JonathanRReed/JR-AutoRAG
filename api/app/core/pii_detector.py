@@ -85,7 +85,7 @@ class DetectionResult:
 
 PII_PATTERNS = {
     PIIType.EMAIL: re.compile(
-        r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b',
+        r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b',
         re.IGNORECASE
     ),
     PIIType.PHONE: re.compile(
@@ -625,8 +625,9 @@ def _replace_spans(text: str, spans: list[PIIMatch], new_text: Callable[[PIIMatc
 
 
 FILTERED = "[FILTERED]"  # Stands in stored texts in the place of a phrase.
-_ADDRESS_SIGNS = frozenset(string.ascii_letters + string.digits + "._%+@-")
-_ADDRESS_PART = re.compile(r"[A-Za-z0-9._%+@-]*")
+_ADDRESS_LETTERS = string.ascii_letters + string.digits + "\u0130\u0131\u017f\u212a"  # The last four count as i, s and k when case is ignored.
+_ADDRESS_SIGNS = frozenset(_ADDRESS_LETTERS + "._%+@-")
+_ADDRESS_PART = re.compile(rf"[{_ADDRESS_LETTERS}._%+@-]*")
 _DOMAIN_END = re.compile(r"\.[A-Za-z]{2,}\Z")
 _DIGIT_GROUPS = r"([+(]{0,2}\d(?:[-./() +]{0,2}\d)*)"
 _DIGITS_BEFORE = re.compile(rf"(?<!\w){_DIGIT_GROUPS}[-./()+]*\Z")
