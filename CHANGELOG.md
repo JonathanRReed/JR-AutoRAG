@@ -10,7 +10,7 @@ For a Word or PowerPoint file already in your library, remove the library copy i
 
 With masking on, models get the same masked text as search. Optimize shows how many exam questions you saved with the other masking setting.
 
-Masking now leaves more numbers in tables alone, such as a row total and the year at the start of the next row. Where search works on masked text, the app makes its index again once. Run `jr-autorag shelf update` for shelves that mask personal data.
+Masking no longer takes a row total and the year at the start of the next row for one phone number. A phone number with unusual spacing can stay visible. Where search works on masked text, the app makes its index again once. Run `jr-autorag shelf update` for shelves that mask personal data.
 
 The console and exports show saved questions and test reports with the masking that is set now. A masked report has its own checksum, which fits the copy you download. The saved files stay as they are. SECURITY.md says how to clear the trace history.
 
