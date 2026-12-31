@@ -86,11 +86,12 @@ class DetectionResult:
 
 # What can stand between the groups of a phone number or an SSN. In a table, a total
 # and the year on the next line look like two such groups, and so do the two parts of a
-# decimal number. So a line break, a space or a dot before the last four digits needs
-# another gap in the same number.
+# decimal number. So a dot, or a space or line break in front of a year, needs another
+# gap in the same number. Three figures on three lines are a column.
 _GAP = r"[-.\s]"
 _BREAK = r"[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]"
 _GAP_IN_LINE = rf"(?:(?!{_BREAK}){_GAP})"
+_LAST_GAP = r"(?:-|\s(?!(?:19|20)\d\d(?!\d)))?"
 
 PII_PATTERNS = {
     PIIType.EMAIL: re.compile(
@@ -106,10 +107,9 @@ PII_PATTERNS = {
             (?:1{_GAP}?)?            # Optional country code
             \(?\d{{3}}\)?           # Area code
             (?:                      # Local number
-                {_GAP_IN_LINE}?\d{{3}}-?\d{{4}}
+                {_GAP_IN_LINE}?\d{{3}}{_LAST_GAP}\d{{4}}
                 | (?:{_GAP_IN_LINE}|(?<=\)))\d{{3}}{_GAP}\d{{4}}
-                | {_BREAK}\d{{3}}{_GAP_IN_LINE}\d{{4}}
-                | (?<=\)){_BREAK}\d{{7}}
+                | {_BREAK}\d{{3}}{_GAP_IN_LINE}?\d{{4}}
             )
         )
         (?!\d)(?!\.\d)             # Not the head of a longer number
@@ -117,7 +117,7 @@ PII_PATTERNS = {
         re.VERBOSE
     ),
     PIIType.SSN: re.compile(
-        rf'\b\d{{3}}(?:-?\d{{2}}-?|{_GAP_IN_LINE}\d{{2}}{_GAP}|{_BREAK}\d{{2}}{_GAP_IN_LINE})\d{{4}}\b'
+        rf'\b\d{{3}}(?:(?:(?!\.){_GAP_IN_LINE})?\d{{2}}{_LAST_GAP}|{_GAP_IN_LINE}\d{{2}}{_GAP}|{_BREAK}\d{{2}}{_GAP_IN_LINE}?)\d{{4}}\b'
     ),
     # 16 digits in groups of four, or 15 in the 4-6-5 grouping that American
     # Express uses. Both are Luhn checked in _validate_match. The first group
