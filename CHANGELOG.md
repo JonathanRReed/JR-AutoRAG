@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Tables in Word files now stay where they are in the document. Before, the app read all the text first and every table after it, so a table lost its heading and notes such as "in thousands". Files that are already in the app or on a shelf keep the old order until they are read again.
+
 With masking on, models get the same masked text as search. Optimize shows how many exam questions you saved with the other masking setting.
 
 The console and exports show saved questions and test reports with the masking that is set now. A masked report has its own checksum, which fits the copy you download. The saved files stay as they are. SECURITY.md says how to clear the trace history.
