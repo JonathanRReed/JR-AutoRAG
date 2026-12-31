@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+When you add a PDF, the built-in reader now keeps numbers under their column headings where the columns line up clearly. If two columns still have the same heading, the reader leaves the table as it was.
+
 When you ask about a table, the model now gets the matching rows first, each value with its column heading and each row with its section, such as the year above the months. Before, it could take the right month from the wrong year. Quotes stay as written.
 
 Tables in Word files now stay where they are in the document. Before, the app read all the text first and every table after it, so a table lost its heading and notes such as "in thousands". This also works for a table inside another table.

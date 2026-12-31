@@ -576,3 +576,16 @@ def test_visual_only_hits_and_text_fusion():
     assert rank_pages("revenue", ["", "revenue", ""], [0.9, 0.8, 0.1]) == [1, 0, 2]
     assert rank_pages("unseen", ["", ""], [0.1, 0.9]) == [1, 0]
     assert rank_pages("unseen", ["", ""]) == []
+
+
+def test_row_with_bold_amount_has_one_common_bottom_edge():
+    import xml.etree.ElementTree as ET
+
+    words = ["Cash", "5%", "11%"]
+    boxes = []
+    for x, (value, top) in enumerate(zip(words, ["133.75", "133.38", "133.75"], strict=True)):
+        box = ET.Element("word", xMin=str(x * 100), yMin=top, yMax="145.77")
+        box.text = value
+        boxes.append(box)
+    line = pdf_evidence._Line(words)
+    assert pdf_evidence._printed_row("| Cash | 5% | 11% |", [(None, boxes, line)]) == (0, line.places)
