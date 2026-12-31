@@ -83,6 +83,8 @@ class Layer(Answers):
             elif command == "search":
                 code, content = await self._search(args, user_id, progress)
             else:
+                if command == "find":
+                    await self._until_loaded(False, False, progress, find=True)
                 code, content = await asyncio.to_thread(self._run, command, args, user_id)
             body = envelope(command, code, content)
         except AgentError as error:
@@ -241,13 +243,16 @@ class Layer(Answers):
         documents = self._filtered(gate, everything, args)
         return gate, everything, documents, {document.id: masked for document in documents if (masked := gate.masked(document))}
 
-    async def _until_loaded(self, dense: bool, rerank: bool, progress: Progress) -> None:
+    async def _until_loaded(self, dense: bool, rerank: bool, progress: Progress, *, find: bool = False) -> None:
         engine = self._container.retrieval_engine
         give_up = time.monotonic() + _MODEL_WAIT
 
         def loading() -> bool:
+            if find:
+                return engine._loader_building
             status = engine.get_model_status()
-            return (engine._index_building and not engine._chunks
+            # At startup the first chunks can be visible before the word index has been published.
+            return (engine._loader_building or engine._index_building and not engine._chunks
                     or dense and status["embedding_model"]["status"] in _LOADING
                     or rerank and status["reranker_model"]["status"] in _LOADING)
 
@@ -257,7 +262,7 @@ class Layer(Answers):
                 progress("Loading the index and the search models...")
                 said = True
             await asyncio.sleep(0.05)
-        if engine._index_building and not engine._chunks:
+        if not find and engine._index_building and not engine._chunks:
             raise AgentError(NOT_READY, "index_is_being_built", "The index is being built.",
                              "Ask the status until complete is true, then search again.", "jr-autorag status")
 

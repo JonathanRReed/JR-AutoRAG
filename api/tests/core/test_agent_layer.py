@@ -133,6 +133,24 @@ def test_loading_the_model_does_not_change_a_word_lookup(agent, monkeypatch):  #
     assert agent.raw("search", question="force majeure", profile="words") == words
 
 
+def test_find_during_the_first_word_index_build_agrees_with_the_finished_index(agent, monkeypatch):  # noqa: F811
+    import asyncio
+
+    engine = agent.container.retrieval_engine
+    assert engine.wait_for_models(30)
+    expected = agent.raw("find", words="force majeure")
+    monkeypatch.setattr(engine, "loading", lambda: True)
+    monkeypatch.setattr(engine, "_loader_building", True)
+    monkeypatch.setattr(engine, "_index_building", True)
+
+    def finish_build(line):
+        engine._index_building = engine._loader_building = False
+        return True
+
+    answer = asyncio.run(agent.layer.answer("find", {"words": "force majeure"}, None, finish_build))
+    assert answer == expected
+
+
 def test_nothing_good_enough_is_said_and_counted(either):  # noqa: F811
     body = search(either, "zebra quantum chromodynamics garden")
     assert (body["exit_code"], body["evidence"]["label"], body["results"]) == (NOTHING, "none", [])
