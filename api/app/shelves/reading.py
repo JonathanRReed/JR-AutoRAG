@@ -352,6 +352,26 @@ def _no_link(path: Path) -> None:
         raise FileNotFoundError(path)  # A link has taken its place.
 
 
+class _Shown(NamedTuple):
+    text: str
+    name: str
+    title: str
+    spans: list[tuple[int | str, int, int]]
+    pages: _Pages
+
+    def beside(self) -> list[str]:
+        return [self.title, *(part for part, *_ in self.spans if isinstance(part, str)), *self.pages.labels.values(), *self.pages.left_out]
+
+
+def _masked(text: str, name: str, title: str, spans: list[tuple[int | str, int, int]], pages: _Pages) -> _Shown:
+    """All that is shown of a file with its personal data masked. A value in one part is masked in all, and every place stays where it is."""
+    text, name, title, *rest = mask_texts(text, name, *_Shown(text, name, title, spans, pages).beside())
+    shown = iter(rest)
+    spans = [(next(shown) if isinstance(part, str) else part, start, end) for part, start, end in spans]
+    labels = {number: next(shown) for number in pages.labels}
+    return _Shown(text, name, title, spans, pages._replace(labels=labels, left_out=[*shown]))
+
+
 def _screened(text: str, name: str, others: Iterable[str], markdown: bool) -> tuple[str, int, bool]:
     """The text without the phrases that the app takes out, how many those are, and whether the file has to be held back.
 
@@ -385,12 +405,15 @@ def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False,
         raise CantRead(f"more than {LONGEST_TEXT // 1_000_000} million letters")
     _allow_more_time(len(text))
     markdown = kind in MARKDOWN
-    title, sheets = " ".join(pages.title.split())[:500], [part for part, *_ in spans if isinstance(part, str)]
-    beside = [title, *sheets, *pages.labels.values(), *pages.left_out]
+    title = " ".join(pages.title.split())[:500]
+    beside = _Shown(text, name, title, spans, pages).beside()
     checked, phrases, flagged = _screened(text, name, beside, markdown)
     phrases += sum(one.phrases for _, one in pages.seen.values())
     held_pages = {number for number, one in (pictures or {}).items() if one.held}
     flagged = flagged or bool(held_pages)
+    raw, masked = text, None
+    if redact and (flagged or released):
+        masked = _masked(text, name, title, spans, pages)
     if flagged and (released or look):
         _allow_more_time(_CHECKS * len(text))
         parts = findings.Parts(name, text, [*filter(None, beside)])
@@ -402,23 +425,27 @@ def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False,
         found["unknown"] += len(held_pages - {page for page, *_ in spans})
         found["left"] = findings.can_be_released(found) and findings.something_left(parts, found["places"], markdown, redact)
         if look:
-            about["blocks"] = findings.blocks(mask_texts(whole)[0] if redact else whole, found["places"])
+            if masked:  # The very masks that answers have. Each is as long as what it hides, so the places are the same.
+                whole = findings.Parts(masked.name, masked.text, [*filter(None, masked.beside())]).whole()[0]
+            about["blocks"] = findings.blocks(whole, found["places"])
+    if masked:  # What was a mask in front of the person stays one.
+        text, name, title, spans, pages = masked
+        checked, taken = findings.without_phrases(text, name, markdown)
+        phrases = taken + sum(one.phrases for _, one in pages.seen.values())
+    about["redacted"] = text != raw
     if checked != text:  # Every place behind a phrase that was taken out has moved.
-        text, spans, sheets = checked, [], []
-    names = [name, title, *sheets, *pages.labels.values(), *pages.left_out]
-    masked = mask_texts(text, *names) if redact else [text, *names]
-    about["redacted"] = redact and masked[0] != text
-    text, about["name"], about["title"], *seen = masked
-    shown = iter(seen)
-    spans = [(next(shown) if isinstance(part, str) else part, start, end) for part, start, end in spans]
-    labels = {number: next(shown) for number in pages.labels}
-    about["left_out"] = seen[len(seen) - len(pages.left_out):]
+        text, spans = checked, []
+    if redact:
+        before = text
+        text, name, title, spans, pages = _masked(text, name, title, spans, pages)
+        about["redacted"] |= text != before
+    about |= {"name": name, "title": title, "left_out": pages.left_out}
     complete = not first or kind != "pdf" or pages.total <= FIRST_PAGES
     if complete and not about["sha256"]:
         about["sha256"] = sha256_of(path)
     about |= {
         "state": WITHHELD if flagged and not released else READY if text.strip() else SCAN if pages.unread else EMPTY,
-        "places": [pages.kind, spans, labels] if pages.kind and spans else None, "pages": pages.total,
+        "places": [pages.kind, spans, pages.labels] if pages.kind and spans else None, "pages": pages.total,
         "unread": page_ranges(pages.unread), "unread_pages": len(pages.unread), "engine": pages.engine, "phrases": phrases,
         "to_scan": page_ranges(pages.to_scan), "to_scan_pages": len(pages.to_scan), "scanned_pages": len(pages.seen),
         "lost": {reason: page_ranges(numbers) for reason, numbers in pages.lost.items()},

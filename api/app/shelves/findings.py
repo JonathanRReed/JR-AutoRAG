@@ -175,6 +175,14 @@ def check_all(parts: Parts, markdown: bool) -> bool:
     return any(held)
 
 
+def without_phrases(text: str, name: str, markdown: bool) -> tuple[str, int]:
+    """The text without the phrases that are taken out of every file, and how many those were."""
+    from ..core.source_screening import screen_submitted_text
+
+    found = screen_submitted_text(text, name, markdown)
+    return found.text, len(found.guard_runs[0])
+
+
 def something_left(parts: Parts, places: list[list[int]], markdown: bool, redact: bool) -> bool:
     """Whether the checks still find something in a file when all that a person was shown is taken out of it.
 
@@ -183,7 +191,7 @@ def something_left(parts: Parts, places: list[list[int]], markdown: bool, redact
     """
     from ..core.directive_detector import is_transcript, without_orders
     from ..core.pii_detector import mask_texts
-    from ..core.source_screening import screen_submitted_text, versions_of
+    from ..core.source_screening import versions_of
 
     versions = partial(versions_of, markdown_upload=markdown)
     whole, starts = parts.whole()
@@ -209,7 +217,8 @@ def something_left(parts: Parts, places: list[list[int]], markdown: bool, redact
         return True
     if not redact:
         return False
-    text, name, *beside = mask_texts(screen_submitted_text(rest.text, rest.name, markdown).text, rest.name, *rest.beside)
+    text, name, *beside = mask_texts(rest.text, rest.name, *rest.beside)  # In the order in which a released file gets its masks.
+    text, name, *beside = mask_texts(without_phrases(text, name, markdown)[0], name, *beside)
     return check_all(Parts(name, text, beside), markdown)
 
 
