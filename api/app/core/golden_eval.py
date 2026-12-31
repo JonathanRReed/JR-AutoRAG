@@ -22,6 +22,7 @@ import asyncio
 
 from .answer_confidence import CAPPED_BY_NO_GENERATOR
 from .config_snapshot import get_tool_versions
+from .document_view import mask_strings
 from .hybrid_retrieval import IndexNotReady
 from .paths import data_path
 from .persistence import _atomic_write_text, read_saved_json
@@ -284,6 +285,16 @@ def report_digest(payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def masked_report(report: dict[str, Any]) -> dict[str, Any]:
+    """A report for display or export, with the digest of that copy."""
+    shown = mask_strings(report)
+    if shown == report:
+        return report
+    shown["masked"] = True
+    shown["report_sha256"] = report_digest(shown)
+    return shown
+
+
 class EvalRunStore:
     """Persistent storage for evaluation runs."""
 
@@ -373,7 +384,7 @@ class EvalRunStore:
             raise
         return True
 
-    def list_runs(self, limit: int = 50, *, include_sensitive: bool = False) -> list[dict[str, Any]]:
+    def list_runs(self, limit: int = 50, *, include_sensitive: bool = False, masked: bool = False) -> list[dict[str, Any]]:
         """List recent runs, omitting operator-only audit metadata by default."""
         runs = sorted(
             self._runs.values(),
@@ -381,7 +392,15 @@ class EvalRunStore:
             reverse=True
         )[:limit]
         summaries = []
-        for r in runs:
+        for saved in runs:
+            r = saved
+            if masked:
+                # save_run keeps the full report here too. A shorter record needs the separate report.
+                r = masked_report(saved)
+                if saved.get("report_sha256") != report_digest(saved):
+                    report = self.get_report(saved["run_id"])
+                    digest = masked_report(report).get("report_sha256", "") if report else ""
+                    r = {**r, "report_sha256": digest}
             audit = r.get("audit", {})
             summary = {
                 "run_id": r["run_id"],

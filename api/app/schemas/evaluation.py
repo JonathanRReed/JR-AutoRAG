@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -76,7 +75,7 @@ class EvalRunResultSchema(BaseModel):
     """Result of a complete evaluation run."""
     run_id: str
     golden_set_name: str
-    timestamp: datetime
+    timestamp: str
     retrieval_metrics: RetrievalMetricsSchema
     answer_metrics: AnswerMetricsSchema
     individual_results: list[TestCaseResultSchema] = Field(default_factory=list)
@@ -84,6 +83,7 @@ class EvalRunResultSchema(BaseModel):
     audit: dict = Field(default_factory=dict)
     report_path: str = ""
     report_sha256: str = ""
+    masked: bool = False
 
 
 class EvalRunSummary(BaseModel):

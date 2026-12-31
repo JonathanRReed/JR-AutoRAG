@@ -67,6 +67,7 @@ type Server = {
   readKey: string | null;
   provider: string;
   docs: unknown[];
+  savedHistory?: boolean;
   // What DELETE /documents[/:id] says it could not remove yet.
   deleteLeaves?: string;
   // Documents the search model has yet to read.
@@ -253,6 +254,16 @@ const protectedBody = (path: string, server: Server) => {
   if (path === "/providers/openrouter/models") return [];
   if (path === "/rag/audit/health") return { available: false };
   if (path === "/config/recommendations") return { document_count: server.provider === "Provider A" ? 99 : 2, recommendations: [], low_confidence_documents: 0 };
+  if (server.savedHistory) {
+    const originals = originalPagesFor(server).allowed || !redactionFor(server).active;
+    if (path === "/monitoring/traces") return [{
+      id: "one", prompt: originals ? "Call 214-555-0142" : "Call ████████████", answer: "OK", metrics: {}, steps: [],
+    }];
+    if (path === "/evaluation/runs") return [{
+      run_id: "one", golden_set_name: "notes", timestamp: "2026-01-01", retrieval_metrics: {}, answer_metrics: {},
+      report_sha256: originals ? "a1b2c3d4e5f6" : "b2c3d4e5f6a1",
+    }];
+  }
   if (path === "/experiments" || path === "/evaluation/runs") return [];
   if (path === "/evaluation/golden-sets/builtins") return {};
   if (path === "/config") return { ...configFor(server.provider), data_policy: dataPolicyFor(server) };
@@ -3089,6 +3100,30 @@ describe("Show original pages control", () => {
   const saveButton = () => [...container.querySelectorAll("button")].find(
     node => node.textContent?.trim() === "Save Configuration",
   ) as HTMLButtonElement;
+
+  test.each(["pages", "redaction"])("saved questions and reports follow the saved %s setting", async control => {
+    serverA.key = null;
+    serverA.savedHistory = true;
+    serverA.dataPolicy = { ...DEFAULT_DATA_POLICY, show_original_pages: control === "pages", pii_redaction_required: control === "pages" };
+    await mount();
+    await openTab("Metrics");
+    await openTab("Optimize");
+    expect(container.textContent).toContain("Call 214-555-0142");
+    expect(container.textContent).toContain("Report a1b2c3d4e5f6");
+
+    await openTab("Settings");
+    const box = control === "pages" ? pagesBox() : container.querySelector<HTMLInputElement>("#piiRedactionRequired");
+    await act(async () => { box!.click(); });
+    await settle();
+    await act(async () => { saveButton().click(); });
+    await settle();
+    expect(dataPolicyFor(serverA).show_original_pages).toBe(false);
+    expect(dataPolicyFor(serverA).pii_redaction_required).toBe(true);
+    expect(container.textContent).not.toContain("Call 214-555-0142");
+    expect(container.textContent).not.toContain("a1b2c3d4e5f6");
+    expect(container.textContent).toContain("Call ████████████");
+    expect(container.textContent).toContain("Report b2c3d4e5f6a1");
+  });
 
   test("local server starts checked with redaction on, saves False on Save Configuration, and hides page buttons when off", async () => {
     serverA.key = null;

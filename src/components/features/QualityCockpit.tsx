@@ -20,6 +20,7 @@ import type {
 } from "@/types";
 
 type QualityCockpitProps = {
+  historyView?: AbortSignal;
   correction?: Omit<SearchExample, "validation"> | null;
   documents: DocumentOut[];
   buildUrl: (path: string) => string;
@@ -94,7 +95,7 @@ const auditString = (run: EvalRunSummary | undefined, section: string, key: stri
   return typeof item === "string" ? item : "";
 };
 
-export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, onPresetPromoted }: QualityCockpitProps) {
+export function QualityCockpit({ historyView, correction, documents, buildUrl, buildHeaders, onPresetPromoted }: QualityCockpitProps) {
   const requests = useRequestOwner(buildUrl(""), buildHeaders().get("X-API-Key") ?? "");
   const [recommendations, setRecommendations] = useState<QualityRecommendations | null>(null);
   const [experiments, setExperiments] = useState<ExperimentRun[]>([]);
@@ -176,6 +177,7 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
       } else {
         failures.push(toMessage(expRes.reason));
       }
+      if (historyView?.aborted) return;
       if (evalRes.status === "fulfilled") {
         setEvalRuns(evalRes.value);
       } else {
@@ -306,7 +308,7 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
         method: "POST",
         headers: buildHeaders(),
       }).then((response) => readJson<EvalRunSummary>(response, operation));
-      if (!operation.current()) return;
+      if (!operation.current() || historyView?.aborted) return;
       setEvalRuns((current) => [run, ...current.filter((item) => item.run_id !== run.run_id)]);
       await refresh();
     } catch (caught) {
@@ -326,7 +328,7 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
       const report = await operation.fetch(buildUrl(`/evaluation/runs/${run.run_id}/report`), {
         headers: buildHeaders(),
       }).then((response) => readJson<Record<string, unknown>>(response, operation));
-      if (!operation.current()) return;
+      if (!operation.current() || historyView?.aborted) return;
       const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
@@ -346,8 +348,12 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
   };
 
   useEffect(() => {
+    setEvalRuns([]);
+  }, [historyView]);
+
+  useEffect(() => {
     void refresh();
-  }, [documents.length]);
+  }, [documents.length, historyView]);
 
   useEffect(() => {
     if (!selectedDocumentId && documents[0]?.id) {

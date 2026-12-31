@@ -8,7 +8,7 @@ from ..core import retention
 from ..core.install_report import build_install_report
 from ..core.local_first import current_original_pages_state
 from ..core.security_posture import build_security_posture
-from ..routers.evaluation import get_eval_run_store
+from ..routers.evaluation import runs_shown
 from ..schemas.health import ReadinessResponse
 from ..schemas.install import InstallReportResponse
 from ..services import ServiceContainer, get_container
@@ -27,7 +27,7 @@ async def get_install_report(container: ServiceContainer = Depends(get_container
         retention=retention.status(container),
         deployment_profile=container.config_store.read().deployment_profile.value,
     )
-    evaluations = get_eval_run_store().list_runs(limit=10)
+    evaluations = runs_shown(container, limit=10)
     artifacts = container.orchestrator.get_artifact_build_status()
     return build_install_report(
         container=container,

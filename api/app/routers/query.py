@@ -20,7 +20,7 @@ from starlette.types import Receive, Scope, Send
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
-from ..core.document_view import gives_hash
+from ..core.document_view import gives_hash, is_masked, mask_strings
 from ..core.query_mode import QueryMode
 from ..core.telemetry import PipelineStep, pipeline_step_to_public_dict, trace_to_public_dict
 from ..schemas.query import (
@@ -587,14 +587,21 @@ async def ask_stream(
     return _OwnedEventStreamResponse(channel, run_query)
 
 
+def traces_shown(container: ServiceContainer) -> list[TraceOut]:
+    """The console and the export show the same copy of each saved trace."""
+    masked = is_masked(container)
+    redact_pii = not masked and container.orchestrator.pii_redaction_state().active
+    traces = []
+    for trace in container.telemetry.list():
+        data = trace_to_public_dict(trace, redact_pii=redact_pii)
+        traces.append(TraceOut(**(mask_strings(data) if masked else data)))
+    return traces
+
+
 @router.get("/traces", response_model=list[TraceOut])
 def list_traces(request: Request, container: ServiceContainer = Depends(get_container)):
     """Every stored trace. Audited as an export; the console reads /monitoring/traces instead."""
-    redact_pii = container.orchestrator.pii_redaction_state().active
-    traces = [
-        TraceOut(**trace_to_public_dict(trace, redact_pii=redact_pii))
-        for trace in container.telemetry.list()
-    ]
+    traces = traces_shown(container)
     audit_trail.record(request, AuditAction.EXPORT, {"kind": "traces", "count": len(traces)})
     return traces
 
