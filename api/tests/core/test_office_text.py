@@ -159,6 +159,271 @@ def test_xlsx_extracts_sheets_dates_whole_numbers_cached_formulas_and_skips_empt
     assert text.index("Sheet: Inventory") < text.index("Sheet: Depots")
 
 
+@pytest.mark.parametrize("value, number_format, shown", [
+    (0.127, "0.0%", "12.7%"),
+    (-0.031, "0%", "-3.1%"),
+    (0.07, "0.00%;[Red]-0.00%", "7%"),
+    (0.28999999999999998, "0%", "29%"),
+    (1, "0%", "100%"),
+    (0, "0%", "0%"),
+    (12, "0%", "1200%"),
+    # Here the sign is only printed. The number itself is a percentage already.
+    (12.7, '0.0"%"', "12.7%"),
+    (12.7, "0.0\\%", "12.7%"),
+    # A space as wide as the sign, but no sign.
+    (12.7, "0.0_%", "12.7"),
+    (0.127, "0.000", "0.127"),
+])
+def test_xlsx_reads_a_percentage_as_the_cell_shows_it(value, number_format, shown) -> None:
+    wb = openpyxl.Workbook()
+    wb.active.append(["Change", value, "End"])
+    wb.active["B1"].number_format = number_format
+    assert extract_xlsx_text(_save_workbook(wb))[0].splitlines()[1] == f"Change | {shown} | End"
+
+
+def _shown(value, code, *, mac=False):
+    wb = openpyxl.Workbook()
+    if mac:
+        wb.epoch = openpyxl.utils.datetime.CALENDAR_MAC_1904
+    ws = wb.active
+    ws.append([value])
+    if isinstance(code, int):
+        ws["A1"].number_format = "0"
+        ws["A1"]._style.numFmtId = code
+    else:
+        ws["A1"].number_format = code
+    return extract_xlsx_text(_save_workbook(wb))[0].splitlines()[1]
+
+
+@pytest.mark.parametrize("code, value, mac, shown", [
+    *((i, 44999, False, "2023-03-14") for i in (*range(14, 18), 22, *range(27, 32), *range(34, 37), *range(50, 59), *range(71, 75), 77, 81)),
+    *((i, 0.5, False, "12:00:00") for i in (18, 19, 20, 21, 32, 33, 45, 47, 75, 76, 78, 80)),
+    (46, 1.5, False, "1 day, 12:00:00"),
+    (79, 1.5, False, "1 day, 12:00:00"),
+    ("[mm]:ss", 1.5, False, "1 day, 12:00:00"),
+    ('[$-409]dd" of "mmmm yyyy hh:mm', 1.5, True, "1904-01-02T12:00:00"),
+    ("yyyy-mm-dd", 0, True, "1904-01-01"),
+    ('yyyy年m月d日', 1, True, "1904-01-02"),
+    ("yyyy-mm-dd", 60, False, "1900-02-29"),
+    ("[Red]0*m", 22, True, "22"),
+    ('0" days; [h]"', 22, False, "22 days; [h]"),
+    ("0.00E+00", 22, False, "22"),
+    ("0.00 USD", 22, False, "22"),
+])
+def test_xlsx_dates_times_and_literals(code, value, mac, shown) -> None:
+    assert _shown(value, code, mac=mac) == shown
+
+
+@pytest.mark.parametrize("code, shown", [
+    ("[$€-407]", "€1234.5"), ('"EUR"', "EUR 1234.5"),
+    ("$#,##0", "$1,234.5"), ("[$€-407]0.00", "€1234.5"), ('"EUR "0', "EUR 1234.5"),
+    ('0.00" EUR"', "1234.5 EUR"), ("_($* #,##0_)", "$1,234.5"),
+    (5, "$1,234.5"), (42, "$1,234.5"), (44, "$1,234.5"),
+])
+def test_xlsx_currency_without_padding(code, shown) -> None:
+    assert _shown(1234.5, code) == shown
+
+
+@pytest.mark.parametrize("code, shown", [
+    (43, "0"), ('_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)', "$0"),
+])
+def test_xlsx_accounting_dashes_mean_zero(code, shown) -> None:
+    assert _shown(0, code) == shown
+
+
+@pytest.mark.parametrize("code, shown", [
+    ("#,##0,", "1,234.56789"), ('0.0,,"M"', "1.23456789M"), ('0" kWh"', "1234567.89 kWh"),
+    ('0" (kWh)"', "1234567.89 (kWh)"), ("0,.00", "1234.56789"),
+    (r"0\,", "1234567.89,"), ('0","', "1234567.89,"), (r"0\ \m", "1234567.89 m"),
+])
+def test_xlsx_scales_and_units(code, shown) -> None:
+    assert _shown(1234567.89, code) == shown
+
+
+@pytest.mark.parametrize("code, shown", [
+    (r"0;\(0\)", "-5"), ("0;[Red](0)", "-5"), ("0%;[Red](0)", "-5"), ("0;[Red]($0)", "-$5"), (42, "-$5"),
+])
+def test_xlsx_negatives_keep_the_sign(code, shown) -> None:
+    assert _shown(-5, code) == shown
+
+
+@pytest.mark.parametrize("code, value, shown", [
+    ('0%;[Red]0;0" units";"name "@', 0, "0 units"),
+    ('0%;[Red]0;0" units";"name "@', "boats", "name boats"),
+    ('[>=100]0" XL";[<0]0%;0', 111, "111 XL"),
+    ('[>=100]0" XL";[<0]0%;0', -0.2, "-20%"),
+    ('[>=100]0" XL";[<0]0%;0', 10, "10"),
+    ("[>=1]yyyy-mm-dd;0.0%", 0.1274, "12.74%"),
+    ("[<1]0.0%;yyyy-mm-dd", 44999, "2023-03-14"),
+    ('0" k;g";0%', 5, "5 k;g"),
+    (r"0\;;0%", 5, "5;"),
+])
+def test_xlsx_uses_only_the_matching_section(code, value, shown) -> None:
+    assert _shown(value, code) == shown
+
+
+@pytest.mark.parametrize("code, value, shown", [
+    ("#,##0", 129811718, "129,811,718"), ("#,###", 129811718, "129,811,718"),
+    ("#,##0.00", 129811718.1234, "129,811,718.1234"), (41, -129811718, "-129,811,718"),
+    ("General", 129811718, "129811718"), ("0000", 2026, "2026"), ("000-00-0000", 123456789, "123456789"), ("0.0", 12345.67, "12345.67"),
+])
+def test_xlsx_groups_only_where_the_format_does(code, value, shown) -> None:
+    assert _shown(value, code) == shown
+
+
+@pytest.mark.parametrize("where", ["rows", "columns", "cells", "text", "zero"])
+def test_xlsx_notes_the_hidden_values_it_read(where) -> None:
+    from app.shelves.reading import _missing
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sales"
+    ws.append(["Depot", 0, 34])
+    if where == "rows":
+        ws.row_dimensions[1].hidden = True
+    elif where == "columns":
+        ws.column_dimensions["B"].hidden = True
+    elif where == "zero":
+        ws["B1"].number_format = '0;0;;@'
+    else:
+        ws["A1" if where == "text" else "C1"].number_format = ";;;"
+    text, notes = extract_xlsx_text(_save_workbook(wb))
+    assert text == "Sheet: Sales\nDepot | 0 | 34"
+    kind = where if where in ("rows", "columns") else "cells"
+    assert notes == [f"Read hidden {kind} on sheet Sales"]
+    assert not _missing(notes)
+
+
+@pytest.mark.parametrize("row, expected", [
+    (["A", "=1+2", "C"], "A |  | C"),
+    (["=1+2", "B"], " | B"),
+    (["A", "=1+2"], "A | "),
+])
+def test_xlsx_unsaved_formula_leaves_its_column_empty(row, expected) -> None:
+    wb = openpyxl.Workbook()
+    wb.active.title = "Sales"
+    wb.active.append(row)
+    assert extract_xlsx_text(_save_workbook(wb)) == (
+        "Sheet: Sales\n" + expected, ["Sheet Sales has 1 formula with no saved value"],
+    )
+
+
+@pytest.mark.parametrize("rows, merges, expected", [
+    ([["Sales"], ["Area", "Q1", "Q2"]], ["A1:C1"], "Sales\nArea | Q1 | Q2"),
+    ([["West", 10], ["Annual Totals"], ["East", 20]], ["A2:B2"], "West | 10\nAnnual Totals\nEast | 20"),
+    ([["Sales"], [], ["West", 10]], ["A1:B2"], "Sales\nWest | 10"),
+    ([["Residential", None, "Commercial"]], ["A1:B1", "C1:D1"], "Residential | Residential | Commercial | Commercial"),
+    ([["Coast", 7], [None, 8]], ["A1:A2"], "Coast | 7\nCoast | 8"),
+    ([["Year"], [None, "Homes"]], ["B2:C2", "A1:A2"], "Year\nYear | Homes | Homes"),
+    ([["Year", None, "Homes"], [None, None, "Sales"]], ["A1:B2"], "Year | Year | Homes\nYear | Year | Sales"),
+])
+def test_xlsx_repeats_shared_labels_but_keeps_a_standalone_heading_once(rows, merges, expected) -> None:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    for row in rows:
+        ws.append(row)
+    for area in merges:
+        ws.merge_cells(area)
+    assert extract_xlsx_text(_save_workbook(wb)) == ("Sheet: Sheet\n" + expected, [])
+
+
+@pytest.mark.parametrize("area, expected", [
+    ("A1:C1", "Coast | Coast | Coast | Region\n | 7\n | 8"),
+    ("A1:A3", "Coast\nCoast | 7\nCoast | 8"),
+    ("A1:B2", "Coast | Coast | Region\nCoast | Coast | North\n | 8"),
+    ("A1:A4", "Coast\nCoast | 7\nCoast | 8\nCoast"),
+])
+def test_xlsx_repeats_a_merged_heading_across_its_rows_and_columns(area, expected) -> None:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Coast"])
+    ws.append([None, 7])
+    ws.append([None, 8])
+    if area == "A1:C1":
+        ws["D1"] = "Region"
+    elif area == "A1:B2":
+        ws["C1"], ws["C2"] = "Region", "North"
+    ws.merge_cells(area)
+    places = []
+    assert extract_xlsx_text(_save_workbook(wb), places) == ("Sheet: Sheet\n" + expected, [])
+    assert places == [("Sheet", "Sheet: Sheet\n" + expected)]
+
+
+@pytest.mark.parametrize("limit, count", [
+    ("MAX_XLSX_TOTAL_CELLS", 6), ("MAX_XLSX_MERGED_CELLS", 1), ("MAX_XLSX_MERGES", 1),
+    ("MAX_DOCUMENT_CHARS", len("Sheet: Sheet\nA | A | X\nB |  | Y\nEnd")),
+])
+def test_xlsx_keeps_written_cells_when_only_some_headings_fit(monkeypatch, limit, count) -> None:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["A", None, "X"])
+    ws.append(["B", None, "Y"])
+    ws.append(["End"])
+
+    def ordered_merges(name, data):
+        return data.replace(b"</sheetData>", b'</sheetData><mergeCells><mergeCell ref="A1:B1"/><mergeCell ref="A2:B2"/></mergeCells>')
+
+    monkeypatch.setattr(office_text, limit, count)
+    text, notes = extract_xlsx_text(_with_parts(_save_workbook(wb), ordered_merges))
+    assert text == "Sheet: Sheet\nA | A | X\nB |  | Y\nEnd"
+    assert notes == ["Sheet Sheet has merged cells whose labels could not all be repeated"]
+
+
+@pytest.mark.parametrize("tail", [
+    b"<mergeCells><mergeCell ref='bad'/>",
+    b"<ignored>" + b" " * 40_000 + b"</ignored><mergeCells><mergeCell ref='A1:B1'/></mergeCells>",
+])
+def test_xlsx_keeps_the_rows_when_sheet_settings_are_incomplete(monkeypatch, tail) -> None:
+    wb = openpyxl.Workbook()
+    wb.active.append(["Coast", None, "End"])
+    monkeypatch.setattr(office_text, "MAX_XLSX_MERGE_BYTES", 1024)
+
+    def changed(name, data):
+        return data.replace(b"</sheetData>", b"</sheetData>" + tail)
+
+    text, _ = extract_xlsx_text(_with_parts(_save_workbook(wb), changed))
+    assert text == "Sheet: Sheet\nCoast |  | End"
+
+
+def test_xlsx_shelf_and_library_read_the_same_formatted_values(tmp_path, monkeypatch):
+    from app.core import ingest, source_screening
+    from app.core.pii_detector import mask_texts
+    from app.shelves import reading
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Head", 129811718])
+    ws["B1"].number_format = '#,##0" contact@example.com"'
+    ws.merge_cells("B1:C1")
+    ws.row_dimensions[1].hidden = True
+    path = (tmp_path / "sales.xlsx").resolve()
+    wb.save(path)
+    value = "129,811,718 contact@example.com"
+    expected = f"Sheet: Sheet\nHead | {value} | {value}"
+    checked = []
+    screen = source_screening.screen_submitted_text
+
+    def record(text, *args):
+        checked.append(text)
+        return screen(text, *args)
+
+    monkeypatch.setattr(ingest, "screen_submitted_text", record)
+    monkeypatch.setattr(source_screening, "screen_submitted_text", record)
+    store = DocumentStore(tmp_path / "sales.db")
+    try:
+        result = IngestPipeline(store=store, retrieval=_DummyRetrieval()).ingest_file(path.name, path.read_bytes(), sync=True)
+        assert store.get(result.document_id).text == expected
+        assert expected in checked
+    finally:
+        store.close()
+    checked.clear()
+    shelf = reading.read(path, path.name, "xlsx", redact=True)
+    assert expected in checked
+    assert shelf.text.decode() == mask_texts(expected)[0]
+    assert "contact" not in shelf.text.decode()
+    assert shelf.text.count(b"129,811,718") == 2
+
+
 def test_xlsx_notes_hidden_sheets_empty_sheets_and_uncached_formulas() -> None:
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -1263,7 +1528,7 @@ def test_xlsx_reads_values_when_styles_unreadable_and_refuses_corrupt_sheets() -
     text, notes = extract_xlsx_text(broken_styles.getvalue())
     assert "Sheet: Ledger" in text
     assert "42.5" in text
-    assert any("dates may appear as numbers" in n for n in notes)
+    assert any("dates and percentages may appear as plain numbers" in n for n in notes)
 
     # Corrupt sheet XML itself must still be refused as malformed
     broken_sheet = io.BytesIO()

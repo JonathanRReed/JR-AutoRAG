@@ -253,7 +253,7 @@ COMMANDS: dict[str, Command] = {command.name: command for command in (
         "index", "Add files, or all files in a folder.",
         "Reads PDF, Word, Excel, PowerPoint, email, web pages, CSV, JSON, Markdown and text. Files that did not change are skipped, "
         "so a stopped run goes on where it was. It never deletes a document. The only command that changes the index. "
-        "To update the reading order of a Word or PowerPoint file, remove its library copy in the console and add the original again.",
+        "To read a Word, Excel or PowerPoint file with the latest reader, remove its library copy in the console and add the original again.",
         'jr-autorag index "/Users/me/Contracts 2026"',
         (Param("paths", "Files or folders.", positional=True, required=True, many=True),),
         writes=True,
@@ -283,7 +283,7 @@ SHELF_COMMANDS: dict[str, Command] = {command.name: command for command in (
     Command(
         "update", "Read new and changed files, and drop deleted ones.", "Searches go on meanwhile.", "jr-autorag shelf update contracts",
         (_SHELF, _AS_YOU_GO, _SCANS, _PROCESSES,
-         Param("reread_office", "Read Word and PowerPoint files again even if they haven't changed.", "boolean", False)), writes=True),
+         Param("reread_office", "Read Word, Excel and PowerPoint files again even if they haven't changed.", "boolean", False)), writes=True),
     Command(
         "status", "How far each shelf is, and what could not be read, by cause.", "Without a name it shows all shelves.",
         "jr-autorag shelf status contracts", (Param("shelves", "Names or folders of shelves.", positional=True, many=True),)),

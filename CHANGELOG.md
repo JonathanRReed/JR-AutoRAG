@@ -6,7 +6,9 @@ Tables in Word files now stay where they are in the document. Before, the app re
 
 The app now reads Word headers, footers, numbered notes and text boxes. When Word saves a second copy of a text box for older versions, the app reads it once. PowerPoint reads the title first, then follows the layout where the order is clear.
 
-For a Word or PowerPoint file already in your library, remove the library copy in the console and add the original again. To read those files again on a shelf, run `jr-autorag shelf update NAME --reread-office` with the name of your shelf.
+The app now reads dates, percentages and amounts in Excel files with the units and thousands separators shown in the cells. It keeps the full value, so a cell that rounds 12.74% to 13% reads as 12.74%. A heading merged over several cells now stands above each of them. The app reads hidden rows, columns and cells too, and tells you.
+
+For a Word, Excel or PowerPoint file already in your library, remove the library copy in the console and add the original again. To read those files again on a shelf, run `jr-autorag shelf update NAME --reread-office` with the name of your shelf.
 
 With masking on, models get the same masked text as search. Optimize shows how many exam questions you saved with the other masking setting.
 
