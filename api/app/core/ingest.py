@@ -124,6 +124,7 @@ def _get_docx() -> Any:
 
 _INDEX_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autorag-index")
 _INDEX_LOCK = Lock()
+NOT_SPLIT = "Couldn't be split into passages: "
 SEARCHABLE = "searchable"  # The processing status between "processing" and "ready": keywords find the document already.
 # The search model reads new documents here, after they went into the index. Meanwhile others can go in.
 _READING_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autorag-reading")
@@ -253,8 +254,19 @@ class IngestPipeline:
             elif not self._current(doc):
                 self._forget(doc)
 
+    def name_unsplit(self) -> None:
+        """Mark each document that the index could not cut into passages, and take the mark off once its passages are in the index."""
+        unsplit = self._retrieval.unsplit
+        for doc in self._store.list():
+            error = doc.metadata.get("processing_error", "")
+            if doc.id in unsplit:
+                if unsplit[doc.id] and (error != (now := NOT_SPLIT + unsplit[doc.id]) or doc.metadata.get("processing_status") != "error"):
+                    self._update_stored_metadata(doc, {"processing_status": "error", "processing_error": now})
+            elif error.startswith(NOT_SPLIT) and self._retrieval.has_document(doc.id) and self._retrieval.has_passages(doc.id):
+                self._update_stored_metadata(doc, {"processing_status": "ready", "processing_error": ""})
+
     def _mark_ready(self, doc: Document) -> None:
-        if self._forget(doc):
+        if self._forget(doc) and doc.id not in getattr(self._retrieval, "unsplit", ()):
             self._update_stored_metadata(doc, {
                 "processing_status": "ready", "processed_at": datetime.now(UTC).isoformat()})
 

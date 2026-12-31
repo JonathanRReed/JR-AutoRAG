@@ -359,8 +359,11 @@ class OwnFiles:
         named = self._names.fullmatch(path.name) is not None
         return named and path.name in noted or self._made_from(path, strict=asked or named or path.name in noted) is not None
 
-    def delete(self, similar: str) -> None:
-        """Delete all of them. What ``similar`` matches and stays is named in the log. Every file is tried; the first failure is raised."""
+    def delete(self, similar: str, before: float | None = None) -> None:
+        """Delete all of them, or those last written before that time. What ``similar`` matches and stays is named in the log.
+
+        Every file is tried; the first failure is raised.
+        """
         if is_away(self._folder):
             self._list.mark()
             return
@@ -371,7 +374,11 @@ class OwnFiles:
                     if path.match(similar) or self._is_half(path.name, noted):
                         stays.append(path.name)
                     continue
+                if before is not None and path.lstat().st_mtime >= before:
+                    continue
                 path.unlink(missing_ok=True)
+            except FileNotFoundError:  # The save it belongs to has just ended.
+                continue
             except OSError as error:
                 first = first or error
         self._list.drop_gone()

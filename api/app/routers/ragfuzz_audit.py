@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from .. import __version__
 from ..core.audit import AuditAction, AuditEntry, get_audit_log
 from ..core.documents import Document
+from ..core.hybrid_retrieval import need_whole_index
 from ..services import ServiceContainer, get_container
 from .audit_trail import document_id_for_chunk as _document_id_for_chunk
 from .documents import (
@@ -283,6 +284,7 @@ async def check_canary_leak(
     """
     _check_ragfuzz_enabled()
 
+    need_whole_index(container.retrieval_engine)
     try:
         result = await container.orchestrator.answer(
             request.query,
@@ -360,6 +362,7 @@ async def trace_pipeline(
         })
         timing_ms[step.name] = step.duration_ms
 
+    need_whole_index(container.retrieval_engine)
     try:
         result = await container.orchestrator.answer(
             request.query,

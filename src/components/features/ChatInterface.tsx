@@ -1,4 +1,5 @@
 import React, { useMemo, useState, useEffect, useRef, useCallback } from "react";
+import { PreparingLine, type Preparing } from "@/components/features/PreparingLine";
 import {
     Activity,
     AlertTriangle,
@@ -97,6 +98,7 @@ interface ChatInterfaceProps {
     queryResult: QueryResponse | null;
     streamingResult?: QueryResponse | null;
     documents: DocumentOut[];
+    preparing?: Preparing | null;
     selectedDocumentIds: string[];
     setSelectedDocumentIds: React.Dispatch<React.SetStateAction<string[]>>;
     missingSelectedDocCount?: number;
@@ -1114,6 +1116,7 @@ export function ChatInterface({
     queryResult,
     streamingResult,
     documents,
+    preparing,
     selectedDocumentIds,
     setSelectedDocumentIds,
     missingSelectedDocCount = 0,
@@ -1721,6 +1724,7 @@ export function ChatInterface({
                         </AlertDescription>
                     </Alert>
                 )}
+                <PreparingLine preparing={preparing ?? null} />
                 <div className="flex flex-col rounded-2xl border border-border bg-card shadow-sm transition-colors focus-within:border-primary/70 focus-within:ring-2 focus-within:ring-ring/25">
                     <textarea
                         ref={textareaRef}

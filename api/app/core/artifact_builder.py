@@ -57,6 +57,11 @@ def _documents(name: str, data: Any) -> set[str] | None:
     return set(data) if ours else None
 
 
+def saved_artifacts(folder: Path) -> OwnFiles:
+    """The graph and tree files in this folder that the builder wrote, and its half-written ones."""
+    return OwnFiles(folder, _NAMES, _documents, atomic=True)
+
+
 class _Superseded(Exception):
     """A reset happened after this build took its input; its result is discarded."""
 
@@ -169,7 +174,7 @@ class ArtifactBuilder:
         """
         self._persist_path = Path(persist_path) if persist_path is not None else data_path("artifacts")
         self._persist_path.mkdir(parents=True, exist_ok=True)
-        self._own = OwnFiles(self._persist_path, _NAMES, _documents, atomic=True)
+        self._own = saved_artifacts(self._persist_path)
         self._progress = BuildProgress()
         self._on_progress = on_progress
         self._build_task: asyncio.Task | None = None
@@ -553,6 +558,18 @@ class ArtifactBuilder:
         # actually reconstructed.
         return loaded_any
 
+    def forget(self) -> None:
+        """Forget every built artifact in memory. The files stay."""
+        with self._lock:
+            self._forget()
+        self._notify_progress()
+
+    def _forget(self) -> None:
+        self._generation += 1
+        self._progress = BuildProgress()
+        self._graph = None
+        self._trees = {}
+
     def take_over(self, stored: Callable[[], set[str]]) -> None:
         """Files of an earlier version that were made from these documents belong to this installation."""
         self._own.take_over(stored)
@@ -567,10 +584,7 @@ class ArtifactBuilder:
         """
         failed: OSError | None = None
         with self._lock:
-            self._generation += 1
-            self._progress = BuildProgress()
-            self._graph = None
-            self._trees = {}
+            self._forget()
             # Files from every corpus version: each was written from text that
             # may since have been deleted.
             try:

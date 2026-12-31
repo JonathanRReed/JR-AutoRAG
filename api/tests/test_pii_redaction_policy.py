@@ -1271,14 +1271,50 @@ def test_every_letter_that_an_address_can_have_is_masked_in_older_documents(name
     assert name not in pii_detector.mask_texts(text, stored=True)[0] and name not in redact_text(text)[0]
 
 
+@pytest.mark.parametrize("text,value", [
+    ("payslip_123-45-6789.pdf", "123-45-6789"), ("123-45-6789_payslip", "123-45-6789"),
+    ("card_4111 1111 1111 1111_old", "4111 1111 1111 1111"), ("4111-1111-1111-1111_a", "4111-1111-1111-1111"),
+    ("ann@pier.example_letter.pdf", "ann@pier.example"), ("letter_dana_whitfield@pier.example", "letter_dana_whitfield@pier.example"),
+    ("log_192.168.0.17_a2.txt", "192.168.0.17"), ("born_1984-03-12.pdf", "1984-03-12"),
+    (r"Call\n214-555-0142\nor write", "214-555-0142"), (r"Call\t2145550142\r\n", "2145550142"), (r"\n123-45-6789\n", "123-45-6789"),
+    (r"\n4111 1111 1111 1111\n", "4111 1111 1111 1111"), (r"\n192.168.0.17\n", "192.168.0.17"), (r"Born:\n1984-03-12\n", "1984-03-12"),
+])
+def test_an_underscore_and_a_written_line_break_end_a_number(text, value):
+    masked = text.replace(value, "\u2588" * len(value))
+    assert pii_detector.mask_texts(text) == [masked]
+    assert "\u2588" not in redact_text(text)[0] and value not in redact_text(text)[0]
+
+
+@pytest.mark.parametrize("name", [
+    "IMG_123456789.jpg", "123456789_scan.pdf", "report_1732999999.pdf", "shop_1.7.0.0.zip", "version_10.2.3.4.zip", "tool_v_10.2.3.4", "2024-01-02_report", "scan_000\n004520_3.pdf",
+])
+def test_numbers_and_versions_in_file_names_stay(name):
+    assert pii_detector.mask_texts(name) == [name]
+
+
+@pytest.mark.parametrize("text,masked", [
+    ("ann@pier.example_bob@quay.example", "#" * 16 + "_" + "#" * 16),
+    ("ann@pier.example__bob.lee@quay.example_cy@pier.example.pdf", "#" * 16 + "__" + "#" * 20 + "_" + "#" * 19),
+    ("ann@pier.example_%bob@quay.example", "#" * 16 + "_" + "#" * 17),
+    ("8.8.8.8_x", "#######_x"), ("8.8.8.8_3.txt", "#######_3.txt"), ("8.8.8.8_", "#######_"),
+])
+def test_values_joined_by_an_underscore_are_all_masked(text, masked):
+    assert pii_detector.mask_texts(text) == [masked.replace("#", "\u2588")]
+
+
+def test_a_value_is_known_again_beside_an_underscore():
+    assert pii_detector.mask_texts("Server 192.0.2.44 is new.", "log_192.0.2.44_a3.txt")[1] == "log_" + "\u2588" * 10 + "_a3.txt"
+
+
 def test_a_change_of_the_masking_is_noticed() -> None:
     """Texts on a shelf are masked again when ``masking_rules`` changes, and kept answers aren't used any more. The patterns are part of that name, but this code isn't."""
     detector, memory = pii_detector.PIIDetector, pii_detector.PIIValueMemory
     code = "".join(inspect.getsource(one) for one in (
         pii_detector._emails, pii_detector._number_ranges, pii_detector._candidates,
         detector.detect, detector._validate_match, detector._luhn_check, memory, pii_detector.mask_texts, pii_detector._value_matches, pii_detector._merge_spans,
-        pii_detector._literal_context_ok, pii_detector._numeric_context_ok, pii_detector._overlaps_a_span, pii_detector._phone_context_ok, pii_detector._has_birth_context,
+        pii_detector._literal_context_ok, pii_detector._numeric_context_ok, pii_detector._overlaps_a_span, pii_detector._phone_context_ok, pii_detector._has_birth_context, pii_detector._with_borders, pii_detector._is_file_number,
         pii_detector.left_beside_filtered))
-    code += repr((pii_detector._NUMBER_SIGN, pii_detector._BEFORE_AT, pii_detector._BOUNDARY, pii_detector._DIGITS_BEFORE, pii_detector._DIGITS_AFTER))
-    assert (pii_detector.MASKING_VERSION, hashlib.sha256(code.encode()).hexdigest()[:12]) == (2, "bda00bb06ab3"), \
+    code += repr((pii_detector._NUMBER_SIGN, pii_detector._BEFORE_AT, pii_detector._BOUNDARY, pii_detector._JOINED_EMAIL, pii_detector._UNDERSCORES, pii_detector._DIGITS_BEFORE, pii_detector._DIGITS_AFTER,
+                  pii_detector._ESCAPED_BREAK, pii_detector._WRITTEN_SSN, pii_detector._IP_BAD_BEFORE, pii_detector._IP_BAD_AFTER))
+    assert (pii_detector.MASKING_VERSION, hashlib.sha256(code.encode()).hexdigest()[:12]) == (4, "5006c6ba2e71"), \
         "If mask_texts hides something else now, raise MASKING_VERSION. Then put the new digest here."

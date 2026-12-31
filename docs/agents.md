@@ -132,7 +132,7 @@ Every error has a `hint` with the next step and an `example` that works. New ver
 
 ## Same question, same answer
 
-The same question on the same index with the same settings gives the same bytes, also after a restart. `index.version` names the state of the index and `ranking` the models and settings. While `complete` is `false`, documents are still being read and results can change.
+The same question on the same index with the same settings gives the same bytes, also after a restart. `index.version` names the state of the index and `ranking` the models and settings. While `complete` is `false`, documents are still being read and results can change. When a new index is made from nothing, `search` and `find` end with exit code 3 until its words are in, and `preparing` says how many documents are `done` of the `total`, or with access keys a rounded `percent`.
 
 On shelves, passages with the same score come in the order of their file names, then of the folders above them from the inside out, then of the shelf's name, then of their place in the file. So it doesn't matter whether a folder is a shelf of its own or a part of a larger one, but when more than 3,520 passages fit equally well, a shelf that was built anew can show other ones of them.
 

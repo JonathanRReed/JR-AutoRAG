@@ -18,8 +18,8 @@ from typing import Any
 
 from .auth import get_auth
 from .document_parser import build_preview_from_document_metadata
-from .documents import Document
-from .local_first import current_original_pages_state
+from .documents import Document, content_sha256
+from .local_first import current_original_pages_state, original_pages_state
 from .persistence import _atomic_write_text
 from .pii_detector import FILTERED, mask_texts, masking_rules, pii_redaction_state
 from .places import PAGE_LABELS_KEY, PLACES_KEY
@@ -42,6 +42,13 @@ def is_masked(container: Any) -> bool:
     else:
         redaction = pii_redaction_state(bool(container.config_store.read().data_policy.pii_redaction_required))
     return redaction.active and not current_original_pages_state(container).allowed
+
+
+def search_masking(config: Any) -> str:
+    """The rules that search has to mask by under these settings, or nothing where the document view masks nothing."""
+    redaction = pii_redaction_state(bool(config.data_policy.pii_redaction_required))
+    pages = original_pages_state(config.data_policy.show_original_pages, pii_env_enabled=redaction.env_enabled)
+    return masking_rules() if redaction.active and not pages.allowed else ""
 
 
 def may_verify(request: Any) -> bool:
@@ -154,6 +161,7 @@ class DocumentView:
     def __init__(self, path: Path | None = None, secret: Callable[[], bytes] | None = None) -> None:
         self._kept: dict[str, tuple[str, str, dict[str, str], str, Document]] = {}
         self._places: dict[str, tuple[str, Masks]] = {}
+        self._digests: dict[str, tuple[str, str]] = {}
         self._path, self._secret = path, secret
         self._key: bytes | None = None
         self._read = path is None or secret is None
@@ -175,8 +183,15 @@ class DocumentView:
         self._ended.set()
 
     def masked(self, document: Document) -> Document:
+        return self.all_masked([document])[0]
+
+    def all_masked(self, documents: Iterable[Document]) -> list[Document]:
+        rules = masking_rules()
+        return [self._one_masked(document, rules) for document in documents]
+
+    def _one_masked(self, document: Document, rules: str) -> Document:
         with self._lock:
-            rules, seen = masking_rules(), self._kept.get(document.id)
+            seen = self._kept.get(document.id)
             if seen is None or seen[:4] != (document.title, document.text, document.metadata, rules):
                 shown = self._masked(document, rules)
                 if shown.text == document.text:
@@ -184,12 +199,21 @@ class DocumentView:
                 seen = self._kept[document.id] = (document.title, document.text, dict(document.metadata), rules, shown)
             return seen[4]
 
+    def digest(self, document: Document) -> str:
+        """The hash of the stored text. A text that was hashed before is not read again."""
+        with self._lock:
+            seen = self._digests.get(document.id)
+            if seen is None or seen[0] is not document.text:
+                seen = self._digests[document.id] = (document.text, content_sha256(document.text))
+            return seen[1]
+
     def forget_others(self, ids: Iterable[str]) -> None:
         """Keep only these documents."""
         ids = set(ids)
         with self._lock:
-            for gone in self._kept.keys() - ids:
-                del self._kept[gone]
+            for kept in (self._kept, self._digests):
+                for gone in kept.keys() - ids:
+                    del kept[gone]
             for gone in self._places.keys() - ids:
                 del self._places[gone]
                 self._changed = True
@@ -245,6 +269,42 @@ class DocumentView:
                 self._changed = False
             except OSError:
                 logger.warning("%s could not be written, so the next start searches the documents again", self._path)
+
+
+class MaskedStore:
+    """The store for a search over masked texts: every document in it is the one that the document view shows."""
+
+    def __init__(self, stored: Any, view: DocumentView) -> None:
+        self.stored, self.view = stored, view
+        self._revision: str | None = None
+        self._texts: dict[str, str] = {}
+        self._change: tuple[int, str | None] = (0, None)
+        self._lock = threading.Lock()
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "stored":  # While it is copied.
+            raise AttributeError(name)
+        return getattr(self.stored, name)
+
+    def get(self, doc_id: str) -> Document | None:
+        document = self.stored.get(doc_id)
+        return None if document is None else self.view.masked(document)
+
+    def list(self) -> list[Document]:
+        return self.view.all_masked(self.stored.list())
+
+    def last_text_change(self) -> tuple[int, str | None]:
+        """As in the store, for the masked texts. Another title or file name can change them too."""
+        with self._lock:
+            revision = self.stored.get_revision()
+            if revision != self._revision:
+                texts = {document.id: document.text for document in self.list()}
+                changed = [doc_id for doc_id in self._texts.keys() | texts.keys() if self._texts.get(doc_id) != texts.get(doc_id)]
+                if changed:
+                    self._change = self._change[0] + min(len(changed), 2), changed[0] if len(changed) == 1 else None
+                    self.view.forget_others(texts)
+                self._texts, self._revision = texts, revision
+            return self._change
 
 
 def shown(container: Any, document: Document, masked: bool) -> Document:

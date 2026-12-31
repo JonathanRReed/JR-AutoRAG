@@ -13,6 +13,7 @@ from ..core.auth import get_auth
 from ..core.darkline import scan_reader_installed
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
 from .. import model_store
+from ..core.document_view import search_masking
 from ..core.local_first import current_original_pages_state
 from ..embedding_profiles import EMBEDDING_PROFILES
 from ..core.providers import ProviderError, discover_models
@@ -142,6 +143,22 @@ def _save_settings(container: ServiceContainer, cfg: AppConfig) -> AppConfig:
         return container.apply_config(sanitized, persist=lambda: container.config_store.write(sanitized))
 
 
+def _keep_what_is_left_out(cfg: AppConfig, before: AppConfig) -> None:
+    """A client that doesn't know the setting for original pages leaves it out. That must not
+    turn pages back on; only an explicit null means "not chosen"."""
+    if "data_policy" not in cfg.model_fields_set or "show_original_pages" not in cfg.data_policy.model_fields_set:
+        cfg.data_policy.show_original_pages = before.data_policy.show_original_pages
+
+
+def _reads_other_texts(cfg: AppConfig, container: ServiceContainer) -> bool:
+    config = getattr(getattr(container, "retrieval_engine", None), "_config", None)
+    if not isinstance(getattr(config, "masking", None), str):
+        return False
+    asked = cfg.model_copy(deep=True)
+    _keep_what_is_left_out(asked, container.config_store.read())
+    return search_masking(asked) != config.masking
+
+
 @router.put("", response_model=AppConfig)
 def update_config(
     cfg: AppConfig,
@@ -149,13 +166,10 @@ def update_config(
     container: ServiceContainer = Depends(get_container),
     active_profile: str | None = Query(default=None, description="Optional provider profile to activate"),
 ):
-    with settings_write(container):
+    with settings_write(container, lambda: _reads_other_texts(cfg, container)):
         try:
             before = container.config_store.read()
-            # A client that doesn't know this setting leaves it out. That must not
-            # turn pages back on; only an explicit null means "not chosen".
-            if "data_policy" not in cfg.model_fields_set or "show_original_pages" not in cfg.data_policy.model_fields_set:
-                cfg.data_policy.show_original_pages = before.data_policy.show_original_pages
+            _keep_what_is_left_out(cfg, before)
             if active_profile and cfg.provider_profiles:
                 profile = next((p for p in cfg.provider_profiles if p.name == active_profile), None)
                 if not profile:

@@ -25,6 +25,7 @@ import string
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from functools import lru_cache
 from typing import Any
 
 logger = logging.getLogger("autorag.pii")
@@ -85,7 +86,7 @@ class DetectionResult:
 
 PII_PATTERNS = {
     PIIType.EMAIL: re.compile(
-        r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b',
+        r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:\b|(?=_))',
         re.IGNORECASE
     ),
     PIIType.PHONE: re.compile(
@@ -128,7 +129,7 @@ PII_PATTERNS = {
     # such as v1.2.3.4 survive.
     PIIType.IP_ADDRESS: re.compile(
         r'''
-        (?<![\w.])(?<!version\s)(?<!version\s\s)
+        (?<![\w.])(?<!version\s)(?<!version\s\s)(?<!version\x00)(?<!\bv\x00)
         (?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}
         (?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)
         (?![\w.]*\d)
@@ -166,6 +167,20 @@ _BUILTINS = PII_PATTERNS.copy()
 _LOCAL = r"[A-Za-z0-9._%+-]"
 _BEFORE_AT = re.compile(rf"(?<!{_LOCAL}){_LOCAL}+@", re.IGNORECASE)
 _BOUNDARY = re.compile(r"\b")
+# The next of two addresses joined by an underscore, from behind it.
+_JOINED_EMAIL = re.compile(PII_PATTERNS[PIIType.EMAIL].pattern.removeprefix(r"\b"), re.IGNORECASE)
+_UNDERSCORES = re.compile("_+")
+_ESCAPED_BREAK = re.compile(r"\\[ntr]")
+
+
+def _with_borders(text: str) -> str:
+    """The text as numbers are looked for: an underscore, and a line break or tab written as two signs, end a number like any other sign.
+
+    Every place stays where it is. Addresses are looked for in the text itself, because an underscore can be part of a name.
+    """
+    if "\\" in text:
+        text = _ESCAPED_BREAK.sub("\0\0", text)
+    return text.replace("_", "\0")
 
 
 def _emails(text: str, pattern: re.Pattern[str]) -> Iterator[re.Match[str]]:
@@ -175,8 +190,12 @@ def _emails(text: str, pattern: re.Pattern[str]) -> Iterator[re.Match[str]]:
     # first legal start, resuming after the previous match like finditer.
     after = 0
     for local in _BEFORE_AT.finditer(text):
-        boundary = _BOUNDARY.search(text, max(after, local.start()), local.end())
-        if boundary and (match := pattern.match(text, boundary.start())):
+        if after > local.start() and (joint := _UNDERSCORES.match(text, after)):
+            match = _JOINED_EMAIL.match(text, joint.end())
+        else:
+            boundary = _BOUNDARY.search(text, max(after, local.start()), local.end())
+            match = boundary and pattern.match(text, boundary.start())
+        if match:
             yield match
             after = match.end()
 
@@ -258,6 +277,16 @@ _UUID = re.compile(
 )
 
 
+_WRITTEN_SSN = re.compile(r"\d{3}([-.\s])\d{2}\1\d{4}")
+
+
+def _is_file_number(pii_type: PIIType, value: str, before: str, after: str) -> bool:
+    """Whether a number beside an underscore is only a number or a version in a file name: IMG_123456789.jpg, shop_1.7.0.0.zip."""
+    if pii_type is PIIType.SSN:
+        return "_" in (before, after) and not _WRITTEN_SSN.fullmatch(value)
+    return pii_type is PIIType.IP_ADDRESS and before == "_" and value[1] == "."
+
+
 def _phone_context_ok(text: str, start: int, value: str) -> bool:
     """Reject phone-shaped digits that are part of an identifier.
 
@@ -268,6 +297,8 @@ def _phone_context_ok(text: str, start: int, value: str) -> bool:
     CJK text is still a phone number.
     """
     if start == 0:
+        return True
+    if _ESCAPED_BREAK.fullmatch(text, start - 2, start):
         return True
     before = text[start - 1]
     if before.isascii() and before.isalpha():
@@ -339,18 +370,22 @@ class PIIDetector:
         """
         matches = []
         uuid_spans = None
-        ranges = _number_ranges(text)
+        bordered = _with_borders(text)
+        ranges = _number_ranges(bordered)
 
         for pii_type, pattern in PII_PATTERNS.items():
             if pii_type not in self.enabled_types:
                 continue
 
-            for (start, end), value in _candidates(text, pii_type, pattern, ranges):
+            searched = text if pii_type is PIIType.EMAIL else bordered
+            for (start, end), value in _candidates(searched, pii_type, pattern, ranges):
                 if pii_type is PIIType.DATE_OF_BIRTH and not _has_birth_context(
-                    text, start, end
+                    bordered, start, end
                 ):
                     continue
                 if pii_type is PIIType.PHONE and not _phone_context_ok(text, start, value):
+                    continue
+                if _is_file_number(pii_type, value, text[max(0, start - 1):start], text[end:end + 1]):
                     continue
                 if pii_type is not PIIType.EMAIL:
                     if uuid_spans is None:
@@ -729,8 +764,8 @@ _NUMBER_JOINERS = "-./"
 # The IP pattern's own guards: not after a word character, a dot, or
 # "version" (v1.2.3.4, version 1.1.1.1), and not followed by more of a
 # dotted number.
-_IP_BAD_BEFORE = re.compile(r"(?:[\w.]|version\s{1,2})\Z", re.IGNORECASE)
-_IP_BAD_AFTER = re.compile(r"[\w.]*\d")
+_IP_BAD_BEFORE = re.compile(r"(?:[\w.]|version\s{1,2}|(?:version|\bv)\x00)\Z", re.IGNORECASE)
+_IP_BAD_AFTER = re.compile(r"(?:[^\W_]|\.)*\d")
 
 
 def _numeric_context_ok(text: str, start: int, end: int) -> bool:
@@ -770,7 +805,7 @@ def _literal_context_ok(
     if pii_type is PIIType.PHONE and not _phone_context_ok(text, start, text[start:end]):
         return False
     if pii_type is PIIType.IP_ADDRESS and (
-        _IP_BAD_BEFORE.search(text, max(0, start - PII_MAX_LOOKBEHIND), start)
+        _IP_BAD_BEFORE.search(_with_borders(text[max(0, start - PII_MAX_LOOKBEHIND):start]))
         or _IP_BAD_AFTER.match(text, end)
     ):
         return False
@@ -909,13 +944,18 @@ def redact_text(
 
 
 # Raise this when anything but the patterns changes what ``mask_texts`` or ``redact_text`` hides. A test says when to think of it.
-MASKING_VERSION = 2
+MASKING_VERSION = 4
 
 
 def masking_rules() -> str:
     """A name for the rules of ``mask_texts``. It is another one when they have changed."""
-    patterns = repr([(kind.value, pattern.pattern, pattern.flags) for kind, pattern in PII_PATTERNS.items()])
-    return f"{MASKING_VERSION} {hashlib.sha256(patterns.encode()).hexdigest()[:12]}"
+    return _name_of_rules(MASKING_VERSION, tuple(PII_PATTERNS.items()))
+
+
+@lru_cache(maxsize=4)
+def _name_of_rules(version: int, rules: tuple[tuple[PIIType, re.Pattern[str]], ...]) -> str:
+    patterns = repr([(kind.value, pattern.pattern, pattern.flags) for kind, pattern in rules])
+    return f"{version} {hashlib.sha256(patterns.encode()).hexdigest()[:12]}"
 
 
 def mask_texts(*texts: str, stored: bool = False) -> list[str]:

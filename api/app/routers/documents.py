@@ -337,6 +337,19 @@ def list_unread_documents(request: Request, container: ServiceContainer = Depend
     return [doc_id for doc_id in container.ingest.unread() if _may_read(doc_id, request)]
 
 
+@router.get("/preparing")
+def preparing(container: ServiceContainer = Depends(get_container)) -> dict[str, Any]:
+    """Whether the search index stands. If not, how many of all documents can be found, first by words and then by meaning,
+    or with access keys how many tens of percent.
+
+    ``old_files_left``: vectors, graphs or kept answers made before masking was turned on couldn't be deleted yet. The app tries again.
+    """
+    state = container.retrieval_engine.preparing()
+    if state:
+        return state.as_field()
+    return {"ready": True, **({"old_files_left": True} if container.retrieval_engine.old_files_left else {})}
+
+
 @router.get("/{document_id}/preview", response_model=DocumentPreviewResponse)
 def get_document_preview(
     document_id: str,

@@ -37,6 +37,7 @@ from .core.async_ingest import get_ingest_manager
 from .core.audit import AuditAction, AuditEntry, get_audit_log
 from .core.decision_logger import get_decision_logger
 from .core.folder_watcher import FolderWatcher, FolderWatcherConfig, set_folder_watcher
+from .core.hybrid_retrieval import IndexNotReady
 from .core.paths import bind_to_data_dir, configured_data_dir, warn_about_legacy_leftovers
 from .core.persistence import SavedFileUnreachableError, close_disk_caches
 from .core.providers import close_shared_client
@@ -241,6 +242,12 @@ app = FastAPI(
 async def saved_file_unreachable(request: Request, exc: SavedFileUnreachableError) -> JSONResponse:
     logger.warning("%s", exc, exc_info=exc)
     return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
+@app.exception_handler(IndexNotReady)
+async def index_not_ready(request: Request, exc: IndexNotReady) -> JSONResponse:
+    return JSONResponse(status_code=409, content={
+        "detail": str(exc), "not_ready": exc.preparing.as_field() if exc.preparing else {"ready": False}})
 
 
 # Use safe defaults instead of wildcard origins

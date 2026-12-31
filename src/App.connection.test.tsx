@@ -71,6 +71,8 @@ type Server = {
   deleteLeaves?: string;
   // Documents the search model has yet to read.
   unread?: string[];
+  // GET /documents/preparing. Left out, the server is an older one without that route.
+  preparing?: unknown;
   gates: Record<string, Promise<unknown>>;
   // Paths whose gates ignore abort so a late body can still arrive after switch.
   ignoreGateAbort?: Record<string, true>;
@@ -375,6 +377,8 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     await waitGate(server.gates[url.pathname]);
     return snapshot;
   }
+  if (url.pathname === "/documents/preparing" && server.preparing === "failing") return json(503, { detail: "Busy" });
+  if (url.pathname === "/documents/preparing" && server.preparing) return json(200, server.preparing);
   if (url.pathname.startsWith("/documents/reading/")) {
     const name = decodeURIComponent(url.pathname.split("/")[3] ?? "");
     const answers = server.uploadReading?.[name] ?? [];
@@ -574,10 +578,10 @@ const tickHeartbeat = async () => {
 };
 
 // Advance the document poll without waiting three seconds or changing other timers.
-const controlDocumentPoll = () => {
+const controlDocumentPoll = (every = 3000) => {
   let pending: (() => void) | undefined;
   globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-    if (ms !== 3000) return realSetTimeout(() => fn(...args), ms);
+    if (ms !== every) return realSetTimeout(() => fn(...args), ms);
     const timer = realSetTimeout(() => fn(...args), 60_000);
     pending = () => { clearTimeout(timer); fn(...args); };
     return timer;
@@ -2929,6 +2933,72 @@ test("a new document can be asked about while the search model reads it, and the
   expect(states()).toEqual(["ready", "ready"]);
 });
 
+test("Ask and the Library say how far a new index is, until it stands", async () => {
+  const poll = controlDocumentPoll(2000);
+  storeSessionKey(GOOD_KEY);
+  serverA.preparing = { ready: false, step: "words", done: 312, total: 1000 };
+  await mount();
+  const lines = () => [...container.querySelectorAll('p[role="status"]')].filter(line => line.textContent?.includes("being prepared"));
+  const shown = () => lines().filter(line => !line.closest("[hidden], .hidden")).map(line => line.textContent);
+  expect(shown()).toEqual(["Your documents are being prepared: 312 of 1,000."]);
+  await openTab("Library");
+  expect(shown()).toEqual(["Your documents are being prepared: 312 of 1,000."]);
+  serverA.preparing = { ready: false, step: "meaning", done: 5, total: 1000 };
+  await poll();
+  expect(shown()).toEqual(["Search by meaning is being prepared: 5 of 1,000."]);
+  serverA.preparing = { ready: false, step: "meaning", percent: 40 };
+  await poll();
+  expect(shown()).toEqual(["Search by meaning is being prepared: 40%."]);
+  serverA.preparing = { ready: true };
+  await poll();
+  expect(lines()).toEqual([]);
+  // An answer can say that a new index has been started since.
+  const state = { ready: false, step: "words", done: 1, total: 1000 };
+  serverA.preparing = state;
+  serverA.streamEvents = [{ type: "result", data: {
+    answer: "Your documents are being prepared: 1 of 1,000. Ask again in a moment.", not_ready: state,
+    chunks: [], sources: [], trace_id: "t", metrics: {}, steps: [],
+  } }];
+  await openTab("Ask");
+  await askQuestion("Who handles payroll?");
+  expect(shown()).toEqual(["Your documents are being prepared: 1 of 1,000."]);
+});
+
+const preparingLines = () => [...container.querySelectorAll('p[role="status"]')]
+  .filter(line => !line.closest("[hidden], .hidden") && /prepared|before masking/.test(line.textContent ?? "")).map(line => line.textContent);
+
+test("a window learns on return of a new index that another window started", async () => {
+  storeSessionKey(GOOD_KEY);
+  serverA.preparing = { ready: true };
+  await mount();
+  expect(preparingLines()).toEqual([]);
+  serverA.preparing = { ready: false, step: "words", done: 3, total: 8 };
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  await settle();
+  expect(preparingLines()).toEqual(["Your documents are being prepared: 3 of 8."]);
+});
+
+test("a failed first look at the index is tried again", async () => {
+  const poll = controlDocumentPoll(2000);
+  storeSessionKey(GOOD_KEY);
+  serverA.preparing = "failing";
+  await mount();
+  expect(preparingLines()).toEqual([]);
+  serverA.preparing = { ready: false, step: "words", done: 3, total: 8 };
+  await poll();
+  expect(preparingLines()).toEqual(["Your documents are being prepared: 3 of 8."]);
+});
+
+test("the app says that old search files are not deleted yet, until they are", async () => {
+  const poll = controlDocumentPoll(2000);
+  storeSessionKey(GOOD_KEY);
+  serverA.preparing = { ready: true, old_files_left: true };
+  await mount();
+  expect(preparingLines()).toEqual(["Search files from before masking couldn't be deleted yet. The app keeps trying."]);
+  serverA.preparing = { ready: true };
+  await poll();
+  expect(preparingLines()).toEqual([]);
+});
 
 test("Ask is the default with four primary destinations and advanced tools in Settings", async () => {
   await mount();

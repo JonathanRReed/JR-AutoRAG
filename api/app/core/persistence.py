@@ -18,7 +18,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -148,6 +148,15 @@ class DiskCacheBase:
                 self._conn = conn
             return self._conn
 
+    def leave_nothing_behind(self) -> None:
+        """Write the file again without the rows that were deleted, so that none of them can be read in it."""
+        with self._lock:
+            conn = self._get_conn()
+            conn.commit()
+            conn.execute("VACUUM")
+            if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                raise sqlite3.OperationalError("the file is in use")
+
     def close(self) -> None:
         """Close database connection cleanly."""
         with self._lock:
@@ -265,6 +274,22 @@ class DiskEmbeddingCache(DiskCacheBase):
             if extra > 0:
                 conn.execute("DELETE FROM vectors WHERE key IN (SELECT key FROM vectors ORDER BY day LIMIT ?)", (extra,))
             conn.commit()
+
+    def keep_only(self, texts: Iterable[str], model: str) -> None:
+        """Delete every vector that is not of one of these texts."""
+        with self._lock:
+            conn = self._get_conn()
+            conn.execute("CREATE TEMP TABLE kept (name PRIMARY KEY) WITHOUT ROWID")
+            try:
+                conn.executemany("INSERT OR IGNORE INTO kept VALUES (?)", (
+                    (name,) for text in texts for name in (self._row_key(text, model), self._make_key(text, model)[0])))
+                conn.execute("DELETE FROM vectors WHERE key NOT IN (SELECT name FROM kept)")
+                conn.execute("DELETE FROM embeddings WHERE key NOT IN (SELECT name FROM kept)")
+                conn.commit()
+            finally:
+                conn.rollback()
+                conn.execute("DROP TABLE kept")
+            self._approx_count = int(conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0])
 
     def _make_key(self, text: str, model: str | None = None) -> tuple[str, str]:
         """Create cache key from text and model."""
@@ -1038,12 +1063,19 @@ class IndexPersistence:
         self._base_path = Path(base_path) if base_path is not None else data_path("indexes")
         self._base_path.mkdir(parents=True, exist_ok=True)
         self._own = OwnList(self._base_path)
-        part = re.compile(r"(.+?)(?:_embeddings\.npy|_chunks\.json|(?:_graph|_trees)?(?:_metadata)?\.json)")
         try:
-            for name in {found[1] for name in self._own.names("-") if (found := part.fullmatch(name))}:
-                self.delete_index(name, marked=True)  # Its disk was away when it should have gone.
+            self.delete_marked()
         except OSError as exc:
             logger.warning("Could not delete the old index files: %s", exc)
+
+    def delete_marked(self) -> None:
+        """Delete what could not be deleted before. Raises if some of it still can't be."""
+        part = re.compile(r"(.+?)(?:_embeddings\.npy|_chunks\.json|(?:_graph|_trees)?(?:_metadata)?\.json)")
+        for name in {found[1] for name in self._own.names("-") if (found := part.fullmatch(name))}:
+            self.delete_index(name, marked=True)
+        noted = self._own.prints("-")
+        for name in noted:
+            self._own.holds(self._base_path / name, strict=True, noted=noted)
 
     def _metadata_path(self, index_name: str) -> Path:
         return self._base_path / f"{index_name}_metadata.json"
@@ -1258,10 +1290,10 @@ class IndexPersistence:
     def is_valid(
         self,
         index_name: str,
-        expected_corpus_version: str,
+        expected_corpus_version: str | None,
         expected_config_hash: str,
     ) -> bool:
-        """Check if saved index is valid for current corpus/config."""
+        """Check if saved index is valid for current corpus/config. Without a corpus version, only for the config."""
         metadata_path = self._metadata_path(index_name)
         if not metadata_path.exists():
             return False
@@ -1270,7 +1302,7 @@ class IndexPersistence:
             metadata = IndexMetadata.from_dict(decode_json(metadata_path.read_bytes()))
 
             return (
-                metadata.corpus_version == expected_corpus_version
+                expected_corpus_version in (None, metadata.corpus_version)
                 and metadata.config_hash == expected_config_hash
             )
         except Exception:

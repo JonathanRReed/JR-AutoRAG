@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 _POOL = 100  # Without the reranking model, this many passages are looked at.
 _MODEL_WAIT = 60.0
+_STATUS_WAIT, _FEW = 10.0, 100
 _LOADING = {"pending", "loading"}
 _MANY_LETTERS = 5_000_000
 
@@ -83,6 +84,10 @@ class Layer(Answers):
             elif command == "search":
                 code, content = await self._search(args, user_id, progress)
             else:
+                if command == "find":
+                    await self._until_loaded(False, False, progress)
+                elif command == "status":
+                    await self._soon_read()
                 code, content = await asyncio.to_thread(self._run, command, args, user_id)
             body = envelope(command, code, content)
         except AgentError as error:
@@ -122,30 +127,43 @@ class Layer(Answers):
         engine = self._container.retrieval_engine
         return self._seal.of("state", engine.index_version(), str(gate.screening), str(gate.redacts))[:12]
 
+    async def _soon_read(self) -> None:
+        """Few documents are read in a moment once the models are loaded, so a status right after a start waits for that. With many it says how far it is."""
+        engine = self._container.retrieval_engine
+        while (time.monotonic() < engine.made_at + _STATUS_WAIT and not engine.masking_changed and (preparing := engine.preparing())
+               and preparing.step == "words" and len(self._container.document_store.list()) <= _FEW):
+            await asyncio.sleep(0.02)
+
     def _order(self, gate: Gate, documents: list[Document], *made_with: str) -> str:
         """Names all that says which result comes behind which. A cursor ends when this is another."""
-        hashes = self._container.retrieval_engine._source_hashes(documents)
+        hashes = self._container.retrieval_engine.stored_hashes(documents)
         looked_at = sorted([d.id, hashes[d.id], gate.title(d), gate.known(d).path] for d in documents)
         return self._seal.of("order", self._version(gate), *made_with, serialize(looked_at))[:12]
 
     def _waiting(self, documents: Iterable[Document]) -> tuple[list[Document], list[Document]]:
         """Those that search does not find in full yet, and those that could not be read."""
         engine, unread = self._container.retrieval_engine, self._unread()
+        preparing = engine.preparing()
+        no_words = preparing is not None and preparing.step == "words"
+        if preparing is not None:
+            unread |= engine.unread_documents()
         waiting, failed = [], []
         for document in documents:
             status = document.metadata.get("processing_status")
             if status == "error":
                 failed.append(document)
-            elif status == "processing" or document.id in unread or document.id not in engine._indexed_source_hashes:
+            elif no_words or status == "processing" or document.id in unread or document.id not in engine._indexed_source_hashes:
                 waiting.append(document)
         return waiting, failed
 
     def _index_block(self, gate: Gate, documents: list[Document]) -> dict[str, Any]:
         engine = self._container.retrieval_engine
         waiting, _ = self._waiting(documents)
+        preparing = engine.preparing()
         return {
             "id": self.index, "version": self._version(gate), "documents": len(documents), "waiting": len(waiting),
-            "complete": not (waiting or engine._index_building or engine.loading() and engine._missing()),
+            "complete": not (waiting or preparing or engine._index_building or engine.loading() and engine._missing()),
+            **({"preparing": preparing.as_field()} if preparing else {}),
         }
 
     def _seal_of(self, view: View) -> Seal:
@@ -243,9 +261,13 @@ class Layer(Answers):
         engine = self._container.retrieval_engine
         give_up = time.monotonic() + _MODEL_WAIT
 
+        def no_words() -> bool:
+            preparing = engine.preparing()
+            return preparing is not None and preparing.step == "words" or engine._index_building and not engine._chunks
+
         def loading() -> bool:
             status = engine.get_model_status()
-            return (engine._index_building and not engine._chunks
+            return (no_words()
                     or dense and status["embedding_model"]["status"] in _LOADING
                     or rerank and status["reranker_model"]["status"] in _LOADING)
 
@@ -255,9 +277,11 @@ class Layer(Answers):
                 progress("Loading the index and the search models...")
                 said = True
             await asyncio.sleep(0.05)
-        if engine._index_building and not engine._chunks:
-            raise AgentError(NOT_READY, "index_is_being_built", "The index is being built.",
-                             "Ask the status until complete is true, then search again.", "jr-autorag status")
+        if no_words():
+            preparing = engine.preparing()
+            raise AgentError(NOT_READY, "index_is_being_built", preparing.notice if preparing else "The index is being built.",
+                             "Ask the status until complete is true, then search again.", "jr-autorag status",
+                             **({"preparing": preparing.as_field()} if preparing else {}))
 
     def _results(self, gate: Gate, args: dict[str, Any], everything: list[Document], chunks: list[Any],
                  parts: dict[str, Any], weights: dict[str, float], used: str, order: str, warnings: list[str]) -> tuple[int, dict[str, Any]]:
@@ -411,7 +435,7 @@ class Layer(Answers):
         None with masked values: that two texts are the same would tell what is masked.
         """
         documents, _ = gate.documents()
-        hashes = self._container.retrieval_engine._source_hashes(documents)
+        hashes = self._container.retrieval_engine.stored_hashes(documents)
         same = [known for d in documents if self._version_in(citation, hashes[d.id]) == citation.version
                 and self._seal.document(d.id) != citation.document and not (known := gate.known(d)).masked]
         if not same:

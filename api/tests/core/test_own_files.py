@@ -615,8 +615,9 @@ def test_a_delete_fails_while_the_list_of_a_linked_folder_cannot_be_read(tmp_pat
         client = TestClient(app, raise_server_exceptions=False)
         assert client.delete(f"/documents/{doc_id}" if what == "one" else "/documents").status_code == 500
         assert _files(shared) == held
-        finish_deletions(tmp_path / "a")
-        IndexPersistence(tmp_path / "a" / "indexes")
+    with _installation(tmp_path / "a", shared) as (container, _):  # The start goes on.
+        assert container.retrieval_engine.wait_for_models(30)
+        client = TestClient(app, raise_server_exceptions=False)
         (tmp_path / "a" / LIST).chmod(0o600)
         container.document_store.upsert(Document("b", "B", "The crane stands on the quay.", {}))
         assert client.delete("/documents").status_code == 204
